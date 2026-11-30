@@ -7,6 +7,7 @@ import {
 
 const CALLER = "native-gemini-caller";
 const LOGSTORE = "gemini-usage";
+const FULL_LOGSTORE = "gemini-usage-full";
 const UPSTREAM_KEY = "native-gemini-provider-key";
 const CLIENT_CREDENTIALS = {
   "x-aisix-api-key": CALLER,
@@ -93,6 +94,16 @@ describe("native Gemini generation", () => {
       logstore: LOGSTORE,
       credential_ref: "gemini",
       content_mode: "metadata_only",
+    });
+    await seed.createObservabilityExporter({
+      name: "gemini-usage-full",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "gemini-e2e",
+      logstore: FULL_LOGSTORE,
+      credential_ref: "gemini",
+      content_mode: "full",
     });
     upstreams.tools = await startOpenAiUpstream({
       scriptedResponses: [{ nonStreamBody: ANSWER }, { nonStreamBody: FINAL }],
@@ -275,7 +286,8 @@ describe("native Gemini generation", () => {
       const before = upstreams.nativeonly.receivedRequests.length;
       const res = await call(model, action, body);
       expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({
+      const failure = await res.json();
+      expect(failure).toMatchObject({
         error: { code: 400, status: "INVALID_ARGUMENT", message: expect.stringContaining(reason) },
       });
       expect(upstreams.nativeonly.receivedRequests).toHaveLength(before);
@@ -292,6 +304,10 @@ describe("native Gemini generation", () => {
       expect(row.get("prompt_tokens")).toBe("0");
       expect(row.get("completion_tokens")).toBe("0");
       expect(row.get("provider_key_id")).toBeUndefined();
+      expect(row.get("prompt")).toBeUndefined();
+      const full = await waitForSlsLog(sls, FULL_LOGSTORE, (l) => l.get("request_id") === requestId, name);
+      expect(JSON.parse(full.get("prompt") ?? "null")).toEqual(body);
+      expect(JSON.parse(full.get("response") ?? "null")).toEqual(failure);
       if (name === "model encoding") {
         expect(row.get("requested_model")).toBeUndefined();
         expect(row.get("model_id")).toBeUndefined();

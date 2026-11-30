@@ -322,6 +322,7 @@ async fn dispatch(
     let entry = match entry {
         Ok(entry) => entry,
         Err((status, class, reason)) => {
+            crate::usage_attr::note_rejected_request_body(&snapshot, request.into_body()).await;
             let reply = format!("{reason}: {agent}");
             crate::usage_attr::note_client_error_body(&snapshot, || reply.clone());
             emit_a2a_usage(

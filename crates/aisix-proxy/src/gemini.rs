@@ -89,43 +89,46 @@ pub(crate) async fn entry(
             err,
         )
     };
-    let reject_with_usage = |err: ProxyError, body: Option<&Value>| {
-        let snapshot = state.snapshot.load();
-        let requested_model = model.as_deref().unwrap_or_default();
-        if !requested_model.is_empty() {
-            let _ = crate::model_resolve::resolve_model(&snapshot, requested_model);
-        }
-        if let Some(body) = body {
-            crate::usage_attr::note_failure_request(&snapshot, || body.to_string());
-        }
-        let status = err.status().as_u16();
-        let event_error = crate::usage_attr::EventError::of(&err);
-        let response = reject(err);
-        crate::usage_attr::emit_error_usage_event(
-            &state,
-            &snapshot,
-            crate::operation::CHAT,
-            crate::inbound_protocol_for_endpoint(client.endpoint),
-            &client.request_id,
-            requested_model,
-            &auth.entry.id,
-            status,
-            event_error,
-            false,
-            &client,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            String::new(),
-        );
-        response
-    };
+    let reject_with_usage =
+        |snapshot: &aisix_core::AisixSnapshot, err: ProxyError, body: Option<&Value>| {
+            let requested_model = model.as_deref().unwrap_or_default();
+            if !requested_model.is_empty() {
+                let _ = crate::model_resolve::resolve_model(snapshot, requested_model);
+            }
+            if let Some(body) = body {
+                crate::usage_attr::note_failure_request(snapshot, || body.to_string());
+            }
+            let status = err.status().as_u16();
+            let event_error = crate::usage_attr::EventError::of(&err);
+            let response = reject(err);
+            crate::usage_attr::emit_error_usage_event(
+                &state,
+                snapshot,
+                crate::operation::CHAT,
+                crate::inbound_protocol_for_endpoint(client.endpoint),
+                &client.request_id,
+                requested_model,
+                &auth.entry.id,
+                status,
+                event_error,
+                false,
+                &client,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+            );
+            response
+        };
     if stream
         && !url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
             .filter_map(|(name, value)| (name == "alt").then_some(value))
             .eq(["sse"])
     {
+        let snapshot = state.snapshot.load();
+        crate::usage_attr::note_rejected_request_body(&snapshot, raw_body).await;
         return reject_with_usage(
+            &snapshot,
             ProxyError::InvalidRequest("streamGenerateContent requires alt=sse".into()),
             None,
         );
@@ -148,6 +151,7 @@ pub(crate) async fn entry(
         Ok(m) => m,
         Err(_) => {
             return reject_with_usage(
+                &state.snapshot.load(),
                 ProxyError::InvalidRequest("invalid UTF-8 model name".into()),
                 Some(&body),
             );
@@ -155,7 +159,7 @@ pub(crate) async fn entry(
     };
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
-        Err(e) => return reject_with_usage(e, Some(&body)),
+        Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
     };
     crate::chat::serve(&state, auth, client, chat, Some(body), started).await
 }

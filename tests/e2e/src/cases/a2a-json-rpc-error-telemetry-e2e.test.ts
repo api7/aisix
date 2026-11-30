@@ -228,7 +228,8 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     const before = await metricCounts();
     const res = await request(agent, "message/send", token);
     expect(res.status).toBe(status);
-    expect(await res.text()).toBe(`${message}: ${agent}`);
+    const reply = await res.text();
+    expect(reply).toBe(`${message}: ${agent}`);
 
     const row = await rowFor(res);
     expect(row.get("status_code")).toBe(String(status));
@@ -237,6 +238,12 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("a2a_agent_name")).toBe(diagnosticName ?? agent);
     expect(row.get("total_tokens") ?? "0").toBe("0");
     expect(row.get("cost") ?? "0").toBe("0");
+    expect(row.get("prompt")).toBeUndefined();
+    const full = await rowFor(res, FULL_LOGSTORE);
+    expect(JSON.parse(full.get("prompt") ?? "null")).toEqual({
+      jsonrpc: "2.0", id: 1, method: "message/send", params: { message: { role: "user", parts: [] } },
+    });
+    expect(full.get("response")).toBe(reply);
 
     const after = await metricCounts();
     expect(after.generic - before.generic).toBe(1);

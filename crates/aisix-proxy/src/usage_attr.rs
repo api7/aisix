@@ -596,6 +596,40 @@ pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -
     }
 }
 
+/// A route can already know its rejection before it needs the request body.
+/// Under full export, keep the available prefix without letting the read or
+/// its result change that rejection.
+pub(crate) async fn note_rejected_request_body(snap: &AisixSnapshot, mut body: axum::body::Body) {
+    use http_body_util::BodyExt;
+
+    let Some(cap) = content_cap(snap).map(|cap| cap as usize) else {
+        return;
+    };
+    let mut prefix = Vec::new();
+    let complete = tokio::time::timeout(crate::REJECTED_BODY_READ_TIMEOUT, async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return false };
+            if let Ok(data) = frame.into_data() {
+                let available = cap - prefix.len();
+                prefix.extend_from_slice(&data[..data.len().min(available)]);
+                if data.len() > available {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if !prefix.is_empty() {
+        let mut captured =
+            aisix_obs::CapturedContent::new(&String::from_utf8_lossy(&prefix), "", cap);
+        captured.prompt_truncated |= !complete;
+        captured.truncated = captured.prompt_truncated;
+        crate::attribution::note_failure_request(captured);
+    }
+}
+
 /// Hold the error body the caller is about to be sent, for the terminal
 /// failure row. Only a full-content export reads it.
 pub(crate) fn note_client_error(snap: &AisixSnapshot, err: &ProxyError) {
