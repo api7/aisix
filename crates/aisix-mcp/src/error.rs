@@ -46,7 +46,7 @@ pub enum McpError {
     },
 }
 
-/// Why a `tools/call` failed upstream, as the request's telemetry reports it.
+/// Why a `tools/call` failed, as the request's telemetry reports it.
 /// Use gateway-generated reasons and typed protocol codes. Tool output
 /// belongs to the captured result governed by guardrails and content mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,8 +65,8 @@ pub enum ToolCallFailure {
     Undecodable(String),
     /// The gateway-generated reason the upstream credential is unusable.
     CredentialUnavailable(String),
-    /// The caller's tool name did not resolve to a server on this endpoint.
-    InvalidRequest(&'static str),
+    /// The caller's tool name or arguments were invalid.
+    InvalidRequest(String),
     /// The caller's MCP access rules do not permit the tool.
     PermissionDenied,
     /// The server does not have the tool.
@@ -101,8 +101,8 @@ impl ToolCallFailure {
             Self::Timeout(reason)
             | Self::Transport(reason)
             | Self::Undecodable(reason)
-            | Self::CredentialUnavailable(reason) => reason.clone(),
-            Self::InvalidRequest(reason) => reason.to_string(),
+            | Self::CredentialUnavailable(reason)
+            | Self::InvalidRequest(reason) => reason.clone(),
             Self::PermissionDenied => "MCP tool access denied".to_string(),
             Self::ToolNotFound => "MCP tool not found".to_string(),
         }

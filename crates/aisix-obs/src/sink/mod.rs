@@ -18,10 +18,10 @@ mod manager;
 mod object_store;
 mod pipeline;
 mod record;
-mod redact;
 mod sls;
 mod truncate;
 
+pub use aisix_core::error_redaction::ErrorRedactor;
 pub use capabilities::{
     BatchUnit, ChannelKey, IdempotencyMarker, IdempotencyScheme, OrderingScope, SinkCapabilities,
 };
@@ -31,7 +31,6 @@ pub use object_store::{build_object_store_sink, ObjectStoreSink};
 pub use pipeline::{PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot};
 pub(crate) use record::is_mcp;
 pub use record::{CapturedContent, EventBatch, SinkContent, SinkRecord, SCHEMA_VERSION};
-pub use redact::ErrorRedactor;
 pub use sls::{resolve_sls_credential, AliyunSlsSink};
 pub use truncate::{
     omit_base64_media, omit_base64_media_in_json, omit_base64_media_in_json_lines,

@@ -181,8 +181,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(res.status).toBe(502);
     const body = await res.json();
     expect(body).toMatchObject({ jsonrpc: "2.0", id: 1 });
-    expect(body.error?.message).toMatch(/^failed to reach upstream A2A agent: error sending request/);
-    expect(body.error?.message).not.toContain("connection refused");
+    expect(body.error?.message).toBe("failed to connect to upstream A2A agent: connection refused");
 
     const row = await rowFor(res);
     expect(row.get("status_code")).toBe("502");
@@ -198,7 +197,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain('"state":"working"');
-    expect(body).toContain("upstream A2A request failed:");
+    expect(body).toContain("failed to read upstream A2A response");
 
     const row = await rowFor(res);
     expect(row.get("status_code")).toBe("502");

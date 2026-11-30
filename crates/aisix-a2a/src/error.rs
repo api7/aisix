@@ -12,7 +12,7 @@ pub enum A2aError {
     /// The upstream agent could not be reached — DNS/TCP/TLS failure, timeout,
     /// or a non-success HTTP status when fetching the agent card. Non-retryable
     /// without operator action.
-    #[error("failed to reach upstream A2A agent: {0}")]
+    #[error("{0}")]
     Connect(A2aErrorDetail),
 
     /// The upstream answered the JSON-RPC call with a non-success HTTP status.
@@ -21,55 +21,63 @@ pub enum A2aError {
 
     /// The upstream was reached but the response could not be used: a
     /// malformed or oversized body, or a read that failed.
-    #[error("upstream A2A request failed: {0}")]
+    #[error("{0}")]
     Request(A2aErrorDetail),
 }
 
-/// A client-facing error and its optional, gateway-generated diagnostic.
+/// A safe error message and an optional diagnostic for the gateway log.
 #[derive(Debug)]
 pub struct A2aErrorDetail {
-    client_message: String,
-    diagnostic: Option<String>,
+    message: String,
+    operator_detail: Option<String>,
 }
 
 impl A2aErrorDetail {
-    pub(crate) fn with_diagnostic(client_message: String, diagnostic: impl Into<String>) -> Self {
+    pub(crate) fn with_operator_detail(message: String, operator_detail: String) -> Self {
         Self {
-            client_message,
-            diagnostic: Some(diagnostic.into()),
+            message,
+            operator_detail: Some(operator_detail),
         }
     }
 }
 
 impl From<String> for A2aErrorDetail {
-    fn from(client_message: String) -> Self {
+    fn from(message: String) -> Self {
         Self {
-            client_message,
-            diagnostic: None,
+            message,
+            operator_detail: None,
         }
     }
 }
 
 impl From<&str> for A2aErrorDetail {
-    fn from(client_message: &str) -> Self {
-        client_message.to_string().into()
+    fn from(message: &str) -> Self {
+        message.to_string().into()
     }
 }
 
 impl std::fmt::Display for A2aErrorDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.client_message)
+        f.write_str(&self.message)
     }
 }
 
 impl A2aError {
     pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {
-        let detail = match self {
-            Self::Connect(detail) | Self::Request(detail) => Some(detail),
-            Self::UpstreamStatus(_) => None,
-        };
-        detail
-            .and_then(|d| d.diagnostic.as_deref())
-            .map_or_else(|| self.to_string().into(), std::borrow::Cow::Borrowed)
+        match self {
+            Self::Connect(detail) | Self::Request(detail) => detail.message.as_str().into(),
+            Self::UpstreamStatus(_) => self.to_string().into(),
+        }
+    }
+
+    pub fn operator_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Connect(detail) | Self::Request(detail) => detail
+                .operator_detail
+                .as_deref()
+                .unwrap_or(&detail.message)
+                .into(),
+            Self::UpstreamStatus(_) => self.to_string().into(),
+        }
     }
 }

@@ -270,7 +270,10 @@ impl OpenApiBridge {
         let server = self.server();
         let url = match build_url(&server.url, tool, &args) {
             Ok(url) => url,
-            Err(message) => return Ok(tool_error(message)),
+            Err(message) => {
+                crate::gateway::note_tool_failure(ToolCallFailure::InvalidRequest(message.clone()));
+                return Ok(tool_error(message));
+            }
         };
         let method = reqwest::Method::from_bytes(tool.method.to_uppercase().as_bytes())
             .map_err(|_| McpError::Request(format!("unsupported HTTP method {}", tool.method)))?;

@@ -4,6 +4,7 @@ import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  metricDelta,
   SeedClient,
   scrapeMetrics,
   slsLogsFor,
@@ -437,6 +438,28 @@ describe.each(["full", "metadata_only"] as const)(
       expect(answer.status).toBe(200);
       expect(answer.body.error).toMatchObject({ code: -32602, message });
       await expectTelemetry(answer, { errorClass, errorMessage }, false);
+    });
+
+    test.for([
+      [{}, "missing required path parameter 'id'"],
+      [{ id: [] }, "path parameter 'id' must be a string, number, or boolean"],
+    ] as const)("OpenAPI path argument %j is attributed to the gateway", async ([args, message], ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const before = await scrapeMetrics(app!.metricsUrl);
+      const answer = await callTool("erp__getitem", { ...args });
+      expect(answer.status).toBe(200);
+      expect(answer.body.error).toBeUndefined();
+      expect(answer.body.result?.isError).toBe(true);
+      expect(answer.body.result?.content?.[0]?.text).toBe(message);
+      await expectTelemetry(answer, {
+        errorClass: "invalid_request_error",
+        errorMessage: message,
+      }, false);
+      expect(metricDelta(before, await scrapeMetrics(app!.metricsUrl), "aisix_proxy_requests_total", {
+        provider: "mcp",
+        status: "200",
+        error_source: "aisix",
+      })).toBe(1);
     });
 
     test.for([

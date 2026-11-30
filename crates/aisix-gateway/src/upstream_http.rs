@@ -18,43 +18,10 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use aisix_core::error_redaction::redact_url_query;
+
 use crate::bridge::BridgeError;
 use crate::upstream_tls::TlsSettings;
-
-/// Suffixes marking a query parameter whose value is a credential and must
-/// be redacted out of logged URLs. Vertex/Gemini accept `?key=` and
-/// `?access_token=`, and an operator can put either directly in a
-/// ProviderKey `api_base`, so a URL echoed into a log line can carry live
-/// credentials.
-///
-/// Matched as a **suffix** of the parameter name after lowercasing and
-/// stripping `-`/`_`, which covers the vendor-prefixed and punctuation
-/// variants without enumerating them: `api-key` / `api_key` / `apiKey` all
-/// end in `key`; `client_secret` in `secret`; SigV4's `X-Amz-Signature`,
-/// `X-Amz-Security-Token`, and `X-Amz-Credential` in `signature`, `token`,
-/// and `credential`. Over-redacting an unrelated parameter costs a little
-/// diagnostic detail; under-redacting leaks a live key into a log store.
-const SENSITIVE_PARAM_SUFFIXES: &[&str] = &[
-    "key",
-    "token",
-    "secret",
-    "password",
-    "credential",
-    "sig",
-    "signature",
-];
-
-/// Whether a query parameter's value is credential material.
-fn is_sensitive_param(name: &str) -> bool {
-    let normalized: String = name
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    SENSITIVE_PARAM_SUFFIXES
-        .iter()
-        .any(|s| normalized.ends_with(s))
-}
 
 /// Cap on how many `source()` links are walked. Real reqwest/hyper chains
 /// are 3-5 deep; the bound just keeps a pathological cycle from running away.
@@ -213,14 +180,13 @@ pub(crate) fn apply_tls(
 /// The causes below it are what name the actual fault, e.g.
 /// `… : client error (Connect): tcp connect error: Connection refused (os error 111)`.
 pub fn transport_error_message(err: &reqwest::Error) -> String {
-    let mut msg = err.to_string();
+    let mut msg = error_with_causes(err);
     if let Some(url) = err.url() {
         let raw = url.as_str();
         if msg.contains(raw) {
             msg = msg.replace(raw, &redact_url(url));
         }
     }
-    append_source_chain(&mut msg, err);
     msg
 }
 
@@ -261,10 +227,10 @@ pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&
     None
 }
 
-/// Preserve the decode error sent to the client and carry any safe
-/// transport cause to the usage event.
+/// Classify a response read failure and carry its safe transport cause.
 pub fn upstream_body_read_error(err: &reqwest::Error) -> BridgeError {
     log_body_read_causes(err);
+    let decode_error = "error decoding response body".to_string();
     let reason = if err.is_timeout() {
         Some("timed out while receiving the response body")
     } else {
@@ -273,10 +239,10 @@ pub fn upstream_body_read_error(err: &reqwest::Error) -> BridgeError {
     match reason {
         Some(reason) => BridgeError::UpstreamBodyUnread {
             status: None,
-            decode_error: err.to_string(),
+            decode_error,
             reason: reason.to_string(),
         },
-        None => BridgeError::UpstreamDecode(err.to_string()),
+        None => BridgeError::UpstreamDecode(decode_error),
     }
 }
 
@@ -372,29 +338,8 @@ fn append_source_chain(msg: &mut String, err: &(dyn std::error::Error + 'static)
 /// Replace the values of credential-bearing query parameters with
 /// `REDACTED`, leaving everything else (host, path, `api-version`, …)
 /// intact for diagnosis.
-fn redact_url(url: &reqwest::Url) -> String {
-    if url.query().is_none() {
-        return url.as_str().to_string();
-    }
-    let mut out = url.clone();
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| {
-            if is_sensitive_param(&k) {
-                (k.into_owned(), "REDACTED".to_string())
-            } else {
-                (k.into_owned(), v.into_owned())
-            }
-        })
-        .collect();
-    {
-        let mut q = out.query_pairs_mut();
-        q.clear();
-        for (k, v) in &pairs {
-            q.append_pair(k, v);
-        }
-    }
-    out.to_string()
+pub fn redact_url(url: &reqwest::Url) -> String {
+    redact_url_query(url.as_str())
 }
 
 #[cfg(test)]
@@ -1226,7 +1171,7 @@ mod tests {
                     status: None,
                     decode_error,
                     ..
-                } if *decode_error == top_level
+                } if decode_error == "error decoding response body"
             ),
             "{err:?}"
         );
