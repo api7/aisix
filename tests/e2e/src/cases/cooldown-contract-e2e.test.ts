@@ -6,8 +6,11 @@ import {
   EtcdClient,
   SeedClient,
   spawnApp,
+  startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForSlsLog,
+  type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -516,6 +519,8 @@ describe("filter contract (H3) — all candidates unhealthy returns 503", () => 
   let etcdReachable = false;
   let downAUpstream: OpenAiUpstream | undefined;
   let downBUpstream: OpenAiUpstream | undefined;
+  let sls: MockSls | undefined;
+  const logstore = "unhealthy-routing";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -533,9 +538,26 @@ describe("filter contract (H3) — all candidates unhealthy returns 503", () => 
 
     // Admin listener off; `admin` reads only /status/models on the metrics
     // listener, and every resource is seeded to etcd via `seed`.
-    app = await spawnApp({ admin: false });
+    sls = await startMockSls();
+    app = await spawnApp({
+      admin: false,
+      extraEnv: {
+        SLS_CRED_H3_DIAG_AK_ID: "mock-id",
+        SLS_CRED_H3_DIAG_AK_SECRET: "mock-secret",
+      },
+    });
     admin = new AdminClient(app.adminUrl, app.adminKey, app.metricsUrl);
     seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "unhealthy-routing",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "routing",
+      logstore,
+      credential_ref: "h3_diag",
+      content_mode: "metadata_only",
+    });
 
     const aPk = await seed.createProviderKey({
       display_name: "h3-down-a-pk",
@@ -599,10 +621,11 @@ describe("filter contract (H3) — all candidates unhealthy returns 503", () => 
     await app?.exit();
     await downAUpstream?.close();
     await downBUpstream?.close();
+    await sls?.close();
   });
 
   test("when both candidates are background-unhealthy, the proxy fails fast with 503 + Retry-After", async (ctx) => {
-    if (!etcdReachable || !app || !admin || !downAUpstream || !downBUpstream) {
+    if (!etcdReachable || !app || !admin || !downAUpstream || !downBUpstream || !sls) {
       ctx.skip();
       return;
     }
@@ -635,14 +658,29 @@ describe("filter contract (H3) — all candidates unhealthy returns 503", () => 
 
     expect(resp.status).toBe(503);
     expect(resp.headers.get("retry-after")).toBeTruthy();
-    const body = (await resp.json()) as { error?: { type?: string } };
+    const body = (await resp.json()) as { error?: { type?: string; message?: string } };
     expect(body.error?.type).toBe("all_candidates_unavailable");
+    expect(body.error?.message).toBe("all routing candidates are unavailable");
 
     // Crucially: the proxy must NOT have sent a request to either
     // upstream during the fail-fast path. This is the whole point
     // of H3 — don't pile on known-bad targets.
     expect(downAUpstream.receivedRequests.length - aBaseline).toBe(0);
     expect(downBUpstream.receivedRequests.length - bBaseline).toBe(0);
+
+    const requestId = resp.headers.get("x-aisix-request-id");
+    expect(requestId).toBeTruthy();
+    const row = await waitForSlsLog(
+      sls,
+      logstore,
+      (entry) => entry.get("request_id") === requestId,
+      `usage for ${requestId}`,
+    );
+    expect(row.get("status_code")).toBe("503");
+    expect(row.get("error_class")).toBe("all_candidates_unavailable");
+    expect(row.get("error_message")).toContain(
+      "background health checks marked every candidate unhealthy (2 checked)",
+    );
   });
 });
 
