@@ -139,7 +139,7 @@ fn read_error(err: reqwest::Error) -> A2aError {
 fn decode_error(reason: &str, err: serde_json::Error) -> A2aError {
     A2aError::Request(A2aErrorDetail::with_diagnostic(
         format!("{reason}: {err}"),
-        reason,
+        format!("upstream A2A request failed: {reason}"),
     ))
 }
 
