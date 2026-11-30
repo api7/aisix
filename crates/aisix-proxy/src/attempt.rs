@@ -52,10 +52,12 @@ pub(crate) struct AttemptRecord {
     /// This attempt's status (mapped upstream status / timeout on
     /// failure, 200 on success).
     pub status: u16,
+    /// Whether this attempt supplied the terminal response. Its body can
+    /// still report an upstream failure, recorded by status and class.
     pub success: bool,
-    /// Bounded error class (`routing_error_class`); empty on success.
+    /// Bounded error class (`routing_error_class`) for a classified failure.
     pub error_class: String,
-    /// Short error message (length-capped); empty on success.
+    /// Short, length-capped error message for a classified failure.
     pub error_message: String,
     /// This attempt's own wall-clock duration in ms.
     pub latency_ms: u32,
@@ -149,7 +151,7 @@ impl RoutingTelemetry {
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
-                rec.success,
+                rec.success && rec.error_class.is_empty(),
                 &self.requested_model,
                 &rec.target_model,
             );

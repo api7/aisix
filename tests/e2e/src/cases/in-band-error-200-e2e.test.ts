@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  metricDelta,
   ProxyClient,
+  scrapeMetrics,
   SeedClient,
   slsLogsFor,
   spawnApp,
@@ -37,6 +39,7 @@ const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("he
 const CREDENTIAL_REF = "mock";
 const SLS_PROJECT = "in-band-200-proj";
 const LOGSTORE = "in-band-200-store";
+const RESPONSES_GROUP = "ib-responses-group";
 
 const PROVIDER_MESSAGE = "Upstream error from Phala: the provider is unavailable";
 const PROVIDER_ERROR = {
@@ -138,6 +141,10 @@ const MODELS: Record<string, Seeded> = {
     kind: "responses-native",
   },
   "ib-responses-native-bare-ns": {
+    upstream: { nonStreamBody: { error: PROVIDER_ERROR } },
+    kind: "responses-native",
+  },
+  "ib-responses-group-first": {
     upstream: { nonStreamBody: { error: PROVIDER_ERROR } },
     kind: "responses-native",
   },
@@ -325,11 +332,22 @@ describe("an upstream 200 that reports a failure in its body", () => {
         });
       }
     }
+    await seed.createModel({
+      display_name: RESPONSES_GROUP,
+      routing: {
+        strategy: "failover",
+        targets: [
+          { model: "ib-responses-group-first" },
+          { model: "ib-responses-native-failed-ns" },
+        ],
+        max_fallbacks: 1,
+      },
+    });
     // Seeded last: the key authenticating implies the whole seed set is in
     // the snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: Object.keys(MODELS),
+      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP],
       allowed_routes: ["*"],
     });
     const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -511,6 +529,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
       const model = "ib-responses-native-failed-ns";
       const path = route === "native" ? "/v1/responses" : `${ROUTE_RESPONSES_FAILED_PREFIX}/v1/responses`;
+      const before = await scrapeMetrics(app.metricsUrl);
       const res = await post(path, { model, input: "hi" });
       expect(res.status).toBe(200);
       expect(JSON.parse(res.text)).toEqual({
@@ -530,6 +549,11 @@ describe("an upstream 200 that reports a failure in its body", () => {
       expect(line).toContain(`status_code=${row.get("status_code")}`);
       expect(line).toContain(`error_class="${row.get("error_class")}"`);
       expect(line).toContain(`error=${JSON.stringify(row.get("error_message"))}`);
+      if (route === "native") {
+        const after = await scrapeMetrics(app.metricsUrl);
+        expect(metricDelta(before, after, "aisix_deployment_failure_responses_total", { model })).toBe(1);
+        expect(metricDelta(before, after, "aisix_deployment_success_responses_total", { model })).toBe(0);
+      }
     });
 
     test(`responses (${route}): a completed response with a null error is a success`, async (ctx) => {
@@ -541,6 +565,34 @@ describe("an upstream 200 that reports a failure in its body", () => {
       expectClean(await usageRow(res.requestId));
     });
   }
+
+  test("responses: a failed response object from a fallback counts as one failed deployment attempt", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    const res = await post("/v1/responses", { model: RESPONSES_GROUP, input: "hi" });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.text)).toMatchObject({ status: "failed", error: FAILED_RESPONSE.error });
+    const row = await waitForSlsLog(
+      sls,
+      LOGSTORE,
+      (row) => row.get("request_id") === res.requestId && row.get("is_final_attempt") === "true",
+      "the fallback's terminal usage row",
+    );
+    expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+    expect(row.get("attempt_kind")).toBe("fallback");
+    expect(row.get("total_tokens")).toBe("9");
+    expect(slsLogsFor(sls, LOGSTORE).filter(
+      (row) => row.get("request_id") === res.requestId && row.get("attempt_kind") === "fallback",
+    )).toHaveLength(1);
+
+    const after = await scrapeMetrics(app.metricsUrl);
+    const target = { model: "ib-responses-native-failed-ns" };
+    const fallback = { model: RESPONSES_GROUP, fallback_model: target.model };
+    expect(metricDelta(before, after, "aisix_deployment_requests_total", target)).toBe(1);
+    expect(metricDelta(before, after, "aisix_deployment_failure_responses_total", target)).toBe(1);
+    expect(metricDelta(before, after, "aisix_routing_failed_fallbacks_total", fallback)).toBe(1);
+    expect(metricDelta(before, after, "aisix_routing_successful_fallbacks_total", fallback)).toBe(0);
+  });
 
   for (const endpoint of ["transcriptions", "translations"]) {
     test(`audio ${endpoint}: a held stream records the same failure and usage as the live relay`, async (ctx) => {
