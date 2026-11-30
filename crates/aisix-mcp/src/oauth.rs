@@ -17,12 +17,13 @@ use std::time::Duration;
 use aisix_core::McpTokenEndpointAuthMethod;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
 use crate::bridge::{OAuthClientConfig, DEFAULT_UPSTREAM_TIMEOUT};
-use crate::error::McpError;
+use crate::error::{McpError, ToolCallFailure};
 use crate::token_cache::{token_lifetime, TokenCache};
 
 /// Process-global token cache. Concurrent misses for the same key may fetch
@@ -76,6 +77,17 @@ fn cache_key(cfg: &OAuthClientConfig) -> String {
     )
 }
 
+const TOKEN_REQUEST_TIMEOUT: &str = "upstream OAuth token request timed out";
+
+pub(crate) async fn token(
+    cfg: &OAuthClientConfig,
+    deadline: tokio::time::Instant,
+) -> Result<String, McpError> {
+    tokio::time::timeout_at(deadline, get_or_fetch(cfg))
+        .await
+        .map_err(|_| McpError::credential_failure(TOKEN_REQUEST_TIMEOUT))?
+}
+
 /// Return the cached access token for `cfg`, minting a fresh one at the token
 /// endpoint on a miss or when the cached token is within
 /// [`crate::token_cache::EXPIRY_SKEW`] of expiry.
@@ -83,13 +95,20 @@ fn cache_key(cfg: &OAuthClientConfig) -> String {
 /// A config missing `client_id`, the client secret, or `token_url` fails here
 /// with a clean error (no panic): the mis-configured server simply becomes
 /// unavailable, like any upstream that cannot be reached.
-pub(crate) async fn get_or_fetch(cfg: &OAuthClientConfig) -> Result<String, McpError> {
-    if cfg.token_url.is_empty() || cfg.client_id.is_empty() || cfg.client_secret.is_empty() {
-        return Err(McpError::Connect(
-            "oauth2 upstream auth requires client_id, secret (the OAuth client secret), \
-             and token_url"
-                .to_string(),
-        ));
+async fn get_or_fetch(cfg: &OAuthClientConfig) -> Result<String, McpError> {
+    let missing: Vec<_> = [
+        ("client_id", &cfg.client_id),
+        ("secret", &cfg.client_secret),
+        ("token_url", &cfg.token_url),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.is_empty().then_some(name))
+    .collect();
+    if !missing.is_empty() {
+        return Err(McpError::credential_failure(format!(
+            "oauth2 upstream auth is missing {}",
+            missing.join(", ")
+        )));
     }
 
     let key = cache_key(cfg);
@@ -114,9 +133,30 @@ pub(crate) fn invalidate(cfg: &OAuthClientConfig) {
 /// always presents the token as `Bearer`.
 #[derive(Deserialize)]
 struct TokenResponse {
-    access_token: String,
+    access_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+/// Read a credential response outside upstream body capture.
+pub(crate) async fn read_token_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+    endpoint: &'static str,
+) -> Result<T, String> {
+    // reqwest tags both a failed body read and invalid JSON as decode errors.
+    let bytes = response.bytes().await.map_err(|error| {
+        let reason = if error.is_timeout() {
+            format!("reading the response from the {endpoint} timed out")
+        } else if let Some(cause) = aisix_gateway::upstream_http::transport_diagnostic(&error) {
+            format!("could not read the response from the {endpoint}: {cause}")
+        } else {
+            format!("could not read the response from the {endpoint}")
+        };
+        aisix_gateway::log_body_read_causes(&error.without_url());
+        reason
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{endpoint} returned a malformed token response"))
 }
 
 /// POST the client-credentials grant to the token endpoint and return the
@@ -156,33 +196,42 @@ async fn fetch_token(cfg: &OAuthClientConfig) -> Result<(String, Duration), McpE
     }
 
     let response = request.form(&form).send().await.map_err(|e| {
-        // reqwest transport errors describe the connection (and may name
-        // the non-secret token_url), never the form body.
-        McpError::Connect(format!(
-            "upstream OAuth token request failed: {}",
-            aisix_gateway::transport_error_message(&e)
-        ))
+        let reason = if e.is_timeout() {
+            TOKEN_REQUEST_TIMEOUT
+        } else if e.is_connect() {
+            "upstream OAuth token endpoint connection failed"
+        } else if e.is_builder() {
+            "upstream OAuth token request could not be built"
+        } else {
+            "upstream OAuth token request failed"
+        };
+        let diagnostic = aisix_gateway::upstream_http::transport_diagnostic(&e)
+            .map_or_else(|| reason.to_string(), |cause| format!("{reason}: {cause}"));
+        McpError::Upstream {
+            failure: ToolCallFailure::CredentialUnavailable(diagnostic),
+            detail: format!("{reason}: {}", aisix_gateway::transport_error_message(&e)),
+        }
     })?;
 
     let status = response.status();
     if !status.is_success() {
-        return Err(McpError::Connect(format!(
+        return Err(McpError::credential_failure(format!(
             "upstream OAuth token endpoint returned HTTP {status}"
         )));
     }
 
-    let token: TokenResponse = response.json().await.map_err(|e| {
-        aisix_gateway::log_body_read_causes(&e);
-        McpError::Connect(
-            "upstream OAuth token endpoint returned a malformed token response".to_string(),
-        )
+    let token: TokenResponse = read_token_response(response, "upstream OAuth token endpoint")
+        .await
+        .map_err(McpError::credential_failure)?;
+    let access_token = token.access_token.ok_or_else(|| {
+        McpError::credential_failure("upstream OAuth token endpoint returned no access_token")
     })?;
-    if token.access_token.is_empty() {
-        return Err(McpError::Connect(
-            "upstream OAuth token endpoint returned an empty access_token".to_string(),
+    if access_token.is_empty() {
+        return Err(McpError::credential_failure(
+            "upstream OAuth token endpoint returned an empty access_token",
         ));
     }
-    Ok((token.access_token, token_lifetime(token.expires_in)))
+    Ok((access_token, token_lifetime(token.expires_in)))
 }
 
 #[cfg(test)]
@@ -505,7 +554,23 @@ mod tests {
         let err = get_or_fetch(&config(endpoint.url()))
             .await
             .expect_err("missing access_token must fail");
-        assert!(err.to_string().contains("malformed"), "got: {err}");
+        assert_eq!(
+            err.tool_call_failure().unwrap().error_message(),
+            "upstream OAuth token endpoint returned no access_token"
+        );
+
+        let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Static {
+            status: axum::http::StatusCode::OK,
+            body: r#"{"access_token":""}"#,
+        })
+        .await;
+        let err = get_or_fetch(&config(endpoint.url()))
+            .await
+            .expect_err("empty access_token must fail");
+        assert_eq!(
+            err.tool_call_failure().unwrap().error_message(),
+            "upstream OAuth token endpoint returned an empty access_token"
+        );
     }
 
     #[tokio::test]

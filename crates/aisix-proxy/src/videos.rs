@@ -1197,7 +1197,12 @@ fn note_deployment(
 /// make the same call for their own paid generation POSTs. GETs (poll /
 /// content URL) retry everything.
 fn retry_permit(method: &reqwest::Method, e: &aisix_gateway::BridgeError) -> bool {
-    method == reqwest::Method::GET || !matches!(e, aisix_gateway::BridgeError::UpstreamDecode(_))
+    method == reqwest::Method::GET
+        || !matches!(
+            e,
+            aisix_gateway::BridgeError::UpstreamDecode(_)
+                | aisix_gateway::BridgeError::UpstreamBodyUnread { .. }
+        )
 }
 
 /// One provider HTTP round-trip: Bearer auth (all three vendors),
@@ -2412,6 +2417,17 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // ───────────────────────── pure-function tests ─────────────────────────
+
+    #[test]
+    fn response_body_read_failure_allows_a_poll_retry_but_not_a_resubmission() {
+        let error = aisix_gateway::BridgeError::UpstreamBodyUnread {
+            status: None,
+            decode_error: "error decoding response body".into(),
+            reason: "connection closed before the response finished".into(),
+        };
+        assert!(retry_permit(&reqwest::Method::GET, &error));
+        assert!(!retry_permit(&reqwest::Method::POST, &error));
+    }
 
     #[test]
     fn task_status_mapping_table() {

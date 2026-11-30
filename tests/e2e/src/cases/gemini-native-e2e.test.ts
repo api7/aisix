@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  EtcdClient, ProxyClient, SeedClient, spawnApp, startOpenAiUpstream,
-  waitConfigPropagation, type OpenAiUpstream, type SpawnedApp,
+  EtcdClient, ProxyClient, SeedClient, slsLogsFor, spawnApp, startMockSls, startOpenAiUpstream,
+  waitConfigPropagation, waitForSlsLog, type MockSls, type OpenAiUpstream, type SpawnedApp,
 } from "../harness/index.js";
 
 const CALLER = "native-gemini-caller";
+const LOGSTORE = "gemini-usage";
+const FULL_LOGSTORE = "gemini-usage-full";
 const UPSTREAM_KEY = "native-gemini-provider-key";
 const CLIENT_CREDENTIALS = {
   "x-aisix-api-key": CALLER,
@@ -68,14 +70,41 @@ const GOOGLE_ERROR = {
 
 describe("native Gemini generation", () => {
   let app: SpawnedApp | undefined;
+  let sls: MockSls | undefined;
+  let callerId: string;
+  let nativeModelId: string;
   let releaseFirstEvent: () => void;
   const upstreams: Record<string, OpenAiUpstream> = {};
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
-    app = await spawnApp({ exposeDebugHeaders: true });
+    sls = await startMockSls();
+    app = await spawnApp({
+      exposeDebugHeaders: true,
+      extraEnv: { SLS_CRED_GEMINI_AK_ID: "mock-akid", SLS_CRED_GEMINI_AK_SECRET: "mock-secret" },
+    });
     const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "gemini-usage",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "gemini-e2e",
+      logstore: LOGSTORE,
+      credential_ref: "gemini",
+      content_mode: "metadata_only",
+    });
+    await seed.createObservabilityExporter({
+      name: "gemini-usage-full",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "gemini-e2e",
+      logstore: FULL_LOGSTORE,
+      credential_ref: "gemini",
+      content_mode: "full",
+    });
     upstreams.tools = await startOpenAiUpstream({
       scriptedResponses: [{ nonStreamBody: ANSWER }, { nonStreamBody: FINAL }],
     });
@@ -135,6 +164,7 @@ describe("native Gemini generation", () => {
         display_name: alias, provider: "openai", provider_key_id: pk.id,
         model_name: "gemini-upstream",
       });
+      if (alias === "nativeonly") nativeModelId = model.id;
       if (alias === "mask" || alias === "maskstream") {
         await seed.attachGuardrailToModel(guard.id, model.id);
       }
@@ -155,10 +185,11 @@ describe("native Gemini generation", () => {
       display_name: "ensemble",
       ensemble: { panel: [{ model: "anthropic" }, { model: "undeclared" }], judge: { model: "legacy" } },
     });
-    await seed.createApiKey({
+    const caller = await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
       allowed_models: [...Object.keys(upstreams), "mixed-chat", "mixed-cache", "ensemble"],
     });
+    callerId = caller.id;
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
@@ -167,6 +198,7 @@ describe("native Gemini generation", () => {
     releaseFirstEvent?.();
     await app?.exit();
     await Promise.all(Object.values(upstreams).map((u) => u.close()));
+    await sls?.close();
   });
 
   function call(alias: string, method: string, body: unknown, signal?: AbortSignal) {
@@ -241,6 +273,78 @@ describe("native Gemini generation", () => {
       error: { status: "INVALID_ARGUMENT", message: expect.stringContaining("alt=sse") },
     });
     expect(upstreams.stream.receivedRequests).toHaveLength(before);
+  });
+
+  for (const [name, model, action, body, reason] of [
+    ["stream query", "native%6fnly", "streamGenerateContent?alt=json", ASK, "streamGenerateContent requires alt=sse"],
+    ["model encoding", "%FF", "generateContent", ASK, "invalid UTF-8 model name"],
+    ["generate translation", "nativeonly", "generateContent", { ...ASK, generationConfig: [] }, "expected generationConfig object"],
+    ["stream translation", "nativeonly", "streamGenerateContent?alt=sse", { ...ASK, generationConfig: [] }, "expected generationConfig object"],
+  ] as const) {
+    test(`Gemini pre-dispatch ${name} rejection files an attributable zero-token usage event`, async (ctx) => {
+      if (!app || !sls) return ctx.skip();
+      const before = upstreams.nativeonly.receivedRequests.length;
+      const res = await call(model, action, body);
+      expect(res.status).toBe(400);
+      const failure = await res.json();
+      expect(failure).toMatchObject({
+        error: { code: 400, status: "INVALID_ARGUMENT", message: expect.stringContaining(reason) },
+      });
+      expect(upstreams.nativeonly.receivedRequests).toHaveLength(before);
+
+      const requestId = res.headers.get("x-aisix-request-id");
+      expect(requestId).toBeTruthy();
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("request_id") === requestId, name);
+      expect(row.get("api_key_id")).toBe(callerId);
+      expect(row.get("inbound_protocol")).toBe("gemini");
+      expect(row.get("operation")).toBe("chat");
+      expect(row.get("status_code")).toBe("400");
+      expect(row.get("error_class")).toBe("invalid_request_error");
+      expect(row.get("error_message")).toContain(reason);
+      expect(row.get("prompt_tokens")).toBe("0");
+      expect(row.get("completion_tokens")).toBe("0");
+      expect(row.get("provider_key_id")).toBeUndefined();
+      expect(row.get("prompt")).toBeUndefined();
+      const full = await waitForSlsLog(sls, FULL_LOGSTORE, (l) => l.get("request_id") === requestId, name);
+      expect(JSON.parse(full.get("prompt") ?? "null")).toEqual(body);
+      expect(JSON.parse(full.get("response") ?? "null")).toEqual(failure);
+      if (name === "model encoding") {
+        expect(row.get("requested_model")).toBeUndefined();
+        expect(row.get("model_id")).toBeUndefined();
+      } else {
+        expect(row.get("requested_model")).toBe("nativeonly");
+        expect(row.get("model_id")).toBe(nativeModelId);
+      }
+    });
+  }
+
+  test("Gemini parser and authentication rejections stay outside usage, and a valid SSE request records usage", async (ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const path = `${app.proxyUrl}/v1beta/models/nativeonly:generateContent`;
+    const ids = new Set<string | null>();
+    for (const [status, headers, body] of [
+      [400, CLIENT_CREDENTIALS, "{"],
+      [401, {}, JSON.stringify({ ...ASK, generationConfig: [] })],
+    ] as const) {
+      const res = await fetch(path, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
+      });
+      expect(res.status).toBe(status);
+      await res.text();
+      const id = res.headers.get("x-aisix-request-id");
+      expect(id).toBeTruthy();
+      ids.add(id);
+    }
+    const good = await call("maskstream", "streamGenerateContent?alt=sse", ASK);
+    expect(good.status).toBe(200);
+    expect(good.headers.get("content-type")).toContain("text/event-stream");
+    expect(await good.text()).toContain("candidates");
+    const goodId = good.headers.get("x-aisix-request-id");
+    expect(goodId).toBeTruthy();
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("request_id") === goodId, "valid Gemini stream");
+    expect(row.get("status_code")).toBe("200");
+    expect(row.get("prompt_tokens")).toBe("12");
+    expect(slsLogsFor(sls, LOGSTORE).filter((l) => ids.has(l.get("request_id") ?? null))).toHaveLength(0);
   });
 
   test.for(["legacy", "undeclared"])("a %s key uses chat without a native declaration", async (alias, ctx) => {

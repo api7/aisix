@@ -596,6 +596,55 @@ pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -
     }
 }
 
+/// A route can already know its rejection before it needs the request body.
+/// Under full export, keep the available prefix without letting the read or
+/// its result change that rejection.
+pub(crate) async fn note_rejected_request_body(
+    snap: &AisixSnapshot,
+    body: axum::body::Body,
+    request_body_limit: usize,
+) {
+    let Some(cap) = content_cap(snap).map(|cap| cap as usize) else {
+        return;
+    };
+    if let Some(captured) = capture_rejected_request_body(body, cap, request_body_limit).await {
+        crate::attribution::note_failure_request(captured);
+    }
+}
+
+async fn capture_rejected_request_body(
+    mut body: axum::body::Body,
+    export_cap: usize,
+    request_body_limit: usize,
+) -> Option<aisix_obs::CapturedContent> {
+    use http_body_util::BodyExt;
+
+    let cap = export_cap.min(crate::error::body_read_cap(request_body_limit));
+    let mut prefix = Vec::new();
+    let complete = tokio::time::timeout(crate::REJECTED_BODY_READ_TIMEOUT, async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return false };
+            if let Ok(data) = frame.into_data() {
+                let available = cap - prefix.len();
+                prefix.extend_from_slice(&data[..data.len().min(available)]);
+                if data.len() > available {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut captured = aisix_obs::CapturedContent::new(&String::from_utf8_lossy(&prefix), "", cap);
+    captured.prompt_truncated |= !complete;
+    captured.truncated = captured.prompt_truncated;
+    Some(captured)
+}
+
 /// Hold the error body the caller is about to be sent, for the terminal
 /// failure row. Only a full-content export reads it.
 pub(crate) fn note_client_error(snap: &AisixSnapshot, err: &ProxyError) {
@@ -1596,6 +1645,66 @@ fn internal_call_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{Body, Bytes};
+
+    #[tokio::test]
+    async fn rejected_request_capture_stops_at_the_smaller_cap() {
+        for (export_cap, body_limit) in [(4, 8), (8, 4)] {
+            let frames = [
+                Ok::<_, std::io::Error>(Bytes::from_static(b"abc")),
+                Ok(Bytes::from_static(b"def")),
+            ];
+            let body = Body::from_stream(futures::stream::iter(frames));
+            let captured = capture_rejected_request_body(body, export_cap, body_limit)
+                .await
+                .unwrap();
+            assert_eq!(captured.prompt, "abcd");
+            assert!(captured.prompt_truncated);
+            assert!(captured.truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_request_capture_distinguishes_end_from_a_read_failure() {
+        let complete = capture_rejected_request_body(Body::from("abcd"), 4, 8)
+            .await
+            .unwrap();
+        assert_eq!(complete.prompt, "abcd");
+        assert!(!complete.prompt_truncated);
+        assert!(!complete.truncated);
+
+        let frames = [
+            Ok(Bytes::from_static(b"ab")),
+            Err(std::io::Error::other("request body interrupted")),
+        ];
+        let body = Body::from_stream(futures::stream::iter(frames));
+        let partial = capture_rejected_request_body(body, 4, 8).await.unwrap();
+        assert_eq!(partial.prompt, "ab");
+        assert!(partial.prompt_truncated);
+        assert!(partial.truncated);
+        assert!(capture_rejected_request_body(Body::empty(), 4, 8)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_request_capture_keeps_a_prefix_when_the_body_stalls() {
+        use futures::StreamExt;
+
+        let frames = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"ab"))])
+            .chain(futures::stream::pending());
+        let body = Body::from_stream(frames);
+        let captured = tokio::time::timeout(
+            crate::REJECTED_BODY_READ_TIMEOUT + std::time::Duration::from_secs(1),
+            capture_rejected_request_body(body, 4, 8),
+        )
+        .await
+        .expect("capture ends within its read deadline")
+        .expect("capture keeps the bytes it has read");
+        assert_eq!(captured.prompt, "ab");
+        assert!(captured.prompt_truncated);
+        assert!(captured.truncated);
+    }
 
     /// Routes name their failures, so no request drives this fallback. It is
     /// the chokepoint's own guarantee for one that forgets, read at the sink

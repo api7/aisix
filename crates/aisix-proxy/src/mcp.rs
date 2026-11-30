@@ -936,7 +936,7 @@ async fn dispatch(
     // it per session; the slot itself is shared, so this handle sees what the
     // handler writes.
     let tools_list_counts = gateway.tools_list_counts();
-    let tool_call_failure = gateway.tool_call_failure();
+    let tool_call = gateway.tool_call_telemetry();
     // The deployment's body cap replaces rmcp's own 4 MiB default inside
     // the service; the proxy-level read above already enforced the same
     // limit, so the two layers can never disagree.
@@ -954,6 +954,7 @@ async fn dispatch(
     };
     crate::attribution::note_upstream_wait_end(true);
     let latency = started.elapsed();
+    let dispatched = tool_call.dispatched();
 
     if let (Some(_), Some(failure)) = (scope, token_exchange_failure.get().cloned()) {
         let response =
@@ -972,16 +973,13 @@ async fn dispatch(
                 response.status().as_u16(),
                 latency,
                 Some(&error),
-                None,
+                tool_call.failure(),
                 monitor_hits,
                 redaction_counts,
                 guardrail_chain.as_ref(),
                 None,
                 trace,
-                // An exchange runs before the upstream is contacted, except
-                // the re-exchange after the upstream rejected a token.
-                /* dispatched */
-                failure.reached_upstream,
+                dispatched,
             );
         }
         return response;
@@ -1004,13 +1002,13 @@ async fn dispatch(
                     failure: failure.failure,
                     server: server.to_owned(),
                 }),
-                None,
+                tool_call.failure(),
                 monitor_hits,
                 redaction_counts,
                 guardrail_chain.as_ref(),
                 None,
                 trace,
-                /* dispatched */ failure.reached_upstream,
+                dispatched,
             );
         }
         return response;
@@ -1055,8 +1053,6 @@ async fn dispatch(
             Ok(bytes) => bytes,
             Err(_) => {
                 crate::attribution::note_error_source(aisix_obs::ErrorSource::Upstream);
-                // The tool call reached the upstream: record it like every
-                // other exit, with the status the caller receives.
                 if is_tool_call {
                     crate::usage_attr::note_client_error_body(&snapshot, || {
                         "invalid upstream response".to_string()
@@ -1082,7 +1078,7 @@ async fn dispatch(
                         guardrail_chain.as_ref(),
                         None,
                         trace,
-                        /* dispatched */ true,
+                        dispatched,
                     );
                 }
                 return (StatusCode::BAD_GATEWAY, "invalid upstream response").into_response();
@@ -1124,7 +1120,7 @@ async fn dispatch(
                         guardrail_chain.as_ref(),
                         None,
                         trace,
-                        /* dispatched */ true,
+                        dispatched,
                     );
                     return jsonrpc_guardrail_block(
                         rpc_id,
@@ -1167,13 +1163,13 @@ async fn dispatch(
             response.status().as_u16(),
             latency,
             transport_refusal.as_ref(),
-            tool_call_failure.get().copied(),
+            tool_call.failure(),
             monitor_hits,
             redaction_counts,
             guardrail_chain.as_ref(),
             capture.as_ref(),
             trace,
-            /* dispatched */ true,
+            dispatched,
         );
         return response;
     }
@@ -1792,9 +1788,8 @@ fn emit_tool_call_usage(
     // like every other surface names it.
     refusal: Option<&crate::error::ProxyError>,
     // Why the upstream failed a call the caller still got an answer for.
-    // Fixed text only (`ToolCallFailure`), so the row says nothing the output
-    // guardrails or the exporter's content mode would have kept back.
-    tool_failure: Option<aisix_mcp::ToolCallFailure>,
+    // The gateway-generated cause is safe at every content mode.
+    tool_failure: Option<&aisix_mcp::ToolCallFailure>,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
     // Per-detector mask counts from the write-back passes (names only,
     // never values — #932 no-leak).
@@ -1815,6 +1810,18 @@ fn emit_tool_call_usage(
     // upstream contact and must not export an upstream CLIENT span.
     dispatched: bool,
 ) {
+    let error_message = match (refusal, tool_failure) {
+        (
+            Some(
+                crate::error::ProxyError::McpTokenExchange(_)
+                | crate::error::ProxyError::McpUserOAuth { .. },
+            ),
+            Some(failure @ aisix_mcp::ToolCallFailure::CredentialUnavailable(_)),
+        )
+        | (None, Some(failure)) => crate::attempt::sanitize_error_message(&failure.error_message()),
+        (Some(refusal), _) => crate::attempt::gateway_error_message(refusal),
+        (None, None) => String::new(),
+    };
     let mut event = UsageEvent {
         request_id: request_id.to_string(),
         occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
@@ -1835,10 +1842,7 @@ fn emit_tool_call_usage(
             .or(tool_failure.map(aisix_mcp::ToolCallFailure::error_class))
             .unwrap_or_default()
             .to_string(),
-        error_message: refusal
-            .map(crate::attempt::gateway_error_message)
-            .or(tool_failure.map(aisix_mcp::ToolCallFailure::error_message))
-            .unwrap_or_default(),
+        error_message,
         guardrail_monitor_hits,
         applied_guardrails: guardrail_chain
             .map(|c| c.applied().to_vec())

@@ -16,10 +16,13 @@ import {
   signInMcpClient as signIn,
   spawnApp,
   startMockIdp,
+  startMockSls,
   startPrefixStrippingProxy,
   waitConfigPropagation,
+  waitForSlsLog,
   whoami,
   type MockIdp,
+  type MockSls,
   type OAuthMcpUpstreamOptions,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -79,8 +82,9 @@ interface Stack {
 
 async function startStack(
   baseFor?: (proxyUrl: string) => Promise<string>,
+  extraEnv?: Record<string, string>,
 ): Promise<Stack> {
-  const app = await spawnApp();
+  const app = await spawnApp({ extraEnv });
   const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
   const base = baseFor === undefined ? app.proxyUrl : await baseFor(app.proxyUrl);
   return { app, seed, base };
@@ -120,6 +124,8 @@ const addKey = (stack: Stack, plaintext: string, extra: Record<string, unknown> 
 
 describe("per-user OAuth to an upstream MCP server", () => {
   let stack: Stack;
+  let sls: MockSls | undefined;
+  const logstore = "oauth-refresh";
   let etcdReachable = false;
   const upstreams: OAuthMcpUpstream[] = [];
   const upstream = async (options: OAuthMcpUpstreamOptions = {}) => {
@@ -161,7 +167,21 @@ describe("per-user OAuth to an upstream MCP server", () => {
   beforeAll(async () => {
     etcdReachable = await new EtcdClient().ping();
     if (!etcdReachable) return;
-    stack = await startStack();
+    sls = await startMockSls();
+    stack = await startStack(undefined, {
+      SLS_CRED_OAUTH_AK_ID: "mock-ak",
+      SLS_CRED_OAUTH_AK_SECRET: "mock-secret",
+    });
+    await stack.seed.createObservabilityExporter({
+      name: "oauth-refresh-sls",
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "oauth-refresh",
+      logstore,
+      credential_ref: "oauth",
+      content_mode: "metadata_only",
+      enabled: true,
+    });
     main = await upstream();
     shortLived = await upstream({ expiresIn: 30 });
     flaky = await upstream();
@@ -230,6 +250,7 @@ describe("per-user OAuth to an upstream MCP server", () => {
 
   afterAll(async () => {
     await stack?.app.exit();
+    await sls?.close();
     await Promise.all(upstreams.map((u) => u.close()));
   });
 
@@ -429,6 +450,17 @@ describe("per-user OAuth to an upstream MCP server", () => {
     expect(res.status).toBe(503);
     expect(res.headers.get("www-authenticate")).toBeNull();
     expect(await errorCode(res)).toBe("mcp_oauth_unavailable");
+    const requestId = res.headers.get("x-aisix-request-id");
+    const row = await waitForSlsLog(
+      sls!, logstore, (l) => l.get("request_id") === requestId, "failed OAuth refresh",
+    );
+    expect(row.get("error_class")).toBe("api_error");
+    expect(row.get("error_message")).toBe(
+      "upstream OAuth token refresh failed: token endpoint returned HTTP 503 Service Unavailable",
+    );
+    const refresh = flaky.refreshGrants().at(-1)!.refresh_token;
+    expect(refresh).toBeTruthy();
+    expect(JSON.stringify(Object.fromEntries(row))).not.toContain(refresh);
 
     flaky.refreshAnswer = "ok";
     const recovered = await connect(url("flaky"), key(ALICE));

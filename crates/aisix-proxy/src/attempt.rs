@@ -52,10 +52,12 @@ pub(crate) struct AttemptRecord {
     /// This attempt's status (mapped upstream status / timeout on
     /// failure, 200 on success).
     pub status: u16,
+    /// Whether this attempt supplied the terminal response. Its body can
+    /// still report an upstream failure, recorded by status and class.
     pub success: bool,
-    /// Bounded error class (`routing_error_class`); empty on success.
+    /// Bounded error class (`routing_error_class`) for a classified failure.
     pub error_class: String,
-    /// Short error message (length-capped); empty on success.
+    /// Short, length-capped error message for a classified failure.
     pub error_message: String,
     /// This attempt's own wall-clock duration in ms.
     pub latency_ms: u32,
@@ -149,7 +151,7 @@ impl RoutingTelemetry {
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
-                rec.success,
+                rec.success && rec.error_class.is_empty(),
                 &self.requested_model,
                 &rec.target_model,
             );
@@ -471,10 +473,18 @@ pub(crate) fn stream_status(reached_end: bool, failure: Option<&StreamFailure>) 
     }
 }
 
-/// Failure class + reason for the access log's `error_class` / `error`
-/// fields: every variant contributes its `Display`.
+/// Failure class and reason for the access log and usage event.
 pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
-    (error_class(err), sanitize_error_message(&err.to_string()))
+    let message = match err {
+        ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates,
+            ..
+        } => format!(
+            "{err}: background health checks marked every candidate unhealthy ({unhealthy_candidates} checked)"
+        ),
+        _ => err.to_string(),
+    };
+    (error_class(err), sanitize_error_message(&message))
 }
 
 /// Bounded error class + short message for a per-attempt record, derived

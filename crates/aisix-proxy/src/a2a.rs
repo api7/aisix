@@ -65,6 +65,8 @@ const A2A_MODEL_LABEL: &str = "a2a";
 /// so the emit records the task the call ended on rather than the one it
 /// started with.
 struct A2aCall {
+    /// The enabled agent resolved when this request began.
+    metric_agent: Option<String>,
     /// The wire method exactly as the caller wrote it — unbounded, kept for
     /// forensics.
     method: String,
@@ -91,6 +93,36 @@ struct A2aCall {
     request_started: Instant,
     /// The normalised inbound client, for the by-client token series.
     client_type: String,
+}
+
+impl A2aCall {
+    fn received(
+        snapshot: &aisix_core::AisixSnapshot,
+        headers: &HeaderMap,
+        started: Instant,
+        agent: Option<&str>,
+    ) -> Self {
+        let request_headers = crate::client_ip::capture_request_headers(headers, snapshot);
+        crate::attribution::note_request_headers(&request_headers);
+        Self {
+            metric_agent: agent.map(str::to_owned),
+            method: String::new(),
+            operation: "",
+            protocol_version: "",
+            facts: A2aCallFacts::default(),
+            stream: A2aStreamProgress::default(),
+            text: A2aCallText {
+                request: String::new(),
+                response: ResultText::default(),
+            },
+            applied_guardrails: Vec::new(),
+            guardrail_monitor_hits: Vec::new(),
+            guardrail_audit: None,
+            request_headers,
+            request_started: started,
+            client_type: crate::attribution::client_type(),
+        }
+    }
 }
 
 /// The words exchanged on one A2A call.
@@ -264,27 +296,65 @@ async fn dispatch(
     // Resolve the agent from the live snapshot. A disabled agent is treated as
     // absent — not served, same as a missing one.
     let snapshot = state.snapshot.load();
-    let entry = match snapshot.a2a_agents.get_by_name(agent) {
-        Some(entry) if entry.value.enabled => entry,
-        _ => return (StatusCode::NOT_FOUND, format!("unknown A2A agent: {agent}")).into_response(),
-    };
-
-    // Per-agent access control, keyed on the same API key object as LLM/MCP
-    // access. A key with no `allowed_agents` reaches none (grant is explicit).
-    if !auth.key().can_access_agent(agent) {
-        return (
+    let active_agent = snapshot
+        .a2a_agents
+        .get_by_name(agent)
+        .filter(|entry| entry.value.enabled);
+    let mut call = A2aCall::received(
+        &snapshot,
+        request.headers(),
+        request_started,
+        active_agent.as_ref().map(|entry| entry.value.name.as_str()),
+    );
+    let entry = match active_agent {
+        Some(entry) if auth.key().can_access_agent(agent) => Ok(entry),
+        Some(_) => Err((
             StatusCode::FORBIDDEN,
-            format!("this key may not reach A2A agent: {agent}"),
-        )
-            .into_response();
-    }
+            "permission_denied",
+            "this key may not reach A2A agent",
+        )),
+        _ => Err((
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unknown A2A agent",
+        )),
+    };
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err((status, class, reason)) => {
+            crate::usage_attr::note_rejected_request_body(
+                &snapshot,
+                request.into_body(),
+                state.request_body_limit_bytes,
+            )
+            .await;
+            let reply = format!("{reason}: {agent}");
+            crate::usage_attr::note_client_error_body(&snapshot, || reply.clone());
+            emit_a2a_usage(
+                state,
+                &snapshot,
+                &auth,
+                request_id,
+                agent,
+                &call,
+                status.as_u16(),
+                Duration::ZERO,
+                trace.as_ref(),
+                /* dispatched */ false,
+                /* refusal */ None,
+                Some(&A2aFailure {
+                    class,
+                    message: crate::attempt::sanitize_error_message(reason),
+                }),
+            )
+            .await;
+            return (status, reply).into_response();
+        }
+    };
 
     let upstream = upstream_from_a2a_agent(&entry.value);
 
     let (parts, body) = request.into_parts();
-    let request_headers =
-        crate::client_ip::capture_request_headers(&parts.headers, &state.snapshot.load());
-    crate::attribution::note_request_headers(&request_headers);
     // Resolved here rather than inside the bridge: the inbound headers exist
     // only on this side, and the same resolved set serves the buffered and the
     // streaming dispatch below.
@@ -326,32 +396,12 @@ async fn dispatch(
     // raw method, and the canonical operation a per-operation figure groups
     // by — the completed row carries both, so this one must too.
     crate::attribution::note_a2a_call(agent, &method, operation);
-    let mut call = A2aCall {
-        operation,
-        method,
-        protocol_version: upstream.protocol_version.as_wire_str(),
-        facts: A2aCallFacts::default(),
-        stream: A2aStreamProgress::default(),
-        text: A2aCallText {
-            // Only the operations that make an agent GENERATE are metered.
-            // A read (`tasks/get`, `tasks/resubscribe`) hands back the same
-            // answer on every poll, and counting those would let a client
-            // polling a ten-minute task report its answer six hundred times —
-            // swamping exactly the per-agent figures this exists to produce.
-            request: if meters_content(operation) {
-                request_text(&value, crate::token_estimate::push_capped)
-            } else {
-                String::new()
-            },
-            response: ResultText::default(),
-        },
-        applied_guardrails: Vec::new(),
-        guardrail_monitor_hits: Vec::new(),
-        guardrail_audit: None,
-        request_headers,
-        request_started,
-        client_type: crate::attribution::client_type(),
-    };
+    call.operation = operation;
+    call.method = method;
+    call.protocol_version = upstream.protocol_version.as_wire_str();
+    if meters_content(operation) {
+        call.text.request = request_text(&value, crate::token_estimate::push_capped);
+    }
     // Read before the upstream is contacted, so a call that never lands still
     // records which task the caller was asking about.
     call.facts.observe_request(&value);
@@ -954,9 +1004,7 @@ fn a2a_error_status(err: &A2aError) -> StatusCode {
     }
 }
 
-/// The failure an upstream agent's error leaves on the call's usage event. The
-/// message is what the caller was told: the agent's error body stays unread
-/// unless a full-content exporter wants it, where it reaches the row's response.
+/// The class and operator-safe diagnostic for the call's usage event.
 struct A2aFailure {
     class: &'static str,
     message: String,
@@ -981,7 +1029,7 @@ impl A2aFailure {
                 A2aError::UpstreamStatus(_) => "upstream_status",
                 A2aError::Request(_) => "upstream_decode",
             },
-            message: crate::attempt::sanitize_error_message(&err.to_string()),
+            message: crate::attempt::sanitize_error_message(&err.diagnostic_message()),
         }
     }
 }
@@ -1243,7 +1291,10 @@ fn emit_a2a_usage_counted(
         upstream_latency_ms: crate::attempt::measured_ms(latency),
         downstream_latency_ms: crate::attempt::measured_ms(latency),
         inbound_protocol: "a2a".to_string(),
-        a2a_agent_name: agent.to_string(),
+        a2a_agent_name: call
+            .metric_agent
+            .clone()
+            .unwrap_or_else(|| crate::attempt::sanitize_error_message(agent)),
         a2a_method: call.method.clone(),
         a2a_operation: call.operation.to_string(),
         a2a_protocol_version: call.protocol_version.to_string(),
@@ -1286,20 +1337,20 @@ fn emit_a2a_usage_counted(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
-    // The `aisix_a2a_*` family rides on the same chokepoint as the usage
-    // event, so a path that accounts for a call cannot skip metering it.
-    state.metrics.record_a2a_call(
-        aisix_obs::A2aLabels {
-            agent,
-            operation: call.operation,
-            status: status_code,
-        },
-        aisix_obs::A2aCallOutcome {
-            ttfb: call.stream.ttfb,
-            stream_events: call.stream.event_count,
-            task_state: call.facts.task_state,
-        },
-    );
+    if let Some(agent) = call.metric_agent.as_deref() {
+        state.metrics.record_a2a_call(
+            aisix_obs::A2aLabels {
+                agent,
+                operation: call.operation,
+                status: status_code,
+            },
+            aisix_obs::A2aCallOutcome {
+                ttfb: call.stream.ttfb,
+                stream_events: call.stream.event_count,
+                task_state: call.facts.task_state,
+            },
+        );
+    }
     let caller = crate::request_metrics::Caller::new(auth);
     let upstream = crate::request_metrics::Upstream {
         provider: "a2a",

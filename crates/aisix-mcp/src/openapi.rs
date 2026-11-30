@@ -217,16 +217,9 @@ impl OpenApiBridge {
             }
             McpAuthType::OAuth2 if claims("authorization") => request,
             McpAuthType::OAuth2 => {
-                let token = tokio::time::timeout_at(
-                    deadline,
-                    crate::oauth::get_or_fetch(&OAuthClientConfig::from_mcp_server(server)),
-                )
-                .await
-                .map_err(|_| McpError::Upstream {
-                    failure: ToolCallFailure::CredentialUnavailable,
-                    detail: "fetching the upstream MCP credential timed out".to_string(),
-                })?
-                .map_err(McpError::into_credential_failure)?;
+                let token =
+                    crate::oauth::token(&OAuthClientConfig::from_mcp_server(server), deadline)
+                        .await?;
                 request.bearer_auth(token)
             }
             McpAuthType::OauthDelegate if claims("authorization") => request,
@@ -298,13 +291,8 @@ impl OpenApiBridge {
         let mut attempt = 0;
         let response = loop {
             attempt += 1;
-            let mut request = http_client().request(method.clone(), url.clone());
-            request = match self.apply_auth(request, deadline).await {
-                Ok(request) => request,
-                // The REST API already rejected the previous token.
-                Err(error) if attempt > 1 => return Err(error.after_upstream_contact()),
-                Err(error) => return Err(error),
-            };
+            let request = http_client().request(method.clone(), url.clone());
+            let mut request = self.apply_auth(request, deadline).await?;
             if !query.is_empty() {
                 request = request.query(&query);
             }
@@ -316,10 +304,16 @@ impl OpenApiBridge {
             // returned to the agent; sanitizing bounds it and strips
             // log-injection vectors. The URL stays out: it carries the tool's
             // arguments, and a long one would push the cause past the bound.
-            let response = tokio::time::timeout_at(deadline, request.send())
-                .await
-                .map_err(|_| tool_call_timed_out())?
-                .map_err(|e| transport_error("HTTP request failed", e))?;
+            let request = request
+                .build()
+                .map_err(|e| transport_error("upstream OpenAPI request", e))?;
+            let response = tokio::time::timeout_at(deadline, async {
+                crate::gateway::note_tool_dispatch();
+                http_client().execute(request).await
+            })
+            .await
+            .map_err(|_| openapi_timed_out("upstream OpenAPI request"))?
+            .map_err(|e| transport_error("upstream OpenAPI request", e))?;
             if response.status() != reqwest::StatusCode::UNAUTHORIZED {
                 break response;
             }
@@ -341,8 +335,8 @@ impl OpenApiBridge {
         let status = response.status();
         let body = tokio::time::timeout_at(deadline, response.text())
             .await
-            .map_err(|_| tool_call_timed_out())?
-            .map_err(|e| transport_error("failed to read response", e))?;
+            .map_err(|_| openapi_timed_out("reading the upstream OpenAPI response"))?
+            .map_err(|e| transport_error("reading the upstream OpenAPI response", e))?;
 
         if status.is_success() {
             Ok(McpToolResult {
@@ -360,23 +354,22 @@ impl OpenApiBridge {
     }
 }
 
-fn tool_call_timed_out() -> McpError {
-    McpError::Upstream {
-        failure: ToolCallFailure::Timeout,
-        detail: "upstream MCP request failed: tool call timed out".to_string(),
-    }
+fn openapi_timed_out(phase: &str) -> McpError {
+    McpError::reported(ToolCallFailure::Timeout(format!("{phase} timed out")))
 }
 
-fn transport_error(context: &str, error: reqwest::Error) -> McpError {
+fn transport_error(phase: &str, error: reqwest::Error) -> McpError {
     let failure = if error.is_timeout() {
-        ToolCallFailure::Timeout
+        ToolCallFailure::Timeout(format!("{phase} timed out"))
+    } else if error.is_builder() {
+        ToolCallFailure::Transport("upstream OpenAPI request could not be built".to_string())
     } else {
-        ToolCallFailure::Transport
+        ToolCallFailure::transport(&format!("{phase} failed"), &error)
     };
     McpError::Upstream {
         failure,
         detail: format!(
-            "upstream MCP request failed: {context}: {}",
+            "upstream MCP request failed: {phase}: {}",
             crate::bridge::sanitize_error_message(&aisix_gateway::transport_error_message(
                 &error.without_url()
             ))

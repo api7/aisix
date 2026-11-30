@@ -111,7 +111,9 @@ export async function startFunAsrUpstream() {
           // Stall the gateway's final write when the client has paused its receive socket.
           socket.send(" ".repeat(8 * 1024 * 1024) + JSON.stringify({ header: { task_id: call.id, event: "task-finished" }, payload: {} }));
         } else if (call.model === "vendor-drop") {
-          socket.close();
+          socket.close(1011, "recognizer stopped");
+        } else if (call.model === "vendor-reset") {
+          socket.terminate();
         } else {
           send("task-finished");
         }

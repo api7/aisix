@@ -76,6 +76,7 @@ pub(crate) async fn entry(
     let client = ClientContext::from_request_parts(&mut parts, &state)
         .await
         .unwrap();
+    let model = percent_encoding::percent_decode_str(&model).decode_utf8();
     let reject = |err| {
         crate::reject::reject_before_dispatch(
             &state,
@@ -88,14 +89,54 @@ pub(crate) async fn entry(
             err,
         )
     };
+    let reject_with_usage =
+        |snapshot: &aisix_core::AisixSnapshot, err: ProxyError, body: Option<&Value>| {
+            let requested_model = model.as_deref().unwrap_or_default();
+            if !requested_model.is_empty() {
+                let _ = crate::model_resolve::resolve_model(snapshot, requested_model);
+            }
+            if let Some(body) = body {
+                crate::usage_attr::note_failure_request(snapshot, || body.to_string());
+            }
+            let status = err.status().as_u16();
+            let event_error = crate::usage_attr::EventError::of(&err);
+            let response = reject(err);
+            crate::usage_attr::emit_error_usage_event(
+                &state,
+                snapshot,
+                crate::operation::CHAT,
+                crate::inbound_protocol_for_endpoint(client.endpoint),
+                &client.request_id,
+                requested_model,
+                &auth.entry.id,
+                status,
+                event_error,
+                false,
+                &client,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+            );
+            response
+        };
     if stream
         && !url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
             .filter_map(|(name, value)| (name == "alt").then_some(value))
             .eq(["sse"])
     {
-        return reject(ProxyError::InvalidRequest(
-            "streamGenerateContent requires alt=sse".into(),
-        ));
+        let snapshot = state.snapshot.load();
+        crate::usage_attr::note_rejected_request_body(
+            &snapshot,
+            raw_body,
+            state.request_body_limit_bytes,
+        )
+        .await;
+        return reject_with_usage(
+            &snapshot,
+            ProxyError::InvalidRequest("streamGenerateContent requires alt=sse".into()),
+            None,
+        );
     }
     let body = match Json::<Value>::from_request(
         axum::extract::Request::from_parts(parts, raw_body),
@@ -111,17 +152,19 @@ pub(crate) async fn entry(
             ))
         }
     };
-    let model = match percent_encoding::percent_decode_str(&model).decode_utf8() {
+    let model = match model.as_deref() {
         Ok(m) => m,
         Err(_) => {
-            return reject(ProxyError::InvalidRequest(
-                "invalid UTF-8 model name".into(),
-            ))
+            return reject_with_usage(
+                &state.snapshot.load(),
+                ProxyError::InvalidRequest("invalid UTF-8 model name".into()),
+                Some(&body),
+            );
         }
     };
-    let chat = match request::translate(&model, stream, &body) {
+    let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
-        Err(e) => return reject(e),
+        Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
     };
     crate::chat::serve(&state, auth, client, chat, Some(body), started).await
 }

@@ -1724,7 +1724,10 @@ pub(crate) fn resolve_attempt_models(
                 retry_after_secs,
                 "all routing candidates are unavailable; failing fast",
             );
-            Err(ProxyError::AllCandidatesUnavailable { retry_after_secs })
+            Err(ProxyError::AllCandidatesUnavailable {
+                unhealthy_candidates: excluded.len(),
+                retry_after_secs,
+            })
         }
     }
 }

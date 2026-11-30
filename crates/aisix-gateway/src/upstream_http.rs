@@ -224,14 +224,60 @@ pub fn transport_error_message(err: &reqwest::Error) -> String {
     msg
 }
 
-/// The [`BridgeError`] for a success response whose body could not be read off
-/// the wire.
-///
-/// Its text reaches the usage event's `error_message`, so it stays reqwest's
-/// top-level message; the cause chain that names the fault goes to the log here.
+/// A fixed diagnostic from the transport's typed causes, safe for metadata.
+pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use std::io::ErrorKind;
+
+    let mut source = Some(err);
+    while let Some(cause) = source {
+        source = cause.source();
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return Some(match tls {
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+                    "TLS certificate verification failed"
+                }
+                _ => "TLS handshake failed",
+            });
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            let reason = match io.kind() {
+                ErrorKind::ConnectionRefused => Some("connection refused"),
+                ErrorKind::ConnectionReset => Some("connection reset"),
+                ErrorKind::ConnectionAborted => Some("connection aborted"),
+                ErrorKind::BrokenPipe => Some("connection closed while writing"),
+                ErrorKind::UnexpectedEof => Some("connection closed before the response finished"),
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                    Some("network unreachable")
+                }
+                _ => None,
+            };
+            if reason.is_some() {
+                return reason;
+            }
+            // io::Error::source() skips the wrapped error itself.
+            source = io.get_ref().map(|inner| inner as _).or(source);
+        }
+    }
+    None
+}
+
+/// Preserve the decode error sent to the client and carry any safe
+/// transport cause to the usage event.
 pub fn upstream_body_read_error(err: &reqwest::Error) -> BridgeError {
     log_body_read_causes(err);
-    BridgeError::UpstreamDecode(err.to_string())
+    let reason = if err.is_timeout() {
+        Some("timed out while receiving the response body")
+    } else {
+        transport_diagnostic(err)
+    };
+    match reason {
+        Some(reason) => BridgeError::UpstreamBodyUnread {
+            status: None,
+            decode_error: err.to_string(),
+            reason: reason.to_string(),
+        },
+        None => BridgeError::UpstreamDecode(err.to_string()),
+    }
 }
 
 /// Log why a response body could not be read. `Response::json` reports a parse
@@ -1174,8 +1220,19 @@ mod tests {
 
         let (err, logged) = capture_logs(async { upstream_body_read_error(&read_err) }).await;
         assert!(
-            matches!(&err, BridgeError::UpstreamDecode(text) if *text == top_level),
+            matches!(
+                &err,
+                BridgeError::UpstreamBodyUnread {
+                    status: None,
+                    decode_error,
+                    ..
+                } if *decode_error == top_level
+            ),
             "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "failed to read upstream response body: connection closed before the response finished",
         );
         assert!(logged.contains(&cause), "{logged}");
     }

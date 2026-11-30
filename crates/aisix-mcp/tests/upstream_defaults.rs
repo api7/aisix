@@ -188,6 +188,10 @@ async fn input_required_is_one_round_trip_and_a_clean_error() {
         error.to_string().contains("interactive input"),
         "error names the MRTR condition: {error}"
     );
+    let failure = error.tool_call_failure().expect("diagnose the failure");
+    assert_eq!(failure.error_class(), "upstream_decode");
+    assert!(failure.error_message().contains("interactive input"));
+    assert!(!failure.error_message().contains("opaque-state"));
     assert_eq!(
         counters.call.load(Ordering::SeqCst),
         1,
@@ -213,6 +217,9 @@ async fn task_response_is_one_round_trip_and_a_clean_error() {
         error.to_string().contains("asynchronous task"),
         "error names the task condition: {error}"
     );
+    let failure = error.tool_call_failure().expect("diagnose the failure");
+    assert_eq!(failure.error_class(), "upstream_decode");
+    assert!(failure.error_message().contains("asynchronous task"));
     assert_eq!(counters.call.load(Ordering::SeqCst), 1);
 }
 

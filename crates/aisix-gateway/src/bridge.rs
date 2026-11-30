@@ -384,13 +384,12 @@ pub enum BridgeError {
         /// [`with_body_read_error`](Self::with_body_read_error).
         diagnostic: Option<String>,
     },
-    /// A non-2xx whose body could not be read, on a route that reports that
-    /// to its caller as [`UpstreamDecode`](Self::UpstreamDecode): the same
-    /// status, type, class and retry decisions, the same text to the caller
-    /// (`decode_error`), and only `Display` saying what happened.
-    #[error("upstream returned HTTP {status}: failed to read response body: {reason}")]
+    /// A response body that could not be read. The caller gets the same
+    /// envelope as [`UpstreamDecode`](Self::UpstreamDecode), while `Display`
+    /// names why the read failed.
+    #[error("{}", unread_body_display(*.status, .reason))]
     UpstreamBodyUnread {
-        status: u16,
+        status: Option<u16>,
         decode_error: String,
         reason: String,
     },
@@ -548,7 +547,7 @@ impl BridgeError {
         let reason = crate::upstream_http::transport_error_message(err);
         crate::response_tap::warn_error_body_unread(status, &reason);
         Self::UpstreamBodyUnread {
-            status,
+            status: Some(status),
             decode_error: err.to_string(),
             reason,
         }
@@ -561,11 +560,23 @@ impl BridgeError {
             Self::UpstreamStatus {
                 status, message, ..
             } => format!("upstream returned HTTP {status}: {message}"),
+            Self::UpstreamBodyUnread { decode_error, .. } => {
+                format!("upstream returned an unparseable body: {decode_error}")
+            }
             Self::UpstreamInBand { message, .. } => {
                 format!("upstream reported an in-band stream error: {message}")
             }
             other => other.to_string(),
         }
+    }
+}
+
+fn unread_body_display(status: Option<u16>, reason: &str) -> String {
+    match status {
+        Some(status) => {
+            format!("upstream returned HTTP {status}: failed to read response body: {reason}")
+        }
+        None => format!("failed to read upstream response body: {reason}"),
     }
 }
 

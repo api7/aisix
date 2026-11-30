@@ -40,7 +40,7 @@ describe("DashScope Fun-ASR native tasks", () => {
       });
     }
     for (const alias of [
-      "cn", "intl", "failure", "drop", "over-budget", "refuse", "refuse-no-id", "guard-control",
+      "cn", "intl", "failure", "drop", "reset", "over-budget", "refuse", "refuse-no-id", "guard-control",
       "guard-output", "tls", "resolve", "idle", "unread-terminal", "slow-finish",
     ]) {
       const provider = alias === "cn" ? "alibaba-cn" : "alibaba";
@@ -70,7 +70,7 @@ describe("DashScope Fun-ASR native tasks", () => {
       }
       ids.set(alias, (await seed.createModel({
         display_name: alias, model_name: "vendor-" + alias, provider, provider_key_id: pk.id,
-        ...(["idle", "drop", "failure"].includes(alias) && { cooldown: { enabled: true } }),
+        ...(["idle", "drop", "reset", "failure"].includes(alias) && { cooldown: { enabled: true } }),
         ...(["idle", "unread-terminal"].includes(alias) && { stream_timeout: 400 }),
         ...(alias === "slow-finish" && { stream_timeout: 800 }),
       })).id);
@@ -394,20 +394,59 @@ describe("DashScope Fun-ASR native tasks", () => {
   });
 
   test.for([
-    ["failure", "upstream_in_band"],
-    ["drop", "transport"],
-  ])("reports upstream %s on the task that received it", async ([alias, errorClass], ctx) => {
+    {
+      alias: "failure", errorClass: "upstream_in_band", status: 400,
+      detail: /BadRequest: bad audio/,
+      wire: { error_code: "BadRequest", error_message: "bad audio" },
+    },
+    {
+      alias: "drop", errorClass: "transport", status: 502,
+      detail: /closed with code 1011/,
+      wire: {
+        error_code: "transport_error",
+        error_message: "transport error: DashScope closed before the task ended",
+      },
+    },
+    {
+      alias: "reset", errorClass: "transport", status: 502,
+      detail: /websocket read failed: .*reset without closing handshake/i,
+      wire: {
+        error_code: "transport_error",
+        error_message: "transport error: WebSocket protocol error: Connection reset without closing handshake",
+      },
+    },
+  ])("reports upstream $alias on the task that received it", async ({ alias, errorClass, status, detail, wire }, ctx) => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);
     try {
       const { id, frames } = await recognize(client, alias);
       expect(frames.at(-1).header).toMatchObject({
-        task_id: id, event: "task-failed",
-        ...(alias === "failure" ? { error_code: "BadRequest", error_message: "bad audio" } : {}),
+        task_id: id, event: "task-failed", ...wire,
       });
-      expect((await usage(id)).attributes).toMatchObject({
-        "aisix.audio.duration_seconds": 6, "aisix.error_class": errorClass, "http.response.status_code": alias === "failure" ? 400 : 502,
+      const attributes = (await usage(id)).attributes;
+      expect(attributes).toMatchObject({
+        "aisix.audio.duration_seconds": 6, "aisix.error_class": errorClass, "http.response.status_code": status,
+        "aisix.error_message": expect.stringMatching(detail),
       });
+      if (alias === "drop") {
+        const metadata = await log(client.requestId, "metadata_only");
+        const access = await waitForLogLine(
+          app,
+          (line) => line.includes("proxy request completed") && line.includes(client.requestId),
+          "the ASR close access-log line",
+        );
+        const closeDiagnostic = "transport error: upstream websocket closed with code 1011";
+        expect({
+          usageError: attributes["aisix.error_message"],
+          metadataError: metadata.get("error_message"),
+          loggedCloseReason: access.includes("recognizer stopped"),
+        }).toEqual({
+          usageError: closeDiagnostic,
+          metadataError: closeDiagnostic,
+          loggedCloseReason: false,
+        });
+        expect(access).toContain(closeDiagnostic);
+      }
       if (alias === "failure") {
         expect(await modelStatus(alias)).not.toBe("cooldown");
         expect(JSON.parse((await log(client.requestId)).get("response")!)).toEqual(frames.at(-1));

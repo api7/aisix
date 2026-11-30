@@ -4,12 +4,14 @@ import { WebSocket as WsClient, WebSocketServer, type WebSocket as WsSocket } fr
 import {
   awaitWindowHeadroom,
   EtcdClient,
+  scrapeMetrics,
   SeedClient,
   spawnApp,
   startA2aUpstream,
   startMcpUpstream,
   startMockSls,
   startOpenAiUpstream,
+  sumMetric,
   waitConfigPropagation,
   waitForLogLine,
   waitForSlsLog,
@@ -762,6 +764,11 @@ describe("gateway-side failures name themselves on the usage event", () => {
     expect(event.get("error_message")).toBe(
       "request blocked by content policy (guardrail 'gem-input-block')",
     );
+    const samples = await scrapeMetrics(app!.metricsUrl);
+    const deployment = { model: "gem-realtime" };
+    expect(sumMetric(samples, "aisix_deployment_requests_total", deployment)).toBe(1);
+    expect(sumMetric(samples, "aisix_deployment_success_responses_total", deployment)).toBe(1);
+    expect(sumMetric(samples, "aisix_deployment_failure_responses_total", deployment)).toBe(0);
   });
   test("completions and transcriptions name a buffered output refusal", async (ctx) => {
     if (!ready()) return ctx.skip();

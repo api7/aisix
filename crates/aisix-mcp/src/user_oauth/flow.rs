@@ -168,8 +168,11 @@ pub enum RedeemError {
 pub(super) enum TokenOutcome {
     Issued(IssuedTokens),
     /// A refusal, with its RFC 6749 §5.2 code (empty when it gave none).
-    Rejected(String),
-    Transient,
+    Rejected {
+        code: String,
+        status: http::StatusCode,
+    },
+    Transient(String),
     Blocked,
 }
 
@@ -238,23 +241,29 @@ pub(super) async fn token_request_named(
     .await
     {
         Ok(response) => response,
-        Err(HttpFailure::Transport) => return TokenOutcome::Transient,
+        Err(HttpFailure::Transport(reason)) => return TokenOutcome::Transient(reason.to_string()),
         Err(HttpFailure::Blocked) => return TokenOutcome::Blocked,
     };
     let status = response.status();
     if status.is_server_error() || status.as_u16() == 429 || status.is_redirection() {
-        return TokenOutcome::Transient;
+        return TokenOutcome::Transient(format!("token endpoint returned HTTP {status}"));
     }
-    let body = response.json::<TokenBody>().await.ok();
     if !status.is_success() {
-        let code = body.and_then(|b| b.error).unwrap_or_default();
-        return TokenOutcome::Rejected(code);
+        let code = response
+            .json::<TokenBody>()
+            .await
+            .ok()
+            .and_then(|b| b.error)
+            .unwrap_or_default();
+        return TokenOutcome::Rejected { code, status };
     }
-    let Some(body) = body else {
-        return TokenOutcome::Transient;
-    };
+    let body =
+        match crate::oauth::read_token_response::<TokenBody>(response, "token endpoint").await {
+            Ok(body) => body,
+            Err(reason) => return TokenOutcome::Transient(reason),
+        };
     if let Some(code) = body.error {
-        return TokenOutcome::Rejected(code);
+        return TokenOutcome::Rejected { code, status };
     }
     match body.access_token.filter(|t| !t.is_empty()) {
         Some(access_token) => TokenOutcome::Issued(IssuedTokens {
@@ -266,7 +275,9 @@ pub(super) async fn token_request_named(
                 .scope
                 .and_then(|scope| scope.as_str().map(str::to_owned)),
         }),
-        None => TokenOutcome::Transient,
+        None => {
+            TokenOutcome::Transient("token endpoint returned no usable access_token".to_string())
+        }
     }
 }
 
@@ -490,17 +501,17 @@ impl UserOAuthManager {
         let issued = match token_request(server, &token_endpoint, &form, server.timeout).await {
             TokenOutcome::Issued(issued) => issued,
             // The gateway's own registration, which no new sign-in can fix.
-            TokenOutcome::Rejected(error) if error == "invalid_client" => {
+            TokenOutcome::Rejected { code: error, .. } if error == "invalid_client" => {
                 tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
                     "the upstream refused the gateway's OAuth client");
                 return Err(RedeemError::Misconfigured);
             }
-            TokenOutcome::Rejected(error) => {
+            TokenOutcome::Rejected { code: error, .. } => {
                 tracing::warn!(target: "aisix::mcp_oauth", server = %server.name, %error,
                     "the upstream refused a sign-in's authorization code");
                 return Err(RedeemError::InvalidGrant);
             }
-            TokenOutcome::Transient => return Err(RedeemError::Unavailable),
+            TokenOutcome::Transient(_) => return Err(RedeemError::Unavailable),
             TokenOutcome::Blocked => return Err(RedeemError::Misconfigured),
         };
         let record = TokenRecord {
@@ -650,7 +661,7 @@ async fn register(
     )
     .await
     .map_err(|failure| match failure {
-        HttpFailure::Transport => UserOAuthFailure::Unavailable,
+        HttpFailure::Transport(_) => UserOAuthFailure::Unavailable,
         HttpFailure::Blocked => UserOAuthFailure::Misconfigured,
     })?;
     let status = response.status();

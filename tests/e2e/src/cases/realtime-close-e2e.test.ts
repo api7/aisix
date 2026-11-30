@@ -8,6 +8,7 @@ import {
   waitConfigPropagation,
   type SpawnedApp,
 } from "../harness/index.js";
+import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 
 // E2E: the /v1/realtime close handshake (RFC 6455 §5.5.1) in both
 // directions. A client that closes gets a Close back instead of an
@@ -73,6 +74,7 @@ async function startUpstream(): Promise<CloseUpstream> {
 interface Session {
   events: Array<{ type: string; error?: { type?: string; message?: string } }>;
   closed: Promise<{ code: number; reason: string }>;
+  requestId: string;
   ws: WsClient;
 }
 
@@ -80,6 +82,10 @@ interface Session {
 async function openSession(app: SpawnedApp): Promise<Session> {
   const ws = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=rt-close-model`, {
     headers: { authorization: `Bearer ${CALLER}` },
+  });
+  let requestId = "";
+  ws.on("upgrade", (res) => {
+    requestId = String(res.headers["x-aisix-request-id"]);
   });
   const events: Session["events"] = [];
   const closed = new Promise<{ code: number; reason: string }>((resolve) =>
@@ -93,22 +99,25 @@ async function openSession(app: SpawnedApp): Promise<Session> {
     });
     ws.on("error", reject);
   });
-  return { events, closed, ws };
+  return { events, closed, requestId, ws };
 }
 
 describe("/v1/realtime close handshake", () => {
   let app: SpawnedApp | undefined;
   let upstream: CloseUpstream | undefined;
+  let otlp: MockOtlp | undefined;
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
     upstream = await startUpstream();
+    otlp = await startMockOtlp();
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
-    await seed.createApiKey({
-      key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["*"],
+    await seed.createObservabilityExporter({
+      name: "rt-close-usage",
+      kind: "otlp_http",
+      endpoint: otlp.url,
     });
     const pk = await seed.createProviderKey({
       display_name: "rt-close-pk",
@@ -121,19 +130,22 @@ describe("/v1/realtime close handshake", () => {
       model_name: "gpt-realtime-mock",
       provider_key_id: pk.id,
     });
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(CALLER).digest("hex"),
+      allowed_models: ["*"],
+    });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
         headers: { authorization: `Bearer ${CALLER}` },
       });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "rt-close-model");
+      return res.status === 200;
     });
   });
 
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await otlp?.close();
   });
 
   const ready = (ctx: { skip: () => void }) => {
@@ -144,6 +156,22 @@ describe("/v1/realtime close handshake", () => {
     return true;
   };
 
+  async function usage(requestId: string) {
+    const attempt = () => otlp!.spans.find(({ attributes }) =>
+      attributes["aisix.request_id"] === requestId &&
+      attributes["aisix.is_final_attempt"] === true,
+    );
+    await waitConfigPropagation(async () => attempt() !== undefined);
+    return attempt()!.attributes;
+  }
+
+  async function expectSuccessfulUsage(requestId: string) {
+    const row = await usage(requestId);
+    expect(row["http.response.status_code"]).toBe(200);
+    expect(row["aisix.error_class"]).toBeUndefined();
+    expect(row["aisix.error_message"]).toBeUndefined();
+  }
+
   test("a client's close is answered, and passed on upstream", async (ctx) => {
     if (!ready(ctx)) return;
     const before = upstream!.closesSeen.length;
@@ -152,6 +180,16 @@ describe("/v1/realtime close handshake", () => {
     expect(await s.closed).toEqual({ code: 1000, reason: "client done" });
     await expect.poll(() => upstream!.closesSeen.length).toBe(before + 1);
     expect(upstream!.closesSeen[before]).toBe(1000);
+  });
+
+  test("a client's disconnect keeps the existing successful session accounting", async (ctx) => {
+    if (!ready(ctx)) return;
+    const before = upstream!.closesSeen.length;
+    const s = await openSession(app!);
+    s.ws.terminate();
+    await s.closed;
+    await expectSuccessfulUsage(s.requestId);
+    await expect.poll(() => upstream!.closesSeen.length).toBe(before + 1);
   });
 
   test("a client close with a code that may not be sent reaches the upstream as 1011", async (ctx) => {
@@ -180,18 +218,25 @@ describe("/v1/realtime close handshake", () => {
     // The upstream's close is answered too, not left to a reset (1006).
     await expect.poll(() => upstream!.closesSeen.length).toBe(before + 1);
     expect(upstream!.closesSeen[before]).toBe(1000);
+    await expectSuccessfulUsage(s.requestId);
   });
 
   test("an application close code reaches the client after an error event naming it", async (ctx) => {
     if (!ready(ctx)) return;
     const s = await openSession(app!);
-    s.ws.send(JSON.stringify({ type: "test.close", code: 4001, reason: "quota exhausted" }));
-    expect(await s.closed).toEqual({ code: 4001, reason: "quota exhausted" });
+    const reason = "quota exhausted\nretry later";
+    s.ws.send(JSON.stringify({ type: "test.close", code: 4001, reason }));
+    expect(await s.closed).toEqual({ code: 4001, reason });
     const errors = s.events.filter((e) => e.type === "error");
     expect(errors).toHaveLength(1);
     expect(errors[0].error?.type).toBe("server_error");
     expect(errors[0].error?.message).toContain("4001");
-    expect(errors[0].error?.message).toContain("quota exhausted");
+    expect(errors[0].error?.message).toContain(reason);
+    expect(await usage(s.requestId)).toMatchObject({
+      "http.response.status_code": 502,
+      "aisix.error_class": "transport",
+      "aisix.error_message": "transport error: upstream websocket closed with code 4001: quota exhaustedretry later",
+    });
   });
 
   /** Trigger an upstream end and return the close and the one error event's message. */
@@ -202,14 +247,19 @@ describe("/v1/realtime close handshake", () => {
     const errors = s.events.filter((e) => e.type === "error");
     expect(errors).toHaveLength(1);
     expect(errors[0].error?.type).toBe("server_error");
-    return { closed, message: errors[0].error?.message ?? "" };
+    return { closed, message: errors[0].error?.message ?? "", requestId: s.requestId };
   }
 
   test("a close without a status code becomes 1011, without claiming a code", async (ctx) => {
     if (!ready(ctx)) return;
-    const { closed, message } = await upstreamEnds({ type: "test.close-empty" });
+    const { closed, message, requestId } = await upstreamEnds({ type: "test.close-empty" });
     expect(closed).toEqual({ code: 1011, reason: "" });
     expect(message).toBe("upstream websocket closed without a status code");
+    expect(await usage(requestId)).toMatchObject({
+      "http.response.status_code": 502,
+      "aisix.error_class": "transport",
+      "aisix.error_message": `transport error: ${message}`,
+    });
   });
 
   test("an upstream that drops the connection becomes 1011, without claiming a code", async (ctx) => {

@@ -102,6 +102,19 @@ struct ResponseDispatchSuccess {
     output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 }
 
+impl ResponseDispatchSuccess {
+    fn telemetry_outcome(&self) -> (u16, Option<&crate::attempt::StreamFailure>) {
+        let failure = self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.failure.as_ref())
+            .filter(|_| !self.guardrail_blocked);
+        let status =
+            failure.map_or_else(|| self.response.status().as_u16(), |failure| failure.status);
+        (status, failure)
+    }
+}
+
 /// Dispatch error carrying the per-attempt telemetry accumulated before
 /// the request ultimately failed (#655). Mirrors `chat::DispatchFailure`.
 struct ResponsesDispatchError {
@@ -280,27 +293,19 @@ pub async fn responses(
             crate::redact::merge_counts(&mut redaction_counts, success.output_redactions.clone());
             monitor_hits.extend(success.output_monitor_hits.clone());
             let elapsed = started.elapsed();
-            let status = success.response.status().as_u16();
-            // A held-back stream the upstream failed in-band goes out as a
-            // 200 carrying the failure, and its usage event records the
-            // failure's status (below). The request metrics record the same
-            // outcome; a guardrail refusal keeps its own status.
-            let terminal_status = success
-                .usage
-                .as_ref()
-                .and_then(|u| u.failure.as_ref())
-                .filter(|_| !success.guardrail_blocked)
-                .map_or(status, |f| f.status);
-            let terminal_error_source =
-                match success.usage.as_ref().and_then(|u| u.failure.as_ref()) {
-                    Some(failure) if !success.guardrail_blocked => {
-                        crate::attempt::error_source_of_class(failure.error_class)
-                    }
-                    _ => crate::attempt::answered_error_source(
+            // A failed response object or held-back failure event goes out
+            // as a 200. The usage event, access log and metrics record the
+            // upstream failure. A guardrail refusal keeps its own status.
+            let (terminal_status, failure) = success.telemetry_outcome();
+            let terminal_error_source = failure.map_or_else(
+                || {
+                    crate::attempt::answered_error_source(
                         success.guardrail_blocked,
                         &success.routing,
-                    ),
-                };
+                    )
+                },
+                |failure| crate::attempt::error_source_of_class(failure.error_class),
+            );
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
             let pk = ResolvedPk::resolve(&snapshot, &success.provider_key_id);
@@ -343,7 +348,7 @@ pub async fn responses(
                     &model_name,
                     &success.provider,
                     &api_key_id,
-                    status,
+                    terminal_status,
                     elapsed,
                     &request_id,
                     success
@@ -406,21 +411,13 @@ pub async fn responses(
                     // have no recorded attempt → AttemptInfo defaults.
                     let winner = success.routing.winner();
                     let mut attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
-                    // A held-back stream the upstream failed in-band went out
-                    // as a 200 carrying the failure; the usage records the
-                    // failure, as the live relay does. A guardrail refusal
-                    // keeps its own status.
-                    let failure = usage
+                    if let Some(failure) = usage
                         .failure
                         .as_ref()
-                        .filter(|_| !success.guardrail_blocked);
-                    let usage_status = match failure {
-                        Some(f) => {
-                            f.apply_to(&mut attempt);
-                            f.status
-                        }
-                        None => status,
-                    };
+                        .filter(|_| !success.guardrail_blocked)
+                    {
+                        failure.apply_to(&mut attempt);
+                    }
                     // An output guardrail's refusal names itself like an
                     // input refusal does.
                     if success.guardrail_blocked {
@@ -445,7 +442,7 @@ pub async fn responses(
                         crate::request_metrics::Caller::new(&auth),
                         &success.provider,
                         &success.upstream_model,
-                        usage_status,
+                        terminal_status,
                         winner_latency,
                         &usage,
                         &client,
@@ -930,6 +927,15 @@ async fn dispatch(
                     let latency_ms = ms_since(attempt_started);
                     // Feed the least_latency EWMA for this target.
                     state.runtime_status.record_latency(&target.id, latency_ms);
+                    let (status, failure) = success.telemetry_outcome();
+                    let (error_class, error_message) = failure
+                        .map(|failure| {
+                            (
+                                failure.error_class.to_string(),
+                                failure.error_message.clone(),
+                            )
+                        })
+                        .unwrap_or_default();
                     routing.record(
                         state,
                         AttemptRecord {
@@ -938,10 +944,10 @@ async fn dispatch(
                             target_model,
                             target_model_id: target.id.clone(),
                             provider_key_id: pk_id.clone(),
-                            status: success.response.status().as_u16(),
+                            status,
                             success: true,
-                            error_class: String::new(),
-                            error_message: String::new(),
+                            error_class,
+                            error_message,
                             latency_ms,
                             dispatched: true,
                         },
@@ -2199,6 +2205,9 @@ async fn responses_to_target(
         // wholly-estimated record instead of None.
         let usage = {
             let mut u = extract_response_usage(&json_body).unwrap_or_default();
+            u.failure = failed_response_in_band_error(&json_body)
+                .as_ref()
+                .map(crate::attempt::StreamFailure::from_bridge);
             // `extract_response_usage` returns None on a body with no `usage`
             // object, and the estimation fallback below then works off a
             // default — which would drop a perfectly good top-level `id`
@@ -3432,33 +3441,36 @@ fn drain_responses_sse_frames(
 /// nested value wins when present. Read the way an in-band error on any other wire
 /// is, so a code that names no HTTP status maps as one with none.
 pub(crate) fn responses_in_band_error(event: &Value) -> Option<aisix_gateway::BridgeError> {
-    let error = match event.get("type").and_then(Value::as_str)? {
+    let failure = match event.get("type").and_then(Value::as_str)? {
         "error" => match event.get("error") {
-            Some(nested) if !nested.is_null() => nested.clone(),
-            _ => serde_json::json!({
+            Some(nested) if !nested.is_null() => response_in_band_failure(event),
+            _ => response_in_band_failure(&serde_json::json!({ "error": {
                 "message": event.get("message"),
                 "code": event.get("code"),
                 "param": event.get("param"),
-            }),
+            }})),
         },
-        "response.failed" => event
-            .pointer("/response/error")
-            .cloned()
-            .unwrap_or(Value::Null),
+        "response.failed" => response_in_band_failure(&event["response"]),
         _ => return None,
     };
-    Some(
-        aisix_gateway::capture_in_band_error_value(
-            &serde_json::json!({ "error": error }),
-            aisix_gateway::UpstreamWire::OpenAI,
-        )
+    Some(failure)
+}
+
+/// The diagnostic carried by a failed Responses object that is relayed to the caller.
+pub(crate) fn failed_response_in_band_error(body: &Value) -> Option<aisix_gateway::BridgeError> {
+    (body.get("object").and_then(Value::as_str) == Some("response")
+        && body.get("status").and_then(Value::as_str) == Some("failed"))
+    .then(|| response_in_band_failure(body))
+}
+
+fn response_in_band_failure(body: &Value) -> aisix_gateway::BridgeError {
+    aisix_gateway::capture_in_band_error_value(body, aisix_gateway::UpstreamWire::OpenAI)
         .unwrap_or_else(|| aisix_gateway::BridgeError::UpstreamInBand {
             status: None,
             message: "upstream reported the response failed".to_string(),
             parsed: None,
             wire: aisix_gateway::UpstreamWire::OpenAI,
-        }),
-    )
+        })
 }
 
 /// The failure a buffered 2xx Responses body reports in place of an answer:

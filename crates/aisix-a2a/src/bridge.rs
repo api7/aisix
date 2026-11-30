@@ -34,7 +34,7 @@ use futures::StreamExt;
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-use crate::error::A2aError;
+use crate::error::{A2aError, A2aErrorDetail};
 
 /// Default deadline for a single upstream operation (card fetch or send).
 /// reqwest has no default request timeout, so without this a hung or slow
@@ -103,24 +103,44 @@ async fn read_error_body_for_export(resp: reqwest::Response) {
     }
 }
 
-/// Log the cause chain of an upstream transport failure. The text of an
-/// [`A2aError`] is what the caller and the usage event are given, so it stays
-/// reqwest's top-level message and the cause stops here.
-fn log_transport_causes(err: &reqwest::Error) {
+fn transport_detail(err: &reqwest::Error, phase: &str) -> A2aErrorDetail {
     tracing::warn!(
         error = %aisix_gateway::transport_error_message(err),
         "A2A upstream transport failure",
     );
+    let diagnostic = if err.is_timeout() {
+        format!("{phase}: timed out")
+    } else if err.is_builder() {
+        "upstream A2A request could not be built".to_string()
+    } else if let Some(cause) = aisix_gateway::upstream_http::transport_diagnostic(err) {
+        format!("{phase}: {cause}")
+    } else {
+        phase.to_string()
+    };
+    A2aErrorDetail::with_diagnostic(err.to_string(), diagnostic)
 }
 
 fn connect_error(err: reqwest::Error) -> A2aError {
-    log_transport_causes(&err);
-    A2aError::Connect(err.to_string())
+    let phase = if err.is_connect() {
+        "failed to connect to upstream A2A agent"
+    } else {
+        "failed to send request to upstream A2A agent"
+    };
+    A2aError::Connect(transport_detail(&err, phase))
 }
 
 fn read_error(err: reqwest::Error) -> A2aError {
-    log_transport_causes(&err);
-    A2aError::Request(err.to_string())
+    A2aError::Request(transport_detail(
+        &err,
+        "failed to read upstream A2A response",
+    ))
+}
+
+fn decode_error(reason: &str, err: serde_json::Error) -> A2aError {
+    A2aError::Request(A2aErrorDetail::with_diagnostic(
+        format!("{reason}: {err}"),
+        format!("upstream A2A request failed: {reason}"),
+    ))
 }
 
 /// Read an upstream response body, refusing anything larger than
@@ -131,9 +151,9 @@ fn read_error(err: reqwest::Error) -> A2aError {
 async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, A2aError> {
     if let Some(len) = resp.content_length() {
         if len > MAX_UPSTREAM_BODY_BYTES as u64 {
-            return Err(A2aError::Request(format!(
-                "upstream response too large: {len} bytes"
-            )));
+            return Err(A2aError::Request(
+                format!("upstream response too large: {len} bytes").into(),
+            ));
         }
     }
     let mut stream = aisix_gateway::upstream_body_stream(resp);
@@ -142,7 +162,7 @@ async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, A2aError> {
         let chunk = chunk.map_err(read_error)?;
         if buf.len() + chunk.len() > MAX_UPSTREAM_BODY_BYTES {
             return Err(A2aError::Request(
-                "upstream response exceeded size cap".to_string(),
+                "upstream response exceeded size cap".into(),
             ));
         }
         buf.extend_from_slice(&chunk);
@@ -448,7 +468,9 @@ impl HttpBridge {
                 let cause = reqwest::Url::parse(raw)
                     .err()
                     .map_or_else(|| "not a valid URL".to_string(), |e| e.to_string());
-                return Err(A2aError::Connect(format!("invalid upstream url: {cause}")));
+                return Err(A2aError::Connect(
+                    format!("invalid upstream url: {cause}").into(),
+                ));
             }
         };
         let prefix = base.path().trim_end_matches('/').to_string();
@@ -481,14 +503,13 @@ impl HttpBridge {
             .await
             .map_err(connect_error)?;
         if !resp.status().is_success() {
-            return Err(A2aError::Connect(format!(
-                "agent card fetch returned HTTP {}",
-                resp.status().as_u16()
-            )));
+            return Err(A2aError::Connect(
+                format!("agent card fetch returned HTTP {}", resp.status().as_u16()).into(),
+            ));
         }
         let bytes = read_capped(resp).await?;
         serde_json::from_slice::<AgentCard>(&bytes)
-            .map_err(|e| A2aError::Request(format!("malformed agent card: {e}")))
+            .map_err(|e| decode_error("malformed agent card", e))
     }
 }
 
@@ -528,9 +549,8 @@ impl A2aBridge for HttpBridge {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            A2aError::Connect("agent card fetch exceeded its timeout".to_string())
-        }))
+        Err(last_err
+            .unwrap_or_else(|| A2aError::Connect("agent card fetch exceeded its timeout".into())))
     }
 
     async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError> {
@@ -555,7 +575,7 @@ impl A2aBridge for HttpBridge {
         }
         let bytes = read_capped(resp).await?;
         serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| A2aError::Request(format!("malformed JSON-RPC response: {e}")))
+            .map_err(|e| decode_error("malformed JSON-RPC response", e))
     }
 
     async fn send_stream(&self, request: &serde_json::Value) -> Result<A2aEventStream, A2aError> {
@@ -582,7 +602,7 @@ impl A2aBridge for HttpBridge {
             .send(),
         )
         .await
-        .map_err(|_| A2aError::Connect("timed out opening the upstream stream".to_string()))?
+        .map_err(|_| A2aError::Connect("timed out opening the upstream stream".into()))?
         .map_err(connect_error)?;
         let resp = aisix_gateway::tap_upstream_response(resp);
 
@@ -615,9 +635,10 @@ impl A2aBridge for HttpBridge {
         if !is_sse {
             let bytes = read_capped(resp).await?;
             let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-                A2aError::Request(format!(
-                    "upstream answered a streaming call with neither SSE nor JSON: {e}"
-                ))
+                decode_error(
+                    "upstream answered a streaming call with neither SSE nor JSON",
+                    e,
+                )
             })?;
             return Ok(Box::pin(futures::stream::once(async move { Ok(value) })));
         }
@@ -653,7 +674,7 @@ fn sse_events(resp: reqwest::Response) -> impl futures::Stream<Item = A2aEvent> 
                     Ok(None) => break,
                     Err(_) => {
                         yield Err(A2aError::Request(
-                            "upstream SSE event exceeded size cap".to_string(),
+                            "upstream SSE event exceeded size cap".into(),
                         ));
                         return;
                     }
@@ -684,19 +705,19 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<serde_json::Value>, A2aError> 
     // Strict: an event that is not valid UTF-8 fails the stream rather than
     // being read around.
     std::str::from_utf8(frame)
-        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".to_string()))?;
+        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".into()))?;
     let Some(data) = aisix_gateway::sse::parse_frame(frame).data else {
         return Ok(None);
     };
     let payload = std::str::from_utf8(&data)
-        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".to_string()))?
+        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".into()))?
         .trim();
     if payload.is_empty() {
         return Ok(None);
     }
     serde_json::from_str(payload)
         .map(Some)
-        .map_err(|e| A2aError::Request(format!("malformed JSON-RPC event: {e}")))
+        .map_err(|e| decode_error("malformed JSON-RPC event", e))
 }
 
 #[cfg(test)]
@@ -877,7 +898,7 @@ mod tests {
         // one, which is worse than failing the stream.
         let err = parse_sse_frame(b"data: not-json\n").unwrap_err();
         assert!(
-            matches!(err, A2aError::Request(ref m) if m.contains("malformed JSON-RPC event")),
+            matches!(err, A2aError::Request(ref m) if m.to_string().contains("malformed JSON-RPC event")),
             "got {err:?}"
         );
         assert!(parse_sse_frame(b"data: \xff\xfe\n").is_err());

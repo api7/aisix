@@ -1407,6 +1407,8 @@ struct Drain {
     outcome: DrainOutcome,
 }
 
+const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Read and discard the inbound body, bounded by both bytes and time.
 ///
 /// Byte cap (32 MiB) prevents a huge `Content-Length` from consuming
@@ -1421,12 +1423,11 @@ async fn drain_body(body: axum::body::Body) -> Drain {
     use http_body_util::BodyExt;
 
     const DRAIN_CAP: usize = 32 * 1024 * 1024;
-    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     let mut drained = 0usize;
     // Bound the future to its own statement: holding it in the `match`
     // scrutinee would keep `drained` mutably borrowed through the arms.
-    let ended = tokio::time::timeout(DRAIN_TIMEOUT, async {
+    let ended = tokio::time::timeout(REJECTED_BODY_READ_TIMEOUT, async {
         let mut body = body;
         loop {
             match body.frame().await {

@@ -296,13 +296,14 @@ pub enum ProxyError {
         router: String,
         reason: crate::semantic::DecisionFailure,
     },
-    /// Every routing candidate was excluded by the runtime status layer
-    /// (all in cooldown or background-unhealthy) and the routing model
-    /// is configured with `when_all_unavailable: fail`. Caller-visible as
-    /// 503 with a Retry-After hint derived from the nearest cooldown
-    /// expiry. See [`aisix_core::WhenAllUnavailablePolicy`].
+    /// Background health checks marked every eligible routing candidate
+    /// unhealthy and the routing model's `when_all_unavailable` policy is
+    /// `fail`. The caller receives 503 with a coarse Retry-After hint.
     #[error("all routing candidates are unavailable")]
-    AllCandidatesUnavailable { retry_after_secs: Option<u64> },
+    AllCandidatesUnavailable {
+        unhealthy_candidates: usize,
+        retry_after_secs: Option<u64>,
+    },
     /// Caller-visible message MUST NOT carry the matched-pattern detail.
     /// Per #153, leaking the matched literal back to the caller defeats
     /// the point of an output guardrail (the whole purpose is to keep the
@@ -601,7 +602,9 @@ impl ProxyError {
         match self {
             ProxyError::RateLimit(e) => e.retry_after_secs(),
             ProxyError::PolicyRateLimit { source, .. } => source.retry_after_secs(),
-            ProxyError::AllCandidatesUnavailable { retry_after_secs } => *retry_after_secs,
+            ProxyError::AllCandidatesUnavailable {
+                retry_after_secs, ..
+            } => *retry_after_secs,
             // Source the Retry-After header from the same value the 429
             // body carries (prd-09b §5.8 retry_after_seconds), so the
             // header and body agree — SDKs back off on the header.
@@ -1459,6 +1462,7 @@ mod tests {
     #[test]
     fn all_candidates_unavailable_is_503_with_optional_retry_after() {
         let with_hint = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
         assert_eq!(with_hint.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1466,6 +1470,7 @@ mod tests {
         assert_eq!(with_hint.retry_after_secs(), Some(42));
 
         let no_hint = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: None,
         };
         assert_eq!(no_hint.retry_after_secs(), None);
@@ -1754,6 +1759,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_envelope_503_all_candidates_unavailable_maps_to_overloaded_error() {
         let err = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(7),
         };
         let resp = err.into_anthropic_response();
@@ -1767,6 +1773,7 @@ mod tests {
         // The Anthropic envelope renderer must propagate it the same
         // way the OpenAI envelope renderer does.
         let err = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
         let resp = err.into_anthropic_response();

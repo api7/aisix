@@ -1286,11 +1286,14 @@ async fn dispatch(
         }
     }
 
-    let (usage, tier) = response_usage_and_tier(metering, &resp_body);
-    if let Some(u) = usage {
+    let observed = observe_buffered_response(metering, &resp_body);
+    if let Some(u) = observed.usage {
         merge_usage(&mut telemetry.usage, u);
     }
-    telemetry.service_tier = tier;
+    telemetry.service_tier = observed.service_tier;
+    if let Some(err) = observed.response_failure.filter(|_| status.is_success()) {
+        telemetry.record_failure(&err);
+    }
     if !status.is_success() {
         telemetry.keep_error_detail(&resp_body);
     }
@@ -3737,23 +3740,25 @@ fn openai_chat_usage(usage: &serde_json::Value) -> Option<PassthroughUsage> {
 /// that parser cannot read records no usage, as on the typed endpoint.
 #[cfg(test)]
 fn response_usage(metering: Metering, body: &[u8]) -> Option<PassthroughUsage> {
-    response_usage_and_tier(metering, body).0
+    observe_buffered_response(metering, body).usage
 }
 
-/// [`response_usage`], plus the service tier the response reports it was
-/// served on, read under the same protocol's rule as the typed endpoint.
-fn response_usage_and_tier(
-    metering: Metering,
-    body: &[u8],
-) -> (Option<PassthroughUsage>, Option<String>) {
+#[derive(Default)]
+struct BufferedResponseObservation {
+    usage: Option<PassthroughUsage>,
+    service_tier: Option<String>,
+    response_failure: Option<aisix_gateway::BridgeError>,
+}
+
+fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedResponseObservation {
     if metering == Metering::Opaque {
-        return (None, None);
+        return BufferedResponseObservation::default();
     }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (None, None);
+        return BufferedResponseObservation::default();
     };
     let wire = response_metering(body, &v).unwrap_or(metering);
-    let tier = match wire {
+    let service_tier = match wire {
         Metering::Chat | Metering::Responses => v
             .get("service_tier")
             .and_then(|t| t.as_str())
@@ -3764,7 +3769,13 @@ fn response_usage_and_tier(
             .and_then(aisix_gateway::chat::anthropic_usage_service_tier),
         _ => None,
     };
-    (buffered_usage(metering, wire, &v), tier)
+    BufferedResponseObservation {
+        usage: buffered_usage(metering, wire, &v),
+        service_tier,
+        response_failure: (wire == Metering::Responses)
+            .then(|| crate::responses::failed_response_in_band_error(&v))
+            .flatten(),
+    }
 }
 
 fn buffered_usage(
@@ -8225,7 +8236,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
     #[test]
     fn passthrough_reads_the_served_tier_per_protocol() {
         let tier = |m: Metering, body: serde_json::Value| {
-            response_usage_and_tier(m, body.to_string().as_bytes()).1
+            observe_buffered_response(m, body.to_string().as_bytes()).service_tier
         };
         assert_eq!(
             tier(

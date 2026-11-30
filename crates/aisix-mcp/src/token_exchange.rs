@@ -22,7 +22,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::error::{McpError, TokenExchangeFailure};
+use crate::error::{McpError, TokenExchangeError, TokenExchangeFailure};
 use crate::token_cache::{token_lifetime, TokenCache};
 
 /// RFC 7523 JWT bearer grant, which Microsoft Entra ID's On-Behalf-Of flow
@@ -95,7 +95,7 @@ fn cache() -> &'static TokenCache {
 /// One exchange in progress, awaited by every concurrent miss on its key.
 /// Its outcome — token or failure — goes to all of them; it leaves the map
 /// when it completes, so a failure is never served to a later request.
-type Flight = Shared<BoxFuture<'static, Result<String, TokenExchangeFailure>>>;
+type Flight = Shared<BoxFuture<'static, Result<String, TokenExchangeError>>>;
 
 fn inflight() -> &'static Mutex<HashMap<String, Flight>> {
     static INFLIGHT: OnceLock<Mutex<HashMap<String, Flight>>> = OnceLock::new();
@@ -155,7 +155,7 @@ pub(crate) async fn get_or_exchange(
         .entry(key.clone())
         .or_insert_with(|| start_flight(key, cfg.clone(), subject.to_owned()))
         .clone();
-    flight.await.map_err(McpError::from)
+    flight.await.map_err(McpError::TokenExchange)
 }
 
 /// The exchange behind one [`Flight`], spawned so that it finishes and
@@ -179,9 +179,12 @@ fn start_flight(key: String, cfg: TokenExchangeConfig, subject: String) -> Fligh
             .remove(&key);
         outcome
     });
-    async move { task.await.unwrap_or(Err(TokenExchangeFailure::Unavailable)) }
-        .boxed()
-        .shared()
+    async move {
+        task.await
+            .unwrap_or_else(|_| Err(TokenExchangeFailure::Unavailable.into()))
+    }
+    .boxed()
+    .shared()
 }
 
 /// Drop the cached token for `(cfg, subject)` so the next call exchanges
@@ -222,10 +225,10 @@ struct ErrorResponse {
 async fn exchange(
     cfg: &TokenExchangeConfig,
     subject: &str,
-) -> Result<(String, Duration), TokenExchangeFailure> {
+) -> Result<(String, Duration), TokenExchangeError> {
     let scope = cfg.scopes.join(" ");
     let form: Vec<(&str, &str)> = match cfg.profile {
-        None => return Err(TokenExchangeFailure::Misconfigured),
+        None => return Err(TokenExchangeFailure::Misconfigured.into()),
         Some(McpTokenExchangeProfile::EntraObo) => vec![
             ("grant_type", JWT_BEARER_GRANT),
             ("assertion", subject),
@@ -244,12 +247,22 @@ async fn exchange(
     {
         Ok(response) => response,
         Err(e) => {
+            let reason = if e.is_timeout() {
+                "upstream token exchange request timed out".to_string()
+            } else if let Some(cause) = aisix_gateway::upstream_http::transport_diagnostic(&e) {
+                format!("upstream token exchange request failed: {cause}")
+            } else {
+                "upstream token exchange request failed".to_string()
+            };
             tracing::warn!(
                 server = %cfg.server,
                 error = %crate::bridge::sanitize_error_message(&aisix_gateway::transport_error_message(&e.without_url())),
                 "upstream token exchange request failed"
             );
-            return Err(TokenExchangeFailure::Unavailable);
+            return Err(TokenExchangeError::with_diagnostic(
+                TokenExchangeFailure::Unavailable,
+                reason,
+            ));
         }
     };
     let status = response.status();
@@ -271,23 +284,27 @@ async fn exchange(
             ),
             None => (None, None),
         };
-        let gateway_fault = code
-            .as_deref()
-            .is_some_and(|code| GATEWAY_FAULT_ERRORS.contains(&code));
+        let code = code.as_deref();
+        let gateway_fault = code.filter(|code| GATEWAY_FAULT_ERRORS.contains(code));
         // Only a code from the fixed list above is logged verbatim; any
         // other value is caller-influenced IdP text.
         tracing::warn!(
             server = %cfg.server,
             status = status.as_u16(),
-            error = code.as_deref().filter(|_| gateway_fault).unwrap_or("-"),
+            error = gateway_fault.unwrap_or("-"),
             step_up = claims.is_some(),
             "upstream token exchange rejected"
         );
-        return Err(if gateway_fault {
+        let failure = if gateway_fault.is_some() {
             TokenExchangeFailure::Misconfigured
         } else {
             TokenExchangeFailure::SubjectRejected { claims }
-        });
+        };
+        let mut diagnostic = format!("upstream token exchange endpoint returned HTTP {status}");
+        if let Some(code) = gateway_fault.or(code.filter(|code| *code == "invalid_grant")) {
+            diagnostic.push_str(&format!(" ({code})"));
+        }
+        return Err(TokenExchangeError::with_diagnostic(failure, diagnostic));
     }
     if !status.is_success() {
         tracing::warn!(
@@ -295,17 +312,31 @@ async fn exchange(
             status = status.as_u16(),
             "upstream token exchange failed"
         );
-        return Err(TokenExchangeFailure::Unavailable);
+        return Err(TokenExchangeError::with_diagnostic(
+            TokenExchangeFailure::Unavailable,
+            format!("upstream token exchange endpoint returned HTTP {status}"),
+        ));
     }
     let unusable = |reason: &str| {
         tracing::warn!(server = %cfg.server, "upstream token exchange returned {reason}");
-        TokenExchangeFailure::Unavailable
+        TokenExchangeError::with_diagnostic(
+            TokenExchangeFailure::Unavailable,
+            format!("upstream token exchange returned {reason}"),
+        )
     };
-    let token = match response.json::<TokenResponse>().await {
+    let token = match crate::oauth::read_token_response::<TokenResponse>(
+        response,
+        "upstream token exchange endpoint",
+    )
+    .await
+    {
         Ok(token) => token,
-        Err(e) => {
-            aisix_gateway::log_body_read_causes(&e);
-            return Err(unusable("a malformed token response"));
+        Err(reason) => {
+            tracing::warn!(server = %cfg.server, %reason, "upstream token exchange response was unusable");
+            return Err(TokenExchangeError::with_diagnostic(
+                TokenExchangeFailure::Unavailable,
+                reason,
+            ));
         }
     };
     let Some(access_token) = token.access_token.filter(|t| !t.is_empty()) else {
@@ -375,7 +406,12 @@ impl TokenExchangeAuth {
                     server = %self.config.server,
                     "upstream token exchange timed out"
                 );
-                Err(TokenExchangeFailure::Unavailable.into())
+                Err(McpError::TokenExchange(
+                    TokenExchangeError::with_diagnostic(
+                        TokenExchangeFailure::Unavailable,
+                        "waiting for the upstream token exchange timed out",
+                    ),
+                ))
             }
         }
     }
@@ -437,7 +473,15 @@ mod tests {
             server: "s".into(),
         };
         let (result, logged) = capture_logs(exchange(&cfg, "subject-LEAK")).await;
-        assert!(matches!(result, Err(TokenExchangeFailure::Unavailable)));
+        let failure = result.expect_err("nothing listens");
+        assert_eq!(failure.failure, TokenExchangeFailure::Unavailable);
+        assert_eq!(
+            McpError::TokenExchange(failure)
+                .tool_call_failure()
+                .unwrap()
+                .error_message(),
+            "upstream token exchange request failed: connection refused"
+        );
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
         assert!(!logged.contains("LEAK"), "{logged}");
     }

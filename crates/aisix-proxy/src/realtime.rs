@@ -66,7 +66,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aisix_core::models::model::Adapter;
-use aisix_obs::{AccessLog, UsageEvent};
+use aisix_obs::{AccessLog, ErrorSource, UsageEvent};
 use axum::extract::ws::{CloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method};
@@ -1343,7 +1343,7 @@ async fn run_session(
             None => next.await,
         };
 
-        match event {
+        let outbound = match event {
             Dir::FromClient(m) => match m {
                 Some(Ok(AxMessage::Text(text))) => {
                     if !chain.is_empty() {
@@ -1371,15 +1371,9 @@ async fn run_session(
                         }
                     }
                     let text = restamp_session_model_in(text, &requested_model, &upstream_model);
-                    if up_tx.send(TgMessage::Text(text)).await.is_err() {
-                        break;
-                    }
+                    TgMessage::Text(text)
                 }
-                Some(Ok(AxMessage::Binary(b))) => {
-                    if up_tx.send(TgMessage::Binary(b)).await.is_err() {
-                        break;
-                    }
-                }
+                Some(Ok(AxMessage::Binary(b))) => TgMessage::Binary(b),
                 Some(Ok(AxMessage::Close(frame))) => {
                     // The transport has already queued its reply (the
                     // client's code, or the library's 1002 for one that may
@@ -1404,16 +1398,16 @@ async fn run_session(
                     });
                     close_upstream(&mut up_tx, &mut up_rx, frame, |text| {
                         usage.absorb(text);
-                        opening.observe(&state, &model_entry.id, Some(text));
+                        opening.observe(Some(text));
                     })
                     .await;
                     break;
                 }
-                Some(Ok(_)) => {} // ping/pong handled by the transports
+                Some(Ok(_)) => continue, // ping/pong handled by the transports
                 Some(Err(_)) | None => {
                     close_upstream(&mut up_tx, &mut up_rx, None, |text| {
                         usage.absorb(text);
-                        opening.observe(&state, &model_entry.id, Some(text));
+                        opening.observe(Some(text));
                     })
                     .await;
                     break;
@@ -1422,7 +1416,7 @@ async fn run_session(
             Dir::FromUpstream(m) => match m {
                 Some(Ok(TgMessage::Text(text))) => {
                     usage.absorb(&text);
-                    opening.observe(&state, &model_entry.id, Some(&text));
+                    opening.observe(Some(&text));
                     if let Some((content, cap)) = captured
                         .as_mut()
                         .filter(|(content, _)| !content.response_truncated)
@@ -1458,47 +1452,50 @@ async fn run_session(
                     if client_tx.send(AxMessage::Text(text)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
                 Some(Ok(TgMessage::Binary(b))) => {
-                    opening.observe(&state, &model_entry.id, None);
+                    opening.observe(None);
                     if client_tx.send(AxMessage::Binary(b)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                Some(Ok(TgMessage::Close(frame))) => {
-                    let end = match &frame {
-                        Some(f) => UpstreamEnd::Close(f.code.into(), &f.reason),
-                        None => UpstreamEnd::NoStatus,
+                result => {
+                    let transport_error;
+                    let end = match &result {
+                        Some(Ok(TgMessage::Close(Some(frame)))) => {
+                            UpstreamEnd::Close(frame.code.into(), &frame.reason)
+                        }
+                        Some(Ok(TgMessage::Close(None))) => UpstreamEnd::NoStatus,
+                        Some(Ok(_)) => continue, // ping/pong/raw frames
+                        Some(Err(err)) => {
+                            tracing::debug!(error = %err, "realtime upstream stream error");
+                            transport_error = aisix_gateway::error_with_causes(err);
+                            UpstreamEnd::Failed(&transport_error)
+                        }
+                        None => UpstreamEnd::Dropped,
                     };
-                    close_client_after_upstream(&mut client_tx, end, opening.refused()).await;
-                    break;
-                }
-                Some(Ok(_)) => {} // ping/pong/raw frames
-                Some(Err(e)) => {
-                    tracing::debug!(error = %e, "realtime upstream stream error");
-                    let error = aisix_gateway::error_with_causes(&e);
-                    close_client_after_upstream(
-                        &mut client_tx,
-                        UpstreamEnd::Failed(&error),
-                        opening.refused(),
-                    )
-                    .await;
-                    if !opening.refused() {
+                    if let Some((error, frame)) =
+                        close_client_after_upstream(&mut client_tx, end, opening.refused()).await
+                    {
                         close_status = 502;
-                        session_error = Some(ProxyError::Bridge(BridgeError::Transport(error)));
+                        session_error = Some(error);
+                        client_error_frame = frame;
                     }
                     break;
                 }
-                None => {
-                    close_client_after_upstream(
-                        &mut client_tx,
-                        UpstreamEnd::Dropped,
-                        opening.refused(),
-                    )
-                    .await;
-                    break;
-                }
             },
+        };
+        if let Err(err) = up_tx.send(outbound).await {
+            if !opening.refused() {
+                close_status = 502;
+                session_error = Some(upstream_transport_error(format!(
+                    "upstream websocket write failed: {}",
+                    aisix_gateway::error_with_causes(&err)
+                )));
+            }
+            break;
         }
     }
 
@@ -1517,7 +1514,6 @@ async fn run_session(
     let mut refusal_frame = None;
     if let Some(refusal) = refusal {
         close_status = refusal.error.http_status();
-        crate::attempt::RoutingTelemetry::record_deployment(&state, &model_entry.id, close_status);
         session_error = Some(ProxyError::Bridge(crate::cooldown::note_failure(
             &state.runtime_status,
             &model_entry.id,
@@ -1525,15 +1521,22 @@ async fn run_session(
             refusal.error,
         )));
         refusal_frame = Some(refusal.frame);
-    } else if !opening.usable {
-        // No frame took this sample. A session that an upstream failure ended
-        // says so; otherwise the upgrade itself was the success.
-        let upstream_failed = session_error
-            .as_ref()
-            .is_some_and(|e| crate::attempt::error_source(e) == aisix_obs::ErrorSource::Upstream);
-        let status = if upstream_failed { close_status } else { 200 };
-        crate::attempt::RoutingTelemetry::record_deployment(&state, &model_entry.id, status);
     }
+    let error_source = session_error
+        .as_ref()
+        .map_or(ErrorSource::None, crate::attempt::error_source);
+    // Once the session is usable, either peer may be waiting for input.
+    let idle_after_open = opening.usable
+        && matches!(
+            session_error.as_ref(),
+            Some(ProxyError::Bridge(BridgeError::Timeout { .. }))
+        );
+    let deployment_status = if error_source == ErrorSource::Upstream && !idle_after_open {
+        close_status
+    } else {
+        200
+    };
+    crate::attempt::RoutingTelemetry::record_deployment(&state, &model_entry.id, deployment_status);
     let provider_request_id = if refusal_frame.is_some() {
         upgrade_request_id
     } else {
@@ -1583,9 +1586,7 @@ async fn run_session(
             ..Default::default()
         },
         close_status,
-        session_error
-            .as_ref()
-            .map_or(aisix_obs::ErrorSource::None, crate::attempt::error_source),
+        error_source,
         elapsed,
     );
     let mut event = UsageEvent {
@@ -1657,9 +1658,14 @@ async fn run_session(
         .as_deref()
         .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
         .or_else(|| {
-            captured
-                .map(|(content, _)| content)
-                .filter(|_| session_error.is_some() && !event.guardrail_blocked)
+            let (content, cap) =
+                captured.filter(|_| session_error.is_some() && !event.guardrail_blocked)?;
+            Some(match client_error_frame.as_deref() {
+                Some(frame) if content.response.is_empty() && !content.response_truncated => {
+                    content.with_response(frame, cap)
+                }
+                _ => content,
+            })
         })
         .or_else(|| {
             client_error_frame
@@ -1752,9 +1758,8 @@ struct SessionOpening {
 }
 
 impl SessionOpening {
-    /// Note one upstream frame, `text` being `None` for a binary one. The first
-    /// usable frame is what counts the upgrade as a deployment success.
-    fn observe(&mut self, state: &ProxyState, model_id: &str, text: Option<&str>) {
+    /// Note one upstream frame, `text` being `None` for a binary one.
+    fn observe(&mut self, text: Option<&str>) {
         if self.usable {
             return;
         }
@@ -1770,10 +1775,6 @@ impl SessionOpening {
             None => {
                 self.usable = true;
                 self.refusal = None;
-                // A completed upgrade answers `101`, which is a success; the
-                // deployment families classify by HTTP outcome, so it counts
-                // as a `200`.
-                crate::attempt::RoutingTelemetry::record_deployment(state, model_id, 200);
             }
         }
     }
@@ -1865,63 +1866,75 @@ enum UpstreamEnd<'a> {
 /// …) with exactly this frame and drops the original code, so it is
 /// indistinguishable from the peer sending it itself.
 const LIBRARY_REJECTED_CLOSE: (u16, &str) = (1002, "Protocol violation");
+const UPSTREAM_CONNECTION_ENDED: &str = "upstream websocket connection ended without a close frame";
+
+fn upstream_close_message(frame: Option<(u16, &str)>, include_reason: bool) -> String {
+    match frame {
+        Some(LIBRARY_REJECTED_CLOSE) => {
+            "upstream websocket sent a close frame the gateway cannot relay: an invalid \
+             close code, or 1002 \"Protocol violation\""
+                .to_owned()
+        }
+        Some((code, reason)) if include_reason && !reason.is_empty() => {
+            format!("upstream websocket closed with code {code}: {reason}")
+        }
+        Some((code, _)) => format!("upstream websocket closed with code {code}"),
+        None => "upstream websocket closed without a status code".to_owned(),
+    }
+}
+
+fn upstream_transport_error(detail: impl Into<String>) -> ProxyError {
+    ProxyError::Bridge(BridgeError::Transport(detail.into()))
+}
 
 /// Relay the upstream's end of the session to the client: its code and
 /// reason when the upstream closed with one that may be sent, 1011
 /// otherwise. An end other than a normal close is preceded by a Realtime
 /// `error` event describing it, since many clients surface only events, unless
 /// the upstream's own error event already told the client (`refused`).
-async fn close_client_after_upstream<S>(client_tx: &mut S, end: UpstreamEnd<'_>, refused: bool)
+async fn close_client_after_upstream<S>(
+    client_tx: &mut S,
+    end: UpstreamEnd<'_>,
+    refused: bool,
+) -> Option<(ProxyError, Option<String>)>
 where
     S: futures::Sink<AxMessage> + Unpin,
 {
     let (code, reason, message) = match end {
         UpstreamEnd::Close(1000, reason) => (1000, reason, None),
-        UpstreamEnd::Close(code, reason) if (code, reason) == LIBRARY_REJECTED_CLOSE => (
-            1011,
-            "",
-            Some(
-                "upstream websocket sent a close frame the gateway cannot relay: an invalid \
-                 close code, or 1002 \"Protocol violation\""
-                    .to_string(),
-            ),
-        ),
-        UpstreamEnd::Close(code, reason) => (
-            if sendable_close_code(code) {
-                code
+        UpstreamEnd::Close(code, reason) => {
+            let message =
+                upstream_close_message(Some((code, reason)), /* include_reason */ true);
+            if (code, reason) == LIBRARY_REJECTED_CLOSE {
+                (1011, "", Some(message))
+            } else if sendable_close_code(code) {
+                (code, reason, Some(message))
             } else {
-                1011
-            },
-            reason,
-            Some(if reason.is_empty() {
-                format!("upstream websocket closed with code {code}")
-            } else {
-                format!("upstream websocket closed with code {code}: {reason}")
-            }),
-        ),
+                (1011, reason, Some(message))
+            }
+        }
         UpstreamEnd::NoStatus => (
             1011,
             "",
-            Some("upstream websocket closed without a status code".to_string()),
+            Some(upstream_close_message(None, /* include_reason */ true)),
         ),
         UpstreamEnd::Failed(error) => (
             1011,
             "upstream error",
             Some(format!("upstream websocket connection failed: {error}")),
         ),
-        UpstreamEnd::Dropped => (
-            1011,
-            "",
-            Some("upstream websocket connection ended without a close frame".to_string()),
-        ),
+        UpstreamEnd::Dropped => (1011, "", Some(UPSTREAM_CONNECTION_ENDED.to_owned())),
     };
-    if let Some(message) = message.filter(|_| !refused) {
+    let message = message.filter(|_| !refused);
+    let frame = if let Some(message) = &message {
         let event = serde_json::json!({
             "type": "error",
             "error": { "type": "server_error", "message": message }
         });
-        let _ = client_tx.send(AxMessage::Text(event.to_string())).await;
-    }
+        send_client_error_frame(client_tx, event.to_string()).await
+    } else {
+        None
+    };
     let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
     while !reason.is_char_boundary(cut) {
         cut -= 1;
@@ -1932,6 +1945,13 @@ where
             reason: reason[..cut].to_string().into(),
         })))
         .await;
+    message.map(|message| {
+        let error = match end {
+            UpstreamEnd::Failed(error) => upstream_transport_error(error),
+            _ => upstream_transport_error(message),
+        };
+        (error, frame)
+    })
 }
 
 enum Dir {

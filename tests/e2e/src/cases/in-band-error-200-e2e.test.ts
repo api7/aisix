@@ -2,12 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  metricDelta,
   ProxyClient,
+  scrapeMetrics,
   SeedClient,
+  slsLogsFor,
   spawnApp,
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   waitForSlsLog,
   type MockSls,
   type OpenAiUpstream,
@@ -35,6 +39,7 @@ const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("he
 const CREDENTIAL_REF = "mock";
 const SLS_PROJECT = "in-band-200-proj";
 const LOGSTORE = "in-band-200-store";
+const RESPONSES_GROUP = "ib-responses-group";
 
 const PROVIDER_MESSAGE = "Upstream error from Phala: the provider is unavailable";
 const PROVIDER_ERROR = {
@@ -59,6 +64,30 @@ function errorChunk(withId: boolean): string {
 }
 
 const ANSWER = "a plain answer";
+const FAILED_RESPONSE = {
+  id: "resp_failed",
+  object: "response",
+  status: "failed",
+  model: "gpt-4o",
+  output: [],
+  error: { code: "server_error", message: PROVIDER_MESSAGE },
+  usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
+};
+
+const BLOCKED_PHRASE = "a phrase the upstream never says";
+const AUDIO_ERROR_MESSAGE = "Audio transcription upstream is overloaded";
+const audioFailureStream = (text: string): OpenAiUpstreamOptions => ({
+  rawStreamFrames: [
+    `data: ${JSON.stringify({ type: "transcript.text.delta", delta: text })}\r\n\r\n`,
+    `data: ${JSON.stringify({
+      type: "transcript.text.done",
+      text,
+      usage: { type: "tokens", input_tokens: 26, output_tokens: 12, total_tokens: 38 },
+    })}\r\n\r\n`,
+    `event: error\r\ndata: {"type":"error",\r\ndata: "error":{"code":429,"message":"${AUDIO_ERROR_MESSAGE}"}}\r\n\r\n`,
+  ],
+});
+const AUDIO_FAILURE = audioFailureStream("a partial transcript");
 
 function okChunk(delta: Record<string, unknown>, finish: string | null = null): string {
   return JSON.stringify({
@@ -80,7 +109,7 @@ interface Seeded {
   /** `chat` and `responses-native` keys declare the upstream's own
    *  `/v1/responses`; `responses-bridge` ones do not, so that surface is
    *  translated through chat. */
-  kind: "chat" | "responses-native" | "responses-bridge" | "anthropic";
+  kind: "chat" | "responses-native" | "responses-bridge" | "anthropic" | "audio";
 }
 
 const MODELS: Record<string, Seeded> = {
@@ -108,20 +137,14 @@ const MODELS: Record<string, Seeded> = {
     kind: "anthropic",
   },
   "ib-responses-native-failed-ns": {
-    upstream: {
-      nonStreamBody: {
-        id: "resp_failed",
-        object: "response",
-        status: "failed",
-        model: "gpt-4o",
-        output: [],
-        error: { code: "server_error", message: PROVIDER_MESSAGE },
-        usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
-      },
-    },
+    upstream: { nonStreamBody: FAILED_RESPONSE },
     kind: "responses-native",
   },
   "ib-responses-native-bare-ns": {
+    upstream: { nonStreamBody: { error: PROVIDER_ERROR } },
+    kind: "responses-native",
+  },
+  "ib-responses-group-first": {
     upstream: { nonStreamBody: { error: PROVIDER_ERROR } },
     kind: "responses-native",
   },
@@ -163,6 +186,9 @@ const MODELS: Record<string, Seeded> = {
     kind: "chat",
   },
   "ib-chat-empty-error-stream": { upstream: EMPTY_ERROR_STREAM, kind: "chat" },
+  "ib-audio-live": { upstream: AUDIO_FAILURE, kind: "audio" },
+  "ib-audio-held": { upstream: AUDIO_FAILURE, kind: "audio" },
+  "ib-audio-blocked": { upstream: audioFailureStream(BLOCKED_PHRASE), kind: "audio" },
 };
 
 const ROUTE_NS = "ib-route-ns";
@@ -171,10 +197,11 @@ const ROUTE_GUARDED = "ib-route-guarded";
 const ROUTE_GUARDED_PREFIX = "/passthrough/ib-guarded";
 const ROUTE_GUARDED_MIXED = "ib-route-guarded-mixed";
 const ROUTE_GUARDED_MIXED_PREFIX = "/passthrough/ib-guarded-mixed";
-const BLOCKED_PHRASE = "a phrase the upstream never says";
 const GUARDED_ERROR_MESSAGE = `${PROVIDER_MESSAGE}: ${BLOCKED_PHRASE}`;
 const ROUTE_EMPTY = "ib-route-empty";
 const ROUTE_EMPTY_PREFIX = "/passthrough/ib-empty";
+const ROUTE_RESPONSES_FAILED_PREFIX = "/passthrough/ib-responses-failed";
+const ROUTE_RESPONSES_OK_PREFIX = "/passthrough/ib-responses-ok";
 
 describe("an upstream 200 that reports a failure in its body", () => {
   let etcdReachable = false;
@@ -188,6 +215,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
     if (!etcdReachable) return;
     sls = await startMockSls();
     app = await spawnApp({
+      logLevel: "info",
       extraEnv: {
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_SECRET`]: "mock-secret",
@@ -204,6 +232,16 @@ describe("an upstream 200 that reports a failure in its body", () => {
       credential_ref: CREDENTIAL_REF,
       content_mode: "metadata_only",
     });
+    const outputGuard = await seed.createGuardrail(
+      {
+        name: "ib-output-block",
+        enabled: true,
+        hook_point: "output",
+        kind: "keyword",
+        patterns: [{ kind: "literal", value: BLOCKED_PHRASE }],
+      },
+      { attach: false },
+    );
     for (const [model, { upstream: opts, kind }] of Object.entries(MODELS)) {
       const upstream = await startOpenAiUpstream(opts);
       upstreams.push(upstream);
@@ -229,25 +267,21 @@ describe("an upstream 200 that reports a failure in its body", () => {
         api_base: `${upstream.baseUrl}/v1`,
         ...(kind === "responses-bridge" ? { apis: {} } : {}),
       });
-      await seed.createModel({
+      const seededModel = await seed.createModel({
         display_name: model,
         provider: "openai",
-        model_name: "qwen/qwen-2.5-7b-instruct",
+        model_name: kind === "audio" ? "gpt-4o-transcribe" : "qwen/qwen-2.5-7b-instruct",
         provider_key_id: pk.id,
       });
+      if (model === "ib-audio-held" || model === "ib-audio-blocked") {
+        await seed.update("guardrail_attachments", randomUUID(), {
+          guardrail_id: outputGuard.id,
+          scope_type: "model",
+          scope_id: seededModel.id,
+          priority: 100,
+        });
+      }
     }
-    // An output guardrail on one route: the error body is the provider's
-    // failure, not an answer for it to read.
-    const outputGuard = await seed.createGuardrail(
-      {
-        name: "ib-output-block",
-        enabled: true,
-        hook_point: "output",
-        kind: "keyword",
-        patterns: [{ kind: "literal", value: BLOCKED_PHRASE }],
-      },
-      { attach: false },
-    );
     for (const [name, prefix, opts] of [
       [ROUTE_NS, ROUTE_NS_PREFIX, { nonStreamBody: { error: PROVIDER_ERROR } }],
       // The error itself names the blocked phrase: scanning it would block.
@@ -273,6 +307,8 @@ describe("an upstream 200 that reports a failure in its body", () => {
         },
       ],
       [ROUTE_EMPTY, ROUTE_EMPTY_PREFIX, EMPTY_ERROR_STREAM],
+      ["ib-route-responses-failed", ROUTE_RESPONSES_FAILED_PREFIX, MODELS["ib-responses-native-failed-ns"].upstream],
+      ["ib-route-responses-ok", ROUTE_RESPONSES_OK_PREFIX, MODELS["ib-responses-native-ok-ns"].upstream],
     ] as const) {
       const upstream = await startOpenAiUpstream(opts);
       upstreams.push(upstream);
@@ -296,11 +332,22 @@ describe("an upstream 200 that reports a failure in its body", () => {
         });
       }
     }
+    await seed.createModel({
+      display_name: RESPONSES_GROUP,
+      routing: {
+        strategy: "failover",
+        targets: [
+          { model: "ib-responses-group-first" },
+          { model: "ib-responses-native-failed-ns" },
+        ],
+        max_fallbacks: 1,
+      },
+    });
     // Seeded last: the key authenticating implies the whole seed set is in
     // the snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: Object.keys(MODELS),
+      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP],
       allowed_routes: ["*"],
     });
     const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -336,6 +383,26 @@ describe("an upstream 200 that reports a failure in its body", () => {
       `the usage row for ${requestId}`,
       20_000,
     );
+  }
+
+  async function postAudio(endpoint: string, model: string) {
+    const form = new FormData();
+    form.set("model", model);
+    form.set("stream", "true");
+    form.set("file", new Blob(["ID3"], { type: "audio/mpeg" }), "a.mp3");
+    const res = await fetch(`${app!.proxyUrl}/v1/audio/${endpoint}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+      body: form,
+    });
+    const requestId = res.headers.get("x-aisix-request-id") ?? "";
+    expect(requestId).not.toBe("");
+    return {
+      status: res.status,
+      contentType: res.headers.get("content-type"),
+      requestId,
+      text: await res.text(),
+    };
   }
 
   function expectInBandFailure(row: Map<string, string>, status: string, message: string): void {
@@ -457,26 +524,108 @@ describe("an upstream 200 that reports a failure in its body", () => {
     expectInBandFailure(await usageRow(res.requestId), "502", PROVIDER_MESSAGE);
   });
 
-  test("responses (native): a failed response object is relayed as the answer, with its usage", async (ctx) => {
+  for (const route of ["native", "passthrough"]) {
+    test(`responses (${route}): a failed response object is relayed with its usage and recorded as a failure`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const model = "ib-responses-native-failed-ns";
+      const path = route === "native" ? "/v1/responses" : `${ROUTE_RESPONSES_FAILED_PREFIX}/v1/responses`;
+      const before = await scrapeMetrics(app.metricsUrl);
+      const res = await post(path, { model, input: "hi" });
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({
+        ...FAILED_RESPONSE,
+        model: route === "native" ? model : FAILED_RESPONSE.model,
+      });
+      const row = await usageRow(res.requestId);
+      expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+      expect(row.get("prompt_tokens")).toBe("7");
+      expect(row.get("completion_tokens")).toBe("2");
+      expect(row.get("total_tokens")).toBe("9");
+      const line = await waitForLogLine(
+        app,
+        (line) => line.includes("proxy request completed") && line.includes(`request_id="${res.requestId}"`),
+        "the failed response's access-log line",
+      );
+      expect(line).toContain(`status_code=${row.get("status_code")}`);
+      expect(line).toContain(`error_class="${row.get("error_class")}"`);
+      expect(line).toContain(`error=${JSON.stringify(row.get("error_message"))}`);
+      if (route === "native") {
+        const after = await scrapeMetrics(app.metricsUrl);
+        expect(metricDelta(before, after, "aisix_deployment_failure_responses_total", { model })).toBe(1);
+        expect(metricDelta(before, after, "aisix_deployment_success_responses_total", { model })).toBe(0);
+      }
+    });
+
+    test(`responses (${route}): a completed response with a null error is a success`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const path = route === "native" ? "/v1/responses" : `${ROUTE_RESPONSES_OK_PREFIX}/v1/responses`;
+      const res = await post(path, { model: "ib-responses-native-ok-ns", input: "hi" });
+      expect(res.status).toBe(200);
+      expect(res.text).toContain(ANSWER);
+      expectClean(await usageRow(res.requestId));
+    });
+  }
+
+  test("responses: a failed response object from a fallback counts as one failed deployment attempt", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post("/v1/responses", { model: "ib-responses-native-failed-ns", input: "hi" });
+    const before = await scrapeMetrics(app.metricsUrl);
+    const res = await post("/v1/responses", { model: RESPONSES_GROUP, input: "hi" });
     expect(res.status).toBe(200);
-    const body = JSON.parse(res.text);
-    expect(body.status).toBe("failed");
-    expect(body.error.message).toBe(PROVIDER_MESSAGE);
-    const row = await usageRow(res.requestId);
-    expectClean(row);
-    expect(row.get("prompt_tokens")).toBe("7");
-    expect(row.get("completion_tokens")).toBe("2");
+    expect(JSON.parse(res.text)).toMatchObject({ status: "failed", error: FAILED_RESPONSE.error });
+    const row = await waitForSlsLog(
+      sls,
+      LOGSTORE,
+      (row) => row.get("request_id") === res.requestId && row.get("is_final_attempt") === "true",
+      "the fallback's terminal usage row",
+    );
+    expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+    expect(row.get("attempt_kind")).toBe("fallback");
+    expect(row.get("total_tokens")).toBe("9");
+
+    const later = await post("/v1/responses", { model: "ib-responses-native-ok-ns", input: "hi" });
+    expect(later.status).toBe(200);
+    await usageRow(later.requestId);
+    expect(slsLogsFor(sls, LOGSTORE).filter(
+      (row) => row.get("request_id") === res.requestId && row.get("attempt_kind") === "fallback",
+    )).toHaveLength(1);
+
+    const after = await scrapeMetrics(app.metricsUrl);
+    const target = { model: "ib-responses-native-failed-ns" };
+    const fallback = { model: RESPONSES_GROUP, fallback_model: target.model };
+    expect(metricDelta(before, after, "aisix_deployment_requests_total", target)).toBe(1);
+    expect(metricDelta(before, after, "aisix_deployment_failure_responses_total", target)).toBe(1);
+    expect(metricDelta(before, after, "aisix_routing_failed_fallbacks_total", fallback)).toBe(1);
+    expect(metricDelta(before, after, "aisix_routing_successful_fallbacks_total", fallback)).toBe(0);
   });
 
-  test("responses (native): a completed response with a null error is a success", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post("/v1/responses", { model: "ib-responses-native-ok-ns", input: "hi" });
-    expect(res.status).toBe(200);
-    expect(res.text).toContain(ANSWER);
-    expectClean(await usageRow(res.requestId));
-  });
+  for (const endpoint of ["transcriptions", "translations"]) {
+    test(`audio ${endpoint}: a held stream records the same failure and usage as the live relay`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const held = await postAudio(endpoint, "ib-audio-held");
+      const live = await postAudio(endpoint, "ib-audio-live");
+      const refusal = await postAudio(endpoint, "ib-audio-blocked");
+
+      expect(refusal.status).toBe(422);
+      expect(JSON.parse(refusal.text).error.type).toBe("content_filter");
+      // The later request's row follows the two relay requests in the exporter queue.
+      const blockRow = await usageRow(refusal.requestId);
+      expect(blockRow.get("error_class")).toBe("content_filter");
+      expect(blockRow.get("prompt_tokens")).toBe("26");
+      expect(blockRow.get("completion_tokens")).toBe("12");
+
+      for (const res of [live, held]) {
+        expect(res.status).toBe(200);
+        expect(res.contentType).toContain("text/event-stream");
+        expect(res.text).toBe(AUDIO_FAILURE.rawStreamFrames!.join(""));
+        const rows = slsLogsFor(sls, LOGSTORE).filter((row) => row.get("request_id") === res.requestId);
+        expect(rows).toHaveLength(1);
+        expectInBandFailure(rows[0], "429", AUDIO_ERROR_MESSAGE);
+        expect(rows[0].get("prompt_tokens")).toBe("26");
+        expect(rows[0].get("completion_tokens")).toBe("12");
+        expect(rows[0].get("total_tokens")).toBe("38");
+      }
+    });
+  }
 
   test("passthrough route: a relayed error body records the failure", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
