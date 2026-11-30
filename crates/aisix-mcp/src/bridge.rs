@@ -1609,7 +1609,8 @@ mod tests {
                 std::any::TypeId::of::<()>(),
                 Box::new(failure),
             );
-            let text = request_error(rmcp::ServiceError::TransportSend(transport)).to_string();
+            let text = request_error(rmcp::ServiceError::TransportSend(transport), "tools/call")
+                .to_string();
             assert!(text.to_lowercase().contains("refused"), "{text}");
         }
     }
