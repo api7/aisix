@@ -567,13 +567,24 @@ fn transport_error_redactor(
     headers: &HashMap<HeaderName, HeaderValue>,
 ) -> ErrorRedactor {
     headers
-        .values()
-        .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .iter()
+        .filter_map(|(name, value)| Some((name, std::str::from_utf8(value.as_bytes()).ok()?)))
         .fold(
             ErrorRedactor::default()
                 .url_query(url)
                 .secret(bearer_token.unwrap_or_default()),
-            ErrorRedactor::header_value,
+            |redactor, (name, value)| {
+                if name == http::header::AUTHORIZATION {
+                    if let Some((_, token)) = value
+                        .trim_ascii()
+                        .split_once([' ', '\t'])
+                        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    {
+                        return redactor.secret(value).secret(token.trim_ascii());
+                    }
+                }
+                redactor.header_value(value)
+            },
         )
 }
 
@@ -1774,6 +1785,31 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "upstream MCP request failed: tools/call: JSON-RPC error -32603: configuration rejected ***, ***, or ***",
+        );
+    }
+
+    #[test]
+    fn deferred_error_logs_mask_a_short_bearer_token() {
+        let headers = HashMap::from([
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("bEaReR  z0"),
+            ),
+            (
+                HeaderName::from_static("x-fixture-team"),
+                HeaderValue::from_static("team q7"),
+            ),
+        ]);
+        let redactor = transport_error_redactor("https://example.invalid/mcp", None, &headers);
+        let data = ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            "credential z0 rejected for route q7",
+            None,
+        );
+        let error = request_error(rmcp::ServiceError::McpError(data), "tools/call", &redactor);
+        assert_eq!(
+            error.to_string(),
+            "upstream MCP request failed: tools/call: JSON-RPC error -32603: credential *** rejected for route q7",
         );
     }
 
