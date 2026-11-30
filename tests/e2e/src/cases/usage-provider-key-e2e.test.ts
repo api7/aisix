@@ -179,10 +179,11 @@ describe("Provider Key IDs in managed usage telemetry", () => {
     const before = fallback.receivedRequests.length;
     const miss = await chat(FALLBACK, "cache this reply");
     expect(miss.status).toBe(200);
-    const body = await miss.text();
+    const body = await miss.json();
     const hit = await chat(FALLBACK, "cache this reply");
     expect(hit.status).toBe(200);
-    expect(await hit.text()).toBe(body);
+    // The gateway stamps `created` when it renders each response.
+    expect(await hit.json()).toEqual({ ...body, created: expect.any(Number) });
     expect(fallback.receivedRequests).toHaveLength(before + 1);
 
     expect(await usageFor(miss.headers.get("x-aisix-request-id")!)).toMatchObject([
