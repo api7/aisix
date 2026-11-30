@@ -163,28 +163,13 @@ impl McpError {
     pub(crate) fn credential_failure(reason: impl Into<String>) -> Self {
         Self::reported(ToolCallFailure::CredentialUnavailable(reason.into()))
     }
-
-    /// Mark a token-exchange failure as one that followed upstream contact:
-    /// the upstream rejected the previous token with a `401` and it was the
-    /// re-exchange that failed.
-    pub(crate) fn after_upstream_contact(self) -> Self {
-        match self {
-            McpError::TokenExchange(error) => McpError::TokenExchange(TokenExchangeError {
-                reached_upstream: true,
-                ..error
-            }),
-            other => other,
-        }
-    }
 }
 
-/// A failed token exchange and whether the operation that hit it had
-/// already contacted the upstream server.
+/// A failed token exchange and the gateway's diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{failure}")]
 pub struct TokenExchangeError {
     pub failure: TokenExchangeFailure,
-    pub reached_upstream: bool,
     diagnostic: Option<String>,
 }
 
@@ -192,7 +177,6 @@ impl From<TokenExchangeFailure> for TokenExchangeError {
     fn from(failure: TokenExchangeFailure) -> Self {
         Self {
             failure,
-            reached_upstream: false,
             diagnostic: None,
         }
     }
@@ -233,13 +217,11 @@ pub enum TokenExchangeFailure {
     Unavailable,
 }
 
-/// A failed attempt to use a caller's stored upstream token, and whether the
-/// operation that hit it had already contacted the upstream server.
+/// A failed attempt to use a caller's stored upstream token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{failure}")]
 pub struct UserOAuthError {
     pub failure: UserOAuthFailure,
-    pub reached_upstream: bool,
     diagnostic: Option<String>,
 }
 
@@ -247,7 +229,6 @@ impl From<UserOAuthFailure> for UserOAuthError {
     fn from(failure: UserOAuthFailure) -> Self {
         Self {
             failure,
-            reached_upstream: false,
             diagnostic: None,
         }
     }

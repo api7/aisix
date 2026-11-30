@@ -298,13 +298,8 @@ impl OpenApiBridge {
         let mut attempt = 0;
         let response = loop {
             attempt += 1;
-            let mut request = http_client().request(method.clone(), url.clone());
-            request = match self.apply_auth(request, deadline).await {
-                Ok(request) => request,
-                // The REST API already rejected the previous token.
-                Err(error) if attempt > 1 => return Err(error.after_upstream_contact()),
-                Err(error) => return Err(error),
-            };
+            let request = http_client().request(method.clone(), url.clone());
+            let mut request = self.apply_auth(request, deadline).await?;
             if !query.is_empty() {
                 request = request.query(&query);
             }
@@ -316,10 +311,16 @@ impl OpenApiBridge {
             // returned to the agent; sanitizing bounds it and strips
             // log-injection vectors. The URL stays out: it carries the tool's
             // arguments, and a long one would push the cause past the bound.
-            let response = tokio::time::timeout_at(deadline, request.send())
-                .await
-                .map_err(|_| openapi_timed_out("upstream OpenAPI request"))?
+            let request = request
+                .build()
                 .map_err(|e| transport_error("upstream OpenAPI request", e))?;
+            let response = tokio::time::timeout_at(deadline, async {
+                crate::gateway::note_tool_dispatch();
+                http_client().execute(request).await
+            })
+            .await
+            .map_err(|_| openapi_timed_out("upstream OpenAPI request"))?
+            .map_err(|e| transport_error("upstream OpenAPI request", e))?;
             if response.status() != reqwest::StatusCode::UNAUTHORIZED {
                 break response;
             }

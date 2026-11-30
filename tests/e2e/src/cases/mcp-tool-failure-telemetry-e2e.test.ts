@@ -63,6 +63,7 @@ describe.each(["full", "metadata_only"] as const)(
     let sls: MockSls | undefined;
     let otlp: MockOtlp | undefined;
     let faulty: McpUpstream | undefined;
+    let rejectsToken: McpUpstream | undefined;
     let rest: RestUpstream | undefined;
     let tokenEndpoint: HttpServer | undefined;
     const tokenRequests: string[] = [];
@@ -77,6 +78,12 @@ describe.each(["full", "metadata_only"] as const)(
       tokenEndpoint = createHttpServer((req, res) => {
         tokenRequests.push(req.method ?? "");
         req.resume();
+        if (req.url === "/issue") {
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({ access_token: "issued-token", expires_in: 3600 }),
+          );
+          return;
+        }
         res.writeHead(401, { "content-type": "application/json" }).end(
           JSON.stringify({ error: "invalid_client", error_description: TOKEN_SENTINEL }),
         );
@@ -97,6 +104,9 @@ describe.each(["full", "metadata_only"] as const)(
           rpcerror: { kind: "jsonrpc", code: -32000, message: TOOL_TEXT },
           hangs: { kind: "hang" },
         },
+      });
+      rejectsToken = await startMcpUpstream("rejects-token", {
+        rejectAuthorization: () => true,
       });
       app = await spawnApp({
         extraEnv: {
@@ -161,6 +171,13 @@ describe.each(["full", "metadata_only"] as const)(
         enabled: true,
         ...oauth,
       });
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "rejectstoken",
+        url: rejectsToken.url,
+        enabled: true,
+        ...oauth,
+        token_url: `http://127.0.0.1:${tokenPort}/issue`,
+      });
       const erp = {
         type: "openapi",
         url: rest.baseUrl,
@@ -168,7 +185,14 @@ describe.each(["full", "metadata_only"] as const)(
         spec: {
           openapi: "3.0.0",
           info: { title: "ERP", version: "1.0.0" },
-          paths: { "/fail": { get: { operationId: "failAlways" } } },
+          paths: {
+            "/fail": { get: { operationId: "failAlways" } },
+            "/items/{id}": {
+              get: { operationId: "getItem", parameters: [
+                { in: "path", name: "id", required: true, schema: { type: "string" } },
+              ] },
+            },
+          },
         },
       };
       await seed.update("mcp_servers", randomUUID(), { name: "erp", ...erp });
@@ -206,6 +230,7 @@ describe.each(["full", "metadata_only"] as const)(
       await sls?.close();
       await otlp?.close();
       await faulty?.close();
+      await rejectsToken?.close();
       await rest?.close();
       if (tokenEndpoint) {
         await new Promise<void>((resolve) => tokenEndpoint!.close(() => resolve()));
@@ -246,34 +271,39 @@ describe.each(["full", "metadata_only"] as const)(
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const spans = otlp!.spans.filter((s) => s.traceId === traceId);
-        if (spans.some((s) => s.attributes["gen_ai.operation.name"] === "execute_tool")) {
+        if (spans.some((s) => s.kind === 2)) {
           return spans;
         }
         await new Promise((r) => setTimeout(r, 100));
       }
-      throw new Error(`no execute_tool span in trace ${traceId}`);
+      throw new Error(`no SERVER span in trace ${traceId}`);
     }
 
     /** The row and the tool span say the same thing about how the call ended. */
-    async function expectTelemetry(answer: RpcAnswer, failure: Failure | null) {
+    async function expectTelemetry(answer: RpcAnswer, failure: Failure | null, dispatched = true) {
       const row = await rowOf(answer.requestId);
       expect(row.get("status_code")).toBe("200");
       expect(row.get("error_class")).toBe(failure?.errorClass);
       expect(row.get("error_message")).toBe(failure?.errorMessage);
 
       const spans = await spansOf(row);
-      const tool = spans.find((s) => s.attributes["gen_ai.operation.name"] === "execute_tool")!;
-      expect(tool.kind, "the tool span is a CLIENT span").toBe(3);
-      expect(tool.statusCode).toBe(failure ? 2 : 0);
-      expect(tool.attributes["error.type"]).toBe(failure?.errorClass);
-      expect(tool.attributes["aisix.error_class"]).toBe(failure?.errorClass);
-      expect(tool.attributes["aisix.error_message"]).toBe(failure?.errorMessage);
-      expect(tool.attributes["http.response.status_code"]).toBe(200);
+      const tool = spans.find((s) => s.attributes["gen_ai.operation.name"] === "execute_tool");
+      if (dispatched) {
+        expect(tool?.kind, "the tool span is a CLIENT span").toBe(3);
+        expect(tool!.statusCode).toBe(failure ? 2 : 0);
+        expect(tool!.attributes["error.type"]).toBe(failure?.errorClass);
+        expect(tool!.attributes["aisix.error_class"]).toBe(failure?.errorClass);
+        expect(tool!.attributes["aisix.error_message"]).toBe(failure?.errorMessage);
+        expect(tool!.attributes["http.response.status_code"]).toBe(200);
+      } else {
+        expect(tool).toBeUndefined();
+        expect(row.get("upstream_latency_ms")).toBe("0");
+      }
       const server = spans.find((s) => s.kind === 2);
       expect(server, "the request has a SERVER span").toBeDefined();
       expect(server!.statusCode, "a 200 leaves the SERVER span unset").toBe(0);
       expect(server!.attributes["error.type"]).toBeUndefined();
-      return { row, tool };
+      return { row, tool, spans };
     }
 
     function expectJsonRpcFailure(answer: RpcAnswer, server: string) {
@@ -300,16 +330,16 @@ describe.each(["full", "metadata_only"] as const)(
         errorMessage: "MCP tool returned isError",
       });
 
-      const exported = JSON.stringify(Object.fromEntries(row)) + JSON.stringify(tool.attributes);
+      const exported = JSON.stringify(Object.fromEntries(row)) + JSON.stringify(tool!.attributes);
       expect(exported, "the output mask holds on a failure row").not.toContain(EMAIL);
       if (mode === "full") {
         expect(row.get("response")).toContain(SENTINEL);
         expect(row.get("response")).toContain("[EMAIL_REDACTED]");
-        expect(String(tool.attributes["gen_ai.tool.call.result"])).toContain(SENTINEL);
+        expect(String(tool!.attributes["gen_ai.tool.call.result"])).toContain(SENTINEL);
       } else {
         expect(exported, "metadata_only exports nothing the tool said").not.toContain(SENTINEL);
         expect(row.get("response")).toBeUndefined();
-        expect(tool.attributes["gen_ai.tool.call.result"]).toBeUndefined();
+        expect(tool!.attributes["gen_ai.tool.call.result"]).toBeUndefined();
       }
     });
 
@@ -355,6 +385,7 @@ describe.each(["full", "metadata_only"] as const)(
         "signedout",
         "credential_error",
         "upstream OAuth token endpoint connection failed: connection refused",
+        false,
       ],
       [
         "an openapi tool that does not exist",
@@ -362,6 +393,7 @@ describe.each(["full", "metadata_only"] as const)(
         "erp",
         "tool_not_found",
         "MCP tool not found",
+        false,
       ],
       [
         "JSON-RPC error inside a 200",
@@ -370,13 +402,13 @@ describe.each(["full", "metadata_only"] as const)(
         "upstream_in_band",
         "upstream MCP server returned JSON-RPC error -32000",
       ],
-    ] as const)("%s", async ([, tool, server, errorClass, errorMessage], ctx) => {
+    ] as const)("%s", async ([, tool, server, errorClass, errorMessage, dispatched], ctx) => {
       if (!etcdReachable) return ctx.skip();
       const answer = await callTool(tool, { text: "hi" });
       expectJsonRpcFailure(answer, server);
 
-      const { row, tool: span } = await expectTelemetry(answer, { errorClass, errorMessage });
-      const exported = JSON.stringify(Object.fromEntries(row)) + JSON.stringify(span.attributes);
+      const { row, tool: span } = await expectTelemetry(answer, { errorClass, errorMessage }, dispatched);
+      const exported = JSON.stringify([Object.fromEntries(row), span?.attributes]);
       expect(exported, "what the upstream said stays out").not.toContain(SENTINEL);
       expect(exported).not.toContain(TOKEN_QUERY_SENTINEL);
     });
@@ -402,7 +434,7 @@ describe.each(["full", "metadata_only"] as const)(
       const answer = await rpc("tools/call", { name, arguments: {} }, CALLER, path);
       expect(answer.status).toBe(200);
       expect(answer.body.error).toMatchObject({ code: -32602, message });
-      await expectTelemetry(answer, { errorClass, errorMessage });
+      await expectTelemetry(answer, { errorClass, errorMessage }, false);
     });
 
     test.for([
@@ -419,14 +451,39 @@ describe.each(["full", "metadata_only"] as const)(
       expect(tokenRequests.slice(before)).toEqual(["POST"]);
       expect(faulty!.received.length).toBe(nativeCalls);
 
-      const { row, tool } = await expectTelemetry(answer, {
+      const { row, spans } = await expectTelemetry(answer, {
         errorClass: "credential_error",
         errorMessage: "upstream OAuth token endpoint returned HTTP 401 Unauthorized",
-      });
-      const exported = JSON.stringify([answer.body, Object.fromEntries(row), tool.attributes]);
+      }, false);
+      const exported = JSON.stringify([answer.body, Object.fromEntries(row), spans]);
       for (const sentinel of [TOKEN_SENTINEL, TOKEN_QUERY_SENTINEL, OAUTH_SECRET]) {
         expect(exported).not.toContain(sentinel);
       }
+    });
+
+    test("the MCP upstream's own HTTP 401 records a dispatched attempt", async (ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const before = tokenRequests.length;
+      const requests = rejectsToken!.received.length;
+      const answer = await callTool("rejectstoken__echo");
+      expectJsonRpcFailure(answer, "rejectstoken");
+      expect(tokenRequests.slice(before)).toEqual(["POST"]);
+      expect(rejectsToken!.received.length - requests).toBe(1);
+      await expectTelemetry(answer, {
+        errorClass: "upstream_status",
+        errorMessage: "upstream MCP server returned HTTP 401",
+      });
+    });
+
+    test("missing a required OpenAPI path argument records no upstream span", async (ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const answer = await callTool("erp__getitem");
+      expect(answer.status).toBe(200);
+      expect(answer.body.result?.isError).toBe(true);
+      await expectTelemetry(answer, {
+        errorClass: "tool_error",
+        errorMessage: "MCP tool returned isError",
+      }, false);
     });
 
     test("an openapi tool whose API answers 500 reports the status", async (ctx) => {
@@ -468,7 +525,7 @@ describe.each(["full", "metadata_only"] as const)(
       await expectTelemetry(answer, {
         errorClass: "permission_denied",
         errorMessage: "MCP tool access denied",
-      });
+      }, false);
     });
 
     test("the access log and the request counters name the failure as the upstream's", async (ctx) => {

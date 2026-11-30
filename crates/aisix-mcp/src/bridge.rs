@@ -572,7 +572,7 @@ impl RmcpBridge {
                         if matches!(failure, ConnectFailure::Unauthorized(_)) {
                             auth.invalidate();
                         }
-                        failure.into_error().after_upstream_contact()
+                        failure.into_error()
                     })
                 }
                 _ => Err(error),
@@ -691,6 +691,7 @@ impl RmcpBridge {
                     preferred_versions: vec![ProtocolVersion::V_2026_07_28],
                 },
             };
+            crate::gateway::note_tool_dispatch();
             ClientConfig::default()
                 .with_protocol_version(ProtocolVersion::V_2025_11_25)
                 .serve_with_lifecycle(transport, lifecycle)
@@ -1040,13 +1041,16 @@ impl McpBridge for RmcpBridge {
         // per-call quota, budget, and timeout assumption in the gateway. The
         // `_once` variant sends exactly one request; a non-final response is
         // surfaced as a clean tool failure instead of a hidden retry loop.
-        let response = tokio::time::timeout(self.timeout, self.running.call_tool_once(params))
-            .await
-            .map_err(|_| McpError::Upstream {
-                failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
-                detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
-            })?
-            .map_err(|error| request_error(error, "tools/call"))?;
+        let response = tokio::time::timeout(self.timeout, async {
+            crate::gateway::note_tool_dispatch();
+            self.running.call_tool_once(params).await
+        })
+        .await
+        .map_err(|_| McpError::Upstream {
+            failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
+            detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
+        })?
+        .map_err(|error| request_error(error, "tools/call"))?;
         let result = match response {
             CallToolResponse::Complete(result) => result,
             CallToolResponse::InputRequired(_) => {
@@ -1370,10 +1374,6 @@ impl EphemeralBridge {
                 })
             }
         };
-        let after_contact = |mut error: crate::error::UserOAuthError| {
-            error.reached_upstream = true;
-            McpError::UserOAuth(error)
-        };
         match attempt(token.clone()).await {
             Err(ConnectFailure::Unauthorized(_)) => {}
             other => return other.map_err(ConnectFailure::into_error),
@@ -1381,13 +1381,13 @@ impl EphemeralBridge {
         let fresh = manager
             .refresh_rejected_with_diagnostic(&auth.server, subject, &token)
             .await
-            .map_err(after_contact)?;
+            .map_err(McpError::UserOAuth)?;
         match attempt(fresh.clone()).await {
             Err(ConnectFailure::Unauthorized(_)) => {
                 manager
                     .discard_rejected(&auth.server, subject, &fresh)
                     .await;
-                Err(after_contact(
+                Err(McpError::UserOAuth(
                     crate::error::UserOAuthError::with_diagnostic(
                         crate::error::UserOAuthFailure::AuthorizationRequired,
                         "upstream MCP server rejected the refreshed OAuth token with HTTP 401",

@@ -936,7 +936,7 @@ async fn dispatch(
     // it per session; the slot itself is shared, so this handle sees what the
     // handler writes.
     let tools_list_counts = gateway.tools_list_counts();
-    let tool_call_failure = gateway.tool_call_failure();
+    let tool_call = gateway.tool_call_telemetry();
     // The deployment's body cap replaces rmcp's own 4 MiB default inside
     // the service; the proxy-level read above already enforced the same
     // limit, so the two layers can never disagree.
@@ -954,6 +954,7 @@ async fn dispatch(
     };
     crate::attribution::note_upstream_wait_end(true);
     let latency = started.elapsed();
+    let dispatched = tool_call.dispatched();
 
     if let (Some(_), Some(failure)) = (scope, token_exchange_failure.get().cloned()) {
         let response =
@@ -972,16 +973,13 @@ async fn dispatch(
                 response.status().as_u16(),
                 latency,
                 Some(&error),
-                tool_call_failure.get(),
+                tool_call.failure(),
                 monitor_hits,
                 redaction_counts,
                 guardrail_chain.as_ref(),
                 None,
                 trace,
-                // An exchange runs before the upstream is contacted, except
-                // the re-exchange after the upstream rejected a token.
-                /* dispatched */
-                failure.reached_upstream,
+                dispatched,
             );
         }
         return response;
@@ -1004,13 +1002,13 @@ async fn dispatch(
                     failure: failure.failure,
                     server: server.to_owned(),
                 }),
-                tool_call_failure.get(),
+                tool_call.failure(),
                 monitor_hits,
                 redaction_counts,
                 guardrail_chain.as_ref(),
                 None,
                 trace,
-                /* dispatched */ failure.reached_upstream,
+                dispatched,
             );
         }
         return response;
@@ -1055,8 +1053,6 @@ async fn dispatch(
             Ok(bytes) => bytes,
             Err(_) => {
                 crate::attribution::note_error_source(aisix_obs::ErrorSource::Upstream);
-                // The tool call reached the upstream: record it like every
-                // other exit, with the status the caller receives.
                 if is_tool_call {
                     crate::usage_attr::note_client_error_body(&snapshot, || {
                         "invalid upstream response".to_string()
@@ -1082,7 +1078,7 @@ async fn dispatch(
                         guardrail_chain.as_ref(),
                         None,
                         trace,
-                        /* dispatched */ true,
+                        dispatched,
                     );
                 }
                 return (StatusCode::BAD_GATEWAY, "invalid upstream response").into_response();
@@ -1124,7 +1120,7 @@ async fn dispatch(
                         guardrail_chain.as_ref(),
                         None,
                         trace,
-                        /* dispatched */ true,
+                        dispatched,
                     );
                     return jsonrpc_guardrail_block(
                         rpc_id,
@@ -1167,13 +1163,13 @@ async fn dispatch(
             response.status().as_u16(),
             latency,
             transport_refusal.as_ref(),
-            tool_call_failure.get(),
+            tool_call.failure(),
             monitor_hits,
             redaction_counts,
             guardrail_chain.as_ref(),
             capture.as_ref(),
             trace,
-            /* dispatched */ true,
+            dispatched,
         );
         return response;
     }
