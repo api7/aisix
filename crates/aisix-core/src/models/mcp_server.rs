@@ -938,6 +938,7 @@ mod tests {
             secret: None,
             client_id: None,
             token_url: None,
+            token_endpoint_auth_method: None,
             scopes: None,
             token_exchange_profile: None,
             authorization_url: None,
@@ -949,9 +950,10 @@ mod tests {
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();
-        // Unset openapi-mode fields are omitted from the wire shape entirely.
+        // Unset optional fields are omitted from the wire shape.
         assert!(!s.contains("spec"), "got: {s}");
         assert!(!s.contains("api_key_header"), "got: {s}");
+        assert!(!s.contains("token_endpoint_auth_method"), "got: {s}");
         let back: McpServer = serde_json::from_str(&s).unwrap();
         assert_eq!(original, back);
     }
