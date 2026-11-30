@@ -126,7 +126,12 @@ pub(crate) async fn entry(
             .eq(["sse"])
     {
         let snapshot = state.snapshot.load();
-        crate::usage_attr::note_rejected_request_body(&snapshot, raw_body).await;
+        crate::usage_attr::note_rejected_request_body(
+            &snapshot,
+            raw_body,
+            state.request_body_limit_bytes,
+        )
+        .await;
         return reject_with_usage(
             &snapshot,
             ProxyError::InvalidRequest("streamGenerateContent requires alt=sse".into()),
