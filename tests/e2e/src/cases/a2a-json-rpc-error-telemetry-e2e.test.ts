@@ -158,7 +158,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
   });
 
   const request = (name: string, method: string, token = KEY) =>
-    fetch(`${app!.proxyUrl}/a2a/${name}`, {
+    fetch(`${app!.proxyUrl}/a2a/${encodeURIComponent(name)}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -209,8 +209,9 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
   test.for([
     ["unknown", KEY, 404, "invalid_request_error", "unknown A2A agent"],
     ["disabled", KEY, 404, "invalid_request_error", "unknown A2A agent"],
+    ["missing\u2028agent", KEY, 404, "invalid_request_error", "unknown A2A agent", "missingagent"],
     ["refuser", RESTRICTED_KEY, 403, "permission_denied", "this key may not reach A2A agent"],
-  ] as const)("records an undispatched call to %s", async ([agent, token, status, errorClass, message], ctx) => {
+  ] as const)("records an undispatched call to %s", async ([agent, token, status, errorClass, message, diagnosticName], ctx) => {
     if (!etcdReachable) return ctx.skip();
     const metricCounts = async () => {
       const samples = await scrapeMetrics(app!.metricsUrl);
@@ -233,7 +234,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("status_code")).toBe(String(status));
     expect(row.get("error_class")).toBe(errorClass);
     expect(row.get("error_message")).toBe(message);
-    expect(row.get("a2a_agent_name")).toBe(agent);
+    expect(row.get("a2a_agent_name")).toBe(diagnosticName ?? agent);
     expect(row.get("total_tokens") ?? "0").toBe("0");
     expect(row.get("cost") ?? "0").toBe("0");
 

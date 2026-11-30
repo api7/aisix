@@ -1285,7 +1285,10 @@ fn emit_a2a_usage_counted(
         upstream_latency_ms: crate::attempt::measured_ms(latency),
         downstream_latency_ms: crate::attempt::measured_ms(latency),
         inbound_protocol: "a2a".to_string(),
-        a2a_agent_name: agent.to_string(),
+        a2a_agent_name: call
+            .metric_agent
+            .clone()
+            .unwrap_or_else(|| crate::attempt::sanitize_error_message(agent)),
         a2a_method: call.method.clone(),
         a2a_operation: call.operation.to_string(),
         a2a_protocol_version: call.protocol_version.to_string(),
