@@ -911,6 +911,8 @@ fn transport_failure(
     let error = error
         .error
         .downcast_ref::<StreamableHttpError<rmcp_reqwest::Error>>()?;
+    let undecodable =
+        |reason: &str| Some(ToolCallFailure::Undecodable(format!("{phase} {reason}")));
     match error {
         StreamableHttpError::AuthRequired(_) => Some(ToolCallFailure::UpstreamStatus(401)),
         StreamableHttpError::InsufficientScope(_) => Some(ToolCallFailure::UpstreamStatus(403)),
@@ -949,13 +951,17 @@ fn transport_failure(
         StreamableHttpError::ResponseBodyTooLarge { .. } => Some(ToolCallFailure::Transport(
             format!("{phase} response exceeded the size limit"),
         )),
-        StreamableHttpError::Sse(_)
-        | StreamableHttpError::UnexpectedEndOfStream
-        | StreamableHttpError::UnexpectedContentType(_)
-        | StreamableHttpError::Deserialize(_)
-        | StreamableHttpError::MissingSessionIdInResponse => Some(ToolCallFailure::Undecodable(
-            format!("{phase} returned an undecodable response"),
-        )),
+        StreamableHttpError::Sse(_) => undecodable("returned an invalid event stream"),
+        StreamableHttpError::UnexpectedEndOfStream => {
+            undecodable("response ended before the JSON-RPC result")
+        }
+        StreamableHttpError::UnexpectedContentType(_) => {
+            undecodable("returned an unsupported response content type")
+        }
+        StreamableHttpError::Deserialize(_) => undecodable("returned malformed JSON"),
+        StreamableHttpError::MissingSessionIdInResponse => {
+            undecodable("response did not include a session ID")
+        }
         _ => None,
     }
 }

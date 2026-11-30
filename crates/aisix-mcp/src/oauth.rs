@@ -169,8 +169,10 @@ async fn fetch_token(cfg: &OAuthClientConfig) -> Result<(String, Duration), McpE
             } else {
                 "upstream OAuth token request failed"
             };
+            let diagnostic = aisix_gateway::upstream_http::transport_diagnostic(&e)
+                .map_or_else(|| reason.to_string(), |cause| format!("{reason}: {cause}"));
             McpError::Upstream {
-                failure: ToolCallFailure::CredentialUnavailable(reason.to_string()),
+                failure: ToolCallFailure::CredentialUnavailable(diagnostic),
                 detail: format!("{reason}: {}", aisix_gateway::transport_error_message(&e)),
             }
         })?;

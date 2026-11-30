@@ -347,14 +347,14 @@ describe.each(["full", "metadata_only"] as const)(
         "faulty__html",
         "faulty",
         "upstream_decode",
-        "upstream MCP tools/call returned an undecodable response",
+        "upstream MCP tools/call returned an unsupported response content type",
       ],
       [
         "the OAuth token endpoint cannot be reached",
         "signedout__echo",
         "signedout",
         "credential_error",
-        "upstream OAuth token endpoint connection failed",
+        "upstream OAuth token endpoint connection failed: connection refused",
       ],
       [
         "an openapi tool that does not exist",
