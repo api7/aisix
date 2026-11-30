@@ -59,6 +59,15 @@ function errorChunk(withId: boolean): string {
 }
 
 const ANSWER = "a plain answer";
+const FAILED_RESPONSE = {
+  id: "resp_failed",
+  object: "response",
+  status: "failed",
+  model: "gpt-4o",
+  output: [],
+  error: { code: "server_error", message: PROVIDER_MESSAGE },
+  usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
+};
 
 function okChunk(delta: Record<string, unknown>, finish: string | null = null): string {
   return JSON.stringify({
@@ -108,17 +117,7 @@ const MODELS: Record<string, Seeded> = {
     kind: "anthropic",
   },
   "ib-responses-native-failed-ns": {
-    upstream: {
-      nonStreamBody: {
-        id: "resp_failed",
-        object: "response",
-        status: "failed",
-        model: "gpt-4o",
-        output: [],
-        error: { code: "server_error", message: PROVIDER_MESSAGE },
-        usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
-      },
-    },
+    upstream: { nonStreamBody: FAILED_RESPONSE },
     kind: "responses-native",
   },
   "ib-responses-native-bare-ns": {
@@ -175,6 +174,8 @@ const BLOCKED_PHRASE = "a phrase the upstream never says";
 const GUARDED_ERROR_MESSAGE = `${PROVIDER_MESSAGE}: ${BLOCKED_PHRASE}`;
 const ROUTE_EMPTY = "ib-route-empty";
 const ROUTE_EMPTY_PREFIX = "/passthrough/ib-empty";
+const ROUTE_RESPONSES_FAILED_PREFIX = "/passthrough/ib-responses-failed";
+const ROUTE_RESPONSES_OK_PREFIX = "/passthrough/ib-responses-ok";
 
 describe("an upstream 200 that reports a failure in its body", () => {
   let etcdReachable = false;
@@ -273,6 +274,8 @@ describe("an upstream 200 that reports a failure in its body", () => {
         },
       ],
       [ROUTE_EMPTY, ROUTE_EMPTY_PREFIX, EMPTY_ERROR_STREAM],
+      ["ib-route-responses-failed", ROUTE_RESPONSES_FAILED_PREFIX, MODELS["ib-responses-native-failed-ns"].upstream],
+      ["ib-route-responses-ok", ROUTE_RESPONSES_OK_PREFIX, MODELS["ib-responses-native-ok-ns"].upstream],
     ] as const) {
       const upstream = await startOpenAiUpstream(opts);
       upstreams.push(upstream);
@@ -457,26 +460,33 @@ describe("an upstream 200 that reports a failure in its body", () => {
     expectInBandFailure(await usageRow(res.requestId), "502", PROVIDER_MESSAGE);
   });
 
-  test("responses (native): a failed response object is relayed as the answer, with its usage", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post("/v1/responses", { model: "ib-responses-native-failed-ns", input: "hi" });
-    expect(res.status).toBe(200);
-    const body = JSON.parse(res.text);
-    expect(body.status).toBe("failed");
-    expect(body.error.message).toBe(PROVIDER_MESSAGE);
-    const row = await usageRow(res.requestId);
-    expectClean(row);
-    expect(row.get("prompt_tokens")).toBe("7");
-    expect(row.get("completion_tokens")).toBe("2");
-  });
+  for (const route of ["native", "passthrough"]) {
+    test(`responses (${route}): a failed response object is relayed with its usage and recorded as a failure`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const model = "ib-responses-native-failed-ns";
+      const path = route === "native" ? "/v1/responses" : `${ROUTE_RESPONSES_FAILED_PREFIX}/v1/responses`;
+      const res = await post(path, { model, input: "hi" });
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({
+        ...FAILED_RESPONSE,
+        model: route === "native" ? model : FAILED_RESPONSE.model,
+      });
+      const row = await usageRow(res.requestId);
+      expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+      expect(row.get("prompt_tokens")).toBe("7");
+      expect(row.get("completion_tokens")).toBe("2");
+      expect(row.get("total_tokens")).toBe("9");
+    });
 
-  test("responses (native): a completed response with a null error is a success", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post("/v1/responses", { model: "ib-responses-native-ok-ns", input: "hi" });
-    expect(res.status).toBe(200);
-    expect(res.text).toContain(ANSWER);
-    expectClean(await usageRow(res.requestId));
-  });
+    test(`responses (${route}): a completed response with a null error is a success`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const path = route === "native" ? "/v1/responses" : `${ROUTE_RESPONSES_OK_PREFIX}/v1/responses`;
+      const res = await post(path, { model: "ib-responses-native-ok-ns", input: "hi" });
+      expect(res.status).toBe(200);
+      expect(res.text).toContain(ANSWER);
+      expectClean(await usageRow(res.requestId));
+    });
+  }
 
   test("passthrough route: a relayed error body records the failure", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();

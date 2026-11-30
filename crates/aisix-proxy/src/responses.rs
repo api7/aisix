@@ -281,10 +281,9 @@ pub async fn responses(
             monitor_hits.extend(success.output_monitor_hits.clone());
             let elapsed = started.elapsed();
             let status = success.response.status().as_u16();
-            // A held-back stream the upstream failed in-band goes out as a
-            // 200 carrying the failure, and its usage event records the
-            // failure's status (below). The request metrics record the same
-            // outcome; a guardrail refusal keeps its own status.
+            // A failed response object or held-back failure event goes out
+            // as a 200. The usage and request metrics record the upstream
+            // failure; a guardrail refusal keeps its own status.
             let terminal_status = success
                 .usage
                 .as_ref()
@@ -406,10 +405,6 @@ pub async fn responses(
                     // have no recorded attempt → AttemptInfo defaults.
                     let winner = success.routing.winner();
                     let mut attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
-                    // A held-back stream the upstream failed in-band went out
-                    // as a 200 carrying the failure; the usage records the
-                    // failure, as the live relay does. A guardrail refusal
-                    // keeps its own status.
                     let failure = usage
                         .failure
                         .as_ref()
@@ -2199,6 +2194,9 @@ async fn responses_to_target(
         // wholly-estimated record instead of None.
         let usage = {
             let mut u = extract_response_usage(&json_body).unwrap_or_default();
+            u.failure = failed_response_in_band_error(&json_body)
+                .as_ref()
+                .map(crate::attempt::StreamFailure::from_bridge);
             // `extract_response_usage` returns None on a body with no `usage`
             // object, and the estimation fallback below then works off a
             // default — which would drop a perfectly good top-level `id`
@@ -3432,33 +3430,36 @@ fn drain_responses_sse_frames(
 /// nested value wins when present. Read the way an in-band error on any other wire
 /// is, so a code that names no HTTP status maps as one with none.
 pub(crate) fn responses_in_band_error(event: &Value) -> Option<aisix_gateway::BridgeError> {
-    let error = match event.get("type").and_then(Value::as_str)? {
+    let failure = match event.get("type").and_then(Value::as_str)? {
         "error" => match event.get("error") {
-            Some(nested) if !nested.is_null() => nested.clone(),
-            _ => serde_json::json!({
+            Some(nested) if !nested.is_null() => response_in_band_failure(event),
+            _ => response_in_band_failure(&serde_json::json!({ "error": {
                 "message": event.get("message"),
                 "code": event.get("code"),
                 "param": event.get("param"),
-            }),
+            }})),
         },
-        "response.failed" => event
-            .pointer("/response/error")
-            .cloned()
-            .unwrap_or(Value::Null),
+        "response.failed" => response_in_band_failure(&event["response"]),
         _ => return None,
     };
-    Some(
-        aisix_gateway::capture_in_band_error_value(
-            &serde_json::json!({ "error": error }),
-            aisix_gateway::UpstreamWire::OpenAI,
-        )
+    Some(failure)
+}
+
+/// The diagnostic carried by a failed Responses object that is relayed to the caller.
+pub(crate) fn failed_response_in_band_error(body: &Value) -> Option<aisix_gateway::BridgeError> {
+    (body.get("object").and_then(Value::as_str) == Some("response")
+        && body.get("status").and_then(Value::as_str) == Some("failed"))
+    .then(|| response_in_band_failure(body))
+}
+
+fn response_in_band_failure(body: &Value) -> aisix_gateway::BridgeError {
+    aisix_gateway::capture_in_band_error_value(body, aisix_gateway::UpstreamWire::OpenAI)
         .unwrap_or_else(|| aisix_gateway::BridgeError::UpstreamInBand {
             status: None,
             message: "upstream reported the response failed".to_string(),
             parsed: None,
             wire: aisix_gateway::UpstreamWire::OpenAI,
-        }),
-    )
+        })
 }
 
 /// The failure a buffered 2xx Responses body reports in place of an answer:
