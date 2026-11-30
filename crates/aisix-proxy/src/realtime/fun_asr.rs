@@ -312,7 +312,10 @@ impl Task {
             url.set_path(&format!("{root}{PATH}"));
         }
         url.set_fragment(None);
-        let mut request = url.as_str().into_client_request().map_err(upstream_error)?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| upstream_error(err.to_string()))?;
         request.headers_mut().insert(
             "authorization",
             format!("Bearer {secret}")
@@ -577,7 +580,7 @@ impl Task {
                     self.transport_detail = match frame {
                         Some(Err(err)) => return Err(self.upstream_io_error("read", err)),
                         Some(Ok(UpMessage::Close(frame))) => Some(upstream_close_message(
-                            frame.as_ref().map(|f| (f.code.into(), f.reason.as_str())),
+                            frame.as_ref().map(|f| (f.code.into(), f.reason.as_ref())),
                         )),
                         None => Some(UPSTREAM_CONNECTION_ENDED.to_owned()),
                         _ => None,
