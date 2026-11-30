@@ -287,16 +287,18 @@ describe.each(["full", "metadata_only"] as const)(
       expect(row.get("error_message")).toBe(failure?.errorMessage);
 
       const spans = await spansOf(row);
-      const tool = spans.find((s) => s.attributes["gen_ai.operation.name"] === "execute_tool");
+      const toolSpans = spans.filter((s) =>
+        s.kind === 3 && s.attributes["gen_ai.operation.name"] === "execute_tool"
+      );
+      expect(toolSpans).toHaveLength(dispatched ? 1 : 0);
+      const tool = toolSpans[0];
       if (dispatched) {
-        expect(tool?.kind, "the tool span is a CLIENT span").toBe(3);
         expect(tool!.statusCode).toBe(failure ? 2 : 0);
         expect(tool!.attributes["error.type"]).toBe(failure?.errorClass);
         expect(tool!.attributes["aisix.error_class"]).toBe(failure?.errorClass);
         expect(tool!.attributes["aisix.error_message"]).toBe(failure?.errorMessage);
         expect(tool!.attributes["http.response.status_code"]).toBe(200);
       } else {
-        expect(tool).toBeUndefined();
         expect(row.get("upstream_latency_ms")).toBe("0");
       }
       const server = spans.find((s) => s.kind === 2);
