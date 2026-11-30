@@ -163,6 +163,8 @@ const SESSIONS: Record<string, Step[]> = {
   "error-before-created": [{ frame: RECOVERABLE }, { frame: CREATED }, { close: [1000, ""] }],
   "clean-session": [{ frame: CREATED }, { close: [1000, ""] }],
   "drop-no-frames": ["drop"],
+  "idle-no-frames": [],
+  "idle-after-open": [{ frame: CREATED }],
 };
 
 // Text and close frames as a server sends them, for an upstream that must answer
@@ -392,6 +394,36 @@ describe("a realtime session the upstream never let start", () => {
   };
   const metric = async (name: string, labels: Record<string, string>) =>
     sumMetric(await scrapeMetrics(app!.metricsUrl), name, labels);
+
+  async function expectDeployment(model: string, outcome: "success" | "failure") {
+    const samples = await scrapeMetrics(app!.metricsUrl);
+    expect(sumMetric(samples, "aisix_deployment_requests_total", { model })).toBe(1);
+    expect(sumMetric(samples, "aisix_deployment_success_responses_total", { model }))
+      .toBe(outcome === "success" ? 1 : 0);
+    expect(sumMetric(samples, "aisix_deployment_failure_responses_total", { model }))
+      .toBe(outcome === "failure" ? 1 : 0);
+  }
+
+  async function expectAbnormalClose(got: Session, model: string, reason: string) {
+    expect(got.code).toBe(4000);
+    expect(got.reason).toBe(reason);
+    const ended = await row(got.requestId);
+    const detail = `transport error: upstream websocket closed with code 4000: ${reason}`;
+    expect(ended.get("status_code")).toBe("502");
+    expect(ended.get("error_class")).toBe("transport");
+    expect(ended.get("error_message")).toBe(detail);
+    const access = await waitForLogLine(
+      app!,
+      (line) => line.includes("proxy request completed") && line.includes(got.requestId),
+      "the realtime close access-log line",
+    );
+    expect(access).toContain("status_code=502");
+    expect(access).toMatch(/\berror_class="?transport"?/);
+    expect(access).toContain(detail);
+    expect(await metric("aisix_requests_total", { model, status: "502", outcome: "upstream_error" })).toBe(1);
+    await expectDeployment(model, "failure");
+    return ended;
+  }
 
   describe("a refused handshake whose body arrives after its head", () => {
     test.each(["split-length", "split-chunked", "split-to-eof"])(
@@ -664,6 +696,7 @@ describe("a realtime session the upstream never let start", () => {
         RECOVERABLE,
       ]);
       expect((await row(got.requestId, META)).get("response")).toBeUndefined();
+      await expectDeployment("usable-then-drop", "failure");
     });
 
     test("an error event in a usable session is no failure", async () => {
@@ -676,9 +709,10 @@ describe("a realtime session the upstream never let start", () => {
       expect(ended.get("status_code")).toBe("200");
       expect(ended.get("error_class")).toBeFalsy();
       expect(ended.get("response")).toBeUndefined();
+      await expectDeployment("recoverable-then-client-close", "success");
     });
 
-    test("a usable session that ends on an error close keeps its 200 and the gateway frame", async () => {
+    test("a usable session ending on an abnormal upstream close records a transport failure", async () => {
       if (!etcdReachable) return;
       const got = await session("usable-then-error-close");
       expect(got.frames).toEqual([
@@ -689,10 +723,7 @@ describe("a realtime session the upstream never let start", () => {
           error: { type: "server_error", message: "upstream websocket closed with code 4000: sentinel_late" },
         },
       ]);
-      expect(got.code).toBe(4000);
-      const ended = await row(got.requestId);
-      expect(ended.get("status_code")).toBe("200");
-      expect(ended.get("error_class")).toBeFalsy();
+      const ended = await expectAbnormalClose(got, "usable-then-error-close", "sentinel_late");
       expect(ended.get("provider_request_id")).toBeUndefined();
     });
 
@@ -719,20 +750,36 @@ describe("a realtime session the upstream never let start", () => {
       expect(await metric("aisix_deployment_failure_responses_total", { model: "drop-no-frames" })).toBe(1);
     });
 
-    test("a close with no frames at all keeps its 200 and the gateway frame", async () => {
+    test("an abnormal upstream close before the first frame records a transport failure", async () => {
       if (!etcdReachable) return;
       const got = await session("no-frames-close");
       expect(got.frames).toEqual([
         { type: "error", error: { type: "server_error", message: "upstream websocket closed with code 4000: no frames" } },
       ]);
-      expect((await row(got.requestId)).get("status_code")).toBe("200");
-      expect(await metric("aisix_deployment_success_responses_total", { model: "no-frames-close" })).toBe(1);
+      await expectAbnormalClose(got, "no-frames-close", "no frames");
+    });
+
+    test.for(["idle-no-frames", "idle-after-open"])("a stream idle deadline for %s counts one deployment failure", async (model) => {
+      if (!etcdReachable) return;
+      const got = await session(model);
+      expect(got.frames).toHaveLength(model === "idle-after-open" ? 1 : 0);
+      expect(got.code).toBe(1001);
+      expect(got.reason).toBe("idle timeout");
+      const ended = await row(got.requestId);
+      expect(ended.get("status_code")).toBe("504");
+      expect(ended.get("error_class")).toBe("timeout");
+      await expectDeployment(model, "failure");
     });
 
     test("a clean session counts one deployment success", async () => {
       if (!etcdReachable) return;
-      await row((await session("clean-session")).requestId);
-      expect(await metric("aisix_deployment_success_responses_total", { model: "clean-session" })).toBe(1);
+      const got = await session("clean-session");
+      expect(got.code).toBe(1000);
+      expect(got.frames).toEqual([{ ...CREATED, session: { ...CREATED.session, model: "clean-session" } }]);
+      const ended = await row(got.requestId);
+      expect(ended.get("status_code")).toBe("200");
+      expect(ended.get("error_class")).toBeFalsy();
+      await expectDeployment("clean-session", "success");
     });
   });
 });

@@ -401,7 +401,7 @@ describe("DashScope Fun-ASR native tasks", () => {
     },
     {
       alias: "drop", errorClass: "transport", status: 502,
-      detail: /closed with code 1011: recognizer stopped/,
+      detail: /closed with code 1011/,
       wire: {
         error_code: "transport_error",
         error_message: "transport error: DashScope closed before the task ended",
@@ -423,10 +423,30 @@ describe("DashScope Fun-ASR native tasks", () => {
       expect(frames.at(-1).header).toMatchObject({
         task_id: id, event: "task-failed", ...wire,
       });
-      expect((await usage(id)).attributes).toMatchObject({
+      const attributes = (await usage(id)).attributes;
+      expect(attributes).toMatchObject({
         "aisix.audio.duration_seconds": 6, "aisix.error_class": errorClass, "http.response.status_code": status,
         "aisix.error_message": expect.stringMatching(detail),
       });
+      if (alias === "drop") {
+        const metadata = await log(client.requestId, "metadata_only");
+        const access = await waitForLogLine(
+          app,
+          (line) => line.includes("proxy request completed") && line.includes(client.requestId),
+          "the ASR close access-log line",
+        );
+        const closeDiagnostic = "transport error: upstream websocket closed with code 1011";
+        expect({
+          usageError: attributes["aisix.error_message"],
+          metadataError: metadata.get("error_message"),
+          loggedCloseReason: access.includes("recognizer stopped"),
+        }).toEqual({
+          usageError: closeDiagnostic,
+          metadataError: closeDiagnostic,
+          loggedCloseReason: false,
+        });
+        expect(access).toContain(closeDiagnostic);
+      }
       if (alias === "failure") {
         expect(await modelStatus(alias)).not.toBe("cooldown");
         expect(JSON.parse((await log(client.requestId)).get("response")!)).toEqual(frames.at(-1));

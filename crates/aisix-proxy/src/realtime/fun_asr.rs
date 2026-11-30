@@ -581,6 +581,7 @@ impl Task {
                         Some(Err(err)) => return Err(self.upstream_io_error("read", err)),
                         Some(Ok(UpMessage::Close(frame))) => Some(upstream_close_message(
                             frame.as_ref().map(|f| (f.code.into(), f.reason.as_ref())),
+                            /* include_reason */ false,
                         )),
                         None => Some(UPSTREAM_CONNECTION_ENDED.to_owned()),
                         _ => None,
