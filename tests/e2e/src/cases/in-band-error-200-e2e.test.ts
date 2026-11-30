@@ -9,6 +9,7 @@ import {
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   waitForSlsLog,
   type MockSls,
   type OpenAiUpstream,
@@ -207,6 +208,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
     if (!etcdReachable) return;
     sls = await startMockSls();
     app = await spawnApp({
+      logLevel: "info",
       extraEnv: {
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_SECRET`]: "mock-secret",
@@ -520,6 +522,14 @@ describe("an upstream 200 that reports a failure in its body", () => {
       expect(row.get("prompt_tokens")).toBe("7");
       expect(row.get("completion_tokens")).toBe("2");
       expect(row.get("total_tokens")).toBe("9");
+      const line = await waitForLogLine(
+        app,
+        (line) => line.includes("proxy request completed") && line.includes(`request_id="${res.requestId}"`),
+        "the failed response's access-log line",
+      );
+      expect(line).toContain(`status_code=${row.get("status_code")}`);
+      expect(line).toContain(`error_class="${row.get("error_class")}"`);
+      expect(line).toContain(`error=${JSON.stringify(row.get("error_message"))}`);
     });
 
     test(`responses (${route}): a completed response with a null error is a success`, async (ctx) => {

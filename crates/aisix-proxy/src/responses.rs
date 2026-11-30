@@ -282,8 +282,8 @@ pub async fn responses(
             let elapsed = started.elapsed();
             let status = success.response.status().as_u16();
             // A failed response object or held-back failure event goes out
-            // as a 200. The usage and request metrics record the upstream
-            // failure; a guardrail refusal keeps its own status.
+            // as a 200. The usage event, access log and metrics record the
+            // upstream failure. A guardrail refusal keeps its own status.
             let terminal_status = success
                 .usage
                 .as_ref()
@@ -342,7 +342,7 @@ pub async fn responses(
                     &model_name,
                     &success.provider,
                     &api_key_id,
-                    status,
+                    terminal_status,
                     elapsed,
                     &request_id,
                     success
