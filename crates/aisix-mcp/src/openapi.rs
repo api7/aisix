@@ -217,7 +217,9 @@ impl OpenApiBridge {
             }
             McpAuthType::OAuth2 if claims("authorization") => request,
             McpAuthType::OAuth2 => {
-                let token = crate::oauth::token(&self.oauth_config(), deadline).await?;
+                let token =
+                    crate::oauth::token(&OAuthClientConfig::from_mcp_server(server), deadline)
+                        .await?;
                 request.bearer_auth(token)
             }
             McpAuthType::OauthDelegate if claims("authorization") => request,
@@ -240,16 +242,6 @@ impl OpenApiBridge {
         Ok(forwarded.iter().fold(request, |req, (name, value)| {
             req.header(name.clone(), value.clone())
         }))
-    }
-
-    fn oauth_config(&self) -> OAuthClientConfig {
-        let server = self.server();
-        OAuthClientConfig {
-            client_id: server.client_id.clone().unwrap_or_default(),
-            client_secret: server.secret.clone().unwrap_or_default(),
-            token_url: server.token_url.clone().unwrap_or_default(),
-            scopes: server.scopes.clone().unwrap_or_default(),
-        }
     }
 
     /// Run one tool call. Every step that waits on the network is bounded
@@ -275,7 +267,8 @@ impl OpenApiBridge {
         // An argument-shaped failure is a tool-level error result, not a
         // protocol error: the agent sees the message and can correct the
         // call, mirroring how a non-2xx response is surfaced.
-        let url = match build_url(&self.server().url, tool, &args) {
+        let server = self.server();
+        let url = match build_url(&server.url, tool, &args) {
             Ok(url) => url,
             Err(message) => return Ok(tool_error(message)),
         };
@@ -290,7 +283,7 @@ impl OpenApiBridge {
         };
         // An exchanged token the REST API rejects is dropped and exchanged
         // afresh, once.
-        let attempts = if self.server().auth_type == McpAuthType::OAuth2TokenExchange {
+        let attempts = if server.auth_type == McpAuthType::OAuth2TokenExchange {
             2
         } else {
             1
@@ -327,8 +320,10 @@ impl OpenApiBridge {
             // Mirrors the connect-time posture in `bridge.rs`: a 401 against a
             // minted or exchanged token means it was revoked early — drop the
             // cache entry so the next call re-mints instead of replaying it.
-            match self.server().auth_type {
-                McpAuthType::OAuth2 => crate::oauth::invalidate(&self.oauth_config()),
+            match server.auth_type {
+                McpAuthType::OAuth2 => {
+                    crate::oauth::invalidate(&OAuthClientConfig::from_mcp_server(server))
+                }
                 McpAuthType::OAuth2TokenExchange => self.token_exchange().invalidate(),
                 _ => {}
             }

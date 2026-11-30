@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aisix_core::{McpAuthType, McpServer};
+use aisix_core::{McpAuthType, McpServer, McpTokenEndpointAuthMethod};
 use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt};
 use http::{HeaderName, HeaderValue};
@@ -279,8 +279,22 @@ pub struct OAuthClientConfig {
     pub client_secret: String,
     /// Token endpoint URL the credentials are exchanged at (non-secret).
     pub token_url: String,
+    /// Authentication method at the token endpoint.
+    pub token_endpoint_auth_method: McpTokenEndpointAuthMethod,
     /// Scopes to request, joined with spaces into the `scope` parameter.
     pub scopes: Vec<String>,
+}
+
+impl OAuthClientConfig {
+    pub(crate) fn from_mcp_server(server: &McpServer) -> Self {
+        Self {
+            client_id: server.client_id.clone().unwrap_or_default(),
+            client_secret: server.secret.clone().unwrap_or_default(),
+            token_url: server.token_url.clone().unwrap_or_default(),
+            token_endpoint_auth_method: server.token_endpoint_auth_method.unwrap_or_default(),
+            scopes: server.scopes.clone().unwrap_or_default(),
+        }
+    }
 }
 
 // Hand-written for the same reason as `McpAuth`'s: the client secret must
@@ -292,6 +306,10 @@ impl std::fmt::Debug for OAuthClientConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"***redacted***")
             .field("token_url", &self.token_url)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
             .field("scopes", &self.scopes)
             .finish()
     }
@@ -1217,12 +1235,7 @@ pub fn upstream_from_mcp_server(server: &McpServer) -> McpUpstream {
         McpAuthType::None => McpAuth::None,
         McpAuthType::Bearer => McpAuth::Bearer(server.secret.clone().unwrap_or_default()),
         McpAuthType::ApiKey => McpAuth::ApiKey(server.secret.clone().unwrap_or_default()),
-        McpAuthType::OAuth2 => McpAuth::OAuth2(OAuthClientConfig {
-            client_id: server.client_id.clone().unwrap_or_default(),
-            client_secret: server.secret.clone().unwrap_or_default(),
-            token_url: server.token_url.clone().unwrap_or_default(),
-            scopes: server.scopes.clone().unwrap_or_default(),
-        }),
+        McpAuthType::OAuth2 => McpAuth::OAuth2(OAuthClientConfig::from_mcp_server(server)),
         // The caller-held halves are filled per request
         // (`McpUpstream::with_caller_credentials`).
         McpAuthType::OauthDelegate => McpAuth::Delegate(None),
@@ -1487,6 +1500,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: "cs-LEAK".into(),
             token_url: "https://cid:basic@idp.example.com/token".into(),
+            token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretBasic,
             scopes: vec!["read".into()],
         });
         let upstream = McpUpstream {
@@ -1557,6 +1571,7 @@ mod tests {
             client_id: "id".to_string(),
             client_secret: "secret".to_string(),
             token_url: format!("http://{addr}/token"),
+            token_endpoint_auth_method: McpTokenEndpointAuthMethod::default(),
             scopes: Vec::new(),
         });
         let err = RmcpBridge::connect(&upstream)

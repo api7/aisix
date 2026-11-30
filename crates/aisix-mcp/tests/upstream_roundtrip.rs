@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use aisix_core::McpTokenEndpointAuthMethod;
 use aisix_mcp::{EphemeralBridge, McpBridge, McpUpstream, OAuthClientConfig, RmcpBridge};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
@@ -327,6 +328,7 @@ async fn oauth2_mints_token_and_reuses_it_across_operations() {
         client_id: "cid-roundtrip".to_string(),
         client_secret: "cs".to_string(),
         token_url,
+        token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
     });
 
@@ -364,6 +366,7 @@ async fn upstream_401_with_challenge_invalidates_the_cached_token() {
         client_id: "cid-401-challenge".to_string(),
         client_secret: "cs".to_string(),
         token_url,
+        token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
     });
     let bridge = EphemeralBridge::new(upstream);
@@ -394,6 +397,7 @@ async fn upstream_401_without_challenge_also_invalidates_the_cached_token() {
         client_id: "cid-401-bare".to_string(),
         client_secret: "cs".to_string(),
         token_url,
+        token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
     });
     let bridge = EphemeralBridge::new(upstream);
@@ -417,6 +421,7 @@ async fn misconfigured_oauth2_upstream_fails_cleanly_without_leaking() {
         client_id: "cid-misconfig".to_string(),
         client_secret: "super-secret".to_string(),
         token_url: String::new(),
+        token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
     });
     let err = EphemeralBridge::new(upstream)
