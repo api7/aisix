@@ -218,7 +218,10 @@ impl UserOAuthAuth {
 
     pub(crate) async fn token(&self) -> Result<String, McpError> {
         let (manager, subject) = self.resolved()?;
-        Ok(manager.access_token(&self.server, subject).await?)
+        manager
+            .access_token_with_diagnostic(&self.server, subject)
+            .await
+            .map_err(McpError::UserOAuth)
     }
 }
 
@@ -609,9 +612,10 @@ impl RmcpBridge {
                 if !claims(API_KEY_HEADER) {
                     // A key with non-header-safe bytes is a clean config error,
                     // not a panic — and the key itself never enters the message.
-                    let mut value = HeaderValue::from_str(key).map_err(|_| McpError::Upstream {
-                        failure: ToolCallFailure::CredentialUnavailable,
-                        detail: "upstream API key is not a valid HTTP header value".to_string(),
+                    let mut value = HeaderValue::from_str(key).map_err(|_| {
+                        McpError::credential_failure(
+                            "upstream API key is not a valid HTTP header value",
+                        )
                     })?;
                     // Marks the value opaque to `Debug` formatting of the
                     // header map, mirroring this module's redaction posture.
@@ -625,12 +629,7 @@ impl RmcpBridge {
                 // to the identity provider whose only possible effect is
                 // failing a request that did not need it.
                 if !claims("authorization") {
-                    auth_header = Some(
-                        tokio::time::timeout_at(deadline, crate::oauth::get_or_fetch(cfg))
-                            .await
-                            .map_err(|_| credential_timed_out())?
-                            .map_err(McpError::into_credential_failure)?,
-                    );
+                    auth_header = Some(crate::oauth::token(cfg, deadline).await?);
                 }
             }
             McpAuth::Delegate(value) => {
@@ -650,7 +649,11 @@ impl RmcpBridge {
                 auth_header = Some(
                     tokio::time::timeout_at(deadline, auth.token())
                         .await
-                        .map_err(|_| credential_timed_out())??,
+                        .map_err(|_| {
+                            McpError::credential_failure(
+                                "fetching the upstream MCP credential timed out",
+                            )
+                        })??,
                 );
             }
         }
@@ -754,18 +757,9 @@ impl RmcpBridge {
     }
 }
 
-/// Fetching the upstream's credential ran out of the deadline: the identity
-/// provider is what failed, not the MCP server.
-fn credential_timed_out() -> McpError {
-    McpError::Upstream {
-        failure: ToolCallFailure::CredentialUnavailable,
-        detail: "fetching the upstream MCP credential timed out".to_string(),
-    }
-}
-
 fn connect_timed_out() -> McpError {
     McpError::Upstream {
-        failure: ToolCallFailure::Timeout,
+        failure: ToolCallFailure::Timeout("upstream MCP session startup timed out".to_string()),
         detail: "failed to connect to upstream MCP server: upstream MCP connect timed out"
             .to_string(),
     }
@@ -829,7 +823,7 @@ fn init_error_is_unauthorized(error: &ClientInitializeError) -> bool {
     transport_error_is_unauthorized(error)
 }
 
-fn request_error(error: rmcp::ServiceError) -> McpError {
+fn request_error(error: rmcp::ServiceError, operation: &str) -> McpError {
     let detail = match &error {
         rmcp::ServiceError::TransportSend(transport)
             if transport_error_is_unauthorized(transport) =>
@@ -844,7 +838,7 @@ fn request_error(error: rmcp::ServiceError) -> McpError {
         ),
         _ => error.to_string(),
     };
-    match service_failure(&error) {
+    match service_failure(&error, operation) {
         Some(failure) => McpError::Upstream {
             failure,
             detail: format!("upstream MCP request failed: {detail}"),
@@ -853,28 +847,43 @@ fn request_error(error: rmcp::ServiceError) -> McpError {
     }
 }
 
-fn service_failure(error: &rmcp::ServiceError) -> Option<ToolCallFailure> {
+fn service_failure(error: &rmcp::ServiceError, operation: &str) -> Option<ToolCallFailure> {
+    let phase = format!("upstream MCP {operation}");
     match error {
         rmcp::ServiceError::McpError(data) => Some(ToolCallFailure::JsonRpc(data.code.0)),
-        rmcp::ServiceError::TransportSend(transport) => transport_failure(transport),
-        rmcp::ServiceError::TransportClosed => Some(ToolCallFailure::Transport),
-        rmcp::ServiceError::Timeout { .. } => Some(ToolCallFailure::Timeout),
-        rmcp::ServiceError::UnexpectedResponse => Some(ToolCallFailure::Undecodable),
+        rmcp::ServiceError::TransportSend(transport) => transport_failure(transport, &phase),
+        rmcp::ServiceError::TransportClosed => Some(ToolCallFailure::Transport(format!(
+            "{phase} failed: connection closed"
+        ))),
+        rmcp::ServiceError::Timeout { .. } => {
+            Some(ToolCallFailure::Timeout(format!("{phase} timed out")))
+        }
+        rmcp::ServiceError::UnexpectedResponse => Some(ToolCallFailure::Undecodable(format!(
+            "{phase} returned an undecodable response"
+        ))),
         _ => None,
     }
 }
 
 fn init_failure(error: &ClientInitializeError) -> Option<ToolCallFailure> {
     match error {
-        ClientInitializeError::TransportError { error, .. } => transport_failure(error),
+        ClientInitializeError::TransportError { error, .. } => {
+            transport_failure(error, "upstream MCP session startup")
+        }
         ClientInitializeError::JsonRpcError(data) => Some(discover_rejection_status(data).map_or(
             ToolCallFailure::JsonRpc(data.code.0),
             ToolCallFailure::UpstreamStatus,
         )),
-        ClientInitializeError::ConnectionClosed(_) => Some(ToolCallFailure::Transport),
+        ClientInitializeError::ConnectionClosed(_) => Some(ToolCallFailure::Transport(
+            "upstream MCP session startup failed: connection closed".to_string(),
+        )),
         ClientInitializeError::ExpectedInitResponse(_)
         | ClientInitializeError::ExpectedInitResult(_)
-        | ClientInitializeError::ConflictInitResponseId(_, _) => Some(ToolCallFailure::Undecodable),
+        | ClientInitializeError::ConflictInitResponseId(_, _) => {
+            Some(ToolCallFailure::Undecodable(
+                "upstream MCP session startup returned an undecodable response".to_string(),
+            ))
+        }
         _ => None,
     }
 }
@@ -895,7 +904,10 @@ fn discover_rejection_status(data: &ErrorData) -> Option<u16> {
 
 /// What a failed send says about the upstream. The shapes left over are the
 /// gateway's own transport plumbing, which say nothing about it.
-fn transport_failure(error: &rmcp::transport::DynamicTransportError) -> Option<ToolCallFailure> {
+fn transport_failure(
+    error: &rmcp::transport::DynamicTransportError,
+    phase: &str,
+) -> Option<ToolCallFailure> {
     let error = error
         .error
         .downcast_ref::<StreamableHttpError<rmcp_reqwest::Error>>()?;
@@ -904,8 +916,12 @@ fn transport_failure(error: &rmcp::transport::DynamicTransportError) -> Option<T
         StreamableHttpError::InsufficientScope(_) => Some(ToolCallFailure::UpstreamStatus(403)),
         StreamableHttpError::SessionExpired => Some(ToolCallFailure::UpstreamStatus(404)),
         StreamableHttpError::UnexpectedServerResponse(message) => {
-            Some(http_status_of(message).map_or(
-                ToolCallFailure::Undecodable,
+            Some(http_status_of(message).map_or_else(
+                || {
+                    ToolCallFailure::Undecodable(format!(
+                        "{phase} returned an undecodable response"
+                    ))
+                },
                 ToolCallFailure::UpstreamStatus,
             ))
         }
@@ -913,21 +929,33 @@ fn transport_failure(error: &rmcp::transport::DynamicTransportError) -> Option<T
             Some(ToolCallFailure::UpstreamStatus(status.status))
         }
         StreamableHttpError::Client(client) if client.is_timeout() => {
-            Some(ToolCallFailure::Timeout)
+            Some(ToolCallFailure::Timeout(format!("{phase} timed out")))
         }
-        StreamableHttpError::ControlRequestTimeout => Some(ToolCallFailure::Timeout),
-        // An over-cap JSON body reads as a transport failure, the class an
-        // over-cap SSE event lands in too: rmcp ends that stream (logging the
-        // cap itself) and the call sees a closed transport.
-        StreamableHttpError::Client(_)
-        | StreamableHttpError::Io(_)
-        | StreamableHttpError::ResponseBodyTooLarge { .. }
-        | StreamableHttpError::Sse(SseError::Body(_)) => Some(ToolCallFailure::Transport),
+        StreamableHttpError::ControlRequestTimeout => {
+            Some(ToolCallFailure::Timeout(format!("{phase} timed out")))
+        }
+        StreamableHttpError::Client(client) => Some(ToolCallFailure::transport(
+            &format!("{phase} failed"),
+            client,
+        )),
+        StreamableHttpError::Io(error) => Some(ToolCallFailure::transport(
+            &format!("{phase} failed"),
+            error,
+        )),
+        StreamableHttpError::Sse(SseError::Body(error)) => Some(ToolCallFailure::transport(
+            &format!("{phase} failed while reading the response"),
+            error.as_ref(),
+        )),
+        StreamableHttpError::ResponseBodyTooLarge { .. } => Some(ToolCallFailure::Transport(
+            format!("{phase} response exceeded the size limit"),
+        )),
         StreamableHttpError::Sse(_)
         | StreamableHttpError::UnexpectedEndOfStream
         | StreamableHttpError::UnexpectedContentType(_)
         | StreamableHttpError::Deserialize(_)
-        | StreamableHttpError::MissingSessionIdInResponse => Some(ToolCallFailure::Undecodable),
+        | StreamableHttpError::MissingSessionIdInResponse => Some(ToolCallFailure::Undecodable(
+            format!("{phase} returned an undecodable response"),
+        )),
         _ => None,
     }
 }
@@ -979,7 +1007,7 @@ impl McpBridge for RmcpBridge {
         let result = tokio::time::timeout(self.timeout, self.running.list_tools(None))
             .await
             .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))?
-            .map_err(request_error)?;
+            .map_err(|error| request_error(error, "tools/list"))?;
         Ok(result.tools.into_iter().map(into_mcp_tool).collect())
     }
 
@@ -1009,33 +1037,30 @@ impl McpBridge for RmcpBridge {
         let response = tokio::time::timeout(self.timeout, self.running.call_tool_once(params))
             .await
             .map_err(|_| McpError::Upstream {
-                failure: ToolCallFailure::Timeout,
+                failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
                 detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
             })?
-            .map_err(request_error)?;
+            .map_err(|error| request_error(error, "tools/call"))?;
         let result = match response {
             CallToolResponse::Complete(result) => result,
             CallToolResponse::InputRequired(_) => {
-                return Err(McpError::Request(
+                return Err(McpError::reported(ToolCallFailure::Undecodable(
                     "upstream tool requires additional interactive input (MRTR), which the \
                      gateway does not relay"
                         .to_string(),
-                ))
+                )))
             }
             CallToolResponse::Task(_) => {
-                return Err(McpError::Request(
+                return Err(McpError::reported(ToolCallFailure::Undecodable(
                     "upstream tool deferred to an asynchronous task, which the gateway does \
                      not support"
                         .to_string(),
-                ))
+                )))
             }
-            // `CallToolResponse` is #[non_exhaustive]; treat future variants
-            // as unsupported rather than mis-mapping them to a result. Kept
-            // payload-free: the message lands in gateway logs verbatim.
             _ => {
-                return Err(McpError::Request(
+                return Err(McpError::reported(ToolCallFailure::Undecodable(
                     "upstream returned an unsupported tools/call response kind".to_string(),
-                ))
+                )))
             }
         };
         let content = serde_json::to_value(&result.content)
@@ -1339,18 +1364,16 @@ impl EphemeralBridge {
                 })
             }
         };
-        let after_contact = |failure| {
-            McpError::UserOAuth(crate::error::UserOAuthError {
-                failure,
-                reached_upstream: true,
-            })
+        let after_contact = |mut error: crate::error::UserOAuthError| {
+            error.reached_upstream = true;
+            McpError::UserOAuth(error)
         };
         match attempt(token.clone()).await {
             Err(ConnectFailure::Unauthorized(_)) => {}
             other => return other.map_err(ConnectFailure::into_error),
         }
         let fresh = manager
-            .refresh_rejected(&auth.server, subject, &token)
+            .refresh_rejected_with_diagnostic(&auth.server, subject, &token)
             .await
             .map_err(after_contact)?;
         match attempt(fresh.clone()).await {
@@ -1359,7 +1382,10 @@ impl EphemeralBridge {
                     .discard_rejected(&auth.server, subject, &fresh)
                     .await;
                 Err(after_contact(
-                    crate::error::UserOAuthFailure::AuthorizationRequired,
+                    crate::error::UserOAuthError::with_diagnostic(
+                        crate::error::UserOAuthFailure::AuthorizationRequired,
+                        "upstream MCP server rejected the refreshed OAuth token with HTTP 401",
+                    ),
                 ))
             }
             other => other.map_err(ConnectFailure::into_error),
@@ -1534,7 +1560,9 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "{err}");
         assert_eq!(
             err.tool_call_failure(),
-            Some(ToolCallFailure::CredentialUnavailable)
+            Some(ToolCallFailure::CredentialUnavailable(
+                "upstream OAuth token request timed out".to_string()
+            ))
         );
     }
 

@@ -917,6 +917,9 @@ impl ServerHandler for McpGateway {
                     {
                         // Same neutral wording as the ACL reject: don't
                         // confirm what the other server serves.
+                        let _ = self
+                            .tool_call_failure
+                            .set(ToolCallFailure::PermissionDenied);
                         return Err(ErrorData::invalid_params(
                             format!("tool '{request_name}' is not available"),
                             None,
@@ -934,6 +937,9 @@ impl ServerHandler for McpGateway {
                 let (server, tool) = request_name
                     .split_once(TOOL_NAMESPACE_SEPARATOR)
                     .ok_or_else(|| {
+                        let _ = self.tool_call_failure.set(ToolCallFailure::InvalidRequest(
+                            "MCP tool name is missing a 'server__tool' prefix",
+                        ));
                         ErrorData::invalid_params(
                             format!(
                                 "tool name '{request_name}' is missing a 'server__tool' prefix"
@@ -962,6 +968,9 @@ impl ServerHandler for McpGateway {
         }
 
         let bridge = self.find(server).ok_or_else(|| {
+            let _ = self
+                .tool_call_failure
+                .set(ToolCallFailure::InvalidRequest("unknown MCP server"));
             ErrorData::invalid_params(format!("unknown MCP server '{server}'"), None)
         })?;
 

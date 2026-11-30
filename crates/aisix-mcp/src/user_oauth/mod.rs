@@ -24,7 +24,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::UserOAuthFailure;
+use crate::error::{UserOAuthError, UserOAuthFailure};
 use crate::shared_store::{PutCondition, SharedStore, StoreError};
 
 pub use flow::{
@@ -288,7 +288,7 @@ pub fn random_token() -> String {
     hex::encode(bytes)
 }
 
-type Flight = Shared<BoxFuture<'static, Result<String, UserOAuthFailure>>>;
+type Flight = Shared<BoxFuture<'static, Result<String, UserOAuthError>>>;
 
 /// What a refresh replaces.
 enum Replacing {
@@ -339,6 +339,16 @@ impl UserOAuthManager {
         server: &UserOAuthServer,
         subject: &UserSubject,
     ) -> Result<String, UserOAuthFailure> {
+        self.access_token_with_diagnostic(server, subject)
+            .await
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) async fn access_token_with_diagnostic(
+        self: &Arc<Self>,
+        server: &UserOAuthServer,
+        subject: &UserSubject,
+    ) -> Result<String, UserOAuthError> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
         if let Some((token, true)) = &cached {
@@ -358,7 +368,9 @@ impl UserOAuthManager {
     ) -> Result<String, UserOAuthFailure> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
-        self.token_from_store(server, subject, &key, cached).await
+        self.token_from_store(server, subject, &key, cached)
+            .await
+            .map_err(|error| error.failure)
     }
 
     async fn token_from_store(
@@ -367,7 +379,7 @@ impl UserOAuthManager {
         subject: &UserSubject,
         key: &str,
         cached: Option<(String, bool)>,
-    ) -> Result<String, UserOAuthFailure> {
+    ) -> Result<String, UserOAuthError> {
         let stored = match self.store.get(NS_TOKEN, key).await {
             Ok(stored) => stored,
             Err(error) => {
@@ -379,14 +391,17 @@ impl UserOAuthManager {
                     None => {
                         tracing::warn!(target: "aisix::mcp_oauth", server = %server.name, %error,
                             "could not read a user's stored MCP token");
-                        Err(UserOAuthFailure::Unavailable)
+                        Err(UserOAuthError::with_diagnostic(
+                            UserOAuthFailure::Unavailable,
+                            "could not read the caller's stored upstream OAuth token",
+                        ))
                     }
                 };
             }
         };
         let Some((record, version)) = stored.as_ref().and_then(decode_versioned) else {
             self.evict(key);
-            return Err(UserOAuthFailure::AuthorizationRequired);
+            return Err(UserOAuthFailure::AuthorizationRequired.into());
         };
         if !record.needs_refresh(unix_now()) {
             self.remember(key, &record);
@@ -397,7 +412,10 @@ impl UserOAuthManager {
             .await
         {
             // Whatever stopped the refresh, this token has not expired yet.
-            Err(UserOAuthFailure::Unavailable) if !record.expired(unix_now()) => {
+            Err(error)
+                if error.failure == UserOAuthFailure::Unavailable
+                    && !record.expired(unix_now()) =>
+            {
                 Ok(record.access_token)
             }
             outcome => outcome,
@@ -412,6 +430,17 @@ impl UserOAuthManager {
         subject: &UserSubject,
         rejected: &str,
     ) -> Result<String, UserOAuthFailure> {
+        self.refresh_rejected_with_diagnostic(server, subject, rejected)
+            .await
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) async fn refresh_rejected_with_diagnostic(
+        self: &Arc<Self>,
+        server: &UserOAuthServer,
+        subject: &UserSubject,
+        rejected: &str,
+    ) -> Result<String, UserOAuthError> {
         self.evict(&token_key(server, subject));
         self.refresh(server, subject, Replacing::Rejected(rejected.to_owned()))
             .await
@@ -516,7 +545,7 @@ impl UserOAuthManager {
         server: &UserOAuthServer,
         subject: &UserSubject,
         replacing: Replacing,
-    ) -> Result<String, UserOAuthFailure> {
+    ) -> Result<String, UserOAuthError> {
         let key = token_key(server, subject);
         // Keyed on the token being replaced too: a caller holding a rejected
         // token cannot share the outcome of a proactive refresh, which may
@@ -542,16 +571,24 @@ impl UserOAuthManager {
                         .remove(&flight_key);
                     outcome
                 });
-                async move { task.await.unwrap_or(Err(UserOAuthFailure::Unavailable)) }
-                    .boxed()
-                    .shared()
+                async move {
+                    task.await
+                        .unwrap_or_else(|_| Err(UserOAuthFailure::Unavailable.into()))
+                }
+                .boxed()
+                .shared()
             })
             .clone();
         // The caller stops waiting at the server's timeout. The refresh itself
         // runs on, so that what it obtains is stored for the next request.
         tokio::time::timeout(server.timeout, flight)
             .await
-            .unwrap_or(Err(UserOAuthFailure::Unavailable))
+            .unwrap_or_else(|_| {
+                Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "waiting for the upstream OAuth token refresh timed out",
+                ))
+            })
     }
 
     /// One refresh per `(server, subject)` across gateways: the holder of the
@@ -562,7 +599,7 @@ impl UserOAuthManager {
         subject: &UserSubject,
         key: &str,
         replacing: Replacing,
-    ) -> Result<String, UserOAuthFailure> {
+    ) -> Result<String, UserOAuthError> {
         let labels = BTreeMap::from([("mcp_server_id", server.id.as_str())]);
         let lease = self
             .store
@@ -581,7 +618,12 @@ impl UserOAuthManager {
             Err(StoreError::PreconditionFailed) => {
                 return self.wait_for_refresh(server, key, &replacing).await;
             }
-            Err(_) => return Err(UserOAuthFailure::Unavailable),
+            Err(_) => {
+                return Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "could not acquire the upstream OAuth token refresh lease",
+                ))
+            }
         };
         let outcome = self
             .refresh_holding_lease(server, subject, key, &replacing, lease_taken)
@@ -596,7 +638,7 @@ impl UserOAuthManager {
         server: &UserOAuthServer,
         key: &str,
         replacing: &Replacing,
-    ) -> Result<String, UserOAuthFailure> {
+    ) -> Result<String, UserOAuthError> {
         let started = Instant::now();
         let deadline = started + server.timeout;
         loop {
@@ -616,7 +658,7 @@ impl UserOAuthManager {
                 .map_err(|_| UserOAuthFailure::Unavailable)?;
             let Some((record, version)) = stored.as_ref().and_then(decode_versioned) else {
                 self.evict(key);
-                return Err(UserOAuthFailure::AuthorizationRequired);
+                return Err(UserOAuthFailure::AuthorizationRequired.into());
             };
             let settled = match replacing {
                 Replacing::Rejected(rejected) => record.access_token != *rejected,
@@ -634,7 +676,10 @@ impl UserOAuthManager {
                 return Ok(record.access_token);
             }
             if Instant::now() + LEASE_POLL >= deadline {
-                return Err(UserOAuthFailure::Unavailable);
+                return Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "waiting for another gateway to refresh the upstream OAuth token timed out",
+                ));
             }
             tokio::time::sleep(LEASE_POLL).await;
         }
@@ -647,7 +692,7 @@ impl UserOAuthManager {
         key: &str,
         replacing: &Replacing,
         lease_taken: Instant,
-    ) -> Result<String, UserOAuthFailure> {
+    ) -> Result<String, UserOAuthError> {
         let stored = self
             .store
             .get(NS_TOKEN, key)
@@ -655,11 +700,11 @@ impl UserOAuthManager {
             .map_err(|_| UserOAuthFailure::Unavailable)?;
         let Some(stored) = stored else {
             self.evict(key);
-            return Err(UserOAuthFailure::AuthorizationRequired);
+            return Err(UserOAuthFailure::AuthorizationRequired.into());
         };
         let Some(record) = decode_token(&stored) else {
             self.evict(key);
-            return Err(UserOAuthFailure::AuthorizationRequired);
+            return Err(UserOAuthFailure::AuthorizationRequired.into());
         };
         let now = unix_now();
         // Someone else's refresh may have landed before this lease was taken.
@@ -686,11 +731,21 @@ impl UserOAuthManager {
             }
             self.evict(key);
             self.delete_record(server, key, Some(stored.version)).await;
-            return Err(UserOAuthFailure::AuthorizationRequired);
+            return Err(UserOAuthError::with_diagnostic(
+                UserOAuthFailure::AuthorizationRequired,
+                "the caller's stored upstream OAuth token has no refresh token",
+            ));
         };
         let token_endpoint = match self.discovery.token_endpoint(server).await {
             Ok(url) => url,
-            Err(failure) => return fallback.ok_or(failure),
+            Err(failure) => {
+                return fallback.ok_or_else(|| {
+                    UserOAuthError::with_diagnostic(
+                        failure,
+                        "could not discover the upstream OAuth token endpoint for refresh",
+                    )
+                })
+            }
         };
         let mut form = vec![
             ("grant_type", "refresh_token".to_owned()),
@@ -709,30 +764,55 @@ impl UserOAuthManager {
             .checked_duration_since(Instant::now())
             .map(|left| left.min(server.timeout))
         else {
-            return fallback.ok_or(UserOAuthFailure::Unavailable);
+            return fallback.ok_or_else(|| {
+                UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "the upstream OAuth token refresh deadline expired",
+                )
+            });
         };
         let issued = match flow::token_request(server, &token_endpoint, &form, budget).await {
             flow::TokenOutcome::Issued(issued) => issued,
-            flow::TokenOutcome::Rejected(code)
+            flow::TokenOutcome::Rejected { code, status }
                 if DEFINITIVE_REFRESH_ERRORS.contains(&code.as_str()) =>
             {
                 tracing::info!(target: "aisix::mcp_oauth", server = %server.name, error = %code,
                     "the upstream refused a user's refresh token; the user must sign in again");
                 self.evict(key);
                 self.delete_record(server, key, Some(stored.version)).await;
-                return Err(UserOAuthFailure::AuthorizationRequired);
+                return Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::AuthorizationRequired,
+                    format!(
+                        "upstream OAuth token refresh was rejected with HTTP {status} ({code})"
+                    ),
+                ));
             }
-            flow::TokenOutcome::Rejected(code) => {
+            flow::TokenOutcome::Rejected { code, status } => {
                 tracing::warn!(target: "aisix::mcp_oauth", server = %server.name, error = %code,
                     "the upstream refused a token refresh for a reason that says nothing about \
                      the grant; keeping the stored token");
-                return fallback.ok_or(UserOAuthFailure::Unavailable);
+                return fallback.ok_or_else(|| {
+                    UserOAuthError::with_diagnostic(
+                        UserOAuthFailure::Unavailable,
+                        format!("upstream OAuth token refresh was rejected with HTTP {status}"),
+                    )
+                });
             }
-            flow::TokenOutcome::Transient => {
-                return fallback.ok_or(UserOAuthFailure::Unavailable);
+            flow::TokenOutcome::Transient(reason) => {
+                return fallback.ok_or_else(|| {
+                    UserOAuthError::with_diagnostic(
+                        UserOAuthFailure::Unavailable,
+                        format!("upstream OAuth token refresh failed: {reason}"),
+                    )
+                });
             }
             flow::TokenOutcome::Blocked => {
-                return fallback.ok_or(UserOAuthFailure::Misconfigured);
+                return fallback.ok_or_else(|| {
+                    UserOAuthError::with_diagnostic(
+                        UserOAuthFailure::Misconfigured,
+                        "upstream OAuth token refresh endpoint is invalid or disallowed",
+                    )
+                });
             }
         };
         let refreshed = TokenRecord {
@@ -776,7 +856,7 @@ impl UserOAuthManager {
                         self.remember(key, &current);
                         Ok(current.access_token)
                     }
-                    None => Err(UserOAuthFailure::AuthorizationRequired),
+                    None => Err(UserOAuthFailure::AuthorizationRequired.into()),
                 }
             }
             // The upstream has already moved on, so this token is the only

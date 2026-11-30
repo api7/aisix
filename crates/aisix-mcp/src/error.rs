@@ -47,25 +47,26 @@ pub enum McpError {
 }
 
 /// Why a `tools/call` failed upstream, as the request's telemetry reports it.
-/// The caller's response is not derived from this. The message is fixed text:
-/// what a tool or upstream said never goes into it, since the guardrails and
-/// the exporter's content mode only govern the captured tool result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Use gateway-generated reasons and typed protocol codes. Tool output
+/// belongs to the captured result governed by guardrails and content mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCallFailure {
     /// The tool answered with `isError: true`.
     ToolError,
     /// The upstream answered with this HTTP status.
     UpstreamStatus(u16),
-    Timeout,
+    Timeout(String),
     /// The upstream could not be reached, or dropped the connection.
-    Transport,
+    Transport(String),
     /// The upstream answered with this JSON-RPC error code. The MCP client drops
     /// the HTTP status of such an answer, so a non-2xx one reads the same way.
     JsonRpc(i32),
     /// The upstream answered with something the MCP client could not read.
-    Undecodable,
-    /// The credential for the upstream could not be obtained.
-    CredentialUnavailable,
+    Undecodable(String),
+    /// The gateway-generated reason the upstream credential is unusable.
+    CredentialUnavailable(String),
+    /// The caller's tool name did not resolve to a server on this endpoint.
+    InvalidRequest(&'static str),
     /// The caller's MCP access rules do not permit the tool.
     PermissionDenied,
     /// The server does not have the tool.
@@ -73,54 +74,59 @@ pub enum ToolCallFailure {
 }
 
 impl ToolCallFailure {
-    pub fn error_class(self) -> &'static str {
+    pub fn error_class(&self) -> &'static str {
         match self {
             Self::ToolError => "tool_error",
             Self::UpstreamStatus(_) => "upstream_status",
-            Self::Timeout => "timeout",
-            Self::Transport => "transport",
+            Self::Timeout(_) => "timeout",
+            Self::Transport(_) => "transport",
             Self::JsonRpc(_) => "upstream_in_band",
-            Self::Undecodable => "upstream_decode",
-            Self::CredentialUnavailable => "credential_error",
+            Self::Undecodable(_) => "upstream_decode",
+            Self::CredentialUnavailable(_) => "credential_error",
+            Self::InvalidRequest(_) => "invalid_request_error",
             Self::PermissionDenied => "permission_denied",
             Self::ToolNotFound => "tool_not_found",
         }
     }
 
-    pub fn error_message(self) -> String {
+    pub fn error_message(&self) -> String {
         match self {
             Self::ToolError => "MCP tool returned isError".to_string(),
             Self::UpstreamStatus(status) => {
                 format!("upstream MCP server returned HTTP {status}")
             }
-            Self::Timeout => "upstream MCP server timed out".to_string(),
-            Self::Transport => "upstream MCP server connection failed".to_string(),
             Self::JsonRpc(code) => {
                 format!("upstream MCP server returned JSON-RPC error {code}")
             }
-            Self::Undecodable => "upstream MCP server returned an undecodable response".to_string(),
-            Self::CredentialUnavailable => "MCP upstream credential unavailable".to_string(),
+            Self::Timeout(reason)
+            | Self::Transport(reason)
+            | Self::Undecodable(reason)
+            | Self::CredentialUnavailable(reason) => reason.clone(),
+            Self::InvalidRequest(reason) => reason.to_string(),
             Self::PermissionDenied => "MCP tool access denied".to_string(),
             Self::ToolNotFound => "MCP tool not found".to_string(),
         }
+    }
+
+    pub(crate) fn transport(context: &str, err: &(dyn std::error::Error + 'static)) -> Self {
+        Self::Transport(
+            aisix_gateway::upstream_http::transport_diagnostic(err).map_or_else(
+                || context.to_string(),
+                |cause| format!("{context}: {cause}"),
+            ),
+        )
     }
 }
 
 impl From<UserOAuthFailure> for McpError {
     fn from(failure: UserOAuthFailure) -> Self {
-        McpError::UserOAuth(UserOAuthError {
-            failure,
-            reached_upstream: false,
-        })
+        McpError::UserOAuth(failure.into())
     }
 }
 
 impl From<TokenExchangeFailure> for McpError {
     fn from(failure: TokenExchangeFailure) -> Self {
-        McpError::TokenExchange(TokenExchangeError {
-            failure,
-            reached_upstream: false,
-        })
+        McpError::TokenExchange(failure.into())
     }
 }
 
@@ -128,25 +134,34 @@ impl McpError {
     /// The telemetry cause of this failure, when it has a known one.
     pub fn tool_call_failure(&self) -> Option<ToolCallFailure> {
         match self {
-            McpError::Upstream { failure, .. } => Some(*failure),
+            McpError::Upstream { failure, .. } => Some(failure.clone()),
             McpError::Unauthorized(_) => Some(ToolCallFailure::UpstreamStatus(401)),
-            McpError::TokenExchange(_) | McpError::UserOAuth(_) => {
-                Some(ToolCallFailure::CredentialUnavailable)
-            }
+            McpError::TokenExchange(error) => Some(ToolCallFailure::CredentialUnavailable(
+                error
+                    .diagnostic
+                    .clone()
+                    .unwrap_or_else(|| error.failure.to_string()),
+            )),
+            McpError::UserOAuth(error) => Some(ToolCallFailure::CredentialUnavailable(
+                error
+                    .diagnostic
+                    .clone()
+                    .unwrap_or_else(|| error.failure.to_string()),
+            )),
             _ => None,
         }
     }
 
-    /// Mark a connect-time failure as the credential fetch's rather than the
-    /// upstream's: the MCP server was not contacted.
-    pub(crate) fn into_credential_failure(self) -> Self {
-        match self {
-            McpError::Connect(_) => McpError::Upstream {
-                failure: ToolCallFailure::CredentialUnavailable,
-                detail: self.to_string(),
-            },
-            other => other,
+    /// Use the known failure reason for diagnostics and for gateway logs.
+    pub(crate) fn reported(failure: ToolCallFailure) -> Self {
+        Self::Upstream {
+            detail: failure.error_message(),
+            failure,
         }
+    }
+
+    pub(crate) fn credential_failure(reason: impl Into<String>) -> Self {
+        Self::reported(ToolCallFailure::CredentialUnavailable(reason.into()))
     }
 
     /// Mark a token-exchange failure as one that followed upstream contact:
@@ -170,6 +185,29 @@ impl McpError {
 pub struct TokenExchangeError {
     pub failure: TokenExchangeFailure,
     pub reached_upstream: bool,
+    diagnostic: Option<String>,
+}
+
+impl From<TokenExchangeFailure> for TokenExchangeError {
+    fn from(failure: TokenExchangeFailure) -> Self {
+        Self {
+            failure,
+            reached_upstream: false,
+            diagnostic: None,
+        }
+    }
+}
+
+impl TokenExchangeError {
+    pub(crate) fn with_diagnostic(
+        failure: TokenExchangeFailure,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Self {
+            diagnostic: Some(diagnostic.into()),
+            ..failure.into()
+        }
+    }
 }
 
 /// Why an on-behalf-of token exchange produced no upstream token. Each
@@ -202,6 +240,29 @@ pub enum TokenExchangeFailure {
 pub struct UserOAuthError {
     pub failure: UserOAuthFailure,
     pub reached_upstream: bool,
+    diagnostic: Option<String>,
+}
+
+impl From<UserOAuthFailure> for UserOAuthError {
+    fn from(failure: UserOAuthFailure) -> Self {
+        Self {
+            failure,
+            reached_upstream: false,
+            diagnostic: None,
+        }
+    }
+}
+
+impl UserOAuthError {
+    pub(crate) fn with_diagnostic(
+        failure: UserOAuthFailure,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Self {
+            diagnostic: Some(diagnostic.into()),
+            ..failure.into()
+        }
+    }
 }
 
 /// Why an `oauth2_authorization_code` server cannot be called for a caller.

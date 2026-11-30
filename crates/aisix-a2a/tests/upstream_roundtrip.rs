@@ -642,7 +642,7 @@ async fn an_oversized_multiline_event_fails_the_stream() {
 
     assert_eq!(events.len(), 1, "got {events:#?}");
     assert!(
-        matches!(&events[0], Err(A2aError::Request(message)) if message.contains("size cap")),
+        matches!(&events[0], Err(A2aError::Request(message)) if message.to_string().contains("size cap")),
         "got {events:#?}"
     );
 }

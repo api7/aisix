@@ -121,8 +121,8 @@ impl UserOAuthManager {
                 },
                 None => LoginExchange::NoIdToken,
             },
-            TokenOutcome::Rejected(error) => LoginExchange::Rejected(error),
-            TokenOutcome::Transient => LoginExchange::Failed(UserOAuthFailure::Unavailable),
+            TokenOutcome::Rejected { code, .. } => LoginExchange::Rejected(code),
+            TokenOutcome::Transient(_) => LoginExchange::Failed(UserOAuthFailure::Unavailable),
             TokenOutcome::Blocked => LoginExchange::Failed(UserOAuthFailure::Misconfigured),
         }
     }
@@ -150,7 +150,7 @@ async fn fetch_endpoints(provider: &str, issuer: &str) -> Result<LoginEndpoints,
     )
     .await
     .map_err(|failure| match failure {
-        HttpFailure::Transport => UserOAuthFailure::Unavailable,
+        HttpFailure::Transport(_) => UserOAuthFailure::Unavailable,
         HttpFailure::Blocked => UserOAuthFailure::Misconfigured,
     })?;
     let status = response.status();

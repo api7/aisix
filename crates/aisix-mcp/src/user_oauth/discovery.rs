@@ -145,7 +145,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     .await
     {
         Ok(response) => response,
-        Err(HttpFailure::Transport) => return Ok(Fetched::Unknown),
+        Err(HttpFailure::Transport(_)) => return Ok(Fetched::Unknown),
         Err(HttpFailure::Blocked) => return Err(UserOAuthFailure::Misconfigured),
     };
     let status = response.status();
@@ -213,7 +213,7 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
         Err(HttpFailure::Blocked) => return Err(UserOAuthFailure::Misconfigured),
-        Err(HttpFailure::Transport) => return Err(UserOAuthFailure::Unavailable),
+        Err(HttpFailure::Transport(_)) => return Err(UserOAuthFailure::Unavailable),
     };
     let challenge_url = challenge.as_deref().and_then(challenge_metadata_url);
 

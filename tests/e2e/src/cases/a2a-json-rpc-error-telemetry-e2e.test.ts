@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -18,16 +20,19 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // gets that answer as it was sent; the telemetry records the failure.
 
 const KEY = "sk-a2a-rpc-error";
+const RESTRICTED_KEY = "sk-a2a-rpc-error-restricted";
 const CREDENTIAL_REF = "mock";
 const LOGSTORE = "a2a-rpc-error";
 const FULL_LOGSTORE = "a2a-rpc-error-full";
 const SENTINEL = "sentinel-agent-said-this-5c1d";
+const URL_SENTINEL = "sentinel-agent-url-68ec";
 
 describe("a JSON-RPC error from an agent inside a 200", () => {
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
   let agent: A2aUpstream | undefined;
   let holdingAgent: A2aUpstream | undefined;
+  let brokenAgent: HttpServer | undefined;
   let sls: MockSls | undefined;
   let otlp: MockOtlp | undefined;
 
@@ -40,6 +45,19 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       rpcError: { code: -32004, message: SENTINEL },
       holdStreamAfterRpcError: true,
     });
+    const unused = createTcpServer();
+    await new Promise<void>((resolve) => unused.listen(0, "127.0.0.1", resolve));
+    const closedPort = (unused.address() as { port: number }).port;
+    await new Promise<void>((resolve) => unused.close(() => resolve()));
+    brokenAgent = createHttpServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const socket = res.socket;
+      res.write('data: {"jsonrpc":"2.0","id":1,"result":{"status":{"state":"working"}}}\n\n');
+      setTimeout(() => socket?.destroy(), 100);
+    });
+    await new Promise<void>((resolve) => brokenAgent!.listen(0, "127.0.0.1", resolve));
+    const brokenPort = (brokenAgent.address() as { port: number }).port;
     sls = await startMockSls();
     otlp = await startMockOtlp();
     app = await spawnApp({
@@ -83,11 +101,30 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       enabled: true,
     });
     await seed.update("a2a_agents", randomUUID(), {
+      name: "offline",
+      url: `http://127.0.0.1:${closedPort}/a2a?api_key=${URL_SENTINEL}`,
+      protocol_version: "0.3",
+      auth_type: "none",
+      enabled: true,
+    });
+    await seed.update("a2a_agents", randomUUID(), {
+      name: "truncated",
+      url: `http://127.0.0.1:${brokenPort}/a2a`,
+      protocol_version: "0.3",
+      auth_type: "none",
+      enabled: true,
+    });
+    await seed.update("a2a_agents", randomUUID(), {
       name: "holder",
       url: holdingAgent.url,
       protocol_version: "0.3",
       auth_type: "none",
       enabled: true,
+    });
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(RESTRICTED_KEY).digest("hex"),
+      allowed_models: [],
+      allowed_agents: [],
     });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(KEY).digest("hex"),
@@ -107,8 +144,78 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     await app?.exit();
     await agent?.close();
     await holdingAgent?.close();
+    if (brokenAgent) {
+      await new Promise<void>((resolve) => brokenAgent!.close(() => resolve()));
+    }
     await sls?.close();
     await otlp?.close();
+  });
+
+  const request = (name: string, method: string, token = KEY) =>
+    fetch(`${app!.proxyUrl}/a2a/${name}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "text/event-stream, application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method, params: { message: { role: "user", parts: [] } },
+      }),
+    });
+
+  const rowFor = (res: Response, logstore = LOGSTORE) => {
+    const requestId = res.headers.get("x-aisix-request-id");
+    return waitForSlsLog(sls!, logstore, (l) => l.get("request_id") === requestId, `row ${requestId}`);
+  };
+
+  test.for(["message/send", "message/stream"])("%s names an unreachable agent", async (method, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await request("offline", method);
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body).toMatchObject({ jsonrpc: "2.0", id: 1 });
+    expect(body.error?.message).toMatch(/^failed to reach upstream A2A agent: error sending request/);
+    expect(body.error?.message).not.toContain("connection refused");
+
+    const row = await rowFor(res);
+    expect(row.get("status_code")).toBe("502");
+    expect(row.get("error_class")).toBe("transport");
+    expect(row.get("error_message")).toBe("failed to connect to upstream A2A agent: connection refused");
+    expect(JSON.stringify(Object.fromEntries(row))).not.toContain(URL_SENTINEL);
+    expect((await rowFor(res, FULL_LOGSTORE)).get("error_message")).toBe(row.get("error_message"));
+  });
+
+  test("reports a response read failure after an A2A stream starts", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await request("truncated", "message/stream");
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain('"state":"working"');
+    expect(body).toContain("upstream A2A request failed:");
+
+    const row = await rowFor(res);
+    expect(row.get("status_code")).toBe("502");
+    expect(row.get("error_class")).toBe("upstream_decode");
+    expect(row.get("error_message")).toMatch(/^failed to read upstream A2A response(?:$|: )/);
+  });
+
+  test.for([
+    ["unknown", KEY, 404, "invalid_request_error", "unknown A2A agent"],
+    ["refuser", RESTRICTED_KEY, 403, "permission_denied", "this key may not reach A2A agent"],
+  ] as const)("records an undispatched call to %s", async ([agent, token, status, errorClass, message], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await request(agent, "message/send", token);
+    expect(res.status).toBe(status);
+    expect(await res.text()).toBe(`${message}: ${agent}`);
+
+    const row = await rowFor(res);
+    expect(row.get("status_code")).toBe(String(status));
+    expect(row.get("error_class")).toBe(errorClass);
+    expect(row.get("error_message")).toBe(message);
+    expect(row.get("a2a_agent_name")).toBe(agent);
+    expect(row.get("total_tokens") ?? "0").toBe("0");
+    expect(row.get("cost") ?? "0").toBe("0");
   });
 
   test.for([

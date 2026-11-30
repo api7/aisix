@@ -224,6 +224,43 @@ pub fn transport_error_message(err: &reqwest::Error) -> String {
     msg
 }
 
+/// A fixed diagnostic from the transport's typed causes, safe for metadata.
+pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use std::io::ErrorKind;
+
+    let mut source = Some(err);
+    while let Some(cause) = source {
+        source = cause.source();
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return Some(match tls {
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+                    "TLS certificate verification failed"
+                }
+                _ => "TLS handshake failed",
+            });
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            let reason = match io.kind() {
+                ErrorKind::ConnectionRefused => Some("connection refused"),
+                ErrorKind::ConnectionReset => Some("connection reset"),
+                ErrorKind::ConnectionAborted => Some("connection aborted"),
+                ErrorKind::BrokenPipe => Some("connection closed while writing"),
+                ErrorKind::UnexpectedEof => Some("connection closed before the response finished"),
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                    Some("network unreachable")
+                }
+                _ => None,
+            };
+            if reason.is_some() {
+                return reason;
+            }
+            // io::Error::source() skips the wrapped error itself.
+            source = io.get_ref().map(|inner| inner as _).or(source);
+        }
+    }
+    None
+}
+
 /// The [`BridgeError`] for a success response whose body could not be read off
 /// the wire.
 ///

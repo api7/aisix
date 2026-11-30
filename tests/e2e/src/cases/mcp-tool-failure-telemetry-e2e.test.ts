@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -22,7 +23,7 @@ import { startMockOtlp, type CapturedSpan, type MockOtlp } from "../harness/otlp
 
 // A tool call can fail behind a `200`: the tool says so with `isError`, or the
 // gateway turns an upstream failure into a JSON-RPC error. The caller's answer
-// stays as it was. The telemetry names the failure with fixed text, marks the
+// stays as it was. The telemetry names the failure with safe detail, marks the
 // tool span as failed, and carries what the tool said only where the exporter's
 // content mode and the output guardrails allow it.
 
@@ -36,6 +37,9 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const SENTINEL = "sentinel-tool-output-7f3a";
 const EMAIL = "alice@example.com";
 const TOOL_TEXT = `${SENTINEL} for ${EMAIL}`;
+const TOKEN_SENTINEL = "sentinel-oauth-response-92dc";
+const TOKEN_QUERY_SENTINEL = "sentinel-oauth-query-49b2";
+const OAUTH_SECRET = "sentinel-oauth-secret-032d";
 
 interface RpcAnswer {
   status: number;
@@ -60,6 +64,8 @@ describe.each(["full", "metadata_only"] as const)(
     let otlp: MockOtlp | undefined;
     let faulty: McpUpstream | undefined;
     let rest: RestUpstream | undefined;
+    let tokenEndpoint: HttpServer | undefined;
+    const tokenRequests: string[] = [];
 
     beforeAll(async () => {
       const etcd = new EtcdClient();
@@ -68,6 +74,21 @@ describe.each(["full", "metadata_only"] as const)(
       sls = await startMockSls();
       otlp = await startMockOtlp();
       rest = await startRestUpstream();
+      tokenEndpoint = createHttpServer((req, res) => {
+        tokenRequests.push(req.method ?? "");
+        req.resume();
+        res.writeHead(401, { "content-type": "application/json" }).end(
+          JSON.stringify({ error: "invalid_client", error_description: TOKEN_SENTINEL }),
+        );
+      });
+      await new Promise<void>((resolve) => tokenEndpoint!.listen(0, "127.0.0.1", resolve));
+      const tokenPort = (tokenEndpoint.address() as { port: number }).port;
+      const oauth = {
+        auth_type: "oauth2",
+        client_id: "tool-failure",
+        secret: OAUTH_SECRET,
+        token_url: `http://127.0.0.1:${tokenPort}/token?private=${TOKEN_QUERY_SENTINEL}`,
+      };
       faulty = await startMcpUpstream("faulty", {
         mediaResult: { content: [{ type: "text", text: TOOL_TEXT }] },
         toolFaults: {
@@ -130,12 +151,17 @@ describe.each(["full", "metadata_only"] as const)(
         url: faulty.url,
         enabled: true,
         auth_type: "oauth2",
-        client_id: "tool-failure",
-        secret: "tool-failure-secret",
-        token_url: `http://127.0.0.1:${closedPort}/token`,
+        client_id: oauth.client_id,
+        secret: oauth.secret,
+        token_url: `http://127.0.0.1:${closedPort}/token?private=${TOKEN_QUERY_SENTINEL}`,
       });
       await seed.update("mcp_servers", randomUUID(), {
-        name: "erp",
+        name: "oauthnative",
+        url: faulty.url,
+        enabled: true,
+        ...oauth,
+      });
+      const erp = {
         type: "openapi",
         url: rest.baseUrl,
         enabled: true,
@@ -144,6 +170,17 @@ describe.each(["full", "metadata_only"] as const)(
           info: { title: "ERP", version: "1.0.0" },
           paths: { "/fail": { get: { operationId: "failAlways" } } },
         },
+      };
+      await seed.update("mcp_servers", randomUUID(), { name: "erp", ...erp });
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "oauthopenapi",
+        ...erp,
+        ...oauth,
+      });
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "erpclosed",
+        ...erp,
+        url: `http://127.0.0.1:${closedPort}/v1`,
       });
       await seed.createApiKey({
         key_hash: hash(RESTRICTED),
@@ -170,14 +207,18 @@ describe.each(["full", "metadata_only"] as const)(
       await otlp?.close();
       await faulty?.close();
       await rest?.close();
+      if (tokenEndpoint) {
+        await new Promise<void>((resolve) => tokenEndpoint!.close(() => resolve()));
+      }
     });
 
     async function rpc(
       method: string,
       params: Record<string, unknown>,
       token = CALLER,
+      path = "/mcp",
     ): Promise<RpcAnswer> {
-      const res = await fetch(`${app!.proxyUrl}/mcp`, {
+      const res = await fetch(`${app!.proxyUrl}${path}`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
@@ -285,28 +326,35 @@ describe.each(["full", "metadata_only"] as const)(
         "slow__hangs",
         "slow",
         "timeout",
-        "upstream MCP server timed out",
+        "upstream MCP tools/call timed out",
       ],
       [
         "connection failure",
         "gone__echo",
         "gone",
         "transport",
-        "upstream MCP server connection failed",
+        "upstream MCP session startup failed: connection refused",
+      ],
+      [
+        "OpenAPI connection failure",
+        "erpclosed__failalways",
+        "erpclosed",
+        "transport",
+        "upstream OpenAPI request failed: connection refused",
       ],
       [
         "an answer the MCP client cannot read",
         "faulty__html",
         "faulty",
         "upstream_decode",
-        "upstream MCP server returned an undecodable response",
+        "upstream MCP tools/call returned an undecodable response",
       ],
       [
-        "a credential that cannot be fetched",
+        "the OAuth token endpoint cannot be reached",
         "signedout__echo",
         "signedout",
         "credential_error",
-        "MCP upstream credential unavailable",
+        "upstream OAuth token endpoint connection failed",
       ],
       [
         "an openapi tool that does not exist",
@@ -330,6 +378,55 @@ describe.each(["full", "metadata_only"] as const)(
       const { row, tool: span } = await expectTelemetry(answer, { errorClass, errorMessage });
       const exported = JSON.stringify(Object.fromEntries(row)) + JSON.stringify(span.attributes);
       expect(exported, "what the upstream said stays out").not.toContain(SENTINEL);
+      expect(exported).not.toContain(TOKEN_QUERY_SENTINEL);
+    });
+
+    test.for([
+      [
+        "/mcp", "echo",
+        "tool name 'echo' is missing a 'server__tool' prefix",
+        "invalid_request_error", "MCP tool name is missing a 'server__tool' prefix",
+      ],
+      [
+        "/mcp", "unknown__echo",
+        "unknown MCP server 'unknown'",
+        "invalid_request_error", "unknown MCP server",
+      ],
+      [
+        "/mcp/faulty", "erp__failalways",
+        "tool 'erp__failalways' is not available",
+        "permission_denied", "MCP tool access denied",
+      ],
+    ] as const)("invalid tool namespace %s %s", async ([path, name, message, errorClass, errorMessage], ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const answer = await rpc("tools/call", { name, arguments: {} }, CALLER, path);
+      expect(answer.status).toBe(200);
+      expect(answer.body.error).toMatchObject({ code: -32602, message });
+      await expectTelemetry(answer, { errorClass, errorMessage });
+    });
+
+    test.for([
+      ["native aggregate", "/mcp", "oauthnative", "oauthnative__echo"],
+      ["native scoped", "/mcp/oauthnative", "oauthnative", "echo"],
+      ["OpenAPI aggregate", "/mcp", "oauthopenapi", "oauthopenapi__failalways"],
+      ["OpenAPI scoped", "/mcp/oauthopenapi", "oauthopenapi", "failalways"],
+    ] as const)("%s names the OAuth token endpoint's HTTP 401", async ([, path, server, name], ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const before = tokenRequests.length;
+      const nativeCalls = faulty!.received.length;
+      const answer = await rpc("tools/call", { name, arguments: {} }, CALLER, path);
+      expectJsonRpcFailure(answer, server);
+      expect(tokenRequests.slice(before)).toEqual(["POST"]);
+      expect(faulty!.received.length).toBe(nativeCalls);
+
+      const { row, tool } = await expectTelemetry(answer, {
+        errorClass: "credential_error",
+        errorMessage: "upstream OAuth token endpoint returned HTTP 401 Unauthorized",
+      });
+      const exported = JSON.stringify([answer.body, Object.fromEntries(row), tool.attributes]);
+      for (const sentinel of [TOKEN_SENTINEL, TOKEN_QUERY_SENTINEL, OAUTH_SECRET]) {
+        expect(exported).not.toContain(sentinel);
+      }
     });
 
     test("an openapi tool whose API answers 500 reports the status", async (ctx) => {

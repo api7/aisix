@@ -544,6 +544,29 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     for (const auth of auths.slice(1)) expect(auth).toBe("Bearer mint-retry-2");
   });
 
+  test("tool usage names a rejected gateway OAuth client", async () => {
+    if (!etcdReachable) return;
+    for (const [path, name, status, errorClass] of [
+      ["/mcp/obofault", "echo", 500, "api_error"],
+      ["/mcp", "obofault__echo", 200, "credential_error"],
+    ] as const) {
+      const call = await toolCall(path, name, { text: "hi" }, jwt1);
+      expect(call.status, call.text).toBe(status);
+      expect(JSON.parse(call.text).error.code).toBe(
+        status === 200 ? -32603 : "token_exchange_misconfigured",
+      );
+      const row = await usageRow(call.requestId, `rejected exchange on ${path}`);
+      expect(row.get("error_class")).toBe(errorClass);
+      expect(row.get("error_message")).toBe(
+        "upstream token exchange endpoint returned HTTP 401 Unauthorized (invalid_client)",
+      );
+      const exported = JSON.stringify(Object.fromEntries(row));
+      for (const secret of [CLIENT_SECRET, jwt1, "AADSTS7000215"]) {
+        expect(exported).not.toContain(secret);
+      }
+    }
+  });
+
   test("an OpenAPI server exchanges the same way", async () => {
     if (!etcdReachable) return;
     const mark = rest!.receivedRequests.length;
@@ -642,6 +665,9 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     expect(call.status, call.text).toBe(503);
     expect(JSON.parse(call.text).error?.code).toBe("token_exchange_unavailable");
     expect(call.elapsed).toBeLessThan(bound);
+    expect((await usageRow(call.requestId, "exchange timed out")).get("error_message")).toBe(
+      "waiting for the upstream token exchange timed out",
+    );
 
     // The same on a REST API behind an OpenAPI server.
     const restCall = await toolCall("/mcp/oboresthang", "listmodels", {}, jwt1);

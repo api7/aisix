@@ -17,7 +17,7 @@ use reqwest::Url;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HttpFailure {
     /// The request could not complete; trying again later may work.
-    Transport,
+    Transport(&'static str),
     /// `outbound.ssrf_protection` refuses this URL, or it is not a URL. Only
     /// an operator can change the outcome.
     Blocked,
@@ -52,7 +52,7 @@ fn client(route: Route) -> Result<&'static reqwest::Client, HttpFailure> {
         b.build().map_err(|e| e.to_string())
     })
     .as_ref()
-    .map_err(|_| HttpFailure::Transport)
+    .map_err(|_| HttpFailure::Transport("could not initialize the OAuth HTTP client"))
 }
 
 /// The client for what an operator chose, built as the JWKS one is.
@@ -66,7 +66,7 @@ fn configured_client() -> Result<&'static reqwest::Client, HttpFailure> {
                 .map_err(|e| e.to_string())
         })
         .as_ref()
-        .map_err(|_| HttpFailure::Transport)
+        .map_err(|_| HttpFailure::Transport("could not initialize the OAuth HTTP client"))
 }
 
 fn blocked(server: &str, url: &Url) -> HttpFailure {
@@ -100,7 +100,9 @@ pub(super) async fn send(
         Gate::Configured => configured_client()?,
         Gate::Ssrf => match ssrf::settings().route(&parsed).await {
             Ok(route) => client(route)?,
-            Err(Refusal::Unresolvable) => return Err(HttpFailure::Transport),
+            Err(Refusal::Unresolvable) => {
+                return Err(HttpFailure::Transport("DNS resolution failed"))
+            }
             Err(_) => return Err(blocked(server, &parsed)),
         },
     };
@@ -115,7 +117,18 @@ pub(super) async fn send(
                     error = %aisix_gateway::transport_error_message(&error),
                     "an OAuth request to an MCP server's authority failed",
                 );
-                Err(HttpFailure::Transport)
+                let reason = if error.is_timeout() {
+                    "the OAuth request timed out"
+                } else if let Some(cause) =
+                    aisix_gateway::upstream_http::transport_diagnostic(&error)
+                {
+                    cause
+                } else if error.is_connect() {
+                    "could not connect to the OAuth endpoint"
+                } else {
+                    "could not send the OAuth request"
+                };
+                Err(HttpFailure::Transport(reason))
             }
         },
     }
@@ -143,7 +156,10 @@ mod tests {
             |client, url| client.get(url),
         ))
         .await;
-        assert_eq!(result.err(), Some(HttpFailure::Transport));
+        assert_eq!(
+            result.err(),
+            Some(HttpFailure::Transport("connection refused"))
+        );
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
         assert!(!logged.contains("tok-LEAK"), "{logged}");
     }
