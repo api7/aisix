@@ -759,17 +759,24 @@ describe("a realtime session the upstream never let start", () => {
       await expectAbnormalClose(got, "no-frames-close", "no frames");
     });
 
-    test.for(["idle-no-frames", "idle-after-open"])("a stream idle deadline for %s counts one deployment failure", async (model) => {
-      if (!etcdReachable) return;
-      const got = await session(model);
-      expect(got.frames).toHaveLength(model === "idle-after-open" ? 1 : 0);
-      expect(got.code).toBe(1001);
-      expect(got.reason).toBe("idle timeout");
-      const ended = await row(got.requestId);
-      expect(ended.get("status_code")).toBe("504");
-      expect(ended.get("error_class")).toBe("timeout");
-      await expectDeployment(model, "failure");
-    });
+    test.for([
+      { model: "idle-no-frames", frames: 0, outcome: "failure" },
+      { model: "idle-after-open", frames: 1, outcome: "success" },
+    ] as const)(
+      "a stream idle deadline for $model records request 504 and one deployment $outcome",
+      async ({ model, frames, outcome }) => {
+        if (!etcdReachable) return;
+        const got = await session(model);
+        expect(got.frames).toHaveLength(frames);
+        expect(got.code).toBe(1001);
+        expect(got.reason).toBe("idle timeout");
+        const ended = await row(got.requestId);
+        expect(ended.get("status_code")).toBe("504");
+        expect(ended.get("error_class")).toBe("timeout");
+        expect(await metric("aisix_requests_total", { model, status: "504" })).toBe(1);
+        await expectDeployment(model, outcome);
+      },
+    );
 
     test("a clean session counts one deployment success", async () => {
       if (!etcdReachable) return;

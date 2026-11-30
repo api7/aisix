@@ -1524,7 +1524,13 @@ async fn run_session(
     let error_source = session_error
         .as_ref()
         .map_or(ErrorSource::None, crate::attempt::error_source);
-    let deployment_status = if error_source == ErrorSource::Upstream {
+    // Once the session is usable, either peer may be waiting for input.
+    let idle_after_open = opening.usable
+        && matches!(
+            session_error.as_ref(),
+            Some(ProxyError::Bridge(BridgeError::Timeout { .. }))
+        );
+    let deployment_status = if error_source == ErrorSource::Upstream && !idle_after_open {
         close_status
     } else {
         200
