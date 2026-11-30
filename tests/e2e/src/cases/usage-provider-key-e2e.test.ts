@@ -180,6 +180,7 @@ describe("Provider Key IDs in managed usage telemetry", () => {
     const miss = await chat(FALLBACK, "cache this reply");
     expect(miss.status).toBe(200);
     const body = await miss.json();
+    expect(body.created).toEqual(expect.any(Number));
     const hit = await chat(FALLBACK, "cache this reply");
     expect(hit.status).toBe(200);
     // The gateway stamps `created` when it renders each response.
