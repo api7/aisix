@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -135,6 +136,27 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
+/// Read a credential response outside upstream body capture.
+pub(crate) async fn read_token_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+    endpoint: &'static str,
+) -> Result<T, String> {
+    // reqwest tags both a failed body read and invalid JSON as decode errors.
+    let bytes = response.bytes().await.map_err(|error| {
+        let reason = if error.is_timeout() {
+            format!("reading the response from the {endpoint} timed out")
+        } else if let Some(cause) = aisix_gateway::upstream_http::transport_diagnostic(&error) {
+            format!("could not read the response from the {endpoint}: {cause}")
+        } else {
+            format!("could not read the response from the {endpoint}")
+        };
+        aisix_gateway::log_body_read_causes(&error.without_url());
+        reason
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{endpoint} returned a malformed token response"))
+}
+
 /// POST the client-credentials grant to the token endpoint and return the
 /// minted `(access_token, lifetime)`.
 ///
@@ -184,17 +206,9 @@ async fn fetch_token(cfg: &OAuthClientConfig) -> Result<(String, Duration), McpE
         )));
     }
 
-    let token: TokenResponse = response.json().await.map_err(|e| {
-        aisix_gateway::log_body_read_causes(&e);
-        let reason = if e.is_timeout() {
-            TOKEN_REQUEST_TIMEOUT
-        } else if e.is_decode() {
-            "upstream OAuth token endpoint returned a malformed token response"
-        } else {
-            "upstream OAuth token response could not be read"
-        };
-        McpError::credential_failure(reason)
-    })?;
+    let token: TokenResponse = read_token_response(response, "upstream OAuth token endpoint")
+        .await
+        .map_err(McpError::credential_failure)?;
     let access_token = token.access_token.ok_or_else(|| {
         McpError::credential_failure("upstream OAuth token endpoint returned no access_token")
     })?;

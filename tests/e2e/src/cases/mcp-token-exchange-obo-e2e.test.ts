@@ -65,6 +65,7 @@ import {
 const SCOPE = "api://upstream-api/.default";
 const CLIENT_ID = "gateway-client-id";
 const CLIENT_SECRET = "gateway-client-secret";
+const TOKEN_BODY_SENTINEL = "private-token-endpoint-text-ab7d";
 const KEY_1 = "sk-obo-agent-1";
 const KEY_2 = "sk-obo-agent-2";
 const KEY_3 = "sk-obo-agent-3";
@@ -148,6 +149,16 @@ async function startMockEntra(): Promise<MockEntra> {
           error: "invalid_client",
           error_description: "AADSTS7000215: Invalid client secret provided.",
         });
+      } else if (behavior === "stray404") {
+        json(404, { error: TOKEN_BODY_SENTINEL });
+      } else if (behavior === "cut-body") {
+        res.writeHead(200, { "content-type": "application/json", "content-length": 200 });
+        const socket = res.socket;
+        res.write(`{"access_token":"${TOKEN_BODY_SENTINEL}`);
+        setTimeout(() => socket?.destroy(), 100);
+      } else if (behavior === "malformed") {
+        res.writeHead(200, { "content-type": "application/json" })
+          .end(`{"access_token":"${TOKEN_BODY_SENTINEL}`);
       } else {
         json(503, { error: "temporarily_unavailable" });
       }
@@ -330,6 +341,9 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
       ["oboretry", "mint-retry", retryUpstream.url],
       ["oboreject", "reject", upstream.url],
       ["obofault", "fault", upstream.url],
+      ["obounexpected", "stray404", upstream.url],
+      ["obotruncated", "cut-body", upstream.url],
+      ["obomalformed", "malformed", upstream.url],
       ["obodown", "down", upstream.url],
       ["obothrottle", "throttle", upstream.url],
       ["obotimeout", "timeout", upstream.url],
@@ -565,6 +579,24 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
         expect(exported).not.toContain(secret);
       }
     }
+  });
+
+  test.for([
+    ["obounexpected", 401, "token_exchange_subject_rejected", "authentication_error",
+      /^upstream token exchange endpoint returned HTTP 404 Not Found$/],
+    ["obotruncated", 503, "token_exchange_unavailable", "api_error",
+      /^could not read the response from the upstream token exchange endpoint/],
+    ["obomalformed", 503, "token_exchange_unavailable", "api_error",
+      /^upstream token exchange endpoint returned a malformed token response$/],
+  ] as const)("token endpoint diagnostic for %s", async ([server, status, code, errorClass, diagnostic], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const call = await toolCall(`/mcp/${server}`, "echo", { text: "hi" }, jwt1);
+    expect(call.status, call.text).toBe(status);
+    expect(JSON.parse(call.text).error.code).toBe(code);
+    const row = await usageRow(call.requestId, `failed exchange for ${server}`);
+    expect(row.get("error_class")).toBe(errorClass);
+    expect(row.get("error_message")).toMatch(diagnostic);
+    expect(JSON.stringify([call.text, Object.fromEntries(row)])).not.toContain(TOKEN_BODY_SENTINEL);
   });
 
   test("an OpenAPI server exchanges the same way", async () => {

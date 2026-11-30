@@ -284,9 +284,8 @@ async fn exchange(
             ),
             None => (None, None),
         };
-        let gateway_fault = code
-            .as_deref()
-            .filter(|code| GATEWAY_FAULT_ERRORS.contains(code));
+        let code = code.as_deref();
+        let gateway_fault = code.filter(|code| GATEWAY_FAULT_ERRORS.contains(code));
         // Only a code from the fixed list above is logged verbatim; any
         // other value is caller-influenced IdP text.
         tracing::warn!(
@@ -296,16 +295,15 @@ async fn exchange(
             step_up = claims.is_some(),
             "upstream token exchange rejected"
         );
-        let (failure, diagnostic) = match gateway_fault {
-            Some(code) => (
-                TokenExchangeFailure::Misconfigured,
-                format!("upstream token exchange endpoint returned HTTP {status} ({code})"),
-            ),
-            None => (
-                TokenExchangeFailure::SubjectRejected { claims },
-                format!("upstream token exchange endpoint rejected the caller's token with HTTP {status}"),
-            ),
+        let failure = if gateway_fault.is_some() {
+            TokenExchangeFailure::Misconfigured
+        } else {
+            TokenExchangeFailure::SubjectRejected { claims }
         };
+        let mut diagnostic = format!("upstream token exchange endpoint returned HTTP {status}");
+        if let Some(code) = gateway_fault.or(code.filter(|code| *code == "invalid_grant")) {
+            diagnostic.push_str(&format!(" ({code})"));
+        }
         return Err(TokenExchangeError::with_diagnostic(failure, diagnostic));
     }
     if !status.is_success() {
@@ -326,11 +324,19 @@ async fn exchange(
             format!("upstream token exchange returned {reason}"),
         )
     };
-    let token = match response.json::<TokenResponse>().await {
+    let token = match crate::oauth::read_token_response::<TokenResponse>(
+        response,
+        "upstream token exchange endpoint",
+    )
+    .await
+    {
         Ok(token) => token,
-        Err(e) => {
-            aisix_gateway::log_body_read_causes(&e);
-            return Err(unusable("a malformed token response"));
+        Err(reason) => {
+            tracing::warn!(server = %cfg.server, %reason, "upstream token exchange response was unusable");
+            return Err(TokenExchangeError::with_diagnostic(
+                TokenExchangeFailure::Unavailable,
+                reason,
+            ));
         }
     };
     let Some(access_token) = token.access_token.filter(|t| !t.is_empty()) else {

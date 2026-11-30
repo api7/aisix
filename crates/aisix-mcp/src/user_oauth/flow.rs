@@ -248,24 +248,20 @@ pub(super) async fn token_request_named(
     if status.is_server_error() || status.as_u16() == 429 || status.is_redirection() {
         return TokenOutcome::Transient(format!("token endpoint returned HTTP {status}"));
     }
-    let body = response.json::<TokenBody>().await;
     if !status.is_success() {
-        let code = body.ok().and_then(|b| b.error).unwrap_or_default();
+        let code = response
+            .json::<TokenBody>()
+            .await
+            .ok()
+            .and_then(|b| b.error)
+            .unwrap_or_default();
         return TokenOutcome::Rejected { code, status };
     }
-    let body = match body {
-        Ok(body) => body,
-        Err(error) => {
-            let reason = if error.is_timeout() {
-                "reading the token response timed out"
-            } else if error.is_decode() {
-                "token endpoint returned a malformed token response"
-            } else {
-                "could not read the token response"
-            };
-            return TokenOutcome::Transient(reason.to_string());
-        }
-    };
+    let body =
+        match crate::oauth::read_token_response::<TokenBody>(response, "token endpoint").await {
+            Ok(body) => body,
+            Err(reason) => return TokenOutcome::Transient(reason),
+        };
     if let Some(code) = body.error {
         return TokenOutcome::Rejected { code, status };
     }
