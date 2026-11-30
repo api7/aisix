@@ -756,7 +756,9 @@ describe("a realtime session the upstream never let start", () => {
       expect(got.frames).toEqual([
         { type: "error", error: { type: "server_error", message: "upstream websocket closed with code 4000: no frames" } },
       ]);
-      await expectAbnormalClose(got, "no-frames-close", "no frames");
+      const ended = await expectAbnormalClose(got, "no-frames-close", "no frames");
+      expect(ended.get("response")).toBe(JSON.stringify(got.frames[0]));
+      expect((await row(got.requestId, META)).get("response")).toBeUndefined();
     });
 
     test.for([

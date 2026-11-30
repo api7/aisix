@@ -1476,11 +1476,12 @@ async fn run_session(
                         }
                         None => UpstreamEnd::Dropped,
                     };
-                    if let Some(error) =
+                    if let Some((error, frame)) =
                         close_client_after_upstream(&mut client_tx, end, opening.refused()).await
                     {
                         close_status = 502;
                         session_error = Some(error);
+                        client_error_frame = frame;
                     }
                     break;
                 }
@@ -1657,9 +1658,14 @@ async fn run_session(
         .as_deref()
         .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
         .or_else(|| {
-            captured
-                .map(|(content, _)| content)
-                .filter(|_| session_error.is_some() && !event.guardrail_blocked)
+            let (content, cap) =
+                captured.filter(|_| session_error.is_some() && !event.guardrail_blocked)?;
+            Some(match client_error_frame.as_deref() {
+                Some(frame) if content.response.is_empty() && !content.response_truncated => {
+                    content.with_response(frame, cap)
+                }
+                _ => content,
+            })
         })
         .or_else(|| {
             client_error_frame
@@ -1890,7 +1896,7 @@ async fn close_client_after_upstream<S>(
     client_tx: &mut S,
     end: UpstreamEnd<'_>,
     refused: bool,
-) -> Option<ProxyError>
+) -> Option<(ProxyError, Option<String>)>
 where
     S: futures::Sink<AxMessage> + Unpin,
 {
@@ -1920,13 +1926,15 @@ where
         UpstreamEnd::Dropped => (1011, "", Some(UPSTREAM_CONNECTION_ENDED.to_owned())),
     };
     let message = message.filter(|_| !refused);
-    if let Some(message) = &message {
+    let frame = if let Some(message) = &message {
         let event = serde_json::json!({
             "type": "error",
             "error": { "type": "server_error", "message": message }
         });
-        let _ = client_tx.send(AxMessage::Text(event.to_string())).await;
-    }
+        send_client_error_frame(client_tx, event.to_string()).await
+    } else {
+        None
+    };
     let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
     while !reason.is_char_boundary(cut) {
         cut -= 1;
@@ -1937,9 +1945,12 @@ where
             reason: reason[..cut].to_string().into(),
         })))
         .await;
-    message.map(|message| match end {
-        UpstreamEnd::Failed(error) => upstream_transport_error(error),
-        _ => upstream_transport_error(message),
+    message.map(|message| {
+        let error = match end {
+            UpstreamEnd::Failed(error) => upstream_transport_error(error),
+            _ => upstream_transport_error(message),
+        };
+        (error, frame)
     })
 }
 
