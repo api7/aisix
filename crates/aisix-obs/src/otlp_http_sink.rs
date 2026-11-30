@@ -715,12 +715,11 @@ impl OtlpSink {
         self
     }
 
-    fn transport_error(&self, error: &reqwest::Error) -> SinkError {
-        SinkError::Transient(format!(
-            "POST {}: {}",
-            aisix_core::error_redaction::redact_url_query(&self.endpoint),
-            aisix_gateway::transport_error_message(error)
-        ))
+    fn transport_error(&self, error: reqwest::Error) -> SinkError {
+        // Keep the cause ahead of the endpoint in the capped heartbeat excerpt.
+        let cause = aisix_gateway::error_with_causes(&error.without_url());
+        let endpoint = aisix_core::error_redaction::redact_url_query(&self.endpoint);
+        SinkError::Transient(format!("{cause} (POST {endpoint})"))
     }
 }
 
@@ -789,7 +788,7 @@ impl ObservabilitySink for OtlpSink {
             }
             // Connect / DNS / timeout — transient by nature. reqwest's
             // Display hides the cause in `source()` — chain it.
-            Err(e) => Err(self.transport_error(&e)),
+            Err(e) => Err(self.transport_error(e)),
         }
     }
 
@@ -3513,10 +3512,13 @@ mod tests {
 
     #[test]
     fn otlp_delivery_diagnostics_keep_the_endpoint_and_mask_credentials() {
-        let endpoint = "https://opaque-user:opaque-pass@example.invalid/v1/traces?x-api-key=dummy%2Bkey&tenant=a";
+        let path = format!("/v1/traces/{}", "x".repeat(650));
+        let endpoint = format!(
+            "https://opaque-user:opaque-pass@example.invalid{path}?x-api-key=dummy%2Bkey&tenant=a"
+        );
         let sink = OtlpSink::new(
             "e",
-            endpoint,
+            endpoint.clone(),
             BTreeMap::from([("authorization".into(), "Bearer dummy-header-token".into())]),
             otlp_test_client(),
         );
@@ -3524,10 +3526,22 @@ mod tests {
             .post("invalid-url")
             .build()
             .unwrap_err()
-            .with_url(reqwest::Url::parse(endpoint).unwrap());
-        let detail = sink.transport_error(&error).to_string();
-        assert!(detail.contains("POST https://opaque-user:opaque-pass@example.invalid/v1/traces?x-api-key=REDACTED&tenant=a"), "{detail}");
-        assert!(detail.contains("relative URL without a base"), "{detail}");
+            .with_url(reqwest::Url::parse(&endpoint).unwrap());
+        let error = sink.transport_error(error);
+        assert!(error.is_transient());
+        let detail = error.to_string();
+        let heartbeat_excerpt: String = detail.chars().take(256).collect();
+        assert!(
+            heartbeat_excerpt.contains("relative URL without a base"),
+            "{heartbeat_excerpt}"
+        );
+        assert_eq!(detail.matches("example.invalid").count(), 1, "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "POST https://opaque-user:opaque-pass@example.invalid{path}?x-api-key=REDACTED&tenant=a"
+            )),
+            "{detail}"
+        );
         assert!(!detail.contains("dummy%2Bkey"), "{detail}");
 
         let detail = sink
