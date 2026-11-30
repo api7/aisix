@@ -561,6 +561,22 @@ fn transport_config(url: &str) -> StreamableHttpClientTransportConfig {
     config
 }
 
+fn transport_error_redactor(
+    url: &str,
+    bearer_token: Option<&str>,
+    headers: &HashMap<HeaderName, HeaderValue>,
+) -> ErrorRedactor {
+    headers
+        .values()
+        .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .fold(
+            ErrorRedactor::default()
+                .url_query(url)
+                .secret(bearer_token.unwrap_or_default()),
+            ErrorRedactor::header_value,
+        )
+}
+
 /// Bounds the memory one upstream message can take against a hostile or
 /// broken upstream. Kept well above what MCP clients themselves accept
 /// (Claude Code already fails at 16 MiB), so a result a client could use is
@@ -680,15 +696,7 @@ impl RmcpBridge {
         for (name, value) in forwarded {
             custom.insert(name.clone(), value.clone());
         }
-        let redactor = custom
-            .values()
-            .filter_map(|value| value.to_str().ok())
-            .fold(
-                ErrorRedactor::default()
-                    .url_query(&upstream.url)
-                    .secret(auth_header.as_deref().unwrap_or_default()),
-                ErrorRedactor::header_value,
-            );
+        let redactor = transport_error_redactor(&upstream.url, auth_header.as_deref(), &custom);
         let establish = async {
             // Through `with_client(shared_http_client(), ..)` so the
             // transport inherits the deployment's `upstream.*` connection
@@ -1738,12 +1746,24 @@ mod tests {
 
     #[test]
     fn deferred_error_logs_mask_known_credentials_and_keep_the_rpc_error() {
-        let redactor = ErrorRedactor::default()
-            .header_value("Bearer dummy-header-credential")
-            .url_query("https://example.invalid/mcp?access_token=dummy%2Bquery");
+        let headers = HashMap::from([
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer dummy-header-credential"),
+            ),
+            (
+                HeaderName::from_static(API_KEY_HEADER),
+                HeaderValue::from_str("dummy-凭据").unwrap(),
+            ),
+        ]);
+        let redactor = transport_error_redactor(
+            "https://example.invalid/mcp?access_token=dummy%2Bquery",
+            None,
+            &headers,
+        );
         let data = ErrorData::new(
             ErrorCode::INTERNAL_ERROR,
-            "configuration rejected dummy-header-credential or dummy+query",
+            "configuration rejected dummy-header-credential, dummy-凭据, or dummy+query",
             None,
         );
         let error = request_error(rmcp::ServiceError::McpError(data), "tools/call", &redactor);
@@ -1753,7 +1773,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "upstream MCP request failed: tools/call: JSON-RPC error -32603: configuration rejected *** or ***",
+            "upstream MCP request failed: tools/call: JSON-RPC error -32603: configuration rejected ***, ***, or ***",
         );
     }
 
