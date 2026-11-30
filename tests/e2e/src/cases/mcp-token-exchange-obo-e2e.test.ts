@@ -558,8 +558,8 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     for (const auth of auths.slice(1)) expect(auth).toBe("Bearer mint-retry-2");
   });
 
-  test("tool usage names a rejected gateway OAuth client", async () => {
-    if (!etcdReachable) return;
+  test("tool usage names a rejected gateway OAuth client", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
     for (const [path, name, status, errorClass] of [
       ["/mcp/obofault", "echo", 500, "api_error"],
       ["/mcp", "obofault__echo", 200, "credential_error"],

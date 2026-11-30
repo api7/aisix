@@ -581,6 +581,10 @@ describe("an upstream 200 that reports a failure in its body", () => {
     expectInBandFailure(row, "502", PROVIDER_MESSAGE);
     expect(row.get("attempt_kind")).toBe("fallback");
     expect(row.get("total_tokens")).toBe("9");
+
+    const later = await post("/v1/responses", { model: "ib-responses-native-ok-ns", input: "hi" });
+    expect(later.status).toBe(200);
+    await usageRow(later.requestId);
     expect(slsLogsFor(sls, LOGSTORE).filter(
       (row) => row.get("request_id") === res.requestId && row.get("attempt_kind") === "fallback",
     )).toHaveLength(1);
