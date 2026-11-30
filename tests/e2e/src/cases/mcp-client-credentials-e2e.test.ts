@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import { promisify } from "node:util";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -35,6 +38,20 @@ const cases = [
   { name: "defaultpost", type: "openapi" },
 ] as const;
 
+const rejectedBasic = {
+  name: "rejectedbasic",
+  type: "mcp",
+  method: "client_secret_basic",
+  tokenEndpoint: "explicitpost",
+} as const;
+
+interface TokenRequest {
+  url: string | undefined;
+  method: string | undefined;
+  authorization: string | undefined;
+  form?: string;
+}
+
 const spec = {
   openapi: "3.0.0",
   info: { title: "ERP", version: "1.0.0" },
@@ -53,20 +70,26 @@ describe("MCP OAuth 2.0 client credentials", () => {
   let app: SpawnedApp | undefined;
   let remote: McpUpstream | undefined;
   let rest: RestUpstream | undefined;
-  let idp: Server | undefined;
+  let closeTokenEndpoint: (() => Promise<void>) | undefined;
   let client: Client | undefined;
+  const tokenRequests: TokenRequest[] = [];
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
 
-    const remoteToken = "tok-mcp-client-credentials";
-    remote = await startMcpUpstream("remote", {
-      rejectAuthorization: (authorization) => authorization !== `Bearer ${remoteToken}`,
-    });
     rest = await startRestUpstream();
-    const restToken = rest.token;
+    const token = rest.token;
+    remote = await startMcpUpstream("remote", {
+      rejectAuthorization: (authorization) => authorization !== `Bearer ${token}`,
+    });
     const tokenEndpoint = createServer(async (req, res) => {
+      const request: TokenRequest = {
+        url: req.url,
+        method: req.method,
+        authorization: req.headers.authorization,
+      };
+      tokenRequests.push(request);
       const config = cases.find(({ name }) => req.url === `/${name}/token`);
       if (
         !config ||
@@ -76,10 +99,14 @@ describe("MCP OAuth 2.0 client credentials", () => {
         res.writeHead(400).end();
         return;
       }
-      let body = "";
-      req.setEncoding("utf8");
-      for await (const chunk of req) body += chunk;
-      const form = new URLSearchParams(body);
+      let form: URLSearchParams;
+      try {
+        form = new URLSearchParams(await text(req));
+      } catch (error) {
+        console.warn("Could not read the token request body", error);
+        if (!res.destroyed && !req.socket.destroyed) res.writeHead(400).end();
+        return;
+      }
       const expected = new URLSearchParams({ grant_type: "client_credentials" });
       if ("scopes" in config) expected.set("scope", config.scopes.join(" "));
       const basic = "method" in config && config.method === "client_secret_basic";
@@ -88,30 +115,34 @@ describe("MCP OAuth 2.0 client credentials", () => {
         expected.set("client_secret", CLIENT_SECRET);
       }
       form.sort();
+      request.form = form.toString();
       expected.sort();
       if (
-        form.toString() !== expected.toString() ||
-        req.headers.authorization !== (basic ? BASIC_AUTH : undefined)
+        request.form !== expected.toString() ||
+        request.authorization !== (basic ? BASIC_AUTH : undefined)
       ) {
         res.writeHead(401).end();
         return;
       }
       res.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
-          access_token: config.type === "mcp" ? remoteToken : restToken,
+          access_token: token,
           token_type: "Bearer",
           expires_in: 3600,
         }),
       );
     });
-    idp = tokenEndpoint;
-    await new Promise<void>((resolve) => tokenEndpoint.listen(0, "127.0.0.1", resolve));
+    const listening = once(tokenEndpoint, "listening");
+    tokenEndpoint.listen(0, "127.0.0.1");
+    await listening;
+    closeTokenEndpoint = promisify(tokenEndpoint.close.bind(tokenEndpoint));
     const address = tokenEndpoint.address();
     if (!address || typeof address === "string") throw new Error("token endpoint did not bind");
 
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
-    for (const config of cases) {
+    for (const config of [...cases, rejectedBasic]) {
+      const endpoint = "tokenEndpoint" in config ? config.tokenEndpoint : config.name;
       await seed.update("mcp_servers", randomUUID(), {
         name: config.name,
         type: config.type,
@@ -119,7 +150,7 @@ describe("MCP OAuth 2.0 client credentials", () => {
         auth_type: "oauth2",
         client_id: CLIENT_ID,
         secret: CLIENT_SECRET,
-        token_url: `http://127.0.0.1:${address.port}/${config.name}/token`,
+        token_url: `http://127.0.0.1:${address.port}/${endpoint}/token`,
         ...("scopes" in config ? { scopes: config.scopes } : {}),
         ...("method" in config ? { token_endpoint_auth_method: config.method } : {}),
       });
@@ -135,14 +166,21 @@ describe("MCP OAuth 2.0 client credentials", () => {
   }, 120_000);
 
   afterAll(async () => {
-    await client?.close();
-    await app?.exit();
-    await remote?.close();
-    await rest?.close();
-    await new Promise<void>((resolve) => {
-      if (idp) idp.close(() => resolve());
-      else resolve();
-    });
+    const errors: unknown[] = [];
+    for (const cleanup of [
+      () => client?.close(),
+      () => app?.exit(),
+      () => remote?.close(),
+      () => rest?.close(),
+      () => closeTokenEndpoint?.(),
+    ]) {
+      try {
+        await cleanup();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) throw new AggregateError(errors, "MCP client credentials fixture cleanup failed");
   });
 
   test.for(cases)("executes a tool using $name token endpoint credentials", async ({ name, type }, ctx) => {
@@ -157,5 +195,24 @@ describe("MCP OAuth 2.0 client credentials", () => {
     } else {
       expect(JSON.parse(text)).toEqual({ id: "42", query: {} });
     }
+  });
+
+  test("rejected Basic credentials fail the tool call without trying body credentials", async (ctx) => {
+    if (!client || !remote) return ctx.skip();
+    const attempts = tokenRequests.length;
+    const upstreamRequests = remote.received.length;
+
+    await expect(client.callTool({
+      name: `${rejectedBasic.name}__echo`,
+      arguments: { text: "rejected" },
+    })).rejects.toThrow(`upstream MCP server '${rejectedBasic.name}' failed to call tool`);
+
+    expect(tokenRequests.slice(attempts)).toEqual([{
+      url: `/${rejectedBasic.tokenEndpoint}/token`,
+      method: "POST",
+      authorization: BASIC_AUTH,
+      form: "grant_type=client_credentials",
+    }]);
+    expect(remote.received).toHaveLength(upstreamRequests);
   });
 });
