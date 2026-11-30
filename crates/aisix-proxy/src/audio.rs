@@ -79,16 +79,21 @@ struct AudioDispatchSuccess {
     /// `guardrail_blocked`) doesn't under-report spend — same convention as
     /// completions #911 [23] / responses #543.
     guardrail_blocked: bool,
-    /// The refusal's own text, from [`crate::attempt::gateway_error_message`],
-    /// so the usage event names the block the way an input refusal does.
-    /// Empty when nothing was blocked.
-    guardrail_block_message: String,
+    failure: Option<crate::attempt::StreamFailure>,
     /// Captured request/response content for content-capturing exporters
     /// (#700, LiteLLM parity: the audio bytes are represented by their
     /// sha256, text form fields verbatim; the response is the post-redaction
     /// transcript). `Some` only when an exporter opted into
     /// `content_mode = full`.
     captured_content: Option<CapturedContent>,
+}
+
+impl AudioDispatchSuccess {
+    fn terminal_status(&self) -> u16 {
+        self.failure
+            .as_ref()
+            .map_or_else(|| self.response.status().as_u16(), |failure| failure.status)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -154,9 +159,6 @@ pub async fn transcriptions(
             // `multipart_dispatch` loaded it once the upload was drained.
             let snapshot = snapshot.unwrap_or_else(|| state.snapshot.load());
             let elapsed = started.elapsed();
-            // Actual status, not a hardcoded 200 — the #696 billed-then-
-            // output-blocked path returns Ok(success) carrying a 422.
-            let status = success.response.status().as_u16();
             // ONE ProviderKey lookup for both terminal emits (#941).
             let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &success.provider_key_id);
             let deferred_metrics = record_audio_metrics(
@@ -165,10 +167,8 @@ pub async fn transcriptions(
                 "/v1/audio/transcriptions",
                 &auth,
                 &success,
-                status,
-                crate::attempt::answered_error_source(success.guardrail_blocked, &routing),
+                &routing,
                 elapsed,
-                routing.fallback_count() > 0,
                 success.usage_handled_by_stream.then_some(started),
             );
             // On this family the flag IS "the response is a live relay" — it
@@ -202,7 +202,7 @@ pub async fn transcriptions(
                     &success.model_name,
                     &success.provider,
                     &api_key_id,
-                    status,
+                    success.terminal_status(),
                     elapsed,
                     &request_id,
                     &routing,
@@ -241,7 +241,6 @@ pub async fn transcriptions(
                     crate::operation::TRANSCRIPTION,
                     &success,
                     &api_key_id,
-                    status,
                     elapsed,
                     &client,
                     &audit,
@@ -399,9 +398,6 @@ pub async fn translations(
             // `multipart_dispatch` loaded it once the upload was drained.
             let snapshot = snapshot.unwrap_or_else(|| state.snapshot.load());
             let elapsed = started.elapsed();
-            // Actual status, not a hardcoded 200 — the #696 billed-then-
-            // output-blocked path returns Ok(success) carrying a 422.
-            let status = success.response.status().as_u16();
             // ONE ProviderKey lookup for both terminal emits (#941).
             let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &success.provider_key_id);
             let deferred_metrics = record_audio_metrics(
@@ -410,10 +406,8 @@ pub async fn translations(
                 "/v1/audio/translations",
                 &auth,
                 &success,
-                status,
-                crate::attempt::answered_error_source(success.guardrail_blocked, &routing),
+                &routing,
                 elapsed,
-                routing.fallback_count() > 0,
                 success.usage_handled_by_stream.then_some(started),
             );
             if let Some(deferred_metrics) = deferred_metrics {
@@ -440,7 +434,7 @@ pub async fn translations(
                     &success.model_name,
                     &success.provider,
                     &api_key_id,
-                    status,
+                    success.terminal_status(),
                     elapsed,
                     &request_id,
                     &routing,
@@ -479,7 +473,6 @@ pub async fn translations(
                     crate::operation::TRANSLATION,
                     &success,
                     &api_key_id,
-                    status,
                     elapsed,
                     &client,
                     &audit,
@@ -898,6 +891,26 @@ impl StreamedTranscript {
     fn text(&self) -> &str {
         self.terminal.as_deref().unwrap_or(&self.deltas)
     }
+
+    fn record_in_band_failure(&mut self, value: &Value) -> bool {
+        if let Some(err) =
+            aisix_gateway::capture_in_band_error_value(value, aisix_gateway::UpstreamWire::OpenAI)
+        {
+            crate::attempt::StreamFailure::record(&mut self.failure, &err);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn observe_cost(&mut self, value: &Value) {
+        if let Some(usage) = extract_token_usage(value) {
+            self.usage = Some(usage);
+        }
+        if let Some(seconds) = duration_from_response(value) {
+            self.duration_seconds = Some(seconds);
+        }
+    }
 }
 
 /// The longest prefix of `text` that fits in `cap` bytes without splitting
@@ -1116,24 +1129,13 @@ fn observe_transcript_events(
     cap: usize,
 ) {
     for event in events {
-        let aisix_gateway::SseEvent::Data(payload) = event else {
+        let Some(value) = transcript_event_value(event) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(err) =
-            aisix_gateway::capture_in_band_error(payload, aisix_gateway::UpstreamWire::OpenAI)
-        {
-            crate::attempt::StreamFailure::record(&mut observed.failure, &err);
+        if observed.record_in_band_failure(&value) {
             continue;
         }
-        if let Some(usage) = extract_token_usage(&value) {
-            observed.usage = Some(usage);
-        }
-        if let Some(seconds) = duration_from_response(&value) {
-            observed.duration_seconds = Some(seconds);
-        }
+        observed.observe_cost(&value);
         if let Some(full) = value.get("text").and_then(Value::as_str) {
             observed.terminal = Some(truncate_on_char_boundary(full, cap).to_string());
             continue;
@@ -1147,6 +1149,13 @@ fn observe_transcript_events(
                 .deltas
                 .push_str(truncate_on_char_boundary(delta, room));
         }
+    }
+}
+
+fn transcript_event_value(event: &aisix_gateway::SseEvent) -> Option<Value> {
+    match event {
+        aisix_gateway::SseEvent::Data(payload) => serde_json::from_str(payload).ok(),
+        aisix_gateway::SseEvent::Done => None,
     }
 }
 
@@ -1862,7 +1871,7 @@ async fn multipart_dispatch(
                 redactions,
                 monitor_hits,
                 guardrail_blocked: false,
-                guardrail_block_message: String::new(),
+                failure: None,
                 // The guard's emit carries the captured content too.
                 captured_content: None,
             });
@@ -1879,19 +1888,19 @@ async fn multipart_dispatch(
     // object, so the parse above finds nothing — the counts ride the
     // terminal `transcript.text.done` event. Without the second read the
     // whole streaming surface bills zero and never moves TPM/TPD.
+    let observed = observe_buffered_transcript(&upstream_headers, &body_bytes).unwrap_or_default();
     let usage = serde_json::from_slice::<Value>(&body_bytes)
         .ok()
         .as_ref()
         .and_then(extract_token_usage)
-        .or_else(|| extract_sse_token_usage(&upstream_headers, &body_bytes));
+        .or(observed.usage);
 
     // Duration cost basis (#457): what the upstream reported, else what
     // the uploaded file says. The probe runs only when the response
     // carried nothing, so the common `json` path never pays for it. A
     // buffered stream reports it on its terminal event, like the tokens.
     let duration_seconds = duration_cost_basis(
-        upstream_duration_seconds(&body_bytes)
-            .or_else(|| last_sse_value(&upstream_headers, &body_bytes, duration_from_response)),
+        upstream_duration_seconds(&body_bytes).or(observed.duration_seconds),
         || {
             fields
                 .iter()
@@ -1980,7 +1989,11 @@ async fn multipart_dispatch(
                 guardrail_name.as_deref(),
                 unavailable.as_deref(),
             );
-            let guardrail_block_message = crate::attempt::gateway_error_message(&block);
+            let failure = crate::attempt::StreamFailure {
+                status: block.status().as_u16(),
+                error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
+                error_message: crate::attempt::gateway_error_message(&block),
+            };
             return Ok(AudioDispatchSuccess {
                 usage_handled_by_stream: false,
                 response: block.into_response(),
@@ -1995,7 +2008,7 @@ async fn multipart_dispatch(
                 redactions,
                 monitor_hits: monitor_hits.clone(),
                 guardrail_blocked: true,
-                guardrail_block_message,
+                failure: Some(failure),
                 // The blocked transcript never reached the client — no
                 // content capture, matching the chat surface.
                 captured_content: None,
@@ -2042,7 +2055,7 @@ async fn multipart_dispatch(
         redactions,
         monitor_hits,
         guardrail_blocked: false,
-        guardrail_block_message: String::new(),
+        failure: observed.failure,
         captured_content,
     })
 }
@@ -2523,28 +2536,8 @@ async fn speech_dispatch(
     })
 }
 
-/// `(prompt, completion)` from a *streamed* transcription body.
-///
-/// `stream=true` on the transcribe models answers `text/event-stream`:
-/// a run of `transcript.text.delta` events and a terminal
-/// `transcript.text.done` that carries the same `usage` block the
-/// non-streaming response would have returned. The body is already
-/// buffered here, so decode it and take the last event that carries
-/// usage — the shape stays the same whether the provider puts it on
-/// `transcript.text.done` or on a later event.
-///
-/// Gated on the upstream content type so a `text`/`srt`/`vtt` transcript
-/// that happens to contain a `data:` line is never mistaken for a stream.
-fn extract_sse_token_usage(headers: &HeaderMap, body: &[u8]) -> Option<UsageStats> {
-    last_sse_value(headers, body, extract_token_usage)
-}
-
-/// The last event of a buffered SSE body that `read` finds something in.
-fn last_sse_value<T>(
-    headers: &HeaderMap,
-    body: &[u8],
-    read: impl Fn(&Value) -> Option<T>,
-) -> Option<T> {
+/// A buffered SSE transcript's last reported cost and first upstream failure.
+fn observe_buffered_transcript(headers: &HeaderMap, body: &[u8]) -> Option<StreamedTranscript> {
     if !is_event_stream(headers) {
         return None;
     }
@@ -2553,13 +2546,13 @@ fn last_sse_value<T>(
     let mut decoder = aisix_gateway::SseDecoder::with_max_frame_bytes(usize::MAX);
     let mut events = decoder.feed(body).ok()?;
     events.extend(decoder.finish().ok()?);
-    events.iter().rev().find_map(|event| match event {
-        aisix_gateway::SseEvent::Data(payload) => serde_json::from_str::<Value>(payload)
-            .ok()
-            .as_ref()
-            .and_then(&read),
-        aisix_gateway::SseEvent::Done => None,
-    })
+    let mut observed = StreamedTranscript::default();
+    for value in events.iter().filter_map(transcript_event_value) {
+        // The buffered path accounts for usage on any frame.
+        observed.observe_cost(&value);
+        observed.record_in_band_failure(&value);
+    }
+    Some(observed)
 }
 
 /// Pull `(prompt_tokens, completion_tokens)` from an audio response
@@ -2693,10 +2686,8 @@ fn record_audio_metrics(
     endpoint: &'static str,
     auth: &AuthenticatedKey,
     success: &AudioDispatchSuccess,
-    status: u16,
-    error_source: aisix_obs::ErrorSource,
+    routing: &crate::attempt::RoutingTelemetry,
     elapsed: Duration,
-    is_fallback: bool,
     // `Some(request start)` on the live relay, whose samples are returned
     // to be parked beside its access-log line rather than recorded now.
     stream_started: Option<std::time::Instant>,
@@ -2711,7 +2702,7 @@ fn record_audio_metrics(
         // moves the usage emit into the stream is the same condition
         // that makes this a streamed response.
         stream: success.usage_handled_by_stream,
-        is_fallback,
+        is_fallback: routing.fallback_count() > 0,
     };
     match stream_started {
         Some(started) => Some(
@@ -2720,12 +2711,16 @@ fn record_audio_metrics(
             ),
         ),
         None => {
+            let error_source = success.failure.as_ref().map_or_else(
+                || crate::attempt::answered_error_source(success.guardrail_blocked, routing),
+                |failure| crate::attempt::error_source_of_class(failure.error_class),
+            );
             crate::request_metrics::record(
                 state,
                 endpoint,
                 caller,
                 upstream,
-                status,
+                success.terminal_status(),
                 error_source,
                 elapsed,
             );
@@ -2747,7 +2742,6 @@ fn emit_audio_usage(
     surface: crate::operation::Surface,
     success: &AudioDispatchSuccess,
     api_key_id: &str,
-    status: u16,
     elapsed: Duration,
     client: &ClientContext,
     audit: &crate::usage_attr::GuardrailAudit,
@@ -2766,7 +2760,7 @@ fn emit_audio_usage(
         &success.provider,
         &success.upstream_model,
         &success.applied_guardrails,
-        status,
+        success.terminal_status(),
         elapsed,
         success.usage.as_ref().unwrap_or(&Default::default()),
         success.duration_seconds,
@@ -2776,16 +2770,7 @@ fn emit_audio_usage(
         success.guardrail_blocked,
         success.captured_content.as_ref(),
         audit,
-        // An output guardrail's refusal names itself like an input refusal
-        // does, through the same two fields a stream failure fills.
-        success
-            .guardrail_blocked
-            .then(|| crate::attempt::StreamFailure {
-                status,
-                error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
-                error_message: success.guardrail_block_message.clone(),
-            })
-            .as_ref(),
+        success.failure.as_ref(),
         winner,
     );
 }
@@ -4106,7 +4091,7 @@ mod tests {
             "data: {\"usage\":{\"input_tokens\":999,\"output_tokens\":999}}\n\n",
         );
         assert_eq!(
-            super::extract_sse_token_usage(&headers, body.as_bytes()),
+            super::observe_buffered_transcript(&headers, body.as_bytes()).and_then(|o| o.usage),
             None
         );
     }
