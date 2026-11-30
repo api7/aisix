@@ -113,10 +113,8 @@ fn transport_detail(err: &reqwest::Error, phase: &str) -> A2aErrorDetail {
     } else {
         phase.to_string()
     };
-    A2aErrorDetail::with_operator_detail(
-        message,
-        format!("{phase}: {}", aisix_gateway::transport_error_message(err)),
-    )
+    let diagnostic = format!("{message}: {}", aisix_gateway::transport_error_message(err));
+    A2aErrorDetail::with_diagnostic(message, diagnostic)
 }
 
 fn connect_error(err: reqwest::Error) -> A2aError {
@@ -138,15 +136,14 @@ fn read_error(err: reqwest::Error) -> A2aError {
 fn decode_error(reason: &str, err: serde_json::Error) -> A2aError {
     // Serde's text can quote the response. The category and position are
     // enough to diagnose where decoding failed without logging the payload.
-    A2aError::Request(A2aErrorDetail::with_operator_detail(
-        format!("upstream A2A request failed: {reason}"),
-        format!(
-            "{reason}: {:?} at line {} column {}",
-            err.classify(),
-            err.line(),
-            err.column()
-        ),
-    ))
+    let message = format!("upstream A2A request failed: {reason}");
+    let diagnostic = format!(
+        "{message}: {:?} at line {} column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    );
+    A2aError::Request(A2aErrorDetail::with_diagnostic(message, diagnostic))
 }
 
 /// Read an upstream response body, refusing anything larger than
@@ -980,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transport_diagnostic_keeps_the_endpoint_only_for_operators() {
+    fn a_transport_diagnostic_retains_the_redacted_endpoint_and_cause() {
         let error = reqwest::Client::new()
             .get("invalid-url")
             .build()
@@ -990,8 +987,11 @@ mod tests {
                     .unwrap(),
             );
         let error = connect_error(error);
-        assert_eq!(error.to_string(), "upstream A2A request could not be built");
-        let detail = error.operator_message();
+        let public = error.client_message();
+        assert_eq!(public, "upstream A2A request could not be built");
+        assert_eq!(error.to_string(), public);
+        let detail = error.diagnostic_message();
+        assert!(detail.starts_with(public.as_ref()), "{detail}");
         assert!(
             detail.contains("https://example.invalid/agent?key=REDACTED&revision=1"),
             "{detail}"
@@ -1003,14 +1003,21 @@ mod tests {
     #[test]
     fn malformed_agent_data_keeps_the_decode_reason_without_the_value() {
         let serde_error =
-            serde_json::from_str::<AgentCard>(r#"{"name": {"raw-marker": 1}}"#).unwrap_err();
+            serde_json::from_str::<AgentCard>(r#"{"name":314159265358979}"#).unwrap_err();
+        assert!(serde_error.to_string().contains("314159265358979"));
         let error = decode_error("malformed agent card", serde_error);
         assert_eq!(
-            error.to_string(),
+            error.client_message(),
             "upstream A2A request failed: malformed agent card"
         );
-        assert!(error.operator_message().contains("Data at line 1 column"));
-        assert!(!error.operator_message().contains("raw-marker"));
+        let detail = error.diagnostic_message();
+        assert!(
+            detail.starts_with(
+                "upstream A2A request failed: malformed agent card: Data at line 1 column "
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("314159265358979"), "{detail}");
     }
 
     /// A loopback address nothing listens on, so a connect is refused at once.
@@ -1031,11 +1038,11 @@ mod tests {
             "failed to connect to upstream A2A agent: connection refused"
         );
         assert!(
-            err.operator_message().contains("error sending request"),
+            err.diagnostic_message().contains("error sending request"),
             "{err:?}"
         );
         assert!(
-            err.operator_message()
+            err.diagnostic_message()
                 .to_lowercase()
                 .contains("connection refused"),
             "{err:?}"
@@ -1070,6 +1077,6 @@ mod tests {
                 .starts_with("failed to read upstream A2A response"),
             "{err}"
         );
-        assert!(err.operator_message().contains("end of file"), "{err:?}");
+        assert!(err.diagnostic_message().contains("end of file"), "{err:?}");
     }
 }

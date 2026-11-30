@@ -528,8 +528,8 @@ async fn dispatch(
         }
         Err(err) => {
             let status = a2a_error_status(&err);
-            let message = err.diagnostic_message();
-            tracing::warn!(agent = %agent, error = %err.operator_message(), "A2A upstream call failed");
+            let message = err.client_message();
+            tracing::warn!(agent = %agent, error = %err.diagnostic_message(), "A2A upstream call failed");
             crate::usage_attr::note_client_error_body(&snapshot, || {
                 a2a_error_envelope(rpc_id.clone(), &message).to_string()
             });
@@ -698,8 +698,8 @@ async fn dispatch_stream(
         // so this is still an ordinary error response rather than a stream.
         Err(err) => {
             let status = a2a_error_status(&err);
-            let message = err.diagnostic_message();
-            tracing::warn!(agent = %agent, error = %err.operator_message(), "A2A upstream stream failed to open");
+            let message = err.client_message();
+            tracing::warn!(agent = %agent, error = %err.diagnostic_message(), "A2A upstream stream failed to open");
             crate::usage_attr::note_client_error_body(snapshot, || {
                 a2a_error_envelope(rpc_id.clone(), &message).to_string()
             });
@@ -813,11 +813,11 @@ async fn dispatch_stream(
                     // can only be told to the caller in-band. Relay it as a
                     // JSON-RPC error event and stop, rather than cutting the
                     // connection and leaving a truncated task looking complete.
-                    tracing::warn!(agent = %agent_label, error = %err.operator_message(), "A2A stream failed mid-flight");
+                    tracing::warn!(agent = %agent_label, error = %err.diagnostic_message(), "A2A stream failed mid-flight");
                     guard.status = a2a_error_status(&err).as_u16();
                     guard.failure = Some(A2aFailure::of(&err));
                     yield Ok(axum::response::sse::Event::default()
-                        .data(a2a_error_envelope(rpc_id.clone(), &err.diagnostic_message()).to_string()));
+                        .data(a2a_error_envelope(rpc_id.clone(), &err.client_message()).to_string()));
                     break;
                 }
             }
@@ -925,13 +925,9 @@ async fn agent_card(
     let mut card = match bridge.fetch_agent_card().await {
         Ok(card) => card,
         Err(err) => {
-            tracing::warn!(agent = %agent, error = %err.operator_message(), "A2A agent card fetch failed");
+            tracing::warn!(agent = %agent, error = %err.diagnostic_message(), "A2A agent card fetch failed");
             crate::attribution::note_error_source(aisix_obs::ErrorSource::Upstream);
-            return (
-                StatusCode::BAD_GATEWAY,
-                err.diagnostic_message().into_owned(),
-            )
-                .into_response();
+            return (StatusCode::BAD_GATEWAY, err.client_message().into_owned()).into_response();
         }
     };
     // Rewrite the advertised service endpoints to the gateway so downstream

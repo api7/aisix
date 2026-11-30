@@ -25,18 +25,18 @@ pub enum A2aError {
     Request(A2aErrorDetail),
 }
 
-/// A safe error message and an optional diagnostic for the gateway log.
+/// A client message and an optional credential-redacted diagnostic.
 #[derive(Debug)]
 pub struct A2aErrorDetail {
     message: String,
-    operator_detail: Option<String>,
+    diagnostic: Option<String>,
 }
 
 impl A2aErrorDetail {
-    pub(crate) fn with_operator_detail(message: String, operator_detail: String) -> Self {
+    pub(crate) fn with_diagnostic(message: String, diagnostic: String) -> Self {
         Self {
             message,
-            operator_detail: Some(operator_detail),
+            diagnostic: Some(diagnostic),
         }
     }
 }
@@ -45,7 +45,7 @@ impl From<String> for A2aErrorDetail {
     fn from(message: String) -> Self {
         Self {
             message,
-            operator_detail: None,
+            diagnostic: None,
         }
     }
 }
@@ -63,17 +63,17 @@ impl std::fmt::Display for A2aErrorDetail {
 }
 
 impl A2aError {
-    pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {
+    pub fn client_message(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Connect(detail) | Self::Request(detail) => detail.message.as_str().into(),
             Self::UpstreamStatus(_) => self.to_string().into(),
         }
     }
 
-    pub fn operator_message(&self) -> std::borrow::Cow<'_, str> {
+    pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Connect(detail) | Self::Request(detail) => detail
-                .operator_detail
+                .diagnostic
                 .as_deref()
                 .unwrap_or(&detail.message)
                 .into(),

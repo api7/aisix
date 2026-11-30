@@ -186,7 +186,9 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     const row = await rowFor(res);
     expect(row.get("status_code")).toBe("502");
     expect(row.get("error_class")).toBe("transport");
-    expect(row.get("error_message")).toBe("failed to connect to upstream A2A agent: connection refused");
+    const diagnostic = row.get("error_message");
+    expect(diagnostic).toMatch(/^failed to connect to upstream A2A agent: connection refused/);
+    expect(diagnostic).toMatch(/http:\/\/127\.0\.0\.1:\d+\/a2a\?api_key=REDACTED/);
     expect(JSON.stringify(Object.fromEntries(row))).not.toContain(URL_SENTINEL);
     expect((await rowFor(res, FULL_LOGSTORE)).get("error_message")).toBe(row.get("error_message"));
   });
