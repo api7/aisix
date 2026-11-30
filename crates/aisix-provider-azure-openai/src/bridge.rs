@@ -459,10 +459,11 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(BridgeError::InvalidUpstreamConfig(format!(
+        return Err(BridgeError::InvalidUpstreamConfig(
             "azure deployment name contains characters outside [A-Za-z0-9._-] — \
              no spaces, slashes, `%`, query params, or hash"
-        )));
+                .into(),
+        ));
     }
     if value.bytes().all(|b| b == b'.') {
         return Err(BridgeError::InvalidUpstreamConfig(format!(
