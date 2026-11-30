@@ -70,8 +70,8 @@ pub use mcp_auth_settings::{McpAnonymousAccess, McpAuthSettings, McpServerAllowl
 pub use mcp_policy::{McpAccess, McpPolicy, McpPolicyScope};
 pub use mcp_ref::{LiveMcpServerIndex, McpServerIndex, McpToolRef};
 pub use mcp_server::{
-    McpAuthType, McpProtocolVersion, McpServer, McpServerType, McpTokenExchangeProfile,
-    McpTransport,
+    McpAuthType, McpProtocolVersion, McpServer, McpServerType, McpTokenEndpointAuthMethod,
+    McpTokenExchangeProfile, McpTransport,
 };
 pub use model::{
     Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort, Model,

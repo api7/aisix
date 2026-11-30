@@ -131,6 +131,16 @@ pub struct McpServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
 
+    /// How the gateway authenticates at `token_url` for `auth_type: oauth2`.
+    /// `client_secret_basic` sends the credentials in the HTTP Basic
+    /// `Authorization` header. `client_secret_post` sends them in the form body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "McpTokenEndpointAuthMethod",
+        default = "default_token_endpoint_auth_method"
+    )]
+    pub token_endpoint_auth_method: Option<McpTokenEndpointAuthMethod>,
+
     /// OAuth authorization endpoint URL that users are sent to when signing
     /// in, such as `https://auth.example.com/oauth/authorize`. Used when
     /// `auth_type` is `oauth2_authorization_code`; when omitted, it is
@@ -236,6 +246,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_token_endpoint_auth_method() -> Option<McpTokenEndpointAuthMethod> {
+    Some(McpTokenEndpointAuthMethod::default())
+}
+
 /// What backs a registered MCP server entry.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -332,6 +346,17 @@ pub enum McpAuthType {
     OAuth2AuthorizationCode,
 }
 
+/// Client authentication method for the OAuth 2.0 client credentials grant.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTokenEndpointAuthMethod {
+    ClientSecretBasic,
+    #[default]
+    ClientSecretPost,
+}
+
 /// Token exchange protocol for `auth_type: oauth2_token_exchange`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -401,7 +426,8 @@ pub fn mcp_server_credential_coupling() -> Value {
                     "client_id": { "type": "string", "minLength": 1 },
                     "token_url": { "type": "string", "minLength": 1 }
                 }
-            }
+            },
+            "else": { "not": { "required": ["token_endpoint_auth_method"] } }
         },
         // The exchange carries the caller's token to `token_url` and needs
         // the target in `scope`: no field may be left for the IdP to guess.

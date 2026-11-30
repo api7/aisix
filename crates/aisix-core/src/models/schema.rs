@@ -5774,6 +5774,38 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_token_endpoint_auth_method_is_optional_and_oauth2_only() {
+        for validate in [
+            validate_mcp_server as fn(&Value) -> Result<(), SchemaError>,
+            validate_mcp_server_lenient,
+        ] {
+            let mut server = json!({
+                "name": "example",
+                "url": "https://example.com/mcp",
+                "auth_type": "oauth2",
+                "secret": "cs",
+                "client_id": "cid",
+                "token_url": "https://auth.example.com/token"
+            });
+            assert!(validate(&server).is_ok());
+            for method in ["client_secret_basic", "client_secret_post"] {
+                server["token_endpoint_auth_method"] = json!(method);
+                assert!(validate(&server).is_ok(), "{method}");
+            }
+            for method in [json!("none"), json!(true), Value::Null] {
+                server["token_endpoint_auth_method"] = method.clone();
+                assert!(validate(&server).is_err(), "{method}");
+            }
+
+            server.as_object_mut().unwrap().remove("auth_type");
+            server["token_endpoint_auth_method"] = json!("client_secret_basic");
+            assert!(validate(&server).is_err());
+            server["auth_type"] = json!("oauth2_authorization_code");
+            assert!(validate(&server).is_err());
+        }
+    }
+
+    #[test]
     fn mcp_server_rejects_unknown_auth_type_and_bad_scopes_shape() {
         // The `auth_type` set is closed: near-misses like `oauth` must fail.
         let v = json!({
