@@ -995,10 +995,17 @@ pub(crate) fn answers_from_systemone(body: &Value, req: &Request) -> Result<Vec<
         .get("answers")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{UNEXPECTED}: `answers` is missing or not an object"))?;
-    for (key, a) in answers {
-        check_systemone_answer(a, &format!("answers.{key}"))?;
+    let keys = systemone_keys(&req.questions);
+    let expected_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    for (index, (key, answer)) in answers.iter().enumerate() {
+        let path = if expected_keys.contains(key.as_str()) {
+            format!("answers.{key}")
+        } else {
+            format!("answers[{index}]")
+        };
+        check_systemone_answer(answer, &path)?;
     }
-    Ok(systemone_keys(&req.questions)
+    Ok(keys
         .iter()
         .zip(&req.questions)
         .map(|(key, q)| {
@@ -1599,6 +1606,14 @@ mod tests {
         }
         let bad_type = with(&json!({"type":"verdict"}), &score).err().unwrap();
         assert!(bad_type.contains("answers.team.type"), "{bad_type}");
+        let unknown_key = answers_from_systemone(
+            &json!({"answers": {"diagnostic marker": {"type":"choice"}}}),
+            &req,
+        )
+        .err()
+        .unwrap();
+        assert!(unknown_key.contains("answers[0].choice"), "{unknown_key}");
+        assert!(!unknown_key.contains("diagnostic marker"));
 
         // An absent answer and a type mismatch stay refusals.
         let answers = answers_from_systemone(

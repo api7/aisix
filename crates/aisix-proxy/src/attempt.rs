@@ -320,6 +320,7 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
             status: 500..=599, ..
         } => "upstream_status",
         BridgeError::UpstreamDecode(_)
+        | BridgeError::UpstreamDecodeWithPublicMessage(_)
         | BridgeError::UpstreamBodyUnread { .. }
         | BridgeError::TokenExchangeDecode(_) => "upstream_decode",
         BridgeError::UpstreamInBand { .. } => "upstream_in_band",
@@ -342,7 +343,7 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
         | BridgeError::InvalidRequestWithDiagnostic { .. }
         | BridgeError::RequestTooLarge { .. } => "invalid_request_error",
         BridgeError::InvalidUpstreamCredentials(_) => "invalid_credentials",
-        BridgeError::Transport(_) => "transport",
+        BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => "transport",
         BridgeError::StreamAborted => "stream_aborted",
     }
 }
@@ -694,6 +695,7 @@ mod tests {
             },
             BridgeError::upstream_status(502, "bad gateway"),
             BridgeError::UpstreamDecode("unparseable body".into()),
+            BridgeError::UpstreamDecodeWithPublicMessage("missing response field".into()),
             BridgeError::TokenExchangeDecode("unparseable token".into()),
             BridgeError::TokenExchangeStatus {
                 status: 503,
@@ -712,6 +714,10 @@ mod tests {
                 wire: UpstreamWire::Unknown,
             },
             BridgeError::Transport("connection refused".into()),
+            BridgeError::TransportWithDiagnostic {
+                message: "TLS certificate verification failed",
+                diagnostic: "diagnostic marker".into(),
+            },
             BridgeError::StreamAborted,
             BridgeError::Config("serialize request body: eof".into()),
             BridgeError::UnsupportedCapability(BridgeCapability::Embeddings),
@@ -747,9 +753,11 @@ mod tests {
             ("upstream_status", "upstream_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
+            ("upstream_decode", "upstream_decode_error"),
             ("upstream_status", "upstream_error"),
             ("config", "config_error"),
             ("upstream_in_band", "upstream_in_band_error"),
+            ("transport", "transport_error"),
             ("transport", "transport_error"),
             ("stream_aborted", "stream_aborted"),
             ("config", "config_error"),
@@ -799,10 +807,13 @@ mod tests {
                     status: 500..=599, ..
                 } => (true, "upstream_status"),
                 BridgeError::UpstreamDecode(_)
+                | BridgeError::UpstreamDecodeWithPublicMessage(_)
                 | BridgeError::UpstreamBodyUnread { .. }
                 | BridgeError::TokenExchangeDecode(_) => (true, "upstream_decode"),
                 BridgeError::UpstreamInBand { .. } => (true, "upstream_in_band"),
-                BridgeError::Transport(_) => (true, "transport"),
+                BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
+                    (true, "transport")
+                }
                 BridgeError::StreamAborted => (true, "stream_aborted"),
                 BridgeError::Config(_) | BridgeError::TokenExchangeStatus { .. } => {
                     (false, "config")

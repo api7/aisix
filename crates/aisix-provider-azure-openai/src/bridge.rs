@@ -1093,7 +1093,7 @@ where
                 None => stream.next().await,
             };
             let Some(next) = next else { break 'outer; };
-            let chunk = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+            let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
                     SseEvent::Done => {
@@ -1151,20 +1151,20 @@ fn parse_stream_chunk(
     reasoning_path: Option<&str>,
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     let parsed = match reasoning_path {
-        Some(path) => serde_json::from_str::<Value>(payload)
-            .map_err(|e| e.to_string())
-            .and_then(|mut value| {
-                extract_reasoning_field(&mut value, path);
-                serde_json::from_value(value).map_err(|e| e.to_string())
-            }),
-        None => serde_json::from_str(payload).map_err(|e| e.to_string()),
+        Some(path) => serde_json::from_str::<Value>(payload).and_then(|mut value| {
+            extract_reasoning_field(&mut value, path);
+            serde_json::from_value(value)
+        }),
+        None => serde_json::from_str(payload),
     };
     parsed.map_err(|serde_err| {
         // A frame that isn't a chunk may be Azure reporting an error
         // inside the 200 stream (`{"error":{...}}`) — surface the
         // provider's own error instead of the serde failure.
         aisix_gateway::capture_in_band_error(payload, aisix_gateway::UpstreamWire::AzureOpenAI)
-            .unwrap_or(BridgeError::UpstreamDecode(serde_err))
+            .unwrap_or_else(|| {
+                BridgeError::upstream_json_decode("Azure OpenAI SSE data", &serde_err)
+            })
     })
 }
 
@@ -2480,7 +2480,9 @@ mod tests {
         let req = ChatFormat::new("my-azure-gpt4", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Transport(_) | BridgeError::UpstreamStatus { .. } => {
+            BridgeError::Transport(_)
+            | BridgeError::TransportWithDiagnostic { .. }
+            | BridgeError::UpstreamStatus { .. } => {
                 // expected — we reached the network
             }
             other => panic!(
@@ -3021,6 +3023,7 @@ mod tests {
         match err {
             BridgeError::TokenExchangeStatus { diagnostic, .. } => {
                 assert!(diagnostic.contains("invalid_client"));
+                assert!(diagnostic.contains("AADSTS7000215"));
             }
             other => panic!("expected Config error, got {other:?}"),
         }

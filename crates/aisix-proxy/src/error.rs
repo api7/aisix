@@ -1264,6 +1264,14 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (
+                BridgeError::TransportWithDiagnostic {
+                    message: "TLS certificate verification failed",
+                    diagnostic: detail.to_owned(),
+                },
+                "upstream communication failed: TLS certificate verification failed",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
                 BridgeError::Timeout {
                     elapsed_ms: 20,
                     cause: detail.to_owned(),

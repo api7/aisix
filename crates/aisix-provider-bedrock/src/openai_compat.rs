@@ -498,7 +498,7 @@ pub(crate) async fn chat_stream(
         let mut minted: Vec<((u32, u64), String)> = Vec::new();
         let mut byte_stream = Box::pin(byte_stream);
         'outer: while let Some(next) = byte_stream.next().await {
-            let bytes = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+            let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
                     SseEvent::Done => break 'outer,
@@ -527,7 +527,7 @@ fn chunk_from(
 ) -> Result<Vec<ChatChunk>, BridgeError> {
     let parsed: OpenAiStreamChunk = serde_json::from_str(payload).map_err(|e| {
         aisix_gateway::capture_in_band_error(payload, aisix_gateway::UpstreamWire::OpenAI)
-            .unwrap_or(BridgeError::UpstreamDecode(e.to_string()))
+            .unwrap_or_else(|| BridgeError::upstream_json_decode("Bedrock OpenAI SSE data", &e))
     })?;
     let mut chunks = stream_chunk_into_chat_chunks(parsed, indexer);
     for chunk in &mut chunks {

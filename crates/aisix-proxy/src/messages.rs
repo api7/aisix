@@ -2066,9 +2066,13 @@ impl Upstream {
                             Ok(bytes) => yield Ok(bytes),
                             Err(e) => {
                                 let _ = native_failure.set(StreamFailure::from_bridge(&e));
+                                let message = match &e {
+                                    aisix_gateway::BridgeError::Transport(_) => "upstream stream failed".to_owned(),
+                                    other => other.stream_frame_message(),
+                                };
                                 yield Ok(aisix_provider_anthropic::platform::error_frame(
                                     "api_error",
-                                    &e.stream_frame_message(),
+                                    &message,
                                 ));
                                 break;
                             }
@@ -5096,7 +5100,7 @@ mod tests {
         assert_eq!(output.len(), 1);
         let output = output.remove(0).unwrap();
         let output = std::str::from_utf8(&output).unwrap();
-        assert!(output.contains("upstream communication failed"));
+        assert!(output.contains("upstream stream failed"));
         assert!(!output.contains(diagnostic));
         let failure = rx.await.unwrap().unwrap();
         assert_eq!(failure.status, 502);

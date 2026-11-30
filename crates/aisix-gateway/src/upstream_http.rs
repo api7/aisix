@@ -270,7 +270,8 @@ pub fn log_body_read_causes(err: &reqwest::Error) {
 /// URL: [`crate::url_cache::EndpointUrl::Unparsed`] deliberately hands the
 /// raw string to the request builder so the message stays exactly what it
 /// always was, and the parse failure then surfaces here at `send()` with
-/// `is_builder()` set and no URL attached.
+/// `is_builder()` set. Some builder failures carry the configured URL.
+/// That URL belongs in diagnostics.
 ///
 /// Nothing was sent, so this is customer-fixable upstream config — the same
 /// class as a *missing* `api_base`, which already maps to
@@ -283,10 +284,17 @@ pub fn log_body_read_causes(err: &reqwest::Error) {
 /// Use at `send()` sites only. A failure reading an already-open response
 /// body or stream is never a builder error and stays [`BridgeError::Transport`].
 pub fn send_error(err: reqwest::Error) -> BridgeError {
-    if err.is_builder() {
-        BridgeError::InvalidUpstreamConfig(transport_error_message(&err))
+    if !err.is_builder() {
+        return BridgeError::http_transport(&err);
+    }
+    let diagnostic = transport_error_message(&err);
+    if err.url().is_some() {
+        BridgeError::InvalidUpstreamEndpoint {
+            message: "could not build the upstream request".into(),
+            diagnostic,
+        }
     } else {
-        BridgeError::Transport(transport_error_message(&err))
+        BridgeError::InvalidUpstreamConfig(diagnostic)
     }
 }
 
@@ -1058,7 +1066,32 @@ mod tests {
             .await
             .expect_err("nothing listens on port 1");
         assert!(!io_err.is_builder());
-        assert!(matches!(send_error(io_err), BridgeError::Transport(_)));
+        let error = send_error(io_err);
+        assert_eq!(error.http_status(), 502);
+        assert_eq!(error.error_type(), "transport_error");
+        assert!(error.reached_upstream());
+    }
+
+    #[test]
+    fn builder_error_keeps_its_url_in_diagnostics() {
+        let err = reqwest::Client::new()
+            .get("file:///diagnostic-marker?key=query-value")
+            .build()
+            .unwrap_err();
+        assert!(err.is_builder());
+        assert!(err.url().is_some());
+        let err = send_error(err);
+        assert_eq!(err.http_status(), 400);
+        assert_eq!(err.error_type(), "invalid_request_error");
+        assert!(!err.reached_upstream());
+        assert_eq!(
+            err.public_message(),
+            "invalid upstream configuration: could not build the upstream request",
+        );
+        let diagnostic = err.to_string();
+        assert!(diagnostic.contains("diagnostic-marker?key=REDACTED"));
+        assert!(diagnostic.contains("URL scheme is not allowed"));
+        assert!(!diagnostic.contains("query-value"));
     }
 
     /// Run `f` under a capturing subscriber; returns its result and what it logged.

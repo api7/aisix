@@ -109,7 +109,10 @@ impl BedrockBridge {
                 {
                     capture.push_json_frame(payload);
                 }
-                return Err(stream_error(&e).into_bridge_error());
+                return Err(match stream_error(&e) {
+                    Ok(exception) => exception.into_bridge_error(),
+                    Err(error) => error,
+                });
             }
         };
         let frames = async_stream::stream! {
@@ -128,8 +131,10 @@ impl BedrockBridge {
                         if let (Some(capture), Some(payload)) = (&capture, crate::errors::stream_error_payload(&e)) {
                             capture.push_json_frame(payload);
                         }
-                        let err = stream_error(&e);
-                        yield Ok(platform::error_frame(err.kind, &err.message));
+                        match stream_error(&e) {
+                            Ok(exception) => yield Ok(platform::error_frame(exception.kind, &exception.message)),
+                            Err(error) => yield Err(error),
+                        }
                         break;
                     }
                 }
@@ -328,14 +333,12 @@ struct StreamException {
 
 fn stream_error(
     e: &SdkError<ResponseStreamError, aws_smithy_types::event_stream::RawMessage>,
-) -> StreamException {
+) -> Result<StreamException, BridgeError> {
     let Some(svc) = e.as_service_error() else {
-        return StreamException {
-            kind: "api_error",
-            status: None,
-            message: "upstream stream failed".to_string(),
-            code: None,
-        };
+        return Err(crate::errors::stream_transport_error(
+            "native messages stream",
+            e,
+        ));
     };
     let (kind, status) = match svc {
         ResponseStreamError::ThrottlingException(_) => ("rate_limit_error", Some(429)),
@@ -365,12 +368,12 @@ fn stream_error(
             Some(s) => format!("upstream reported stream error {s}"),
             None => "upstream reported a stream error".to_string(),
         });
-    StreamException {
+    Ok(StreamException {
         kind,
         status,
         message,
         code: svc.meta().code().map(str::to_string),
-    }
+    })
 }
 
 impl StreamException {
@@ -393,6 +396,41 @@ impl StreamException {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_stream_non_service_error_retains_the_transport_cause() {
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+
+        let cause = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "diagnostic marker");
+        let error = SdkError::dispatch_failure(ConnectorError::io(Box::new(cause)));
+        let Err(BridgeError::Transport(detail)) = stream_error(&error) else {
+            panic!("expected typed transport failure");
+        };
+        assert!(detail.contains("native messages stream"));
+        assert!(detail.contains("diagnostic marker"));
+    }
+
+    #[test]
+    fn native_stream_service_exception_preserves_anthropic_error_kind_and_message() {
+        use aws_smithy_types::error::ErrorMetadata;
+
+        let exception = aws_sdk_bedrockruntime::types::error::ThrottlingException::builder()
+            .meta(
+                ErrorMetadata::builder()
+                    .message("model rate limited")
+                    .build(),
+            )
+            .build();
+        let error = SdkError::service_error(
+            ResponseStreamError::ThrottlingException(exception),
+            aws_smithy_types::event_stream::RawMessage::Invalid(None),
+        );
+        let Ok(exception) = stream_error(&error) else {
+            panic!("expected an upstream service exception");
+        };
+        assert_eq!(exception.kind, "rate_limit_error");
+        assert_eq!(exception.message, "model rate limited");
+    }
 
     #[test]
     fn claude_ids_take_the_anthropic_route() {

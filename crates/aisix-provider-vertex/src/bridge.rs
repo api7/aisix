@@ -679,7 +679,7 @@ fn parse_vertex_openai_stream_payload(
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     serde_json::from_str(data).map_err(|e| {
         aisix_gateway::capture_in_band_error(data, aisix_gateway::UpstreamWire::Vertex)
-            .unwrap_or_else(|| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+            .unwrap_or_else(|| BridgeError::upstream_json_decode(context, &e))
     })
 }
 
@@ -703,7 +703,7 @@ fn parse_vertex_gemini_stream_payload(
             return Err(e);
         }
     }
-    serde_json::from_str(data).map_err(|e| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+    serde_json::from_str(data).map_err(|e| BridgeError::upstream_json_decode(context, &e))
 }
 
 #[async_trait]
@@ -1361,7 +1361,7 @@ impl VertexBridge {
                 // after the last events were returned.
                 let (events, eof) = match byte_stream.next().await {
                     Some(item) => {
-                        let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                        let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                         (decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?, false)
                     }
                     None => (
@@ -1373,9 +1373,7 @@ impl VertexBridge {
                     let SseEvent::Data(data) = event else { continue };
                     let parsed: AnthropicStreamEvent =
                         serde_json::from_str(&data).map_err(|e| {
-                            BridgeError::UpstreamDecode(format!(
-                                "vertex anthropic stream chunk parse: {e}"
-                            ))
+                            BridgeError::upstream_json_decode("vertex anthropic stream chunk parse", &e)
                         })?;
                     if let AnthropicStreamEvent::Error { error } = &parsed {
                         Err(aisix_provider_anthropic::wire::stream_error_into_bridge_error(error))?;
@@ -1565,7 +1563,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1812,7 +1810,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1961,7 +1959,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     if let SseEvent::Data(data) = event {
                         let parsed = parse_vertex_gemini_stream_payload(

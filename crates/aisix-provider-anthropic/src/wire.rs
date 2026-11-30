@@ -2283,7 +2283,8 @@ pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     {
         return Err(err);
     }
-    serde_json::from_slice(&body).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))
+    serde_json::from_slice(&body)
+        .map_err(|e| BridgeError::upstream_json_decode("Anthropic response", &e))
 }
 
 /// Convert an in-band `event: error` body into the typed

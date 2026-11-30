@@ -21,6 +21,7 @@
 //! - Standard SA JSON shape: emitted verbatim by
 //!   `gcloud iam service-accounts keys create`.
 
+use aisix_gateway::bridge::TokenIssuer;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
@@ -203,7 +204,8 @@ impl TokenMinter {
     /// Mint a fresh token by signing the JWT and POSTing to the
     /// token endpoint. Returns `(access_token, expires_in_seconds)`.
     async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
-        const PHASE: &str = "vertex token mint";
+        const ISSUER: TokenIssuer = TokenIssuer::Vertex;
+        const PHASE: &str = ISSUER.mint_phase();
         sa.validate()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -242,7 +244,7 @@ impl TokenMinter {
             .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
 
         if !resp.status().is_success() {
-            return Err(BridgeError::token_exchange_rejected(PHASE, resp).await);
+            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
         let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
         Ok((parsed.access_token, parsed.expires_in))
@@ -435,7 +437,7 @@ mod tests {
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(400).set_body_string(
-                r#"{"error":"invalid_grant","error_description":"JWT iat/exp out of range"}"#,
+                r#"{"error":"invalid_grant","error_description":"Invalid JWT: Token must be a short-lived token (60 minutes) and in a reasonable timeframe."}"#,
             ))
             .mount(&server)
             .await;
@@ -448,6 +450,7 @@ mod tests {
             } => {
                 assert!(msg.contains("HTTP 400"));
                 assert!(msg.contains("invalid_grant"));
+                assert!(msg.contains("JWT iat/exp out of range"));
             }
             other => panic!("expected token exchange status, got {other:?}"),
         }
@@ -500,9 +503,11 @@ mod tests {
         assert_eq!(err.http_status(), 401);
         match err {
             BridgeError::InvalidUpstreamCredentials(msg) => {
-                assert!(msg.contains("type"));
-                assert!(msg.contains("external_account"));
-                assert!(msg.contains("service_account"));
+                assert_eq!(
+                    msg,
+                    "vertex service_account_json.type must be \"service_account\""
+                );
+                assert!(!msg.contains("external_account"));
             }
             other => panic!("expected InvalidUpstreamCredentials error, got {other:?}"),
         }

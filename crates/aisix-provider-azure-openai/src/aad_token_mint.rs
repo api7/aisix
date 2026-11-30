@@ -38,6 +38,7 @@
 //! - OAuth2 `client_credentials` spec (RFC 6749 §4.4):
 //!   <https://www.rfc-editor.org/rfc/rfc6749#section-4.4>
 
+use aisix_gateway::bridge::TokenIssuer;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use reqwest::Client;
 use serde::Deserialize;
@@ -267,7 +268,8 @@ impl TokenMinter {
     /// Mint a fresh token by POSTing the client_credentials grant
     /// to the AAD token endpoint. Returns `(access_token, expires_in)`.
     async fn mint(&self, creds: &AadCredentials) -> Result<(String, u64), BridgeError> {
-        const PHASE: &str = "azure aad token mint";
+        const ISSUER: TokenIssuer = TokenIssuer::AzureAad;
+        const PHASE: &str = ISSUER.mint_phase();
         creds.validate()?;
         let endpoint = self.resolve_token_endpoint(creds);
         let resp = self
@@ -284,7 +286,7 @@ impl TokenMinter {
             .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
 
         if !resp.status().is_success() {
-            return Err(BridgeError::token_exchange_rejected(PHASE, resp).await);
+            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
         let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
         Ok((parsed.access_token, parsed.expires_in))

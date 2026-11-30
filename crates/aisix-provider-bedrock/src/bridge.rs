@@ -1290,7 +1290,9 @@ impl Bridge for BedrockBridge {
                     .await
                     .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
                 let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                    .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                    .map_err(|e| {
+                        BridgeError::upstream_json_decode("Bedrock Titan embedding response", &e)
+                    })?;
                 if let Some(token_count) = parsed.input_text_token_count {
                     prompt_tokens += token_count;
                 } else {
@@ -1343,7 +1345,9 @@ impl Bridge for BedrockBridge {
                 .await
                 .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
             let parsed: CohereEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                .map_err(|e| {
+                    BridgeError::upstream_json_decode("Bedrock Cohere embedding response", &e)
+                })?;
             for (i, values) in parsed.embeddings.into_vectors().into_iter().enumerate() {
                 data.push(EmbeddingObject {
                     index: i as u32,
@@ -1593,7 +1597,7 @@ impl BedrockBridge {
             .to_string();
 
         let parsed: AnthropicResponse = serde_json::from_slice(resp.body().as_ref())
-            .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+            .map_err(|e| BridgeError::upstream_json_decode("Bedrock Anthropic response", &e))?;
         let mut chat = response_into_chat_response(parsed);
         if chat.id.is_empty() {
             chat.id = request_id;
@@ -3050,7 +3054,7 @@ fn map_converse_stream_event_error(
     e: SdkError<ConverseStreamOutputError, aws_smithy_types::event_stream::RawMessage>,
 ) -> BridgeError {
     let Some(svc) = e.as_service_error() else {
-        return BridgeError::Transport(format!("bedrock converse-stream: {e}"));
+        return crate::errors::stream_transport_error("converse-stream", &e);
     };
     let status: Option<u16> = match svc {
         ConverseStreamOutputError::InternalServerException(_) => Some(500),

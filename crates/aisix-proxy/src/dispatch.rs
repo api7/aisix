@@ -44,7 +44,7 @@ pub(crate) fn reqwest_error_to_bridge(e: &reqwest::Error, started: Instant) -> B
             cause: aisix_gateway::transport_error_message(e),
         }
     } else {
-        BridgeError::Transport(aisix_gateway::transport_error_message(e))
+        BridgeError::http_transport(e)
     }
 }
 
@@ -1007,7 +1007,10 @@ mod tests {
         assert!(!err.is_timeout());
 
         match reqwest_error_to_bridge(&err, Instant::now()) {
-            BridgeError::Transport(msg) => {
+            BridgeError::Transport(msg)
+            | BridgeError::TransportWithDiagnostic {
+                diagnostic: msg, ..
+            } => {
                 assert!(msg.to_lowercase().contains("refused"), "{msg}");
             }
             other => panic!("expected Transport, got {other:?}"),

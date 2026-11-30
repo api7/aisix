@@ -659,10 +659,9 @@ describe("chat media content parts → native provider media shapes", () => {
     expect(missing).not.toContain("sekrit");
     // An answer, not a transport failure: asked once.
     expect(hits("/gone.png") - before).toBe(1);
-    // A later hop's answer names that hop.
-    expect(await refused("media-nova", user(allowed("/to-gone.png")))).toContain(
-      `from ${JSON.stringify(allowed("/gone.png"))}`,
-    );
+    const redirectedMissing = await refused("media-nova", user(allowed("/to-gone.png")));
+    expect(redirectedMissing).toMatch(/after a redirect: the server answered HTTP 404/);
+    expect(redirectedMissing).not.toContain(allowed("/gone.png"));
 
     expect(await refused("media-nova", user("ftp://files.example/cat.png"))).toContain(
       "does not read media from a URL",

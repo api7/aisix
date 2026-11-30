@@ -882,7 +882,7 @@ where
         let mut stream = Box::pin(byte_stream);
         let mut done_marker_seen = false;
         'outer: while let Some(next) = stream.next().await {
-            let chunk = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+            let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
                     SseEvent::Done => {
@@ -955,20 +955,18 @@ fn parse_stream_chunk(
     reasoning_path: Option<&str>,
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     let parsed = match reasoning_path {
-        Some(path) => serde_json::from_str::<Value>(payload)
-            .map_err(|e| e.to_string())
-            .and_then(|mut value| {
-                extract_reasoning_field(&mut value, path);
-                serde_json::from_value(value).map_err(|e| e.to_string())
-            }),
-        None => serde_json::from_str(payload).map_err(|e| e.to_string()),
+        Some(path) => serde_json::from_str::<Value>(payload).and_then(|mut value| {
+            extract_reasoning_field(&mut value, path);
+            serde_json::from_value(value)
+        }),
+        None => serde_json::from_str(payload),
     };
     parsed.map_err(|serde_err| {
         // A frame that isn't a chunk may be the provider reporting an
         // error inside the 200 stream (`{"error":{...}}`) — surface the
         // provider's own error instead of the serde failure.
         aisix_gateway::capture_in_band_error(payload, aisix_gateway::UpstreamWire::OpenAI)
-            .unwrap_or(BridgeError::UpstreamDecode(serde_err))
+            .unwrap_or_else(|| BridgeError::upstream_json_decode("OpenAI SSE data", &serde_err))
     })
 }
 
