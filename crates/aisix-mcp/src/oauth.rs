@@ -7,16 +7,19 @@
 //! agent's AISIX key is never forwarded upstream, in line with the MCP
 //! authorization spec's no-token-passthrough requirement.
 //!
-//! Tokens are cached process-globally per `(token_url, client_id,
-//! client_secret)` triple and reused until shortly before their reported
-//! expiry; [`invalidate`] drops an entry early when the upstream rejects the
-//! token so the next attempt re-mints.
+//! Tokens are cached process-globally by token endpoint, authentication method,
+//! client credentials, and scopes until shortly before expiry. [`invalidate`]
+//! drops an entry early when the upstream rejects the token.
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use aisix_core::McpTokenEndpointAuthMethod;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use url::form_urlencoded;
 
 use crate::bridge::{OAuthClientConfig, DEFAULT_UPSTREAM_TIMEOUT};
 use crate::error::McpError;
@@ -51,10 +54,8 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Cache key over every field that shapes the minted token: token endpoint,
-/// client identity, client secret, and the requested scopes. Two servers
-/// sharing one OAuth client but requesting different scopes must never share
-/// a token (one would be presented a token minted for the other's scopes).
+/// Two servers sharing one OAuth client but requesting different scopes or
+/// using different authentication methods must mint their tokens separately.
 /// The secret is folded in as a digest — never in plaintext — so a rotated
 /// secret can never reuse the previous secret's token. Each component is
 /// length-prefixed so no crafted field value can shift a boundary and make
@@ -63,7 +64,8 @@ fn cache_key(cfg: &OAuthClientConfig) -> String {
     let secret_digest = hex::encode(Sha256::digest(cfg.client_secret.as_bytes()));
     let joined_scopes = cfg.scopes.join(" ");
     format!(
-        "{}:{}\x1f{}:{}\x1f{}\x1f{}:{}",
+        "{:?}\x1f{}:{}\x1f{}:{}\x1f{}\x1f{}:{}",
+        cfg.token_endpoint_auth_method,
         cfg.token_url.len(),
         cfg.token_url,
         cfg.client_id.len(),
@@ -125,30 +127,42 @@ struct TokenResponse {
 /// only (identity providers may reflect request parameters into their error
 /// payloads).
 async fn fetch_token(cfg: &OAuthClientConfig) -> Result<(String, Duration), McpError> {
-    let mut form: Vec<(&str, &str)> = vec![
-        ("grant_type", "client_credentials"),
-        ("client_id", cfg.client_id.as_str()),
-        ("client_secret", cfg.client_secret.as_str()),
-    ];
+    let request = http_client().post(&cfg.token_url);
+    let mut form = vec![("grant_type", "client_credentials")];
+    let request = match cfg.token_endpoint_auth_method {
+        McpTokenEndpointAuthMethod::ClientSecretBasic => {
+            // RFC 6749 §2.3.1 form-encodes each credential before joining them.
+            let client_id: String =
+                form_urlencoded::byte_serialize(cfg.client_id.as_bytes()).collect();
+            let secret: String =
+                form_urlencoded::byte_serialize(cfg.client_secret.as_bytes()).collect();
+            let value = STANDARD.encode(format!("{client_id}:{secret}"));
+            let mut authorization = HeaderValue::from_str(&format!("Basic {value}"))
+                .expect("Base64 is valid in an Authorization header");
+            authorization.set_sensitive(true);
+            // Replace any Authorization header reqwest derived from URL userinfo.
+            request.headers(HeaderMap::from_iter([(AUTHORIZATION, authorization)]))
+        }
+        McpTokenEndpointAuthMethod::ClientSecretPost => {
+            form.push(("client_id", cfg.client_id.as_str()));
+            form.push(("client_secret", cfg.client_secret.as_str()));
+            request
+        }
+    };
     let joined_scopes;
     if !cfg.scopes.is_empty() {
         joined_scopes = cfg.scopes.join(" ");
         form.push(("scope", joined_scopes.as_str()));
     }
 
-    let response = http_client()
-        .post(&cfg.token_url)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| {
-            // reqwest transport errors describe the connection (and may name
-            // the non-secret token_url), never the form body.
-            McpError::Connect(format!(
-                "upstream OAuth token request failed: {}",
-                aisix_gateway::transport_error_message(&e)
-            ))
-        })?;
+    let response = request.form(&form).send().await.map_err(|e| {
+        // reqwest transport errors describe the connection (and may name
+        // the non-secret token_url), never the form body.
+        McpError::Connect(format!(
+            "upstream OAuth token request failed: {}",
+            aisix_gateway::transport_error_message(&e)
+        ))
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -272,8 +286,7 @@ mod tests {
     }
 
     /// Every call mints a UNIQUE `client_id`. The token cache is
-    /// process-global and keyed by `(token_url, client_id, secret,
-    /// scopes)`; each test binds its endpoint on an ephemeral port, but
+    /// process-global; each test binds its endpoint on an ephemeral port, but
     /// the OS can hand a later test the port a finished test just
     /// released — with identical ids that collides the cache key, and
     /// the later test is served the earlier test's token while its own
@@ -287,6 +300,7 @@ mod tests {
             client_id: format!("cid-{n}"),
             client_secret: "s3cret".to_string(),
             token_url,
+            token_endpoint_auth_method: McpTokenEndpointAuthMethod::default(),
             scopes: Vec::new(),
         }
     }
@@ -398,6 +412,44 @@ mod tests {
         invalidate(&cfg);
         assert_eq!(get_or_fetch(&cfg).await.expect("after invalidate"), "tok-2");
         assert_eq!(endpoint.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_auth_methods_have_separate_cache_entries() {
+        let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
+            expires_in: Some(3600),
+        })
+        .await;
+        let post = config(endpoint.url());
+        let basic = OAuthClientConfig {
+            token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretBasic,
+            ..post.clone()
+        };
+
+        assert_eq!(get_or_fetch(&post).await.unwrap(), "tok-1");
+        assert_eq!(get_or_fetch(&basic).await.unwrap(), "tok-2");
+        assert_eq!(get_or_fetch(&basic).await.unwrap(), "tok-2");
+        invalidate(&basic);
+        assert_eq!(get_or_fetch(&post).await.unwrap(), "tok-1");
+        assert_eq!(get_or_fetch(&basic).await.unwrap(), "tok-3");
+        assert_eq!(endpoint.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn rejected_basic_credentials_do_not_fall_back_to_post() {
+        let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Static {
+            status: axum::http::StatusCode::UNAUTHORIZED,
+            body: "invalid_client",
+        })
+        .await;
+        let cfg = OAuthClientConfig {
+            token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretBasic,
+            ..config(endpoint.url())
+        };
+
+        let err = get_or_fetch(&cfg).await.expect_err("Basic must fail");
+        assert!(err.to_string().contains("HTTP 401"));
+        assert_eq!(endpoint.hits(), 1);
     }
 
     #[tokio::test]

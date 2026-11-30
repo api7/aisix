@@ -49,6 +49,13 @@
       }
     },
     {
+      "else": {
+        "not": {
+          "required": [
+            "token_endpoint_auth_method"
+          ]
+        }
+      },
       "if": {
         "properties": {
           "auth_type": {
@@ -331,6 +338,14 @@
         }
       ]
     },
+    "McpTokenEndpointAuthMethod": {
+      "description": "Client authentication method for the OAuth 2.0 client credentials grant.",
+      "enum": [
+        "client_secret_basic",
+        "client_secret_post"
+      ],
+      "type": "string"
+    },
     "McpTokenExchangeProfile": {
       "description": "Token exchange protocol for `auth_type: oauth2_token_exchange`.",
       "oneOf": [
@@ -454,6 +469,15 @@
         "integer",
         "null"
       ]
+    },
+    "token_endpoint_auth_method": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/McpTokenEndpointAuthMethod"
+        }
+      ],
+      "default": "client_secret_post",
+      "description": "How the gateway authenticates at `token_url` for `auth_type: oauth2`. `client_secret_basic` sends the credentials in the HTTP Basic `Authorization` header. `client_secret_post` sends them in the form body."
     },
     "token_exchange_profile": {
       "anyOf": [
