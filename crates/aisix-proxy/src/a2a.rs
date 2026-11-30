@@ -65,6 +65,8 @@ const A2A_MODEL_LABEL: &str = "a2a";
 /// so the emit records the task the call ended on rather than the one it
 /// started with.
 struct A2aCall {
+    /// The enabled agent resolved when this request began.
+    metric_agent: Option<String>,
     /// The wire method exactly as the caller wrote it — unbounded, kept for
     /// forensics.
     method: String,
@@ -98,10 +100,12 @@ impl A2aCall {
         snapshot: &aisix_core::AisixSnapshot,
         headers: &HeaderMap,
         started: Instant,
+        agent: Option<&str>,
     ) -> Self {
         let request_headers = crate::client_ip::capture_request_headers(headers, snapshot);
         crate::attribution::note_request_headers(&request_headers);
         Self {
+            metric_agent: agent.map(str::to_owned),
             method: String::new(),
             operation: "",
             protocol_version: "",
@@ -292,10 +296,19 @@ async fn dispatch(
     // Resolve the agent from the live snapshot. A disabled agent is treated as
     // absent — not served, same as a missing one.
     let snapshot = state.snapshot.load();
-    let mut call = A2aCall::received(&snapshot, request.headers(), request_started);
-    let entry = match snapshot.a2a_agents.get_by_name(agent) {
-        Some(entry) if entry.value.enabled && auth.key().can_access_agent(agent) => Ok(entry),
-        Some(entry) if entry.value.enabled => Err((
+    let active_agent = snapshot
+        .a2a_agents
+        .get_by_name(agent)
+        .filter(|entry| entry.value.enabled);
+    let mut call = A2aCall::received(
+        &snapshot,
+        request.headers(),
+        request_started,
+        active_agent.as_ref().map(|entry| entry.value.name.as_str()),
+    );
+    let entry = match active_agent {
+        Some(entry) if auth.key().can_access_agent(agent) => Ok(entry),
+        Some(_) => Err((
             StatusCode::FORBIDDEN,
             "permission_denied",
             "this key may not reach A2A agent",
@@ -1315,20 +1328,20 @@ fn emit_a2a_usage_counted(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
-    // The `aisix_a2a_*` family rides on the same chokepoint as the usage
-    // event, so a path that accounts for a call cannot skip metering it.
-    state.metrics.record_a2a_call(
-        aisix_obs::A2aLabels {
-            agent,
-            operation: call.operation,
-            status: status_code,
-        },
-        aisix_obs::A2aCallOutcome {
-            ttfb: call.stream.ttfb,
-            stream_events: call.stream.event_count,
-            task_state: call.facts.task_state,
-        },
-    );
+    if let Some(agent) = call.metric_agent.as_deref() {
+        state.metrics.record_a2a_call(
+            aisix_obs::A2aLabels {
+                agent,
+                operation: call.operation,
+                status: status_code,
+            },
+            aisix_obs::A2aCallOutcome {
+                ttfb: call.stream.ttfb,
+                stream_events: call.stream.event_count,
+                task_state: call.facts.task_state,
+            },
+        );
+    }
     let caller = crate::request_metrics::Caller::new(auth);
     let upstream = crate::request_metrics::Upstream {
         provider: "a2a",

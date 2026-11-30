@@ -4,6 +4,7 @@ import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  scrapeMetrics,
   SeedClient,
   spawnApp,
   startA2aUpstream,
@@ -121,6 +122,11 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       auth_type: "none",
       enabled: true,
     });
+    await seed.update("a2a_agents", randomUUID(), {
+      name: "disabled",
+      url: agent.url,
+      enabled: false,
+    });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(RESTRICTED_KEY).digest("hex"),
       allowed_models: [],
@@ -202,9 +208,23 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
 
   test.for([
     ["unknown", KEY, 404, "invalid_request_error", "unknown A2A agent"],
+    ["disabled", KEY, 404, "invalid_request_error", "unknown A2A agent"],
     ["refuser", RESTRICTED_KEY, 403, "permission_denied", "this key may not reach A2A agent"],
   ] as const)("records an undispatched call to %s", async ([agent, token, status, errorClass, message], ctx) => {
     if (!etcdReachable) return ctx.skip();
+    const metricCounts = async () => {
+      const samples = await scrapeMetrics(app!.metricsUrl);
+      return {
+        agent: samples.filter(
+          (sample) => sample.name === "aisix_a2a_requests_total" && sample.labels.agent === agent,
+        ),
+        generic: samples.filter(
+          (sample) => sample.name === "aisix_requests_total" &&
+            sample.labels.provider === "a2a" && sample.labels.status === String(status),
+        ).reduce((sum, sample) => sum + sample.value, 0),
+      };
+    };
+    const before = await metricCounts();
     const res = await request(agent, "message/send", token);
     expect(res.status).toBe(status);
     expect(await res.text()).toBe(`${message}: ${agent}`);
@@ -216,6 +236,17 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("a2a_agent_name")).toBe(agent);
     expect(row.get("total_tokens") ?? "0").toBe("0");
     expect(row.get("cost") ?? "0").toBe("0");
+
+    const after = await metricCounts();
+    expect(after.generic - before.generic).toBe(1);
+    if (status === 404) {
+      expect(after.agent).toEqual(before.agent);
+    } else {
+      const denied = ({ agent }: typeof before) => agent
+        .filter((sample) => sample.labels.status === "4xx")
+        .reduce((sum, sample) => sum + sample.value, 0);
+      expect(denied(after) - denied(before)).toBe(1);
+    }
   });
 
   test.for([
