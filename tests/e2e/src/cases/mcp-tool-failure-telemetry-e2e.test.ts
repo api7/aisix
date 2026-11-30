@@ -506,8 +506,8 @@ describe.each(["full", "metadata_only"] as const)(
       expect(answer.status).toBe(200);
       expect(answer.body.result?.isError).toBe(true);
       await expectTelemetry(answer, {
-        errorClass: "tool_error",
-        errorMessage: "MCP tool returned isError",
+        errorClass: "invalid_request_error",
+        errorMessage: "missing required path parameter 'id'",
       }, false);
     });
 

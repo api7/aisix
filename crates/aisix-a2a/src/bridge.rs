@@ -551,7 +551,7 @@ impl A2aBridge for HttpBridge {
                 Err(err) => {
                     tracing::debug!(
                         url = %aisix_gateway::redact_url(&url),
-                        error = %err,
+                        error = %err.diagnostic_message(),
                         "A2A agent card candidate did not answer"
                     );
                     last_err = Some(err);
