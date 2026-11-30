@@ -26,13 +26,8 @@
 //! secret it replaced. Refresh ~60s before upstream-reported expiry so
 //! an in-flight request never lands on an expired token.
 //!
-//! 5xx from the token endpoint surfaces as `BridgeError::UpstreamStatus`
-//! with `Retry-After` propagated (transient AAD outage should hit the
-//! cooldown layer, not the operator-must-fix path). 4xx remains
-//! `BridgeError::Config` — `invalid_client` / `unauthorized_client` /
-//! revoked secret IS operator-actionable. Pattern mirrors
-//! `aisix-provider-vertex::token_mint` after the audit on
-//! ai-gateway#387.
+//! A token issuer's 5xx uses upstream cooldown and `Retry-After`.
+//! A 4xx is reported as a gateway configuration error.
 //!
 //! # References
 //!
@@ -43,6 +38,7 @@
 //! - OAuth2 `client_credentials` spec (RFC 6749 §4.4):
 //!   <https://www.rfc-editor.org/rfc/rfc6749#section-4.4>
 
+use aisix_gateway::bridge::TokenIssuer;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use reqwest::Client;
 use serde::Deserialize;
@@ -117,7 +113,7 @@ impl AadCredentials {
             }) || value.contains("..")
             {
                 return Err(BridgeError::InvalidUpstreamCredentials(format!(
-                    "azure aad credentials.{name} {value:?} contains URL-control \
+                    "azure aad credentials.{name} contains URL-control \
                      characters — reject `/`, `\\`, `?`, `#`, `%`, space, control \
                      characters, and `..`"
                 )));
@@ -141,17 +137,20 @@ impl AadCredentials {
             .filter(|s| !s.is_empty())
         {
             if host.contains('?') || host.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "azure aad credentials.authority_host must be a bare origin — \
-                     reject query (?), fragment (#)"
-                        .into(),
+                     reject query (?), fragment (#)",
+                    host,
+                    None,
                 ));
             }
             if !(host.starts_with("https://") || host.starts_with("http://")) {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "azure aad credentials.authority_host must use http:// or https:// \
-                     scheme, got {host:?}"
-                )));
+                     scheme",
+                    host,
+                    None,
+                ));
             }
             // Reject an embedded path component — only `scheme://host[:port]`
             // is a valid origin. A real path segment would silently redirect
@@ -167,10 +166,12 @@ impl AadCredentials {
                 .unwrap_or(host)
                 .trim_end_matches('/');
             if after_scheme.contains('/') || after_scheme.contains('\\') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "azure aad credentials.authority_host must be a bare origin \
-                     (scheme://host[:port]) with no path, got {host:?}"
-                )));
+                     (scheme://host[:port]) with no path",
+                    host,
+                    None,
+                ));
             }
         }
         Ok(())
@@ -267,6 +268,8 @@ impl TokenMinter {
     /// Mint a fresh token by POSTing the client_credentials grant
     /// to the AAD token endpoint. Returns `(access_token, expires_in)`.
     async fn mint(&self, creds: &AadCredentials) -> Result<(String, u64), BridgeError> {
+        const ISSUER: TokenIssuer = TokenIssuer::AzureAad;
+        const PHASE: &str = ISSUER.mint_phase();
         creds.validate()?;
         let endpoint = self.resolve_token_endpoint(creds);
         let resp = self
@@ -280,46 +283,12 @@ impl TokenMinter {
             ])
             .send()
             .await
-            .map_err(|e| {
-                // This text reaches the usage event, so the cause goes to the log alone.
-                tracing::warn!(
-                    error = %aisix_gateway::transport_error_message(&e),
-                    "azure aad token mint request failed",
-                );
-                BridgeError::Transport(format!("azure aad token mint POST {endpoint}: {e}"))
-            })?;
+            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            // Read Retry-After BEFORE consuming the body.
-            let retry_after = aisix_gateway::parse_retry_after(resp.headers());
-            let body =
-                aisix_gateway::read_body_capped(resp, aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES)
-                    .await;
-            let text = String::from_utf8_lossy(body.whole()).into_owned();
-            let read_error = body.read_error;
-            // Cap body to 500 chars. AAD error envelopes
-            // `{error: "invalid_client", error_description: "..."}` are
-            // operator-actionable; cap is defense-in-depth against a
-            // mis-deployed front-door that returns an HTML error page.
-            let truncated: String = text.chars().take(500).collect();
-            let msg = format!("azure aad token mint upstream returned HTTP {status}: {truncated}");
-            // Mirror Vertex audit MEDIUM (ai-gateway#387): 5xx is
-            // transient upstream — should surface UpstreamStatus
-            // (cooldown semantics) with the Retry-After hint. 4xx
-            // (invalid_client / unauthorized_client / revoked secret)
-            // is operator-actionable, stays Config.
-            return Err(if status.is_server_error() {
-                BridgeError::upstream_status_with_retry_after(status.as_u16(), msg, retry_after)
-                    .with_body_read_error(read_error)
-            } else {
-                BridgeError::Config(msg)
-            });
+        if !resp.status().is_success() {
+            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
-        let parsed: TokenResponse = resp.json().await.map_err(|e| {
-            aisix_gateway::log_body_read_causes(&e);
-            BridgeError::TokenExchangeDecode(format!("azure aad token mint response: {e}"))
-        })?;
+        let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
         Ok((parsed.access_token, parsed.expires_in))
     }
 
@@ -576,7 +545,7 @@ mod tests {
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(server.uri());
         let err = minter.get_token(&sample_creds()).await.err().unwrap();
         match err {
-            BridgeError::UpstreamStatus {
+            BridgeError::TokenExchangeStatus {
                 status,
                 retry_after,
                 ..
@@ -584,7 +553,7 @@ mod tests {
                 assert_eq!(status, 503);
                 assert_eq!(retry_after, Some(Duration::from_secs(45)));
             }
-            other => panic!("expected UpstreamStatus, got {other:?}"),
+            other => panic!("expected token exchange status, got {other:?}"),
         }
     }
 
@@ -600,11 +569,13 @@ mod tests {
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(server.uri());
         let err = minter.get_token(&sample_creds()).await.err().unwrap();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::TokenExchangeStatus {
+                diagnostic: msg, ..
+            } => {
                 assert!(msg.contains("HTTP 401"));
                 assert!(msg.contains("invalid_client"));
             }
-            other => panic!("expected Config error, got {other:?}"),
+            other => panic!("expected token exchange status, got {other:?}"),
         }
     }
 
@@ -790,8 +761,10 @@ mod tests {
         };
         let err = creds.validate().err().unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => assert!(msg.contains("http:// or https://")),
-            other => panic!("expected InvalidUpstreamConfig, got {other:?}"),
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
+                assert!(msg.contains("http:// or https://"))
+            }
+            other => panic!("expected invalid upstream endpoint, got {other:?}"),
         }
     }
 
@@ -807,11 +780,11 @@ mod tests {
         };
         let err = creds.validate().err().unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => assert!(
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => assert!(
                 msg.contains("bare origin") && msg.contains("no path"),
                 "expected a bare-origin/no-path rejection; got {msg}"
             ),
-            other => panic!("expected InvalidUpstreamConfig, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint, got {other:?}"),
         }
     }
 
@@ -847,11 +820,11 @@ mod tests {
         };
         let err = creds.validate().err().unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => assert!(
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => assert!(
                 msg.contains("bare origin") && msg.contains("no path"),
                 "expected a bare-origin/no-path rejection; got {msg}"
             ),
-            other => panic!("expected InvalidUpstreamConfig, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint, got {other:?}"),
         }
     }
 
@@ -899,7 +872,7 @@ mod tests {
         format!("http://{}{path}", listener.local_addr().unwrap())
     }
 
-    /// The `Transport` text reaches the usage event; the cause goes to the log.
+    /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
         let minter =
@@ -910,7 +883,7 @@ mod tests {
         };
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
         assert!(text.starts_with("azure aad token mint POST"), "{text}");
-        assert!(!text.to_lowercase().contains("refused"), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
         assert!(!logged.contains("fake-secret-not-a-real-one"), "{logged}");
     }
 }

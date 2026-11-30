@@ -240,21 +240,26 @@ impl VertexBridge {
         }
         if let Some(b) = ctx_api_base.map(str::trim).filter(|s| !s.is_empty()) {
             if !(b.starts_with("https://") || b.starts_with("http://")) {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must use http:// or https:// scheme, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must use http:// or https:// scheme",
+                    b,
+                    None,
+                ));
             }
             if b.contains('?') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must not contain a query string (the bridge \
-                     appends `?alt=sse` on streaming; an operator query would silently merge), \
-                     got {b:?}",
-                )));
+                     appends `?alt=sse` on streaming; an operator query would silently merge)",
+                    b,
+                    None,
+                ));
             }
             if b.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must not contain a fragment, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must not contain a fragment",
+                    b,
+                    None,
+                ));
             }
             // Reject an embedded path component — only `scheme://host[:port]`
             // is a valid origin. A bare trailing slash is fine (trimmed
@@ -270,10 +275,12 @@ impl VertexBridge {
                 .unwrap_or(b)
                 .trim_end_matches('/');
             if after_scheme.contains('/') || after_scheme.contains('\\') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must be a bare origin \
-                     (scheme://host[:port]) with no path, got {b:?}",
-                )));
+                     (scheme://host[:port]) with no path",
+                    b,
+                    None,
+                ));
             }
             return Ok(b.trim_end_matches('/').to_string());
         }
@@ -567,7 +574,7 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         || value.contains("..")
     {
         return Err(BridgeError::Config(format!(
-            "vertex {name} {value:?} contains URL-control characters — \
+            "vertex {name} contains URL-control characters — \
              reject `/`, `\\`, `?`, `#`, `%`, space, control characters, and `..`"
         )));
     }
@@ -672,7 +679,7 @@ fn parse_vertex_openai_stream_payload(
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     serde_json::from_str(data).map_err(|e| {
         aisix_gateway::capture_in_band_error(data, aisix_gateway::UpstreamWire::Vertex)
-            .unwrap_or_else(|| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+            .unwrap_or_else(|| BridgeError::upstream_json_decode(context, &e))
     })
 }
 
@@ -696,7 +703,7 @@ fn parse_vertex_gemini_stream_payload(
             return Err(e);
         }
     }
-    serde_json::from_str(data).map_err(|e| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+    serde_json::from_str(data).map_err(|e| BridgeError::upstream_json_decode(context, &e))
 }
 
 #[async_trait]
@@ -1354,7 +1361,7 @@ impl VertexBridge {
                 // after the last events were returned.
                 let (events, eof) = match byte_stream.next().await {
                     Some(item) => {
-                        let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                        let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                         (decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?, false)
                     }
                     None => (
@@ -1366,9 +1373,7 @@ impl VertexBridge {
                     let SseEvent::Data(data) = event else { continue };
                     let parsed: AnthropicStreamEvent =
                         serde_json::from_str(&data).map_err(|e| {
-                            BridgeError::UpstreamDecode(format!(
-                                "vertex anthropic stream chunk parse: {e}"
-                            ))
+                            BridgeError::upstream_json_decode("vertex anthropic stream chunk parse", &e)
                         })?;
                     if let AnthropicStreamEvent::Error { error } = &parsed {
                         Err(aisix_provider_anthropic::wire::stream_error_into_bridge_error(error))?;
@@ -1558,7 +1563,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1805,7 +1810,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1954,7 +1959,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     if let SseEvent::Data(data) = event {
                         let parsed = parse_vertex_gemini_stream_payload(
@@ -3451,14 +3456,14 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("expected error for api_base={bad:?}"));
             match err {
-                BridgeError::InvalidUpstreamConfig(msg) => {
+                BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                     assert!(
                         msg.contains("http"),
                         "error message should name the http(s) requirement; got: {msg}"
                     );
                 }
                 other => panic!(
-                    "expected InvalidUpstreamConfig error for api_base={bad:?}, got {other:?}"
+                    "expected invalid upstream endpoint error for api_base={bad:?}, got {other:?}"
                 ),
             }
         }
@@ -3489,10 +3494,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("query") || msg.contains('?'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3504,10 +3509,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("fragment") || msg.contains('#'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3522,13 +3527,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3554,13 +3559,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 

@@ -98,7 +98,9 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
         // mistake — retrying or failing over won't help, same as a
         // non-429 4xx.
         BridgeError::InvalidUpstreamConfig(_)
+        | BridgeError::InvalidUpstreamEndpoint { .. }
         | BridgeError::InvalidRequest(_)
+        | BridgeError::InvalidRequestWithDiagnostic { .. }
         | BridgeError::RequestTooLarge { .. }
         | BridgeError::InvalidUpstreamCredentials(_) => false,
         // A capability the adapter simply does not implement. Static per
@@ -116,10 +118,14 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
         // The upstream answered 2xx and the gateway could not read the
         // body: the call was served — and billed — already, so another
         // attempt would run (and charge for) the same request again.
-        BridgeError::UpstreamDecode(_) | BridgeError::UpstreamBodyUnread { .. } => false,
+        BridgeError::UpstreamDecode(_)
+        | BridgeError::UpstreamDecodeWithPublicMessage(_)
+        | BridgeError::UpstreamBodyUnread { .. } => false,
         BridgeError::Timeout { .. }
         | BridgeError::TokenExchangeDecode(_)
+        | BridgeError::TokenExchangeStatus { .. }
         | BridgeError::Transport(_)
+        | BridgeError::TransportWithDiagnostic { .. }
         | BridgeError::Config(_)
         | BridgeError::StreamAborted => true,
     }
@@ -217,14 +223,9 @@ pub fn retry_backoff(retry: u32, retry_after: Option<Duration>) -> Duration {
 }
 
 /// The `Retry-After` hint an upstream attached to this failure, if any.
-/// Only [`BridgeError::UpstreamStatus`] carries one (parsed by
-/// `aisix_gateway::parse_retry_after`); transport faults and timeouts have
-/// nothing to report.
 pub fn retry_after_hint(err: &BridgeError) -> Option<Duration> {
-    match err {
-        BridgeError::UpstreamStatus { retry_after, .. } => *retry_after,
-        _ => None,
-    }
+    err.upstream_status_and_retry_after()
+        .and_then(|(_, retry_after)| retry_after)
 }
 
 /// Retry budget for one dispatch target, resolved across the three levels

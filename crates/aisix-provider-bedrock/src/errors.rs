@@ -119,6 +119,19 @@ pub(crate) fn stream_error_payload<E>(err: &SdkError<E, RawMessage>) -> Option<&
     }
 }
 
+pub(crate) fn stream_transport_error<E: std::error::Error + 'static>(
+    operation: &str,
+    error: &SdkError<E, RawMessage>,
+) -> BridgeError {
+    let reason = if matches!(error.raw_response(), Some(RawMessage::Decoded(_))) {
+        // The unmarshaller can quote a header or field from the event.
+        "could not decode the event-stream message".to_owned()
+    } else {
+        aisix_gateway::error_with_causes(error)
+    };
+    BridgeError::Transport(format!("bedrock {operation}: {reason}"))
+}
+
 /// An AWS SDK operation failure.
 pub(crate) fn sdk_error<E>(
     err: SdkError<E, aws_smithy_runtime_api::http::Response>,

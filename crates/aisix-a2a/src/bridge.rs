@@ -28,7 +28,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use aisix_core::{A2aAgent, A2aAuthType, A2aProtocolVersion};
+use aisix_core::{error_redaction::redact_url_query, A2aAgent, A2aAuthType, A2aProtocolVersion};
 use async_trait::async_trait;
 use futures::StreamExt;
 use http::{HeaderName, HeaderValue};
@@ -104,11 +104,7 @@ async fn read_error_body_for_export(resp: reqwest::Response) {
 }
 
 fn transport_detail(err: &reqwest::Error, phase: &str) -> A2aErrorDetail {
-    tracing::warn!(
-        error = %aisix_gateway::transport_error_message(err),
-        "A2A upstream transport failure",
-    );
-    let diagnostic = if err.is_timeout() {
+    let message = if err.is_timeout() {
         format!("{phase}: timed out")
     } else if err.is_builder() {
         "upstream A2A request could not be built".to_string()
@@ -117,7 +113,8 @@ fn transport_detail(err: &reqwest::Error, phase: &str) -> A2aErrorDetail {
     } else {
         phase.to_string()
     };
-    A2aErrorDetail::with_diagnostic(err.to_string(), diagnostic)
+    let diagnostic = format!("{message}: {}", aisix_gateway::transport_error_message(err));
+    A2aErrorDetail::with_diagnostic(message, diagnostic)
 }
 
 fn connect_error(err: reqwest::Error) -> A2aError {
@@ -137,10 +134,16 @@ fn read_error(err: reqwest::Error) -> A2aError {
 }
 
 fn decode_error(reason: &str, err: serde_json::Error) -> A2aError {
-    A2aError::Request(A2aErrorDetail::with_diagnostic(
-        format!("{reason}: {err}"),
-        format!("upstream A2A request failed: {reason}"),
-    ))
+    // Serde's text can quote the response. The category and position are
+    // enough to diagnose where decoding failed without logging the payload.
+    let message = format!("upstream A2A request failed: {reason}");
+    let diagnostic = format!(
+        "{message}: {:?} at line {} column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    );
+    A2aError::Request(A2aErrorDetail::with_diagnostic(message, diagnostic))
 }
 
 /// Read an upstream response body, refusing anything larger than
@@ -152,7 +155,8 @@ async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, A2aError> {
     if let Some(len) = resp.content_length() {
         if len > MAX_UPSTREAM_BODY_BYTES as u64 {
             return Err(A2aError::Request(
-                format!("upstream response too large: {len} bytes").into(),
+                format!("upstream A2A request failed: upstream response too large: {len} bytes")
+                    .into(),
             ));
         }
     }
@@ -162,7 +166,7 @@ async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, A2aError> {
         let chunk = chunk.map_err(read_error)?;
         if buf.len() + chunk.len() > MAX_UPSTREAM_BODY_BYTES {
             return Err(A2aError::Request(
-                "upstream response exceeded size cap".into(),
+                "upstream A2A request failed: upstream response exceeded size cap".into(),
             ));
         }
         buf.extend_from_slice(&chunk);
@@ -218,7 +222,7 @@ pub struct A2aUpstream {
 impl std::fmt::Debug for A2aUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("A2aUpstream")
-            .field("url", &self.url)
+            .field("url", &redact_url_query(&self.url))
             .field("auth", &self.auth)
             .field("protocol_version", &self.protocol_version)
             .field("timeout", &self.timeout)
@@ -253,7 +257,7 @@ fn warn_cleartext_credential(agent: &A2aAgent) {
     if warned.insert((agent.name.clone(), agent.url.clone())) {
         tracing::warn!(
             agent = %agent.name,
-            url = %agent.url,
+            url = %redact_url_query(&agent.url),
             "the gateway-held A2A agent credential is sent over cleartext http; anyone \
              on the network path can read it — serve this agent over https"
         );
@@ -469,7 +473,8 @@ impl HttpBridge {
                     .err()
                     .map_or_else(|| "not a valid URL".to_string(), |e| e.to_string());
                 return Err(A2aError::Connect(
-                    format!("invalid upstream url: {cause}").into(),
+                    format!("failed to reach upstream A2A agent: invalid upstream url: {cause}")
+                        .into(),
                 ));
             }
         };
@@ -504,7 +509,11 @@ impl HttpBridge {
             .map_err(connect_error)?;
         if !resp.status().is_success() {
             return Err(A2aError::Connect(
-                format!("agent card fetch returned HTTP {}", resp.status().as_u16()).into(),
+                format!(
+                    "failed to reach upstream A2A agent: agent card fetch returned HTTP {}",
+                    resp.status().as_u16()
+                )
+                .into(),
             ));
         }
         let bytes = read_capped(resp).await?;
@@ -532,7 +541,7 @@ impl A2aBridge for HttpBridge {
             let budget = deadline.saturating_duration_since(Instant::now());
             if budget.is_zero() {
                 tracing::debug!(
-                    agent_url = %self.upstream.url,
+                    agent_url = %redact_url_query(&self.upstream.url),
                     "A2A agent card fetch exhausted its deadline before trying every candidate"
                 );
                 break;
@@ -541,16 +550,19 @@ impl A2aBridge for HttpBridge {
                 Ok(card) => return Ok(card),
                 Err(err) => {
                     tracing::debug!(
-                        url = %url,
-                        error = %err,
+                        url = %aisix_gateway::redact_url(&url),
+                        error = %err.diagnostic_message(),
                         "A2A agent card candidate did not answer"
                     );
                     last_err = Some(err);
                 }
             }
         }
-        Err(last_err
-            .unwrap_or_else(|| A2aError::Connect("agent card fetch exceeded its timeout".into())))
+        Err(last_err.unwrap_or_else(|| {
+            A2aError::Connect(
+                "failed to reach upstream A2A agent: agent card fetch exceeded its timeout".into(),
+            )
+        }))
     }
 
     async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError> {
@@ -602,7 +614,11 @@ impl A2aBridge for HttpBridge {
             .send(),
         )
         .await
-        .map_err(|_| A2aError::Connect("timed out opening the upstream stream".into()))?
+        .map_err(|_| {
+            A2aError::Connect(
+                "failed to reach upstream A2A agent: timed out opening the upstream stream".into(),
+            )
+        })?
         .map_err(connect_error)?;
         let resp = aisix_gateway::tap_upstream_response(resp);
 
@@ -674,7 +690,7 @@ fn sse_events(resp: reqwest::Response) -> impl futures::Stream<Item = A2aEvent> 
                     Ok(None) => break,
                     Err(_) => {
                         yield Err(A2aError::Request(
-                            "upstream SSE event exceeded size cap".into(),
+                            "upstream A2A request failed: upstream SSE event exceeded size cap".into(),
                         ));
                         return;
                     }
@@ -702,16 +718,18 @@ fn sse_events(resp: reqwest::Response) -> impl futures::Stream<Item = A2aEvent> 
 
 /// Extract the JSON-RPC envelope from an SSE event's joined data fields.
 fn parse_sse_frame(frame: &[u8]) -> Result<Option<serde_json::Value>, A2aError> {
+    let invalid_utf8 = |_| {
+        A2aError::Request(
+            "upstream A2A request failed: upstream SSE event was not valid UTF-8".into(),
+        )
+    };
     // Strict: an event that is not valid UTF-8 fails the stream rather than
     // being read around.
-    std::str::from_utf8(frame)
-        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".into()))?;
+    std::str::from_utf8(frame).map_err(invalid_utf8)?;
     let Some(data) = aisix_gateway::sse::parse_frame(frame).data else {
         return Ok(None);
     };
-    let payload = std::str::from_utf8(&data)
-        .map_err(|_| A2aError::Request("upstream SSE event was not valid UTF-8".into()))?
-        .trim();
+    let payload = std::str::from_utf8(&data).map_err(invalid_utf8)?.trim();
     if payload.is_empty() {
         return Ok(None);
     }
@@ -928,8 +946,10 @@ mod tests {
         assert_eq!(back["skills"][0]["id"], "s1");
     }
 
-    /// Run `f` under a capturing subscriber; returns its result and what it logged.
-    async fn capture_logs<T>(f: impl std::future::Future<Output = T>) -> (T, String) {
+    #[test]
+    fn a_cleartext_warning_keeps_the_endpoint_with_query_credentials_masked() {
+        let mut upstream = agent("bearer");
+        upstream.url = "http://example.invalid/a2a?access_token=dummy-secret&revision=1".into();
         #[derive(Clone, Default)]
         struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
@@ -947,12 +967,57 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        // A callsite first hit where no subscriber was set has cached "disabled".
-        tracing::callsite::rebuild_interest_cache();
-        let out = f.await;
+        tracing::subscriber::with_default(subscriber, || warn_cleartext_credential(&upstream));
         let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        (out, logged)
+        assert!(
+            logged.contains("http://example.invalid/a2a?access_token=REDACTED&revision=1"),
+            "{logged}"
+        );
+        assert!(!logged.contains("dummy-secret"), "{logged}");
+    }
+
+    #[test]
+    fn a_transport_diagnostic_retains_the_redacted_endpoint_and_cause() {
+        let error = reqwest::Client::new()
+            .get("invalid-url")
+            .build()
+            .unwrap_err()
+            .with_url(
+                reqwest::Url::parse("https://example.invalid/agent?key=dummy-secret&revision=1")
+                    .unwrap(),
+            );
+        let error = connect_error(error);
+        let public = error.client_message();
+        assert_eq!(public, "upstream A2A request could not be built");
+        assert_eq!(error.to_string(), public);
+        let detail = error.diagnostic_message();
+        assert!(detail.starts_with(public.as_ref()), "{detail}");
+        assert!(
+            detail.contains("https://example.invalid/agent?key=REDACTED&revision=1"),
+            "{detail}"
+        );
+        assert!(detail.contains("relative URL without a base"), "{detail}");
+        assert!(!detail.contains("dummy-secret"), "{detail}");
+    }
+
+    #[test]
+    fn malformed_agent_data_keeps_the_decode_reason_without_the_value() {
+        let serde_error =
+            serde_json::from_str::<AgentCard>(r#"{"name":314159265358979}"#).unwrap_err();
+        assert!(serde_error.to_string().contains("314159265358979"));
+        let error = decode_error("malformed agent card", serde_error);
+        assert_eq!(
+            error.client_message(),
+            "upstream A2A request failed: malformed agent card"
+        );
+        let detail = error.diagnostic_message();
+        assert!(
+            detail.starts_with(
+                "upstream A2A request failed: malformed agent card: Data at line 1 column "
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("314159265358979"), "{detail}");
     }
 
     /// A loopback address nothing listens on, so a connect is refused at once.
@@ -961,17 +1026,27 @@ mod tests {
         format!("http://{}{path}", listener.local_addr().unwrap())
     }
 
-    /// The text of an `A2aError` is what the caller and the usage event are
-    /// given, so the transport cause reaches the log and nothing else.
     #[tokio::test]
-    async fn a_transport_failure_logs_its_cause_and_keeps_the_error_text() {
+    async fn a_transport_failure_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at(&refused_url("/a2a"));
-        let (result, logged) = capture_logs(bridge.send(&serde_json::json!({}))).await;
-        let err = result.expect_err("nothing listens");
-        assert!(logged.to_lowercase().contains("refused"), "{logged}");
-        let text = err.to_string();
-        assert!(text.contains("error sending request"), "{text}");
-        assert!(!text.to_lowercase().contains("refused"), "{text}");
+        let err = bridge
+            .send(&serde_json::json!({}))
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(
+            err.to_string(),
+            "failed to connect to upstream A2A agent: connection refused"
+        );
+        assert!(
+            err.diagnostic_message().contains("error sending request"),
+            "{err:?}"
+        );
+        assert!(
+            err.diagnostic_message()
+                .to_lowercase()
+                .contains("connection refused"),
+            "{err:?}"
+        );
     }
 
     /// Answers one request with a `200` whose body stops short of its length.
@@ -990,13 +1065,18 @@ mod tests {
         format!("http://{addr}{path}")
     }
 
-    /// As for a failed send: the read's cause stays out of the error's text.
     #[tokio::test]
-    async fn a_failed_body_read_logs_its_cause_and_keeps_the_error_text() {
+    async fn a_failed_body_read_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at(&cut_short_url("/a2a").await);
-        let (result, logged) = capture_logs(bridge.send(&serde_json::json!({}))).await;
-        let text = result.expect_err("the body is cut short").to_string();
-        assert!(logged.contains("end of file"), "{logged}");
-        assert!(!text.contains("end of file"), "{text}");
+        let err = bridge
+            .send(&serde_json::json!({}))
+            .await
+            .expect_err("the body is cut short");
+        assert!(
+            err.to_string()
+                .starts_with("failed to read upstream A2A response"),
+            "{err}"
+        );
+        assert!(err.diagnostic_message().contains("end of file"), "{err:?}");
     }
 }

@@ -503,6 +503,10 @@ pub(crate) fn note_tool_dispatch() {
     let _ = TOOL_CALL.try_with(|call| call.dispatched.store(true, Ordering::Relaxed));
 }
 
+pub(crate) fn note_tool_failure(failure: ToolCallFailure) {
+    let _ = TOOL_CALL.try_with(|call| call.failure.set(failure));
+}
+
 /// Aggregates N upstream MCP servers behind one downstream MCP server surface.
 /// Cheap to clone (the upstream set is shared); the Streamable HTTP transport
 /// clones it per session.
@@ -965,7 +969,7 @@ impl ServerHandler for McpGateway {
                     .split_once(TOOL_NAMESPACE_SEPARATOR)
                     .ok_or_else(|| {
                         let _ = self.tool_call.failure.set(ToolCallFailure::InvalidRequest(
-                            "MCP tool name is missing a 'server__tool' prefix",
+                            "MCP tool name is missing a 'server__tool' prefix".into(),
                         ));
                         ErrorData::invalid_params(
                             format!(
@@ -999,7 +1003,7 @@ impl ServerHandler for McpGateway {
             let _ = self
                 .tool_call
                 .failure
-                .set(ToolCallFailure::InvalidRequest("unknown MCP server"));
+                .set(ToolCallFailure::InvalidRequest("unknown MCP server".into()));
             ErrorData::invalid_params(format!("unknown MCP server '{server}'"), None)
         })?;
 
@@ -1278,6 +1282,41 @@ fn into_call_tool_result(result: crate::McpToolResult) -> Result<CallToolResult,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_openapi_path_error_is_a_local_invalid_request() {
+        let server = serde_json::from_value(serde_json::json!({
+            "name": "inventory",
+            "url": "https://example.invalid",
+            "type": "openapi",
+            "spec": {
+                "openapi": "3.0.0",
+                "paths": { "/items/{id}": { "get": {
+                    "operationId": "getItem",
+                    "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }],
+                } } },
+            },
+        }))
+        .unwrap();
+        let bridge = OpenApiBridge::new(Arc::new(ResourceEntry::new("inventory", server, 1)));
+        let telemetry = Arc::new(ToolCallTelemetry::default());
+        let result = TOOL_CALL
+            .scope(
+                telemetry.clone(),
+                bridge.call_tool("getitem", serde_json::json!({})),
+            )
+            .await
+            .expect("the validation failure is a tool result");
+        assert!(result.is_error);
+        let message = "missing required path parameter 'id'";
+        assert_eq!(result.content[0]["text"], message);
+        assert!(!telemetry.dispatched());
+        let failure = telemetry
+            .failure()
+            .expect("the validation failure is recorded");
+        assert_eq!(failure.error_class(), "invalid_request_error");
+        assert_eq!(failure.error_message(), message);
+    }
 
     /// The rmcp-typed list (initialize negotiation, `server/discover`) and
     /// the string list (the proxy's `MCP-Protocol-Version` header gate) are

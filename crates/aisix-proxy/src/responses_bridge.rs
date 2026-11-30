@@ -2860,7 +2860,11 @@ pub fn build_responses_bridge_stream(
                     // connection dropped before the usage frame or `[DONE]`:
                     // nothing the caller asked for is missing, so the
                     // response completes, on estimated usage if need be.
-                    if matches!(e, aisix_gateway::BridgeError::Transport(_))
+                    if matches!(
+                        e,
+                        aisix_gateway::BridgeError::Transport(_)
+                        | aisix_gateway::BridgeError::TransportWithDiagnostic { .. }
+                    )
                         && encoder.awaiting_usage()
                     {
                         break;

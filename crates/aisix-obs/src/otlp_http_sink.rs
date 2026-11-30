@@ -714,6 +714,13 @@ impl OtlpSink {
         self.service_name = service_name;
         self
     }
+
+    fn transport_error(&self, error: reqwest::Error) -> SinkError {
+        // Keep the cause ahead of the endpoint in the capped heartbeat excerpt.
+        let cause = aisix_gateway::error_with_causes(&error.without_url());
+        let endpoint = aisix_core::error_redaction::redact_url_query(&self.endpoint);
+        SinkError::Transient(format!("{cause} (POST {endpoint})"))
+    }
 }
 
 #[async_trait]
@@ -781,11 +788,7 @@ impl ObservabilitySink for OtlpSink {
             }
             // Connect / DNS / timeout — transient by nature. reqwest's
             // Display hides the cause in `source()` — chain it.
-            Err(e) => Err(SinkError::Transient(format!(
-                "POST {}: {}",
-                self.endpoint,
-                crate::sink::error_chain(&e)
-            ))),
+            Err(e) => Err(self.transport_error(e)),
         }
     }
 
@@ -798,20 +801,10 @@ impl ObservabilitySink for OtlpSink {
     }
 
     fn error_redactor(&self) -> ErrorRedactor {
-        self.headers
-            .values()
-            .fold(ErrorRedactor::default(), |r, value| {
-                // A receiver may quote only the credential of `<scheme> <credential>`.
-                let credential = value.trim().rsplit_once(' ').map_or("", |(_, c)| c).trim();
-                // Only an auth-shaped value splits; `team a` must not make
-                // every `a` in the error a secret.
-                let credential = if credential.len() >= 8 {
-                    credential
-                } else {
-                    ""
-                };
-                r.secret(value).secret(credential)
-            })
+        self.headers.values().fold(
+            ErrorRedactor::default().url_query(&self.endpoint),
+            |r, value| r.header_value(value),
+        )
     }
 }
 
@@ -3515,6 +3508,46 @@ mod tests {
                 "the header credential leaked into: {last}"
             );
         }
+    }
+
+    #[test]
+    fn otlp_delivery_diagnostics_keep_the_endpoint_and_mask_credentials() {
+        let path = format!("/v1/traces/{}", "x".repeat(650));
+        let endpoint = format!(
+            "https://opaque-user:opaque-pass@example.invalid{path}?x-api-key=dummy%2Bkey&tenant=a"
+        );
+        let sink = OtlpSink::new(
+            "e",
+            endpoint.clone(),
+            BTreeMap::from([("authorization".into(), "Bearer dummy-header-token".into())]),
+            otlp_test_client(),
+        );
+        let error = otlp_test_client()
+            .post("invalid-url")
+            .build()
+            .unwrap_err()
+            .with_url(reqwest::Url::parse(&endpoint).unwrap());
+        let error = sink.transport_error(error);
+        assert!(error.is_transient());
+        let detail = error.to_string();
+        let heartbeat_excerpt: String = detail.chars().take(256).collect();
+        assert!(
+            heartbeat_excerpt.contains("relative URL without a base"),
+            "{heartbeat_excerpt}"
+        );
+        assert_eq!(detail.matches("example.invalid").count(), 1, "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "POST https://opaque-user:opaque-pass@example.invalid{path}?x-api-key=REDACTED&tenant=a"
+            )),
+            "{detail}"
+        );
+        assert!(!detail.contains("dummy%2Bkey"), "{detail}");
+
+        let detail = sink
+            .error_redactor()
+            .redact("HTTP 403: rejected dummy+key and dummy-header-token");
+        assert_eq!(detail, "HTTP 403: rejected *** and ***");
     }
 
     #[test]

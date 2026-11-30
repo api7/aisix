@@ -553,7 +553,7 @@ where
             // the last events were returned.
             let (events, eof) = match stream.next().await {
                 Some(next) => {
-                    let chunk = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                    let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
                     (decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?, false)
                 }
                 None => (
@@ -564,7 +564,7 @@ where
             for event in events {
                 let SseEvent::Data(payload) = event else { continue };
                 let parsed: AnthropicStreamEvent = serde_json::from_str(&payload)
-                    .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                    .map_err(|e| BridgeError::upstream_json_decode("Anthropic SSE data", &e))?;
                 if let AnthropicStreamEvent::Error { error } = &parsed {
                     Err(crate::wire::stream_error_into_bridge_error(error))?;
                 }

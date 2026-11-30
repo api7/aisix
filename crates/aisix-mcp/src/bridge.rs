@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aisix_core::error_redaction::{redact_url_query, ErrorRedactor};
 use aisix_core::{McpAuthType, McpServer, McpTokenEndpointAuthMethod};
 use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt};
@@ -387,7 +388,7 @@ pub struct McpUpstream {
 impl std::fmt::Debug for McpUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpUpstream")
-            .field("url", &self.url)
+            .field("url", &redact_url_query(&self.url))
             .field("auth", &self.auth)
             .field("timeout", &self.timeout)
             .field("protocol", &self.protocol)
@@ -536,6 +537,7 @@ pub trait McpBridge: Send + Sync {
 pub struct RmcpBridge {
     running: RunningService<RoleClient, ClientConfig>,
     timeout: Duration,
+    redactor: ErrorRedactor,
 }
 
 /// Base transport configuration for one upstream connection.
@@ -557,6 +559,33 @@ fn transport_config(url: &str) -> StreamableHttpClientTransportConfig {
     config.max_json_response_size = MAX_UPSTREAM_MESSAGE_BYTES;
     config.max_sse_event_size = MAX_UPSTREAM_MESSAGE_BYTES;
     config
+}
+
+fn transport_error_redactor(
+    url: &str,
+    bearer_token: Option<&str>,
+    headers: &HashMap<HeaderName, HeaderValue>,
+) -> ErrorRedactor {
+    headers
+        .iter()
+        .filter_map(|(name, value)| Some((name, std::str::from_utf8(value.as_bytes()).ok()?)))
+        .fold(
+            ErrorRedactor::default()
+                .url_query(url)
+                .secret(bearer_token.unwrap_or_default()),
+            |redactor, (name, value)| {
+                if name == http::header::AUTHORIZATION {
+                    if let Some((_, token)) = value
+                        .trim_ascii()
+                        .split_once([' ', '\t'])
+                        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    {
+                        return redactor.secret(value).secret(token.trim_ascii());
+                    }
+                }
+                redactor.header_value(value)
+            },
+        )
 }
 
 /// Bounds the memory one upstream message can take against a hostile or
@@ -678,6 +707,7 @@ impl RmcpBridge {
         for (name, value) in forwarded {
             custom.insert(name.clone(), value.clone());
         }
+        let redactor = transport_error_redactor(&upstream.url, auth_header.as_deref(), &custom);
         let establish = async {
             // Through `with_client(shared_http_client(), ..)` so the
             // transport inherits the deployment's `upstream.*` connection
@@ -714,40 +744,7 @@ impl RmcpBridge {
                 .with_protocol_version(ProtocolVersion::V_2025_11_25)
                 .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(|e| {
-                    // Bound + sanitize: a bare-401 shape embeds the upstream's
-                    // response body in the error text, which lands in gateway
-                    // logs. An upstream that reflects request headers into its
-                    // error body (or emits control characters for log injection)
-                    // must not get either past this point verbatim.
-                    let causes = match &e {
-                        ClientInitializeError::TransportError { error, .. } => {
-                            transport_causes(error)
-                        }
-                        _ => String::new(),
-                    };
-                    // Bounded apart: rmcp's own text can fill the bound by itself.
-                    let detail = format!(
-                        "{}{}",
-                        sanitize_error_message(&e.to_string()),
-                        sanitize_error_message(&causes)
-                    );
-                    let error = match init_failure(&e) {
-                        Some(failure) => McpError::Upstream {
-                            failure,
-                            detail: format!("failed to connect to upstream MCP server: {detail}"),
-                        },
-                        None => McpError::Connect(detail),
-                    };
-                    // An upstream 401 is handed to `connect`, which decides
-                    // per auth type (drop a minted token, re-exchange, or
-                    // surface it to the caller).
-                    if init_error_is_unauthorized(&e) {
-                        ConnectFailure::Unauthorized(error)
-                    } else {
-                        ConnectFailure::Other(error)
-                    }
-                })
+                .map_err(|error| init_error(error, &redactor))
         };
         let running = tokio::time::timeout_at(deadline, establish)
             .await
@@ -772,6 +769,7 @@ impl RmcpBridge {
         Ok(Self {
             running,
             timeout: upstream.timeout,
+            redactor,
         })
     }
 }
@@ -842,21 +840,50 @@ fn init_error_is_unauthorized(error: &ClientInitializeError) -> bool {
     transport_error_is_unauthorized(error)
 }
 
-fn request_error(error: rmcp::ServiceError, operation: &str) -> McpError {
+fn init_error(error: ClientInitializeError, redactor: &ErrorRedactor) -> ConnectFailure {
+    let failure = init_failure(&error);
     let detail = match &error {
-        rmcp::ServiceError::TransportSend(transport)
-            if transport_error_is_unauthorized(transport) =>
-        {
-            return McpError::Unauthorized(error.to_string());
+        ClientInitializeError::TransportError { error, context } => {
+            format!("{context}: {}", transport_error_detail(error, redactor))
         }
-        // Bounded apart, as on connect.
-        rmcp::ServiceError::TransportSend(transport) => format!(
-            "{}{}",
-            sanitize_error_message(&error.to_string()),
-            sanitize_error_message(&transport_causes(transport))
-        ),
-        _ => error.to_string(),
+        ClientInitializeError::JsonRpcError(data) => match discover_rejection_status(data) {
+            Some(status) => format!("server/discover rejected with HTTP {status}"),
+            None => rpc_error_detail(data, redactor),
+        },
+        ClientInitializeError::ExpectedInitResponse(_)
+        | ClientInitializeError::ExpectedInitResult(_) => {
+            "unexpected response during upstream MCP session startup".to_string()
+        }
+        _ => log_detail(&error.to_string(), redactor),
     };
+    let unauthorized = init_error_is_unauthorized(&error);
+    let error = match failure {
+        Some(failure) => McpError::Upstream {
+            failure,
+            detail: format!("failed to connect to upstream MCP server: {detail}"),
+        },
+        None => McpError::Connect(detail),
+    };
+    if unauthorized {
+        ConnectFailure::Unauthorized(error)
+    } else {
+        ConnectFailure::Other(error)
+    }
+}
+
+fn request_error(error: rmcp::ServiceError, operation: &str, redactor: &ErrorRedactor) -> McpError {
+    let detail = match &error {
+        rmcp::ServiceError::TransportSend(transport) => {
+            let detail = transport_error_detail(transport, redactor);
+            if transport_error_is_unauthorized(transport) {
+                return McpError::Unauthorized(format!("{operation}: {detail}"));
+            }
+            detail
+        }
+        rmcp::ServiceError::McpError(data) => rpc_error_detail(data, redactor),
+        _ => log_detail(&error.to_string(), redactor),
+    };
+    let detail = format!("{operation}: {detail}");
     match service_failure(&error, operation) {
         Some(failure) => McpError::Upstream {
             failure,
@@ -864,6 +891,18 @@ fn request_error(error: rmcp::ServiceError, operation: &str) -> McpError {
         },
         None => McpError::Request(detail),
     }
+}
+
+fn log_detail(text: &str, redactor: &ErrorRedactor) -> String {
+    sanitize_error_message(&redactor.redact(text))
+}
+
+fn rpc_error_detail(data: &ErrorData, redactor: &ErrorRedactor) -> String {
+    format!(
+        "JSON-RPC error {}: {}",
+        data.code.0,
+        log_detail(&data.message, redactor)
+    )
 }
 
 fn service_failure(error: &rmcp::ServiceError, operation: &str) -> Option<ToolCallFailure> {
@@ -896,6 +935,11 @@ fn init_failure(error: &ClientInitializeError) -> Option<ToolCallFailure> {
         ClientInitializeError::ConnectionClosed(_) => Some(ToolCallFailure::Transport(
             "upstream MCP session startup failed: connection closed".to_string(),
         )),
+        ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
+            Some(ToolCallFailure::Undecodable(
+                "upstream MCP session startup found no compatible protocol version".to_string(),
+            ))
+        }
         ClientInitializeError::ExpectedInitResponse(_)
         | ClientInitializeError::ExpectedInitResult(_)
         | ClientInitializeError::ConflictInitResponseId(_, _) => {
@@ -992,23 +1036,53 @@ fn http_status_of(message: &str) -> Option<u16> {
     rest.get(..3)?.parse().ok()
 }
 
-/// `": <causes>"` when the transport failed inside its HTTP client, otherwise
-/// empty. rmcp's `StreamableHttpError` and the SSE decoder under it show the
-/// client error's own `Display` and hide it from `source()`, so each is opened
-/// by hand.
-fn transport_causes(error: &rmcp::transport::DynamicTransportError) -> String {
+fn transport_error_detail(
+    error: &rmcp::transport::DynamicTransportError,
+    redactor: &ErrorRedactor,
+) -> String {
     use std::error::Error as _;
-    let cause = match error
+    let transport = error
         .error
-        .downcast_ref::<StreamableHttpError<rmcp_reqwest::Error>>()
-    {
-        Some(StreamableHttpError::Client(client)) => client.source(),
-        Some(StreamableHttpError::Sse(SseError::Body(body))) => body.source(),
-        _ => None,
+        .downcast_ref::<StreamableHttpError<rmcp_reqwest::Error>>();
+    let (client, cause) = match transport {
+        // These variants can contain the upstream's raw response preview.
+        Some(StreamableHttpError::UnexpectedServerResponse(message)) => {
+            return http_status_of(message).map_or_else(
+                || "upstream returned an undecodable response".to_string(),
+                |status| format!("upstream returned HTTP {status}"),
+            );
+        }
+        Some(StreamableHttpError::AuthRequired(_)) => {
+            return "HTTP 401: authentication required".into()
+        }
+        Some(StreamableHttpError::InsufficientScope(_)) => {
+            return "HTTP 403: insufficient scope".into()
+        }
+        Some(StreamableHttpError::Client(client)) => (Some(client), client.source()),
+        Some(StreamableHttpError::Sse(SseError::Body(body))) => {
+            (body.downcast_ref::<rmcp_reqwest::Error>(), body.source())
+        }
+        Some(StreamableHttpError::Deserialize(_)) => {
+            return "upstream returned malformed JSON".into()
+        }
+        _ => (None, None),
     };
-    cause
-        .map(|cause| format!(": {}", aisix_gateway::error_with_causes(cause)))
-        .unwrap_or_default()
+    // The rmcp wrapper hides the reqwest source chain. Keep its cause even
+    // if a long URL fills the bound on the top-level detail.
+    let url = client.and_then(|client| client.url());
+    let log = |text: String| match url {
+        Some(url) => log_detail(
+            &text.replace(url.as_str(), &aisix_gateway::redact_url(url)),
+            redactor,
+        ),
+        None => log_detail(&text, redactor),
+    };
+    let mut detail = log(error.to_string());
+    if let Some(cause) = cause {
+        detail.push_str(": ");
+        detail.push_str(&log(aisix_gateway::error_with_causes(cause)));
+    }
+    detail
 }
 
 fn transport_error_is_unauthorized(error: &rmcp::transport::DynamicTransportError) -> bool {
@@ -1032,7 +1106,7 @@ impl McpBridge for RmcpBridge {
         let result = tokio::time::timeout(self.timeout, self.running.list_tools(None))
             .await
             .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))?
-            .map_err(|error| request_error(error, "tools/list"))?;
+            .map_err(|error| request_error(error, "tools/list", &self.redactor))?;
         Ok(result.tools.into_iter().map(into_mcp_tool).collect())
     }
 
@@ -1068,7 +1142,7 @@ impl McpBridge for RmcpBridge {
             failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
             detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
         })?
-        .map_err(|error| request_error(error, "tools/call"))?;
+        .map_err(|error| request_error(error, "tools/call", &self.redactor))?;
         let result = match response {
             CallToolResponse::Complete(result) => result,
             CallToolResponse::InputRequired(_) => {
@@ -1191,7 +1265,7 @@ pub(crate) fn warn_cleartext_credential(server: &McpServer) {
         if warned.insert((server.name.clone(), what, url.clone())) {
             tracing::warn!(
                 server = %server.name,
-                url = %url,
+                url = %redact_url_query(&url),
                 "{what} is sent over cleartext http; anyone on the network path can read \
                  it — serve this upstream over https"
             );
@@ -1624,9 +1698,144 @@ mod tests {
                 std::any::TypeId::of::<()>(),
                 Box::new(failure),
             );
-            let text = request_error(rmcp::ServiceError::TransportSend(transport), "tools/call")
-                .to_string();
+            let text = request_error(
+                rmcp::ServiceError::TransportSend(transport),
+                "tools/call",
+                &ErrorRedactor::default(),
+            )
+            .to_string();
             assert!(text.to_lowercase().contains("refused"), "{text}");
         }
+    }
+
+    #[test]
+    fn bare_auth_rejections_keep_the_operation_and_status_without_the_body() {
+        for status in [401, 403] {
+            let rejected = || {
+                rmcp::transport::DynamicTransportError::from_parts(
+                    "test",
+                    std::any::TypeId::of::<()>(),
+                    Box::new(
+                        StreamableHttpError::<rmcp_reqwest::Error>::UnexpectedServerResponse(
+                            format!("HTTP {status}: raw-response-marker").into(),
+                        ),
+                    ),
+                )
+            };
+            let redactor = ErrorRedactor::default();
+            let connect = init_error(
+                ClientInitializeError::TransportError {
+                    error: rejected(),
+                    context: "sending initialize".into(),
+                },
+                &redactor,
+            );
+            assert_eq!(
+                matches!(connect, ConnectFailure::Unauthorized(_)),
+                status == 401
+            );
+            let connect = connect.into_error();
+            let request = request_error(
+                rmcp::ServiceError::TransportSend(rejected()),
+                "tools/call",
+                &redactor,
+            );
+            for (error, operation) in [(connect, "initialize"), (request, "tools/call")] {
+                assert_eq!(
+                    error.tool_call_failure(),
+                    Some(ToolCallFailure::UpstreamStatus(status))
+                );
+                let detail = error.to_string();
+                assert!(
+                    detail.contains(operation) && detail.contains(&format!("HTTP {status}")),
+                    "{detail}"
+                );
+                assert!(!detail.contains("raw-response-marker"), "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_error_logs_mask_known_credentials_and_keep_the_rpc_error() {
+        let headers = HashMap::from([
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer dummy-header-credential"),
+            ),
+            (
+                HeaderName::from_static(API_KEY_HEADER),
+                HeaderValue::from_str("dummy-凭据").unwrap(),
+            ),
+        ]);
+        let redactor = transport_error_redactor(
+            "https://example.invalid/mcp?access_token=dummy%2Bquery",
+            None,
+            &headers,
+        );
+        let data = ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            "configuration rejected dummy-header-credential, dummy-凭据, or dummy+query",
+            None,
+        );
+        let error = request_error(rmcp::ServiceError::McpError(data), "tools/call", &redactor);
+        assert_eq!(
+            error.tool_call_failure(),
+            Some(ToolCallFailure::JsonRpc(-32603))
+        );
+        assert_eq!(
+            error.to_string(),
+            "upstream MCP request failed: tools/call: JSON-RPC error -32603: configuration rejected ***, ***, or ***",
+        );
+    }
+
+    #[test]
+    fn deferred_error_logs_mask_a_short_bearer_token() {
+        let headers = HashMap::from([
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("bEaReR  z0"),
+            ),
+            (
+                HeaderName::from_static("x-fixture-team"),
+                HeaderValue::from_static("team q7"),
+            ),
+        ]);
+        let redactor = transport_error_redactor("https://example.invalid/mcp", None, &headers);
+        let data = ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            "credential z0 rejected for route q7",
+            None,
+        );
+        let error = request_error(rmcp::ServiceError::McpError(data), "tools/call", &redactor);
+        assert_eq!(
+            error.to_string(),
+            "upstream MCP request failed: tools/call: JSON-RPC error -32603: credential *** rejected for route q7",
+        );
+    }
+
+    #[test]
+    fn a_negotiation_mismatch_has_a_typed_usage_failure() {
+        let failure = init_error(
+            ClientInitializeError::NoCompatibleProtocolVersion {
+                client_supported: vec![ProtocolVersion::V_2026_07_28],
+                server_supported: vec![ProtocolVersion::V_2025_11_25],
+            },
+            &ErrorRedactor::default(),
+        )
+        .into_error();
+        let usage = failure
+            .tool_call_failure()
+            .expect("negotiation failure is recorded");
+        assert_eq!(usage.error_class(), "upstream_decode");
+        assert_eq!(
+            usage.error_message(),
+            "upstream MCP session startup found no compatible protocol version"
+        );
+        assert!(
+            failure
+                .to_string()
+                .contains("client: [ProtocolVersion(\"2026-07-28\")]"),
+            "{failure}"
+        );
     }
 }

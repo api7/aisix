@@ -458,8 +458,7 @@ async fn send_upstream(
     };
     let resp = sent
         .map_err(|e| {
-            let err =
-                aisix_gateway::BridgeError::Transport(aisix_gateway::transport_error_message(&e));
+            let err = aisix_gateway::BridgeError::http_transport(&e);
             note_deployment(err.http_status());
             crate::cooldown::note_failure(
                 &state.runtime_status,

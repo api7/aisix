@@ -21,6 +21,7 @@
 //! - Standard SA JSON shape: emitted verbatim by
 //!   `gcloud iam service-accounts keys create`.
 
+use aisix_gateway::bridge::TokenIssuer;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
@@ -76,10 +77,9 @@ impl ServiceAccountKey {
     /// the first mint will catch a malformed key with a clear message.
     pub fn validate(&self) -> Result<(), BridgeError> {
         if self.typ != "service_account" {
-            return Err(BridgeError::InvalidUpstreamCredentials(format!(
-                "vertex service_account_json.type = {:?}, want \"service_account\"",
-                self.typ
-            )));
+            return Err(BridgeError::InvalidUpstreamCredentials(
+                "vertex service_account_json.type must be \"service_account\"".into(),
+            ));
         }
         if !self.private_key.starts_with("-----BEGIN") {
             return Err(BridgeError::InvalidUpstreamCredentials(
@@ -204,6 +204,8 @@ impl TokenMinter {
     /// Mint a fresh token by signing the JWT and POSTing to the
     /// token endpoint. Returns `(access_token, expires_in_seconds)`.
     async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
+        const ISSUER: TokenIssuer = TokenIssuer::Vertex;
+        const PHASE: &str = ISSUER.mint_phase();
         sa.validate()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -239,49 +241,12 @@ impl TokenMinter {
             ])
             .send()
             .await
-            .map_err(|e| {
-                // This text reaches the usage event, so the cause goes to the log alone.
-                tracing::warn!(
-                    error = %aisix_gateway::transport_error_message(&e),
-                    "vertex token mint request failed",
-                );
-                BridgeError::Transport(format!("vertex token mint POST {endpoint}: {e}"))
-            })?;
+            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            // Read Retry-After BEFORE consuming the body via .text() so a
-            // 429/503 from GCP flows the upstream backoff hint into the
-            // cooldown layer.
-            let retry_after = aisix_gateway::parse_retry_after(resp.headers());
-            // Cap body to 500 chars to keep error messages bounded.
-            // GCP returns OAuth-shape errors `{error, error_description}`
-            // — text is operator-actionable (invalid_grant etc.) and
-            // does not echo the SA's private key.
-            let body =
-                aisix_gateway::read_body_capped(resp, aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES)
-                    .await;
-            let text = String::from_utf8_lossy(body.whole()).into_owned();
-            let read_error = body.read_error;
-            let truncated: String = text.chars().take(500).collect();
-            let msg = format!("vertex token mint upstream returned HTTP {status}: {truncated}");
-            // Audit MEDIUM (PR #387): classify 5xx as a transient
-            // upstream failure (502 with cooldown semantics) rather
-            // than `Config` (500, operator must fix). A flapping GCP
-            // token endpoint should not look operator-actionable to
-            // the customer. 4xx (invalid_grant / bad SA / clock skew)
-            // IS operator-actionable, so it stays Config.
-            return Err(if status.is_server_error() {
-                BridgeError::upstream_status_with_retry_after(status.as_u16(), msg, retry_after)
-                    .with_body_read_error(read_error)
-            } else {
-                BridgeError::Config(msg)
-            });
+        if !resp.status().is_success() {
+            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
-        let parsed: TokenResponse = resp.json().await.map_err(|e| {
-            aisix_gateway::log_body_read_causes(&e);
-            BridgeError::TokenExchangeDecode(format!("vertex token mint response: {e}"))
-        })?;
+        let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
         Ok((parsed.access_token, parsed.expires_in))
     }
 
@@ -449,18 +414,18 @@ mod tests {
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(server.uri());
         let err = minter.get_token(&sa).await.err().unwrap();
         match err {
-            BridgeError::UpstreamStatus {
+            BridgeError::TokenExchangeStatus {
                 status,
-                message,
+                diagnostic,
                 retry_after,
                 ..
             } => {
                 assert_eq!(status, 503);
-                assert!(message.contains("HTTP 503"));
-                assert!(message.contains("upstream OAuth backend transient failure"));
+                assert!(diagnostic.contains("HTTP 503"));
+                assert!(!diagnostic.contains("upstream OAuth backend transient failure"));
                 assert_eq!(retry_after, Some(std::time::Duration::from_secs(30)));
             }
-            other => panic!("expected UpstreamStatus error, got {other:?}"),
+            other => panic!("expected token exchange status error, got {other:?}"),
         }
     }
 
@@ -472,7 +437,7 @@ mod tests {
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(400).set_body_string(
-                r#"{"error":"invalid_grant","error_description":"JWT iat/exp out of range"}"#,
+                r#"{"error":"invalid_grant","error_description":"Invalid JWT: Token must be a short-lived token (60 minutes) and in a reasonable timeframe."}"#,
             ))
             .mount(&server)
             .await;
@@ -480,11 +445,14 @@ mod tests {
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(server.uri());
         let err = minter.get_token(&sa).await.err().unwrap();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::TokenExchangeStatus {
+                diagnostic: msg, ..
+            } => {
                 assert!(msg.contains("HTTP 400"));
                 assert!(msg.contains("invalid_grant"));
+                assert!(msg.contains("JWT iat/exp out of range"));
             }
-            other => panic!("expected Config error, got {other:?}"),
+            other => panic!("expected token exchange status, got {other:?}"),
         }
     }
 
@@ -535,9 +503,11 @@ mod tests {
         assert_eq!(err.http_status(), 401);
         match err {
             BridgeError::InvalidUpstreamCredentials(msg) => {
-                assert!(msg.contains("type"));
-                assert!(msg.contains("external_account"));
-                assert!(msg.contains("service_account"));
+                assert_eq!(
+                    msg,
+                    "vertex service_account_json.type must be \"service_account\""
+                );
+                assert!(!msg.contains("external_account"));
             }
             other => panic!("expected InvalidUpstreamCredentials error, got {other:?}"),
         }
@@ -583,7 +553,7 @@ mod tests {
         format!("http://{}{path}", listener.local_addr().unwrap())
     }
 
-    /// The `Transport` text reaches the usage event; the cause goes to the log.
+    /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
         let (private_pem, _) = test_key_pair();
@@ -596,6 +566,6 @@ mod tests {
         };
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
         assert!(text.starts_with("vertex token mint POST"), "{text}");
-        assert!(!text.to_lowercase().contains("refused"), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
     }
 }

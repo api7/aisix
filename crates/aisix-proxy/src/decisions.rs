@@ -589,7 +589,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::BridgeError::UpstreamDecode(msg),
+                                aisix_gateway::BridgeError::UpstreamDecodeWithPublicMessage(msg),
                             ))
                         })?)
                     }

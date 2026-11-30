@@ -167,6 +167,7 @@ type UpstreamDial = Result<
 struct DialFailure {
     error: tokio_tungstenite::tungstenite::Error,
     stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    endpoint: String,
 }
 
 /// The dial's stream, handed back when the handshake drops it. tungstenite keeps
@@ -252,17 +253,24 @@ async fn connect_failure(
     client_gone: impl std::future::Future<Output = ()>,
 ) -> (BridgeError, Option<RefusedResponse>) {
     use tokio_tungstenite::tungstenite::Error;
+    let describe = |cause: &str| {
+        aisix_gateway::bridge::upstream_endpoint_diagnostic(
+            "upstream websocket handshake failed",
+            &failure.endpoint,
+            Some(cause),
+        )
+    };
     let response = match failure.error {
         Error::Http(response) => response,
         Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             let error = BridgeError::Timeout {
                 elapsed_ms: elapsed.as_millis() as u64,
-                cause: aisix_gateway::error_with_causes(&e),
+                cause: describe(&aisix_gateway::error_with_causes(&e)),
             };
             return (error, None);
         }
         other => {
-            let error = BridgeError::Transport(aisix_gateway::error_with_causes(&other));
+            let error = BridgeError::Transport(describe(&aisix_gateway::error_with_causes(&other)));
             return (error, None);
         }
     };
@@ -479,6 +487,7 @@ async fn connect_upstream_within(
     budget: Option<Duration>,
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> UpstreamDial {
+    let endpoint = request.uri().to_string();
     let (back, mut handed_back) = tokio::sync::oneshot::channel();
     let dial = async {
         let uri = request.uri();
@@ -523,6 +532,7 @@ async fn connect_upstream_within(
     outcome.map_err(|error| DialFailure {
         error,
         stream: handed_back.try_recv().ok(),
+        endpoint,
     })
 }
 
@@ -764,8 +774,8 @@ async fn prepare(
                 to_ws_scheme(&url)?,
                 urlencode(&upstream_model)
             );
-            let mut req = url.into_client_request().map_err(|e| {
-                ProxyError::InvalidRequest(format!("invalid upstream realtime URL: {e}"))
+            let mut req = url.as_str().into_client_request().map_err(|e| {
+                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
             })?;
             req.headers_mut().insert(
                 "authorization",
@@ -807,8 +817,8 @@ async fn prepare(
                     urlencode(&upstream_model)
                 ),
             };
-            let mut req = url.into_client_request().map_err(|e| {
-                ProxyError::InvalidRequest(format!("invalid upstream realtime URL: {e}"))
+            let mut req = url.as_str().into_client_request().map_err(|e| {
+                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
             })?;
             // A resource key goes out as `api-key`; an Entra ID
             // client-credentials secret is exchanged for a bearer token.
@@ -907,10 +917,20 @@ fn to_ws_scheme(url: &str) -> Result<String, ProxyError> {
     } else if url.starts_with("ws://") || url.starts_with("wss://") {
         Ok(url.to_string())
     } else {
-        Err(ProxyError::InvalidRequest(format!(
-            "api_base {url:?} has no http(s) scheme"
-        )))
+        Err(realtime_url_error(
+            "api_base must use an HTTP or WebSocket scheme",
+            url,
+            None,
+        ))
     }
+}
+
+fn realtime_url_error(message: &str, url: &str, cause: Option<&str>) -> ProxyError {
+    BridgeError::InvalidRequestWithDiagnostic {
+        message: message.to_owned(),
+        diagnostic: aisix_gateway::bridge::upstream_endpoint_diagnostic(message, url, cause),
+    }
+    .into()
 }
 
 fn urlencode(s: &str) -> String {
@@ -1113,6 +1133,7 @@ async fn run_session(
     // Measured here because the session runs detached from the request's
     // attribution scope that measures every other family.
     let dial_started = Instant::now();
+    let upstream_endpoint = upstream_request.uri().to_string();
     let mut upstream_response_headers = std::collections::BTreeMap::new();
     // Stream idle deadline, resolved model → `upstream.stream_timeout_ms`
     // / `timeout_ms`. Realtime sessions are long-lived by design, so the
@@ -1135,7 +1156,6 @@ async fn run_session(
             (ws, upgrade_request_id)
         }
         Err(failure) => {
-            tracing::warn!(error = %failure.error, model = %requested_model, "realtime upstream connect failed");
             let client_gone = async {
                 while let Some(Ok(message)) = client_rx.next().await {
                     if matches!(message, AxMessage::Close(_)) {
@@ -1470,8 +1490,12 @@ async fn run_session(
                         Some(Ok(TgMessage::Close(None))) => UpstreamEnd::NoStatus,
                         Some(Ok(_)) => continue, // ping/pong/raw frames
                         Some(Err(err)) => {
-                            tracing::debug!(error = %err, "realtime upstream stream error");
-                            transport_error = aisix_gateway::error_with_causes(err);
+                            transport_error = aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                                "upstream websocket read failed",
+                                &upstream_endpoint,
+                                Some(&aisix_gateway::error_with_causes(err)),
+                            );
+                            tracing::debug!(error = %transport_error, "realtime upstream stream error");
                             UpstreamEnd::Failed(&transport_error)
                         }
                         None => UpstreamEnd::Dropped,
@@ -1490,10 +1514,13 @@ async fn run_session(
         if let Err(err) = up_tx.send(outbound).await {
             if !opening.refused() {
                 close_status = 502;
-                session_error = Some(upstream_transport_error(format!(
-                    "upstream websocket write failed: {}",
-                    aisix_gateway::error_with_causes(&err)
-                )));
+                session_error = Some(upstream_transport_error(
+                    aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                        "upstream websocket write failed",
+                        &upstream_endpoint,
+                        Some(&aisix_gateway::error_with_causes(&err)),
+                    ),
+                ));
             }
             break;
         }
@@ -1918,10 +1945,10 @@ where
             "",
             Some(upstream_close_message(None, /* include_reason */ true)),
         ),
-        UpstreamEnd::Failed(error) => (
+        UpstreamEnd::Failed(_) => (
             1011,
             "upstream error",
-            Some(format!("upstream websocket connection failed: {error}")),
+            Some("upstream websocket communication failed".to_owned()),
         ),
         UpstreamEnd::Dropped => (1011, "", Some(UPSTREAM_CONNECTION_ENDED.to_owned())),
     };
@@ -2079,6 +2106,31 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn realtime_generated_failure_keeps_diagnosis_out_of_websocket_events() {
+        let (mut tx, mut rx) = futures::channel::mpsc::unbounded();
+        let diagnostic = "diagnostic marker";
+        let (error, frame) =
+            close_client_after_upstream(&mut tx, UpstreamEnd::Failed(diagnostic), false)
+                .await
+                .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame.unwrap()).unwrap();
+        assert_eq!(
+            frame["error"]["message"],
+            "upstream websocket communication failed"
+        );
+        assert!(matches!(rx.next().await, Some(AxMessage::Text(_))));
+        let Some(AxMessage::Close(Some(close))) = rx.next().await else {
+            panic!("expected close after the generated error");
+        };
+        assert_eq!(close.code, 1011);
+        assert_eq!(close.reason, "upstream error");
+        assert_eq!(
+            crate::attempt::gateway_error_message(&error),
+            format!("transport error: {diagnostic}")
+        );
+    }
+
     /// tungstenite gives a refused upgrade only the bytes that came with its
     /// head, undecoded. Only a body they demonstrably complete is quoted.
     #[tokio::test]
@@ -2101,6 +2153,7 @@ mod tests {
                     response.body(body.map(<[u8]>::to_vec)).unwrap(),
                 ),
                 stream: None,
+                endpoint: String::new(),
             };
             super::connect_failure(failure, Duration::ZERO, None, "req", std::future::pending())
                 .await

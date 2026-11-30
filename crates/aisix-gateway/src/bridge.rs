@@ -398,12 +398,23 @@ pub enum BridgeError {
     /// — and billed — the call.
     #[error("upstream returned an unparseable body: {0}")]
     UpstreamDecode(String),
+    /// A decode failure whose wording is generated from known-safe fields.
+    #[error("upstream returned an unparseable body: {0}")]
+    UpstreamDecodeWithPublicMessage(String),
     /// A 2xx from a credential token exchange (Azure AAD, Vertex service
     /// account) the gateway could not read. Nothing was served or billed,
     /// so unlike [`UpstreamDecode`](Self::UpstreamDecode) it is retried and
     /// counts toward cooldown like a transport fault.
     #[error("upstream returned an unparseable body: {0}")]
     TokenExchangeDecode(String),
+    /// An OAuth issuer's answer while resolving an upstream credential.
+    /// Preserve the status for retry decisions and diagnostics.
+    #[error("{diagnostic}")]
+    TokenExchangeStatus {
+        status: u16,
+        retry_after: Option<Duration>,
+        diagnostic: String,
+    },
     /// A provider-reported error carried *inside* a 2xx streaming
     /// response body — an OpenAI-family `data: {"error":{...}}` frame,
     /// an Anthropic `event: error` frame, a Gemini in-stream error
@@ -452,6 +463,8 @@ pub enum BridgeError {
     /// (serialization, our generated request_id) which stays 500.
     #[error("invalid upstream configuration: {0}")]
     InvalidUpstreamConfig(String),
+    #[error("invalid upstream configuration: {diagnostic}")]
+    InvalidUpstreamEndpoint { message: String, diagnostic: String },
     /// The caller's request asks for something this provider's bridge
     /// cannot translate (a request field, tool type, or history shape).
     /// Same 400 `invalid_request_error` and non-retryable handling as
@@ -462,6 +475,9 @@ pub enum BridgeError {
     /// refusal of the caller's request records, not `invalid_config`.
     #[error("{0}")]
     InvalidRequest(String),
+    /// A request failed before model dispatch with separate diagnostic detail.
+    #[error("{diagnostic}")]
+    InvalidRequestWithDiagnostic { message: String, diagnostic: String },
     /// The request outgrew `proxy.request_body_limit_bytes` once the media
     /// the gateway downloaded for it is counted with its inbound body.
     /// The same 413 an over-limit inbound body gets; never retried, and
@@ -488,6 +504,11 @@ pub enum BridgeError {
     InvalidUpstreamCredentials(String),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("transport error: {diagnostic}")]
+    TransportWithDiagnostic {
+        message: &'static str,
+        diagnostic: String,
+    },
     #[error("upstream cancelled the response mid-stream")]
     StreamAborted,
 }
@@ -548,8 +569,65 @@ impl BridgeError {
         crate::response_tap::warn_error_body_unread(status, &reason);
         Self::UpstreamBodyUnread {
             status: Some(status),
-            decode_error: err.to_string(),
+            decode_error: "error decoding response body".into(),
             reason,
+        }
+    }
+
+    /// A JSON decode failure on an upstream response. Serde's error text
+    /// can quote a value from the response, including generated content.
+    pub fn upstream_json_decode(phase: &str, error: &serde_json::Error) -> Self {
+        use serde_json::error::Category;
+
+        let reason = match error.classify() {
+            Category::Io => "could not read JSON",
+            Category::Syntax => "invalid JSON syntax",
+            Category::Data => "JSON data does not match the expected shape",
+            Category::Eof => "incomplete JSON",
+        };
+        let line = error.line();
+        let column = error.column();
+        Self::UpstreamDecode(if line == 0 {
+            format!("{phase}: {reason}")
+        } else {
+            format!("{phase}: {reason} at line {line} column {column}")
+        })
+    }
+
+    pub fn http_transport(error: &reqwest::Error) -> Self {
+        let diagnostic = crate::transport_error_message(error);
+        match crate::upstream_http::transport_diagnostic(error) {
+            Some(message) => Self::TransportWithDiagnostic {
+                message,
+                diagnostic,
+            },
+            None => Self::Transport(diagnostic),
+        }
+    }
+
+    /// A gateway-generated error message for the caller.
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::Timeout { elapsed_ms, .. } => {
+                format!("upstream request timed out after {elapsed_ms}ms")
+            }
+            Self::Transport(_) => "upstream communication failed".into(),
+            Self::TransportWithDiagnostic { message, .. } => {
+                format!("upstream communication failed: {message}")
+            }
+            Self::UpstreamDecode(_) | Self::UpstreamBodyUnread { .. } => {
+                "upstream returned an unparseable body".into()
+            }
+            Self::TokenExchangeDecode(_) | Self::TokenExchangeStatus { .. } => {
+                "upstream authentication failed".into()
+            }
+            Self::UpstreamStatus { message, .. }
+            | Self::UpstreamInBand { message, .. }
+            | Self::InvalidRequestWithDiagnostic { message, .. } => message.clone(),
+            Self::InvalidUpstreamEndpoint { message, .. } => {
+                format!("invalid upstream configuration: {message}")
+            }
+            other => other.to_string(),
         }
     }
 
@@ -560,15 +638,181 @@ impl BridgeError {
             Self::UpstreamStatus {
                 status, message, ..
             } => format!("upstream returned HTTP {status}: {message}"),
-            Self::UpstreamBodyUnread { decode_error, .. } => {
-                format!("upstream returned an unparseable body: {decode_error}")
-            }
             Self::UpstreamInBand { message, .. } => {
                 format!("upstream reported an in-band stream error: {message}")
             }
-            other => other.to_string(),
+            other => other.public_message(),
         }
     }
+
+    /// An upstream status used for failover, cooldown and health checks.
+    pub fn upstream_status_and_retry_after(&self) -> Option<(u16, Option<Duration>)> {
+        match self {
+            Self::UpstreamStatus {
+                status,
+                retry_after,
+                ..
+            }
+            | Self::TokenExchangeStatus {
+                status: status @ 500..=599,
+                retry_after,
+                ..
+            } => Some((*status, *retry_after)),
+            _ => None,
+        }
+    }
+
+    pub fn invalid_upstream_endpoint(message: &str, endpoint: &str, cause: Option<&str>) -> Self {
+        Self::InvalidUpstreamEndpoint {
+            message: message.to_owned(),
+            diagnostic: upstream_endpoint_diagnostic(message, endpoint, cause),
+        }
+    }
+
+    pub fn token_exchange_transport(phase: &str, error: &reqwest::Error) -> Self {
+        let cause = crate::transport_error_message(error);
+        tracing::warn!(phase, error = %cause, "upstream token exchange request failed");
+        Self::Transport(format!("{phase} POST: {cause}"))
+    }
+
+    pub async fn decode_token_exchange<T: serde::de::DeserializeOwned>(
+        phase: &str,
+        response: reqwest::Response,
+    ) -> Result<T, Self> {
+        let status = response.status().as_u16();
+        let endpoint = crate::redact_url(response.url());
+        response.json().await.map_err(|err| {
+            crate::log_body_read_causes(&err);
+            // A JSON decoding error can quote the provider's access token.
+            let reason = if err.is_timeout() {
+                "timed out while receiving the response body"
+            } else {
+                crate::upstream_http::transport_diagnostic(&err)
+                    .unwrap_or("could not decode the access token response")
+            };
+            Self::TokenExchangeDecode(format!(
+                "{phase} at {endpoint} returned HTTP {status}: {reason}"
+            ))
+        })
+    }
+
+    /// A token exchange fails before the model is called. Keep known OAuth
+    /// codes and a redacted endpoint without retaining the issuer's free text.
+    pub async fn token_exchange_rejected(issuer: TokenIssuer, response: reqwest::Response) -> Self {
+        let status = response.status().as_u16();
+        let endpoint = crate::redact_url(response.url());
+        let retry_after = parse_retry_after(response.headers());
+        let body = read_body_capped(response, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+        Self::token_exchange_status(issuer, &endpoint, status, retry_after, &body)
+    }
+
+    fn token_exchange_status(
+        issuer: TokenIssuer,
+        endpoint: &str,
+        status: u16,
+        retry_after: Option<Duration>,
+        body: &UpstreamErrorBody,
+    ) -> Self {
+        let phase = issuer.mint_phase();
+        let mut diagnostic = format!("{phase} at {endpoint} returned HTTP {status}");
+        if let Some(reason) = &body.read_error {
+            diagnostic.push_str(&format!(": failed to read response body: {reason}"));
+        } else if let Ok(body) = serde_json::from_slice::<serde_json::Value>(body.whole()) {
+            if let Some(code) =
+                oauth_error_code(body.get("error").and_then(serde_json::Value::as_str))
+            {
+                diagnostic.push_str(&format!(": {code}"));
+            }
+            if let Some(detail) = issuer.diagnostic(&body) {
+                diagnostic.push_str(&format!(" ({detail})"));
+            }
+        }
+        Self::TokenExchangeStatus {
+            status,
+            retry_after,
+            diagnostic,
+        }
+    }
+}
+
+/// The issuer of a provider credential.
+#[derive(Clone, Copy)]
+pub enum TokenIssuer {
+    AzureAad,
+    Vertex,
+}
+
+impl TokenIssuer {
+    pub const fn mint_phase(self) -> &'static str {
+        match self {
+            Self::AzureAad => "azure aad token mint",
+            Self::Vertex => "vertex token mint",
+        }
+    }
+
+    fn diagnostic(self, body: &serde_json::Value) -> Option<String> {
+        let description = body
+            .get("error_description")
+            .and_then(serde_json::Value::as_str);
+        match self {
+            Self::AzureAad => {
+                let code = body
+                    .get("error_codes")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|codes| {
+                        codes
+                            .iter()
+                            .filter_map(serde_json::Value::as_u64)
+                            .find(|code| (10_000..=9_999_999).contains(code))
+                    })
+                    .or_else(|| {
+                        let rest = description?.strip_prefix("AADSTS")?;
+                        let digits = rest.split([':', ' ']).next()?;
+                        if (5..=7).contains(&digits.len())
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            digits.parse::<u64>().ok()
+                        } else {
+                            None
+                        }
+                    })?;
+                Some(format!("AADSTS{code}"))
+            }
+            Self::Vertex => (body.get("error").and_then(serde_json::Value::as_str)
+                == Some("invalid_grant")
+                && description?.starts_with("Invalid JWT: Token must be a short-lived token"))
+            .then(|| "JWT iat/exp out of range".into()),
+        }
+    }
+}
+
+pub fn upstream_endpoint_diagnostic(message: &str, endpoint: &str, cause: Option<&str>) -> String {
+    let mut diagnostic = message.to_owned();
+    if let Some(mut url) = reqwest::Url::parse(endpoint)
+        .ok()
+        .filter(reqwest::Url::has_host)
+    {
+        url.set_fragment(None);
+        diagnostic.push_str(&format!(": {}", crate::redact_url(&url)));
+    }
+    if let Some(cause) = cause {
+        diagnostic.push_str(&format!(": {cause}"));
+    }
+    diagnostic
+}
+
+fn oauth_error_code(code: Option<&str>) -> Option<&'static str> {
+    Some(match code? {
+        "invalid_request" => "invalid_request",
+        "invalid_client" => "invalid_client",
+        "invalid_grant" => "invalid_grant",
+        "unauthorized_client" => "unauthorized_client",
+        "unsupported_grant_type" => "unsupported_grant_type",
+        "invalid_scope" => "invalid_scope",
+        "server_error" => "server_error",
+        "temporarily_unavailable" => "temporarily_unavailable",
+        _ => return None,
+    })
 }
 
 fn unread_body_display(status: Option<u16>, reason: &str) -> String {
@@ -858,7 +1102,8 @@ pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     if let Some(err) = in_band_error_in_body(&body, wire) {
         return Err(err);
     }
-    serde_json::from_slice(&body).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))
+    serde_json::from_slice(&body)
+        .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
 }
 
 /// [`capture_in_band_error`] over an already-parsed payload.
@@ -1038,8 +1283,12 @@ impl BridgeError {
                 }
             }
             BridgeError::UpstreamDecode(_)
+            | BridgeError::UpstreamDecodeWithPublicMessage(_)
             | BridgeError::UpstreamBodyUnread { .. }
-            | BridgeError::TokenExchangeDecode(_) => 502,
+            | BridgeError::TokenExchangeDecode(_)
+            | BridgeError::TokenExchangeStatus {
+                status: 500..=599, ..
+            } => 502,
             // Same forwarding rule as UpstreamStatus: an embedded 4xx is
             // the provider's judgment of the request and passes through;
             // 5xx / unknown collapse to 502.
@@ -1054,11 +1303,16 @@ impl BridgeError {
             // of the `embed` default — the semantic router and the guardrail
             // embedder — surface it through this table. Mapping it to 501
             // here would change what those two return.
-            BridgeError::Config(_) | BridgeError::UnsupportedCapability(_) => 500,
-            BridgeError::InvalidUpstreamConfig(_) | BridgeError::InvalidRequest(_) => 400,
+            BridgeError::Config(_)
+            | BridgeError::UnsupportedCapability(_)
+            | BridgeError::TokenExchangeStatus { .. } => 500,
+            BridgeError::InvalidUpstreamConfig(_)
+            | BridgeError::InvalidUpstreamEndpoint { .. }
+            | BridgeError::InvalidRequest(_)
+            | BridgeError::InvalidRequestWithDiagnostic { .. } => 400,
             BridgeError::RequestTooLarge { .. } => 413,
             BridgeError::InvalidUpstreamCredentials(_) => 401,
-            BridgeError::Transport(_) => 502,
+            BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => 502,
             BridgeError::StreamAborted => 502,
         }
     }
@@ -1086,15 +1340,23 @@ impl BridgeError {
             BridgeError::Timeout { .. }
             | BridgeError::UpstreamStatus { .. }
             | BridgeError::UpstreamDecode(_)
+            | BridgeError::UpstreamDecodeWithPublicMessage(_)
             | BridgeError::UpstreamBodyUnread { .. }
             | BridgeError::TokenExchangeDecode(_)
+            | BridgeError::TokenExchangeStatus {
+                status: 500..=599, ..
+            }
             | BridgeError::UpstreamInBand { .. }
             | BridgeError::Transport(_)
+            | BridgeError::TransportWithDiagnostic { .. }
             | BridgeError::StreamAborted => true,
             BridgeError::Config(_)
             | BridgeError::UnsupportedCapability(_)
+            | BridgeError::TokenExchangeStatus { .. }
             | BridgeError::InvalidUpstreamConfig(_)
+            | BridgeError::InvalidUpstreamEndpoint { .. }
             | BridgeError::InvalidRequest(_)
+            | BridgeError::InvalidRequestWithDiagnostic { .. }
             | BridgeError::RequestTooLarge { .. }
             | BridgeError::InvalidUpstreamCredentials(_) => false,
         }
@@ -1104,17 +1366,27 @@ impl BridgeError {
     pub fn error_type(&self) -> &'static str {
         match self {
             BridgeError::Timeout { .. } => "timeout",
-            BridgeError::UpstreamStatus { .. } => "upstream_error",
+            BridgeError::UpstreamStatus { .. }
+            | BridgeError::TokenExchangeStatus {
+                status: 500..=599, ..
+            } => "upstream_error",
             BridgeError::UpstreamDecode(_)
+            | BridgeError::UpstreamDecodeWithPublicMessage(_)
             | BridgeError::UpstreamBodyUnread { .. }
             | BridgeError::TokenExchangeDecode(_) => "upstream_decode_error",
             BridgeError::UpstreamInBand { .. } => "upstream_in_band_error",
-            BridgeError::Config(_) | BridgeError::UnsupportedCapability(_) => "config_error",
+            BridgeError::Config(_)
+            | BridgeError::UnsupportedCapability(_)
+            | BridgeError::TokenExchangeStatus { .. } => "config_error",
             BridgeError::InvalidUpstreamConfig(_)
+            | BridgeError::InvalidUpstreamEndpoint { .. }
             | BridgeError::InvalidRequest(_)
+            | BridgeError::InvalidRequestWithDiagnostic { .. }
             | BridgeError::RequestTooLarge { .. } => "invalid_request_error",
             BridgeError::InvalidUpstreamCredentials(_) => "authentication_error",
-            BridgeError::Transport(_) => "transport_error",
+            BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
+                "transport_error"
+            }
             BridgeError::StreamAborted => "stream_aborted",
         }
     }
@@ -1380,6 +1652,111 @@ mod tests {
         assert_eq!(
             BridgeError::upstream_status(400, "bad param").to_string(),
             "upstream returned HTTP 400: bad param"
+        );
+    }
+
+    #[test]
+    fn upstream_json_diagnostics_keep_position_without_the_value() {
+        let serde_error = serde_json::from_str::<u64>(r#""diagnostic marker""#).unwrap_err();
+        assert!(serde_error.to_string().contains("diagnostic marker"));
+        let err = BridgeError::upstream_json_decode("model SSE data", &serde_error);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upstream returned an unparseable body: model SSE data: JSON data does not match the expected shape at line {} column {}",
+                serde_error.line(),
+                serde_error.column(),
+            )
+        );
+        assert_eq!(
+            err.public_message(),
+            "upstream returned an unparseable body"
+        );
+        assert_eq!(err.error_type(), "upstream_decode_error");
+    }
+
+    #[test]
+    fn token_exchange_status_keeps_only_known_oauth_code_in_diagnostics() {
+        let endpoint =
+            reqwest::Url::parse("https://issuer.example.invalid/token?key=example").unwrap();
+        let endpoint = crate::redact_url(&endpoint);
+        let retry_after = Some(Duration::from_secs(17));
+        let body = UpstreamErrorBody {
+            bytes: bytes::Bytes::from_static(
+                br#"{"error":"invalid_grant","error_description":"private diagnostic"}"#,
+            ),
+            read_error: None,
+        };
+        for (status, http_status, error_type, retry) in [
+            (429, 500, "config_error", None),
+            (503, 502, "upstream_error", Some((503, retry_after))),
+        ] {
+            let err = BridgeError::token_exchange_status(
+                TokenIssuer::Vertex,
+                &endpoint,
+                status,
+                retry_after,
+                &body,
+            );
+            assert_eq!(err.http_status(), http_status);
+            assert_eq!(err.error_type(), error_type);
+            assert_eq!(err.upstream_status_and_retry_after(), retry);
+            assert_eq!(err.public_message(), "upstream authentication failed");
+            assert_eq!(err.stream_frame_message(), err.public_message());
+            assert_eq!(
+                err.to_string(),
+                format!("vertex token mint at https://issuer.example.invalid/token?key=REDACTED returned HTTP {status}: invalid_grant"),
+            );
+        }
+        assert!(oauth_error_code(Some("private diagnostic")).is_none());
+    }
+
+    #[test]
+    fn token_exchange_diagnostics_keep_recognized_issuer_reasons() {
+        let endpoint = "https://issuer.example.invalid/token";
+        for (issuer, bytes, reason) in [
+            (
+                TokenIssuer::AzureAad,
+                &br#"{"error":"invalid_client","error_description":"diagnostic marker","error_codes":[7000215]}"#[..],
+                "invalid_client (AADSTS7000215)",
+            ),
+            (
+                TokenIssuer::AzureAad,
+                &br#"{"error":"invalid_client","error_description":"AADSTS7000215: diagnostic marker"}"#[..],
+                "invalid_client (AADSTS7000215)",
+            ),
+            (
+                TokenIssuer::Vertex,
+                &br#"{"error":"invalid_grant","error_description":"Invalid JWT: Token must be a short-lived token (60 minutes) and in a reasonable timeframe. diagnostic marker"}"#[..],
+                "invalid_grant (JWT iat/exp out of range)",
+            ),
+        ] {
+            let body = UpstreamErrorBody {
+                bytes: bytes::Bytes::copy_from_slice(bytes),
+                read_error: None,
+            };
+            let err = BridgeError::token_exchange_status(issuer, endpoint, 401, None, &body);
+            assert_eq!(err.to_string(), format!("{} at {endpoint} returned HTTP 401: {reason}", issuer.mint_phase()));
+            assert_eq!(err.public_message(), "upstream authentication failed");
+        }
+    }
+
+    #[test]
+    fn invalid_upstream_endpoint_keeps_the_field_and_reason_public() {
+        let err = BridgeError::invalid_upstream_endpoint(
+            "api_base must not contain a query",
+            "https://model.example.invalid/endpoint?key=example#trace",
+            None,
+        );
+        assert_eq!(err.http_status(), 400);
+        assert_eq!(err.error_type(), "invalid_request_error");
+        assert_eq!(
+            err.public_message(),
+            "invalid upstream configuration: api_base must not contain a query",
+        );
+        assert_eq!(
+            err.to_string(),
+            "invalid upstream configuration: api_base must not contain a query: https://model.example.invalid/endpoint?key=REDACTED",
         );
     }
     use crate::chat::{

@@ -171,7 +171,7 @@ fn usage(raw: &Value) -> Result<(Option<UsageStats>, Option<ServiceTier>), Bridg
         return Ok((None, None));
     };
     let meta: GeminiUsageMetadata = serde::Deserialize::deserialize(meta)
-        .map_err(|e| BridgeError::UpstreamDecode(format!("Gemini usageMetadata: {e}")))?;
+        .map_err(|e| BridgeError::upstream_json_decode("Gemini usageMetadata", &e))?;
     let tier = meta.service_tier();
     Ok((meta.reports_counts().then(|| meta.into_usage_stats()), tier))
 }
@@ -399,7 +399,7 @@ pub(crate) async fn chat_stream(
             let item = bytes.next().await;
             let eof = item.is_none();
             let events = match item {
-                Some(item) => decoder.feed(item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?.as_ref()),
+                Some(item) => decoder.feed(item.map_err(|e| BridgeError::http_transport(&e))?.as_ref()),
                 None => decoder.finish().map(|e| e.into_iter().collect()),
             }.map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
             for event in events {
@@ -509,5 +509,23 @@ impl ChunkRenderer {
             frame["candidates"] = std::mem::take(&mut self.candidates).into();
         }
         Some(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_native_usage_metadata_retains_only_the_parse_reason() {
+        let frame = serde_json::json!({"usageMetadata": {"promptTokenCount": "diagnostic marker"}});
+        let Err(err) = usage(&frame) else {
+            panic!("expected an upstream decode failure");
+        };
+        let diagnostic = err.to_string();
+        assert_eq!(err.error_type(), "upstream_decode_error");
+        assert!(diagnostic
+            .contains("Gemini usageMetadata: JSON data does not match the expected shape"));
+        assert!(!diagnostic.contains("diagnostic marker"));
     }
 }

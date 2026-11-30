@@ -625,12 +625,10 @@ describe("chat media content parts → native provider media shapes", () => {
     // Refused before any request left the gateway.
     expect(hits("/cat.png")).toBe(before);
 
-    // Refused on the second hop: the error names that hop and its host,
-    // since allow-listing the first one would change nothing.
+    // The response identifies the redirect failure and the log locates the hop.
     const redirected = await refused("media-nova", user(allowed("/to-private.png")));
-    expect(redirected).toContain("outbound.ssrf_protection.allowed_hosts");
-    expect(redirected).toContain(`redirected to ${JSON.stringify(unlisted("/cat.png"))}`);
-    expect(redirected).toContain("adds 127.0.0.1 to");
+    expect(redirected).toContain("redirected to a host that is not a publicly routable address");
+    expect(redirected).not.toContain(unlisted("/cat.png"));
     // The WARN line quotes the hop it failed at the same way as the URL the
     // request named, and has no redirected_to when there was no redirect.
     const failedLine = (url: string) =>
@@ -661,10 +659,9 @@ describe("chat media content parts → native provider media shapes", () => {
     expect(missing).not.toContain("sekrit");
     // An answer, not a transport failure: asked once.
     expect(hits("/gone.png") - before).toBe(1);
-    // A later hop's answer names that hop.
-    expect(await refused("media-nova", user(allowed("/to-gone.png")))).toContain(
-      `from ${JSON.stringify(allowed("/gone.png"))}`,
-    );
+    const redirectedMissing = await refused("media-nova", user(allowed("/to-gone.png")));
+    expect(redirectedMissing).toMatch(/after a redirect: the server answered HTTP 404/);
+    expect(redirectedMissing).not.toContain(allowed("/gone.png"));
 
     expect(await refused("media-nova", user("ftp://files.example/cat.png"))).toContain(
       "does not read media from a URL",
