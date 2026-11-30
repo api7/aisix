@@ -658,27 +658,11 @@ impl ProxyError {
                 *wire,
             );
         }
-        // A timeout's transport cause names the upstream host and the
-        // connection-layer fault it hit. Same rule as the 5xx body below:
-        // that is operator diagnostics, so it reaches the logs and the
-        // per-attempt telemetry through `Display`, while the caller keeps
-        // the bare sentence it has always had — an `api_base` is internal
-        // topology and does not belong in a customer-facing envelope.
-        if let ProxyError::Bridge(aisix_gateway::BridgeError::Timeout { elapsed_ms, .. }) = self {
-            return ErrorEnvelope::new(
-                format!("upstream request timed out after {elapsed_ms}ms"),
-                self.kind(),
-            );
-        }
-        if let ProxyError::Bridge(aisix_gateway::BridgeError::UpstreamBodyUnread {
-            decode_error,
-            ..
-        }) = self
-        {
-            let as_decode = aisix_gateway::BridgeError::UpstreamDecode(decode_error.clone());
-            return ErrorEnvelope::new(as_decode.to_string(), self.kind());
-        }
-        let env = ErrorEnvelope::new(self.to_string(), self.kind());
+        let message = match self {
+            ProxyError::Bridge(err) => err.public_message(),
+            other => other.to_string(),
+        };
+        let env = ErrorEnvelope::new(message, self.kind());
         match self {
             ProxyError::BudgetExceeded(r) => env.with_code("budget_exceeded").with_budget(r),
             ProxyError::BudgetUnverified => env.with_code("budget_unverified"),
@@ -1269,6 +1253,55 @@ pub(crate) fn is_length_limit_error(err: &axum::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generated_model_errors_share_public_messages_and_keep_the_diagnosis() {
+        let detail = "diagnostic marker";
+        let cases = [
+            (
+                BridgeError::Transport(detail.to_owned()),
+                "upstream communication failed",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                BridgeError::Timeout {
+                    elapsed_ms: 20,
+                    cause: detail.to_owned(),
+                },
+                "upstream request timed out after 20ms",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                BridgeError::UpstreamDecode(detail.to_owned()),
+                "upstream returned an unparseable body",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                BridgeError::UpstreamBodyUnread {
+                    status: Some(503),
+                    decode_error: detail.to_owned(),
+                    reason: detail.to_owned(),
+                },
+                "upstream returned an unparseable body",
+                StatusCode::BAD_GATEWAY,
+            ),
+        ];
+        for (err, message, status) in cases {
+            assert_eq!(err.stream_frame_message(), message);
+            let err = ProxyError::Bridge(err);
+            assert!(crate::attempt::gateway_error_message(&err).contains(detail));
+            assert_eq!(err.status(), status);
+            assert_eq!(err.envelope().error.message, message);
+            assert_eq!(err.anthropic_envelope().error.message, message);
+            let gemini = err.gemini_response();
+            assert_eq!(gemini.status(), status);
+            let bytes = axum::body::to_bytes(gemini.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["message"], message);
+        }
+    }
 
     /// AISIX-Cloud#1093 carries the transport cause on a timeout so an
     /// operator can tell a `connect_timeout` from an expired request

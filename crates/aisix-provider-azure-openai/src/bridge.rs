@@ -338,16 +338,20 @@ impl AzureUpstreamRef {
             // already constrained to `http://` or `https://` by the outer
             // `strip_prefix` chain.
             if base.contains('?') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "azure api_base {base:?} must not contain a query string \
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "azure api_base must not contain a query string \
                      (the bridge appends `?api-version=…`; an operator-supplied \
-                     query would either merge or override the pinned api-version)"
-                )));
+                     query would either merge or override the pinned api-version)",
+                    base,
+                    None,
+                ));
             }
             if base.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "azure api_base {base:?} must not contain a fragment"
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "azure api_base must not contain a fragment",
+                    base,
+                    None,
+                ));
             }
             // A pasted `/openai` or `/openai/v1` is the route prefix every
             // operation appends itself, so it is dropped rather than doubled.
@@ -364,15 +368,18 @@ impl AzureUpstreamRef {
         // resource name has no `.`, `:` or `/`, so a value with one is a URL
         // with an unsupported scheme or a host pasted without one.
         if base.contains(":/") {
-            return Err(BridgeError::InvalidUpstreamConfig(format!(
-                "azure api_base {base:?} must start with https:// (or http://)"
-            )));
+            return Err(BridgeError::invalid_upstream_endpoint(
+                "azure api_base must start with https:// (or http://)",
+                base,
+                None,
+            ));
         }
         if base.contains(['.', ':', '/']) {
-            return Err(BridgeError::InvalidUpstreamConfig(format!(
-                "azure api_base {base:?} has no scheme — write it as \
-                 https://<host>, or give the bare resource name"
-            )));
+            return Err(BridgeError::invalid_upstream_endpoint(
+                "azure api_base has no scheme — write it as https://<host>, or give the bare resource name",
+                base,
+                None,
+            ));
         }
         validate_url_token("resource name", base)?;
         Ok((base.to_string(), None))
@@ -429,7 +436,7 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(BridgeError::InvalidUpstreamConfig(format!(
-            "azure {name} {value:?} contains URL-control characters — \
+            "azure {name} contains URL-control characters — \
              must match [A-Za-z0-9_-]+ (no spaces, slashes, dots, query params, or hash)"
         )));
     }
@@ -453,7 +460,7 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(BridgeError::InvalidUpstreamConfig(format!(
-            "azure deployment name {value:?} contains characters outside [A-Za-z0-9._-] — \
+            "azure deployment name contains characters outside [A-Za-z0-9._-] — \
              no spaces, slashes, `%`, query params, or hash"
         )));
     }
@@ -1380,7 +1387,7 @@ mod tests {
         ] {
             let err = AzureUpstreamRef::resolve("dep", Some(base)).unwrap_err();
             assert!(
-                matches!(&err, BridgeError::InvalidUpstreamConfig(m) if m.contains("has no scheme")),
+                matches!(&err, BridgeError::InvalidUpstreamEndpoint { message: m, .. } if m.contains("has no scheme")),
                 "{base:?}: {err:?}"
             );
         }
@@ -1391,7 +1398,7 @@ mod tests {
         ] {
             let err = AzureUpstreamRef::resolve("dep", Some(base)).unwrap_err();
             assert!(
-                matches!(&err, BridgeError::InvalidUpstreamConfig(m) if m.contains("must start with https://")),
+                matches!(&err, BridgeError::InvalidUpstreamEndpoint { message: m, .. } if m.contains("must start with https://")),
                 "{base:?}: {err:?}"
             );
         }
@@ -1485,13 +1492,13 @@ mod tests {
             AzureUpstreamRef::resolve("dep", Some("https://proxy.acme.internal?api-version=evil"))
                 .unwrap_err();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("query string"),
                     "must call out the query rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint, got {other:?}"),
         }
     }
 
@@ -1499,7 +1506,7 @@ mod tests {
     fn resolve_rejects_override_with_fragment() {
         let err = AzureUpstreamRef::resolve("dep", Some("https://proxy.acme.internal#fragment"))
             .unwrap_err();
-        assert!(matches!(err, BridgeError::InvalidUpstreamConfig(_)));
+        assert!(matches!(err, BridgeError::InvalidUpstreamEndpoint { .. }));
     }
 
     #[test]
@@ -3011,8 +3018,8 @@ mod tests {
         let req = ChatFormat::new("my-azure-gpt4", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
-                assert!(msg.contains("invalid_client"));
+            BridgeError::TokenExchangeStatus { diagnostic, .. } => {
+                assert!(diagnostic.contains("invalid_client"));
             }
             other => panic!("expected Config error, got {other:?}"),
         }

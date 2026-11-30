@@ -135,6 +135,9 @@ impl DecisionFailure {
             }
             EmbedTextsError::Dispatch(ProxyError::Bridge(
                 BridgeError::UpstreamStatus { .. }
+                | BridgeError::TokenExchangeStatus {
+                    status: 500..=599, ..
+                }
                 | BridgeError::UpstreamInBand { .. }
                 | BridgeError::UpstreamDecode(_)
                 | BridgeError::UpstreamBodyUnread { .. }

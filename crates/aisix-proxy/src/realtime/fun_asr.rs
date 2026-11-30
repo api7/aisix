@@ -194,6 +194,7 @@ async fn serve(
             dial_started: None,
             duration: 0.0,
             upstream_confirmed_id: false,
+            upstream_endpoint: String::new(),
             transport_detail: None,
             capture: cap
                 .map(|cap| cap as usize)
@@ -248,6 +249,7 @@ struct Task {
     dial_started: Option<Instant>,
     duration: f64,
     upstream_confirmed_id: bool,
+    upstream_endpoint: String,
     transport_detail: Option<String>,
     capture: Option<(aisix_obs::CapturedContent, usize)>,
     audit: crate::usage_attr::GuardrailAudit,
@@ -312,10 +314,14 @@ impl Task {
             url.set_path(&format!("{root}{PATH}"));
         }
         url.set_fragment(None);
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|err| upstream_error(err.to_string()))?;
+        let mut request = url.as_str().into_client_request().map_err(|err| {
+            upstream_error(aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                "invalid DashScope WebSocket endpoint",
+                url.as_str(),
+                Some(&err.to_string()),
+            ))
+        })?;
+        self.upstream_endpoint = aisix_gateway::redact_url(&url);
         request.headers_mut().insert(
             "authorization",
             format!("Bearer {secret}")
@@ -594,8 +600,9 @@ impl Task {
 
     fn upstream_io_error(&mut self, operation: &str, err: UpError) -> ProxyError {
         self.transport_detail = Some(format!(
-            "DashScope websocket {operation} failed: {}",
-            aisix_gateway::error_with_causes(&err)
+            "DashScope websocket {operation} failed: {} (endpoint {})",
+            aisix_gateway::error_with_causes(&err),
+            self.upstream_endpoint,
         ));
         upstream_error(err.to_string())
     }

@@ -266,7 +266,7 @@ describe("/v1/realtime close handshake", () => {
     if (!ready(ctx)) return;
     const { closed, message } = await upstreamEnds({ type: "test.drop" });
     expect(closed).toEqual({ code: 1011, reason: "upstream error" });
-    expect(message).toMatch(/^upstream websocket connection failed: /);
+    expect(message).toBe("upstream websocket communication failed");
     expect(message).not.toMatch(/code \d/);
   });
 
@@ -307,7 +307,7 @@ describe("/v1/realtime close handshake", () => {
       reason: "x".repeat(140),
     });
     expect(closed).toEqual({ code: 1011, reason: "upstream error" });
-    expect(message).toMatch(/^upstream websocket connection failed: /);
+    expect(message).toBe("upstream websocket communication failed");
     expect(message).not.toMatch(/code \d/);
   });
 });

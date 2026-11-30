@@ -634,7 +634,13 @@ pub(crate) fn auth_headers(
         headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         aws_sigv4::http_request::SignableBody::Bytes(body),
     )
-    .map_err(|e| BridgeError::InvalidUpstreamConfig(format!("bedrock endpoint {url:?}: {e}")))?;
+    .map_err(|e| {
+        BridgeError::invalid_upstream_endpoint(
+            "bedrock endpoint URL is invalid",
+            url,
+            Some(&e.to_string()),
+        )
+    })?;
     let (instructions, _) = aws_sigv4::http_request::sign(signable, &params)
         .map_err(|e| BridgeError::Config(format!("bedrock: sign request: {e}")))?
         .into_parts();

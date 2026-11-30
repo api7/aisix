@@ -78,23 +78,18 @@ pub fn decide_cooldown(
     let default_ttl = Duration::from_secs(default_secs);
     let clamp = |d: Duration| -> Duration { d.min(max) };
 
-    match err {
-        BridgeError::UpstreamStatus {
-            status,
-            retry_after,
-            ..
-        } => {
-            let triggers = cfg.effective_trigger_statuses();
-            if !triggers.contains(status) {
-                return None;
-            }
-            let ttl = if cfg.honor_retry_after_or_default() {
-                retry_after.map(clamp).unwrap_or(default_ttl)
-            } else {
-                default_ttl
-            };
-            Some((ttl, reason_for_status(*status)))
+    if let Some((status, retry_after)) = err.upstream_status_and_retry_after() {
+        if !cfg.effective_trigger_statuses().contains(&status) {
+            return None;
         }
+        let ttl = if cfg.honor_retry_after_or_default() {
+            retry_after.map(clamp).unwrap_or(default_ttl)
+        } else {
+            default_ttl
+        };
+        return Some((ttl, reason_for_status(status)));
+    }
+    match err {
         // In-band stream errors with an embedded status get the same
         // status-list gate as HTTP status errors (no Retry-After header
         // exists inside a stream, so the default TTL applies); a

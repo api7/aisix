@@ -403,11 +403,7 @@ async fn fetch_wanted(
                     failure = ?failure.failure,
                     "media URL not downloaded"
                 );
-                return Err(BridgeError::InvalidRequest(format!(
-                    "{}: {}",
-                    w.location,
-                    failure.describe(&w.uri, settings),
-                )));
+                return Err(failure.into_bridge_error(&w.location, &w.uri, settings));
             }
         }
     }
@@ -597,7 +593,7 @@ fn client(route: Route) -> Result<&'static reqwest::Client, Failure> {
         b.build().map_err(|e| e.to_string())
     })
     .as_ref()
-    .map_err(|_| Failure::Transport)
+    .map_err(|reason| Failure::Transport(reason.clone()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,7 +601,7 @@ enum Failure {
     BadUrl,
     Blocked(IpAddr),
     Unresolvable,
-    Transport,
+    Transport(String),
     /// The peer's TLS certificate failed verification; carries the
     /// verifier's error for the log, never for the caller.
     UntrustedCertificate(String),
@@ -641,25 +637,51 @@ impl From<Failure> for Failed {
 }
 
 impl Failed {
-    /// The 400 sentence for `uri`, naming the hop that failed.
+    fn into_bridge_error(
+        self,
+        location: &str,
+        uri: &str,
+        settings: &MediaFetchSettings,
+    ) -> BridgeError {
+        let message = format!("{location}: {}", self.describe(uri, settings));
+        let mut diagnostic = message.clone();
+        if let Some(hop) = &self.redirected_to {
+            diagnostic.push_str(&format!(
+                "; redirect destination {}",
+                display_uri(hop.as_str())
+            ));
+        }
+        match &self.failure {
+            Failure::Blocked(ip) => diagnostic.push_str(&format!("; blocked address {ip}")),
+            Failure::Transport(reason) | Failure::UntrustedCertificate(reason) => {
+                diagnostic.push_str(&format!("; {reason}"));
+            }
+            _ => {}
+        }
+        BridgeError::InvalidRequestWithDiagnostic {
+            message,
+            diagnostic,
+        }
+    }
+
+    /// The 400 sentence for the URL supplied by the caller.
     fn describe(&self, uri: &str, settings: &MediaFetchSettings) -> String {
         let shown = display_uri(uri);
         let hop = self.redirected_to.as_ref();
         let why = match &self.failure {
             Failure::Blocked(_) => {
+                if hop.is_some() {
+                    return format!(
+                        "the gateway does not download the media URL {shown}: it redirected to a \
+                         host that is not a publicly routable address"
+                    );
+                }
                 let direct = Url::parse(uri).ok();
-                let hint = Refusal::blocked_hint(hop.or(direct.as_ref()));
-                return match hop {
-                    Some(to) => format!(
-                        "the gateway does not download the media URL {shown}: it redirected to \
-                         {}, whose host is not a publicly routable address. {hint}",
-                        display_uri(to.as_str())
-                    ),
-                    None => format!(
-                        "the gateway does not download the media URL {shown}: its host is not \
-                         a publicly routable address. {hint}"
-                    ),
-                };
+                let hint = Refusal::blocked_hint(direct.as_ref());
+                return format!(
+                    "the gateway does not download the media URL {shown}: its host is not \
+                     a publicly routable address. {hint}"
+                );
             }
             Failure::UnknownType => {
                 return format!(
@@ -670,10 +692,7 @@ impl Failed {
             other => other.reason(settings),
         };
         match hop {
-            Some(to) => format!(
-                "could not download the media URL {shown} from {}, where it redirected: {why}",
-                display_uri(to.as_str())
-            ),
+            Some(_) => format!("could not download the media URL {shown} after a redirect: {why}"),
             None => format!("could not download the media URL {shown}: {why}"),
         }
     }
@@ -681,7 +700,7 @@ impl Failed {
 
 impl Failure {
     fn retryable(&self) -> bool {
-        matches!(self, Self::Transport | Self::Timeout)
+        matches!(self, Self::Transport(_) | Self::Timeout)
     }
 
     fn reason(&self, settings: &MediaFetchSettings) -> String {
@@ -689,7 +708,7 @@ impl Failure {
             Self::Blocked(_) | Self::UnknownType => unreachable!("described by Failed::describe"),
             Self::BadUrl => "it is not a valid URL".to_string(),
             Self::Unresolvable => "its host does not resolve".to_string(),
-            Self::Transport => "the connection failed".to_string(),
+            Self::Transport(_) => "the connection failed".to_string(),
             Self::UntrustedCertificate(_) => {
                 "its TLS certificate could not be verified (see upstream.tls.ca_file)".to_string()
             }
@@ -732,7 +751,7 @@ fn classify(err: reqwest::Error) -> Failure {
     if err.is_timeout() {
         Failure::Timeout
     } else {
-        Failure::Transport
+        Failure::Transport(crate::error_with_causes(&err.without_url()))
     }
 }
 
@@ -982,10 +1001,9 @@ mod tests {
         assert_eq!(answered.path(), "/b.png");
     }
 
-    /// A refusal on a later hop names that hop, not the URL the request
-    /// named, and never the address the hop's name resolved to.
+    /// A refusal on a later hop keeps the destination in diagnostics.
     #[tokio::test]
-    async fn a_failure_after_a_redirect_names_the_hop_that_failed() {
+    async fn a_failure_after_a_redirect_only_reports_the_hop_in_diagnostics() {
         let target =
             serve(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await;
@@ -1004,13 +1022,13 @@ mod tests {
         let got = download(&url, &settings, &RequestBudget::unlimited())
             .await
             .unwrap_err();
-        let message = got.describe(&uri, &settings);
         assert!(matches!(got.failure, Failure::Blocked(_)), "{got:?}");
-        assert!(
-            message.contains(&format!("redirected to {hop}")),
-            "{message}"
-        );
-        assert!(message.contains("adds localhost to"), "{message}");
+        let err = got.into_bridge_error("image_url", &uri, &settings);
+        let message = err.public_message();
+        assert!(message.contains("redirected to a host that is not a publicly routable address"));
+        assert!(!message.contains(&hop), "{message}");
+        let diagnostic = err.to_string();
+        assert!(diagnostic.contains(&hop) && diagnostic.contains("blocked address"));
         assert!(
             !message.contains("127.0.0.1\"") && !message.contains("::1"),
             "{message}"
@@ -1021,9 +1039,12 @@ mod tests {
         let got = download(&url, &settings, &RequestBudget::unlimited())
             .await
             .unwrap_err();
-        let message = got.describe(&uri, &settings);
         assert_eq!(got.failure, Failure::Status(404));
-        assert!(message.contains(&format!("from {hop}")), "{message}");
+        let err = got.into_bridge_error("image_url", &uri, &settings);
+        let message = err.public_message();
+        assert!(message.contains("after a redirect: the server answered HTTP 404"));
+        assert!(!message.contains(&hop), "{message}");
+        assert!(err.to_string().contains(&hop));
 
         let direct = Failed::from(Failure::Blocked("127.0.0.1".parse().unwrap()));
         let message = direct.describe(&uri, &settings);

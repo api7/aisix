@@ -240,21 +240,26 @@ impl VertexBridge {
         }
         if let Some(b) = ctx_api_base.map(str::trim).filter(|s| !s.is_empty()) {
             if !(b.starts_with("https://") || b.starts_with("http://")) {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must use http:// or https:// scheme, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must use http:// or https:// scheme",
+                    b,
+                    None,
+                ));
             }
             if b.contains('?') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must not contain a query string (the bridge \
-                     appends `?alt=sse` on streaming; an operator query would silently merge), \
-                     got {b:?}",
-                )));
+                     appends `?alt=sse` on streaming; an operator query would silently merge)",
+                    b,
+                    None,
+                ));
             }
             if b.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must not contain a fragment, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must not contain a fragment",
+                    b,
+                    None,
+                ));
             }
             // Reject an embedded path component — only `scheme://host[:port]`
             // is a valid origin. A bare trailing slash is fine (trimmed
@@ -270,10 +275,12 @@ impl VertexBridge {
                 .unwrap_or(b)
                 .trim_end_matches('/');
             if after_scheme.contains('/') || after_scheme.contains('\\') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must be a bare origin \
-                     (scheme://host[:port]) with no path, got {b:?}",
-                )));
+                     (scheme://host[:port]) with no path",
+                    b,
+                    None,
+                ));
             }
             return Ok(b.trim_end_matches('/').to_string());
         }
@@ -567,7 +574,7 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         || value.contains("..")
     {
         return Err(BridgeError::Config(format!(
-            "vertex {name} {value:?} contains URL-control characters — \
+            "vertex {name} contains URL-control characters — \
              reject `/`, `\\`, `?`, `#`, `%`, space, control characters, and `..`"
         )));
     }
@@ -3451,14 +3458,14 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("expected error for api_base={bad:?}"));
             match err {
-                BridgeError::InvalidUpstreamConfig(msg) => {
+                BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                     assert!(
                         msg.contains("http"),
                         "error message should name the http(s) requirement; got: {msg}"
                     );
                 }
                 other => panic!(
-                    "expected InvalidUpstreamConfig error for api_base={bad:?}, got {other:?}"
+                    "expected invalid upstream endpoint error for api_base={bad:?}, got {other:?}"
                 ),
             }
         }
@@ -3489,10 +3496,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("query") || msg.contains('?'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3504,10 +3511,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("fragment") || msg.contains('#'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3522,13 +3529,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3554,13 +3561,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 

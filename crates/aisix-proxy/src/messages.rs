@@ -50,7 +50,7 @@ use futures::{Stream, StreamExt};
 use serde_json::Value;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
-    RoutingTelemetry,
+    RoutingTelemetry, StreamFailure,
 };
 use crate::auth::AuthenticatedKey;
 use crate::chat::sanitize_tag;
@@ -1488,7 +1488,7 @@ async fn anthropic_passthrough_dispatch(
     if is_stream {
         // For SSE streaming: pass through the response body as a streaming
         // `text/event-stream` response.
-        let (content_type, upstream_bytes) = answer.into_sse();
+        let (content_type, upstream_bytes, native_failure) = answer.into_sse();
         // #554: enforce the per-chunk read timeout on the forwarded bytes.
         // When a `stream_timeout` is configured, peek the first byte so a
         // slow/erroring first token fails over (the caller loops to the next
@@ -1622,6 +1622,7 @@ async fn anthropic_passthrough_dispatch(
         let parsed_stream = build_anthropic_passthrough_stream(
             body_stream,
             read_timeout,
+            native_failure,
             started,
             attempt_started,
             stream_guardrail,
@@ -2037,16 +2038,14 @@ enum Upstream {
     Native(aisix_gateway::NativeMessages),
 }
 
+type AnthropicSseStream = futures::stream::BoxStream<'static, reqwest::Result<Bytes>>;
+type NativeFailure = Arc<OnceLock<StreamFailure>>;
+
 impl Upstream {
     /// The SSE body and the content type to answer it under. A platform
     /// stream's transport failure becomes an Anthropic `error` frame — the
     /// stream it interrupts is already committed.
-    fn into_sse(
-        self,
-    ) -> (
-        HeaderValue,
-        std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    ) {
+    fn into_sse(self) -> (HeaderValue, AnthropicSseStream, Option<NativeFailure>) {
         let sse = HeaderValue::from_static("text/event-stream");
         match self {
             Self::Http(resp) => {
@@ -2055,15 +2054,18 @@ impl Upstream {
                     .get(axum::http::header::CONTENT_TYPE)
                     .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
                     .unwrap_or(sse);
-                (ct, Box::pin(aisix_gateway::upstream_sse_stream(resp)))
+                (ct, Box::pin(aisix_gateway::upstream_sse_stream(resp)), None)
             }
             Self::Native(aisix_gateway::NativeMessages::Stream(frames)) => {
+                let failure = Arc::new(OnceLock::new());
+                let native_failure = Arc::clone(&failure);
                 let frames = async_stream::stream! {
                     futures::pin_mut!(frames);
                     while let Some(item) = frames.next().await {
                         match item {
                             Ok(bytes) => yield Ok(bytes),
                             Err(e) => {
+                                let _ = native_failure.set(StreamFailure::from_bridge(&e));
                                 yield Ok(aisix_provider_anthropic::platform::error_frame(
                                     "api_error",
                                     &e.stream_frame_message(),
@@ -2073,7 +2075,7 @@ impl Upstream {
                         }
                     }
                 };
-                (sse, Box::pin(frames))
+                (sse, Box::pin(frames), Some(failure))
             }
             Self::Native(aisix_gateway::NativeMessages::Json(_)) => {
                 unreachable!("a JSON answer takes the buffered branch")
@@ -4425,6 +4427,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     upstream: S,
     // Set when `upstream` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
+    native_failure: Option<NativeFailure>,
     // Request clock — what the CALLER waited for
     // (`downstream_latency_ms`), spanning every earlier attempt.
     started: Instant,
@@ -4488,6 +4491,11 @@ where
             (hold_policy.is_none() && output_guardrail.is_some()).then(Vec::new);
         while let Some(item) = upstream.next().await {
             if let Ok(bytes) = &item {
+                // A native bridge rendered this error frame for the caller.
+                // Record its typed cause before the SSE parser sees the bytes.
+                if let Some(failure) = native_failure.as_ref().and_then(|slot| slot.get()) {
+                    guard.usage().failure.get_or_insert_with(|| failure.clone());
+                }
                 // Accumulate, then drain every COMPLETE frame — restamped
                 // with the caller's model name — into `forward`. The client
                 // receives whole frames, never a partial one; `buf` keeps the
@@ -5059,6 +5067,45 @@ mod stream_failure_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn native_stream_keeps_typed_failure_before_rendering_anthropic_sse() {
+        use super::*;
+
+        let diagnostic = "diagnostic marker";
+        let frames = futures::stream::iter([Err(aisix_gateway::BridgeError::Transport(
+            diagnostic.to_owned(),
+        ))]);
+        let answer = Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(frames)));
+        let (_, frames, failure) = answer.into_sse();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = build_anthropic_passthrough_stream(
+            frames,
+            Default::default(),
+            failure,
+            Instant::now(),
+            Instant::now(),
+            None,
+            "model".into(),
+            None,
+            None,
+            move |usage| {
+                let _ = tx.send(usage.failure);
+            },
+        );
+        let mut output = stream.collect::<Vec<_>>().await;
+        assert_eq!(output.len(), 1);
+        let output = output.remove(0).unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.contains("upstream communication failed"));
+        assert!(!output.contains(diagnostic));
+        let failure = rx.await.unwrap().unwrap();
+        assert_eq!(failure.status, 502);
+        assert_eq!(failure.error_class, "transport");
+        assert_eq!(
+            failure.error_message,
+            format!("transport error: {diagnostic}")
+        );
+    }
 
     use aisix_core::resource::ResourceEntry;
     use aisix_core::snapshot::SnapshotHandle;

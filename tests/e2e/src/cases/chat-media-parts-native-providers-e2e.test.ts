@@ -625,12 +625,10 @@ describe("chat media content parts → native provider media shapes", () => {
     // Refused before any request left the gateway.
     expect(hits("/cat.png")).toBe(before);
 
-    // Refused on the second hop: the error names that hop and its host,
-    // since allow-listing the first one would change nothing.
+    // The response identifies the redirect failure and the log locates the hop.
     const redirected = await refused("media-nova", user(allowed("/to-private.png")));
-    expect(redirected).toContain("outbound.ssrf_protection.allowed_hosts");
-    expect(redirected).toContain(`redirected to ${JSON.stringify(unlisted("/cat.png"))}`);
-    expect(redirected).toContain("adds 127.0.0.1 to");
+    expect(redirected).toContain("redirected to a host that is not a publicly routable address");
+    expect(redirected).not.toContain(unlisted("/cat.png"));
     // The WARN line quotes the hop it failed at the same way as the URL the
     // request named, and has no redirected_to when there was no redirect.
     const failedLine = (url: string) =>

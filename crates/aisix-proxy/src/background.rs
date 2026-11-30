@@ -96,16 +96,13 @@ async fn run_one(
     let outcome = check_direct_model(&snapshot, &hub, id, model, cfg, request_id).await;
     match outcome {
         Ok(()) => tracker.clear_unhealthy(id),
-        Err(BridgeError::UpstreamStatus { status, .. })
-            if cfg.ignore_statuses.contains(&status) =>
-        {
-            tracker.record_ignored_check(id, status, "ignored_transient_error")
-        }
-        Err(BridgeError::Timeout { .. }) if cfg.ignore_statuses.contains(&408) => {
-            tracker.record_ignored_check(id, 408, "ignored_transient_error")
-        }
         Err(err) => {
-            tracker.mark_unhealthy(id, background_status_code(&err), "background_check_failed")
+            let status = background_status_code(&err);
+            if let Some(ignored) = status.filter(|s| cfg.ignore_statuses.contains(s)) {
+                tracker.record_ignored_check(id, ignored, "ignored_transient_error");
+            } else {
+                tracker.mark_unhealthy(id, status, "background_check_failed");
+            }
         }
     }
 }
@@ -156,9 +153,10 @@ fn timeout(cfg: &BackgroundModelCheck) -> Duration {
 
 fn background_status_code(err: &BridgeError) -> Option<u16> {
     match err {
-        BridgeError::UpstreamStatus { status, .. } => Some(*status),
         BridgeError::Timeout { .. } => Some(408),
-        _ => None,
+        other => other
+            .upstream_status_and_retry_after()
+            .map(|(status, _)| status),
     }
 }
 

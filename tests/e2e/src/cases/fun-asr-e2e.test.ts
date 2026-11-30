@@ -404,7 +404,7 @@ describe("DashScope Fun-ASR native tasks", () => {
       detail: /closed with code 1011/,
       wire: {
         error_code: "transport_error",
-        error_message: "transport error: DashScope closed before the task ended",
+        error_message: "upstream communication failed",
       },
     },
     {
@@ -412,7 +412,7 @@ describe("DashScope Fun-ASR native tasks", () => {
       detail: /websocket read failed: .*reset without closing handshake/i,
       wire: {
         error_code: "transport_error",
-        error_message: "transport error: WebSocket protocol error: Connection reset without closing handshake",
+        error_message: "upstream communication failed",
       },
     },
   ])("reports upstream $alias on the task that received it", async ({ alias, errorClass, status, detail, wire }, ctx) => {
