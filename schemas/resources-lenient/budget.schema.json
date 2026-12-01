@@ -5,7 +5,7 @@
       "description": "The budget is exhausted for everything it applies to.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone in standalone mode and UTC in managed mode.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
           "type": "string"
         },
         "period_start": {
@@ -30,7 +30,7 @@
       "description": "One member's share of a `team_member` budget is exhausted.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone in standalone mode and UTC in managed mode.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
           "type": "string"
         },
         "period_start": {
@@ -56,7 +56,8 @@
       "enum": [
         "day",
         "week",
-        "month"
+        "month",
+        "quarter"
       ],
       "type": "string"
     },
@@ -142,6 +143,27 @@
       ],
       "type": "object"
     },
+    "QuarterlyBudgetState": {
+      "description": "Exhaustion state for a calendar quarter.",
+      "properties": {
+        "exhausted": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BudgetExhausted"
+            }
+          ],
+          "description": "Set while the budget is exhausted for everything it applies to."
+        },
+        "exhausted_members": {
+          "additionalProperties": {
+            "$ref": "#/definitions/BudgetMemberExhausted"
+          },
+          "description": "Members of the team who have exhausted their own share of a `team_member` budget, keyed by member id.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "ResourceTagBudget": {
       "properties": {
         "exhausted": {
@@ -198,7 +220,15 @@
           "$ref": "#/definitions/BudgetPeriod"
         }
       ],
-      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, and a month on the 1st at 00:00."
+      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00 on January 1, April 1, July 1, or October 1."
+    },
+    "quarterly": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/QuarterlyBudgetState"
+        }
+      ],
+      "description": "When present, selects a calendar quarter and supplies the current exhaustion state in place of the top-level marks. A resource tag budget continues to use the exhaustion state in `resource_tag`."
     },
     "resource_tag": {
       "anyOf": [

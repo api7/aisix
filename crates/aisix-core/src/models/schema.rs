@@ -2261,9 +2261,8 @@ pub fn pricing_root_schema() -> Value {
 /// Canonical JSON Schema for the `budget` resource, derived from the
 /// [`Budget`](crate::models::Budget) struct. The write contract adds the
 /// per-scope shape — `tag` only and always for scope `tag`, `scope_ref`
-/// for every other scope, `exhausted_members` only for `team_member` — which
-/// the read contract leaves out: a row missing its target simply matches no
-/// request, which is no worse than not loading it.
+/// for every other scope, and member exhaustion only for `team_member`.
+/// The read contract leaves out these rules so existing documents still load.
 pub fn budget_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Budget>(false);
     let resource_tag = &mut schema["properties"]["resource_tag"];
@@ -2285,7 +2284,12 @@ pub fn budget_root_schema(strict: bool) -> Value {
                     },
                     {
                         "if": { "properties": { "scope": { "const": "team_member" } } },
-                        "else": { "not": { "required": ["exhausted_members"] } }
+                        "else": {
+                            "not": { "required": ["exhausted_members"] },
+                            "properties": {
+                                "quarterly": { "not": { "required": ["exhausted_members"] } }
+                            }
+                        }
                     },
                     {
                         "if": {
@@ -2295,7 +2299,8 @@ pub fn budget_root_schema(strict: bool) -> Value {
                         "then": {
                             "properties": {
                                 "scope": { "const": "org" },
-                                "scope_ref": { "type": "string", "minLength": 1 }
+                                "scope_ref": { "type": "string", "minLength": 1 },
+                                "quarterly": { "not": { "required": ["exhausted"] } }
                             }
                         }
                     }

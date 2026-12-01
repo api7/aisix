@@ -58,8 +58,15 @@ pub struct Budget {
 
     /// Accounting period. Calendar boundaries follow `budget_policy.timezone`
     /// when configured, or UTC when omitted: a day starts at 00:00, a week on
-    /// Monday at 00:00, and a month on the 1st at 00:00.
+    /// Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00
+    /// on January 1, April 1, July 1, or October 1.
     pub period: BudgetPeriod,
+
+    /// When present, selects a calendar quarter and supplies the current
+    /// exhaustion state in place of the top-level marks. A resource tag budget
+    /// continues to use the exhaustion state in `resource_tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarterly: Option<QuarterlyBudgetState>,
 
     /// Set while the budget is exhausted for everything it applies to.
     /// For scope `team_member` it applies to every member of the team.
@@ -76,6 +83,29 @@ pub struct Budget {
     /// shape.
     #[serde(skip)]
     pub(crate) runtime_id: String,
+}
+
+impl Budget {
+    pub fn effective_period(&self) -> BudgetPeriod {
+        if self.quarterly.is_some() {
+            BudgetPeriod::Quarter
+        } else {
+            self.period
+        }
+    }
+}
+
+/// Exhaustion state for a calendar quarter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QuarterlyBudgetState {
+    /// Set while the budget is exhausted for everything it applies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
+
+    /// Members of the team who have exhausted their own share of a
+    /// `team_member` budget, keyed by member id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exhausted_members: BTreeMap<String, BudgetMemberExhausted>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -147,6 +177,7 @@ pub enum BudgetPeriod {
     Day,
     Week,
     Month,
+    Quarter,
 }
 
 impl BudgetPeriod {
@@ -155,6 +186,7 @@ impl BudgetPeriod {
             Self::Day => "day",
             Self::Week => "week",
             Self::Month => "month",
+            Self::Quarter => "quarter",
         }
     }
 }
@@ -169,8 +201,8 @@ pub struct BudgetExhausted {
     /// Exclusive end of the exhausted period as an RFC 3339 timestamp.
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
-    /// matches the start against the current period in the policy timezone
-    /// in standalone mode and UTC in managed mode.
+    /// matches the start against the current period in the policy timezone.
+    /// For day, week, and month budgets in managed mode it uses UTC instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -185,8 +217,8 @@ pub struct BudgetMemberExhausted {
     /// Exclusive end of the exhausted period as an RFC 3339 timestamp.
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
-    /// matches the start against the current period in the policy timezone
-    /// in standalone mode and UTC in managed mode.
+    /// matches the start against the current period in the policy timezone.
+    /// For day, week, and month budgets in managed mode it uses UTC instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -276,7 +308,7 @@ pub struct BudgetPolicy {
     pub closed_grace_seconds: u64,
 
     /// IANA timezone used for calendar budget period boundaries (`day`,
-    /// `week`, `month`). Absent means UTC.
+    /// `week`, `month`, `quarter`). Absent means UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default = "default_timezone")]
     pub timezone: Option<String>,
@@ -334,6 +366,12 @@ fn budget_period_dates(now: DateTime<Utc>, period: BudgetPeriod, tz: Tz) -> (Nai
         BudgetPeriod::Month => {
             let start = day.with_day(1).expect("the 1st exists in every month");
             (start, start + chrono::Months::new(1))
+        }
+        BudgetPeriod::Quarter => {
+            let month = day.month0() / 3 * 3 + 1;
+            let start = NaiveDate::from_ymd_opt(day.year(), month, 1)
+                .expect("the 1st exists in every quarter's starting month");
+            (start, start + chrono::Months::new(3))
         }
     }
 }
@@ -410,6 +448,10 @@ mod tests {
             json!({"scope": "team", "period": "day"}),
             json!({"scope": "team", "scope_ref": "t", "tag": {"key": "k", "value": "v"}, "period": "day"}),
             json!({"scope": "team", "scope_ref": "t", "period": "day", "exhausted_members": {}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted_members": {}}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted": {"period_end": "2027-01-01T00:00:00Z", "reason": {}}}}),
         ] {
             assert!(validate_budget(&doc).is_err(), "strict accepted {doc}");
             assert!(
@@ -423,8 +465,15 @@ mod tests {
                    "exhausted_members": {"u": {"period_start": "2026-10-01T00:00:00Z", "reason": {}}}}),
             json!({"scope": "provider_key", "scope_ref": "pk", "period": "day",
                    "exhausted": {"reason": {"message": "m", "limit": "0.00"}}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "quarter"}),
+            json!({"scope": "team_member", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted_members": {"u": {"period_start": "2026-10-01T00:00:00Z", "reason": {}}}}}),
         ] {
             assert!(validate_budget(&doc).is_ok(), "strict rejected {doc}");
+            assert!(
+                validate_budget_lenient(&doc).is_ok(),
+                "lenient rejected {doc}"
+            );
         }
     }
 
@@ -442,6 +491,14 @@ mod tests {
         assert!(validate_budget(&doc).is_err());
         doc["scope"] = json!("org");
         assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+
+        doc["period"] = json!("month");
+        doc["quarterly"] = json!({});
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        doc["quarterly"]["exhausted"] = json!({"reason": {}});
+        assert!(validate_budget(&doc).is_err());
         assert!(validate_budget_lenient(&doc).is_ok());
     }
 
@@ -650,6 +707,69 @@ mod tests {
             fmt_rfc3339(budget_next_period_start(new_year, BudgetPeriod::Month, tz)),
             "2027-02-01T00:00:00+08:00"
         );
+    }
+
+    #[test]
+    fn quarterly_boundaries_use_local_midnight_on_the_first_day_of_each_quarter() {
+        let tz = Tz::Asia__Singapore;
+        for (boundary, following) in [
+            (utc(2026, 12, 31, 16, 0, 0), utc(2027, 3, 31, 16, 0, 0)),
+            (utc(2027, 3, 31, 16, 0, 0), utc(2027, 6, 30, 16, 0, 0)),
+            (utc(2027, 6, 30, 16, 0, 0), utc(2027, 9, 30, 16, 0, 0)),
+            (utc(2027, 9, 30, 16, 0, 0), utc(2027, 12, 31, 16, 0, 0)),
+        ] {
+            let before = boundary - chrono::Duration::seconds(1);
+            assert_eq!(
+                budget_next_period_start(before, BudgetPeriod::Quarter, tz),
+                boundary
+            );
+            assert_eq!(
+                budget_period_start(boundary, BudgetPeriod::Quarter, tz),
+                boundary
+            );
+            assert_eq!(
+                budget_next_period_start(boundary, BudgetPeriod::Quarter, tz),
+                following
+            );
+        }
+    }
+
+    #[test]
+    fn quarterly_boundaries_follow_skipped_and_repeated_midnights() {
+        let havana = Tz::America__Havana;
+        // Havana skipped midnight on April 1, 1990.
+        let gap_end = utc(1990, 4, 1, 5, 0, 0);
+        assert_eq!(
+            budget_next_period_start(
+                gap_end - chrono::Duration::seconds(1),
+                BudgetPeriod::Quarter,
+                havana
+            ),
+            gap_end
+        );
+        assert_eq!(
+            fmt_rfc3339(budget_period_start(gap_end, BudgetPeriod::Quarter, havana)),
+            "1990-04-01T01:00:00-04:00"
+        );
+
+        let managua = Tz::America__Managua;
+        // Managua observed midnight twice on October 1, 2006.
+        let first_midnight = utc(2006, 10, 1, 5, 0, 0);
+        let second_midnight = utc(2006, 10, 1, 6, 0, 0);
+        assert_eq!(
+            budget_next_period_start(
+                first_midnight - chrono::Duration::seconds(1),
+                BudgetPeriod::Quarter,
+                managua
+            ),
+            first_midnight
+        );
+        for now in [first_midnight, second_midnight] {
+            assert_eq!(
+                budget_period_start(now, BudgetPeriod::Quarter, managua),
+                first_midnight
+            );
+        }
     }
 
     #[test]
