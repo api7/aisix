@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  awaitWindowHeadroom,
   EtcdClient,
   ProxyClient,
   SeedClient,
@@ -16,6 +17,7 @@ const GEMINI = "acl-gemini";
 const EMBEDDING = "acl-embedding";
 const GROUP_ROUTER = "acl-group-router";
 const AVAILABILITY_ROUTER = "acl-availability";
+const CACHE_ROUTER = "acl-cache-router";
 const PREMIUM = "acl-premium";
 const CODE = "acl-code-current";
 const DEFAULT = "acl-default";
@@ -29,11 +31,18 @@ const PROMPT = "review this program";
 const ALL_KEY = "sk-acl-all";
 const CODE_KEY = "sk-acl-code";
 const EMPTY_KEY = "sk-acl-default-only";
+const QUOTA_KEY = "sk-acl-default-only-limited";
 const GEMINI_KEY = "sk-acl-code-glob";
 const GROUP_KEY = "sk-acl-group-entry";
 
 const hash = (key: string) => createHash("sha256").update(key).digest("hex");
 const user = (content: string) => [{ role: "user", content }];
+
+const QUOTA_REQUESTS = [
+  ["/v1/messages", { model: JEV, messages: user(PROMPT), max_tokens: 64 }, "permission_error"],
+  ["/v1/messages/count_tokens", { model: JEV, messages: user(PROMPT) }, "permission_error"],
+  ["/v1/responses", { model: JEV, input: PROMPT }, "permission_denied"],
+] as const;
 
 function vector(text: string): number[] {
   if (text === CODE_EXAMPLE) return [0.8, 0.6];
@@ -230,15 +239,39 @@ describe("semantic router model ACL", () => {
         default: "acl-group",
       },
     });
+    const nativeKey = await seed.createProviderKey({
+      display_name: "acl-native-only-key",
+      provider: "byo", adapter: undefined, api_key: "mock-native",
+      api_base: `${upstream.baseUrl}/v1beta`,
+      apis: { gemini: {} },
+    });
+    const nativeDefault = await seed.createModel({
+      display_name: "acl-native-default", provider: "openai", model_name: "native-default",
+      provider_key_id: nativeKey.id,
+    });
+    ids[CACHE_ROUTER] = (await seed.createModel({
+      display_name: CACHE_ROUTER,
+      semantic: {
+        classifier: { type: "jev", provider_key_id: typesafe.id },
+        routes: [classifierRoutes[1]],
+        default_id: nativeDefault.id,
+      },
+    })).id;
+    await seed.createCachePolicy({ name: "acl-chat-cache", enabled: true, applies_to: `model:${CACHE_ROUTER}` });
 
     await seed.createApiKey({ key_hash: hash(ALL_KEY), allow_all_models: true, allowed_model_ids: [] });
     await seed.createApiKey({
       key_hash: hash(CODE_KEY),
-      allowed_model_ids: [ids[JEV], ids[EMBEDDING], ids[CODE], ids[AVAILABILITY_ROUTER], ids[COOLED], ids[FENCED]],
+      allowed_model_ids: [
+        ids[JEV], ids[EMBEDDING], ids[CODE], ids[AVAILABILITY_ROUTER], ids[COOLED], ids[FENCED], ids[CACHE_ROUTER],
+      ],
       allowed_models: ["*"],
     });
     await seed.createApiKey({
       key_hash: hash(EMPTY_KEY), allowed_model_ids: [ids[JEV], ids[EMBEDDING], ids[DEFAULT], ids[FAILURE]],
+    });
+    await seed.createApiKey({
+      key_hash: hash(QUOTA_KEY), allowed_model_ids: [ids[JEV], ids[DEFAULT]], rate_limit: { rpm: 1 },
     });
     await seed.createApiKey({ key_hash: hash(GEMINI_KEY), allowed_models: [GEMINI, "acl-code-*", DEFAULT] });
     await seed.createApiKey({ key_hash: hash(GROUP_KEY), allowed_models: [GROUP_ROUTER] });
@@ -282,9 +315,7 @@ describe("semantic router model ACL", () => {
 
   test.each([
     ["/v1/chat/completions", { model: JEV, messages: user(PROMPT) }, "permission_denied"],
-    ["/v1/messages", { model: JEV, messages: user(PROMPT), max_tokens: 64 }, "permission_error"],
-    ["/v1/messages/count_tokens", { model: JEV, messages: user(PROMPT) }, "permission_error"],
-    ["/v1/responses", { model: JEV, input: PROMPT }, "permission_denied"],
+    ...QUOTA_REQUESTS,
     [`/v1beta/models/${JEV}:generateContent`, { contents: [{ parts: [{ text: PROMPT }] }] }, "PERMISSION_DENIED"],
     [`/v1beta/models/${JEV}:streamGenerateContent?alt=sse`, { contents: [{ parts: [{ text: PROMPT }] }] }, "PERMISSION_DENIED"],
   ] as const)("refuses an empty candidate pool before decision on %s", async (path, body, type) => {
@@ -292,6 +323,20 @@ describe("semantic router model ACL", () => {
     const before = [decisions.length, chatModels.length];
     await forbidden(await post(EMPTY_KEY, path, body), JEV, type);
     expect([decisions.length, chatModels.length]).toEqual(before);
+  });
+
+  test("refuses an empty candidate pool before charging or enforcing the key's shared RPM", async () => {
+    await awaitWindowHeadroom(10);
+    for (const [path, body, type] of QUOTA_REQUESTS) {
+      await forbidden(await post(QUOTA_KEY, path, body), JEV, type);
+    }
+    await served(await chat(QUOTA_KEY, DEFAULT, PROMPT), DEFAULT, null);
+    const over = await chat(QUOTA_KEY, DEFAULT, PROMPT);
+    expect(over.status).toBe(429);
+    await over.arrayBuffer();
+    for (const [path, body, type] of QUOTA_REQUESTS) {
+      await forbidden(await post(QUOTA_KEY, path, body), JEV, type);
+    }
   });
 
   test("classifies only authorized route descriptions and gives configured ids precedence", async () => {
@@ -322,6 +367,26 @@ describe("semantic router model ACL", () => {
     const criteria = upstream.decisions.at(-1)!.criteria;
     expect(Object.keys(criteria).sort()).toEqual(["no_match", "route_000"]);
     expect(criteria.route_000).toContain("programming requests");
+  });
+
+  test("Gemini skips the warm Chat cache when an unauthorized default uses a native wire", async () => {
+    for (const expected of ["miss", "hit"]) {
+      const response = await post(CODE_KEY, "/v1/chat/completions", {
+        model: CACHE_ROUTER, messages: user(PROMPT), stream: false,
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-aisix-cache")).toBe(expected);
+      expect((await response.json()).choices[0].message.content).toBe(CODE);
+    }
+    const before = upstream.chatModels.length;
+    const response = await post(CODE_KEY, `/v1beta/models/${CACHE_ROUTER}:generateContent`, {
+      contents: [{ parts: [{ text: PROMPT }] }],
+    });
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.candidates[0].content.parts).toEqual([{ text: CODE }]);
+    expect(response.headers.get("x-aisix-cache")).toBeNull();
+    expect(upstream.chatModels.slice(before)).toEqual([CODE]);
   });
 
   test("embeds and scores only authorized examples while sharing cached vectors across keys", async () => {

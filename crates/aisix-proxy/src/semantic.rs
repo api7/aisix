@@ -256,6 +256,51 @@ pub(crate) struct SemanticDispatch {
     pub group: Option<Arc<ResourceEntry<Model>>>,
 }
 
+pub(crate) struct AuthorizedRoutes<'a> {
+    semantic: &'a Semantic,
+    routes: Vec<&'a SemanticRoute>,
+    api_key: &'a ApiKey,
+}
+
+/// Authorize named routes before the request reserves quota. The same
+/// per-request pool is used later for classification and both pin paths.
+pub(crate) fn authorize_routes<'a>(
+    snapshot: &AisixSnapshot,
+    router: &'a Model,
+    model_name: &str,
+    api_key: &'a ApiKey,
+) -> Result<Option<AuthorizedRoutes<'a>>, ProxyError> {
+    let Some(semantic) = &router.semantic else {
+        return Ok(None);
+    };
+    let routes: Vec<_> = semantic
+        .routes
+        .iter()
+        .filter(|route| target_allowed(snapshot, api_key, &route.target_ref(snapshot)))
+        .collect();
+    if routes.is_empty() {
+        return Err(ProxyError::ModelForbidden(model_name.to_owned()));
+    }
+    Ok(Some(AuthorizedRoutes {
+        semantic,
+        routes,
+        api_key,
+    }))
+}
+
+fn target_allowed(snapshot: &AisixSnapshot, api_key: &ApiKey, alias: &str) -> bool {
+    api_key.can_access(snapshot, alias)
+        || snapshot
+            .models
+            .get_by_name(alias)
+            .is_some_and(|entry| entry.value.is_routing())
+}
+
+struct DefaultTarget<'a> {
+    alias: &'a str,
+    authorized: bool,
+}
+
 /// Resolve a semantic router to its dispatch: the attempts of the chosen
 /// target (one direct model, or a model group's members) + the name of the
 /// route that matched (`None` when the request fell through to `default`).
@@ -276,45 +321,34 @@ pub(crate) async fn resolve(
     snapshot: &AisixSnapshot,
     router_entry: &ResourceEntry<Model>,
     model_name: &str,
-    api_key: &ApiKey,
+    authorized_routes: AuthorizedRoutes<'_>,
     prompt: &str,
     request_id: &str,
     routing: RoutingRequest<'_>,
     session: SessionRequest<'_>,
 ) -> Result<SemanticDispatch, ProxyError> {
-    let semantic = router_entry
-        .value
-        .semantic
-        .as_ref()
-        .expect("resolve called on a non-semantic model");
+    let AuthorizedRoutes {
+        semantic,
+        routes,
+        api_key,
+    } = authorized_routes;
     let router = &router_entry.value;
 
     // Every alias this function dispatches to is read through the model
     // reference helpers: a router that names its targets by id keeps
     // working across a rename of any of them, and an id that resolves to
     // nothing behaves as the dangling alias it stands in for.
-    let allowed = |alias: &str| {
-        api_key.can_access(snapshot, alias)
-            || snapshot
-                .models
-                .get_by_name(alias)
-                .is_some_and(|entry| entry.value.is_routing())
-    };
     let forbidden = || ProxyError::ModelForbidden(model_name.to_owned());
-    let routes: Vec<_> = semantic
-        .routes
-        .iter()
-        .filter(|route| allowed(&route.target_ref(snapshot)))
-        .collect();
-    if routes.is_empty() {
-        return Err(forbidden());
-    }
-
     let default_alias = semantic.default_ref(snapshot);
-    let default_target = allowed(&default_alias).then_some(default_alias.as_ref());
+    let default_target = DefaultTarget {
+        alias: default_alias.as_ref(),
+        authorized: target_allowed(snapshot, api_key, &default_alias),
+    };
     let serve_default = || {
-        let alias = default_target.ok_or_else(forbidden)?;
-        select_eligible(state, snapshot, router, routing, alias, None)
+        if !default_target.authorized {
+            return Err(forbidden());
+        }
+        select_eligible(state, snapshot, router, routing, default_target.alias, None)
             .map(|eligible| eligible.into_dispatch(None))
     };
 
@@ -329,7 +363,7 @@ pub(crate) async fn resolve(
                         router,
                         routing,
                         route,
-                        default_target,
+                        &default_target,
                         None,
                         true,
                     )?;
@@ -400,7 +434,7 @@ pub(crate) async fn resolve(
         Err(failure) => {
             note_decision(None, None, Some(SemanticFallback::DecisionFailed));
             return match failure_target(snapshot, semantic) {
-                Some(alias) if allowed(&alias) => {
+                Some(alias) if target_allowed(snapshot, api_key, &alias) => {
                     select_eligible(state, snapshot, router, routing, &alias, None)
                         .map(|eligible| eligible.into_dispatch(None))
                 }
@@ -422,7 +456,7 @@ pub(crate) async fn resolve(
                 router,
                 routing,
                 route,
-                default_target,
+                &default_target,
                 pick.score,
                 false,
             )?;
@@ -458,7 +492,7 @@ pub(crate) async fn resolve(
                             router,
                             routing,
                             winner,
-                            default_target,
+                            &default_target,
                             None,
                             true,
                         )?
@@ -558,7 +592,7 @@ fn serve_route(
     router: &Model,
     routing: RoutingRequest<'_>,
     route: &SemanticRoute,
-    default_target: Option<&str>,
+    default_target: &DefaultTarget<'_>,
     score: Option<f64>,
     pinned: bool,
 ) -> Result<SemanticDispatch, ProxyError> {
@@ -568,7 +602,7 @@ fn serve_route(
         router,
         routing,
         &route.target_ref(snapshot),
-        default_target,
+        Some(default_target),
     )?;
     // `x-aisix-route` reports the route that actually served the request:
     // a winner displaced by its target's gates is a fall-through to
@@ -1396,16 +1430,26 @@ fn select_eligible(
     router: &Model,
     routing: RoutingRequest<'_>,
     primary: &str,
-    fallback_alias: Option<&str>,
+    fallback: Option<&DefaultTarget<'_>>,
 ) -> Result<Eligible, ProxyError> {
     let mut candidates: Vec<(Candidate, bool)> = Vec::with_capacity(2);
     candidates.push((candidate_for_target(snapshot, primary)?, false));
-    if let Some(alias) = fallback_alias {
+    if let Some(default) = fallback.filter(|default| default.alias != primary) {
         // A dangling `default` only matters when it must actually serve;
         // as a mere fallback candidate it is skipped, not fatal.
-        if alias != primary {
-            if let Ok(candidate) = candidate_for_target(snapshot, alias) {
+        if default.authorized {
+            if let Ok(candidate) = candidate_for_target(snapshot, default.alias) {
                 candidates.push((candidate, true));
+            }
+        } else if let Some(admits) = routing.gemini_target {
+            // An ACL-denied default may still affect Gemini's compatibility
+            // with a Chat cache entry keyed on the router alias.
+            if let Some(entry) = snapshot
+                .models
+                .get_by_name(default.alias)
+                .filter(|entry| entry.value.ip_allowed(routing.source_ip))
+            {
+                admits(&entry.value);
             }
         }
     }
