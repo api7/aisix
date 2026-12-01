@@ -463,7 +463,9 @@ impl BudgetGate {
                 let Some(tag) = &budget.resource_tag else {
                     continue;
                 };
-                if let Some(mark) = self.active_mark(budget.period, tag.exhausted.as_ref()) {
+                if let Some(mark) =
+                    self.active_mark(budget.effective_period(), tag.exhausted.as_ref())
+                {
                     if denied
                         .as_ref()
                         .is_none_or(|(current, _)| entry.id < current.id)
@@ -492,18 +494,20 @@ impl BudgetGate {
         budget: &'a Budget,
         user_id: Option<&str>,
     ) -> Option<ActiveMark<'a>> {
-        if let Some(mark) = self.active_mark(budget.period, budget.exhausted.as_ref()) {
+        let period = budget.effective_period();
+        let (exhausted, exhausted_members) = match &budget.quarterly {
+            Some(state) => (&state.exhausted, &state.exhausted_members),
+            None => (&budget.exhausted, &budget.exhausted_members),
+        };
+        if let Some(mark) = self.active_mark(period, exhausted.as_ref()) {
             return Some(mark);
         }
         if budget.scope != BudgetScope::TeamMember {
             return None;
         }
-        let mark = budget.exhausted_members.get(user_id?)?;
-        let resets_at = self.active_until(
-            budget.period,
-            Some(&mark.period_start),
-            mark.period_end.as_deref(),
-        )?;
+        let mark = exhausted_members.get(user_id?)?;
+        let resets_at =
+            self.active_until(period, Some(&mark.period_start), mark.period_end.as_deref())?;
         Some(ActiveMark {
             reason: &mark.reason,
             resets_at,
@@ -544,8 +548,12 @@ impl BudgetGate {
             return (start <= self.now && self.now < end).then(|| end.with_timezone(&self.tz));
         }
         // Before managed budgets carried both boundaries the control plane
-        // counted in UTC. A newer policy can arrive before those marks change.
-        let calendar = if self.managed { Tz::UTC } else { self.tz };
+        // counted in UTC. Quarterly marks have always used the policy timezone.
+        let calendar = if self.managed && period != BudgetPeriod::Quarter {
+            Tz::UTC
+        } else {
+            self.tz
+        };
         (start == budget_period_start(self.now, period, calendar))
             .then(|| budget_next_period_start(self.now, period, calendar).with_timezone(&self.tz))
     }
@@ -591,7 +599,7 @@ impl BudgetGate {
             limit: amount(&doc.limit),
             spent: amount(&doc.spent),
             remaining: amount(&doc.remaining),
-            period: Some(budget.period.as_str().to_string()),
+            period: Some(budget.effective_period().as_str().to_string()),
             period_resets_at: Some(period_resets_at),
             retry_after_seconds: Some(
                 (resets_at.with_timezone(&Utc) - self.now)
@@ -827,6 +835,91 @@ mod tests {
             gate_at(&snap, at(2026, 10, 2, 0), false).key_verdict(&k),
             Verdict::Allow
         ));
+    }
+
+    #[test]
+    fn quarterly_positive_limits_lift_at_local_midnight_and_zero_stays_exhausted() {
+        let snap = snapshot_with(&[
+            (
+                "projected",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-projected", "period": "month",
+                    "exhausted": {"reason": {"message": "compatibility block"}},
+                    "quarterly": {"exhausted": {
+                        "period_start": "2026-10-01T00:00:00+08:00",
+                        "period_end": "2027-01-01T00:00:00+08:00",
+                        "reason": {"limit": "10", "spent": "10"}
+                    }}
+                }),
+            ),
+            (
+                "native",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-native", "period": "quarter",
+                    "exhausted": {
+                        "period_start": "2026-10-01T00:00:00+08:00",
+                        "reason": {"limit": "10", "spent": "10"}
+                    }
+                }),
+            ),
+            (
+                "zero",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-zero", "period": "month",
+                    "quarterly": {"exhausted": {"reason": {"limit": "0"}}}
+                }),
+            ),
+            (
+                "tag-zero",
+                serde_json::json!({
+                    "scope": "org", "scope_ref": "org-1", "period": "month", "quarterly": {},
+                    "resource_tag": {
+                        "kind": "model", "key": "pool", "value": "zero",
+                        "exhausted": {"reason": {"limit": "0"}}
+                    }
+                }),
+            ),
+        ]);
+        insert_policy(&snap, "env-1", Some("Asia/Singapore"));
+        let boundary = Utc.with_ymd_and_hms(2026, 12, 31, 16, 0, 0).unwrap();
+        let mut before = gate_at(&snap, boundary - chrono::Duration::seconds(1), false);
+        before.managed = true;
+        let mut at_boundary = gate_at(&snap, boundary, false);
+        at_boundary.managed = true;
+        for id in ["k-projected", "k-native", "k-zero"] {
+            let key = key(&snap, id, serde_json::json!({}));
+            let Verdict::Exceeded(reason) = before.key_verdict(&key) else {
+                panic!("{id} should be exhausted until the next quarter");
+            };
+            assert_eq!(reason.period.as_deref(), Some("quarter"));
+            assert_eq!(
+                reason.period_resets_at.as_deref(),
+                Some("2027-01-01T00:00:00+08:00")
+            );
+            assert_eq!(reason.retry_after_seconds, Some(1));
+            if id == "k-zero" {
+                let Verdict::Exceeded(reason) = at_boundary.key_verdict(&key) else {
+                    panic!("zero limit remains exhausted in the new quarter");
+                };
+                assert_eq!(
+                    reason.period_resets_at.as_deref(),
+                    Some("2027-04-01T00:00:00+08:00")
+                );
+            } else {
+                assert!(matches!(at_boundary.key_verdict(&key), Verdict::Allow));
+            }
+        }
+        let tags = [("pool".to_owned(), "zero".to_owned())]
+            .into_iter()
+            .collect();
+        let Err(ProxyError::BudgetExceeded(reason)) = at_boundary.check_entry_model(&tags, &[])
+        else {
+            panic!("zero limit on the model tag remains exhausted in the new quarter");
+        };
+        assert_eq!(
+            reason.period_resets_at.as_deref(),
+            Some("2027-04-01T00:00:00+08:00")
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@
     },
     "timezone": {
       "default": "UTC",
-      "description": "IANA timezone used for calendar budget period boundaries (`day`, `week`, `month`). Absent means UTC.",
+      "description": "IANA timezone used for calendar budget period boundaries (`day`, `week`, `month`, `quarter`). Absent means UTC.",
       "type": "string"
     }
   },
