@@ -65,7 +65,8 @@ describe("calendar-quarter budget documents", () => {
       period: "quarter",
       period_resets_at: quarter.localEnd,
     });
-    expect(error.retry_after_seconds).toBeGreaterThanOrEqual(Math.floor((quarter.end - after) / 1000));
+    // Date.now() truncates sub-millisecond time at response receipt.
+    expect(error.retry_after_seconds).toBeGreaterThanOrEqual(Math.floor((quarter.end - after - 1) / 1000));
     expect(error.retry_after_seconds).toBeLessThanOrEqual(Math.floor((quarter.end - before) / 1000));
     expect(res.headers.get("retry-after")).toBe(String(error.retry_after_seconds));
   };
