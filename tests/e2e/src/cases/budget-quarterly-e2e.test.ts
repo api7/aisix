@@ -34,6 +34,7 @@ const callers = {
   zero: "sk-quarter-zero",
   member: "sk-quarter-member",
   teammate: "sk-quarter-teammate",
+  sentinel: "sk-quarter-sentinel",
 };
 
 describe("calendar-quarter budget documents", () => {
@@ -82,7 +83,7 @@ describe("calendar-quarter budget documents", () => {
     const now = Date.now();
     quarter = quarterWindow(now, SINGAPORE);
     // Keep the seeded interval current even if the spec starts just before midnight on quarter end.
-    if (quarter.end - now < 60_000) quarter = quarterWindow(now, HONOLULU);
+    if (quarter.end - now < 3_600_000) quarter = quarterWindow(now, HONOLULU);
     await seed.update("budget_policy", cp.envId, {
       fail_mode: "sticky",
       closed_grace_seconds: 300,
@@ -160,9 +161,8 @@ describe("calendar-quarter budget documents", () => {
     }
     await createCaller(ids.member, callers.member, { team_id: teamId, user_id: memberId });
     await createCaller(ids.teammate, callers.teammate, { team_id: teamId, user_id: teammateId });
-    const sentinel = "sk-quarter-sentinel";
-    await createCaller(randomUUID(), sentinel);
-    const client = new ProxyClient(app.proxyUrl, sentinel);
+    await createCaller(ids.sentinel, callers.sentinel);
+    const client = new ProxyClient(app.proxyUrl, callers.sentinel);
     await waitConfigPropagation(async () => {
       try {
         return (await client.listModels()).status === 200;
@@ -202,7 +202,7 @@ describe("calendar-quarter budget documents", () => {
 
   test("the resource tag keeps its own exhaustion mark and reports a quarterly reset", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    await expectExhausted(callers.clear, "model_tag", "Research budget exhausted.", "quarter-tagged");
-    expect((await chat(callers.clear)).status).toBe(200);
+    await expectExhausted(callers.sentinel, "model_tag", "Research budget exhausted.", "quarter-tagged");
+    expect((await chat(callers.sentinel)).status).toBe(200);
   });
 });
