@@ -132,9 +132,9 @@ pub fn resource_root_schema(resource: &str, strict: bool) -> Value {
     let mut schema = match resource {
         "model" => model_root_schema(strict),
         "api_key" => apikey_root_schema(strict),
-        "provider_key" => provider_key_root_schema(),
+        "provider_key" => provider_key_root_schema(strict),
         "guardrail" => guardrail_root_schema(strict),
-        "guardrail_attachment" => guardrail_attachment_root_schema(),
+        "guardrail_attachment" => guardrail_attachment_root_schema(strict),
         "cache_policy" => cache_policy_root_schema(),
         "observability_exporter" => observability_exporter_root_schema(strict),
         "rate_limit_policy" => rate_limit_policy_root_schema(),
@@ -896,6 +896,9 @@ fn struct_root_schema<T: schemars::JsonSchema>(nullable_options: bool) -> Value 
 /// [`Model`]: crate::models::Model
 pub fn model_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Model>(false);
+    if strict {
+        super::tags::constrain_tags_property(&mut schema);
+    }
     let one_of = if strict {
         super::model::model_one_of_strict()
     } else {
@@ -1361,8 +1364,11 @@ fn require_name_or_id(node: &mut serde_json::Map<String, Value>, name: &str, id:
 /// `Option` representation (`true`): `TelemetryTags` carries fields cp-api
 /// sends as explicit `null` (`branded_provider`/`pk_label`/`byo_label`), and
 /// keeping all optionals nullable matches the resource's wire contract.
-pub fn provider_key_root_schema() -> Value {
+pub fn provider_key_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::ProviderKey>(true);
+    if strict {
+        super::tags::constrain_tags_property(&mut schema);
+    }
     // `schemars` annotates `IpAddr` with `format: "ip"`, which nothing
     // validates: `format` is an annotation in draft-07 and the compiled
     // validators do not opt into checking it. Without a constraint the
@@ -2277,6 +2283,15 @@ pub fn budget_root_schema(strict: bool) -> Value {
                     {
                         "if": { "properties": { "scope": { "const": "team_member" } } },
                         "else": { "not": { "required": ["exhausted_members"] } }
+                    },
+                    {
+                        "if": { "required": ["resource_tag"] },
+                        "then": {
+                            "properties": {
+                                "scope": { "const": "org" },
+                                "scope_ref": { "type": "string", "minLength": 1 }
+                            }
+                        }
                     }
                 ]),
             );
@@ -2505,8 +2520,55 @@ pub fn rate_limit_policy_root_schema() -> Value {
 /// the nullable `Option` representation (`scope_id` is `null` for `env`-scoped
 /// attachments) and stays open (no `deny_unknown_fields`): cp-api includes an
 /// `env_id` the DP ignores.
-pub fn guardrail_attachment_root_schema() -> Value {
-    struct_root_schema::<crate::models::GuardrailAttachment>(true)
+pub fn guardrail_attachment_root_schema(strict: bool) -> Value {
+    let mut schema = struct_root_schema::<crate::models::GuardrailAttachment>(true);
+    schema["allOf"] = json!([
+        {
+            "if": { "required": ["model_tag"] },
+            "then": {
+                "required": ["scope_id"],
+                "properties": {
+                    "scope_type": { "const": "env" },
+                    "scope_id": { "type": "null" },
+                    "model_tag": { "type": "object" }
+                },
+                "not": { "required": ["exclusion"] }
+            }
+        },
+        {
+            "if": { "required": ["exclusion"] },
+            "then": {
+                "required": ["scope_id", "enabled"],
+                "properties": {
+                    "scope_type": { "const": "env" },
+                    "scope_id": { "type": "null" },
+                    "enabled": { "const": false },
+                    "exclusion": { "type": "object" }
+                }
+            }
+        }
+    ]);
+    schema["definitions"]["GuardrailExclusion"]["allOf"] = json!([
+        {
+            "if": { "properties": { "scope_type": { "const": "model_tag" } } },
+            "then": {
+                "required": ["model_tag"],
+                "properties": { "model_tag": { "type": "object" } },
+                "not": { "required": ["scope_id"] }
+            },
+            "else": {
+                "required": ["scope_id"],
+                "properties": { "scope_id": { "type": "string" } },
+                "not": { "required": ["model_tag"] }
+            }
+        }
+    ]);
+    if strict {
+        for name in ["GuardrailExclusion", "GuardrailModelTag"] {
+            schema["definitions"][name]["additionalProperties"] = json!(false);
+        }
+    }
+    schema
 }
 
 #[cfg(test)]

@@ -73,6 +73,10 @@ enum Upstream {
     OpenAi,
 }
 
+pub(crate) fn uses_foundry_credential(key: &aisix_core::ProviderKey) -> bool {
+    matches!(Upstream::of(&key.provider), Some(Upstream::Foundry))
+}
+
 impl Upstream {
     fn of(provider: &str) -> Option<Self> {
         match provider.trim().to_ascii_lowercase().as_str() {
@@ -165,7 +169,7 @@ async fn handle(
     let api_key_id = auth.entry.id.clone();
     let model_name = doc.model().unwrap_or("").to_string();
 
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     // No guardrail chain is ever resolved on these endpoints, so the audit
     // the emitters read stays empty.
     let audit = crate::usage_attr::GuardrailAudit::default();
@@ -400,6 +404,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::Decisions,
         &model_name,
         &model_entry,
         routing_out,

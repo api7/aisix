@@ -94,22 +94,28 @@ pub enum PolicyDimension {
     /// tag (`AuthenticatedKey::tags`). Holds the key, already checked against
     /// [`TAG_KEY_PATTERN`].
     Tag(String),
+    /// `model_tag:<key>`: tags of the addressed entry, routing group and target.
+    ModelTag(String),
+    /// `provider_key_tag:<key>`: tags of the actual upstream credential.
+    ProviderKeyTag(String),
 }
 
 /// The wire prefix of the tag dimension, shared by both dimension enums.
 const TAG_PREFIX: &str = "tag:";
+const MODEL_TAG_PREFIX: &str = "model_tag:";
+const PROVIDER_KEY_TAG_PREFIX: &str = "provider_key_tag:";
 
 /// Parse `tag:<key>`, `None` when `name` is not a well-formed tag
 /// dimension.
-fn parse_tag_dimension(name: &str) -> Option<String> {
-    name.strip_prefix(TAG_PREFIX)
+fn parse_tag_dimension(name: &str, prefix: &str) -> Option<String> {
+    name.strip_prefix(prefix)
         .filter(|key| is_valid_tag_key(key))
         .map(str::to_owned)
 }
 
 /// The `tag:<key>` branch of both dimension schemas.
-fn tag_dimension_pattern() -> String {
-    format!("^{TAG_PREFIX}{}", &TAG_KEY_PATTERN[1..])
+fn tag_dimension_pattern(prefix: &str) -> String {
+    format!("^{prefix}{}", &TAG_KEY_PATTERN[1..])
 }
 
 impl PolicyDimension {
@@ -123,6 +129,8 @@ impl PolicyDimension {
             Self::ModelName => "model_name".into(),
             Self::Provider => "provider".into(),
             Self::Tag(key) => format!("{TAG_PREFIX}{key}").into(),
+            Self::ModelTag(key) => format!("{MODEL_TAG_PREFIX}{key}").into(),
+            Self::ProviderKeyTag(key) => format!("{PROVIDER_KEY_TAG_PREFIX}{key}").into(),
         }
     }
 
@@ -138,7 +146,14 @@ impl PolicyDimension {
     /// quota gate evaluates model-property policies where the concrete
     /// model is known (per routing target), see `aisix-proxy::quota`.
     pub fn is_model_property(&self) -> bool {
-        matches!(self, Self::Model | Self::ModelName | Self::Provider)
+        matches!(
+            self,
+            Self::Model
+                | Self::ModelName
+                | Self::Provider
+                | Self::ModelTag(_)
+                | Self::ProviderKeyTag(_)
+        )
     }
 }
 
@@ -153,8 +168,12 @@ impl std::str::FromStr for PolicyDimension {
             "model" => Self::Model,
             "model_name" => Self::ModelName,
             "provider" => Self::Provider,
-            other => parse_tag_dimension(other)
+            other => parse_tag_dimension(other, TAG_PREFIX)
                 .map(Self::Tag)
+                .or_else(|| parse_tag_dimension(other, MODEL_TAG_PREFIX).map(Self::ModelTag))
+                .or_else(|| {
+                    parse_tag_dimension(other, PROVIDER_KEY_TAG_PREFIX).map(Self::ProviderKeyTag)
+                })
                 .ok_or_else(|| format!("unknown condition dimension `{other}`"))?,
         })
     }
@@ -207,7 +226,7 @@ impl schemars::JsonSchema for PolicyDimension {
                 fixed("provider", "Dispatched model's `provider` (models.dev catalog id)."),
                 {
                     "type": "string",
-                    "pattern": tag_dimension_pattern(),
+                    "pattern": tag_dimension_pattern(TAG_PREFIX),
                     "description": "`tag:<key>` — the request's effective value of the \
                         cost-attribution tag `<key>`: on a request authenticated by a JWT, the \
                         value its provider's `tag_claims` reads from the token; else the API \
@@ -215,6 +234,16 @@ impl schemars::JsonSchema for PolicyDimension {
                         that of the member its `user_id` names. A string dimension: it admits `==`, `~=`, `in`, `~~` and `~*`. A \
                         request with no value for the key matches neither the condition nor its \
                         negation, exactly like `team` on a key that belongs to no team.",
+                },
+                {
+                    "type": "string",
+                    "pattern": tag_dimension_pattern(MODEL_TAG_PREFIX),
+                    "description": "Tag on the addressed model entry, an intermediate model group selected by a semantic model, or the dispatched model. Positive operators match any of these values.",
+                },
+                {
+                    "type": "string",
+                    "pattern": tag_dimension_pattern(PROVIDER_KEY_TAG_PREFIX),
+                    "description": "Tag on the Provider Key used for the current upstream attempt.",
                 },
             ],
         }))
@@ -233,6 +262,8 @@ pub enum GroupByDimension {
     ApiKey,
     Model,
     Provider,
+    /// The resolved Provider Key id.
+    ProviderKey,
     /// `tag:<key>`: one counter per effective value of the tag.
     Tag(String),
 }
@@ -247,6 +278,7 @@ impl GroupByDimension {
             Self::Model => "model".into(),
             Self::Provider => "provider".into(),
             Self::Tag(key) => format!("{TAG_PREFIX}{key}").into(),
+            Self::ProviderKey => "provider_key".into(),
         }
     }
 
@@ -262,7 +294,8 @@ impl GroupByDimension {
             Self::ApiKey => (2, ""),
             Self::Model => (3, ""),
             Self::Provider => (4, ""),
-            Self::Tag(key) => (5, key.as_str()),
+            Self::ProviderKey => (5, ""),
+            Self::Tag(key) => (6, key.as_str()),
         }
     }
 }
@@ -277,7 +310,8 @@ impl std::str::FromStr for GroupByDimension {
             "api_key" => Self::ApiKey,
             "model" => Self::Model,
             "provider" => Self::Provider,
-            other => parse_tag_dimension(other)
+            "provider_key" => Self::ProviderKey,
+            other => parse_tag_dimension(other, TAG_PREFIX)
                 .map(Self::Tag)
                 .ok_or_else(|| format!("unknown group_by dimension `{other}`"))?,
         })
@@ -315,10 +349,10 @@ impl schemars::JsonSchema for GroupByDimension {
                 `model_name` is excluded (it duplicates `model` as a counter identity, less \
                 precisely).",
             "oneOf": [
-                { "type": "string", "enum": ["team", "member", "api_key", "model", "provider"] },
+                { "type": "string", "enum": ["team", "member", "api_key", "model", "provider", "provider_key"] },
                 {
                     "type": "string",
-                    "pattern": tag_dimension_pattern(),
+                    "pattern": tag_dimension_pattern(TAG_PREFIX),
                     "description": "`tag:<key>` — one counter per effective value of the \
                         cost-attribution tag `<key>` (on a request authenticated by a JWT, what \
                         its provider's `tag_claims` reads from the token; else the API key's own \
@@ -591,6 +625,11 @@ pub struct ConditionInput<'a> {
     /// `tag:<key>` dimensions. `None` — like an empty set — means the
     /// request carries no tag dimension at all.
     pub tags: Option<&'a Tags>,
+    pub model_tags: Option<&'a Tags>,
+    pub routing_parent_model_tags: Option<&'a Tags>,
+    pub routing_group_model_tags: Option<&'a Tags>,
+    pub provider_key_id: Option<&'a str>,
+    pub provider_key_tags: Option<&'a Tags>,
 }
 
 impl<'a> ConditionInput<'a> {
@@ -602,12 +641,12 @@ impl<'a> ConditionInput<'a> {
             PolicyDimension::Model => self.model,
             PolicyDimension::ModelName => self.model_name,
             PolicyDimension::Provider => self.provider,
-            PolicyDimension::Tag(key) => self.tag(key),
+            PolicyDimension::Tag(key) => {
+                self.tags.and_then(|tags| tags.get(key)).map(String::as_str)
+            }
+            PolicyDimension::ModelTag(key) => tag(self.model_tags, key),
+            PolicyDimension::ProviderKeyTag(key) => tag(self.provider_key_tags, key),
         }
-    }
-
-    fn tag(&self, key: &str) -> Option<&'a str> {
-        self.tags.and_then(|tags| tags.get(key)).map(String::as_str)
     }
 
     /// The caller-addressed parent's value for a model-property
@@ -622,6 +661,10 @@ impl<'a> ConditionInput<'a> {
                 self.routing_parent_model_name,
                 self.routing_group_model_name,
             ],
+            PolicyDimension::ModelTag(key) => [
+                tag(self.routing_parent_model_tags, key),
+                tag(self.routing_group_model_tags, key),
+            ],
             _ => [None, None],
         }
     }
@@ -633,9 +676,18 @@ impl<'a> ConditionInput<'a> {
             GroupByDimension::ApiKey => self.api_key,
             GroupByDimension::Model => self.model,
             GroupByDimension::Provider => self.provider,
-            GroupByDimension::Tag(key) => self.tag(key),
+            GroupByDimension::Tag(key) => {
+                self.tags.and_then(|tags| tags.get(key)).map(String::as_str)
+            }
+            GroupByDimension::ProviderKey => self.provider_key_id,
         }
     }
+}
+
+fn tag<'a>(tags: Option<&'a Tags>, key: &str) -> Option<&'a str> {
+    tags.and_then(|tags| tags.get(key))
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
 }
 
 /// Evaluate a condition list against the request (implicit AND across
@@ -661,9 +713,10 @@ fn eval_leaf(leaf: &PolicyCondition, input: &ConditionInput<'_>) -> bool {
     // A request without the dimension matches neither the condition nor
     // its negation: it is outside the dimension's universe, not in the
     // complement set. (`team ∉ {T}` must not capture team-less keys.)
-    let Some(var) = input.get(&leaf.dimension) else {
-        return false;
-    };
+    let values = input
+        .get(&leaf.dimension)
+        .into_iter()
+        .chain(input.routing_parents(&leaf.dimension).into_iter().flatten());
     // Model dimensions carry a {dispatched target, requested parent}
     // pair on a routing dispatch (plus the group between them under a
     // semantic router) — the request's model-identity SET.
@@ -675,13 +728,13 @@ fn eval_leaf(leaf: &PolicyCondition, input: &ConditionInput<'_>) -> bool {
     // operator vocabulary (and the dashboard's normalization) is
     // built on; `negate` then flips the combined result, so a negated
     // leaf excluding the parent excludes every request addressed to it.
-    let raw = eval_model_pair(
-        leaf,
-        Some(eval_operator(leaf, var)),
-        input.routing_parents(&leaf.dimension),
-    )
-    .expect("a known primary value settles the pair");
-    raw != leaf.negate
+    let mut predicates = values.map(|value| eval_operator(leaf, value)).peekable();
+    predicates.peek().is_some()
+        && (if leaf.operator == ConditionOperator::Ne {
+            predicates.all(|matches| matches)
+        } else {
+            predicates.any(|matches| matches)
+        } != leaf.negate)
 }
 
 /// The un-negated result of a leaf over the primary value and the routing
@@ -729,7 +782,34 @@ pub fn eval_condition_nodes_for_any_member(
     nodes: &[ConditionNode],
     input: &ConditionInput<'_>,
 ) -> Option<bool> {
-    kleene_and(nodes.iter().map(|n| eval_node_for_any_member(n, input)))
+    kleene_and(nodes.iter().map(|n| eval_partial_node(n, input, true)))
+}
+
+/// Evaluate with only the addressed model known. A distinct dispatch
+/// target can contribute model properties and an upstream credential can
+/// contribute its tags. A direct entry already fixes the model properties.
+pub fn eval_condition_nodes_for_entry(
+    nodes: &[ConditionNode],
+    entry: &ConditionInput<'_>,
+    distinct_target: bool,
+) -> Option<bool> {
+    if !distinct_target {
+        return kleene_and(
+            nodes
+                .iter()
+                .map(|node| eval_partial_node(node, entry, false)),
+        );
+    }
+    let known = ConditionInput {
+        routing_parent_model: entry.model,
+        routing_parent_model_name: entry.model_name,
+        routing_parent_model_tags: entry.model_tags,
+        routing_group_model: None,
+        routing_group_model_name: None,
+        routing_group_model_tags: None,
+        ..*entry
+    };
+    eval_condition_nodes_for_any_member(nodes, &known)
 }
 
 fn kleene_and(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
@@ -748,14 +828,18 @@ fn kleene_or(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     kleene_and(values.map(|v| v.map(|b| !b))).map(|b| !b)
 }
 
-fn eval_node_for_any_member(node: &ConditionNode, input: &ConditionInput<'_>) -> Option<bool> {
+fn eval_partial_node(
+    node: &ConditionNode,
+    input: &ConditionInput<'_>,
+    distinct_target: bool,
+) -> Option<bool> {
     match node {
-        ConditionNode::Leaf(leaf) => eval_leaf_for_any_member(leaf, input),
+        ConditionNode::Leaf(leaf) => eval_partial_leaf(leaf, input, distinct_target),
         ConditionNode::Group(group) => {
             let children = group
                 .children
                 .iter()
-                .map(|c| eval_node_for_any_member(c, input));
+                .map(|c| eval_partial_node(c, input, distinct_target));
             let raw = match group.logic {
                 ConditionLogic::And => kleene_and(children),
                 ConditionLogic::Or => kleene_or(children),
@@ -765,17 +849,20 @@ fn eval_node_for_any_member(node: &ConditionNode, input: &ConditionInput<'_>) ->
     }
 }
 
-fn eval_leaf_for_any_member(leaf: &PolicyCondition, input: &ConditionInput<'_>) -> Option<bool> {
+fn eval_partial_leaf(
+    leaf: &PolicyCondition,
+    input: &ConditionInput<'_>,
+    distinct_target: bool,
+) -> Option<bool> {
     let raw = match leaf.dimension {
-        PolicyDimension::Provider => None,
-        PolicyDimension::Model | PolicyDimension::ModelName => {
+        PolicyDimension::ProviderKeyTag(_) => None,
+        PolicyDimension::Provider if distinct_target => None,
+        PolicyDimension::Model | PolicyDimension::ModelName | PolicyDimension::ModelTag(_)
+            if distinct_target =>
+        {
             eval_model_pair(leaf, None, input.routing_parents(&leaf.dimension))
         }
-        // The caller's own dimensions: the same for every member.
-        PolicyDimension::Team
-        | PolicyDimension::Member
-        | PolicyDimension::ApiKey
-        | PolicyDimension::Tag(_) => return Some(eval_leaf(leaf, input)),
+        _ => return Some(eval_leaf(leaf, input)),
     };
     raw.map(|r| r != leaf.negate)
 }
@@ -910,6 +997,7 @@ mod tests {
             routing_group_model: None,
             routing_group_model_name: None,
             tags: None,
+            ..Default::default()
         }
     }
 
@@ -922,6 +1010,52 @@ mod tests {
             routing_parent_model_name: Some("chat-group"),
             ..input()
         }
+    }
+
+    #[test]
+    fn model_tags_test_the_set_of_present_values_before_negating() {
+        use ConditionOperator::{Eq, Ne};
+
+        let entry = Tags::from([("pool".into(), "sg".into())]);
+        let target = Tags::from([("pool".into(), "us".into())]);
+        let empty = Tags::from([("pool".into(), String::new())]);
+        let dimension = || PolicyDimension::ModelTag("pool".into());
+        let check = |node, input| eval_condition_nodes(&[node], input);
+
+        let selection = ConditionInput {
+            model_tags: Some(&target),
+            routing_parent_model_tags: Some(&entry),
+            ..routed_input()
+        };
+        assert!(check(leaf(dimension(), Eq, one("sg")), &selection));
+        assert!(!check(leaf(dimension(), Ne, one("sg")), &selection));
+        assert!(!check(neg_leaf(dimension(), Eq, one("sg")), &selection));
+        assert!(check(leaf(dimension(), Ne, one("eu")), &selection));
+
+        let missing_target = ConditionInput {
+            model_tags: None,
+            ..selection
+        };
+        assert!(check(leaf(dimension(), Eq, one("sg")), &missing_target));
+        let no_value = ConditionInput {
+            model_tags: Some(&empty),
+            ..Default::default()
+        };
+        assert!(!check(leaf(dimension(), Ne, one("sg")), &no_value));
+        assert!(!check(neg_leaf(dimension(), Eq, one("sg")), &no_value));
+
+        let requested = ConditionInput {
+            model_tags: Some(&entry),
+            ..input()
+        };
+        assert_eq!(
+            eval_condition_nodes_for_entry(&[leaf(dimension(), Eq, one("sg"))], &requested, true,),
+            Some(true)
+        );
+        assert_eq!(
+            eval_condition_nodes_for_entry(&[leaf(dimension(), Eq, one("eu"))], &requested, true,),
+            None
+        );
     }
 
     #[test]

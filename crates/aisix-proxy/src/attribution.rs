@@ -444,6 +444,7 @@ impl LineTokens {
 
 #[derive(Default)]
 struct Cell {
+    resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
     cancel: CancelContext,
     /// See [`PendingAccessLog`]. `Some` only between a streaming handler
@@ -655,6 +656,8 @@ pub(crate) struct InternalCall {
     /// The Model the call went to, empty for an inline classifier.
     pub(crate) model_id: String,
     pub(crate) model_name: String,
+    pub(crate) model_tags: aisix_core::Tags,
+    pub(crate) provider_key_tags: aisix_core::Tags,
     /// The Provider Key the call went out on.
     pub(crate) provider_key_id: String,
     pub(crate) dispatched: bool,
@@ -1033,6 +1036,19 @@ fn write_line(line: ReadyLine, sizes: (Option<u64>, Option<u64>), span: Option<t
 
 tokio::task_local! {
     static CURRENT: Arc<RequestAttribution>;
+}
+
+pub(crate) fn pin_resource_tags(state: &crate::ProxyState, snap: &aisix_core::AisixSnapshot) {
+    let _ = CURRENT.try_with(|req| {
+        req.lock().resource_tags = Some(state.resource_tags.for_snapshot(snap));
+    });
+}
+
+pub(crate) fn resource_tags() -> Option<Arc<crate::usage_attr::ResourceTagSnapshot>> {
+    CURRENT
+        .try_with(|req| req.lock().resource_tags.clone())
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn user_agent() -> Option<Arc<crate::client_ip::InboundUserAgent>> {

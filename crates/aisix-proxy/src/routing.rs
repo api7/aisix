@@ -596,6 +596,7 @@ pub(crate) async fn dispatch_with_failover<T, P, U, F, Fut>(
     auth: &crate::auth::AuthenticatedKey,
     request_reservation: &mut aisix_ratelimit::MultiReservation,
     client: &crate::client_ip::ClientContext,
+    credential_surface: crate::dispatch::CredentialSurface,
     requested_name: &str,
     entry: &aisix_core::ResourceEntry<Model>,
     telemetry: &mut crate::attempt::RoutingTelemetry,
@@ -611,7 +612,8 @@ where
 {
     use crate::attempt::{AttemptRecord, AttemptTarget};
 
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let attempt_models = resolve_attempt_models(
         &state.routing,
         &state.runtime_status,
@@ -628,6 +630,7 @@ where
             context_origin: None,
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
     )?;
@@ -638,12 +641,16 @@ where
         .unwrap_or(&[]);
     let n = attempt_models.len();
     let mut last_err: Option<ProxyError> = None;
-    let mut target_gate =
-        crate::quota::TargetGate::new(routing.is_some().then_some(crate::quota::RoutingParent {
+    let mut target_gate = crate::quota::TargetGate::new(
+        routing.is_some().then_some(crate::quota::RoutingParent {
             name: &entry.value.display_name,
             entry_id: &entry.id,
+            tags: Some(&entry.value.tags),
             group: None,
-        }));
+        }),
+        requested_name,
+        credential_surface,
+    );
     'targets: for (i, target) in attempt_models.into_iter().enumerate() {
         let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
@@ -688,6 +695,7 @@ where
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
@@ -1455,6 +1463,8 @@ pub(crate) struct RoutingRequest<'a> {
     /// exhausted is not a candidate, and a direct model on one is refused.
     /// `None` only in tests that exercise no budget.
     pub budget: Option<&'a crate::budget::BudgetGate>,
+    /// The entry tags already checked before a semantic router chose this group.
+    pub checked_ancestor_tags: Option<&'a aisix_core::Tags>,
     /// The caller, for a semantic router's classifier call to render the
     /// request headers a direct call renders. `None` only in tests.
     pub client: Option<&'a crate::client_ip::ClientContext>,
@@ -1493,6 +1503,8 @@ fn targets_allowed_for_ip(
 fn targets_within_budget(
     snapshot: &AisixSnapshot,
     gate: &crate::budget::BudgetGate,
+    checked_model_tags: &[Option<&aisix_core::Tags>],
+    client: Option<&crate::client_ip::ClientContext>,
     targets: Vec<RoutingTarget>,
 ) -> Result<Vec<RoutingTarget>, ProxyError> {
     let mut refusal: Option<ProxyError> = None;
@@ -1503,7 +1515,7 @@ fn targets_within_budget(
             let Some(entry) = snapshot.models.get_by_name(&t.model) else {
                 return true;
             };
-            match gate.check_model(&entry.value) {
+            match gate.check_model(snapshot, &entry.value, checked_model_tags, client) {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::debug!(
@@ -1553,7 +1565,12 @@ pub(crate) fn resolve_attempt_models(
             return Err(crate::gemini::unsupported_target());
         }
         if let Some(gate) = req.budget {
-            gate.check_model(virtual_model)?;
+            gate.check_model(
+                snapshot,
+                virtual_model,
+                &[req.checked_ancestor_tags],
+                req.client,
+            )?;
         }
         return Ok(vec![AttemptModel {
             id: virtual_id.to_string(),
@@ -1562,6 +1579,10 @@ pub(crate) fn resolve_attempt_models(
             weight: 1,
         }]);
     };
+
+    if let Some(gate) = req.budget {
+        gate.check_entry_model(&virtual_model.tags, &[req.checked_ancestor_tags])?;
+    }
 
     // Tag/metadata pre-filter: narrow the targets to those eligible for this
     // request's routing tags, then let the configured strategy order whatever
@@ -1629,7 +1650,10 @@ pub(crate) fn resolve_attempt_models(
     // allowlist — it must not consume a `max_fallbacks` slot, and it has no
     // "try anyway".
     let mut eligible = match req.budget {
-        Some(gate) => targets_within_budget(snapshot, gate, eligible)?,
+        Some(gate) => {
+            let checked = [req.checked_ancestor_tags, Some(&virtual_model.tags)];
+            targets_within_budget(snapshot, gate, &checked, req.client, eligible)?
+        }
         None => eligible,
     };
     if let Some(admits) = req.gemini_target {

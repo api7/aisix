@@ -1674,7 +1674,7 @@ pub async fn create_video(
     let model_name = body.model.clone();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // See `embeddings`: filled inside `dispatch_create` so the failure
     // branch — where a guardrail block lands — stamps the enforced hits
@@ -1877,6 +1877,7 @@ async fn dispatch_create(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1938,6 +1939,7 @@ async fn dispatch_create(
         auth,
         &mut reservation,
         client,
+        crate::dispatch::CredentialSurface::Bearer,
         &body.model,
         &model_entry,
         routing_out,
@@ -2137,7 +2139,7 @@ pub async fn get_video(
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let (target, task_id, requested_alias) =
         match resolve_get_target(&snapshot, &auth, &video_id, &client) {
@@ -2152,7 +2154,12 @@ pub async fn get_video(
         // (AISIX-Cloud#1118 decision 3): a client polling a task it
         // already paid an RPM slot to submit must not starve itself.
         // Key-level layers still apply.
-        let reservation = crate::quota::enforce(&state, &snapshot, &auth, None).await?;
+        let key = (!target.forwarded_client.claims("authorization"))
+            .then(|| snapshot.provider_keys.get_by_id(&target.pk_id))
+            .flatten();
+        let reservation =
+            crate::quota::enforce_single_attempt(&state, &snapshot, &auth, None, key.as_deref())
+                .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_id)?;
         let result = poll_task(&state, &target, &task_id, &client.request_id).await;
         reservation
@@ -2218,7 +2225,7 @@ pub async fn video_content(
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let (target, task_id, _) = match resolve_get_target(&snapshot, &auth, &video_id, &client) {
         Ok(resolved) => resolved,
@@ -2229,7 +2236,12 @@ pub async fn video_content(
 
     let result: Result<(Response, bool), ProxyError> = async {
         // Same model-layer exemption as the poll route (see get_video).
-        let reservation = crate::quota::enforce(&state, &snapshot, &auth, None).await?;
+        let key = (!target.forwarded_client.claims("authorization"))
+            .then(|| snapshot.provider_keys.get_by_id(&target.pk_id))
+            .flatten();
+        let reservation =
+            crate::quota::enforce_single_attempt(&state, &snapshot, &auth, None, key.as_deref())
+                .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_id)?;
         let result = poll_task(&state, &target, &task_id, &client.request_id).await;
         reservation

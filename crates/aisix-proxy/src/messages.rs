@@ -126,7 +126,7 @@ pub async fn messages(
     // One snapshot for the whole request (#941): the handle this already
     // loaded to resolve the model now also serves dispatch, the terminal
     // metric emits and the usage events, instead of each loading its own.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let model_id = crate::model_resolve::resolve_model(&snapshot, &model_name)
         .map(|e| e.id.clone())
         .unwrap_or_default();
@@ -582,6 +582,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -727,7 +728,8 @@ async fn dispatch(
     // so both endpoints dispatch Model Groups identically (#471).
     // A semantic router picks its target here (classifying the newest user
     // text), shared with /v1/chat/completions.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let budget_gate = crate::budget::gate(state, snapshot)
+        .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -744,6 +746,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -783,7 +786,11 @@ async fn dispatch(
     // record (#655).
     let n = attempt_models.len();
     let mut last_err: Option<ProxyError> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&model_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&model_entry),
+        &model_name,
+        crate::dispatch::CredentialSurface::Messages,
+    );
     'targets: for (i, target) in attempt_models.iter().enumerate() {
         let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
@@ -837,6 +844,7 @@ async fn dispatch(
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
@@ -7605,6 +7613,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,
@@ -7685,6 +7694,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,

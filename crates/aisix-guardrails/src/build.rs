@@ -1357,6 +1357,7 @@ fn build_index_from_snapshot_reported(
     instances: &mut GuardrailInstances,
 ) -> (GuardrailIndex, Vec<GuardrailBuildRejection>, BuildReuse) {
     let mut entries = Vec::new();
+    let mut exclusions = std::collections::HashMap::<_, Vec<_>>::new();
     let mut rejected = BTreeMap::<String, GuardrailBuildRejection>::new();
     let mut reuse = BuildReuse::default();
 
@@ -1371,6 +1372,20 @@ fn build_index_from_snapshot_reported(
 
     for attachment_arc in attachment_entries.iter() {
         let attachment = &attachment_arc.value;
+        if let Some(exclusion) = &attachment.exclusion {
+            if exclusion.enabled
+                && !attachment.enabled
+                && attachment.scope_type == GuardrailScopeType::Env
+                && attachment.scope_id.is_none()
+                && attachment.model_tag.is_none()
+            {
+                exclusions
+                    .entry(attachment.guardrail_id.clone())
+                    .or_default()
+                    .push(exclusion.clone());
+            }
+            continue;
+        }
         if !attachment.enabled {
             continue;
         }
@@ -1407,7 +1422,10 @@ fn build_index_from_snapshot_reported(
             };
 
         let scope_kind = match attachment.scope_type {
-            GuardrailScopeType::Env => ScopeKind::Env,
+            GuardrailScopeType::Env => attachment
+                .model_tag
+                .as_ref()
+                .map_or(ScopeKind::Env, |tag| ScopeKind::ModelTag(tag.clone())),
             GuardrailScopeType::Model => ScopeKind::Model,
             GuardrailScopeType::McpServer => ScopeKind::McpServer,
             GuardrailScopeType::ApiKey => ScopeKind::ApiKey,
@@ -1429,7 +1447,7 @@ fn build_index_from_snapshot_reported(
 
     instances.retain_present(guardrails);
     (
-        GuardrailIndex::from_entries(entries),
+        GuardrailIndex::from_entries(entries, exclusions),
         rejected.into_values().collect(),
         reuse,
     )
@@ -3119,6 +3137,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -3183,6 +3202,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -3230,6 +3250,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -3285,6 +3306,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "any",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "any",
             team_id: None,
@@ -3642,6 +3664,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "any-model",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "any-key",
             team_id: None,
@@ -3787,6 +3810,7 @@ mod tests {
         RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -3864,6 +3888,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -4297,6 +4322,7 @@ mod tests {
         let chain = live.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4381,6 +4407,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -4613,6 +4640,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-A",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4664,6 +4692,7 @@ mod tests {
         let matched = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "mcp-A",
             api_key_id: "k",
             team_id: None,
@@ -4673,6 +4702,7 @@ mod tests {
         let other_server = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "mcp-B",
             api_key_id: "k",
             team_id: None,
@@ -4682,6 +4712,7 @@ mod tests {
         let llm = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-A",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4724,6 +4755,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-OTHER",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,

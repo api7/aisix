@@ -304,7 +304,7 @@ pub async fn entry(
     req: Request,
 ) -> Response {
     let started = Instant::now();
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let host = inbound_host(&req);
     let path = req.uri().path().to_string();
 
@@ -644,6 +644,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: route_id,
         model_id: "",
+        model_tags: None,
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -771,16 +772,6 @@ async fn dispatch(
         .map(|pk| pk.value.provider.to_ascii_lowercase())
         .filter(|prov| !prov.is_empty())
         .and_then(|prov| body_model_rate_limit(snapshot, &prov, &body_bytes));
-    let reservation = crate::quota::enforce(state, snapshot, &auth, model_rl.as_ref())
-        .await
-        .map_err(|e| RouteError::of(e, &auth))?;
-    // The injected credential's own budget, after the key's: when both are
-    // exhausted the key's is the more specific answer.
-    if let Some(pk) = pk_entry.as_ref() {
-        crate::budget::gate(state, snapshot)
-            .check_provider_key(&pk.id)
-            .map_err(|e| RouteError::of(e, &auth))?;
-    }
 
     // ----- outbound request -----
 
@@ -966,6 +957,22 @@ async fn dispatch(
                 builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
             }
         }
+    }
+
+    let reservation = crate::quota::enforce_single_attempt(
+        state,
+        snapshot,
+        &auth,
+        model_rl.as_ref(),
+        pk_entry.as_deref().filter(|_| !caller_credential),
+    )
+    .await
+    .map_err(|e| RouteError::of(e, &auth))?;
+    // The configured credential's ID budget remains independent of its tags.
+    if let Some(pk) = pk_entry.as_ref() {
+        crate::budget::gate(state, snapshot)
+            .check_provider_key(&pk.id)
+            .map_err(|e| RouteError::of(e, &auth))?;
     }
 
     builder = builder.header("x-aisix-request-id", &client.request_id);

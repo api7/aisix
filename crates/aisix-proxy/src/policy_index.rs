@@ -17,6 +17,7 @@ pub(crate) struct PolicyIndex {
     entries: Vec<Entry>,
     by_value: HashMap<PolicyDimension, HashMap<String, Vec<usize>>>,
     fallback: Vec<usize>,
+    has_resource_policy: bool,
 }
 
 impl PolicyIndex {
@@ -26,8 +27,10 @@ impl PolicyIndex {
             entries: table.entries(),
             by_value: HashMap::new(),
             fallback: Vec::new(),
+            has_resource_policy: false,
         };
         for (position, entry) in index.entries.iter().enumerate() {
+            index.has_resource_policy |= entry.value.references_resource_tags();
             if let Some((dimension, values)) = selector(&entry.value) {
                 let by_value = index.by_value.entry(dimension).or_default();
                 for value in values {
@@ -38,6 +41,10 @@ impl PolicyIndex {
             }
         }
         index
+    }
+
+    pub(crate) fn has_resource_policy(&self) -> bool {
+        self.has_resource_policy
     }
 
     /// A superset of matching policies. Full conditions, schedules and the

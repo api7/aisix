@@ -280,7 +280,7 @@ impl Task {
         )
         .await?;
         client.caller = auth.caller();
-        let snap = state.snapshot.load();
+        let snap = state.load_dispatch_snapshot();
         let entry = crate::model_resolve::resolve_model(&snap, &self.model)
             .ok_or_else(|| ProxyError::ModelNotFound(self.model.clone()))?;
         if !auth.key().can_access(&snap, &self.model) {
@@ -344,6 +344,7 @@ impl Task {
             .resolve(&aisix_guardrails::RequestContext {
                 passthrough_route_id: "",
                 model_id: &entry.id,
+                model_tags: Some(&entry.value.tags),
                 mcp_server_id: "",
                 api_key_id: &auth.entry.id,
                 team_id: auth.key().team_id.as_deref(),
@@ -353,7 +354,7 @@ impl Task {
         let start = run.to_string();
         self.scan(&chain, &start, None, true).await?;
         crate::budget::gate(state, &snap).check_provider_key(&pk.id)?;
-        let reservation = crate::quota::enforce(
+        let reservation = crate::quota::enforce_single_attempt(
             state,
             &snap,
             auth,
@@ -362,6 +363,7 @@ impl Task {
                 &entry.id,
                 model,
             )),
+            (!forwarded.claims("authorization")).then_some(pk.as_ref()),
         )
         .await?;
         let idle = crate::routing::effective_timeouts(model, None, state.default_timeouts).stream;

@@ -406,6 +406,7 @@ describe("internal model calls as child usage events (#2075)", () => {
     const embeddingKey = await seed.createProviderKey({
       display_name: "icu-2075-embed-pk",
       api_key: "sk-embedding-mock",
+      tags: { source: "embedding-key" },
       api_base: `${embed.baseUrl}/v1`,
     });
     for (const [name, upstreamModel] of [
@@ -419,6 +420,7 @@ describe("internal model calls as child usage events (#2075)", () => {
         provider: "openai",
         model_name: upstreamModel,
         provider_key_id: embeddingKey.id,
+        tags: { source: name },
         embedding: { dimensions: 4, normalize: true },
       });
       ids[name] = model.id;
@@ -427,6 +429,7 @@ describe("internal model calls as child usage events (#2075)", () => {
     const chatKey = await seed.createProviderKey({
       display_name: "icu-2075-chat-pk",
       api_key: "sk-chat-mock",
+      tags: { source: "chat-key" },
       api_base: `${upstream.baseUrl}/v1`,
     });
     const streamKey = await seed.createProviderKey({
@@ -447,6 +450,7 @@ describe("internal model calls as child usage events (#2075)", () => {
         provider: "openai",
         model_name: "gpt-4o-mini",
         provider_key_id: chatKey.id,
+        tags: { source: name },
       });
       ids[name] = model.id;
     }
@@ -459,6 +463,7 @@ describe("internal model calls as child usage events (#2075)", () => {
     ids[STREAM_ROUTE_TARGET] = streamTarget.id;
     const group = await seed.createModel({
       display_name: ROUTE_GROUP,
+      tags: { source: ROUTE_GROUP },
       routing: { strategy: "failover", targets: [{ model: ROUTE_GROUP_MEMBER }] },
     });
     ids[ROUTE_GROUP] = group.id;
@@ -472,6 +477,7 @@ describe("internal model calls as child usage events (#2075)", () => {
     ) => {
       const model = await seed.createModel({
         display_name: name,
+        tags: { source: name },
         semantic: {
           embedding_model: embeddingModel,
           routes: [{ name: "route-topic", target, examples: [example], threshold: 0.9 }],
@@ -629,6 +635,9 @@ describe("internal model calls as child usage events (#2075)", () => {
     expectChildOf(child, parent);
     // One batch: the prompt and the cold route example.
     expectEmbeddingChild(child, "semantic_route_embedding", ids[EMBED_MODEL]!, EMBED_MODEL, 20);
+    expect(child.get("resource_tags.requested_model.source")).toBe(EMBED_MODEL);
+    expect(child.get("resource_tags.model.source")).toBe(EMBED_MODEL);
+    expect(child.get("resource_tags.provider_key.source")).toBe("embedding-key");
 
     expectParentUsage(parent);
     expect(parent.get("requested_model")).toBe(ROUTER_MODEL);
@@ -644,6 +653,10 @@ describe("internal model calls as child usage events (#2075)", () => {
     const { parent, children } = split(await rowsOf(response.requestId));
     expect(parent.get("route_target_model_id")).toBe(ids[ROUTE_GROUP]);
     expect(parent.get("model_id")).toBe(ids[ROUTE_GROUP_MEMBER]);
+    expect(parent.get("resource_tags.requested_model.source")).toBe(GROUP_ROUTER_MODEL);
+    expect(parent.get("resource_tags.route_target_model.source")).toBe(ROUTE_GROUP);
+    expect(parent.get("resource_tags.model.source")).toBe(ROUTE_GROUP_MEMBER);
+    expect(parent.get("resource_tags.provider_key.source")).toBe("chat-key");
     expect(children.map((c) => c.get("internal_call_purpose"))).toEqual(["semantic_route_embedding"]);
   });
 

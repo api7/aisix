@@ -319,9 +319,34 @@ impl RateLimitPolicy {
             .as_deref()
             .is_some_and(|nodes| nodes.iter().any(node_refs))
             || self.group_by.as_deref().is_some_and(|dims| {
-                dims.iter()
-                    .any(|d| matches!(d, GroupByDimension::Model | GroupByDimension::Provider))
+                dims.iter().any(|d| {
+                    matches!(
+                        d,
+                        GroupByDimension::Model
+                            | GroupByDimension::Provider
+                            | GroupByDimension::ProviderKey
+                    )
+                })
             })
+    }
+
+    pub fn references_resource_tags(&self) -> bool {
+        use super::policy_conditions::PolicyDimension;
+        fn references_tags(node: &ConditionNode) -> bool {
+            match node {
+                ConditionNode::Leaf(leaf) => matches!(
+                    leaf.dimension,
+                    PolicyDimension::ModelTag(_) | PolicyDimension::ProviderKeyTag(_)
+                ),
+                ConditionNode::Group(group) => group.children.iter().any(references_tags),
+            }
+        }
+        self.conditions.iter().flatten().any(references_tags)
+            || self
+                .group_by
+                .iter()
+                .flatten()
+                .any(|dim| *dim == GroupByDimension::ProviderKey)
     }
 
     /// Cross-field checks the JSON Schema cannot express, applied by

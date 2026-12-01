@@ -195,9 +195,12 @@ impl ModelCaller for ProxyModelCaller<'_> {
         })?;
         // A member whose provider key's budget is exhausted is a failed
         // member; for the judge, a failed ensemble.
-        if let Err(err) =
-            crate::budget::gate(self.state, self.snapshot).check_provider_key(&pk_entry.id)
-        {
+        if let Err(err) = crate::budget::gate(self.state, self.snapshot).check_model(
+            self.snapshot,
+            model,
+            &[self.routing_parent.tags],
+            Some(self.client),
+        ) {
             tracing::warn!(member = %target, error = %err, "ensemble sub-call refused by its provider key's budget");
             return Err(CallError::from(BridgeError::upstream_status(
                 err.status().as_u16(),
@@ -232,14 +235,20 @@ impl ModelCaller for ProxyModelCaller<'_> {
         // that exceeds its own limit becomes a failed sub-call: the panel drops
         // it toward `min_responses`, and the judge surfaces it as a 429 judge
         // failure. An unlimited member reserves nothing (zero overhead).
+        let selected_key = crate::dispatch::selected_provider_key(
+            self.snapshot,
+            model,
+            Some(self.client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
         let reservation = crate::quota::reserve_model_only(
             self.state,
             self.snapshot,
             self.auth,
             target,
-            &entry.id,
-            model,
+            &entry,
             Some(self.routing_parent),
+            selected_key.as_deref(),
         )
         .await
         .map_err(|e| {

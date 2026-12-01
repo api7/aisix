@@ -163,6 +163,17 @@ impl JobTarget {
     fn provider_label(&self) -> &str {
         self.model_entry.value.provider.as_deref().unwrap_or("")
     }
+
+    fn configured_credential(&self) -> Option<&ResourceEntry<ProviderKey>> {
+        let slot = if self.adapter == Adapter::AzureOpenai
+            && !aisix_provider_azure_openai::uses_entra_credentials(&self.secret)
+        {
+            "api-key"
+        } else {
+            "authorization"
+        };
+        (!self.forwarded_client.claims(slot)).then_some(self.pk_entry.as_ref())
+    }
 }
 
 fn supported_adapter(pk: &ProviderKey) -> Option<Adapter> {
@@ -584,6 +595,7 @@ fn job_guardrail_context<'a>(
     aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &target.model_entry.id,
+        model_tags: Some(&target.model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1115,7 +1127,7 @@ pub(crate) async fn create_file(
             form = form.text(name, v);
         }
 
-        let snapshot = &**snapshot.insert(state.snapshot.load());
+        let snapshot = &**snapshot.insert(state.load_dispatch_snapshot());
         crate::usage_attr::note_failure_request(snapshot, || Value::Object(captured).to_string());
 
         if !saw_file {
@@ -1127,7 +1139,7 @@ pub(crate) async fn create_file(
         let wanted = form_model.or_else(|| explicit_model(&params, &headers));
         let target = resolve_target(snapshot, &auth, wanted.as_deref(), &client)?;
 
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             snapshot,
             &auth,
@@ -1136,6 +1148,7 @@ pub(crate) async fn create_file(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            target.configured_credential(),
         )
         .await?;
         crate::budget::gate(&state, snapshot).check_provider_key(&target.pk_entry.id)?;
@@ -1336,7 +1349,7 @@ pub(crate) async fn create_batch(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     crate::usage_attr::note_failure_request(&snapshot, || {
         String::from_utf8_lossy(&body).into_owned()
     });
@@ -1392,7 +1405,7 @@ pub(crate) async fn create_batch(
             &mut applied,
         )
         .await?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1401,6 +1414,7 @@ pub(crate) async fn create_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            target.configured_credential(),
         )
         .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
@@ -1473,13 +1487,13 @@ pub(crate) async fn get_batch(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let result = async {
         require_safe_upstream_id(&raw)?;
         let wanted = embedded.or_else(|| explicit_model(&params, &headers));
         let target = resolve_target(&snapshot, &auth, wanted.as_deref(), &client)?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1488,6 +1502,7 @@ pub(crate) async fn get_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            target.configured_credential(),
         )
         .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
@@ -1520,7 +1535,7 @@ pub(crate) async fn get_batch(
         // batch downloads the output JSONL and emits real token usage.
         if status == StatusCode::OK {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                maybe_attribute_batch(&state, &auth, &client, &target, &raw, &v);
+                maybe_attribute_batch(&state, &snapshot, &auth, &client, &target, &raw, &v);
             }
         }
 
@@ -1648,7 +1663,7 @@ pub(crate) async fn create_ft_job(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     crate::usage_attr::note_failure_request(&snapshot, || {
         String::from_utf8_lossy(&body).into_owned()
     });
@@ -1701,7 +1716,7 @@ pub(crate) async fn create_ft_job(
             &mut applied,
         )
         .await?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1710,6 +1725,7 @@ pub(crate) async fn create_ft_job(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            target.configured_credential(),
         )
         .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
@@ -1891,7 +1907,7 @@ async fn forward_simple(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     if let Some(body) = &spec.body {
         crate::usage_attr::note_failure_request(&snapshot, || {
             String::from_utf8_lossy(body).into_owned()
@@ -1923,7 +1939,7 @@ async fn forward_simple(
             )
             .await?;
         }
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1932,6 +1948,7 @@ async fn forward_simple(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            target.configured_credential(),
         )
         .await?;
         crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
@@ -2055,6 +2072,7 @@ fn batch_attribution_request_id(raw_batch_id: &str, idx: usize, multi: bool) -> 
 /// (see [`batch_attribution_request_id`]).
 fn maybe_attribute_batch(
     state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     // The request that observed completion — the same one the caller
     // identity below is taken from.
@@ -2083,6 +2101,7 @@ fn maybe_attribute_batch(
     }
 
     let state = state.clone();
+    let resource_tags = state.resource_tags.for_snapshot(snapshot);
     let api_key_id = auth.entry.id.clone();
     // The caller that observed the batch complete, resolved now: its
     // member, team and tags are what the attribution rows carry, so with
@@ -2103,6 +2122,7 @@ fn maybe_attribute_batch(
     tokio::spawn(async move {
         if let Err(e) = attribute_batch_usage(
             &state,
+            &resource_tags,
             &api_key_id,
             jwt.as_ref(),
             &caller,
@@ -2137,6 +2157,7 @@ fn maybe_attribute_batch(
 #[allow(clippy::too_many_arguments)]
 async fn attribute_batch_usage(
     state: &ProxyState,
+    resource_tags: &crate::usage_attr::ResourceTagSnapshot,
     api_key_id: &str,
     jwt: Option<&std::sync::Arc<crate::auth::JwtIdentity>>,
     caller: &aisix_gateway::CallerIdentity,
@@ -2297,6 +2318,7 @@ async fn attribute_batch_usage(
             ..Default::default()
         };
         crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
+        resource_tags.stamp(&mut event);
         // Attribution names the identity that observed completion — the
         // same caller the event's api_key_id already reflects.
         crate::usage_attr::apply_caller_identity(&mut event, jwt, caller);

@@ -36,7 +36,7 @@ use aisix_core::models::{
 };
 use std::collections::HashSet;
 
-use aisix_core::RateLimit;
+use aisix_core::{ProviderKey, RateLimit, ResourceEntry, Tags};
 use aisix_ratelimit::MultiReservation;
 
 use crate::auth::AuthenticatedKey;
@@ -58,6 +58,7 @@ pub(crate) struct ModelRateLimit {
     /// The model's `provider` — the value of the `provider` condition
     /// dimension. `None` on routing/ensemble/semantic parents.
     pub provider: Option<String>,
+    pub tags: Tags,
     /// Whether the entry is a virtual parent (routing / ensemble /
     /// semantic): its concrete targets reserve their own model layers
     /// per attempt, so the request gate defers model-property
@@ -82,6 +83,7 @@ impl ModelRateLimit {
             entry_id: model_entry_id.to_owned(),
             limits,
             provider: model.provider.clone(),
+            tags: model.tags.clone(),
             routing_parent: model.is_routing() || model.is_ensemble() || model.is_semantic(),
         }
     }
@@ -97,6 +99,7 @@ pub(crate) struct RoutingParent<'a> {
     pub name: &'a str,
     /// The parent's resource entry id.
     pub entry_id: &'a str,
+    pub tags: Option<&'a Tags>,
     /// The model group a semantic router's chosen target is, when it is
     /// one: its members' policies match the group as well as the router.
     pub group: Option<RoutingGroup<'a>>,
@@ -108,6 +111,7 @@ pub(crate) struct RoutingParent<'a> {
 pub(crate) struct RoutingGroup<'a> {
     pub name: &'a str,
     pub entry_id: &'a str,
+    pub tags: Option<&'a Tags>,
 }
 
 /// The request's condition-dimension values at this gate point. Model
@@ -133,7 +137,28 @@ fn condition_input<'a>(
         routing_group_model: routing_parent.and_then(|p| p.group).map(|g| g.entry_id),
         routing_group_model_name: routing_parent.and_then(|p| p.group).map(|g| g.name),
         tags: Some(&auth.tags),
+        model_tags: model_rl.map(|m| &m.tags),
+        routing_parent_model_tags: routing_parent.and_then(|p| p.tags),
+        routing_group_model_tags: routing_parent.and_then(|p| p.group).and_then(|g| g.tags),
+        ..Default::default()
     }
+}
+
+fn with_provider_key<'a>(
+    mut input: ConditionInput<'a>,
+    key: Option<&'a ResourceEntry<ProviderKey>>,
+) -> ConditionInput<'a> {
+    if let Some(key) = key {
+        input.provider_key_id = Some(&key.id);
+        input.provider_key_tags = Some(&key.value.tags);
+    }
+    input
+}
+
+#[derive(Clone, Copy)]
+enum RequestDispatch<'a> {
+    Routed,
+    Single(Option<&'a ResourceEntry<ProviderKey>>),
 }
 
 /// Which scan of the policy table this is. Every policy reserves at
@@ -152,6 +177,8 @@ enum PolicyPhase {
         defer_model_properties: bool,
     },
     ModelTarget,
+    DirectTarget,
+    SingleAttempt,
     /// A model group a semantic router chose: only the classic `model`
     /// scope naming the group, which its own request gate would have
     /// reserved had the caller addressed it.
@@ -178,6 +205,9 @@ fn match_policy_layer(
         return match_conditional_layer(policy, policy_entry_id, input, phase);
     }
     // —— classic form ——
+    if phase == PolicyPhase::DirectTarget {
+        return None;
+    }
     let (Some(scope), Some(scope_ref)) = (policy.scope, policy.scope_ref.as_deref()) else {
         // Load-time validation rejects formless rows; nothing to enforce.
         return None;
@@ -226,12 +256,35 @@ fn match_conditional_layer(
     phase: PolicyPhase,
 ) -> Option<PolicyLayer> {
     let follows_model = policy.references_model_property();
-    let due_here = match phase {
-        PolicyPhase::Request {
-            defer_model_properties,
-        } => !(follows_model && defer_model_properties),
-        PolicyPhase::ModelTarget => follows_model,
-        PolicyPhase::GroupTarget => false,
+    let due_here = if policy.references_resource_tags() {
+        match phase {
+            PolicyPhase::Request {
+                defer_model_properties,
+            } if input.model.is_some() => {
+                resource_policy_matches_entry(policy, input, defer_model_properties)
+            }
+            PolicyPhase::ModelTarget => {
+                let entry = ConditionInput {
+                    model: input.routing_parent_model,
+                    model_name: input.routing_parent_model_name,
+                    model_tags: input.routing_parent_model_tags,
+                    ..*input
+                };
+                !resource_policy_matches_entry(policy, &entry, true)
+            }
+            PolicyPhase::DirectTarget => !resource_policy_matches_entry(policy, input, false),
+            PolicyPhase::GroupTarget => false,
+            PolicyPhase::SingleAttempt | PolicyPhase::Request { .. } => true,
+        }
+    } else {
+        match phase {
+            PolicyPhase::Request {
+                defer_model_properties,
+            } => !(follows_model && defer_model_properties),
+            PolicyPhase::ModelTarget => follows_model,
+            PolicyPhase::DirectTarget | PolicyPhase::GroupTarget => false,
+            PolicyPhase::SingleAttempt => true,
+        }
     };
     if !due_here {
         return None;
@@ -264,6 +317,23 @@ fn match_conditional_layer(
         return None;
     }
     Some(PolicyLayer { bucket_key, limits })
+}
+
+fn resource_policy_matches_entry(
+    policy: &RateLimitPolicy,
+    input: &ConditionInput<'_>,
+    distinct_target: bool,
+) -> bool {
+    !policy.group_by.iter().flatten().any(|dim| {
+        matches!(
+            dim,
+            GroupByDimension::Model | GroupByDimension::Provider | GroupByDimension::ProviderKey
+        )
+    }) && aisix_core::models::eval_condition_nodes_for_entry(
+        policy.conditions.as_deref().unwrap_or_default(),
+        input,
+        distinct_target,
+    ) == Some(true)
 }
 
 /// Escape a `group_by` segment value for the bucket key. CP-written
@@ -363,6 +433,7 @@ async fn reserve_layers(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
     mcp_server: Option<&str>,
+    dispatch: RequestDispatch<'_>,
 ) -> Result<MultiReservation, ProxyError> {
     // Starts empty so the common no-limits request never allocates;
     // the first reservation (if any) grows it on demand.
@@ -373,6 +444,7 @@ async fn reserve_layers(
         auth,
         model_rl,
         mcp_server,
+        dispatch,
         &mut reservations,
     )
     .await
@@ -391,6 +463,7 @@ async fn reserve_request_layers(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
     mcp_server: Option<&str>,
+    dispatch: RequestDispatch<'_>,
     reservations: &mut Vec<aisix_ratelimit::Reservation>,
 ) -> Result<(), ProxyError> {
     // Layer 1: API key inline rate limit.
@@ -437,9 +510,15 @@ async fn reserve_request_layers(
     }
 
     // Layer 4+: Rate limit policies from snapshot.
-    let input = condition_input(auth, model_rl, None);
-    let phase = PolicyPhase::Request {
-        defer_model_properties: model_rl.is_some_and(|m| m.routing_parent),
+    let mut input = condition_input(auth, model_rl, None);
+    let phase = match dispatch {
+        RequestDispatch::Routed => PolicyPhase::Request {
+            defer_model_properties: model_rl.is_some_and(|m| m.routing_parent),
+        },
+        RequestDispatch::Single(key) => {
+            input = with_provider_key(input, key);
+            PolicyPhase::SingleAttempt
+        }
     };
     reserve_policy_layers(state, snapshot, &input, phase, reservations, None).await
 }
@@ -537,6 +616,7 @@ async fn reserve_policy_layers(
 /// which has no caller-facing half, so every policy there counts per call.
 fn is_caller_facing(policy: &RateLimitPolicy, input: &ConditionInput<'_>) -> bool {
     policy.is_conditional()
+        && !policy.references_resource_tags()
         && !policy
             .group_by
             .iter()
@@ -599,7 +679,44 @@ pub(crate) async fn enforce(
     model_rl: Option<&ModelRateLimit>,
 ) -> Result<MultiReservation, ProxyError> {
     crate::budget::enforce_key(state, snapshot, auth)?;
-    let reserved = reserve_layers(state, snapshot, auth, model_rl, None).await;
+    let reserved = reserve_layers(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Routed,
+    )
+    .await;
+    refresh_remaining(state, snapshot, auth, model_rl);
+    reserved
+}
+
+/// A single-shot route with the upstream credential already selected.
+pub(crate) async fn enforce_single_attempt(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    model_rl: Option<&ModelRateLimit>,
+    provider_key: Option<&ResourceEntry<ProviderKey>>,
+) -> Result<MultiReservation, ProxyError> {
+    crate::budget::enforce_key(state, snapshot, auth)?;
+    let budget = crate::budget::gate(state, snapshot);
+    if let Some(model) = model_rl {
+        budget.check_entry_model(&model.tags, &[])?;
+    }
+    if let Some(key) = provider_key {
+        budget.check_provider_key_tags(&key.value.tags)?;
+    }
+    let reserved = reserve_layers(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Single(provider_key),
+    )
+    .await;
     refresh_remaining(state, snapshot, auth, model_rl);
     reserved
 }
@@ -659,7 +776,15 @@ pub(crate) async fn enforce_mcp(
     mcp_server: &str,
 ) -> Result<MultiReservation, ProxyError> {
     crate::budget::enforce_key(state, snapshot, auth)?;
-    reserve_layers(state, snapshot, auth, None, Some(mcp_server)).await
+    reserve_layers(
+        state,
+        snapshot,
+        auth,
+        None,
+        Some(mcp_server),
+        RequestDispatch::Routed,
+    )
+    .await
 }
 
 /// The budget gauge labels of `auth`, shared by every emit site so the
@@ -688,7 +813,15 @@ pub(crate) async fn enforce_rate_limit(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
 ) -> Result<MultiReservation, ProxyError> {
-    let reserved = reserve_layers(state, snapshot, auth, model_rl, None).await;
+    let reserved = reserve_layers(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Routed,
+    )
+    .await;
     if reserved.is_err() {
         refresh_remaining(state, snapshot, auth, model_rl);
     }
@@ -719,13 +852,24 @@ pub(crate) async fn reserve_model_only(
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     model_name: &str,
-    model_entry_id: &str,
-    model: &aisix_core::Model,
+    model: &ResourceEntry<aisix_core::Model>,
     routing_parent: Option<RoutingParent<'_>>,
+    provider_key: Option<&ResourceEntry<ProviderKey>>,
 ) -> Result<MultiReservation, ProxyError> {
-    let mrl = ModelRateLimit::from_model(model_name, model_entry_id, model);
-    let input = condition_input(auth, Some(&mrl), routing_parent);
-    reserve_target_layers(state, snapshot, &mrl, &input, None).await
+    let mrl = ModelRateLimit::from_model(model_name, &model.id, &model.value);
+    let input = with_provider_key(
+        condition_input(auth, Some(&mrl), routing_parent),
+        provider_key,
+    );
+    reserve_target_layers(
+        state,
+        snapshot,
+        &mrl,
+        &input,
+        PolicyPhase::ModelTarget,
+        None,
+    )
+    .await
 }
 
 /// Reserve what binds a model group a semantic router chose as its target,
@@ -784,17 +928,20 @@ async fn reserve_target_layers(
     snapshot: &aisix_core::AisixSnapshot,
     mrl: &ModelRateLimit,
     input: &ConditionInput<'_>,
+    phase: PolicyPhase,
     mut caller_scoped: Option<&mut CallerScoped<'_>>,
 ) -> Result<MultiReservation, ProxyError> {
     let mut reservations = Vec::new();
     let reserved = async {
         // Inline model rate limit.
-        if let Some(ref limits) = mrl.limits {
-            let key = format!("model:{}", mrl.bucket_name);
-            let r = pre_commit(state, snapshot, &key, limits)
-                .await
-                .map_err(|e| reject(state, e, "model", None))?;
-            reservations.push(r);
+        if phase != PolicyPhase::DirectTarget {
+            if let Some(ref limits) = mrl.limits {
+                let key = format!("model:{}", mrl.bucket_name);
+                let r = pre_commit(state, snapshot, &key, limits)
+                    .await
+                    .map_err(|e| reject(state, e, "model", None))?;
+                reservations.push(r);
+            }
         }
         // Policies that follow the model to this target. The condition
         // input carries the {target, caller-addressed parent} pair so a
@@ -804,7 +951,7 @@ async fn reserve_target_layers(
             state,
             snapshot,
             input,
-            PolicyPhase::ModelTarget,
+            phase,
             &mut reservations,
             caller_scoped.as_deref_mut(),
         )
@@ -859,6 +1006,8 @@ async fn reserve_target_layers(
 /// reserved, so reserving again would double-count it (AISIX-Cloud#1087).
 pub(crate) struct TargetGate<'a> {
     parent: Option<RoutingParent<'a>>,
+    requested_model: &'a str,
+    surface: crate::dispatch::CredentialSurface,
     caller_held: HashSet<String>,
     admitted: bool,
     refused: bool,
@@ -867,9 +1016,15 @@ pub(crate) struct TargetGate<'a> {
 impl<'a> TargetGate<'a> {
     /// `routing_parent` is the caller-addressed group; `None` for a direct
     /// dispatch.
-    pub(crate) fn new(routing_parent: Option<RoutingParent<'a>>) -> Self {
+    pub(crate) fn new(
+        routing_parent: Option<RoutingParent<'a>>,
+        requested_model: &'a str,
+        surface: crate::dispatch::CredentialSurface,
+    ) -> Self {
         Self {
             parent: routing_parent,
+            requested_model,
+            surface,
             caller_held: HashSet::new(),
             admitted: false,
             refused: false,
@@ -893,19 +1048,51 @@ impl<'a> TargetGate<'a> {
         target_name: &str,
         target_entry_id: &str,
         target: &aisix_core::Model,
+        client: &crate::client_ip::ClientContext,
     ) -> Result<Option<MultiReservation>, ProxyError> {
-        let Some(parent) = self.parent else {
+        let direct = self.parent.is_none();
+        let has_resource_policy = !snapshot.rate_limit_policies.is_empty()
+            && state
+                .policy_index
+                .for_table(&snapshot.rate_limit_policies)
+                .has_resource_policy();
+        if direct && !has_resource_policy {
             self.admitted = true;
             return Ok(None);
+        }
+        let name = if direct {
+            self.requested_model
+        } else {
+            target_name
         };
-        let mrl = ModelRateLimit::from_model(target_name, target_entry_id, target);
-        let input = condition_input(auth, Some(&mrl), Some(parent));
+        let mrl = ModelRateLimit::from_model(name, target_entry_id, target);
+        let key = has_resource_policy
+            .then(|| {
+                crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface)
+            })
+            .flatten();
+        let input = with_provider_key(
+            condition_input(auth, Some(&mrl), self.parent),
+            key.as_deref(),
+        );
         let mut caller_scoped = CallerScoped {
             held: &self.caller_held,
             taken: Vec::new(),
         };
-        let reserved =
-            reserve_target_layers(state, snapshot, &mrl, &input, Some(&mut caller_scoped)).await;
+        let phase = if direct {
+            PolicyPhase::DirectTarget
+        } else {
+            PolicyPhase::ModelTarget
+        };
+        let reserved = reserve_target_layers(
+            state,
+            snapshot,
+            &mrl,
+            &input,
+            phase,
+            Some(&mut caller_scoped),
+        )
+        .await;
         let taken = caller_scoped.taken;
         match reserved {
             Ok(member) => {
@@ -1026,6 +1213,7 @@ mod tests {
             entry_id: entry_id.to_owned(),
             limits: None,
             provider: provider.map(str::to_owned),
+            tags: Tags::new(),
             routing_parent: false,
         }
     }
@@ -1121,6 +1309,7 @@ mod tests {
                     routing_group_model: None,
                     routing_group_model_name: None,
                     tags: None,
+                    ..Default::default()
                 };
                 for phase in [REQUEST, REQUEST_DEFERRING, PolicyPhase::ModelTarget] {
                     let layer = |entry: &ResourceEntry<RateLimitPolicy>| {
@@ -1440,6 +1629,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1469,6 +1659,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1484,6 +1675,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1565,9 +1757,11 @@ mod tests {
         let parent = RoutingParent {
             name: "router",
             entry_id: "router-1",
+            tags: None,
             group: Some(RoutingGroup {
                 name: "chat-group",
                 entry_id: "group-1",
+                tags: None,
             }),
         };
         let input = condition_input(&auth, Some(&target), Some(parent));

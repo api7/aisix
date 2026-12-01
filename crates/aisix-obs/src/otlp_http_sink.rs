@@ -1264,6 +1264,14 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     for (key, value) in &event.tags {
         attributes.push(attr_string(&format!("aisix.tags.{key}"), value));
     }
+    for (resource, tags) in event.resource_tags.maps() {
+        for (key, value) in tags {
+            attributes.push(attr_string(
+                &format!("aisix.resource_tags.{resource}.{key}"),
+                value,
+            ));
+        }
+    }
     if !event.model_id.is_empty() {
         attributes.push(attr_string("aisix.model_id", &event.model_id));
     }

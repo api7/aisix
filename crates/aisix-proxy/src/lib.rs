@@ -5052,6 +5052,8 @@ data: [DONE]\n\n"
             tags: Default::default(),
         };
 
+        let target = ResourceEntry::new("model-id-1", target, 1);
+
         // Suspended: max_requests=1 would deny the second reservation
         // (pre_commit counts stick even when the reservation drops
         // uncommitted) — both succeed because nothing is reserved.
@@ -5061,8 +5063,8 @@ data: [DONE]\n\n"
                 &state.snapshot.load(),
                 &auth,
                 "mg-member",
-                "model-id-1",
                 &target,
+                None,
                 None,
             )
             .await;
@@ -5084,8 +5086,8 @@ data: [DONE]\n\n"
             &state.snapshot.load(),
             &auth,
             "mg-member",
-            "model-id-1",
             &target,
+            None,
             None,
         )
         .await
@@ -5096,8 +5098,8 @@ data: [DONE]\n\n"
                 &state.snapshot.load(),
                 &auth,
                 "mg-member",
-                "model-id-1",
                 &target,
+                None,
                 None,
             )
             .await

@@ -229,7 +229,7 @@ pub(crate) async fn serve(
     // the terminal metric emits and the usage events all read this handle
     // instead of loading their own, so a request sees ONE config generation
     // rather than one per emit.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let outcome = dispatch(
         state,
         &snapshot,
@@ -1644,6 +1644,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_id,
+        model_tags: Some(&virtual_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1776,7 +1777,13 @@ async fn dispatch(
     // the "which target + which route" decision. `semantic_route` carries
     // the matched route name (None on a fall-through to `default` or a
     // non-semantic request) for the `x-aisix-route` response header.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let credential_surface = if native_body.is_some() {
+        crate::dispatch::CredentialSurface::Gemini
+    } else {
+        crate::dispatch::CredentialSurface::Bridge
+    };
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let bypass_chat_cache = AtomicBool::new(false);
     let gemini_target = |model: &aisix_core::Model| {
         let target = model
@@ -1807,6 +1814,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: native_body.is_some().then_some(&gemini_target),
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -1935,7 +1943,11 @@ async fn dispatch(
         // and post-stream token accounting cover the member's limits too
         // (AISIX-Cloud#1087).
         let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-        let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+        let mut target_gate = crate::quota::TargetGate::new(
+            plan.quota_parent(&virtual_entry),
+            &req.model,
+            credential_surface,
+        );
 
         'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
             let model = &attempt.model;
@@ -2028,6 +2040,7 @@ async fn dispatch(
                         &model.display_name,
                         &attempt.id,
                         model,
+                        client,
                     )
                     .await
                 {
@@ -3156,7 +3169,11 @@ async fn dispatch(
     // member's TPM/TPD bills with the request-level layers
     // (AISIX-Cloud#1087).
     let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&virtual_entry),
+        &req.model,
+        credential_surface,
+    );
 
     'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
         let model = &attempt.model;
@@ -3246,6 +3263,7 @@ async fn dispatch(
                     &model.display_name,
                     &attempt.id,
                     model,
+                    client,
                 )
                 .await
             {
@@ -3915,6 +3933,7 @@ async fn dispatch_ensemble(
         routing_parent: crate::quota::RoutingParent {
             name: &virtual_entry.value.display_name,
             entry_id: &virtual_entry.id,
+            tags: Some(&virtual_entry.value.tags),
             group: None,
         },
     };
@@ -4083,8 +4102,12 @@ async fn dispatch_ensemble(
                 return Err(failure);
             }
         };
-        if let Err(refused) = crate::budget::gate(state, snapshot).check_provider_key(&judge_pk.id)
-        {
+        if let Err(refused) = crate::budget::gate(state, snapshot).check_model(
+            snapshot,
+            judge_model,
+            &[Some(&virtual_entry.value.tags)],
+            Some(client),
+        ) {
             crate::attribution::settle_ensemble();
             let err = BridgeError::upstream_status(refused.status().as_u16(), refused.to_string());
             let failure = emit_panel_then_fail(
@@ -4131,18 +4154,25 @@ async fn dispatch_ensemble(
         // before opening the stream so a rate-limited judge fails fast (429);
         // the slot is then held for the stream's lifetime and the judge's own
         // tokens are added post-stream, mirroring the entry reservation below.
+        let selected_judge_key = crate::dispatch::selected_provider_key(
+            snapshot,
+            judge_model,
+            Some(client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
         let judge_reservation = match crate::quota::reserve_model_only(
             state,
             snapshot,
             auth,
             &ensemble_cfg.judge.model,
-            &judge_entry.id,
-            judge_model,
+            &judge_entry,
             Some(crate::quota::RoutingParent {
                 name: &virtual_entry.value.display_name,
                 entry_id: &virtual_entry.id,
+                tags: Some(&virtual_entry.value.tags),
                 group: None,
             }),
+            selected_judge_key.as_deref(),
         )
         .await
         {

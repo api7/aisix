@@ -230,6 +230,15 @@ pub struct Model {
     #[schemars(length(min = 1))]
     pub display_name: String,
 
+    /// Tags on this model, including direct, routing, ensemble, semantic and embedding models. Wildcard requests use the matched model entry’s tags.
+    #[serde(
+        default,
+        deserialize_with = "crate::models::tags::null_as_empty",
+        skip_serializing_if = "crate::models::Tags::is_empty"
+    )]
+    #[schemars(schema_with = "crate::models::tags::tags_schema")]
+    pub tags: crate::models::Tags,
+
     /// Upstream vendor identity used for dispatch, compatibility checks, telemetry, and access logs. Routing and ensemble models leave this field unset.
     //
     // `provider` is the open vendor identity (models.dev catalog id —

@@ -362,6 +362,16 @@
       },
       "type": "array"
     },
+    "tags": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Tags on this upstream credential. They describe the configured key used for a call.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "telemetry_tags": {
       "allOf": [
         {

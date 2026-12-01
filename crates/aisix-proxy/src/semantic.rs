@@ -1249,7 +1249,7 @@ async fn classify_inner(
         InternalCallPurpose::SemanticRouteDecision,
         operation,
         target.model.as_deref(),
-        &target.pk.id,
+        &target.pk,
     ));
     let sent = request
         .headers(headers)
@@ -1493,7 +1493,12 @@ fn select_eligible(
         let Candidate::Direct(entry) = candidate else {
             return true;
         };
-        match gate.check_model(&entry.value) {
+        match gate.check_model(
+            snapshot,
+            &entry.value,
+            &[Some(&router.tags)],
+            routing.client,
+        ) {
             Ok(()) => true,
             Err(err) => {
                 tracing::debug!(
@@ -1543,7 +1548,10 @@ fn select_eligible(
                 &group.value.display_name,
                 &group.id,
                 &group.value,
-                routing,
+                crate::routing::RoutingRequest {
+                    checked_ancestor_tags: Some(&router.tags),
+                    ..routing
+                },
             ) {
                 Ok(members) => {
                     picked = Some((i, members));
@@ -1712,7 +1720,7 @@ async fn embed_texts_inner(
         purpose,
         crate::operation::EMBEDDINGS.operation,
         Some(embed_entry),
-        &pk_entry.id,
+        &pk_entry,
     ));
     let response = bridge.embed(&req, &ctx).await;
     child.mark_returned(crate::attribution::observed_upstream_response());
@@ -1811,7 +1819,7 @@ fn internal_call(
     purpose: InternalCallPurpose,
     operation: &'static str,
     model: Option<&ResourceEntry<Model>>,
-    provider_key_id: &str,
+    provider_key: &ResourceEntry<aisix_core::ProviderKey>,
 ) -> crate::attribution::InternalCall {
     let (model_id, model_name) = model
         .map(|m| (m.id.clone(), m.value.display_name.clone()))
@@ -1821,7 +1829,11 @@ fn internal_call(
         operation,
         model_id,
         model_name,
-        provider_key_id: provider_key_id.to_string(),
+        model_tags: model
+            .map(|entry| entry.value.tags.clone())
+            .unwrap_or_default(),
+        provider_key_tags: provider_key.value.tags.clone(),
+        provider_key_id: provider_key.id.clone(),
         ..Default::default()
     }
 }

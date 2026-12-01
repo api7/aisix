@@ -228,7 +228,7 @@ pub async fn embeddings(
     // metric emit and the usage event all read this handle instead of
     // loading their own. The request's view of config is therefore frozen
     // at entry — see the module note on `ProxyState::snapshot`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // Cloned off the resolved chain inside `dispatch` so BOTH terminal
     // branches below can stamp the request's enforced guardrail hits — the
@@ -501,6 +501,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -618,6 +619,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::Bridge,
         &client_facing_model,
         &model_entry,
         routing_out,

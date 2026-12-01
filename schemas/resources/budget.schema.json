@@ -46,6 +46,24 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "required": [
+          "resource_tag"
+        ]
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "const": "org"
+          },
+          "scope_ref": {
+            "minLength": 1,
+            "type": "string"
+          }
+        }
+      }
     }
   ],
   "definitions": {
@@ -198,6 +216,39 @@
         "value"
       ],
       "type": "object"
+    },
+    "ResourceTagBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "exhausted": {
+          "$ref": "#/definitions/BudgetExhausted"
+        },
+        "key": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ResourceTagBudgetKind"
+        },
+        "value": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "kind",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ResourceTagBudgetKind": {
+      "enum": [
+        "model",
+        "provider_key"
+      ],
+      "type": "string"
     }
   },
   "description": "A hard-stop spend cap that applies in this environment, and whether it is currently exhausted.\n\nThe document's id is the budget's id. Only hard-stop budgets are present: a budget that only warns never blocks a request, so it has no document.",
@@ -224,6 +275,14 @@
         }
       ],
       "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, and a month on the 1st at 00:00."
+    },
+    "resource_tag": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResourceTagBudget"
+        }
+      ],
+      "description": "Tags on the resolved model or upstream credential. When set, this is the budget's match and exhaustion state. The organization scope is a compatibility envelope for gateways that do not read this field."
     },
     "scope": {
       "allOf": [

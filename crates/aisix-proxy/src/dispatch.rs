@@ -97,6 +97,77 @@ pub(crate) fn resolve_provider_key(
     Ok(entry)
 }
 
+/// How the endpoint selects the credential slot for a concrete target.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum CredentialSurface {
+    #[default]
+    Bridge,
+    OpenAiOperation,
+    Bearer,
+    Decisions,
+    Messages,
+    Responses {
+        additional_tools: bool,
+    },
+    Gemini,
+}
+
+impl CredentialSurface {
+    fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
+        let azure_slot = || {
+            if aisix_provider_azure_openai::uses_entra_credentials(&key.api_key) {
+                "authorization"
+            } else {
+                "api-key"
+            }
+        };
+        match self {
+            Self::Messages if serves_natively_with(model, Some(key), ApiSurface::Messages) => {
+                Some("x-api-key")
+            }
+            Self::Responses { additional_tools }
+                if responses_served_natively_with(model, Some(key), additional_tools) =>
+            {
+                Some("authorization")
+            }
+            Self::Gemini if serves_natively_with(model, Some(key), ApiSurface::Gemini) => {
+                Some("x-goog-api-key")
+            }
+            Self::OpenAiOperation if is_azure_key(key) => Some(azure_slot()),
+            Self::Decisions if crate::decisions::uses_foundry_credential(key) => Some(azure_slot()),
+            Self::OpenAiOperation | Self::Bearer | Self::Decisions => Some("authorization"),
+            _ => match aisix_gateway::upstream_protocol(key) {
+                "anthropic" => Some("x-api-key"),
+                "azure-openai" => Some(azure_slot()),
+                "openai" | "vertex" => Some("authorization"),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The key the configured upstream call will actually use. The same
+/// forwarding rules as the header builder decide whether the client took
+/// the credential slot. Looking up a candidate does not claim attribution.
+pub(crate) fn selected_provider_key(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+    client: Option<&crate::client_ip::ClientContext>,
+    surface: CredentialSurface,
+) -> Option<Arc<ResourceEntry<ProviderKey>>> {
+    let key = snapshot
+        .provider_keys
+        .get_by_id(model.provider_key_id.as_deref()?)?;
+    if let (Some(client), Some(slot)) = (client, surface.slot(model, &key.value)) {
+        let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.value.request.as_ref())
+            .with_client_headers(&client.headers);
+        if aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims(slot) {
+            return None;
+        }
+    }
+    Some(key)
+}
+
 /// Required `provider` (vendor id, free-form string) for a non-routing
 /// Model. 400 if absent. Dispatch routing reads
 /// `ProviderKey.adapter` + `ProviderKey.provider` — this helper just

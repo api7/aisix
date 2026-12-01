@@ -244,7 +244,7 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
         for (key, value) in fields {
             // One field per cost-attribution tag, so each is a column an
             // SLS query can filter on without parsing JSON.
-            if key == "tags" {
+            if key == "tags" || key == "resource_tags" {
                 continue;
             }
             if let Some(rendered) = render_scalar(&value) {
@@ -254,6 +254,11 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
     }
     for (key, value) in &record.usage.tags {
         log.add_content_kv(format!("tags.{key}"), value.as_str());
+    }
+    for (resource, tags) in record.usage.resource_tags.maps() {
+        for (key, value) in tags {
+            log.add_content_kv(format!("resource_tags.{resource}.{key}"), value.as_str());
+        }
     }
     for (key, headers) in [
         ("request_headers", &record.request_headers),

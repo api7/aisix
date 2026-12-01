@@ -858,6 +858,26 @@ fn guardrail_attachment_corpus() {
                 json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0}),
             ),
             (
+                "positive model tag",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "model_tag": {"key": "pool", "value": "sg"}}),
+            ),
+            (
+                "disabled envelope with enabled exclusion",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "api_key", "scope_id": "kid"}}),
+            ),
+            (
+                "exclusion without a disabled envelope",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "exclusion": {"scope_type": "api_key", "scope_id": "kid"}}),
+            ),
+            (
+                "model tag exclusion with both references",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "model_tag", "scope_id": "mid", "model_tag": {"key":"pool","value":"sg"}}}),
+            ),
+            (
                 "model scope",
                 true,
                 json!({"guardrail_id": "gid", "scope_type": "model", "scope_id": "mid", "priority": 10, "enabled": false}),
@@ -1138,6 +1158,21 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/3/not/anyOf",
             "/properties/effort_mapping/additionalProperties/minLength",
             "/properties/effort_mapping/properties//minLength",
+            "/properties/tags/additionalProperties/maxLength",
+            "/properties/tags/additionalProperties/minLength",
+            "/properties/tags/maxProperties",
+            "/properties/tags/propertyNames",
+            "/properties/tags/type",
+        ],
+    ),
+    (
+        "provider_key",
+        &[
+            "/properties/tags/additionalProperties/maxLength",
+            "/properties/tags/additionalProperties/minLength",
+            "/properties/tags/maxProperties",
+            "/properties/tags/propertyNames",
+            "/properties/tags/type",
         ],
     ),
     (

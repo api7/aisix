@@ -416,6 +416,7 @@ async fn dispatch(
         .resolve(&aisix_guardrails::RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: &auth.entry.id,
             team_id: auth.key().team_id.as_deref(),

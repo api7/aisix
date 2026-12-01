@@ -271,7 +271,7 @@ pub async fn responses(
     // again — read back by whichever emit below is the terminal one.
     let mut audit = crate::usage_attr::GuardrailAudit::default();
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     match dispatch(
         &state,
         &snapshot,
@@ -630,6 +630,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -719,7 +720,13 @@ async fn dispatch(
     // A semantic router picks its target here, shared with
     // /v1/chat/completions; a model-group target then selects its members
     // with the same context affinity a caller addressing it gets.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let declares_additional_tools =
+        aisix_gateway::tool_calls::responses_declares_additional_tools(body);
+    let credential_surface = crate::dispatch::CredentialSurface::Responses {
+        additional_tools: declares_additional_tools,
+    };
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -736,6 +743,7 @@ async fn dispatch(
             context_origin: affinity.origin(),
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -767,9 +775,11 @@ async fn dispatch(
     // has arrived under `stream_timeout` (#554) — so the 200 is committed to
     // exactly one target and a slow first chunk fails over.
     let mut last_err: Option<ProxyError> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&model_entry));
-    let declares_additional_tools =
-        aisix_gateway::tool_calls::responses_declares_additional_tools(body);
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&model_entry),
+        &model_name,
+        credential_surface,
+    );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         // Resolved ProviderKey UUID for this target — feeds the per-PK
         // telemetry attribution tags on the emitted UsageEvent
@@ -843,6 +853,7 @@ async fn dispatch(
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
