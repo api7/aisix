@@ -1633,6 +1633,9 @@ async fn dispatch(
     // work when the resolved source IP is outside the model's allowed_cidrs.
     crate::dispatch::check_ip_access(&virtual_entry.value, &client.source_ip)
         .map_err(with_model)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
+            .map_err(with_model)?;
 
     // Resolve the per-request guardrail chain from the index.
     // Done once here; `resolved_chain` is reused for both the input
@@ -1793,6 +1796,7 @@ async fn dispatch(
         snapshot,
         &req.model,
         &virtual_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::chat_prompt(req, blocks),
         RoutingRequest {

@@ -612,6 +612,8 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
 
     // #719: /v1/responses must run input guardrails like /v1/chat/completions
     // and /v1/messages. Before this, user input reached the upstream without
@@ -723,6 +725,7 @@ async fn dispatch(
         snapshot,
         &model_name,
         &model_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::responses_prompt(body, blocks),
         crate::routing::RoutingRequest {

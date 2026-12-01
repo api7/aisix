@@ -1,11 +1,12 @@
 //! What a caller-addressed model dispatches to, for the endpoints whose
 //! handlers walk the attempts themselves (`/v1/chat/completions`,
-//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`).
+//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, and
+//! Gemini generation through the chat handler).
 //!
 //! A routing group expands into its members, a semantic router into the
 //! target it picks — and when that target is itself a routing group, into
 //! that group's members, governed by that group's knobs. [`plan`] is the
-//! one entry point for both, so the four endpoints take the same decision;
+//! one entry point for both, so all those endpoints take the same decision;
 //! the knob accessors on [`DispatchPlan`] are what each attempt loop reads
 //! in place of the addressed entry's own `routing` block.
 
@@ -28,7 +29,9 @@ pub(crate) struct DispatchPlan {
 }
 
 /// Resolve the attempts for `entry`, the model the caller addressed as
-/// `model_name`. `prompt` and `session` are read only for a semantic router:
+/// `model_name`. The handler obtains `semantic_routes` from
+/// [`crate::semantic::authorize_routes`] before reserving request quota.
+/// `prompt` and `session` are read only for a semantic router:
 /// the request's classification text, built by the endpoint's protocol
 /// reader (`semantic::chat_prompt` and its siblings) with the blocks its
 /// client injects removed, and what its session affinity reads off the body.
@@ -38,16 +41,19 @@ pub(crate) async fn plan(
     snapshot: &AisixSnapshot,
     model_name: &str,
     entry: &ResourceEntry<Model>,
+    semantic_routes: Option<crate::semantic::AuthorizedRoutes<'_>>,
     request_id: &str,
     prompt: impl FnOnce(crate::semantic::InjectedBlocks) -> String,
     routing: RoutingRequest<'_>,
     session: crate::semantic::SessionRequest<'_>,
 ) -> Result<DispatchPlan, ProxyError> {
-    if entry.value.is_semantic() {
+    if let Some(routes) = semantic_routes {
         let dispatch = crate::semantic::resolve(
             state,
             snapshot,
             entry,
+            model_name,
+            routes,
             &prompt(crate::semantic::InjectedBlocks::of(routing.headers)),
             request_id,
             routing,

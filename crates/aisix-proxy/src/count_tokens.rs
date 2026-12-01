@@ -478,6 +478,8 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before quota / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
 
     // Input guardrails (#555). Same chain, same order and same ordering
     // rationale as the `/v1/messages` sibling: before the reservation, so a
@@ -513,6 +515,7 @@ async fn dispatch(
         snapshot,
         &model_name,
         &model_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::anthropic_prompt(body, blocks),
         crate::routing::RoutingRequest {
