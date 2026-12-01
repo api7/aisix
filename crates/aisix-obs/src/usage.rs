@@ -174,6 +174,10 @@ pub struct UsageEvent {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tags: std::collections::BTreeMap<String, String>,
 
+    /// Tags on the resolved resources that this event describes.
+    #[serde(default, skip_serializing_if = "ResourceTags::is_empty")]
+    pub resource_tags: ResourceTags,
+
     /// The model alias exactly as the client sent it in the request
     /// body (`model` field) — a Model-Group name for routed requests,
     /// a direct model's display name otherwise. `model_id` records the
@@ -1020,6 +1024,33 @@ fn is_zero_u32(n: &u32) -> bool {
 pub struct EstimatedCounts {
     pub prompt: bool,
     pub completion: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ResourceTags {
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub requested_model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub route_target_model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub provider_key: aisix_core::models::Tags,
+}
+
+impl ResourceTags {
+    fn is_empty(&self) -> bool {
+        self.maps().into_iter().all(|(_, tags)| tags.is_empty())
+    }
+
+    pub(crate) fn maps(&self) -> [(&'static str, &aisix_core::Tags); 4] {
+        [
+            ("requested_model", &self.requested_model),
+            ("route_target_model", &self.route_target_model),
+            ("model", &self.model),
+            ("provider_key", &self.provider_key),
+        ]
+    }
 }
 
 impl UsageEvent {

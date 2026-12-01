@@ -35,6 +35,15 @@ pub struct ProviderKey {
     #[schemars(length(min = 1))]
     pub display_name: String,
 
+    /// Tags on this upstream credential. They describe the configured key used for a call.
+    #[serde(
+        default,
+        deserialize_with = "crate::models::tags::null_as_empty",
+        skip_serializing_if = "crate::models::Tags::is_empty"
+    )]
+    #[schemars(schema_with = "crate::models::tags::tags_schema")]
+    pub tags: crate::models::Tags,
+
     /// Upstream provider's API key. The gateway receives plaintext so it
     /// can authenticate to the upstream provider. Protect the configuration
     /// store and transport accordingly.
@@ -962,6 +971,7 @@ mod tests {
         // because None). Re-deserializing must reproduce the original
         // struct.
         let original = ProviderKey {
+            tags: Default::default(),
             display_name: "openai-prod".into(),
             api_key: "sk-x".into(),
             api_base: None,

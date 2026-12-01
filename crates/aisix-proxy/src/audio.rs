@@ -606,7 +606,7 @@ pub async fn speech(
         .to_string();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // See `embeddings`: filled inside `speech_dispatch` so the failure
     // branch — where a guardrail block lands — stamps the enforced hits
@@ -1262,7 +1262,7 @@ async fn multipart_dispatch(
         name == "stream" && std::str::from_utf8(data).map(str::trim) == Ok("true")
     });
 
-    let snapshot = &**snapshot_out.insert(state.snapshot.load());
+    let snapshot = &**snapshot_out.insert(state.load_dispatch_snapshot());
     crate::usage_attr::note_failure_request(snapshot, || captured_transcription_fields(&fields));
     let model_entry = crate::model_resolve::resolve_model(snapshot, &model_name)
         .ok_or_else(|| ProxyError::ModelNotFound(model_name.clone()))?;
@@ -1287,6 +1287,7 @@ async fn multipart_dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1412,6 +1413,7 @@ async fn multipart_dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::OpenAiOperation,
         &model_name,
         &model_entry,
         routing_out,
@@ -2193,6 +2195,7 @@ async fn speech_dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -2275,6 +2278,7 @@ async fn speech_dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::OpenAiOperation,
         &model_name,
         &model_entry,
         routing_out,

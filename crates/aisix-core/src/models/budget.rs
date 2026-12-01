@@ -50,6 +50,12 @@ pub struct Budget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<BudgetTag>,
 
+    /// Tags on the resolved model or upstream credential. When set, this
+    /// is the budget's match and exhaustion state. The organization scope
+    /// is a compatibility envelope for gateways that do not read this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_tag: Option<ResourceTagBudget>,
+
     /// Accounting period. Calendar boundaries follow `budget_policy.timezone`
     /// when configured, or UTC when omitted: a day starts at 00:00, a week on
     /// Monday at 00:00, and a month on the 1st at 00:00.
@@ -106,6 +112,33 @@ pub struct BudgetTag {
     pub key: String,
     /// Tag value.
     pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceTagBudgetKind {
+    Model,
+    ProviderKey,
+}
+
+impl ResourceTagBudgetKind {
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::Model => "model_tag",
+            Self::ProviderKey => "provider_key_tag",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResourceTagBudget {
+    pub kind: ResourceTagBudgetKind,
+    #[schemars(regex(pattern = r"^[a-z][a-z0-9_]{0,62}$"))]
+    pub key: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -393,6 +426,23 @@ mod tests {
         ] {
             assert!(validate_budget(&doc).is_ok(), "strict rejected {doc}");
         }
+    }
+
+    #[test]
+    fn a_null_resource_tag_keeps_the_legacy_scope() {
+        let mut doc = json!({
+            "scope": "provider_key", "scope_ref": "pk", "period": "day", "resource_tag": null
+        });
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        let budget: super::Budget = serde_json::from_value(doc.clone()).unwrap();
+        assert!(budget.resource_tag.is_none());
+
+        doc["resource_tag"] = json!({"kind": "provider_key", "key": "site", "value": "east"});
+        assert!(validate_budget(&doc).is_err());
+        doc["scope"] = json!("org");
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
     }
 
     /// Every release's control plane from the support floor up may have left

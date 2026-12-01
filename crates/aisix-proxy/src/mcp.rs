@@ -575,6 +575,7 @@ async fn dispatch(
             let ctx = aisix_guardrails::RequestContext {
                 passthrough_route_id: "",
                 model_id: "",
+                model_tags: None,
                 mcp_server_id: &mcp_server_id,
                 api_key_id: &auth.entry.id,
                 team_id: auth.key().team_id.as_deref(),
@@ -3251,6 +3252,7 @@ mod tests {
         LiveGuardrailIndex::new(handle, None).resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "ak-1",
             team_id: None,
@@ -3603,6 +3605,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "ak-1",
             team_id: None,
@@ -3747,6 +3750,7 @@ mod tests {
         let chain = LiveGuardrailIndex::new(handle, None).resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "ak-1",
             team_id: None,
@@ -3833,6 +3837,7 @@ mod tests {
         let chain = LiveGuardrailIndex::new(handle, None).resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "ak-1",
             team_id: None,
@@ -3880,6 +3885,7 @@ mod tests {
         let chain = LiveGuardrailIndex::new(handle, None).resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "ak-1",
             team_id: None,

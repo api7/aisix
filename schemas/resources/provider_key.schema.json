@@ -370,6 +370,19 @@
       },
       "type": "array"
     },
+    "tags": {
+      "additionalProperties": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "description": "Tags on this upstream credential. They describe the configured key used for a call.",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      },
+      "type": "object"
+    },
     "telemetry_tags": {
       "allOf": [
         {

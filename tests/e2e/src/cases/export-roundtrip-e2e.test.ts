@@ -110,11 +110,13 @@ describe("aisix export: etcd → export → file round-trip", () => {
     const seed = new SeedClient(etcd, etcdApp.etcdPrefix);
     const pk = await seed.createProviderKey({
       display_name: "rt-pk",
+      tags: { source: "credential" },
       api_key: PROVIDER_SECRET,
       api_base: `${upstream.baseUrl}/v1`,
     });
     const allowed = await seed.createModel({
       display_name: "rt-allowed",
+      tags: { source: "model" },
       provider: "openai",
       model_name: "gpt-4o-mini",
       provider_key_id: pk.id,
@@ -134,6 +136,29 @@ describe("aisix export: etcd → export → file round-trip", () => {
       enabled: true,
       applies_to: `api_key:${key.id}`,
     });
+    const guard = await seed.createGuardrail({
+      name: "rt-tag-guardrail",
+      hook_point: "input",
+      kind: "keyword",
+      patterns: [{ kind: "literal", value: "roundtrip-screen" }],
+    }, { attach: false });
+    const positive = randomUUID();
+    const otherTag = randomUUID();
+    const exclusion = randomUUID();
+    const attachment = { guardrail_id: guard.id, scope_type: "env", scope_id: null, priority: 0 };
+    for (const [id, value] of [[positive, "model"], [otherTag, "other"]] as const) {
+      await seed.update("guardrail_attachments", id, {
+        ...attachment,
+        model_tag: { key: "source", value },
+      });
+    }
+    await seed.update("guardrail_attachments", exclusion, {
+      ...attachment,
+      enabled: false,
+      exclusion: { scope_type: "api_key", scope_id: key.id },
+    });
+    Object.assign(ids, { positive, otherTag, exclusion });
+
     // A second caller the policy does not scope.
     await seed.createApiKey({
       key_hash: OTHER_KEY_HASH,
@@ -201,6 +226,11 @@ describe("aisix export: etcd → export → file round-trip", () => {
     const doc = parseYaml(yaml) as Record<string, Array<Record<string, unknown>>>;
     const idsOf = (kind: string) => doc[kind]!.map((e) => e.id).sort();
     expect(idsOf("provider_keys")).toEqual([ids.pk]);
+    expect(doc.provider_keys![0]?.tags).toEqual({ source: "credential" });
+    expect(doc.models!.find((model) => model.id === ids.allowed)?.tags).toEqual({ source: "model" });
+    expect(idsOf("guardrail_attachments")).toEqual([ids.positive, ids.otherTag, ids.exclusion].sort());
+    expect(doc.guardrail_attachments!.find((row) => row.id === ids.exclusion)?.exclusion)
+      .toMatchObject({ scope_type: "api_key", scope_id: ids.key });
     expect(idsOf("models")).toEqual([ids.allowed, ids.forbidden].sort());
     expect(idsOf("api_keys")).toContain(ids.key);
     expect(doc.api_keys!.find((k) => k.id === ids.key)!.allowed_model_ids).toEqual([ids.allowed]);
@@ -271,6 +301,15 @@ describe("aisix export: etcd → export → file round-trip", () => {
       (r as { choices: Array<{ message: { role: string; content: string } }> }).choices[0]
         ?.message;
     expect(message(fileChat.body)).toEqual(message(etcdChat.body));
+
+    for (const app of [fileApp, etcdApp]) {
+      const screen = (caller: string) => new ProxyClient(app.proxyUrl, caller).chat({
+        model: "rt-allowed",
+        messages: [{ role: "user", content: "roundtrip-screen" }],
+      });
+      expect((await screen(OTHER_PLAINTEXT)).status).toBe(422);
+      expect((await screen(CALLER_PLAINTEXT)).status).toBe(200);
+    }
 
     // 4c) allowed_models enforcement — same 403 envelope on the model the
     // caller key does not grant.

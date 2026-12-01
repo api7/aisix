@@ -26,10 +26,13 @@
 //! are pre-sorted descending so the first match per `guardrail_id` is always
 //! the highest-priority one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use aisix_core::models::GuardrailInputMessages;
+use aisix_core::models::guardrail::{
+    GuardrailExclusion, GuardrailExclusionScope, GuardrailModelTag,
+};
+use aisix_core::models::{GuardrailInputMessages, Tags};
 use aisix_core::AppliedGuardrail;
 
 use crate::{Guardrail, GuardrailChain};
@@ -39,6 +42,7 @@ use crate::{Guardrail, GuardrailChain};
 pub enum ScopeKind {
     Env,
     Model,
+    ModelTag(GuardrailModelTag),
     McpServer,
     ApiKey,
     Team,
@@ -85,7 +89,7 @@ impl std::fmt::Debug for IndexEntry {
 
 impl IndexEntry {
     fn applies_to(&self, ctx: &RequestContext<'_>) -> bool {
-        match self.scope_kind {
+        match &self.scope_kind {
             ScopeKind::Env => true,
             // `model_id` / `mcp_server_id` are empty on the requests that have
             // no such identity (an MCP tool call resolves no model; an LLM
@@ -93,6 +97,7 @@ impl IndexEntry {
             // `scope_id` is itself empty must NOT match everything that lacks
             // the dimension — compare only non-empty ids.
             ScopeKind::Model => matches_id(self.scope_id.as_deref(), ctx.model_id),
+            ScopeKind::ModelTag(tag) => matches_model_tag(tag, ctx),
             ScopeKind::McpServer => matches_id(self.scope_id.as_deref(), ctx.mcp_server_id),
             ScopeKind::PassthroughRoute => {
                 matches_id(self.scope_id.as_deref(), ctx.passthrough_route_id)
@@ -104,6 +109,23 @@ impl IndexEntry {
                 .map(|(ctx_team, entry_team)| ctx_team == entry_team)
                 .unwrap_or(false),
         }
+    }
+}
+
+fn matches_model_tag(tag: &GuardrailModelTag, ctx: &RequestContext<'_>) -> bool {
+    ctx.model_tags.and_then(|tags| tags.get(&tag.key)) == Some(&tag.value)
+}
+
+fn excludes(scope: &GuardrailExclusion, ctx: &RequestContext<'_>) -> bool {
+    match (
+        scope.scope_type,
+        scope.scope_id.as_deref(),
+        scope.model_tag.as_ref(),
+    ) {
+        (GuardrailExclusionScope::ApiKey, id @ Some(_), None) => matches_id(id, ctx.api_key_id),
+        (GuardrailExclusionScope::Model, id @ Some(_), None) => matches_id(id, ctx.model_id),
+        (GuardrailExclusionScope::ModelTag, None, Some(tag)) => matches_model_tag(tag, ctx),
+        _ => false,
     }
 }
 
@@ -120,6 +142,8 @@ pub struct RequestContext<'a> {
     /// UUID of the model the request targets (virtual or concrete).
     /// Empty for a request that resolves no model, such as an MCP tool call.
     pub model_id: &'a str,
+    /// Tags on the caller-addressed model entry in the request's snapshot.
+    pub model_tags: Option<&'a Tags>,
     /// UUID of the registered MCP server an MCP tool call is routed to.
     /// Empty for every request that is not an MCP tool call.
     pub mcp_server_id: &'a str,
@@ -142,6 +166,7 @@ pub struct GuardrailIndex {
     /// Pre-sorted descending by `priority`. Entries with equal priority are
     /// in stable insertion order (same as the `ResourceTable` id-sort).
     entries: Vec<IndexEntry>,
+    exclusions: HashMap<String, Vec<GuardrailExclusion>>,
 }
 
 /// Scope specificity rank: higher = more specific → wins dedup on equal priority.
@@ -155,7 +180,10 @@ fn scope_specificity(k: &ScopeKind) -> u8 {
     match k {
         ScopeKind::ApiKey => 3,
         ScopeKind::Team => 2,
-        ScopeKind::Model | ScopeKind::McpServer | ScopeKind::PassthroughRoute => 1,
+        ScopeKind::Model
+        | ScopeKind::ModelTag(_)
+        | ScopeKind::McpServer
+        | ScopeKind::PassthroughRoute => 1,
         ScopeKind::Env => 0,
     }
 }
@@ -167,7 +195,10 @@ impl GuardrailIndex {
                 scope_specificity(&b.scope_kind).cmp(&scope_specificity(&a.scope_kind))
             })
         });
-        Self { entries }
+        Self {
+            entries,
+            ..Default::default()
+        }
     }
 
     /// Returns the number of attachment entries in the index.
@@ -200,10 +231,16 @@ impl GuardrailIndex {
             if !entry.applies_to(ctx) {
                 continue;
             }
-            if seen.contains(entry.guardrail_id.as_str()) {
+            if !seen.insert(entry.guardrail_id.as_str())
+                || self
+                    .exclusions
+                    .get(&entry.guardrail_id)
+                    .is_some_and(|exclusions| {
+                        exclusions.iter().any(|exclusion| excludes(exclusion, ctx))
+                    })
+            {
                 continue;
             }
-            seen.insert(entry.guardrail_id.as_str());
             chain.push((
                 entry.guardrail_name.clone(),
                 Arc::clone(&entry.guardrail),
@@ -244,8 +281,13 @@ impl GuardrailIndex {
         }
     }
 
-    pub(crate) fn from_entries(entries: Vec<IndexEntry>) -> Self {
-        Self::new(entries)
+    pub(crate) fn from_entries(
+        entries: Vec<IndexEntry>,
+        exclusions: HashMap<String, Vec<GuardrailExclusion>>,
+    ) -> Self {
+        let mut index = Self::new(entries);
+        index.exclusions = exclusions;
+        index
     }
 
     /// The runtime instance behind the first entry for `guardrail_id`.
@@ -296,6 +338,7 @@ mod tests {
         RequestContext {
             passthrough_route_id: "",
             model_id: model,
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: apikey,
             team_id: team,
@@ -330,7 +373,7 @@ mod tests {
     // 1. Empty index allows everything.
     #[tokio::test]
     async fn empty_index_allows_all() {
-        let idx = GuardrailIndex::from_entries(vec![]);
+        let idx = GuardrailIndex::new(vec![]);
         let chain = idx.resolve(&ctx("m1", "k1", None));
         assert!(chain.is_empty());
         assert_eq!(
@@ -343,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn env_scope_applies_to_all() {
         let g = kw("g1", "AKIA");
-        let idx = GuardrailIndex::from_entries(vec![entry("g1", ScopeKind::Env, None, 50, g)]);
+        let idx = GuardrailIndex::new(vec![entry("g1", ScopeKind::Env, None, 50, g)]);
 
         // model A
         let chain = idx.resolve(&ctx("m1", "k1", None));
@@ -358,13 +401,7 @@ mod tests {
     #[tokio::test]
     async fn model_scope_only_matching_model() {
         let g = kw("g1", "secret");
-        let idx = GuardrailIndex::from_entries(vec![entry(
-            "g1",
-            ScopeKind::Model,
-            Some("model-A"),
-            50,
-            g,
-        )]);
+        let idx = GuardrailIndex::new(vec![entry("g1", ScopeKind::Model, Some("model-A"), 50, g)]);
 
         let chain_a = idx.resolve(&ctx("model-A", "k1", None));
         assert!(chain_a.check_input(&req("secret")).await.is_block());
@@ -381,7 +418,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_server_scope_only_matching_server() {
         let g = kw("g1", "secret");
-        let idx = GuardrailIndex::from_entries(vec![entry(
+        let idx = GuardrailIndex::new(vec![entry(
             "g1",
             ScopeKind::McpServer,
             Some("mcp-A"),
@@ -392,6 +429,7 @@ mod tests {
         let mcp_ctx = |server: &'static str| RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: server,
             api_key_id: "k1",
             team_id: None,
@@ -419,7 +457,7 @@ mod tests {
     // not read as a wildcard.
     #[tokio::test]
     async fn empty_scope_id_never_matches_an_absent_dimension() {
-        let idx = GuardrailIndex::from_entries(vec![
+        let idx = GuardrailIndex::new(vec![
             entry("g1", ScopeKind::McpServer, Some(""), 50, kw("g1", "secret")),
             entry("g2", ScopeKind::Model, Some(""), 50, kw("g2", "secret")),
         ]);
@@ -428,6 +466,7 @@ mod tests {
         let mcp_chain = idx.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "mcp-A",
             api_key_id: "k1",
             team_id: None,
@@ -448,7 +487,7 @@ mod tests {
     #[tokio::test]
     async fn api_key_scope_only_matching_key() {
         let g = kw("g1", "restricted");
-        let idx = GuardrailIndex::from_entries(vec![entry(
+        let idx = GuardrailIndex::new(vec![entry(
             "g1",
             ScopeKind::ApiKey,
             Some("key-ALPHA"),
@@ -473,8 +512,7 @@ mod tests {
     #[tokio::test]
     async fn team_scope_only_matching_team() {
         let g = kw("g1", "classified");
-        let idx =
-            GuardrailIndex::from_entries(vec![entry("g1", ScopeKind::Team, Some("team-X"), 50, g)]);
+        let idx = GuardrailIndex::new(vec![entry("g1", ScopeKind::Team, Some("team-X"), 50, g)]);
 
         // Key belongs to team-X → blocks.
         let chain_x = idx.resolve(&ctx("m1", "k1", Some("team-X")));
@@ -502,7 +540,7 @@ mod tests {
     async fn disabled_attachment_skipped_allows_all() {
         // Simulate build_index_from_snapshot filtering disabled rows:
         // no entries added → empty chain.
-        let idx = GuardrailIndex::from_entries(vec![]);
+        let idx = GuardrailIndex::new(vec![]);
         let chain = idx.resolve(&ctx("m1", "k1", None));
         assert_eq!(
             chain.check_input(&req("anything")).await,
@@ -523,7 +561,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 50, g_env),
             entry("g1", ScopeKind::Model, Some("model-A"), 100, g_model),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
         // After sort: model-scope(100) first, env-scope(50) second.
         // resolve for model-A: model-scope matches first → g1 seen → env-scope skipped.
         let chain = idx.resolve(&ctx("model-A", "k1", None));
@@ -539,7 +577,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 50, g_env),
             entry("g2", ScopeKind::Model, Some("model-A"), 50, g_model),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
 
         let chain = idx.resolve(&ctx("model-A", "k1", None));
         assert_eq!(chain.len(), 2);
@@ -556,7 +594,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 50, g1),
             entry("g2", ScopeKind::Env, None, 50, g2),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
         let chain = idx.resolve(&ctx("m1", "k1", None));
         // Both are present — stable order.
         assert_eq!(chain.len(), 2);
@@ -566,8 +604,7 @@ mod tests {
     #[tokio::test]
     async fn model_scope_nonmatch_empty_chain() {
         let g = kw("g1", "classified");
-        let idx =
-            GuardrailIndex::from_entries(vec![entry("g1", ScopeKind::Model, Some("m-A"), 10, g)]);
+        let idx = GuardrailIndex::new(vec![entry("g1", ScopeKind::Model, Some("m-A"), 10, g)]);
         let chain = idx.resolve(&ctx("m-B", "k1", None));
         assert!(chain.is_empty());
     }
@@ -581,7 +618,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 100, g1),
             entry("g2", ScopeKind::Env, None, 90, g2),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
         let chain = idx.resolve(&ctx("m1", "k1", None));
         assert_eq!(chain.len(), 2);
         assert!(chain.check_input(&req("bad-word-1")).await.is_block());
@@ -597,7 +634,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 50, g_env),
             entry("g2", ScopeKind::ApiKey, Some("key-VIP"), 80, g_key),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
 
         // VIP key: both apply.
         let chain_vip = idx.resolve(&ctx("m1", "key-VIP", None));
@@ -621,7 +658,7 @@ mod tests {
             entry("g3", ScopeKind::ApiKey, Some("k1"), 30, g_key),
             entry("g4", ScopeKind::Team, Some("t1"), 40, g_team),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
 
         // All four match.
         let chain = idx.resolve(&ctx("m1", "k1", Some("t1")));
@@ -645,7 +682,7 @@ mod tests {
             entry("g1", ScopeKind::Env, None, 50, g_env),
             entry("g1", ScopeKind::ApiKey, Some("key-A"), 50, g_key),
         ];
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
 
         // For key-A: ApiKey(priority=50, specificity=3) wins over Env(priority=50, specificity=0).
         // Dedup fires on Env → chain has exactly 1 entry.
@@ -704,7 +741,7 @@ mod tests {
         let start = Instant::now();
 
         // Build: sort + index construction.
-        let idx = GuardrailIndex::from_entries(entries);
+        let idx = GuardrailIndex::new(entries);
 
         // Resolve 100 different contexts.
         for i in 0..100usize {
@@ -714,6 +751,7 @@ mod tests {
             let _ = idx.resolve(&RequestContext {
                 passthrough_route_id: "",
                 model_id: &model,
+                model_tags: None,
                 mcp_server_id: "",
                 api_key_id: &key,
                 team_id: Some(&team),

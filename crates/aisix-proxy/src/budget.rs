@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::models::{
-    budget_next_period_start, budget_period_start, parse_budget_timezone, Budget, BudgetFailMode,
-    BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope,
+    budget_next_period_start, budget_period_start, parse_budget_timezone, Budget, BudgetExhausted,
+    BudgetFailMode, BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope, Tags,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::ResourceTable;
@@ -41,6 +41,7 @@ use crate::auth::AuthenticatedKey;
 use crate::error::ProxyError;
 
 type Entry = Arc<ResourceEntry<Budget>>;
+type ResourceTagIndex = HashMap<String, HashMap<String, Vec<Entry>>>;
 
 struct ActiveMark<'a> {
     reason: &'a DocumentReason,
@@ -98,6 +99,8 @@ pub(crate) struct BudgetIndex {
     /// Keyed by tag key; the value is compared per request.
     tag: HashMap<String, Vec<Entry>>,
     provider_key: HashMap<String, Vec<Entry>>,
+    model_tags: ResourceTagIndex,
+    provider_key_tags: ResourceTagIndex,
 }
 
 impl BudgetIndex {
@@ -111,6 +114,8 @@ impl BudgetIndex {
             team_member: HashMap::new(),
             tag: HashMap::new(),
             provider_key: HashMap::new(),
+            model_tags: HashMap::new(),
+            provider_key_tags: HashMap::new(),
         };
         let mut entries = table.entries();
         // Deterministic order, so ties between equally specific budgets
@@ -118,6 +123,20 @@ impl BudgetIndex {
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         for entry in entries {
             let budget = &entry.value;
+            if let Some(tag) = &budget.resource_tag {
+                use aisix_core::models::budget::ResourceTagBudgetKind;
+                let by_tags = match tag.kind {
+                    ResourceTagBudgetKind::Model => &mut index.model_tags,
+                    ResourceTagBudgetKind::ProviderKey => &mut index.provider_key_tags,
+                };
+                by_tags
+                    .entry(tag.key.clone())
+                    .or_default()
+                    .entry(tag.value.clone())
+                    .or_default()
+                    .push(entry);
+                continue;
+            }
             let by_ref = match budget.scope {
                 BudgetScope::Org | BudgetScope::Environment => {
                     index.everyone.push(entry);
@@ -211,7 +230,7 @@ impl Verdict {
     }
 }
 
-/// Everything one request's budget decisions read, taken once.
+/// The budget state at a request or attempt admission point.
 pub(crate) struct BudgetGate {
     index: Arc<BudgetIndex>,
     now: DateTime<Utc>,
@@ -220,16 +239,50 @@ pub(crate) struct BudgetGate {
     /// Strict mode is in force: delivery has been failing for at least the
     /// policy's grace period.
     unverified: bool,
+    credential_surface: crate::dispatch::CredentialSurface,
 }
 
 /// The gate for a request served from `snapshot`.
 pub(crate) fn gate(state: &crate::ProxyState, snapshot: &AisixSnapshot) -> BudgetGate {
+    gate_with_index(state, snapshot, state.budgets.for_table(&snapshot.budgets))
+}
+
+/// Reload budget state at attempt admission. Resource identities and tag
+/// values still come from the request's pinned configuration.
+pub(crate) fn current_resource_gate(state: &crate::ProxyState) -> Option<BudgetGate> {
+    let snapshot = state.snapshot.load();
+    if snapshot.budgets.is_empty() {
+        return None;
+    }
+    let index = state.budgets.for_table(&snapshot.budgets);
+    if index.model_tags.is_empty() && index.provider_key_tags.is_empty() {
+        return None;
+    }
+    Some(gate_with_index(state, &snapshot, index))
+}
+
+pub(crate) fn check_current_credential_tags(
+    state: &crate::ProxyState,
+    tags: &Tags,
+) -> Result<(), ProxyError> {
+    match current_resource_gate(state) {
+        Some(gate) => gate.check_provider_key_tags(tags),
+        None => Ok(()),
+    }
+}
+
+fn gate_with_index(
+    state: &crate::ProxyState,
+    snapshot: &AisixSnapshot,
+    index: Arc<BudgetIndex>,
+) -> BudgetGate {
     let policies = snapshot.budget_policy.entries();
     BudgetGate {
-        index: state.budgets.for_table(&snapshot.budgets),
+        index,
         now: Utc::now(),
         tz: policy_timezone(&policies),
         managed: state.managed,
+        credential_surface: Default::default(),
         unverified: strict_grace(&policies)
             .is_some_and(|grace| state.metrics.usage_delivery().unhealthy_for() >= grace),
     }
@@ -263,6 +316,14 @@ fn strict_grace(policies: &[Arc<ResourceEntry<BudgetPolicy>>]) -> Option<Duratio
 }
 
 impl BudgetGate {
+    pub(crate) fn with_credential_surface(
+        mut self,
+        surface: crate::dispatch::CredentialSurface,
+    ) -> Self {
+        self.credential_surface = surface;
+        self
+    }
+
     /// The key-level budgets for `auth`. When several are exhausted, the
     /// most specific is reported.
     pub(crate) fn key_verdict(&self, auth: &AuthenticatedKey) -> Verdict {
@@ -311,12 +372,111 @@ impl BudgetGate {
         }
     }
 
-    /// [`Self::provider_key_verdict`] for a model, as an error. A model with
-    /// no provider key has nothing to cap.
-    pub(crate) fn check_model(&self, model: &aisix_core::Model) -> Result<(), ProxyError> {
-        match model.provider_key_id.as_deref() {
-            Some(id) => self.provider_key_verdict(id).into_result(),
-            None => Ok(()),
+    /// Check the caller-addressed model before dispatching. An intermediate
+    /// routing group uses the same check when it becomes a candidate.
+    pub(crate) fn check_entry_model(
+        &self,
+        tags: &Tags,
+        checked_model_tags: &[Option<&Tags>],
+    ) -> Result<(), ProxyError> {
+        self.resource_verdict(&self.index.model_tags, tags, checked_model_tags)
+            .into_result()
+    }
+
+    /// Check a concrete candidate's model and credential. A tag already
+    /// checked on the addressed entry does not acquire a second budget.
+    pub(crate) fn check_model(
+        &self,
+        snapshot: &AisixSnapshot,
+        model: &aisix_core::Model,
+        checked_model_tags: &[Option<&Tags>],
+        client: Option<&crate::client_ip::ClientContext>,
+    ) -> Result<(), ProxyError> {
+        self.resource_verdict(&self.index.model_tags, &model.tags, checked_model_tags)
+            .into_result()?;
+        if let Some(id) = model.provider_key_id.as_deref() {
+            self.check_provider_key(id)?;
+            if !self.index.provider_key_tags.is_empty() {
+                if let Some(key) = crate::dispatch::selected_provider_key(
+                    snapshot,
+                    model,
+                    client,
+                    self.credential_surface,
+                ) {
+                    self.check_provider_key_tags(&key.value.tags)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
+        self.resource_verdict(&self.index.provider_key_tags, tags, &[])
+            .into_result()
+    }
+
+    pub(crate) fn checks_provider_key_tags(&self) -> bool {
+        !self.index.provider_key_tags.is_empty()
+    }
+
+    pub(crate) fn check_attempt_tags(
+        &self,
+        entry_tags: Option<&Tags>,
+        group_tags: Option<&Tags>,
+        target_tags: Option<&Tags>,
+        provider_key_tags: Option<&Tags>,
+    ) -> Result<(), ProxyError> {
+        if let Some(group) = group_tags {
+            self.check_entry_model(group, &[entry_tags])?;
+        }
+        if let Some(target) = target_tags {
+            self.check_entry_model(target, &[entry_tags, group_tags])?;
+        }
+        if let Some(provider_key) = provider_key_tags {
+            self.check_provider_key_tags(provider_key)?;
+        }
+        Ok(())
+    }
+
+    fn resource_verdict(
+        &self,
+        by_tags: &ResourceTagIndex,
+        tags: &Tags,
+        already_checked: &[Option<&Tags>],
+    ) -> Verdict {
+        let mut applies = false;
+        let mut denied: Option<(&Entry, ActiveMark<'_>)> = None;
+        for (key, value) in tags {
+            if already_checked
+                .iter()
+                .flatten()
+                .any(|checked| checked.get(key) == Some(value))
+            {
+                continue;
+            }
+            let Some(budgets) = by_tags.get(key).and_then(|values| values.get(value)) else {
+                continue;
+            };
+            applies = true;
+            for entry in budgets {
+                let budget = &entry.value;
+                let Some(tag) = &budget.resource_tag else {
+                    continue;
+                };
+                if let Some(mark) = self.active_mark(budget.period, tag.exhausted.as_ref()) {
+                    if denied
+                        .as_ref()
+                        .is_none_or(|(current, _)| entry.id < current.id)
+                    {
+                        denied = Some((entry, mark));
+                    }
+                }
+            }
+        }
+        match denied {
+            Some((entry, mark)) => Verdict::Exceeded(Box::new(self.reason(&entry.value, mark))),
+            None if applies && self.unverified => Verdict::Unverified,
+            None => Verdict::Allow,
         }
     }
 
@@ -332,17 +492,8 @@ impl BudgetGate {
         budget: &'a Budget,
         user_id: Option<&str>,
     ) -> Option<ActiveMark<'a>> {
-        if let Some(mark) = &budget.exhausted {
-            if let Some(resets_at) = self.active_until(
-                budget.period,
-                mark.period_start.as_deref(),
-                mark.period_end.as_deref(),
-            ) {
-                return Some(ActiveMark {
-                    reason: &mark.reason,
-                    resets_at,
-                });
-            }
+        if let Some(mark) = self.active_mark(budget.period, budget.exhausted.as_ref()) {
+            return Some(mark);
         }
         if budget.scope != BudgetScope::TeamMember {
             return None;
@@ -351,6 +502,23 @@ impl BudgetGate {
         let resets_at = self.active_until(
             budget.period,
             Some(&mark.period_start),
+            mark.period_end.as_deref(),
+        )?;
+        Some(ActiveMark {
+            reason: &mark.reason,
+            resets_at,
+        })
+    }
+
+    fn active_mark<'a>(
+        &self,
+        period: BudgetPeriod,
+        mark: Option<&'a BudgetExhausted>,
+    ) -> Option<ActiveMark<'a>> {
+        let mark = mark?;
+        let resets_at = self.active_until(
+            period,
+            mark.period_start.as_deref(),
             mark.period_end.as_deref(),
         )?;
         Some(ActiveMark {
@@ -395,10 +563,16 @@ impl BudgetGate {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .map(|n| format!("{n:.2}"))
         };
-        let scope = doc
-            .scope
-            .clone()
-            .unwrap_or_else(|| budget.scope.as_str().to_string());
+        let (scope, scope_ref) = if let Some(tag) = &budget.resource_tag {
+            (tag.kind.scope().to_owned(), doc.scope_ref.clone())
+        } else {
+            (
+                doc.scope
+                    .clone()
+                    .unwrap_or_else(|| budget.scope.as_str().to_owned()),
+                doc.scope_ref.clone().or_else(|| budget.scope_ref.clone()),
+            )
+        };
         BudgetReason {
             message: match &doc.message_prefix {
                 Some(prefix) => format!(
@@ -412,7 +586,7 @@ impl BudgetGate {
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| format!("{} budget exceeded", scope.replace('_', " "))),
             },
-            scope_ref: doc.scope_ref.clone().or_else(|| budget.scope_ref.clone()),
+            scope_ref,
             scope: Some(scope),
             limit: amount(&doc.limit),
             spent: amount(&doc.spent),
@@ -547,6 +721,7 @@ mod tests {
             now,
             tz: policy_timezone(&snap.budget_policy.entries()),
             managed: false,
+            credential_surface: Default::default(),
             unverified,
         }
     }

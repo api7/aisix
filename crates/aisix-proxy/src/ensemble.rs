@@ -31,6 +31,7 @@ use aisix_core::AisixSnapshot;
 use aisix_gateway::bridge::BridgeError;
 use aisix_gateway::chat::{ChatFormat, ChatMessage, ChatResponse, Role, UsageStats};
 
+use crate::error::ProxyError;
 use crate::state::ProxyState;
 
 /// Fixed judge sampling temperature. The judge runs cool for stable
@@ -80,12 +81,10 @@ pub struct ModelCallOutcome {
     pub usage_estimated: bool,
 }
 
-/// A failed sub-call: the bridge error the caller is answered with, and
-/// whether the gateway refused the call on the model's own rate limit before
-/// dispatching it.
+/// A failed sub-call and its cause, including refusals before dispatch.
 #[derive(Debug)]
 pub struct CallError {
-    pub source: BridgeError,
+    pub source: ProxyError,
     pub rate_limited: bool,
     pub provider_key_id: String,
 }
@@ -93,7 +92,7 @@ pub struct CallError {
 impl From<BridgeError> for CallError {
     fn from(source: BridgeError) -> Self {
         Self {
-            source,
+            source: ProxyError::Bridge(source),
             rate_limited: false,
             provider_key_id: String::new(),
         }
@@ -195,9 +194,12 @@ impl ModelCaller for ProxyModelCaller<'_> {
         })?;
         // A member whose provider key's budget is exhausted is a failed
         // member; for the judge, a failed ensemble.
-        if let Err(err) =
-            crate::budget::gate(self.state, self.snapshot).check_provider_key(&pk_entry.id)
-        {
+        if let Err(err) = crate::budget::gate(self.state, self.snapshot).check_model(
+            self.snapshot,
+            model,
+            &[self.routing_parent.tags],
+            Some(self.client),
+        ) {
             tracing::warn!(member = %target, error = %err, "ensemble sub-call refused by its provider key's budget");
             return Err(CallError::from(BridgeError::upstream_status(
                 err.status().as_u16(),
@@ -225,67 +227,109 @@ impl ModelCaller for ProxyModelCaller<'_> {
             ctx = ctx.with_deadline(deadline);
         }
 
-        // Enforce THIS member's own model rate limit before the sub-call and
-        // bill its own tokens after (#620). The request-level layers (api_key
-        // / team / member) are already reserved on the entry alias; here we add
-        // only the member's `model:` layer + model-scope policies. A member
-        // that exceeds its own limit becomes a failed sub-call: the panel drops
-        // it toward `min_responses`, and the judge surfaces it as a 429 judge
-        // failure. An unlimited member reserves nothing (zero overhead).
-        let reservation = crate::quota::reserve_model_only(
-            self.state,
-            self.snapshot,
-            self.auth,
-            target,
-            &entry.id,
-            model,
-            Some(self.routing_parent),
-        )
-        .await
-        .map_err(|e| {
-            // Client-visible message stays generic; the cause
-            // (which layer / which policy fired) goes to the
-            // logs so an operator can attribute the throttled
-            // member.
-            tracing::warn!(member = %target, error = %e, "ensemble sub-call rate limited");
+        use crate::quota::{reserve_ensemble, EnsembleQuota, ModelRateLimit};
+        let model_rl = ModelRateLimit::from_model(target, &entry.id, model);
+        let refused = |error: ProxyError| {
+            if matches!(
+                error,
+                ProxyError::BudgetExceeded(_) | ProxyError::BudgetUnverified
+            ) {
+                tracing::warn!(member = %target, %error, "ensemble sub-call refused by budget");
+                return CallError {
+                    source: error,
+                    rate_limited: false,
+                    provider_key_id: String::new(),
+                };
+            }
+            tracing::warn!(member = %target, %error, "ensemble sub-call rate limited");
             CallError {
-                source: BridgeError::upstream_status(
+                source: ProxyError::Bridge(BridgeError::upstream_status(
                     429,
                     "rate limit exceeded for an ensemble sub-call",
-                ),
+                )),
                 rate_limited: true,
                 provider_key_id: String::new(),
             }
-        })?;
+        };
+        let mut reservation = reserve_ensemble(
+            self.state,
+            self.snapshot,
+            self.auth,
+            &model_rl,
+            Some(self.routing_parent),
+            None,
+            EnsembleQuota::Subcall,
+        )
+        .await
+        .map_err(refused)?;
 
-        // On a bridge error the reservation drops here → concurrency slots
-        // release and no tokens are counted. On success we commit the member's
-        // own token cost to its model bucket.
-        //
-        // Retries use the MEMBER model's own budget, so a flaky panel member
-        // is absorbed instead of silently shrinking the panel toward
-        // `min_responses`. The reservation is deliberately outside the retry
-        // loop (one sub-call bills once, however many attempts it took), and
-        // `ctx`'s deadline is per attempt while the ensemble's own
-        // `config.timeout()` — applied by the caller — remains the ceiling on
-        // the whole attempt sequence.
+        let selected_key = crate::dispatch::selected_provider_key(
+            self.snapshot,
+            model,
+            Some(self.client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let mut first_attempt = true;
         let response = crate::routing::retrying_dispatch(self.state, model, "ensemble", || {
-            aisix_gateway::response_tap::clear_upstream_body();
-            let attempt_req = req();
-            let upstream_req = match crate::effort_mapping::chat_request(&attempt_req, model) {
-                std::borrow::Cow::Owned(mapped) => mapped,
-                std::borrow::Cow::Borrowed(_) => attempt_req,
-            };
-            bridge.chat_cow(std::borrow::Cow::Owned(upstream_req), &ctx)
+            let initial = std::mem::take(&mut first_attempt);
+            let model_rl = &model_rl;
+            let key = selected_key.as_deref();
+            let bridge = &bridge;
+            let ctx = &ctx;
+            async move {
+                aisix_gateway::response_tap::clear_upstream_body();
+                if let Some(budget) = crate::budget::current_resource_gate(self.state) {
+                    if let Err(error) = budget.check_attempt_tags(
+                        self.routing_parent.tags,
+                        None,
+                        Some(&model_rl.tags),
+                        key.map(|key| &key.value.tags),
+                    ) {
+                        return Ok(Err((initial, error)));
+                    }
+                }
+                let attempt_reservation = match reserve_ensemble(
+                    self.state,
+                    self.snapshot,
+                    self.auth,
+                    model_rl,
+                    Some(self.routing_parent),
+                    key,
+                    EnsembleQuota::Attempt,
+                )
+                .await
+                {
+                    Ok(reservation) => reservation,
+                    Err(error) => return Ok(Err((initial, error))),
+                };
+                let attempt_req = req();
+                let upstream_req = match crate::effort_mapping::chat_request(&attempt_req, model) {
+                    Cow::Owned(mapped) => mapped,
+                    Cow::Borrowed(_) => attempt_req,
+                };
+                let response = bridge.chat_cow(Cow::Owned(upstream_req), ctx).await?;
+                Ok(Ok((response, attempt_reservation)))
+            }
         })
         .await
         .map_err(|source| {
+            let dispatched = source.reached_upstream();
             let mut error = CallError::from(source);
-            if error.source.reached_upstream() {
+            if dispatched {
                 error.provider_key_id.clone_from(&pk_entry.id);
             }
             error
         })?;
+        let (response, attempt_reservation) = match response {
+            Ok(answer) => answer,
+            Err((initial, error)) => {
+                if initial {
+                    reservation.refund().await;
+                }
+                return Err(refused(error));
+            }
+        };
+        reservation.merge(attempt_reservation);
         let effective = crate::chat::effective_subcall_usage(
             req,
             model.upstream_model().unwrap_or(target),
@@ -358,6 +402,41 @@ pub struct SubcallFailure {
 }
 
 impl SubcallFailure {
+    fn from_call(
+        index: u32,
+        kind: &'static str,
+        model: &str,
+        err: &CallError,
+        started: Instant,
+    ) -> Self {
+        match &err.source {
+            ProxyError::Bridge(source) => {
+                Self::new(index, kind, model, source, err.rate_limited, started)
+            }
+            error => Self::admission_refusal(index, kind, model, error, started),
+        }
+    }
+
+    pub(crate) fn admission_refusal(
+        index: u32,
+        kind: &'static str,
+        model: &str,
+        error: &ProxyError,
+        started: Instant,
+    ) -> Self {
+        Self {
+            index,
+            kind,
+            model: model.to_string(),
+            provider_key_id: String::new(),
+            status: error.status().as_u16(),
+            error_class: crate::attempt::error_class(error),
+            error_message: crate::attempt::gateway_error_message(error),
+            latency_ms: crate::attempt::ms_since(started),
+            dispatched: false,
+        }
+    }
+
     /// `rate_limited` marks a call the gateway refused on the model's own
     /// rate limit: classed and flagged as a routing attempt refused the same
     /// way is, not as an answer from the upstream.
@@ -485,7 +564,7 @@ pub enum EnsembleError {
     #[error("ensemble judge call failed")]
     Judge {
         #[source]
-        source: BridgeError,
+        source: ProxyError,
         /// The panel members that DID succeed before the judge failed. The
         /// full panel met `min_responses` and was billed, so the dispatch
         /// layer must still commit + emit their usage on this exit too —
@@ -505,7 +584,7 @@ impl EnsembleError {
     pub fn http_status(&self) -> u16 {
         match self {
             EnsembleError::InsufficientPanel { .. } => 502,
-            EnsembleError::Judge { source, .. } => source.http_status(),
+            EnsembleError::Judge { source, .. } => source.status().as_u16(),
         }
     }
 }
@@ -557,14 +636,7 @@ pub(crate) async fn run_ensemble_panel(
             ).await;
             let result = result.map_err(|err| {
                 tracing::warn!(panel_model = %model, error = %err.source, "ensemble panel member failed");
-                let mut failure = SubcallFailure::new(
-                    slot,
-                    "panel",
-                    &model,
-                    &err.source,
-                    err.rate_limited,
-                    started,
-                );
+                let mut failure = SubcallFailure::from_call(slot, "panel", &model, &err, started);
                 failure.provider_key_id = err.provider_key_id;
                 failure
             });
@@ -657,12 +729,11 @@ pub async fn run_ensemble(
         // Carry the (already-billed) panel survivors out on the judge
         // failure so the dispatch layer commits + emits them too.
         Err(err) => {
-            let mut judge = SubcallFailure::new(
+            let mut judge = SubcallFailure::from_call(
                 judge_index,
                 "judge",
                 &config.judge.model,
-                &err.source,
-                err.rate_limited,
+                &err,
                 judge_started,
             );
             judge.provider_key_id = err.provider_key_id;
@@ -797,10 +868,10 @@ async fn call_with_optional_timeout(
         Some(d) => match tokio::time::timeout(d, caller.call(target, req)).await {
             Ok(result) => result,
             Err(_) => Err(CallError {
-                source: BridgeError::Timeout {
+                source: ProxyError::Bridge(BridgeError::Timeout {
                     elapsed_ms: d.as_millis() as u64,
                     cause: String::new(),
-                },
+                }),
                 rate_limited: false,
                 provider_key_id: caller
                     .provider_key_id_after_timeout(target)
@@ -1098,7 +1169,7 @@ mod tests {
                 failed,
                 judge,
             } => {
-                assert_eq!(source.http_status(), 400);
+                assert_eq!(source.status().as_u16(), 400);
                 assert_eq!(panel.len(), 2);
                 assert!(failed.is_empty());
                 // The judge's row follows the panel's two slots.

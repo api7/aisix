@@ -48,6 +48,9 @@ pub(crate) async fn plan(
     session: crate::semantic::SessionRequest<'_>,
 ) -> Result<DispatchPlan, ProxyError> {
     if let Some(routes) = semantic_routes {
+        if let Some(gate) = routing.budget {
+            gate.check_entry_model(&entry.value.tags, &[])?;
+        }
         let dispatch = crate::semantic::resolve(
             state,
             snapshot,
@@ -145,9 +148,11 @@ impl DispatchPlan {
         is_routing_request(&entry.value).then(|| crate::quota::RoutingParent {
             name: &entry.value.display_name,
             entry_id: &entry.id,
+            tags: Some(&entry.value.tags),
             group: self.group.as_ref().map(|g| crate::quota::RoutingGroup {
                 name: &g.value.display_name,
                 entry_id: &g.id,
+                tags: Some(&g.value.tags),
             }),
         })
     }

@@ -1208,6 +1208,110 @@ fn stamp_requested_model_id(event: &mut UsageEvent) {
     }
 }
 
+/// A request retains only the model and credential tags of its dispatch
+/// generation. Streams may use a newer snapshot for exporters and metrics.
+pub(crate) struct ResourceTagSnapshot {
+    generations: (u64, u64),
+    models: std::collections::HashMap<String, (aisix_core::Tags, bool)>,
+    provider_keys: std::collections::HashMap<String, aisix_core::Tags>,
+}
+
+fn concrete_model(model: &aisix_core::Model) -> bool {
+    !(model.is_routing() || model.is_semantic() || model.is_ensemble())
+}
+
+impl ResourceTagSnapshot {
+    pub(crate) fn stamp(&self, event: &mut UsageEvent) {
+        let model = |id: &str, concrete: bool| {
+            self.models
+                .get(id)
+                .filter(|(_, dispatchable)| !concrete || *dispatchable)
+                .map(|(tags, _)| tags.clone())
+                .unwrap_or_default()
+        };
+        event.resource_tags.requested_model = model(&event.requested_model_id, false);
+        event.resource_tags.route_target_model = model(&event.route_target_model_id, false);
+        event.resource_tags.model = model(&event.model_id, true);
+        event.resource_tags.provider_key = self
+            .provider_keys
+            .get(&event.provider_key_id)
+            .cloned()
+            .unwrap_or_default();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveResourceTags {
+    index: arc_swap::ArcSwapOption<ResourceTagSnapshot>,
+}
+
+impl LiveResourceTags {
+    pub(crate) fn for_snapshot(&self, snap: &AisixSnapshot) -> Arc<ResourceTagSnapshot> {
+        let generations = (snap.models.generation(), snap.provider_keys.generation());
+        if let Some(index) = self.index.load_full() {
+            if index.generations == generations {
+                return index;
+            }
+        }
+        let index = Arc::new(ResourceTagSnapshot {
+            generations,
+            models: snap
+                .models
+                .entries()
+                .into_iter()
+                .filter_map(|entry| {
+                    (!entry.value.tags.is_empty()).then(|| {
+                        (
+                            entry.id.clone(),
+                            (entry.value.tags.clone(), concrete_model(&entry.value)),
+                        )
+                    })
+                })
+                .collect(),
+            provider_keys: snap
+                .provider_keys
+                .entries()
+                .into_iter()
+                .filter_map(|entry| {
+                    (!entry.value.tags.is_empty())
+                        .then(|| (entry.id.clone(), entry.value.tags.clone()))
+                })
+                .collect(),
+        });
+        self.index.store(Some(index.clone()));
+        index
+    }
+}
+
+tokio::task_local! {
+    static DETACHED_RESOURCE_TAGS: Arc<ResourceTagSnapshot>;
+}
+
+pub(crate) async fn with_detached_resource_tags<T>(
+    tags: Arc<ResourceTagSnapshot>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    DETACHED_RESOURCE_TAGS.scope(tags, future).await
+}
+
+/// Stamp the resolved identities of this row. The dispatchable filter
+/// keeps a legacy ensemble summary's group id out of its concrete model tags.
+fn stamp_resource_tags(state: &ProxyState, snap: &AisixSnapshot, event: &mut UsageEvent) {
+    if event.requested_model_id.is_empty()
+        && event.route_target_model_id.is_empty()
+        && event.model_id.is_empty()
+        && event.provider_key_id.is_empty()
+    {
+        return;
+    }
+    DETACHED_RESOURCE_TAGS
+        .try_with(Arc::clone)
+        .ok()
+        .or_else(crate::attribution::resource_tags)
+        .unwrap_or_else(|| state.resource_tags.for_snapshot(snap))
+        .stamp(event);
+}
+
 /// THE emission chokepoint (AISIX-Cloud#1279): every usage event leaves
 /// through here, so the CP telemetry leg and the exporter fan-out cannot
 /// drift, and the trace snapshot is taken in exactly one place.
@@ -1323,6 +1427,7 @@ pub(crate) fn emit_usage(
         event.upstream_latency_ms = 0;
         event.upstream_ttft_ms = 0;
     }
+    stamp_resource_tags(state, snap, &mut event);
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one
@@ -1534,6 +1639,8 @@ fn emit_internal_calls(
         let mut event = internal_call_event(call, parent);
         if attributable {
             event.provider_key_id = provider_key_id.clone();
+        } else {
+            event.resource_tags.provider_key.clear();
         }
         apply_pk_telemetry(&mut event, &pk);
         let model = usage_event_model_label(snap, &event.requested_model);
@@ -1639,6 +1746,9 @@ fn internal_call_event(
         ..Default::default()
     };
     event.occurred_at = completed_at;
+    event.resource_tags.requested_model = call.model_tags.clone();
+    event.resource_tags.model = call.model_tags;
+    event.resource_tags.provider_key = call.provider_key_tags;
     event
 }
 

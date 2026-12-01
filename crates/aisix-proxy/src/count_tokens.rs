@@ -119,7 +119,7 @@ pub async fn count_tokens(
         .to_string();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // Filled inside `dispatch`, so the failure branch — where a guardrail
     // block lands — stamps the enforced hits too (AISIX-Cloud#1330 / #1024).
@@ -322,7 +322,7 @@ async fn screen_input(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
-    model_entry_id: &str,
+    model_entry: &aisix_core::ResourceEntry<aisix_core::Model>,
     model_name: &str,
     body: &mut Value,
     screening: &mut InputScreening,
@@ -331,7 +331,8 @@ async fn screen_input(
         .guardrail_index
         .resolve(&aisix_guardrails::RequestContext {
             passthrough_route_id: "",
-            model_id: model_entry_id,
+            model_id: &model_entry.id,
+            model_tags: Some(&model_entry.value.tags),
             mcp_server_id: "",
             api_key_id: &auth.entry.id,
             team_id: auth.key().team_id.as_deref(),
@@ -489,7 +490,7 @@ async fn dispatch(
         state,
         snapshot,
         auth,
-        &model_entry.id,
+        &model_entry,
         &model_name,
         body,
         screening,
@@ -509,7 +510,8 @@ async fn dispatch(
     // A semantic router resolves its target exactly as /v1/messages does,
     // its decision call included, so a count matches the model the
     // request it sizes would be sent to.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let budget_gate = crate::budget::gate(state, snapshot)
+        .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -526,6 +528,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -547,7 +550,11 @@ async fn dispatch(
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
     let mut any_anthropic = false;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&model_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&model_entry),
+        &model_name,
+        crate::dispatch::CredentialSurface::Messages,
+    );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         // count_tokens has no upstream equivalent outside the Anthropic
         // protocol; skip foreign targets in a mixed group rather than
@@ -611,28 +618,18 @@ async fn dispatch(
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    // An attempt that never reached an upstream, recorded so
-                    // the failover it forced is visible.
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        crate::attempt::AttemptRecord {
-                            index,
-                            kind,
-                            target_model: target_model.clone(),
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (index, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;
@@ -1442,6 +1439,7 @@ mod tests {
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,
@@ -1505,6 +1503,7 @@ mod tests {
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,

@@ -565,7 +565,7 @@ pub(crate) async fn realtime(
     // through it, so a refused upgrade cannot straddle two config
     // generations. The detached session's terminal emit deliberately reads
     // a fresh one — it can run for minutes.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let outcome = match ws {
         Ok(ws) => match authenticate(&state, &headers, &client).await {
             Ok(auth) => {
@@ -604,10 +604,15 @@ pub(crate) async fn realtime(
             // only after `run_session` has emitted the session's
             // UsageEvent, so the usage sender cannot stop between the two.
             let in_flight = crate::DrainGuard::new(state.livez.clone());
+            let resource_tags = state.resource_tags.for_snapshot(&snapshot);
             ws.protocols(["realtime"]).on_upgrade(move |socket| {
                 use tracing::Instrument as _;
                 async move {
-                    run_session(state2, prep, socket, client2, request_id, started).await;
+                    crate::usage_attr::with_detached_resource_tags(
+                        resource_tags,
+                        run_session(state2, prep, socket, client2, request_id, started),
+                    )
+                    .await;
                     drop(in_flight);
                 }
                 .instrument(span)
@@ -846,7 +851,8 @@ async fn prepare(
     // works, not who it is from.
     forwarded.apply(upstream_request.headers_mut());
 
-    let reservation = crate::quota::enforce(
+    let caller_credential = forwarded.claims(auth_name.as_str());
+    let reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,
         &auth,
@@ -855,15 +861,17 @@ async fn prepare(
             &model_entry.id,
             &model_entry.value,
         )),
+        (!caller_credential).then_some(pk_entry.as_ref()),
+        Some(&pk_entry.id),
     )
-    .await?;
-    crate::budget::gate(state, snapshot).check_provider_key(&pk_entry.id)?;
+    .await?
+    .into_combined();
 
     let provider_label = model.provider.clone().unwrap_or_default();
     Ok(Prepared {
         auth,
         pk_id: pk_entry.id.to_string(),
-        caller_credential: forwarded.claims(auth_name.as_str()),
+        caller_credential,
         model_entry,
         upstream_request,
         reservation,
@@ -1117,6 +1125,7 @@ async fn run_session(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),

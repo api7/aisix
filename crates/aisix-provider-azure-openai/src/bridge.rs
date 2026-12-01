@@ -489,6 +489,11 @@ pub(crate) enum AzureSecret {
     Aad(crate::aad_token_mint::AadCredentials),
 }
 
+/// Whether the configured credential authenticates with an Entra token.
+pub fn uses_entra_credentials(secret: &str) -> bool {
+    secret.trim_start().starts_with('{')
+}
+
 impl AzureSecret {
     /// Parse the inbound `ProviderKey.api_key` into either the api-key
     /// or AAD branch.
@@ -505,7 +510,7 @@ impl AzureSecret {
                 "provider_key.api_key is empty".into(),
             ));
         }
-        if trimmed.starts_with('{') {
+        if uses_entra_credentials(trimmed) {
             let creds: crate::aad_token_mint::AadCredentials = serde_json::from_str(trimmed)
                 .map_err(|_e| {
                     BridgeError::InvalidUpstreamCredentials(

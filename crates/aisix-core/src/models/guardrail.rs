@@ -1600,6 +1600,34 @@ pub enum GuardrailScopeType {
     PassthroughRoute,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct GuardrailModelTag {
+    #[schemars(regex(pattern = r"^[a-z][a-z0-9_]{0,62}$"))]
+    pub key: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailExclusionScope {
+    ApiKey,
+    Model,
+    ModelTag,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct GuardrailExclusion {
+    pub scope_type: GuardrailExclusionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tag: Option<GuardrailModelTag>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
 /// Guardrail attachment that scopes one guardrail to an environment, model,
 /// MCP server, caller API key, or team. AISIX loads attachments with the
 /// guardrail definitions and uses `scope_type` plus `scope_id` to decide which
@@ -1617,6 +1645,17 @@ pub struct GuardrailAttachment {
     /// team / passthrough_route). `None` when `scope_type` is `Env`
     /// (applies to all requests).
     pub scope_id: Option<String>,
+
+    /// Apply this guardrail when the addressed model entry has this tag.
+    /// The attachment uses the environment scope envelope for compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tag: Option<GuardrailModelTag>,
+
+    /// Exclude matching requests from this guardrail regardless of which
+    /// positive attachments match. The enclosing environment attachment is
+    /// disabled so gateways that ignore exclusions skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion: Option<GuardrailExclusion>,
 
     /// Higher number = higher precedence. When the same guardrail appears
     /// via multiple matching scopes, the highest-priority attachment wins

@@ -201,10 +201,12 @@ describe("jobs e2e: /v1/files + /v1/batches + /v1/fine_tuning/jobs (#720)", () =
     const pk = await seed.createProviderKey({
       display_name: "jobs-e2e-pk",
       api_key: "sk-upstream-jobs",
+      tags: { workload: "download" },
       api_base: `${upstream.baseUrl}/v1`,
     });
     await seed.createModel({
       display_name: "jobs-e2e-model",
+      tags: { workload: "batch" },
       provider: "openai",
       model_name: "gpt-4o",
       provider_key_id: pk.id,
@@ -321,7 +323,12 @@ describe("jobs e2e: /v1/files + /v1/batches + /v1/fine_tuning/jobs (#720)", () =
     const completion = () =>
       otlp?.spans.find((span) => span.attributes["aisix.operation"] === "batch_completion");
     await expect.poll(completion, { timeout: 15_000 }).toBeDefined();
-    expect(completion()?.attributes["aisix.client_type"]).toBe("batch-observer");
+    expect(completion()?.attributes).toMatchObject({
+      "aisix.client_type": "batch-observer",
+      "aisix.resource_tags.requested_model.workload": "batch",
+      "aisix.resource_tags.model.workload": "batch",
+    });
+    expect(completion()?.attributes["aisix.resource_tags.provider_key.workload"]).toBeUndefined();
 
     // 4. Output file content downloads through the gateway via the
     // encoded id from the retrieve response.

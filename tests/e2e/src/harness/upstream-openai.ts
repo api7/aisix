@@ -24,7 +24,7 @@ export interface OpenAiUpstreamOptions {
    * headers too) and `eventDelayMs` (only applies between events).
    */
   firstEventDelayMs?: number;
-  /** Hold the remaining SSE events and EOF until the test releases the first event. */
+  /** Hold the remaining stream and EOF until the test releases the first frame or byte chunk. */
   afterFirstEvent?: Promise<void>;
   /** Inserted between SSE events. */
   eventDelayMs?: number;
@@ -217,9 +217,10 @@ export async function startOpenAiUpstream(
             );
           }
           res.flushHeaders();
-          for (const chunk of step.rawErrorBodyChunks) {
+          for (const [index, chunk] of step.rawErrorBodyChunks.entries()) {
             if (res.writableEnded || res.destroyed) return;
             res.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            if (index === 0 && step.afterFirstEvent) await step.afterFirstEvent;
             if (step.eventDelayMs) await sleep(step.eventDelayMs);
           }
           if (!res.writableEnded && !res.destroyed) res.end();
@@ -248,9 +249,10 @@ export async function startOpenAiUpstream(
           step.rawContentType ?? "application/octet-stream",
         );
         res.flushHeaders();
-        for (const chunk of step.rawBodyChunks) {
+        for (const [index, chunk] of step.rawBodyChunks.entries()) {
           if (res.writableEnded || res.destroyed) return;
           res.write(Buffer.from(chunk));
+          if (index === 0 && step.afterFirstEvent) await step.afterFirstEvent;
           if (step.eventDelayMs) await sleep(step.eventDelayMs);
         }
         if (!res.writableEnded && !res.destroyed) res.end();

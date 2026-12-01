@@ -97,7 +97,7 @@ pub async fn image_generations(
         .to_string();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // See `embeddings`: filled inside `dispatch` so the failure branch —
     // where a guardrail block lands — stamps the enforced hits too
@@ -363,6 +363,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -437,6 +438,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::Bridge,
         model_name,
         &model_entry,
         routing_out,

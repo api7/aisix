@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -80,6 +82,63 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
     ).toString("base64url");
 
   let soraUpstream: OpenAiUpstream | undefined;
+
+  async function readyAfterWrites() {
+    const marker = `sk-${randomUUID()}`;
+    await seed!.createApiKey({
+      key_hash: createHash("sha256").update(marker).digest("hex"),
+      allowed_models: ["*"],
+    });
+    const probe = new ProxyClient(app!.proxyUrl, marker);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+  }
+
+  async function seedCredentialPolicy(
+    upstream: OpenAiUpstream,
+    limits: Record<string, number>,
+  ) {
+    const scope = randomUUID();
+    const alias = `sora-attempt-${scope}`;
+    const pk = await seed!.createProviderKey({
+      display_name: alias,
+      provider: "openai",
+      api_key: PROVIDER_SECRET,
+      api_base: `${upstream.baseUrl}/v1`,
+      tags: { video_pool: scope },
+      request: { forward_client_headers: ["authorization"] },
+    });
+    const model = await seed!.createModel({
+      display_name: alias,
+      provider: "openai",
+      model_name: "sora-2-mock",
+      provider_key_id: pk.id,
+      retries: 1,
+    });
+    const policy = await seed!.createRateLimitPolicy({
+      name: alias,
+      conditions: [{ dimension: "provider_key_tag:video_pool", operator: "==", value: scope }],
+      group_by: ["provider_key"],
+      limits,
+    });
+    await readyAfterWrites();
+    const id = syntheticId(model.id, alias, "video_attempt");
+    const call = (suffix = "", bearer?: string, signal?: AbortSignal) =>
+      fetch(`${app!.proxyUrl}/v1/videos/${id}${suffix}`, {
+        signal,
+        headers: {
+          "x-aisix-api-key": CALLER_PLAINTEXT,
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+      });
+    return { scope, policy, call };
+  }
+
+  const completed = {
+    object: "video",
+    id: "video_attempt",
+    status: "completed",
+    progress: 100,
+  };
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -213,6 +272,171 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
   afterAll(async () => {
     await app?.exit();
     await Promise.all(upstreams.map((u) => u.close()));
+  });
+
+  test.for(["", "/content"])("a retrying video poll%s consumes a credential policy slot per attempt", async (suffix, ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startOpenAiUpstream({
+      scriptedResponses: [{ status: 502 }, { nonStreamBody: completed }],
+    });
+    upstreams.push(upstream);
+    const { call, policy } = await seedCredentialPolicy(upstream, { rpm: 1 });
+    await awaitWindowHeadroom();
+    const reply = await call(suffix);
+    expect(upstream.receivedRequests.map((r) => r.path)).toEqual(["/v1/videos/video_attempt"]);
+    expect(reply.status).toBe(429);
+    expect(await reply.json()).toMatchObject({ error: { policy: { id: policy.id } } });
+  });
+
+  test("an authenticated video download needs a credential policy slot after its poll", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startOpenAiUpstream({
+      scriptedResponses: [
+        { nonStreamBody: completed },
+        { rawBody: MP4_BYTES, rawContentType: "video/mp4" },
+      ],
+    });
+    upstreams.push(upstream);
+    const { call, policy } = await seedCredentialPolicy(upstream, { rpm: 1 });
+    await awaitWindowHeadroom();
+    const reply = await call("/content");
+    expect(upstream.receivedRequests.map((r) => r.path)).toEqual(["/v1/videos/video_attempt"]);
+    expect(reply.status).toBe(429);
+    expect(await reply.json()).toMatchObject({ error: { policy: { id: policy.id } } });
+  });
+
+  test("a video poll rechecks its credential tag budget before retrying", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const budgetId = randomUUID();
+    const abort = new AbortController();
+    let release = () => {};
+    const upstream = await startOpenAiUpstream({
+      scriptedResponses: [{
+        status: 502,
+        rawErrorBodyChunks: [JSON.stringify({ error: { message: "poll failed" } })],
+        afterFirstEvent: new Promise<void>((resolve) => { release = resolve; }),
+      }],
+      nonStreamBody: completed,
+    });
+    upstreams.push(upstream);
+    let pending: Promise<Response> | undefined;
+    try {
+      const { call, scope } = await seedCredentialPolicy(upstream, { rpd: 2 });
+      pending = call("", undefined, AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]));
+      void pending.catch(() => undefined);
+      await waitConfigPropagation(async () => upstream.receivedRequests.length === 1, 5000);
+      await seed.update("budgets", budgetId, {
+        scope: "org",
+        scope_ref: randomUUID(),
+        period: "month",
+        resource_tag: {
+          kind: "provider_key",
+          key: "video_pool",
+          value: scope,
+          exhausted: { reason: { message: "poll credential budget exhausted" } },
+        },
+      });
+      await readyAfterWrites();
+      const probe = await call();
+      expect(probe.status).toBe(429);
+      await probe.arrayBuffer();
+      release();
+      const response = await pending;
+      expect(upstream.receivedRequests).toHaveLength(1);
+      expect(response.status).toBe(429);
+      expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope: "provider_key_tag" } });
+
+      await seed.delete("budgets", budgetId);
+      await readyAfterWrites();
+      const allowed = await call();
+      expect(allowed.status).toBe(200);
+      await allowed.arrayBuffer();
+      expect(upstream.receivedRequests).toHaveLength(2);
+    } finally {
+      release();
+      abort.abort();
+      await pending?.catch(() => undefined);
+      await seed.delete("budgets", budgetId);
+    }
+  });
+
+  test("a video download holds the actual credential's concurrency slot until EOF", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    let release: () => void = () => undefined;
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    const upstream = await startOpenAiUpstream({
+      nonStreamBody: completed,
+      scriptedResponses: [
+        { nonStreamBody: completed },
+        {
+          rawBodyChunks: ["MP4-FIRST", "MP4-LAST"],
+          rawContentType: "video/mp4",
+          afterFirstEvent: resume,
+        },
+      ],
+    });
+    upstreams.push(upstream);
+    const { call, policy } = await seedCredentialPolicy(upstream, { concurrency: 1 });
+    try {
+      const reply = await call("/content", undefined, AbortSignal.timeout(8000));
+      expect(reply.status).toBe(200);
+      const reader = reply.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+
+      const poll = await call();
+      expect(upstream.receivedRequests.map((r) => r.path)).toEqual([
+        "/v1/videos/video_attempt",
+        "/v1/videos/video_attempt/content",
+      ]);
+      expect(poll.status).toBe(429);
+      expect(await poll.json()).toMatchObject({ error: { policy: { id: policy.id } } });
+
+      release();
+      while (!(await reader.read()).done) {
+        // The downstream stream has to drain before the next poll.
+      }
+      expect((await call()).status).toBe(200);
+    } finally {
+      release();
+    }
+  });
+
+  test("a forwarded credential avoids the stored key's exhausted tag budget", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startOpenAiUpstream({
+      scriptedResponses: [
+        { nonStreamBody: completed },
+        { rawBody: MP4_BYTES, rawContentType: "video/mp4" },
+      ],
+    });
+    upstreams.push(upstream);
+    const { call, scope } = await seedCredentialPolicy(upstream, { rpm: 1 });
+    await seed.update("budgets", randomUUID(), {
+      scope: "org",
+      scope_ref: randomUUID(),
+      period: "month",
+      resource_tag: {
+        kind: "provider_key",
+        key: "video_pool",
+        value: scope,
+        exhausted: { reason: { message: "video budget exhausted" } },
+      },
+    });
+    await readyAfterWrites();
+    const denied = await call("/content");
+    expect(denied.status).toBe(429);
+    expect(await denied.json()).toMatchObject({
+      error: { code: "budget_exceeded", scope: "provider_key_tag" },
+    });
+    expect(upstream.receivedRequests).toHaveLength(0);
+
+    const forwarded = await call("/content", "caller-video-key");
+    expect(forwarded.status).toBe(200);
+    expect(await forwarded.text()).toBe(MP4_BYTES);
+    expect(upstream.receivedRequests.map((r) => [r.path, r.headers.authorization])).toEqual([
+      ["/v1/videos/video_attempt", "Bearer caller-video-key"],
+      ["/v1/videos/video_attempt/content", "Bearer caller-video-key"],
+    ]);
   });
 
   test("sora: submit → poll(progress) → content PROXY streams bytes, key not leaked", async (ctx) => {

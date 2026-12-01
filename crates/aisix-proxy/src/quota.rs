@@ -36,7 +36,7 @@ use aisix_core::models::{
 };
 use std::collections::HashSet;
 
-use aisix_core::RateLimit;
+use aisix_core::{ProviderKey, RateLimit, ResourceEntry, Tags};
 use aisix_ratelimit::MultiReservation;
 
 use crate::auth::AuthenticatedKey;
@@ -58,6 +58,7 @@ pub(crate) struct ModelRateLimit {
     /// The model's `provider` — the value of the `provider` condition
     /// dimension. `None` on routing/ensemble/semantic parents.
     pub provider: Option<String>,
+    pub tags: Tags,
     /// Whether the entry is a virtual parent (routing / ensemble /
     /// semantic): its concrete targets reserve their own model layers
     /// per attempt, so the request gate defers model-property
@@ -82,6 +83,7 @@ impl ModelRateLimit {
             entry_id: model_entry_id.to_owned(),
             limits,
             provider: model.provider.clone(),
+            tags: model.tags.clone(),
             routing_parent: model.is_routing() || model.is_ensemble() || model.is_semantic(),
         }
     }
@@ -97,6 +99,7 @@ pub(crate) struct RoutingParent<'a> {
     pub name: &'a str,
     /// The parent's resource entry id.
     pub entry_id: &'a str,
+    pub tags: Option<&'a Tags>,
     /// The model group a semantic router's chosen target is, when it is
     /// one: its members' policies match the group as well as the router.
     pub group: Option<RoutingGroup<'a>>,
@@ -108,6 +111,7 @@ pub(crate) struct RoutingParent<'a> {
 pub(crate) struct RoutingGroup<'a> {
     pub name: &'a str,
     pub entry_id: &'a str,
+    pub tags: Option<&'a Tags>,
 }
 
 /// The request's condition-dimension values at this gate point. Model
@@ -133,7 +137,28 @@ fn condition_input<'a>(
         routing_group_model: routing_parent.and_then(|p| p.group).map(|g| g.entry_id),
         routing_group_model_name: routing_parent.and_then(|p| p.group).map(|g| g.name),
         tags: Some(&auth.tags),
+        model_tags: model_rl.map(|m| &m.tags),
+        routing_parent_model_tags: routing_parent.and_then(|p| p.tags),
+        routing_group_model_tags: routing_parent.and_then(|p| p.group).and_then(|g| g.tags),
+        ..Default::default()
     }
+}
+
+fn with_provider_key<'a>(
+    mut input: ConditionInput<'a>,
+    key: Option<&'a ResourceEntry<ProviderKey>>,
+) -> ConditionInput<'a> {
+    if let Some(key) = key {
+        input.provider_key_id = Some(&key.id);
+        input.provider_key_tags = Some(&key.value.tags);
+    }
+    input
+}
+
+#[derive(Clone, Copy)]
+enum RequestDispatch {
+    Routed,
+    Credential,
 }
 
 /// Which scan of the policy table this is. Every policy reserves at
@@ -152,6 +177,11 @@ enum PolicyPhase {
         defer_model_properties: bool,
     },
     ModelTarget,
+    DirectTarget,
+    ModelSubcall,
+    EnsembleAttempt,
+    CredentialRequest,
+    CredentialAttempt,
     /// A model group a semantic router chose: only the classic `model`
     /// scope naming the group, which its own request gate would have
     /// reserved had the caller addressed it.
@@ -178,12 +208,20 @@ fn match_policy_layer(
         return match_conditional_layer(policy, policy_entry_id, input, phase);
     }
     // —— classic form ——
+    if matches!(
+        phase,
+        PolicyPhase::DirectTarget | PolicyPhase::EnsembleAttempt | PolicyPhase::CredentialAttempt
+    ) {
+        return None;
+    }
     let (Some(scope), Some(scope_ref)) = (policy.scope, policy.scope_ref.as_deref()) else {
         // Load-time validation rejects formless rows; nothing to enforce.
         return None;
     };
-    if matches!(phase, PolicyPhase::ModelTarget | PolicyPhase::GroupTarget)
-        && scope != PolicyScope::Model
+    if matches!(
+        phase,
+        PolicyPhase::ModelTarget | PolicyPhase::ModelSubcall | PolicyPhase::GroupTarget
+    ) && scope != PolicyScope::Model
     {
         // Request-level scopes were reserved at the request gate; only
         // the model scope follows the target.
@@ -226,12 +264,41 @@ fn match_conditional_layer(
     phase: PolicyPhase,
 ) -> Option<PolicyLayer> {
     let follows_model = policy.references_model_property();
-    let due_here = match phase {
-        PolicyPhase::Request {
-            defer_model_properties,
-        } => !(follows_model && defer_model_properties),
-        PolicyPhase::ModelTarget => follows_model,
-        PolicyPhase::GroupTarget => false,
+    let due_here = if policy.references_resource_tags() {
+        match phase {
+            PolicyPhase::Request {
+                defer_model_properties,
+            } if input.model.is_some() => {
+                resource_policy_matches_entry(policy, input, defer_model_properties)
+            }
+            PolicyPhase::ModelTarget | PolicyPhase::EnsembleAttempt => {
+                let entry = ConditionInput {
+                    model: input.routing_parent_model,
+                    model_name: input.routing_parent_model_name,
+                    model_tags: input.routing_parent_model_tags,
+                    ..*input
+                };
+                !resource_policy_matches_entry(policy, &entry, true)
+            }
+            PolicyPhase::DirectTarget | PolicyPhase::CredentialAttempt => {
+                !resource_policy_matches_entry(policy, input, false)
+            }
+            PolicyPhase::CredentialRequest => resource_policy_matches_entry(policy, input, false),
+            PolicyPhase::GroupTarget | PolicyPhase::ModelSubcall => false,
+            PolicyPhase::Request { .. } => true,
+        }
+    } else {
+        match phase {
+            PolicyPhase::Request {
+                defer_model_properties,
+            } => !(follows_model && defer_model_properties),
+            PolicyPhase::ModelTarget | PolicyPhase::ModelSubcall => follows_model,
+            PolicyPhase::DirectTarget
+            | PolicyPhase::GroupTarget
+            | PolicyPhase::CredentialAttempt
+            | PolicyPhase::EnsembleAttempt => false,
+            PolicyPhase::CredentialRequest => true,
+        }
     };
     if !due_here {
         return None;
@@ -264,6 +331,28 @@ fn match_conditional_layer(
         return None;
     }
     Some(PolicyLayer { bucket_key, limits })
+}
+
+fn resource_policy_matches_entry(
+    policy: &RateLimitPolicy,
+    input: &ConditionInput<'_>,
+    distinct_target: bool,
+) -> bool {
+    !splits_by_target(policy)
+        && aisix_core::models::eval_condition_nodes_for_entry(
+            policy.conditions.as_deref().unwrap_or_default(),
+            input,
+            distinct_target,
+        ) == Some(true)
+}
+
+fn splits_by_target(policy: &RateLimitPolicy) -> bool {
+    policy.group_by.iter().flatten().any(|dim| {
+        matches!(
+            dim,
+            GroupByDimension::Model | GroupByDimension::Provider | GroupByDimension::ProviderKey
+        )
+    })
 }
 
 /// Escape a `group_by` segment value for the bucket key. CP-written
@@ -363,23 +452,53 @@ async fn reserve_layers(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
     mcp_server: Option<&str>,
+    dispatch: RequestDispatch,
 ) -> Result<MultiReservation, ProxyError> {
-    // Starts empty so the common no-limits request never allocates;
-    // the first reservation (if any) grows it on demand.
-    let mut reservations = Vec::new();
+    reserve_request(state, snapshot, auth, model_rl, mcp_server, dispatch)
+        .await
+        .map(QuotaReservations::into_combined)
+}
+
+#[derive(Default)]
+pub(crate) struct QuotaReservations {
+    regular: MultiReservation,
+    pub(crate) resource: MultiReservation,
+}
+
+impl QuotaReservations {
+    pub(crate) fn into_combined(mut self) -> MultiReservation {
+        self.regular.merge(self.resource);
+        self.regular
+    }
+
+    pub(crate) async fn refund_resource(&mut self) {
+        std::mem::take(&mut self.resource).refund().await;
+    }
+}
+
+async fn reserve_request(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    model_rl: Option<&ModelRateLimit>,
+    mcp_server: Option<&str>,
+    dispatch: RequestDispatch,
+) -> Result<QuotaReservations, ProxyError> {
+    let mut reservations = QuotaReservations::default();
     match reserve_request_layers(
         state,
         snapshot,
         auth,
         model_rl,
         mcp_server,
+        dispatch,
         &mut reservations,
     )
     .await
     {
-        Ok(()) => Ok(MultiReservation::new(reservations)),
+        Ok(()) => Ok(reservations),
         Err(e) => {
-            MultiReservation::new(reservations).refund().await;
+            reservations.into_combined().refund().await;
             Err(e)
         }
     }
@@ -391,7 +510,8 @@ async fn reserve_request_layers(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
     mcp_server: Option<&str>,
-    reservations: &mut Vec<aisix_ratelimit::Reservation>,
+    dispatch: RequestDispatch,
+    reservations: &mut QuotaReservations,
 ) -> Result<(), ProxyError> {
     // Layer 1: API key inline rate limit.
     let key_limits = auth.key().rate_limit.clone().unwrap_or_default();
@@ -399,7 +519,7 @@ async fn reserve_request_layers(
         let r = pre_commit(state, snapshot, &auth.entry.id, &key_limits)
             .await
             .map_err(|e| reject(state, e, "api_key", None))?;
-        reservations.push(r);
+        reservations.regular.push(r);
     }
 
     // Layer 2: Model inline rate limit.
@@ -409,7 +529,7 @@ async fn reserve_request_layers(
             let r = pre_commit(state, snapshot, &key, limits)
                 .await
                 .map_err(|e| reject(state, e, "model", None))?;
-            reservations.push(r);
+            reservations.regular.push(r);
         }
     }
 
@@ -431,15 +551,18 @@ async fn reserve_request_layers(
                 let r = pre_commit(state, snapshot, &key, &rl)
                     .await
                     .map_err(|e| reject(state, e, "mcp", None))?;
-                reservations.push(r);
+                reservations.regular.push(r);
             }
         }
     }
 
     // Layer 4+: Rate limit policies from snapshot.
     let input = condition_input(auth, model_rl, None);
-    let phase = PolicyPhase::Request {
-        defer_model_properties: model_rl.is_some_and(|m| m.routing_parent),
+    let phase = match dispatch {
+        RequestDispatch::Routed => PolicyPhase::Request {
+            defer_model_properties: model_rl.is_some_and(|m| m.routing_parent),
+        },
+        RequestDispatch::Credential => PolicyPhase::CredentialRequest,
     };
     reserve_policy_layers(state, snapshot, &input, phase, reservations, None).await
 }
@@ -457,7 +580,7 @@ struct CallerScoped<'a> {
 
 /// Select policy candidates for the given phase and reserve every
 /// applicable layer. Shared by the request gate ([`reserve_layers`])
-/// and the per-target gate ([`reserve_model_only`]) so the two paths
+/// and the per-target gate ([`reserve_ensemble`]) so the two paths
 /// cannot drift (the schedules gate had to be patched into both loops
 /// once already — AISIX-Cloud#1104).
 async fn reserve_policy_layers(
@@ -468,7 +591,7 @@ async fn reserve_policy_layers(
     snap: &aisix_core::AisixSnapshot,
     input: &ConditionInput<'_>,
     phase: PolicyPhase,
-    reservations: &mut Vec<aisix_ratelimit::Reservation>,
+    reservations: &mut QuotaReservations,
     mut caller_scoped: Option<&mut CallerScoped<'_>>,
 ) -> Result<(), ProxyError> {
     // O(1) empty check before anything else: deployments with no
@@ -480,6 +603,13 @@ async fn reserve_policy_layers(
     }
     let now = chrono::Utc::now();
     let index = state.policy_index.for_table(&snap.rate_limit_policies);
+    if matches!(
+        phase,
+        PolicyPhase::EnsembleAttempt | PolicyPhase::CredentialAttempt
+    ) && !index.has_resource_policy()
+    {
+        return Ok(());
+    }
     for entry in index.candidates(input) {
         let policy = &entry.value;
         // Inside a scheduled suspension window the policy reserves
@@ -507,14 +637,15 @@ async fn reserve_policy_layers(
             .map_err(|e| reject(state, e, "policy", Some((&entry.id, &policy.name))))?;
         match caller_facing {
             Some(cs) => cs.taken.push((entry.id.clone(), r)),
-            None => reservations.push(r),
+            None if policy.references_resource_tags() => reservations.resource.push(r),
+            None => reservations.regular.push(r),
         }
     }
     Ok(())
 }
 
 /// Whether a conditional policy that matched a routing target pass is about
-/// the caller-addressed group rather than the member, and so counts once per
+/// the entry or the model group it selected, and so counts once per
 /// downstream request instead of once per attempt. It is when both hold:
 ///
 /// - its conditions are true for the group's identity whatever the member
@@ -525,23 +656,17 @@ async fn reserve_policy_layers(
 ///   `model == G AND NOT provider == X` counts per attempt: whether it
 ///   matches depends on the member's provider;
 /// - its bucket does not split on a member property — a `group_by` on
-///   `model` or `provider` keeps one counter per member, which only a
+///   `model`, `provider`, or `provider_key` keeps one counter per target, which only a
 ///   per-attempt count can keep honest.
 ///
 /// Keys on both identities: the caller-addressed entry is known, the
 /// dispatched target is not. Only a [`TargetGate`] with a parent asks —
 /// a routing group or semantic router on the chat, messages, count_tokens
 /// and responses loops and [`crate::routing::dispatch_with_failover`].
-/// Direct dispatch (wildcard aliases included) has no target pass, and
-/// ensemble panel and judge calls reserve through [`reserve_model_only`],
-/// which has no caller-facing half, so every policy there counts per call.
+/// Ensemble panel and judge calls reserve through [`reserve_ensemble`].
 fn is_caller_facing(policy: &RateLimitPolicy, input: &ConditionInput<'_>) -> bool {
     policy.is_conditional()
-        && !policy
-            .group_by
-            .iter()
-            .flatten()
-            .any(|d| matches!(d, GroupByDimension::Model | GroupByDimension::Provider))
+        && !splits_by_target(policy)
         && aisix_core::models::eval_condition_nodes_for_any_member(
             policy.conditions.as_deref().unwrap_or_default(),
             input,
@@ -599,9 +724,109 @@ pub(crate) async fn enforce(
     model_rl: Option<&ModelRateLimit>,
 ) -> Result<MultiReservation, ProxyError> {
     crate::budget::enforce_key(state, snapshot, auth)?;
-    let reserved = reserve_layers(state, snapshot, auth, model_rl, None).await;
+    let reserved = reserve_layers(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Routed,
+    )
+    .await;
     refresh_remaining(state, snapshot, auth, model_rl);
     reserved
+}
+
+/// Reserve caller layers for a model-exempt request that may make several
+/// credential attempts, as in the video follow-up routes.
+pub(crate) async fn enforce_credential_request(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+) -> Result<MultiReservation, ProxyError> {
+    crate::budget::enforce_key(state, snapshot, auth)?;
+    reserve_layers(
+        state,
+        snapshot,
+        auth,
+        None,
+        None,
+        RequestDispatch::Credential,
+    )
+    .await
+}
+
+pub(crate) async fn reserve_credential_attempt(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    provider_key: Option<&ResourceEntry<ProviderKey>>,
+) -> Result<MultiReservation, ProxyError> {
+    let input = with_provider_key(condition_input(auth, None, None), provider_key);
+    reserve_target_layers(
+        state,
+        snapshot,
+        None,
+        &input,
+        PolicyPhase::CredentialAttempt,
+        None,
+    )
+    .await
+    .map(QuotaReservations::into_combined)
+}
+
+/// A single-shot route with the upstream credential already selected.
+pub(crate) async fn enforce_single_attempt(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    model_rl: Option<&ModelRateLimit>,
+    provider_key: Option<&ResourceEntry<ProviderKey>>,
+    configured_key_id: Option<&str>,
+) -> Result<QuotaReservations, ProxyError> {
+    crate::budget::enforce_key(state, snapshot, auth)?;
+    let budget = crate::budget::gate(state, snapshot);
+    if let Some(model) = model_rl {
+        budget.check_entry_model(&model.tags, &[])?;
+    }
+    if let Some(key) = provider_key {
+        crate::budget::check_current_credential_tags(state, &key.value.tags)?;
+    }
+    let reserved = reserve_request(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Credential,
+    )
+    .await;
+    refresh_remaining(state, snapshot, auth, model_rl);
+    let mut reserved = reserved?;
+    if let Some(id) = configured_key_id {
+        budget.check_provider_key(id)?;
+    }
+    let input = with_provider_key(condition_input(auth, model_rl, None), provider_key);
+    match reserve_target_layers(
+        state,
+        snapshot,
+        None,
+        &input,
+        PolicyPhase::CredentialAttempt,
+        None,
+    )
+    .await
+    {
+        Ok(attempt) => {
+            reserved.regular.merge(attempt.regular);
+            reserved.resource.merge(attempt.resource);
+            Ok(reserved)
+        }
+        Err(err) => {
+            reserved.into_combined().refund().await;
+            Err(err)
+        }
+    }
 }
 
 /// Refresh `aisix_ratelimit_remaining_{requests,tokens}` for the caller's
@@ -659,7 +884,15 @@ pub(crate) async fn enforce_mcp(
     mcp_server: &str,
 ) -> Result<MultiReservation, ProxyError> {
     crate::budget::enforce_key(state, snapshot, auth)?;
-    reserve_layers(state, snapshot, auth, None, Some(mcp_server)).await
+    reserve_layers(
+        state,
+        snapshot,
+        auth,
+        None,
+        Some(mcp_server),
+        RequestDispatch::Routed,
+    )
+    .await
 }
 
 /// The budget gauge labels of `auth`, shared by every emit site so the
@@ -688,44 +921,51 @@ pub(crate) async fn enforce_rate_limit(
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
 ) -> Result<MultiReservation, ProxyError> {
-    let reserved = reserve_layers(state, snapshot, auth, model_rl, None).await;
+    let reserved = reserve_layers(
+        state,
+        snapshot,
+        auth,
+        model_rl,
+        None,
+        RequestDispatch::Routed,
+    )
+    .await;
     if reserved.is_err() {
         refresh_remaining(state, snapshot, auth, model_rl);
     }
     reserved
 }
 
-/// Reserve ONLY the model-scoped layers for one model, identified by its
-/// display name + entry id: the model's inline `rate_limit`, `model`-scope
-/// classic `RateLimitPolicy` rows, and conditional rows referencing a model
-/// property (their request-level twin reserved at the request gate).
-///
-/// The ensemble fan-out uses this per sub-call: each panel member and the
-/// judge is a separate upstream call that must honor its own model limits,
-/// even though the request-level layers (api_key / team / member) are reserved
-/// once on the entry alias and committed with the aggregate (#620). It
-/// deliberately omits those request-level layers so they are not double-counted
-/// per member. Returns an empty [`MultiReservation`] (zero overhead, no
-/// `pre_commit` calls) when the model carries no limits, so unlimited members
-/// pay nothing. All or nothing like [`reserve_layers`]: a refusal refunds the
-/// layers this call already counted.
-///
-/// `auth` supplies the identity dimensions a conditional row's tree may
-/// combine with its model condition (e.g. `team ∈ {T} AND model_name ~~
-/// ^gpt-4`); classic model-scope rows keep ignoring it (their bucket
-/// never splits per user).
-pub(crate) async fn reserve_model_only(
+/// An ensemble sub-call holds its inline limit and legacy target policies
+/// across retries. Resource policies that follow the target or credential
+/// reserve per attempt. The streamed judge opens one attempt.
+pub(crate) enum EnsembleQuota {
+    Subcall,
+    Attempt,
+    SingleAttempt,
+}
+
+pub(crate) async fn reserve_ensemble(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
-    model_name: &str,
-    model_entry_id: &str,
-    model: &aisix_core::Model,
+    model: &ModelRateLimit,
     routing_parent: Option<RoutingParent<'_>>,
+    provider_key: Option<&ResourceEntry<ProviderKey>>,
+    layer: EnsembleQuota,
 ) -> Result<MultiReservation, ProxyError> {
-    let mrl = ModelRateLimit::from_model(model_name, model_entry_id, model);
-    let input = condition_input(auth, Some(&mrl), routing_parent);
-    reserve_target_layers(state, snapshot, &mrl, &input, None).await
+    let input = with_provider_key(
+        condition_input(auth, Some(model), routing_parent),
+        provider_key,
+    );
+    let phase = match layer {
+        EnsembleQuota::Subcall => PolicyPhase::ModelSubcall,
+        EnsembleQuota::Attempt => PolicyPhase::EnsembleAttempt,
+        EnsembleQuota::SingleAttempt => PolicyPhase::ModelTarget,
+    };
+    reserve_target_layers(state, snapshot, Some(model), &input, phase, None)
+        .await
+        .map(QuotaReservations::into_combined)
 }
 
 /// Reserve what binds a model group a semantic router chose as its target,
@@ -745,7 +985,7 @@ pub(crate) async fn reserve_semantic_group(
     group_entry_id: &str,
     group: &aisix_core::Model,
 ) -> Result<MultiReservation, ProxyError> {
-    let mut reservations = Vec::new();
+    let mut reservations = QuotaReservations::default();
     let mrl = ModelRateLimit::from_model(&group.display_name, group_entry_id, group);
     let reserved = async {
         if let Some(ref limits) = mrl.limits {
@@ -753,7 +993,7 @@ pub(crate) async fn reserve_semantic_group(
             let r = pre_commit(state, snapshot, &key, limits)
                 .await
                 .map_err(|e| reject(state, e, "model", None))?;
-            reservations.push(r);
+            reservations.regular.push(r);
         }
         let input = condition_input(auth, Some(&mrl), None);
         reserve_policy_layers(
@@ -768,33 +1008,38 @@ pub(crate) async fn reserve_semantic_group(
     }
     .await;
     match reserved {
-        Ok(()) => Ok(MultiReservation::new(reservations)),
+        Ok(()) => Ok(reservations.into_combined()),
         Err(e) => {
-            MultiReservation::new(reservations).refund().await;
+            reservations.into_combined().refund().await;
             Err(e)
         }
     }
 }
 
-/// The target pass shared by [`reserve_model_only`] and [`TargetGate`].
+/// The target pass shared by [`reserve_ensemble`] and [`TargetGate`].
 /// On a refusal every layer counted in this pass — `caller_scoped.taken`
 /// included — is refunded.
 async fn reserve_target_layers(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    mrl: &ModelRateLimit,
+    mrl: Option<&ModelRateLimit>,
     input: &ConditionInput<'_>,
+    phase: PolicyPhase,
     mut caller_scoped: Option<&mut CallerScoped<'_>>,
-) -> Result<MultiReservation, ProxyError> {
-    let mut reservations = Vec::new();
+) -> Result<QuotaReservations, ProxyError> {
+    let mut reservations = QuotaReservations::default();
     let reserved = async {
         // Inline model rate limit.
-        if let Some(ref limits) = mrl.limits {
-            let key = format!("model:{}", mrl.bucket_name);
-            let r = pre_commit(state, snapshot, &key, limits)
-                .await
-                .map_err(|e| reject(state, e, "model", None))?;
-            reservations.push(r);
+        if matches!(phase, PolicyPhase::ModelTarget | PolicyPhase::ModelSubcall) {
+            if let Some((mrl, limits)) =
+                mrl.and_then(|model| model.limits.as_ref().map(|limits| (model, limits)))
+            {
+                let key = format!("model:{}", mrl.bucket_name);
+                let reservation = pre_commit(state, snapshot, &key, limits)
+                    .await
+                    .map_err(|e| reject(state, e, "model", None))?;
+                reservations.regular.push(reservation);
+            }
         }
         // Policies that follow the model to this target. The condition
         // input carries the {target, caller-addressed parent} pair so a
@@ -804,7 +1049,7 @@ async fn reserve_target_layers(
             state,
             snapshot,
             input,
-            PolicyPhase::ModelTarget,
+            phase,
             &mut reservations,
             caller_scoped.as_deref_mut(),
         )
@@ -812,9 +1057,9 @@ async fn reserve_target_layers(
     }
     .await;
     match reserved {
-        Ok(()) => Ok(MultiReservation::new(reservations)),
+        Ok(()) => Ok(reservations),
         Err(e) => {
-            MultiReservation::new(reservations).refund().await;
+            reservations.into_combined().refund().await;
             if let Some(cs) = caller_scoped {
                 for (_, r) in cs.taken.drain(..) {
                     r.refund().await;
@@ -852,13 +1097,16 @@ async fn reserve_target_layers(
 ///   skipped; when no attempt passed its target gate and at least one was
 ///   refused, the request was turned away by the gateway alone, and
 ///   [`Self::refund_unserved`] refunds the request gate's layers too. An
-///   attempt that passed is never refunded, whatever the upstream answered.
+///   attempt that reached the upstream always counts; a local unsupported
+///   capability response releases only the resource-tag attempt layers.
 ///
-/// A direct (non-routing) dispatch has no target layers here: the target
-/// IS the requested entry, whose model layers the request gate already
-/// reserved, so reserving again would double-count it (AISIX-Cloud#1087).
+/// A direct dispatch reserves only resource-tag policies that require a
+/// concrete attempt. Its inline and legacy model layers were reserved at
+/// the request gate (AISIX-Cloud#1087).
 pub(crate) struct TargetGate<'a> {
     parent: Option<RoutingParent<'a>>,
+    requested_model: &'a str,
+    surface: crate::dispatch::CredentialSurface,
     caller_held: HashSet<String>,
     admitted: bool,
     refused: bool,
@@ -867,18 +1115,23 @@ pub(crate) struct TargetGate<'a> {
 impl<'a> TargetGate<'a> {
     /// `routing_parent` is the caller-addressed group; `None` for a direct
     /// dispatch.
-    pub(crate) fn new(routing_parent: Option<RoutingParent<'a>>) -> Self {
+    pub(crate) fn new(
+        routing_parent: Option<RoutingParent<'a>>,
+        requested_model: &'a str,
+        surface: crate::dispatch::CredentialSurface,
+    ) -> Self {
         Self {
             parent: routing_parent,
+            requested_model,
+            surface,
             caller_held: HashSet::new(),
             admitted: false,
             refused: false,
         }
     }
 
-    /// Reserve one attempt's target layers. `Ok(None)` for a direct
-    /// dispatch. The returned reservation is the attempt's member layers;
-    /// the caller-facing policies go straight into `request`. An `Err`
+    /// Reserve one attempt's target layers. `Ok(None)` for a direct dispatch
+    /// with no resource policies. Caller-facing layers go into `request`. An `Err`
     /// means the target is over one of its own limits right now — the
     /// loops record a 429 attempt (`dispatched: false`) and move to the
     /// next target, which is how a rate-limited deployment leaves the
@@ -893,19 +1146,90 @@ impl<'a> TargetGate<'a> {
         target_name: &str,
         target_entry_id: &str,
         target: &aisix_core::Model,
+        client: &crate::client_ip::ClientContext,
     ) -> Result<Option<MultiReservation>, ProxyError> {
-        let Some(parent) = self.parent else {
+        self.reserve_attempt(
+            state,
+            snapshot,
+            auth,
+            request,
+            target_name,
+            target_entry_id,
+            target,
+            client,
+        )
+        .await
+        .map(|member| member.map(QuotaReservations::into_combined))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_attempt(
+        &mut self,
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+        auth: &AuthenticatedKey,
+        request: &mut MultiReservation,
+        target_name: &str,
+        target_entry_id: &str,
+        target: &aisix_core::Model,
+        client: &crate::client_ip::ClientContext,
+    ) -> Result<Option<QuotaReservations>, ProxyError> {
+        let direct = self.parent.is_none();
+        let has_resource_policy = !snapshot.rate_limit_policies.is_empty()
+            && state
+                .policy_index
+                .for_table(&snapshot.rate_limit_policies)
+                .has_resource_policy();
+        let budget = crate::budget::current_resource_gate(state);
+        let key = (has_resource_policy
+            || budget
+                .as_ref()
+                .is_some_and(crate::budget::BudgetGate::checks_provider_key_tags))
+        .then(|| {
+            crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface)
+        })
+        .flatten();
+        if let Some(budget) = budget {
+            let group_tags = self.parent.and_then(|p| p.group).and_then(|g| g.tags);
+            budget.check_attempt_tags(
+                self.parent.and_then(|p| p.tags),
+                group_tags,
+                self.parent.map(|_| &target.tags),
+                key.as_deref().map(|key| &key.value.tags),
+            )?;
+        }
+        if direct && !has_resource_policy {
             self.admitted = true;
             return Ok(None);
+        }
+        let name = if direct {
+            self.requested_model
+        } else {
+            target_name
         };
-        let mrl = ModelRateLimit::from_model(target_name, target_entry_id, target);
-        let input = condition_input(auth, Some(&mrl), Some(parent));
+        let mrl = ModelRateLimit::from_model(name, target_entry_id, target);
+        let input = with_provider_key(
+            condition_input(auth, Some(&mrl), self.parent),
+            key.as_deref(),
+        );
         let mut caller_scoped = CallerScoped {
             held: &self.caller_held,
             taken: Vec::new(),
         };
-        let reserved =
-            reserve_target_layers(state, snapshot, &mrl, &input, Some(&mut caller_scoped)).await;
+        let phase = if direct {
+            PolicyPhase::DirectTarget
+        } else {
+            PolicyPhase::ModelTarget
+        };
+        let reserved = reserve_target_layers(
+            state,
+            snapshot,
+            Some(&mrl),
+            &input,
+            phase,
+            Some(&mut caller_scoped),
+        )
+        .await;
         let taken = caller_scoped.taken;
         match reserved {
             Ok(member) => {
@@ -1026,6 +1350,7 @@ mod tests {
             entry_id: entry_id.to_owned(),
             limits: None,
             provider: provider.map(str::to_owned),
+            tags: Tags::new(),
             routing_parent: false,
         }
     }
@@ -1121,6 +1446,7 @@ mod tests {
                     routing_group_model: None,
                     routing_group_model_name: None,
                     tags: None,
+                    ..Default::default()
                 };
                 for phase in [REQUEST, REQUEST_DEFERRING, PolicyPhase::ModelTarget] {
                     let layer = |entry: &ResourceEntry<RateLimitPolicy>| {
@@ -1440,6 +1766,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1469,6 +1796,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1484,6 +1812,7 @@ mod tests {
         let parent = RoutingParent {
             name: "chat-group",
             entry_id: "group-1",
+            tags: None,
             group: None,
         };
         let input = condition_input(&auth, Some(&target), Some(parent));
@@ -1565,9 +1894,11 @@ mod tests {
         let parent = RoutingParent {
             name: "router",
             entry_id: "router-1",
+            tags: None,
             group: Some(RoutingGroup {
                 name: "chat-group",
                 entry_id: "group-1",
+                tags: None,
             }),
         };
         let input = condition_input(&auth, Some(&target), Some(parent));

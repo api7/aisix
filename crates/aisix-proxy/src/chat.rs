@@ -229,7 +229,7 @@ pub(crate) async fn serve(
     // the terminal metric emits and the usage events all read this handle
     // instead of loading their own, so a request sees ONE config generation
     // rather than one per emit.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let outcome = dispatch(
         state,
         &snapshot,
@@ -1644,6 +1644,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_id,
+        model_tags: Some(&virtual_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1776,7 +1777,13 @@ async fn dispatch(
     // the "which target + which route" decision. `semantic_route` carries
     // the matched route name (None on a fall-through to `default` or a
     // non-semantic request) for the `x-aisix-route` response header.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let credential_surface = if native_body.is_some() {
+        crate::dispatch::CredentialSurface::Gemini
+    } else {
+        crate::dispatch::CredentialSurface::Bridge
+    };
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let bypass_chat_cache = AtomicBool::new(false);
     let gemini_target = |model: &aisix_core::Model| {
         let target = model
@@ -1807,6 +1814,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: native_body.is_some().then_some(&gemini_target),
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -1935,7 +1943,11 @@ async fn dispatch(
         // and post-stream token accounting cover the member's limits too
         // (AISIX-Cloud#1087).
         let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-        let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+        let mut target_gate = crate::quota::TargetGate::new(
+            plan.quota_parent(&virtual_entry),
+            &req.model,
+            credential_surface,
+        );
 
         'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
             let model = &attempt.model;
@@ -2009,16 +2021,13 @@ async fn dispatch(
                 } else {
                     String::new()
                 };
-                let (idx, kind) = stream_routing.begin_attempt(crate::attempt::AttemptTarget {
+                let attempt_target = crate::attempt::AttemptTarget {
                     display_name: &model.display_name,
                     target_model: &target_model,
                     model_id: &attempt.id,
-                });
-                // Reserve THIS target's own model rate-limit layers before
-                // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-                // 429 attempt and move on to the remaining targets in strategy
-                // order (same-target retries can't help — the window won't
-                // reset mid-loop).
+                };
+                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
                         state,
@@ -2028,6 +2037,7 @@ async fn dispatch(
                         &model.display_name,
                         &attempt.id,
                         model,
+                        client,
                     )
                     .await
                 {
@@ -2036,43 +2046,26 @@ async fn dispatch(
                         r
                     }
                     Err(e) => {
-                        stream_routing.record(
+                        stream_routing.record_admission_refusal(
                             state,
-                            AttemptRecord {
-                                index: idx,
-                                kind,
-                                target_model,
-                                target_model_id: attempt.id.clone(),
-                                provider_key_id: pk_entry.id.clone(),
-                                status: 429,
-                                success: false,
-                                error_class: "rate_limit_exceeded".to_string(),
-                                error_message: e.to_string(),
-                                latency_ms: 0,
-                                dispatched: false,
-                            },
+                            (idx, kind),
+                            attempt_target,
+                            &pk_entry.id,
+                            &e,
                         );
-                        // Fallback only: `last_reserve_reject` below carries
-                        // the same refusal un-flattened and takes precedence
-                        // at exhaustion. This stays so the loop still has a
-                        // 429-shaped `last_err` if a later target clears the
-                        // reject without recording one of its own.
-                        last_err = Some(BridgeError::upstream_status_with_retry_after(
-                            429,
-                            format!(
-                                "routing target {:?} is over its model rate limit: {e}",
-                                model.display_name
-                            ),
-                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                        ));
-                        // Surface the quota rejection un-flattened. A
-                        // `Bridge` error reads as the PROVIDER's 429 — it
-                        // carries no `error.policy` attribution and no
-                        // `x-ratelimit-*` headers, so a caller refused by this
-                        // gateway's own limiter would see the wire shape of
-                        // somebody else's refusal. `/v1/messages` and
-                        // `/v1/responses` keep theirs too; this arm used to keep
-                        // only the policy layer's.
+                        if matches!(
+                            e,
+                            ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                        ) {
+                            last_err = Some(BridgeError::upstream_status_with_retry_after(
+                                429,
+                                format!(
+                                    "routing target {:?} is over its model rate limit: {e}",
+                                    model.display_name
+                                ),
+                                crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                            ));
+                        }
                         last_reserve_reject = Some(e);
                         continue 'targets;
                     }
@@ -3156,7 +3149,11 @@ async fn dispatch(
     // member's TPM/TPD bills with the request-level layers
     // (AISIX-Cloud#1087).
     let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&virtual_entry),
+        &req.model,
+        credential_surface,
+    );
 
     'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
         let model = &attempt.model;
@@ -3226,17 +3223,14 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (attempt_index, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &model.display_name,
                 target_model: &target_model,
                 model_id: &attempt.id,
-            });
+            };
+            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
 
-            // Reserve THIS target's own model rate-limit layers before
-            // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-            // 429 attempt and move on to the remaining targets in strategy
-            // order (same-target retries can't help — the window won't
-            // reset mid-loop).
+            // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
                 .reserve(
                     state,
@@ -3246,6 +3240,7 @@ async fn dispatch(
                     &model.display_name,
                     &attempt.id,
                     model,
+                    client,
                 )
                 .await
             {
@@ -3254,43 +3249,26 @@ async fn dispatch(
                     r
                 }
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: attempt_index,
-                            kind,
-                            target_model,
-                            target_model_id: attempt.id.clone(),
-                            provider_key_id: pk_entry.id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (attempt_index, kind),
+                        attempt_target,
+                        &pk_entry.id,
+                        &e,
                     );
-                    // Fallback only: `last_reserve_reject` below carries the
-                    // same refusal un-flattened and takes precedence at
-                    // exhaustion. This stays so the loop still has a
-                    // 429-shaped `last_err` if a later target clears the
-                    // reject without recording one of its own.
-                    last_err = Some(BridgeError::upstream_status_with_retry_after(
-                        429,
-                        format!(
-                            "routing target {:?} is over its model rate limit: {e}",
-                            model.display_name
-                        ),
-                        crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                    ));
-                    // Surface the quota rejection un-flattened. A
-                    // `Bridge` error reads as the PROVIDER's 429 — it
-                    // carries no `error.policy` attribution and no
-                    // `x-ratelimit-*` headers, so a caller refused by this
-                    // gateway's own limiter would see the wire shape of
-                    // somebody else's refusal. `/v1/messages` and
-                    // `/v1/responses` keep theirs too; this arm used to keep
-                    // only the policy layer's.
+                    if matches!(
+                        e,
+                        ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                    ) {
+                        last_err = Some(BridgeError::upstream_status_with_retry_after(
+                            429,
+                            format!(
+                                "routing target {:?} is over its model rate limit: {e}",
+                                model.display_name
+                            ),
+                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                        ));
+                    }
                     last_reserve_reject = Some(e);
                     continue 'targets;
                 }
@@ -3915,6 +3893,7 @@ async fn dispatch_ensemble(
         routing_parent: crate::quota::RoutingParent {
             name: &virtual_entry.value.display_name,
             entry_id: &virtual_entry.id,
+            tags: Some(&virtual_entry.value.tags),
             group: None,
         },
     };
@@ -4010,8 +3989,7 @@ async fn dispatch_ensemble(
                 failed,
                 judge,
             }) => {
-                let failure =
-                    emit_panel_then_fail(&panel, &failed, Some(&judge), ProxyError::Bridge(source));
+                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), source);
                 reservation.commit_tokens(survivor_charge(&panel)).await;
                 return Err(failure);
             }
@@ -4083,8 +4061,12 @@ async fn dispatch_ensemble(
                 return Err(failure);
             }
         };
-        if let Err(refused) = crate::budget::gate(state, snapshot).check_provider_key(&judge_pk.id)
-        {
+        if let Err(refused) = crate::budget::gate(state, snapshot).check_model(
+            snapshot,
+            judge_model,
+            &[Some(&virtual_entry.value.tags)],
+            Some(client),
+        ) {
             crate::attribution::settle_ensemble();
             let err = BridgeError::upstream_status(refused.status().as_u16(), refused.to_string());
             let failure = emit_panel_then_fail(
@@ -4131,18 +4113,50 @@ async fn dispatch_ensemble(
         // before opening the stream so a rate-limited judge fails fast (429);
         // the slot is then held for the stream's lifetime and the judge's own
         // tokens are added post-stream, mirroring the entry reservation below.
-        let judge_reservation = match crate::quota::reserve_model_only(
+        let selected_judge_key = crate::dispatch::selected_provider_key(
+            snapshot,
+            judge_model,
+            Some(client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let judge_rl = crate::quota::ModelRateLimit::from_model(
+            &ensemble_cfg.judge.model,
+            &judge_entry.id,
+            &judge_entry.value,
+        );
+        if let Some(budget) = crate::budget::current_resource_gate(state) {
+            if let Err(refused) = budget.check_attempt_tags(
+                Some(&virtual_entry.value.tags),
+                None,
+                Some(&judge_rl.tags),
+                selected_judge_key.as_deref().map(|key| &key.value.tags),
+            ) {
+                crate::attribution::settle_ensemble();
+                let judge = crate::ensemble::SubcallFailure::admission_refusal(
+                    judge_index,
+                    "judge",
+                    &ensemble_cfg.judge.model,
+                    &refused,
+                    Instant::now(),
+                );
+                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), refused);
+                reservation.commit_tokens(panel_spent).await;
+                return Err(failure);
+            }
+        }
+        let judge_reservation = match crate::quota::reserve_ensemble(
             state,
             snapshot,
             auth,
-            &ensemble_cfg.judge.model,
-            &judge_entry.id,
-            judge_model,
+            &judge_rl,
             Some(crate::quota::RoutingParent {
                 name: &virtual_entry.value.display_name,
                 entry_id: &virtual_entry.id,
+                tags: Some(&virtual_entry.value.tags),
                 group: None,
             }),
+            selected_judge_key.as_deref(),
+            crate::quota::EnsembleQuota::SingleAttempt,
         )
         .await
         {
@@ -4475,7 +4489,7 @@ async fn dispatch_ensemble(
                     } => {
                         // Carry the bridge error itself so its full envelope +
                         // status mapping survives (richer than a bare status).
-                        (panel, failed, Some(judge), ProxyError::Bridge(source))
+                        (panel, failed, Some(judge), source)
                     }
                     crate::ensemble::EnsembleError::InsufficientPanel { panel, failed, .. } => (
                         panel,

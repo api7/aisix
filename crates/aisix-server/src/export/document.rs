@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use aisix_core::models::guardrail::GuardrailExclusionScope;
 use aisix_core::models::GuardrailScopeType;
 use aisix_core::AisixSnapshot;
 use serde::Serialize;
@@ -632,6 +633,22 @@ fn dangling_references(snapshot: &AisixSnapshot) -> Vec<String> {
             "guardrails",
             &a.guardrail_id,
         );
+        if let Some(exclusion) = &a.exclusion {
+            let target = match exclusion.scope_type {
+                GuardrailExclusionScope::Model => Some("models"),
+                GuardrailExclusionScope::ApiKey => Some("api_keys"),
+                GuardrailExclusionScope::ModelTag => None,
+            };
+            if let (Some(target), Some(id)) = (target, &exclusion.scope_id) {
+                check(
+                    "guardrail_attachments",
+                    &entry.id,
+                    "exclusion.scope_id",
+                    target,
+                    id,
+                );
+            }
+        }
         let target = match a.scope_type {
             GuardrailScopeType::Model => "models",
             GuardrailScopeType::McpServer => "mcp_servers",
