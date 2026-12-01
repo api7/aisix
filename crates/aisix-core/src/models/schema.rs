@@ -2266,6 +2266,9 @@ pub fn pricing_root_schema() -> Value {
 /// request, which is no worse than not loading it.
 pub fn budget_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Budget>(false);
+    let resource_tag = &mut schema["properties"]["resource_tag"];
+    let tag_schema = std::mem::take(resource_tag);
+    *resource_tag = json!({ "anyOf": [tag_schema, { "type": "null" }] });
     if strict {
         schema["definitions"]["BudgetExhausted"]["dependencies"] =
             json!({"period_end": ["period_start"]});
@@ -2285,7 +2288,10 @@ pub fn budget_root_schema(strict: bool) -> Value {
                         "else": { "not": { "required": ["exhausted_members"] } }
                     },
                     {
-                        "if": { "required": ["resource_tag"] },
+                        "if": {
+                            "required": ["resource_tag"],
+                            "properties": { "resource_tag": { "type": "object" } }
+                        },
                         "then": {
                             "properties": {
                                 "scope": { "const": "org" },
@@ -2524,26 +2530,30 @@ pub fn guardrail_attachment_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::GuardrailAttachment>(true);
     schema["allOf"] = json!([
         {
-            "if": { "required": ["model_tag"] },
+            "if": {
+                "required": ["model_tag"],
+                "properties": { "model_tag": { "type": "object" } }
+            },
             "then": {
                 "required": ["scope_id"],
                 "properties": {
                     "scope_type": { "const": "env" },
                     "scope_id": { "type": "null" },
-                    "model_tag": { "type": "object" }
-                },
-                "not": { "required": ["exclusion"] }
+                    "exclusion": { "type": "null" }
+                }
             }
         },
         {
-            "if": { "required": ["exclusion"] },
+            "if": {
+                "required": ["exclusion"],
+                "properties": { "exclusion": { "type": "object" } }
+            },
             "then": {
                 "required": ["scope_id", "enabled"],
                 "properties": {
                     "scope_type": { "const": "env" },
                     "scope_id": { "type": "null" },
-                    "enabled": { "const": false },
-                    "exclusion": { "type": "object" }
+                    "enabled": { "const": false }
                 }
             }
         }
@@ -2553,13 +2563,17 @@ pub fn guardrail_attachment_root_schema(strict: bool) -> Value {
             "if": { "properties": { "scope_type": { "const": "model_tag" } } },
             "then": {
                 "required": ["model_tag"],
-                "properties": { "model_tag": { "type": "object" } },
-                "not": { "required": ["scope_id"] }
+                "properties": {
+                    "model_tag": { "type": "object" },
+                    "scope_id": { "type": "null" }
+                }
             },
             "else": {
                 "required": ["scope_id"],
-                "properties": { "scope_id": { "type": "string" } },
-                "not": { "required": ["model_tag"] }
+                "properties": {
+                    "scope_id": { "type": "string" },
+                    "model_tag": { "type": "null" }
+                }
             }
         }
     ]);

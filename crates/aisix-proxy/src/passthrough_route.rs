@@ -959,21 +959,16 @@ async fn dispatch(
         }
     }
 
-    let reservation = crate::quota::enforce_single_attempt(
+    let mut reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,
         &auth,
         model_rl.as_ref(),
         pk_entry.as_deref().filter(|_| !caller_credential),
+        pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )
     .await
     .map_err(|e| RouteError::of(e, &auth))?;
-    // The configured credential's ID budget remains independent of its tags.
-    if let Some(pk) = pk_entry.as_ref() {
-        crate::budget::gate(state, snapshot)
-            .check_provider_key(&pk.id)
-            .map_err(|e| RouteError::of(e, &auth))?;
-    }
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 
@@ -1083,6 +1078,7 @@ async fn dispatch(
         status: status.as_u16(),
         usage: None,
         labelled_usage: None,
+        stream_token_buckets: Vec::new(),
         service_tier: None,
         requested_model,
         metering,
@@ -1141,7 +1137,8 @@ async fn dispatch(
 
     if is_sse {
         telemetry.streaming = true;
-        let stream_hold = reservation.into_stream_hold();
+        telemetry.stream_token_buckets = reservation.resource.keys();
+        let stream_hold = reservation.into_combined().into_stream_hold();
         // Non-success replies, and encoded fail-open success replies, are
         // opaque relay contracts. They must remain byte-for-byte data: no
         // output guardrail, heartbeat, or SSE parsing may rewrite them.
@@ -1195,6 +1192,13 @@ async fn dispatch(
         };
         RouteError::of(ProxyError::Bridge(err), &auth)
     })?;
+
+    let observed = observe_buffered_response(metering, &resp_body);
+    if let Some(usage) = observed.usage {
+        std::mem::take(&mut reservation.resource)
+            .commit_tokens(usage.token_charge())
+            .await;
+    }
 
     // Output guardrails govern generated successful answers. A provider's
     // non-success body is its error contract, so preserve its status, headers,
@@ -1293,7 +1297,6 @@ async fn dispatch(
         }
     }
 
-    let observed = observe_buffered_response(metering, &resp_body);
     if let Some(u) = observed.usage {
         merge_usage(&mut telemetry.usage, u);
     }
@@ -3661,6 +3664,21 @@ struct PassthroughUsage {
 }
 
 impl PassthroughUsage {
+    fn token_charge(self) -> aisix_ratelimit::TokenCharge {
+        let tokens = self
+            .upstream_total_tokens
+            .map(u64::from)
+            .unwrap_or_else(|| {
+                crate::usage_attr::total_tokens_with_cache(
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    self.cache_creation_tokens,
+                    self.cache_read_tokens,
+                )
+            });
+        aisix_ratelimit::TokenCharge::reported(tokens)
+    }
+
     /// One report as the typed endpoint's parser read it.
     fn from_stats(u: &aisix_gateway::UsageStats) -> Self {
         Self {
@@ -7061,6 +7079,7 @@ struct RouteTelemetry {
     /// a stream whose protocol was detected. The stream is metered with it
     /// only when the protocol's own parser read no usage at all.
     labelled_usage: Option<PassthroughUsage>,
+    stream_token_buckets: Vec<aisix_ratelimit::BucketKey>,
     /// The tier the upstream reported serving on, by the metered protocol's
     /// rule; the last one reported on a stream.
     service_tier: Option<String>,
@@ -7241,6 +7260,10 @@ impl RouteTelemetry {
         let elapsed = self.started.elapsed();
         let snapshot = self.state.snapshot.load();
         let usage = self.usage.or(self.labelled_usage).unwrap_or_default();
+        let charge = usage.token_charge();
+        for bucket in &self.stream_token_buckets {
+            self.state.limiter.add_tokens_post_stream(bucket, charge);
+        }
 
         emit_access_log(
             &self.method,

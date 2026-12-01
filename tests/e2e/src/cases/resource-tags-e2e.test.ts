@@ -4,6 +4,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   spawnApp,
   startMockControlPlane,
   startOpenAiUpstream,
@@ -12,6 +13,7 @@ import {
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { waitForReady } from "../harness/app.js";
 
 const CALLER = "sk-resource-tags";
 const EXCLUDED_CALLER = "sk-resource-tags-excluded";
@@ -39,10 +41,12 @@ describe("resolved resource tags", () => {
   let seed: SeedClient;
   let primary: OpenAiUpstream;
   let fallback: OpenAiUpstream;
+  let embedding: OpenAiUpstream;
   let pausedStream: OpenAiUpstream;
   let fallbackModel: Row;
   let streamKey: Row;
   let streamModel: Row;
+  let primaryKey: Row;
   let fallbackKey: Row;
   let excludedCaller: Row;
   let caller: Row;
@@ -63,6 +67,7 @@ describe("resolved resource tags", () => {
     return seed.createApiKey({
       key_hash: sha256(plaintext),
       allowed_models: ["*"],
+      allowed_routes: ["*"],
       tags: { pool: "caller" },
     });
   }
@@ -95,6 +100,10 @@ describe("resolved resource tags", () => {
 
   async function finish(response: Response) {
     await response.arrayBuffer();
+    return usageFor(response);
+  }
+
+  async function usageFor(response: Response) {
     const requestId = response.headers.get("x-aisix-request-id");
     expect(requestId).toBeTruthy();
     const matching = () => cp.telemetryBodies
@@ -125,9 +134,19 @@ describe("resolved resource tags", () => {
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
-    expect(await etcd.ping()).toBe(true);
+    if (!(await etcd.ping())) return;
     primary = await startOpenAiUpstream({ status: 502 });
     fallback = await startOpenAiUpstream();
+    const embeddings = (count: number) => ({
+      object: "list",
+      model: "tag-embedding",
+      data: Array.from({ length: count }, (_, index) => ({ object: "embedding", index, embedding: [1, 0, 0] })),
+      usage: { prompt_tokens: count, total_tokens: count },
+    });
+    embedding = await startOpenAiUpstream({
+      scriptedResponses: [{ nonStreamBody: embeddings(2) }],
+      nonStreamBody: embeddings(1),
+    });
     pausedStream = await startOpenAiUpstream({
       afterFirstEvent: new Promise<void>((resolve) => { releaseStream = resolve; }),
     });
@@ -143,18 +162,19 @@ describe("resolved resource tags", () => {
         telemetry_tags: { pk_label: "upstream" },
         request: { forward_client_headers: ["authorization"] },
       });
-    const model = (name: string, key: Row, tags: TagMap) =>
+    const model = (name: string, key: Row, tags: TagMap, extra = {}) =>
       seed.createModel({
         display_name: name,
         provider: "openai",
         model_name: "gpt-4o-mini",
         provider_key_id: key.id,
         tags,
+        ...extra,
       });
-    const primaryKey = await key("primary", primary, primaryKeyTags);
+    primaryKey = await key("primary", primary, primaryKeyTags);
     fallbackKey = await key("fallback", fallback, fallbackKeyTags);
     streamKey = await key("stream", pausedStream, { version: "before" });
-    await model("tag-primary", primaryKey, primaryTags);
+    await model("tag-primary", primaryKey, primaryTags, { retries: 1 });
     fallbackModel = await model("tag-fallback", fallbackKey, fallbackTags);
     await model("tag-fallback-second", fallbackKey, { pool: "second" });
     await model("tag-alias-*", fallbackKey, wildcardTags);
@@ -180,6 +200,7 @@ describe("resolved resource tags", () => {
     });
     caller = await addCaller(CALLER);
     excludedCaller = await addCaller(EXCLUDED_CALLER);
+    await waitForReady(`${app.proxyUrl}/livez`, 10_000);
     await waitForWrites();
   });
 
@@ -187,22 +208,25 @@ describe("resolved resource tags", () => {
     releaseStream();
     await app?.exit();
     await cp?.close();
-    await Promise.all([primary?.close(), fallback?.close(), pausedStream?.close()]);
+    await Promise.all([primary?.close(), fallback?.close(), embedding?.close(), pausedStream?.close()]);
   });
 
-  test("fallback snapshots carry the resource of each attempt, and wildcard aliases use their resolved row", async () => {
+  test("fallback snapshots carry the resource of each attempt, and wildcard aliases use their resolved row", async (ctx) => {
+    if (!app) return ctx.skip();
     const response = await request("tag-group");
     expect(response.status).toBe(200);
-    expect(await finish(response)).toMatchObject([
-      {
-        status_code: 502,
-        tags: { pool: "caller" },
-        resource_tags: {
-          requested_model: groupTags,
-          model: primaryTags,
-          provider_key: primaryKeyTags,
-        },
+    const failedAttempt = {
+      status_code: 502,
+      tags: { pool: "caller" },
+      resource_tags: {
+        requested_model: groupTags,
+        model: primaryTags,
+        provider_key: primaryKeyTags,
       },
+    };
+    expect(await finish(response)).toMatchObject([
+      { ...failedAttempt, attempt_kind: "initial" },
+      { ...failedAttempt, attempt_kind: "retry" },
       {
         status_code: 200,
         tags: { pool: "caller" },
@@ -220,21 +244,23 @@ describe("resolved resource tags", () => {
     }]);
   });
 
-  test("a shared entry match counts a fallback request once, then a direct request shares the cap", async () => {
+  test("a shared entry match counts a fallback request once, then a direct request shares the cap", async (ctx) => {
+    if (!app) return ctx.skip();
     await withPolicy({
       conditions: [{ dimension: "model_tag:pool", operator: "==", value: "sg" }],
       limits: { rpd: 2 },
     }, async () => {
       const before = upstreamCounts();
       expect(await status("tag-group")).toBe(200);
-      expect(upstreamCounts().map((count, i) => count - before[i]!)).toEqual([1, 1]);
+      expect(upstreamCounts().map((count, i) => count - before[i]!)).toEqual([2, 1]);
       expect(await status("tag-fallback")).toBe(200);
       expect(await status("tag-fallback")).toBe(429);
       expect(await status("tag-fallback-second")).toBe(200);
     });
   });
 
-  test("an ensemble entry shares the request cap across its panel and judge", async () => {
+  test("an ensemble entry shares the request cap across its panel and judge", async (ctx) => {
+    if (!app) return ctx.skip();
     await withPolicy({
       conditions: [{ dimension: "model_tag:pool", operator: "==", value: "sg" }],
       limits: { rpd: 1 },
@@ -252,7 +278,37 @@ describe("resolved resource tags", () => {
     });
   });
 
-  test("a model bucket is consumed once per admitted attempt even when both entry and target match", async () => {
+  test.for([
+    { subcall: "panel", dimension: "model_tag:site", value: "primary", groupBy: "model", status: 200 },
+    { subcall: "judge", dimension: "provider_key_tag:site", value: "east", groupBy: "provider_key", status: 429 },
+  ])("an ensemble $subcall's retry must pass the attempt tag policy", async (scenario, ctx) => {
+    if (!app) return ctx.skip();
+    const name = `tag-retrying-${scenario.subcall}`;
+    await seed.createModel({
+      display_name: name,
+      ensemble: {
+        panel: scenario.subcall === "panel"
+          ? [{ model: "tag-primary" }, { model: "tag-fallback" }]
+          : [{ model: "tag-fallback" }, { model: "tag-fallback-second" }],
+        judge: { model: scenario.subcall === "panel" ? "tag-fallback" : "tag-primary" },
+        min_responses: 1,
+      },
+    });
+    await withPolicy({
+      conditions: [{ dimension: scenario.dimension, operator: "==", value: scenario.value }],
+      group_by: [scenario.groupBy],
+      limits: { rpm: 1 },
+    }, async () => {
+      await awaitWindowHeadroom();
+      const before = primary.receivedRequests.length;
+      const outcome = await status(name);
+      expect(primary.receivedRequests.length - before).toBe(1);
+      expect(outcome).toBe(scenario.status);
+    });
+  });
+
+  test("a model bucket is consumed once per admitted attempt even when both entry and target match", async (ctx) => {
+    if (!app) return ctx.skip();
     await withPolicy({
       conditions: [{ dimension: "model_tag:pool", operator: "==", value: "sg" }],
       group_by: ["model"],
@@ -266,7 +322,206 @@ describe("resolved resource tags", () => {
     });
   });
 
-  test("a credential policy splits by the actual key and ignores a forwarded caller credential", async () => {
+  test("a semantic router's selected group consumes its shared policy once across retries and fallback", async (ctx) => {
+    if (!app) return ctx.skip();
+    const embeddingKey = await seed.createProviderKey({
+      display_name: "tag-embedding-key",
+      api_key: "sk-tag-embedding",
+      api_base: `${embedding.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "tag-embedding",
+      provider: "openai",
+      model_name: "tag-embedding",
+      provider_key_id: embeddingKey.id,
+      embedding: { dimensions: 3, normalize: true },
+    });
+    await seed.createModel({
+      display_name: "tag-semantic-group",
+      tags: { site: "intermediate" },
+      routing: {
+        strategy: "failover",
+        targets: [{ model: "tag-primary", priority: 2 }, { model: "tag-fallback", priority: 1 }],
+        max_fallbacks: 1,
+      },
+    });
+    await seed.createModel({
+      display_name: "tag-semantic",
+      semantic: {
+        embedding_model: "tag-embedding",
+        routes: [{ name: "selected", target: "tag-semantic-group", examples: ["hello"], threshold: 0.9 }],
+        default: "tag-fallback",
+        match: { threshold: 0.9 },
+      },
+    });
+    await withPolicy({
+      conditions: [{ dimension: "model_tag:site", operator: "==", value: "intermediate" }],
+      limits: { rpm: 1 },
+    }, async () => {
+      await awaitWindowHeadroom();
+      const before = upstreamCounts();
+      const result = await request("tag-semantic");
+      const body = await result.text();
+      expect(upstreamCounts().map((count, i) => count - before[i]!), body).toEqual([2, 1]);
+      expect(result.status, body).toBe(200);
+      expect(await status("tag-semantic")).toBe(429);
+    });
+  });
+
+  test("a configured credential's legacy budget denial consumes no shared tag attempt quota", async (ctx) => {
+    if (!app) return ctx.skip();
+    const budgetId = randomUUID();
+    const relayPath = "/tag-budget-relay";
+    await seed.createPassthroughRoute({
+      name: "tag-budget-relay",
+      path_prefix: relayPath,
+      target_url: primary.baseUrl,
+      auth_mode: "header_key",
+      auth_header_name: "x-route-gateway-key",
+      credential_mode: "inject",
+      provider_key_id: primaryKey.id,
+    });
+    await seed.update("budgets", budgetId, {
+      scope: "provider_key",
+      scope_ref: primaryKey.id,
+      period: "month",
+      exhausted: { reason: { scope: "provider_key", message: "configured credential budget exhausted" } },
+    });
+    try {
+      await withPolicy({
+        conditions: [{ dimension: "provider_key_tag:pool", operator: "==", value: "credential" }],
+        limits: { rpm: 1 },
+      }, async () => {
+        await awaitWindowHeadroom();
+        const before = upstreamCounts();
+        const response = await fetch(`${app.proxyUrl}${relayPath}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "x-route-gateway-key": CALLER, "content-type": "application/json" },
+          body: "{}",
+        });
+        expect(response.status).toBe(429);
+        expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope: "provider_key" } });
+        expect(await status("tag-fallback")).toBe(200);
+        expect(await status("tag-fallback")).toBe(429);
+        expect(upstreamCounts().map((count, i) => count - before[i]!)).toEqual([0, 1]);
+      });
+    } finally {
+      await seed.delete("budgets", budgetId);
+    }
+  });
+
+  test("a local unsupported capability response refunds only the attempt policy", async (ctx) => {
+    if (!app) return ctx.skip();
+    await seed.createModel({
+      display_name: "tag-unsupported-video",
+      provider: "anthropic",
+      model_name: "not-a-video-model",
+      provider_key_id: fallbackKey.id,
+    });
+    await seed.createModel({
+      display_name: "tag-unsupported-video-group",
+      routing: { strategy: "failover", targets: [{ model: "tag-unsupported-video" }] },
+    });
+    await withPolicy({
+      conditions: [{ dimension: "provider_key_tag:site", operator: "==", value: "west" }],
+      limits: { rpm: 1 },
+    }, async () => {
+      await awaitWindowHeadroom();
+      const before = upstreamCounts();
+      const response = await fetch(`${app.proxyUrl}/v1/videos`, {
+        method: "POST",
+        headers: { "x-aisix-api-key": CALLER, "content-type": "application/json" },
+        body: JSON.stringify({ model: "tag-unsupported-video-group", prompt: "hello" }),
+      });
+      expect(response.status).toBe(501);
+      await response.arrayBuffer();
+      expect(upstreamCounts()).toEqual(before);
+      expect(await status("tag-fallback")).toBe(200);
+      expect(await status("tag-fallback")).toBe(429);
+      expect(upstreamCounts().map((count, i) => count - before[i]!)).toEqual([0, 1]);
+    });
+  });
+
+  test.for(["buffered", "stream", "disconnect"])("a %s injected relay settles reported tokens on its tag policy once", async (mode, ctx) => {
+    if (!app) return ctx.skip();
+    const name = `tag-relay-${mode}`;
+    const path = `/${name}`;
+    const abort = new AbortController();
+    let release = () => {};
+    const pause = new Promise<void>((resolve) => { release = resolve; });
+    const usage = { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 };
+    const upstream = await startOpenAiUpstream({
+      scriptedResponses: mode === "buffered" ? [] : [{
+        streamEvents: [JSON.stringify({
+          id: "tag-relay-stream",
+          object: "chat.completion.chunk",
+          model: name,
+          choices: [{ index: 0, delta: { content: "hi" } }],
+          usage,
+        }), "[DONE]"],
+        afterFirstEvent: mode === "disconnect" ? pause : undefined,
+      }],
+    });
+    try {
+      const providerKey = await seed.createProviderKey({
+        display_name: name,
+        api_key: "sk-tag-relay",
+        tags: { relay: mode },
+      });
+      await seed.createModel({
+        display_name: name,
+        provider: "openai",
+        model_name: "gpt-4o-mini",
+        provider_key_id: providerKey.id,
+        tags: { relay: mode },
+      });
+      await seed.createPassthroughRoute({
+        name,
+        path_prefix: path,
+        target_url: upstream.baseUrl,
+        auth_mode: "header_key",
+        auth_header_name: "x-route-gateway-key",
+        credential_mode: "inject",
+        provider_key_id: providerKey.id,
+      });
+      const relay = (stream = false) => fetch(`${app.proxyUrl}${path}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "x-route-gateway-key": CALLER, "content-type": "application/json" },
+        body: JSON.stringify({ model: name, messages: [{ role: "user", content: "hello" }], stream }),
+        signal: abort.signal,
+      });
+      await withPolicy({
+        conditions: [{ dimension: mode === "buffered" ? "model_tag:relay" : "provider_key_tag:relay", operator: "==", value: mode }],
+        limits: { tpd: 16 },
+      }, async () => {
+        const first = await relay(mode !== "buffered");
+        expect(first.status).toBe(200);
+        if (mode === "disconnect") {
+          const reader = first.body!.getReader();
+          const frame = await reader.read();
+          expect(new TextDecoder().decode(frame.value)).toContain("prompt_tokens");
+          await reader.cancel();
+          expect(await usageFor(first)).toMatchObject([{ status_code: 499 }]);
+        } else {
+          await finish(first);
+        }
+        const second = await relay();
+        expect(second.status).toBe(200);
+        await second.arrayBuffer();
+        const third = await relay();
+        expect(third.status).toBe(429);
+        await third.arrayBuffer();
+        expect(upstream.receivedRequests).toHaveLength(2);
+      });
+    } finally {
+      abort.abort();
+      release();
+      await upstream.close();
+    }
+  });
+
+  test("a credential policy splits by the actual key and ignores a forwarded caller credential", async (ctx) => {
+    if (!app) return ctx.skip();
     await withPolicy({
       conditions: [
         { dimension: "api_key", operator: "==", value: caller.id },
@@ -291,7 +546,8 @@ describe("resolved resource tags", () => {
     });
   });
 
-  test("only nested exhaustion blocks the addressed model or removes the candidate", async () => {
+  test("only nested exhaustion blocks the addressed model or removes the candidate", async (ctx) => {
+    if (!app) return ctx.skip();
     const id = randomUUID();
     const org = randomUUID();
     const reason = { message: "tag budget exceeded", limit: "3", spent: "4", remaining: "-1" };
@@ -339,7 +595,8 @@ describe("resolved resource tags", () => {
     }
   });
 
-  test("guardrail tag scope follows the entry and any enabled exclusion wins over positives", async () => {
+  test("guardrail tag scope follows the entry and any enabled exclusion wins over positives", async (ctx) => {
+    if (!app) return ctx.skip();
     const guard = await seed.createGuardrail({
       name: "tag-screening",
       kind: "keyword",
@@ -381,7 +638,8 @@ describe("resolved resource tags", () => {
     expect(await status("tag-fallback", text)).toBe(200);
   });
 
-  test("a stream retains the model and credential tags it started with through reload", async () => {
+  test("a stream retains the model and credential tags it started with through reload", async (ctx) => {
+    if (!app) return ctx.skip();
     const response = await request("tag-stream", { stream: true });
     expect(response.status).toBe(200);
     const reader = response.body!.getReader();

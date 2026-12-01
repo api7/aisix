@@ -5057,15 +5057,16 @@ data: [DONE]\n\n"
         // Suspended: max_requests=1 would deny the second reservation
         // (pre_commit counts stick even when the reservation drops
         // uncommitted) — both succeed because nothing is reserved.
+        let model_rl = quota::ModelRateLimit::from_model("mg-member", &target.id, &target.value);
         for _ in 0..2 {
-            let r = quota::reserve_model_only(
+            let r = quota::reserve_ensemble(
                 &state,
                 &state.snapshot.load(),
                 &auth,
-                "mg-member",
-                &target,
+                &model_rl,
                 None,
                 None,
+                quota::EnsembleQuota::Subcall,
             )
             .await;
             assert!(r.is_ok(), "suspended policy must reserve nothing");
@@ -5081,26 +5082,26 @@ data: [DONE]\n\n"
                 2,
             ));
 
-        assert!(quota::reserve_model_only(
+        assert!(quota::reserve_ensemble(
             &state,
             &state.snapshot.load(),
             &auth,
-            "mg-member",
-            &target,
+            &model_rl,
             None,
             None,
+            quota::EnsembleQuota::Subcall,
         )
         .await
         .is_ok());
         assert!(
-            quota::reserve_model_only(
+            quota::reserve_ensemble(
                 &state,
                 &state.snapshot.load(),
                 &auth,
-                "mg-member",
-                &target,
+                &model_rl,
                 None,
                 None,
+                quota::EnsembleQuota::Subcall,
             )
             .await
             .is_err(),

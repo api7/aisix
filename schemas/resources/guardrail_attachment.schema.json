@@ -3,19 +3,19 @@
   "allOf": [
     {
       "if": {
+        "properties": {
+          "model_tag": {
+            "type": "object"
+          }
+        },
         "required": [
           "model_tag"
         ]
       },
       "then": {
-        "not": {
-          "required": [
-            "exclusion"
-          ]
-        },
         "properties": {
-          "model_tag": {
-            "type": "object"
+          "exclusion": {
+            "type": "null"
           },
           "scope_id": {
             "type": "null"
@@ -31,6 +31,11 @@
     },
     {
       "if": {
+        "properties": {
+          "exclusion": {
+            "type": "object"
+          }
+        },
         "required": [
           "exclusion"
         ]
@@ -39,9 +44,6 @@
         "properties": {
           "enabled": {
             "const": false
-          },
-          "exclusion": {
-            "type": "object"
           },
           "scope_id": {
             "type": "null"
@@ -63,12 +65,10 @@
       "allOf": [
         {
           "else": {
-            "not": {
-              "required": [
-                "model_tag"
-              ]
-            },
             "properties": {
+              "model_tag": {
+                "type": "null"
+              },
               "scope_id": {
                 "type": "string"
               }
@@ -85,14 +85,12 @@
             }
           },
           "then": {
-            "not": {
-              "required": [
-                "scope_id"
-              ]
-            },
             "properties": {
               "model_tag": {
                 "type": "object"
+              },
+              "scope_id": {
+                "type": "null"
               }
             },
             "required": [

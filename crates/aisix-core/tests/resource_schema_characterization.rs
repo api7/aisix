@@ -863,9 +863,34 @@ fn guardrail_attachment_corpus() {
                 json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "model_tag": {"key": "pool", "value": "sg"}}),
             ),
             (
+                "null selectors on regular attachment",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "model", "scope_id": "mid", "priority": 0, "model_tag": null, "exclusion": null}),
+            ),
+            (
+                "positive model tag and null exclusion",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "model_tag": {"key": "pool", "value": "sg"}, "exclusion": null}),
+            ),
+            (
                 "disabled envelope with enabled exclusion",
                 true,
                 json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "api_key", "scope_id": "kid"}}),
+            ),
+            (
+                "exclusion with explicit null in both selector positions",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "model_tag": null, "exclusion": {"scope_type": "model_tag", "scope_id": null, "model_tag": {"key": "pool", "value": "sg"}}}),
+            ),
+            (
+                "exclusion by ID with null nested model tag",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "model", "scope_id": "mid", "model_tag": null}}),
+            ),
+            (
+                "simultaneous positive and exclusion selectors",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "model_tag": {"key": "pool", "value": "sg"}, "exclusion": {"scope_type": "model", "scope_id": "mid"}}),
             ),
             (
                 "exclusion without a disabled envelope",

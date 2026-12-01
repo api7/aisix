@@ -201,12 +201,19 @@
       "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, and a month on the 1st at 00:00."
     },
     "resource_tag": {
-      "allOf": [
+      "anyOf": [
         {
-          "$ref": "#/definitions/ResourceTagBudget"
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResourceTagBudget"
+            }
+          ],
+          "description": "Tags on the resolved model or upstream credential. When set, this is the budget's match and exhaustion state. The organization scope is a compatibility envelope for gateways that do not read this field."
+        },
+        {
+          "type": "null"
         }
-      ],
-      "description": "Tags on the resolved model or upstream credential. When set, this is the budget's match and exhaustion state. The organization scope is a compatibility envelope for gateways that do not read this field."
+      ]
     },
     "scope": {
       "allOf": [

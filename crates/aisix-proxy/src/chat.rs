@@ -4160,12 +4160,16 @@ async fn dispatch_ensemble(
             Some(client),
             crate::dispatch::CredentialSurface::Bridge,
         );
-        let judge_reservation = match crate::quota::reserve_model_only(
+        let judge_rl = crate::quota::ModelRateLimit::from_model(
+            &ensemble_cfg.judge.model,
+            &judge_entry.id,
+            &judge_entry.value,
+        );
+        let judge_reservation = match crate::quota::reserve_ensemble(
             state,
             snapshot,
             auth,
-            &ensemble_cfg.judge.model,
-            &judge_entry,
+            &judge_rl,
             Some(crate::quota::RoutingParent {
                 name: &virtual_entry.value.display_name,
                 entry_id: &virtual_entry.id,
@@ -4173,6 +4177,7 @@ async fn dispatch_ensemble(
                 group: None,
             }),
             selected_judge_key.as_deref(),
+            crate::quota::EnsembleQuota::SingleAttempt,
         )
         .await
         {

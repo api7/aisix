@@ -1149,9 +1149,9 @@ pub(crate) async fn create_file(
                 &target.model_entry.value,
             )),
             target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/files", "")?;
         let (status, resp_headers, bytes) = send_upstream(
@@ -1415,9 +1415,9 @@ pub(crate) async fn create_batch(
                 &target.model_entry.value,
             )),
             target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/batches", "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1503,9 +1503,9 @@ pub(crate) async fn get_batch(
                 &target.model_entry.value,
             )),
             target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, &format!("/batches/{raw}"), "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1726,9 +1726,9 @@ pub(crate) async fn create_ft_job(
                 &target.model_entry.value,
             )),
             target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/fine_tuning/jobs", "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1949,9 +1949,9 @@ async fn forward_simple(
                 &target.model_entry.value,
             )),
             target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let query = forwardable_query(spec.raw_query.as_deref());
         let url = upstream_url(&target, &spec.upstream_path, &query)?;

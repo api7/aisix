@@ -686,8 +686,8 @@ where
                 tokio::time::sleep(retry_backoff(attempt_idx as u32, hint)).await;
             }
             let (index, kind) = begin(telemetry);
-            let member_reservation = match target_gate
-                .reserve(
+            let mut member_reservation = match target_gate
+                .reserve_attempt(
                     state,
                     snapshot,
                     auth,
@@ -732,6 +732,11 @@ where
                     // The route answered its own 501 without contacting the
                     // provider, so it is no evidence of upstream health.
                     let dispatched = refusal.is_none();
+                    if !dispatched {
+                        if let Some(member) = &mut member_reservation {
+                            member.refund_resource().await;
+                        }
+                    }
                     let latency_ms = crate::attempt::ms_since(attempt_started);
                     // Feed the least_latency EWMA, as chat does: the round
                     // trip for a buffered answer, time to the upstream's
@@ -765,11 +770,20 @@ where
                         value,
                         target,
                         attempt_started,
-                        member_reservation,
+                        member_reservation: member_reservation
+                            .map(crate::quota::QuotaReservations::into_combined),
                         in_flight,
                     });
                 }
                 Err(e) => {
+                    if matches!(
+                        &e,
+                        ProxyError::Bridge(BridgeError::UnsupportedCapability(_))
+                    ) {
+                        if let Some(member) = &mut member_reservation {
+                            member.refund_resource().await;
+                        }
+                    }
                     let (retryable, budget_covers) = match &e {
                         ProxyError::Bridge(be) => (
                             is_retryable(be, retry_on_429, fallback_statuses) && permit(be),

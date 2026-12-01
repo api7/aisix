@@ -862,9 +862,10 @@ async fn prepare(
             &model_entry.value,
         )),
         (!caller_credential).then_some(pk_entry.as_ref()),
+        Some(&pk_entry.id),
     )
-    .await?;
-    crate::budget::gate(state, snapshot).check_provider_key(&pk_entry.id)?;
+    .await?
+    .into_combined();
 
     let provider_label = model.provider.clone().unwrap_or_default();
     Ok(Prepared {

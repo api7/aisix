@@ -364,8 +364,10 @@ impl Task {
                 model,
             )),
             (!forwarded.claims("authorization")).then_some(pk.as_ref()),
+            None,
         )
-        .await?;
+        .await?
+        .into_combined();
         let idle = crate::routing::effective_timeouts(model, None, state.default_timeouts).stream;
         drop(snap);
         let dial_started = Instant::now();

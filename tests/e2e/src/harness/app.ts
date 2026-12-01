@@ -708,7 +708,7 @@ async function waitForTcp(addr: string, timeoutMs: number): Promise<void> {
   throw new Error(`timed out waiting for a TCP connection to ${addr}: ${lastErr}`);
 }
 
-async function waitForReady(url: string, timeoutMs: number, bearer?: string): Promise<void> {
+export async function waitForReady(url: string, timeoutMs: number, bearer?: string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown;
   let lastStatus: number | undefined;

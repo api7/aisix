@@ -228,35 +228,10 @@ impl ModelCaller for ProxyModelCaller<'_> {
             ctx = ctx.with_deadline(deadline);
         }
 
-        // Enforce THIS member's own model rate limit before the sub-call and
-        // bill its own tokens after (#620). The request-level layers (api_key
-        // / team / member) are already reserved on the entry alias; here we add
-        // only the member's `model:` layer + model-scope policies. A member
-        // that exceeds its own limit becomes a failed sub-call: the panel drops
-        // it toward `min_responses`, and the judge surfaces it as a 429 judge
-        // failure. An unlimited member reserves nothing (zero overhead).
-        let selected_key = crate::dispatch::selected_provider_key(
-            self.snapshot,
-            model,
-            Some(self.client),
-            crate::dispatch::CredentialSurface::Bridge,
-        );
-        let reservation = crate::quota::reserve_model_only(
-            self.state,
-            self.snapshot,
-            self.auth,
-            target,
-            &entry,
-            Some(self.routing_parent),
-            selected_key.as_deref(),
-        )
-        .await
-        .map_err(|e| {
-            // Client-visible message stays generic; the cause
-            // (which layer / which policy fired) goes to the
-            // logs so an operator can attribute the throttled
-            // member.
-            tracing::warn!(member = %target, error = %e, "ensemble sub-call rate limited");
+        use crate::quota::{reserve_ensemble, EnsembleQuota, ModelRateLimit};
+        let model_rl = ModelRateLimit::from_model(target, &entry.id, model);
+        let refused = |error| {
+            tracing::warn!(member = %target, %error, "ensemble sub-call rate limited");
             CallError {
                 source: BridgeError::upstream_status(
                     429,
@@ -265,27 +240,56 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 rate_limited: true,
                 provider_key_id: String::new(),
             }
-        })?;
+        };
+        let mut reservation = reserve_ensemble(
+            self.state,
+            self.snapshot,
+            self.auth,
+            &model_rl,
+            Some(self.routing_parent),
+            None,
+            EnsembleQuota::Subcall,
+        )
+        .await
+        .map_err(refused)?;
 
-        // On a bridge error the reservation drops here → concurrency slots
-        // release and no tokens are counted. On success we commit the member's
-        // own token cost to its model bucket.
-        //
-        // Retries use the MEMBER model's own budget, so a flaky panel member
-        // is absorbed instead of silently shrinking the panel toward
-        // `min_responses`. The reservation is deliberately outside the retry
-        // loop (one sub-call bills once, however many attempts it took), and
-        // `ctx`'s deadline is per attempt while the ensemble's own
-        // `config.timeout()` — applied by the caller — remains the ceiling on
-        // the whole attempt sequence.
+        let selected_key = crate::dispatch::selected_provider_key(
+            self.snapshot,
+            model,
+            Some(self.client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let mut first_attempt = true;
         let response = crate::routing::retrying_dispatch(self.state, model, "ensemble", || {
-            aisix_gateway::response_tap::clear_upstream_body();
-            let attempt_req = req();
-            let upstream_req = match crate::effort_mapping::chat_request(&attempt_req, model) {
-                std::borrow::Cow::Owned(mapped) => mapped,
-                std::borrow::Cow::Borrowed(_) => attempt_req,
-            };
-            bridge.chat_cow(std::borrow::Cow::Owned(upstream_req), &ctx)
+            let initial = std::mem::take(&mut first_attempt);
+            let model_rl = &model_rl;
+            let key = selected_key.as_deref();
+            let bridge = &bridge;
+            let ctx = &ctx;
+            async move {
+                aisix_gateway::response_tap::clear_upstream_body();
+                let attempt_reservation = match reserve_ensemble(
+                    self.state,
+                    self.snapshot,
+                    self.auth,
+                    model_rl,
+                    Some(self.routing_parent),
+                    key,
+                    EnsembleQuota::Attempt,
+                )
+                .await
+                {
+                    Ok(reservation) => reservation,
+                    Err(error) => return Ok(Err((initial, error))),
+                };
+                let attempt_req = req();
+                let upstream_req = match crate::effort_mapping::chat_request(&attempt_req, model) {
+                    Cow::Owned(mapped) => mapped,
+                    Cow::Borrowed(_) => attempt_req,
+                };
+                let response = bridge.chat_cow(Cow::Owned(upstream_req), ctx).await?;
+                Ok(Ok((response, attempt_reservation)))
+            }
         })
         .await
         .map_err(|source| {
@@ -295,6 +299,16 @@ impl ModelCaller for ProxyModelCaller<'_> {
             }
             error
         })?;
+        let (response, attempt_reservation) = match response {
+            Ok(answer) => answer,
+            Err((initial, error)) => {
+                if initial {
+                    reservation.refund().await;
+                }
+                return Err(refused(error));
+            }
+        };
+        reservation.merge(attempt_reservation);
         let effective = crate::chat::effective_subcall_usage(
             req,
             model.upstream_model().unwrap_or(target),

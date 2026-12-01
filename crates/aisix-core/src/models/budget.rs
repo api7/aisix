@@ -428,6 +428,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_null_resource_tag_keeps_the_legacy_scope() {
+        let mut doc = json!({
+            "scope": "provider_key", "scope_ref": "pk", "period": "day", "resource_tag": null
+        });
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        let budget: super::Budget = serde_json::from_value(doc.clone()).unwrap();
+        assert!(budget.resource_tag.is_none());
+
+        doc["resource_tag"] = json!({"kind": "provider_key", "key": "site", "value": "east"});
+        assert!(validate_budget(&doc).is_err());
+        doc["scope"] = json!("org");
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+    }
+
     /// Every release's control plane from the support floor up may have left
     /// the old amount keys in a reason, beside the current ones or alone:
     /// either row loads, and the old keys are never read.
