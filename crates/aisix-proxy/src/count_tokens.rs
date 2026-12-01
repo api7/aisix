@@ -513,6 +513,7 @@ async fn dispatch(
         snapshot,
         &model_name,
         &model_entry,
+        auth.key(),
         request_id,
         |blocks| crate::semantic::anthropic_prompt(body, blocks),
         crate::routing::RoutingRequest {

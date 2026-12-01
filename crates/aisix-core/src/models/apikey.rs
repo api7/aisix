@@ -235,14 +235,13 @@ impl ApiKey {
         self.expires_at.is_some_and(|deadline| deadline < now)
     }
 
-    /// True if this key is allowed to call the model the caller addressed.
+    /// True if this key is allowed to use the given model name.
     ///
     /// **The single chokepoint for the key→model ACL.** Every request path
     /// that gates on model access calls this and nothing else, so the two
-    /// grant shapes below can never diverge across the endpoint family. It
-    /// keys on the caller-addressed entry — the name the request names, or
-    /// the stored name of the entry it references — and never on whatever
-    /// target dispatch later picks, for every model kind.
+    /// grant shapes below can never diverge across the endpoint family.
+    /// Request handlers check the caller-addressed entry. Semantic routing
+    /// also checks its direct targets using their current model names.
     ///
     /// `allow_all_models` short-circuits everything below: such a key may
     /// use any name, and neither list is read. Otherwise the key grants

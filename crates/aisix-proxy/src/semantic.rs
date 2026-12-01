@@ -27,7 +27,7 @@ use aisix_core::models::{
     SemanticClassifier, SemanticRoute, TYPESAFE_PROVIDER,
 };
 use aisix_core::resource::ResourceEntry;
-use aisix_core::{AisixSnapshot, Model};
+use aisix_core::{AisixSnapshot, ApiKey, Model};
 use aisix_gateway::{EmbeddingRequest, EmbeddingVector};
 use aisix_obs::{InternalCallPurpose, SemanticAccessLog, SemanticFallback};
 
@@ -46,10 +46,10 @@ pub(crate) use aisix_core::best_similarity;
 /// Outcome of scoring a request against a semantic router.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RouteDecision {
-    /// Index into `Semantic::routes` of the winning route, or `None` when
+    /// Index into the supplied routes of the winner, or `None` when
     /// no route cleared its threshold (the caller falls back to `default`).
     pub winner: Option<usize>,
-    /// Per-route aggregated score, aligned with `Semantic::routes`.
+    /// Per-route aggregated score, aligned with the supplied routes.
     pub scores: Vec<f32>,
 }
 
@@ -57,13 +57,14 @@ pub(crate) struct RouteDecision {
 /// highest-scoring route that clears its (per-route or router-level)
 /// threshold. `max` aggregation: a route's score is its single
 /// best-matching example. `route_example_vecs[i]` are the cached vectors
-/// for `semantic.routes[i]`.
+/// for `routes[i]`.
 pub(crate) fn decide(
     semantic: &Semantic,
+    routes: &[&SemanticRoute],
     request_vec: &[f32],
     route_example_vecs: &[Vec<Arc<Vec<f32>>>],
 ) -> RouteDecision {
-    let mut scores = Vec::with_capacity(semantic.routes.len());
+    let mut scores = Vec::with_capacity(routes.len());
     for ex_vecs in route_example_vecs {
         // A route with no cached example vectors scores 0.0, not
         // `-inf`: it must lose to every real route without poisoning the
@@ -74,7 +75,7 @@ pub(crate) fn decide(
     }
     let mut winner: Option<usize> = None;
     let mut best = f32::NEG_INFINITY;
-    for (i, route) in semantic.routes.iter().enumerate() {
+    for (i, route) in routes.iter().enumerate() {
         if scores[i] >= semantic.route_threshold(route) && scores[i] > best {
             best = scores[i];
             winner = Some(i);
@@ -232,7 +233,7 @@ impl SemanticVectorCache {
 
 /// What a router's decision step produced, before the member gates run.
 struct Pick {
-    /// Index into `Semantic::routes` of the chosen route; `None` sends the
+    /// Index into the authorized routes of the chosen route. `None` sends the
     /// request to `default`.
     winner: Option<usize>,
     /// The deciding score: the winning (or, with no winner, the best)
@@ -260,14 +261,22 @@ pub(crate) struct SemanticDispatch {
 /// route that matched (`None` when the request fell through to `default`).
 /// Every endpoint that honours a semantic router decides through here.
 ///
+/// The handler checks the requested entry for every model kind, including
+/// wildcard aliases. Semantic routing also filters its direct targets,
+/// including default and failure targets, using this request's key. A
+/// routing-group target keeps its own member selection.
+///
 /// `prompt` is the request's classification text ([`classification_text`]).
 /// `routing` carries what a model-group target needs to select its members.
 /// How it decided is published for the request's access-log line
 /// ([`crate::attribution::note_semantic_decision`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve(
     state: &ProxyState,
     snapshot: &AisixSnapshot,
     router_entry: &ResourceEntry<Model>,
+    model_name: &str,
+    api_key: &ApiKey,
     prompt: &str,
     request_id: &str,
     routing: RoutingRequest<'_>,
@@ -284,21 +293,43 @@ pub(crate) async fn resolve(
     // reference helpers: a router that names its targets by id keeps
     // working across a rename of any of them, and an id that resolves to
     // nothing behaves as the dangling alias it stands in for.
-    let default_target = semantic.default_ref(snapshot);
+    let allowed = |alias: &str| {
+        api_key.can_access(snapshot, alias)
+            || snapshot
+                .models
+                .get_by_name(alias)
+                .is_some_and(|entry| entry.value.is_routing())
+    };
+    let forbidden = || ProxyError::ModelForbidden(model_name.to_owned());
+    let routes: Vec<_> = semantic
+        .routes
+        .iter()
+        .filter(|route| allowed(&route.target_ref(snapshot)))
+        .collect();
+    if routes.is_empty() {
+        return Err(forbidden());
+    }
+
+    let default_alias = semantic.default_ref(snapshot);
+    let default_target = allowed(&default_alias).then_some(default_alias.as_ref());
+    let serve_default = || {
+        let alias = default_target.ok_or_else(forbidden)?;
+        select_eligible(state, snapshot, router, routing, alias, None)
+            .map(|eligible| eligible.into_dispatch(None))
+    };
 
     let affinity = session_affinity_key(router_entry, semantic, routing, session);
     if let Some((key, ttl)) = &affinity {
         if let Some(hit) = state.session_pins.lookup(key, *ttl).await {
-            match pinned_route(snapshot, semantic, &hit.pin) {
-                Some(i) => {
+            match pinned_route(snapshot, &routes, &hit.pin) {
+                Some(route) => {
                     let dispatch = serve_route(
                         state,
                         snapshot,
                         router,
                         routing,
-                        semantic,
-                        i,
-                        &default_target,
+                        route,
+                        default_target,
                         None,
                         true,
                     )?;
@@ -315,14 +346,13 @@ pub(crate) async fn resolve(
     // an empty string, which could spuriously match a route.
     if prompt.trim().is_empty() {
         note_decision(None, None, Some(SemanticFallback::EmptyPrompt));
-        let eligible = select_eligible(state, snapshot, router, routing, &default_target, None)?;
-        return Ok(eligible.into_dispatch(None));
+        return serve_default();
     }
 
     let pick = match &semantic.classifier {
         Some(classifier) => match classify(
             snapshot,
-            &semantic.routes,
+            &routes,
             classifier,
             prompt,
             request_id,
@@ -331,11 +361,15 @@ pub(crate) async fn resolve(
         .await
         {
             Ok((picked, confidence)) => {
-                let confident = confidence >= classifier.min_confidence;
+                let (winner, miss) = match picked {
+                    None => (None, Some(SemanticFallback::NoMatch)),
+                    Some(i) if confidence >= classifier.min_confidence => (Some(i), None),
+                    Some(_) => (None, Some(SemanticFallback::LowConfidence)),
+                };
                 Ok(Pick {
-                    winner: confident.then_some(picked),
+                    winner,
                     score: Some(confidence),
-                    miss: (!confident).then_some(SemanticFallback::LowConfidence),
+                    miss,
                 })
             }
             Err((failure, error)) => {
@@ -349,47 +383,66 @@ pub(crate) async fn resolve(
             }
         },
         None => {
-            decide_by_embedding(state, snapshot, router_entry, semantic, prompt, request_id).await
+            decide_by_embedding(
+                state,
+                snapshot,
+                router_entry,
+                semantic,
+                &routes,
+                prompt,
+                request_id,
+            )
+            .await
         }
     };
     let pick = match pick {
         Ok(pick) => pick,
         Err(failure) => {
             note_decision(None, None, Some(SemanticFallback::DecisionFailed));
-            return fallback(state, snapshot, router, routing, semantic, failure);
+            return match failure_target(snapshot, semantic) {
+                Some(alias) if allowed(&alias) => {
+                    select_eligible(state, snapshot, router, routing, &alias, None)
+                        .map(|eligible| eligible.into_dispatch(None))
+                }
+                Some(_) => Err(forbidden()),
+                None => Err(ProxyError::SemanticDecisionFailed {
+                    router: router.display_name.clone(),
+                    reason: failure,
+                }),
+            };
         }
     };
 
     let dispatch = match pick.winner {
         Some(i) => {
+            let route = routes[i];
             let dispatch = serve_route(
                 state,
                 snapshot,
                 router,
                 routing,
-                semantic,
-                i,
-                &default_target,
+                route,
+                default_target,
                 pick.score,
                 false,
             )?;
             match (&affinity, &dispatch.route) {
-                (Some((key, ttl)), Some(route))
+                (Some((key, ttl)), Some(route_name))
                     if session.create_pins && !is_side_request(routing.headers, prompt) =>
                 {
                     let target_id = snapshot
                         .models
-                        .get_by_name(&semantic.routes[i].target_ref(snapshot))
+                        .get_by_name(&route.target_ref(snapshot))
                         .map(|e| e.id.clone())
                         .expect("a served route's target resolves");
                     let own = Pin {
                         target_id,
-                        route: route.clone(),
+                        route: route_name.clone(),
                     };
                     let pin = state
                         .session_pins
                         .create(key, own.clone(), *ttl, |p| {
-                            pinned_route(snapshot, semantic, p).is_some()
+                            pinned_route(snapshot, &routes, p).is_some()
                         })
                         .await;
                     if pin.target_id == own.target_id {
@@ -397,16 +450,15 @@ pub(crate) async fn resolve(
                     } else {
                         // Another request of the session pinned it first:
                         // go where that one went.
-                        let winner = pinned_route(snapshot, semantic, &pin)
+                        let winner = pinned_route(snapshot, &routes, &pin)
                             .expect("create returns a usable winner");
                         serve_route(
                             state,
                             snapshot,
                             router,
                             routing,
-                            semantic,
                             winner,
-                            &default_target,
+                            default_target,
                             None,
                             true,
                         )?
@@ -417,8 +469,7 @@ pub(crate) async fn resolve(
         }
         None => {
             note_decision(None, pick.score, pick.miss);
-            select_eligible(state, snapshot, router, routing, &default_target, None)?
-                .into_dispatch(None)
+            serve_default()?
         }
     };
     tracing::debug!(
@@ -480,31 +531,34 @@ fn session_affinity_key(
 
 /// The route `pin` still holds: one whose target is the pinned model,
 /// the pinned route's own name first. `None` once no route targets it.
-fn pinned_route(snapshot: &AisixSnapshot, semantic: &Semantic, pin: &Pin) -> Option<usize> {
-    let targets_pin = |route: &SemanticRoute| {
+fn pinned_route<'a>(
+    snapshot: &AisixSnapshot,
+    routes: &[&'a SemanticRoute],
+    pin: &Pin,
+) -> Option<&'a SemanticRoute> {
+    let targets_pin = |route: &&SemanticRoute| {
         snapshot
             .models
             .get_by_name(&route.target_ref(snapshot))
             .is_some_and(|e| e.id == pin.target_id)
     };
-    semantic
-        .routes
+    routes
         .iter()
-        .position(|r| r.name == pin.route && targets_pin(r))
-        .or_else(|| semantic.routes.iter().position(targets_pin))
+        .copied()
+        .find(|r| r.name == pin.route && targets_pin(r))
+        .or_else(|| routes.iter().copied().find(targets_pin))
 }
 
-/// Dispatch as route `i` having won: its target when that is eligible,
-/// else `default` as `target_unavailable`.
+/// Dispatch the winning route or use the authorized default when its
+/// target is unavailable.
 #[allow(clippy::too_many_arguments)]
 fn serve_route(
     state: &ProxyState,
     snapshot: &AisixSnapshot,
     router: &Model,
     routing: RoutingRequest<'_>,
-    semantic: &Semantic,
-    i: usize,
-    default_target: &str,
+    route: &SemanticRoute,
+    default_target: Option<&str>,
     score: Option<f64>,
     pinned: bool,
 ) -> Result<SemanticDispatch, ProxyError> {
@@ -513,13 +567,13 @@ fn serve_route(
         snapshot,
         router,
         routing,
-        &semantic.routes[i].target_ref(snapshot),
-        Some(default_target),
+        &route.target_ref(snapshot),
+        default_target,
     )?;
     // `x-aisix-route` reports the route that actually served the request:
     // a winner displaced by its target's gates is a fall-through to
     // `default`, not a served route.
-    let name = (!eligible.fell_back).then(|| semantic.routes[i].name.clone());
+    let name = (!eligible.fell_back).then(|| route.name.clone());
     crate::attribution::note_semantic_decision(SemanticAccessLog {
         route: name.clone(),
         score,
@@ -738,6 +792,7 @@ async fn decide_by_embedding(
     snapshot: &AisixSnapshot,
     router_entry: &ResourceEntry<Model>,
     semantic: &Semantic,
+    routes: &[&SemanticRoute],
     prompt: &str,
     request_id: &str,
 ) -> Result<Pick, DecisionFailure> {
@@ -769,7 +824,7 @@ async fn decide_by_embedding(
     // logical embedding batch. Providers without batch input may split it
     // into multiple upstream calls. Steady state: only the prompt is uncached.
     let mut pending: Vec<String> = Vec::new();
-    for route in &semantic.routes {
+    for route in routes {
         for ex in &route.examples {
             if state
                 .semantic_cache
@@ -828,8 +883,7 @@ async fn decide_by_embedding(
         }
     }
 
-    let route_vecs: Vec<Vec<Arc<Vec<f32>>>> = semantic
-        .routes
+    let route_vecs: Vec<Vec<Arc<Vec<f32>>>> = routes
         .iter()
         .map(|route| {
             route
@@ -840,7 +894,7 @@ async fn decide_by_embedding(
         })
         .collect();
 
-    let decision = decide(semantic, &prompt_vec, &route_vecs);
+    let decision = decide(semantic, routes, &prompt_vec, &route_vecs);
     // The winner's score, or with no winner the closest miss: the number an
     // operator tunes a threshold against.
     let score = match decision.winner {
@@ -864,27 +918,6 @@ fn log_score(score: f32) -> f64 {
     (f64::from(score) * 1e6).round() / 1e6
 }
 
-/// Apply the router's failure policy: route to the fallback target, or
-/// surface `503` when the policy is `fail`.
-fn fallback(
-    state: &ProxyState,
-    snapshot: &AisixSnapshot,
-    router: &Model,
-    routing: RoutingRequest<'_>,
-    semantic: &Semantic,
-    failure: DecisionFailure,
-) -> Result<SemanticDispatch, ProxyError> {
-    match failure_target(snapshot, semantic) {
-        Some(alias) => Ok(
-            select_eligible(state, snapshot, router, routing, &alias, None)?.into_dispatch(None),
-        ),
-        None => Err(ProxyError::SemanticDecisionFailed {
-            router: router.display_name.clone(),
-            reason: failure,
-        }),
-    }
-}
-
 /// Endpoint a `typesafe` Provider Key reaches when it sets no `api_base`.
 pub(crate) const TYPESAFE_DEFAULT_API_BASE: &str = "https://api.typesafe.ai";
 
@@ -895,6 +928,7 @@ const CLASSIFIER_QUESTION: &str = "route";
 const CLASSIFIER_INSTRUCTIONS: &str =
     "Which route should handle this user request to an AI assistant?";
 const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
+const GEMINI_NO_MATCH: &str = "no_match";
 
 #[derive(serde::Serialize)]
 struct ClassifierRequest<'a> {
@@ -923,18 +957,25 @@ struct ClassifierChoice<'a> {
     criteria: Criteria<'a>,
 }
 
-/// The options: exactly the configured routes, in configured order — which
-/// a `serde_json::Map` (sorted by key) would not keep. The gateway adds no
-/// option of its own; a catch-all is a route the operator configures.
+/// The authorized routes in configured order. Gemini Decision requires
+/// at least two choice options, so a single route is paired with a miss.
+#[derive(Clone, Copy)]
 struct Criteria<'a> {
-    routes: &'a [SemanticRoute],
+    routes: &'a [&'a SemanticRoute],
     kind: ClassifierType,
+}
+
+impl Criteria<'_> {
+    fn has_no_match(&self) -> bool {
+        self.kind == ClassifierType::GeminiDecision && self.routes.len() == 1
+    }
 }
 
 impl serde::Serialize for Criteria<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = s.serialize_map(Some(self.routes.len()))?;
+        let has_no_match = self.has_no_match();
+        let mut map = s.serialize_map(Some(self.routes.len() + usize::from(has_no_match)))?;
         for (index, route) in self.routes.iter().enumerate() {
             let description = route.description.as_deref().unwrap_or_default();
             match self.kind {
@@ -944,6 +985,12 @@ impl serde::Serialize for Criteria<'_> {
                     &format!("{}: {description}", route.name),
                 )?,
             }
+        }
+        if has_no_match {
+            map.serialize_entry(
+                GEMINI_NO_MATCH,
+                "The request does not fit the offered route.",
+            )?;
         }
         map.end()
     }
@@ -967,7 +1014,8 @@ struct ClassifierAnswer {
 }
 
 /// Ask the classifier which route fits `prompt`. Returns the index of the
-/// route it picked and its confidence.
+/// route it picked and its confidence. The supplemental Gemini choice
+/// returns no route.
 /// Every way the call can fail comes back as `Err` with a reason for the
 /// log, and the caller applies `classifier.on_failure`.
 ///
@@ -976,12 +1024,12 @@ struct ClassifierAnswer {
 /// request's child usage event rather than as its target.
 async fn classify(
     snapshot: &AisixSnapshot,
-    routes: &[SemanticRoute],
+    routes: &[&SemanticRoute],
     classifier: &SemanticClassifier,
     prompt: &str,
     request_id: &str,
     client: Option<&crate::client_ip::ClientContext>,
-) -> Result<(usize, f64), (DecisionFailure, String)> {
+) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
     crate::attribution::detached(classify_inner(
         snapshot, routes, classifier, prompt, request_id, client,
     ))
@@ -1109,17 +1157,18 @@ fn classifier_headers(
 
 async fn classify_inner(
     snapshot: &AisixSnapshot,
-    routes: &[SemanticRoute],
+    routes: &[&SemanticRoute],
     classifier: &SemanticClassifier,
     prompt: &str,
     request_id: &str,
     client: Option<&crate::client_ip::ClientContext>,
-) -> Result<(usize, f64), (DecisionFailure, String)> {
+) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
     use DecisionFailure::{ClassifierInvalidResponse, ClassifierUnavailable, ClassifierUpstream};
     let target =
         classifier_target(snapshot, classifier).map_err(|msg| (ClassifierUnavailable, msg))?;
     let pk = &target.pk.value;
     let kind = classifier.r#type;
+    let criteria = Criteria { routes, kind };
     let body = serde_json::to_vec(&ClassifierRequest {
         input: match kind {
             ClassifierType::Jev => ClassifierInput::State(prompt),
@@ -1130,7 +1179,7 @@ async fn classify_inner(
             route: ClassifierChoice {
                 r#type: "choice",
                 instructions: CLASSIFIER_INSTRUCTIONS,
-                criteria: Criteria { routes, kind },
+                criteria,
             },
         },
     })
@@ -1250,6 +1299,9 @@ async fn classify_inner(
         ClassifierInvalidResponse,
         "classifier response carries no answer to the routing question".to_owned(),
     ))?;
+    if criteria.has_no_match() && answer.choice == GEMINI_NO_MATCH {
+        return Ok((None, answer.confidence));
+    }
     let picked = routes
         .iter()
         .enumerate()
@@ -1261,7 +1313,7 @@ async fn classify_inner(
             ClassifierInvalidResponse,
             "classifier picked a choice that is not one of the offered routes".to_owned(),
         ))?;
-    Ok((picked, answer.confidence))
+    Ok((Some(picked), answer.confidence))
 }
 
 /// A route, default or failure target, resolved: a model group is
@@ -1929,7 +1981,7 @@ mod tests {
         let req = vec![1.0, 0.0];
         // legal example == request (cos 1.0 ≥ 0.8 ✓); code example orthogonal (0.0 < 0.5).
         let route_vecs = vec![vec![arc(vec![1.0, 0.0])], vec![arc(vec![0.0, 1.0])]];
-        let d = decide(&s, &req, &route_vecs);
+        let d = decide(&s, &s.routes.iter().collect::<Vec<_>>(), &req, &route_vecs);
         assert_eq!(d.winner, Some(0));
         assert!((d.scores[0] - 1.0).abs() < 1e-6);
     }
@@ -1944,7 +1996,7 @@ mod tests {
             vec![arc(vec![0.6, 0.8])],   // cos ≈ 0.6
             vec![arc(vec![0.4, 0.917])], // cos ≈ 0.4
         ];
-        let d = decide(&s, &req, &route_vecs);
+        let d = decide(&s, &s.routes.iter().collect::<Vec<_>>(), &req, &route_vecs);
         assert_eq!(d.winner, None);
     }
 
@@ -1955,7 +2007,7 @@ mod tests {
         // code route (no override → 0.5): give it cos ≈ 0.71 (clears 0.5).
         // legal route (0.8): give it cos ≈ 0.71 (does NOT clear 0.8).
         let route_vecs = vec![vec![arc(vec![1.0, 1.0])], vec![arc(vec![1.0, 1.0])]];
-        let d = decide(&s, &req, &route_vecs);
+        let d = decide(&s, &s.routes.iter().collect::<Vec<_>>(), &req, &route_vecs);
         assert_eq!(
             d.winner,
             Some(1),
@@ -1973,7 +2025,7 @@ mod tests {
             vec![arc(vec![0.0, 1.0]), arc(vec![1.0, 0.0])],
             vec![arc(vec![0.0, 1.0])],
         ];
-        let d = decide(&s, &req, &route_vecs);
+        let d = decide(&s, &s.routes.iter().collect::<Vec<_>>(), &req, &route_vecs);
         assert_eq!(d.winner, Some(0));
         assert!((d.scores[0] - 1.0).abs() < 1e-6);
     }

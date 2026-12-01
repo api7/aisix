@@ -1793,6 +1793,7 @@ async fn dispatch(
         snapshot,
         &req.model,
         &virtual_entry,
+        auth.key(),
         request_id,
         |blocks| crate::semantic::chat_prompt(req, blocks),
         RoutingRequest {
