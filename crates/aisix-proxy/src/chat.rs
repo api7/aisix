@@ -2021,16 +2021,13 @@ async fn dispatch(
                 } else {
                     String::new()
                 };
-                let (idx, kind) = stream_routing.begin_attempt(crate::attempt::AttemptTarget {
+                let attempt_target = crate::attempt::AttemptTarget {
                     display_name: &model.display_name,
                     target_model: &target_model,
                     model_id: &attempt.id,
-                });
-                // Reserve THIS target's own model rate-limit layers before
-                // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-                // 429 attempt and move on to the remaining targets in strategy
-                // order (same-target retries can't help — the window won't
-                // reset mid-loop).
+                };
+                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
                         state,
@@ -2049,43 +2046,26 @@ async fn dispatch(
                         r
                     }
                     Err(e) => {
-                        stream_routing.record(
+                        stream_routing.record_admission_refusal(
                             state,
-                            AttemptRecord {
-                                index: idx,
-                                kind,
-                                target_model,
-                                target_model_id: attempt.id.clone(),
-                                provider_key_id: pk_entry.id.clone(),
-                                status: 429,
-                                success: false,
-                                error_class: "rate_limit_exceeded".to_string(),
-                                error_message: e.to_string(),
-                                latency_ms: 0,
-                                dispatched: false,
-                            },
+                            (idx, kind),
+                            attempt_target,
+                            &pk_entry.id,
+                            &e,
                         );
-                        // Fallback only: `last_reserve_reject` below carries
-                        // the same refusal un-flattened and takes precedence
-                        // at exhaustion. This stays so the loop still has a
-                        // 429-shaped `last_err` if a later target clears the
-                        // reject without recording one of its own.
-                        last_err = Some(BridgeError::upstream_status_with_retry_after(
-                            429,
-                            format!(
-                                "routing target {:?} is over its model rate limit: {e}",
-                                model.display_name
-                            ),
-                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                        ));
-                        // Surface the quota rejection un-flattened. A
-                        // `Bridge` error reads as the PROVIDER's 429 — it
-                        // carries no `error.policy` attribution and no
-                        // `x-ratelimit-*` headers, so a caller refused by this
-                        // gateway's own limiter would see the wire shape of
-                        // somebody else's refusal. `/v1/messages` and
-                        // `/v1/responses` keep theirs too; this arm used to keep
-                        // only the policy layer's.
+                        if matches!(
+                            e,
+                            ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                        ) {
+                            last_err = Some(BridgeError::upstream_status_with_retry_after(
+                                429,
+                                format!(
+                                    "routing target {:?} is over its model rate limit: {e}",
+                                    model.display_name
+                                ),
+                                crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                            ));
+                        }
                         last_reserve_reject = Some(e);
                         continue 'targets;
                     }
@@ -3243,17 +3223,14 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (attempt_index, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &model.display_name,
                 target_model: &target_model,
                 model_id: &attempt.id,
-            });
+            };
+            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
 
-            // Reserve THIS target's own model rate-limit layers before
-            // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-            // 429 attempt and move on to the remaining targets in strategy
-            // order (same-target retries can't help — the window won't
-            // reset mid-loop).
+            // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
                 .reserve(
                     state,
@@ -3272,43 +3249,26 @@ async fn dispatch(
                     r
                 }
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: attempt_index,
-                            kind,
-                            target_model,
-                            target_model_id: attempt.id.clone(),
-                            provider_key_id: pk_entry.id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (attempt_index, kind),
+                        attempt_target,
+                        &pk_entry.id,
+                        &e,
                     );
-                    // Fallback only: `last_reserve_reject` below carries the
-                    // same refusal un-flattened and takes precedence at
-                    // exhaustion. This stays so the loop still has a
-                    // 429-shaped `last_err` if a later target clears the
-                    // reject without recording one of its own.
-                    last_err = Some(BridgeError::upstream_status_with_retry_after(
-                        429,
-                        format!(
-                            "routing target {:?} is over its model rate limit: {e}",
-                            model.display_name
-                        ),
-                        crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                    ));
-                    // Surface the quota rejection un-flattened. A
-                    // `Bridge` error reads as the PROVIDER's 429 — it
-                    // carries no `error.policy` attribution and no
-                    // `x-ratelimit-*` headers, so a caller refused by this
-                    // gateway's own limiter would see the wire shape of
-                    // somebody else's refusal. `/v1/messages` and
-                    // `/v1/responses` keep theirs too; this arm used to keep
-                    // only the policy layer's.
+                    if matches!(
+                        e,
+                        ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                    ) {
+                        last_err = Some(BridgeError::upstream_status_with_retry_after(
+                            429,
+                            format!(
+                                "routing target {:?} is over its model rate limit: {e}",
+                                model.display_name
+                            ),
+                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                        ));
+                    }
                     last_reserve_reject = Some(e);
                     continue 'targets;
                 }
@@ -4029,8 +3989,7 @@ async fn dispatch_ensemble(
                 failed,
                 judge,
             }) => {
-                let failure =
-                    emit_panel_then_fail(&panel, &failed, Some(&judge), ProxyError::Bridge(source));
+                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), source);
                 reservation.commit_tokens(survivor_charge(&panel)).await;
                 return Err(failure);
             }
@@ -4165,6 +4124,26 @@ async fn dispatch_ensemble(
             &judge_entry.id,
             &judge_entry.value,
         );
+        if let Some(budget) = crate::budget::current_resource_gate(state) {
+            if let Err(refused) = budget.check_attempt_tags(
+                Some(&virtual_entry.value.tags),
+                None,
+                Some(&judge_rl.tags),
+                selected_judge_key.as_deref().map(|key| &key.value.tags),
+            ) {
+                crate::attribution::settle_ensemble();
+                let judge = crate::ensemble::SubcallFailure::admission_refusal(
+                    judge_index,
+                    "judge",
+                    &ensemble_cfg.judge.model,
+                    &refused,
+                    Instant::now(),
+                );
+                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), refused);
+                reservation.commit_tokens(panel_spent).await;
+                return Err(failure);
+            }
+        }
         let judge_reservation = match crate::quota::reserve_ensemble(
             state,
             snapshot,
@@ -4510,7 +4489,7 @@ async fn dispatch_ensemble(
                     } => {
                         // Carry the bridge error itself so its full envelope +
                         // status mapping survives (richer than a bare status).
-                        (panel, failed, Some(judge), ProxyError::Bridge(source))
+                        (panel, failed, Some(judge), source)
                     }
                     crate::ensemble::EnsembleError::InsufficientPanel { panel, failed, .. } => (
                         panel,

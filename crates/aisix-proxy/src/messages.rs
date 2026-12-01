@@ -825,11 +825,12 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (idx, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &target.model.display_name,
                 target_model: &target_model,
                 model_id: &target.id,
-            });
+            };
+            let (idx, kind) = routing.begin_attempt(attempt_target);
             // Reserve THIS target's own model rate-limit layers before
             // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
             // 429 attempt and move on to the remaining targets in strategy
@@ -850,21 +851,12 @@ async fn dispatch(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: idx,
-                            kind,
-                            target_model,
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (idx, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;

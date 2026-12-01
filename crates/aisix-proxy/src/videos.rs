@@ -1161,7 +1161,7 @@ impl<'a> VideoFollowup<'a> {
 
     async fn reserve_attempt(&self) -> Result<aisix_ratelimit::MultiReservation, ProxyError> {
         if let Some(key) = &self.provider_key {
-            self.budget.check_provider_key_tags(&key.value.tags)?;
+            crate::budget::check_current_credential_tags(self.state, &key.value.tags)?;
         }
         crate::quota::reserve_credential_attempt(
             self.state,

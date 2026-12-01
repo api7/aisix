@@ -81,10 +81,11 @@ describe("resolved resource tags", () => {
 
   async function request(
     model: string,
-    options: { text?: string; key?: string; stream?: boolean; upstreamToken?: string } = {},
+    options: { text?: string; key?: string; stream?: boolean; upstreamToken?: string; signal?: AbortSignal } = {},
   ) {
     return fetch(`${app.proxyUrl}/v1/chat/completions`, {
       method: "POST",
+      signal: options.signal,
       headers: {
         "x-aisix-api-key": options.key ?? CALLER,
         "content-type": "application/json",
@@ -147,8 +148,17 @@ describe("resolved resource tags", () => {
       scriptedResponses: [{ nonStreamBody: embeddings(2) }],
       nonStreamBody: embeddings(1),
     });
+    const chunk = (content: string, finish: string | null) => JSON.stringify({
+      id: "tag-stream-mock",
+      object: "chat.completion.chunk",
+      model: "gpt-4o-mini",
+      choices: [{ index: 0, delta: { content }, finish_reason: finish }],
+    });
     pausedStream = await startOpenAiUpstream({
-      afterFirstEvent: new Promise<void>((resolve) => { releaseStream = resolve; }),
+      scriptedResponses: [{
+        streamEvents: [chunk("before reload", null), chunk("after reload", "stop"), "[DONE]"],
+        afterFirstEvent: new Promise<void>((resolve) => { releaseStream = resolve; }),
+      }],
     });
     cp = await startMockControlPlane();
     app = await spawnApp({ extra: { managed: cp.managed }, awaitProxyListener: false });
@@ -546,6 +556,195 @@ describe("resolved resource tags", () => {
     });
   });
 
+  test.for([
+    { endpoint: "chat/completions", kind: "model", scope: "model_tag" },
+    { endpoint: "completions", kind: "provider_key", scope: "provider_key_tag" },
+  ])("$endpoint checks newly exhausted $scope on fallback using the request's tags", async (scenario, ctx) => {
+    if (!app) return ctx.skip();
+    const name = `tag-budget-refresh-${scenario.kind}`;
+    const budgetId = randomUUID();
+    const abort = new AbortController();
+    let release = () => {};
+    const first = await startOpenAiUpstream({
+      status: 502,
+      rawErrorBodyChunks: [JSON.stringify({ error: { message: "primary failed" } })],
+      afterFirstEvent: new Promise<void>((resolve) => { release = resolve; }),
+    });
+    const second = await startOpenAiUpstream({
+      nonStreamBody: scenario.kind === "provider_key" ? {
+        id: "fallback-completion",
+        object: "text_completion",
+        model: "gpt-4o-mini",
+        choices: [{ text: "ok", index: 0, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+      } : undefined,
+    });
+    const key = (role: string, upstream: OpenAiUpstream, tags: TagMap) => seed.createProviderKey({
+      display_name: `${name}-${role}`,
+      api_key: "sk-tag-budget-refresh",
+      api_base: `${upstream.baseUrl}/v1`,
+      tags,
+    });
+    const model = (role: string, providerKey: Row, tags: TagMap) => seed.createModel({
+      display_name: `${name}-${role}`,
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: providerKey.id,
+      tags,
+      retries: 0,
+    });
+    const call = (modelName: string) => fetch(`${app.proxyUrl}/v1/${scenario.endpoint}`, {
+      method: "POST",
+      headers: { "x-aisix-api-key": CALLER, "content-type": "application/json" },
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]),
+      body: JSON.stringify(scenario.kind === "model"
+        ? { model: modelName, messages: [{ role: "user", content: "hello" }] }
+        : { model: modelName, prompt: "hello" }),
+    });
+    let pending: Promise<Response> | undefined;
+    try {
+      await model("first", await key("first", first, {}), {});
+      const secondKey = await key("second", second, { rollout: name });
+      const secondModel = await model("second", secondKey, { rollout: name });
+      const fallbackName = `${name}-second`;
+      await seed.createModel({
+        display_name: name,
+        routing: {
+          strategy: "failover",
+          targets: [{ model: `${name}-first`, priority: 2 }, { model: fallbackName, priority: 1 }],
+          max_fallbacks: 1,
+          retries: 0,
+        },
+      });
+      await withPolicy({
+        conditions: [{ dimension: `${scenario.scope}:rollout`, operator: "==", value: name }],
+        limits: { rpd: 1 },
+      }, async () => {
+        pending = call(name);
+        void pending.catch(() => undefined);
+        await waitConfigPropagation(async () => first.receivedRequests.length === 1, 5000);
+        await seed.update("budgets", budgetId, {
+          scope: "org",
+          scope_ref: randomUUID(),
+          period: "month",
+          resource_tag: {
+            kind: scenario.kind,
+            key: "rollout",
+            value: name,
+            exhausted: { reason: { message: "fallback tag budget exhausted" } },
+          },
+        });
+        await waitForWrites();
+        const probe = await call(fallbackName);
+        expect(probe.status).toBe(429);
+        expect(await probe.json()).toMatchObject({ error: { code: "budget_exceeded", scope: scenario.scope } });
+
+        const resource = scenario.kind === "model" ? secondModel : secondKey;
+        const collection = scenario.kind === "model" ? "models" : "provider_keys";
+        await seed.update(collection, resource.id, { ...resource.value, tags: { rollout: "changed" } });
+        await waitForWrites();
+        release();
+
+        const response = await pending;
+        expect(second.receivedRequests).toHaveLength(0);
+        expect(response.status).toBe(429);
+        expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope: scenario.scope } });
+        expect(await usageFor(response)).toContainEqual(expect.objectContaining({
+          attempt_kind: "fallback",
+          status_code: 429,
+          error_class: "billing_error",
+        }));
+
+        await seed.delete("budgets", budgetId);
+        await seed.update(collection, resource.id, resource.value);
+        await waitForWrites();
+        const allowed = await call(fallbackName);
+        expect(allowed.status).toBe(200);
+        await allowed.arrayBuffer();
+        expect(second.receivedRequests).toHaveLength(1);
+      });
+    } finally {
+      release();
+      abort.abort();
+      await pending?.catch(() => undefined);
+      await seed.delete("budgets", budgetId);
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
+  test("an ensemble judge rechecks its credential tag budget before retrying", async (ctx) => {
+    if (!app) return ctx.skip();
+    const budgetId = randomUUID();
+    const abort = new AbortController();
+    let release = () => {};
+    const judge = await startOpenAiUpstream({
+      scriptedResponses: [{
+        status: 502,
+        rawErrorBodyChunks: [JSON.stringify({ error: { message: "judge failed" } })],
+        afterFirstEvent: new Promise<void>((resolve) => { release = resolve; }),
+      }],
+    });
+    let pending: Promise<Response> | undefined;
+    try {
+      const key = await seed.createProviderKey({
+        display_name: "tag-budget-judge-key",
+        api_key: "sk-tag-budget-judge",
+        api_base: `${judge.baseUrl}/v1`,
+        tags: { rollout: "judge" },
+      });
+      await seed.createModel({
+        display_name: "tag-budget-judge",
+        provider: "openai",
+        model_name: "gpt-4o-mini",
+        provider_key_id: key.id,
+        retries: 1,
+      });
+      await seed.createModel({
+        display_name: "tag-budget-ensemble",
+        ensemble: {
+          panel: [{ model: "tag-fallback" }, { model: "tag-fallback-second" }],
+          judge: { model: "tag-budget-judge" },
+          min_responses: 2,
+        },
+      });
+      await waitForWrites();
+      pending = request("tag-budget-ensemble", {
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]),
+      });
+      void pending.catch(() => undefined);
+      await waitConfigPropagation(async () => judge.receivedRequests.length === 1, 5000);
+      await seed.update("budgets", budgetId, {
+        scope: "org",
+        scope_ref: randomUUID(),
+        period: "month",
+        resource_tag: {
+          kind: "provider_key",
+          key: "rollout",
+          value: "judge",
+          exhausted: { reason: { message: "judge credential budget exhausted" } },
+        },
+      });
+      await waitForWrites();
+      expect(await status("tag-budget-judge")).toBe(429);
+      release();
+      const response = await pending;
+      expect(judge.receivedRequests).toHaveLength(1);
+      expect(response.status).toBe(429);
+      expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope: "provider_key_tag" } });
+      expect(await usageFor(response)).toContainEqual(expect.objectContaining({
+        attempt_kind: "judge",
+        status_code: 429,
+        error_class: "billing_error",
+      }));
+    } finally {
+      release();
+      abort.abort();
+      await pending?.catch(() => undefined);
+      await seed.delete("budgets", budgetId);
+      await judge.close();
+    }
+  });
+
   test("only nested exhaustion blocks the addressed model or removes the candidate", async (ctx) => {
     if (!app) return ctx.skip();
     const id = randomUUID();
@@ -640,21 +839,38 @@ describe("resolved resource tags", () => {
 
   test("a stream retains the model and credential tags it started with through reload", async (ctx) => {
     if (!app) return ctx.skip();
-    const response = await request("tag-stream", { stream: true });
-    expect(response.status).toBe(200);
-    const reader = response.body!.getReader();
-    const first = await reader.read();
-    expect(first.done).toBe(false);
+    let response: Response;
+    let tail: Promise<string>;
+    let reachedEOF = false;
     try {
+      response = await request("tag-stream", { stream: true, signal: AbortSignal.timeout(15_000) });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/event-stream");
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(new TextDecoder().decode(first.value)).toContain("before reload");
+      tail = (async () => {
+        const decoder = new TextDecoder();
+        let wire = "";
+        for (let next = await reader.read(); !next.done; next = await reader.read()) {
+          wire += decoder.decode(next.value, { stream: true });
+        }
+        reachedEOF = true;
+        return wire + decoder.decode();
+      })();
+      void tail.catch(() => undefined);
       await seed.update("models", streamModel.id, { ...streamModel.value, tags: { version: "after" } });
       await seed.update("provider_keys", streamKey.id, { ...streamKey.value, tags: { version: "after" } });
       await waitForWrites();
+      expect(reachedEOF).toBe(false);
     } finally {
       releaseStream();
     }
-    while (!(await reader.read()).done) {
-      // Wait for the terminal usage event.
-    }
+    const wire = await tail;
+    expect(wire).toContain("after reload");
+    expect(wire).toContain("[DONE]");
+    expect(reachedEOF).toBe(true);
     const requestId = response.headers.get("x-aisix-request-id");
     const events = () => cp.telemetryBodies
       .flatMap((body) => (JSON.parse(body) as { events: UsageEvent[] }).events)

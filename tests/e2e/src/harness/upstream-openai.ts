@@ -217,9 +217,10 @@ export async function startOpenAiUpstream(
             );
           }
           res.flushHeaders();
-          for (const chunk of step.rawErrorBodyChunks) {
+          for (const [index, chunk] of step.rawErrorBodyChunks.entries()) {
             if (res.writableEnded || res.destroyed) return;
             res.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            if (index === 0 && step.afterFirstEvent) await step.afterFirstEvent;
             if (step.eventDelayMs) await sleep(step.eventDelayMs);
           }
           if (!res.writableEnded && !res.destroyed) res.end();

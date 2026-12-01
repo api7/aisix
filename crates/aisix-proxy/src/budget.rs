@@ -230,7 +230,7 @@ impl Verdict {
     }
 }
 
-/// Everything one request's budget decisions read, taken once.
+/// The budget state at a request or attempt admission point.
 pub(crate) struct BudgetGate {
     index: Arc<BudgetIndex>,
     now: DateTime<Utc>,
@@ -244,9 +244,41 @@ pub(crate) struct BudgetGate {
 
 /// The gate for a request served from `snapshot`.
 pub(crate) fn gate(state: &crate::ProxyState, snapshot: &AisixSnapshot) -> BudgetGate {
+    gate_with_index(state, snapshot, state.budgets.for_table(&snapshot.budgets))
+}
+
+/// Reload budget state at attempt admission. Resource identities and tag
+/// values still come from the request's pinned configuration.
+pub(crate) fn current_resource_gate(state: &crate::ProxyState) -> Option<BudgetGate> {
+    let snapshot = state.snapshot.load();
+    if snapshot.budgets.is_empty() {
+        return None;
+    }
+    let index = state.budgets.for_table(&snapshot.budgets);
+    if index.model_tags.is_empty() && index.provider_key_tags.is_empty() {
+        return None;
+    }
+    Some(gate_with_index(state, &snapshot, index))
+}
+
+pub(crate) fn check_current_credential_tags(
+    state: &crate::ProxyState,
+    tags: &Tags,
+) -> Result<(), ProxyError> {
+    match current_resource_gate(state) {
+        Some(gate) => gate.check_provider_key_tags(tags),
+        None => Ok(()),
+    }
+}
+
+fn gate_with_index(
+    state: &crate::ProxyState,
+    snapshot: &AisixSnapshot,
+    index: Arc<BudgetIndex>,
+) -> BudgetGate {
     let policies = snapshot.budget_policy.entries();
     BudgetGate {
-        index: state.budgets.for_table(&snapshot.budgets),
+        index,
         now: Utc::now(),
         tz: policy_timezone(&policies),
         managed: state.managed,
@@ -381,6 +413,29 @@ impl BudgetGate {
     pub(crate) fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
         self.resource_verdict(&self.index.provider_key_tags, tags, &[])
             .into_result()
+    }
+
+    pub(crate) fn checks_provider_key_tags(&self) -> bool {
+        !self.index.provider_key_tags.is_empty()
+    }
+
+    pub(crate) fn check_attempt_tags(
+        &self,
+        entry_tags: Option<&Tags>,
+        group_tags: Option<&Tags>,
+        target_tags: Option<&Tags>,
+        provider_key_tags: Option<&Tags>,
+    ) -> Result<(), ProxyError> {
+        if let Some(group) = group_tags {
+            self.check_entry_model(group, &[entry_tags])?;
+        }
+        if let Some(target) = target_tags {
+            self.check_entry_model(target, &[entry_tags, group_tags])?;
+        }
+        if let Some(provider_key) = provider_key_tags {
+            self.check_provider_key_tags(provider_key)?;
+        }
+        Ok(())
     }
 
     fn resource_verdict(

@@ -790,7 +790,7 @@ pub(crate) async fn enforce_single_attempt(
         budget.check_entry_model(&model.tags, &[])?;
     }
     if let Some(key) = provider_key {
-        budget.check_provider_key_tags(&key.value.tags)?;
+        crate::budget::check_current_credential_tags(state, &key.value.tags)?;
     }
     let reserved = reserve_request(
         state,
@@ -1180,6 +1180,24 @@ impl<'a> TargetGate<'a> {
                 .policy_index
                 .for_table(&snapshot.rate_limit_policies)
                 .has_resource_policy();
+        let budget = crate::budget::current_resource_gate(state);
+        let key = (has_resource_policy
+            || budget
+                .as_ref()
+                .is_some_and(crate::budget::BudgetGate::checks_provider_key_tags))
+        .then(|| {
+            crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface)
+        })
+        .flatten();
+        if let Some(budget) = budget {
+            let group_tags = self.parent.and_then(|p| p.group).and_then(|g| g.tags);
+            budget.check_attempt_tags(
+                self.parent.and_then(|p| p.tags),
+                group_tags,
+                self.parent.map(|_| &target.tags),
+                key.as_deref().map(|key| &key.value.tags),
+            )?;
+        }
         if direct && !has_resource_policy {
             self.admitted = true;
             return Ok(None);
@@ -1190,11 +1208,6 @@ impl<'a> TargetGate<'a> {
             target_name
         };
         let mrl = ModelRateLimit::from_model(name, target_entry_id, target);
-        let key = has_resource_policy
-            .then(|| {
-                crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface)
-            })
-            .flatten();
         let input = with_provider_key(
             condition_input(auth, Some(&mrl), self.parent),
             key.as_deref(),

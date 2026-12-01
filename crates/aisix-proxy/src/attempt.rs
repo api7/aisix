@@ -170,6 +170,37 @@ impl RoutingTelemetry {
         self.attempts.push(rec);
     }
 
+    pub fn record_admission_refusal(
+        &mut self,
+        state: &crate::state::ProxyState,
+        (index, kind): (u32, &'static str),
+        target: AttemptTarget<'_>,
+        provider_key_id: &str,
+        error: &ProxyError,
+    ) {
+        let (error_class, error_message) = attempt_error_from_proxy(error);
+        let provider_key_id = match error {
+            ProxyError::BudgetExceeded(_) | ProxyError::BudgetUnverified => String::new(),
+            _ => provider_key_id.to_owned(),
+        };
+        self.record(
+            state,
+            AttemptRecord {
+                index,
+                kind,
+                target_model: target.target_model.to_owned(),
+                target_model_id: target.model_id.to_owned(),
+                provider_key_id,
+                status: error.status().as_u16(),
+                success: false,
+                error_class,
+                error_message,
+                latency_ms: 0,
+                dispatched: false,
+            },
+        );
+    }
+
     /// The `aisix_deployment_*` half of [`Self::record`], for the surfaces
     /// that call one direct model outside a routing loop and so keep no
     /// attempt list (`/v1/realtime`, the jobs routes, the video follow-up

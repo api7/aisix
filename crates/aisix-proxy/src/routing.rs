@@ -662,12 +662,10 @@ where
         } else {
             String::new()
         };
-        let begin = |telemetry: &mut crate::attempt::RoutingTelemetry| {
-            telemetry.begin_attempt(AttemptTarget {
-                display_name: &target.model.display_name,
-                target_model: &target_model,
-                model_id: &target.id,
-            })
+        let attempt_target = AttemptTarget {
+            display_name: &target.model.display_name,
+            target_model: &target_model,
+            model_id: &target.id,
         };
         let budget = effective_retries(
             &target.model,
@@ -685,7 +683,7 @@ where
                 });
                 tokio::time::sleep(retry_backoff(attempt_idx as u32, hint)).await;
             }
-            let (index, kind) = begin(telemetry);
+            let (index, kind) = telemetry.begin_attempt(attempt_target);
             let mut member_reservation = match target_gate
                 .reserve_attempt(
                     state,
@@ -701,24 +699,12 @@ where
             {
                 Ok(r) => r,
                 Err(e) => {
-                    // A target over its own limits is an attempt that never
-                    // reached an upstream — recorded, as chat records it, so
-                    // the failover it forced is visible.
-                    telemetry.record(
+                    telemetry.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index,
-                            kind,
-                            target_model: target_model.clone(),
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (index, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;

@@ -624,23 +624,12 @@ async fn dispatch(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    // An attempt that never reached an upstream, recorded so
-                    // the failover it forced is visible.
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        crate::attempt::AttemptRecord {
-                            index,
-                            kind,
-                            target_model: target_model.clone(),
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (index, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;
