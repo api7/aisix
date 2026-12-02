@@ -1906,7 +1906,8 @@
         },
         "enforcement_mode": {
           "const": "block",
-          "default": "block"
+          "default": "block",
+          "description": "Headroom applies compression in enforcing mode."
         },
         "fail_open": {
           "default": false,
@@ -1919,7 +1920,8 @@
         },
         "input_messages": {
           "const": "all",
-          "default": "all"
+          "default": "all",
+          "description": "Apply compression to all eligible input history."
         },
         "kind": {
           "description": "Input context compression through a customer-operated Headroom service.",

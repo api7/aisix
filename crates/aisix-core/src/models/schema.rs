@@ -2100,11 +2100,19 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                     }));
                     props.insert(
                         "enforcement_mode".to_owned(),
-                        json!({"const": "block", "default": "block"}),
+                        json!({
+                            "const": "block",
+                            "default": "block",
+                            "description": "Headroom applies compression in enforcing mode."
+                        }),
                     );
                     props.insert(
                         "input_messages".to_owned(),
-                        json!({"const": "all", "default": "all"}),
+                        json!({
+                            "const": "all",
+                            "default": "all",
+                            "description": "Apply compression to all eligible input history."
+                        }),
                     );
                 }
             }
