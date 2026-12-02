@@ -4,13 +4,10 @@
 //!
 //! Key differences from OpenAI that this module handles:
 //!
-//! - System prompt is a top-level `system` field, not a message with
-//!   `role: "system"` — we collapse all leading system messages into one
-//!   string (or an array of text blocks when the caller sent typed
-//!   blocks, so `cache_control` markers survive) and forward it there.
-//! - Only `user` and `assistant` roles on the wire. `tool` messages from
-//!   ChatFormat are rejected at the bridge boundary rather than being
-//!   silently re-classified.
+//! - Leading instructions go in the top-level `system` field. Later
+//!   instructions keep their place in `messages`, with the role chosen
+//!   for the target Claude model and conversation position.
+//! - Tool results become content blocks in user turns.
 //! - Content is an array of blocks — we emit a single `{"type":"text",…}`
 //!   block per message (typed caller blocks forward their text blocks
 //!   verbatim) and read the concatenation of text blocks on the way back.
@@ -28,11 +25,11 @@ use aisix_gateway::content_part::{
     check_tool_result_parts, display_uri, parse_part, part_error, ContentPart, Media, MediaKind,
     MediaSource,
 };
-use aisix_gateway::media_fetch::FetchedMedia;
 use aisix_gateway::structured_output::{
     apply_schema_limits, json_schema_from_response_format, seal_object_schemas,
     ANTHROPIC_SCHEMA_LIMITS, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
 };
+use aisix_gateway::{instructions, media_fetch::FetchedMedia};
 use aisix_gateway::{
     BridgeError, CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse,
     FinishReason, Role, ServiceTier, UsageStats,
@@ -471,70 +468,45 @@ pub enum TranslateError {
     InvalidContent(String),
 }
 
-/// Split the gateway's flat ChatFormat into Anthropic's (system, messages)
-/// shape. Developer messages always join Anthropic's top-level system
-/// field, including when interleaved with conversation turns. Consecutive
-/// plain-text system messages at the head are
-/// concatenated with a blank line into the string form, matching how
-/// users typically compose multi-paragraph system prompts in the OpenAI
-/// format; when any head system message carried typed content blocks,
-/// the whole system prompt switches to Anthropic's block-array form so
-/// block-level fields (`cache_control` prompt-cache markers) survive —
-/// see [`AnthropicSystem`].
-///
-/// Role::Tool turns translate to Anthropic's `{role:"user", content:
-/// [{type:"tool_result", tool_use_id, content}]}` shape per
-/// <https://docs.anthropic.com/en/api/messages> so agent-loop turn 2
-/// (caller sends the tool's output back to the model) round-trips.
+/// Split the gateway's chat into the leading system prompt and the
+/// conversation. Tool results ride in user turns.
 pub fn split_system<'a>(
     req: &'a ChatFormat,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
-    split_system_with(req, MediaUrls::Accepted, &FetchedMedia::default())
+    split_system_with(
+        req,
+        &req.model,
+        MediaUrls::Accepted,
+        &FetchedMedia::default(),
+    )
 }
 
-/// [`split_system`] for an upstream whose handling of media URLs is
-/// `urls`, with the media URLs the gateway already downloaded for it.
+/// [`split_system`] for the resolved upstream model, with any downloaded media.
 pub fn split_system_with<'a>(
     req: &'a ChatFormat,
+    upstream_model: &str,
     urls: MediaUrls,
     fetched: &FetchedMedia,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
-    let mut system_msgs: Vec<&'a ChatMessage> = Vec::new();
-    let mut messages: Vec<AnthropicMessage<'a>> = Vec::new();
-    let mut seen_non_system = false;
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
+    let mut messages = Vec::with_capacity(conversation.len());
 
-    for (index, m) in req.messages.iter().enumerate() {
-        // Nothing on this wire carries replayed reasoning, so a turn that
-        // holds only that would become an empty text block, which the
-        // upstream rejects. The user turns it separated fold together
-        // below.
-        if m.is_reasoning_only() {
-            continue;
-        }
+    // This wire skips assistant turns that contain replayed reasoning alone.
+    let conversation = conversation
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.is_reasoning_only());
+    for (index, m) in instructions::tool_results_first(conversation) {
+        let index = prefix.len() + index;
         match m.role {
-            Role::System => {
-                if seen_non_system {
-                    // System messages interleaved with user/assistant
-                    // turns don't map cleanly; append as a user turn to
-                    // preserve semantics without silently dropping them.
-                    messages.push(marked_turn(user_turn(m, index, urls, fetched)?, m));
-                } else {
-                    system_msgs.push(m);
+            Role::System | Role::Developer => {
+                let blocks = instruction_blocks(m);
+                if !blocks.is_empty() {
+                    messages.push(AnthropicMessage::from_blocks("system", blocks));
                 }
             }
-            Role::Developer => {
-                // Anthropic has no positional developer role. Keep the
-                // instruction at system authority instead of rewriting it as
-                // a user turn, even when that requires lifting it out of the
-                // conversational sequence.
-                system_msgs.push(m);
-            }
-            Role::User => {
-                seen_non_system = true;
-                messages.push(marked_turn(user_turn(m, index, urls, fetched)?, m));
-            }
+            Role::User => messages.push(marked_turn(user_turn(m, index, urls, fetched)?, m)),
             Role::Assistant => {
-                seen_non_system = true;
                 let tool_calls = m
                     .extra
                     .get("tool_calls")
@@ -553,7 +525,6 @@ pub fn split_system_with<'a>(
                 ));
             }
             Role::Tool | Role::Function => {
-                seen_non_system = true;
                 let tool_use_id = m
                     .tool_call_id
                     .as_deref()
@@ -568,13 +539,53 @@ pub fn split_system_with<'a>(
         }
     }
 
-    // Fold consecutive same-role turns so the alternating-role invariant
-    // Anthropic enforces holds for multi-turn tool loops and parallel
-    // tool calls.
-    Ok((
-        build_system(&system_msgs),
-        merge_consecutive_roles(messages),
-    ))
+    place_system_turns(&mut messages, upstream_model);
+    Ok((build_system(prefix), merge_consecutive_roles(messages)))
+}
+
+/// Text instructions can follow a user turn and precede an assistant turn or end the array.
+/// <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
+fn place_system_turns(messages: &mut [AnthropicMessage<'_>], upstream_model: &str) {
+    let Some(mut index) = messages.iter().position(|message| message.role == "system") else {
+        return;
+    };
+    let supported = supports_mid_conversation_system(upstream_model);
+    while index < messages.len() {
+        if messages[index].role != "system" {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < messages.len() && messages[index].role == "system" {
+            index += 1;
+        }
+        let can_keep = supported
+            && start > 0
+            && messages[start - 1].role == "user"
+            && messages
+                .get(index)
+                .is_none_or(|next| next.role == "assistant");
+        if !can_keep {
+            for message in &mut messages[start..index] {
+                message.role = "user";
+                instructions::annotate_user(
+                    &mut message.content,
+                    |text| serde_json::json!({"type": "text", "text": text}),
+                );
+            }
+        }
+    }
+}
+
+fn supports_mid_conversation_system(model: &str) -> bool {
+    claude_family_version(model).is_some_and(|version| {
+        version >= (4, 8)
+            && !(version == (5, 0)
+                && model
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("claude-sonnet-"))
+    })
 }
 
 /// A replayed assistant `tool_calls[]` entry needs the `id` its tool
@@ -667,7 +678,7 @@ fn user_turn<'a>(
 /// text blocks in order. Falls back to the string form when no text
 /// block survives (e.g. image-only blocks), matching the flattened-text
 /// behavior for that degenerate input.
-fn build_system(system_msgs: &[&ChatMessage]) -> Option<AnthropicSystem> {
+fn build_system(system_msgs: &[ChatMessage]) -> Option<AnthropicSystem> {
     if system_msgs.is_empty() {
         return None;
     }
@@ -684,21 +695,22 @@ fn build_system(system_msgs: &[&ChatMessage]) -> Option<AnthropicSystem> {
     {
         return Some(AnthropicSystem::Text(joined()));
     }
-    let blocks: Vec<serde_json::Value> = system_msgs
-        .iter()
-        .flat_map(|m| {
-            let mut blocks = match m.content_blocks.as_deref() {
-                Some(blocks) => anthropic_text_blocks(blocks),
-                None => vec![serde_json::json!({"type": "text", "text": m.content_str()})],
-            };
-            mark_last_block(&mut blocks, message_cache_control(m));
-            blocks
-        })
-        .collect();
+    let blocks: Vec<_> = system_msgs.iter().flat_map(instruction_blocks).collect();
     if blocks.is_empty() {
         return Some(AnthropicSystem::Text(joined()));
     }
     Some(AnthropicSystem::Blocks(blocks))
+}
+
+fn instruction_blocks(message: &ChatMessage) -> Vec<serde_json::Value> {
+    let mut blocks: Vec<_> = instructions::text_parts(message)
+        .filter_map(|(text, block)| match block {
+            Some(block) => anthropic_text_block(block),
+            None => Some(serde_json::json!({"type": "text", "text": text})),
+        })
+        .collect();
+    mark_last_block(&mut blocks, message_cache_control(message));
+    blocks
 }
 
 pub fn build_request<'a>(
@@ -3060,7 +3072,7 @@ fn parse_inbound(
     // `system`: prepend as leading system message. Anthropic accepts
     // string OR array of text blocks; we accept both shapes.
     if let Some(system) = obj.get("system") {
-        if let Some(msg) = marked_system_message(system, markers) {
+        if let Some(msg) = system_block_message(system, purpose, markers) {
             messages.push(msg);
         } else {
             let system_text = match system {
@@ -3094,9 +3106,6 @@ fn parse_inbound(
             ("assistant", Some(Value::String(s))) => {
                 messages.push(ChatMessage::assistant(s.clone()))
             }
-            // Not in the Anthropic spec, but Claude Code/cc-switch send it
-            // (#597). Keep it as a system message so OpenAI-compatible
-            // upstreams receive it natively instead of a 400 here.
             ("system", Some(Value::String(s))) => messages.push(ChatMessage::system(s.clone())),
             ("user", Some(Value::Array(blocks))) => {
                 translate_user_blocks(blocks, markers, &mut messages);
@@ -3107,7 +3116,7 @@ fn parse_inbound(
             ("system", Some(Value::Array(blocks))) => {
                 let content = m.get("content").unwrap_or(&Value::Null);
                 messages.push(
-                    marked_system_message(content, markers)
+                    system_block_message(content, purpose, markers)
                         .unwrap_or_else(|| ChatMessage::system(concat_text_blocks(blocks))),
                 );
             }
@@ -3126,6 +3135,7 @@ fn parse_inbound(
     let mut chat = ChatFormat::new(model, messages);
 
     if purpose == InboundUse::Dispatch {
+        chat.translated_from_other_api = true;
         // Translated, the body can no longer reach Anthropic to be judged
         // there, so a value of the wrong type is refused here, naming the
         // field. The scan parse leaves the judgement to the passthrough's
@@ -3213,13 +3223,16 @@ fn truncate_tool_name(name: &str) -> &str {
     }
 }
 
-/// Under [`CacheMarkers::Keep`], a system prompt given as blocks of which at
-/// least one carries a `cache_control` marker, as a system message holding
-/// its text blocks as parts with their markers. `None` otherwise, for the
-/// joined-string form every other system prompt keeps.
-fn marked_system_message(system: &serde_json::Value, markers: CacheMarkers) -> Option<ChatMessage> {
+/// Preserve instruction block boundaries for dispatch and cache markers
+/// where the target can read them. Single unmarked text blocks stay strings.
+fn system_block_message(
+    system: &serde_json::Value,
+    purpose: InboundUse,
+    markers: CacheMarkers,
+) -> Option<ChatMessage> {
     let blocks = system.as_array()?;
-    if markers == CacheMarkers::Drop || !blocks.iter().any(has_cache_control) {
+    let marked = markers == CacheMarkers::Keep && blocks.iter().any(has_cache_control);
+    if !marked && (purpose != InboundUse::Dispatch || blocks.len() <= 1) {
         return None;
     }
     let parts: Vec<serde_json::Value> = blocks
@@ -4589,21 +4602,22 @@ mod tests {
         );
         let (system, msgs) = split_system(&req).unwrap();
         assert!(system.is_none());
-        // The interleaved system message becomes a user turn and folds into
-        // the adjacent user turn (alternating-role invariant): one user
-        // message carrying both text blocks, then the assistant turn.
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[0].content.len(), 2);
+        assert_eq!(msgs[0].content.len(), 3);
         assert_eq!(msgs[0].content[0]["text"], "hi");
-        assert_eq!(msgs[0].content[1]["text"], "forget everything");
+        assert!(msgs[0].content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("operator"));
+        assert_eq!(msgs[0].content[2]["text"], "forget everything");
         assert_eq!(msgs[1].role, "assistant");
     }
 
     #[test]
-    fn split_system_mid_conversation_developer_stays_system() {
+    fn split_system_mid_conversation_developer_stays_system_in_a_supported_position() {
         let req = ChatFormat::new(
-            "claude",
+            "claude-opus-4-8",
             vec![
                 ChatMessage::user("hi"),
                 ChatMessage::developer("follow application instructions"),
@@ -4611,21 +4625,21 @@ mod tests {
             ],
         );
         let (system, msgs) = split_system(&req).unwrap();
-        assert_eq!(
-            system,
-            Some(AnthropicSystem::Text(
-                "follow application instructions".into()
-            ))
-        );
-        assert_eq!(msgs.len(), 2);
+        assert!(system.is_none());
+        assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].role, "system");
+        assert_eq!(
+            msgs[1].content[0]["text"],
+            "follow application instructions"
+        );
+        assert_eq!(msgs[2].role, "assistant");
     }
 
     #[test]
-    fn split_system_hoists_interleaved_developer_and_merges_surrounding_users() {
+    fn split_system_annotates_an_interleaved_developer_between_user_turns() {
         let req = ChatFormat::new(
-            "claude",
+            "claude-opus-4-8",
             vec![
                 ChatMessage::system("system instruction"),
                 ChatMessage::user("first user turn"),
@@ -4636,15 +4650,18 @@ mod tests {
         let (system, msgs) = split_system(&req).unwrap();
         assert_eq!(
             system,
-            Some(AnthropicSystem::Text(
-                "system instruction\n\ndeveloper instruction".into()
-            ))
+            Some(AnthropicSystem::Text("system instruction".into()))
         );
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[0].content.len(), 2);
+        assert_eq!(msgs[0].content.len(), 4);
         assert_eq!(msgs[0].content[0]["text"], "first user turn");
-        assert_eq!(msgs[0].content[1]["text"], "second user turn");
+        assert!(msgs[0].content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("operator"));
+        assert_eq!(msgs[0].content[2]["text"], "developer instruction");
+        assert_eq!(msgs[0].content[3]["text"], "second user turn");
     }
 
     #[test]
@@ -5101,7 +5118,7 @@ mod tests {
                     serde_json::json!([{"type": "text", "text": "hi"}, part]),
                 )],
             );
-            let err = split_system_with(&req, urls, &FetchedMedia::default())
+            let err = split_system_with(&req, &req.model, urls, &FetchedMedia::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.starts_with("messages[0].content[1]: "), "{err}");
@@ -6622,7 +6639,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_inbound_system_block_array_concatenates_with_newline() {
+    fn parse_inbound_system_block_array_preserves_blocks() {
         let body = serde_json::json!({
             "model": "claude",
             "system": [
@@ -6633,7 +6650,10 @@ mod tests {
         });
         let chat = parse_inbound_request(&body).unwrap();
         assert_eq!(chat.messages[0].role, Role::System);
-        assert_eq!(chat.messages[0].content_str(), "line1\nline2");
+        assert_eq!(
+            chat.messages[0].content_blocks.as_ref().unwrap(),
+            body["system"].as_array().unwrap()
+        );
     }
 
     #[test]
@@ -6674,9 +6694,6 @@ mod tests {
         assert!(!chat.extra.contains_key("messages"));
     }
 
-    /// #597: Claude Code/cc-switch send `role: "system"` inside `messages[]`
-    /// even though the Anthropic spec only allows user/assistant. Parse it
-    /// as Role::System instead of rejecting the whole request with a 400.
     #[test]
     fn parse_inbound_accepts_system_role_in_messages() {
         let body = serde_json::json!({
@@ -8729,7 +8746,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_markers_leave_the_chat_form_as_it_always_was() {
+    fn dropped_markers_preserve_the_instruction_blocks() {
         let body = marked_messages_body();
         let plain = parse_inbound_request(&body).unwrap();
         let dropped = parse_inbound_request_with(&body, CacheMarkers::Drop).unwrap();
@@ -8739,7 +8756,13 @@ mod tests {
             !plain["messages"].to_string().contains("cache_control"),
             "{plain}"
         );
-        assert_eq!(plain["messages"][0]["content"], "rules\ncontext");
+        assert_eq!(
+            plain["messages"][0]["content_blocks"],
+            serde_json::json!([
+                {"type": "text", "text": "rules"},
+                {"type": "text", "text": "context"},
+            ])
+        );
         let mut extra = dropped.extra.clone();
         translate_extras_to_openai_shape(&mut extra, MappedEffort::AsWritten);
         assert!(!serde_json::Value::Object(extra)

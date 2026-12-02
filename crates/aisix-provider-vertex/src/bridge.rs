@@ -25,6 +25,7 @@
 //! `https://aiplatform.<region>.rep.googleapis.com` for a multi-region
 //! location such as `us` or `eu`)
 
+use aisix_gateway::instructions;
 use aisix_gateway::{
     chat::ChatChoice,
     gemini::{finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata},
@@ -83,7 +84,8 @@ use aisix_provider_anthropic::wire::{
 // chat-completions shim, so reuse the OpenAI request serializer +
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
-    build_request as build_openai_request, messages_from as openai_messages_from,
+    build_request as build_openai_request,
+    messages_with_instruction_fallback as openai_messages_with_instruction_fallback,
     response_into_chat_response as openai_response_into_chat_response,
     stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks, DeveloperRoleMode,
     OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
@@ -1166,7 +1168,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, upstream_id, urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, false)?;
@@ -1287,7 +1289,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, upstream_id, urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, true)?;
@@ -1446,7 +1448,8 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
+            let messages =
+                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
             let typed = build_openai_request(&req, upstream_id, &messages, false);
             let mut body = serde_json::to_value(&typed).map_err(|e| {
                 BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
@@ -1515,7 +1518,8 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
+            let messages =
+                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
             let typed = build_openai_request(&req, upstream_id, &messages, true);
             let mut body = serde_json::to_value(&typed).map_err(|e| {
                 BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
@@ -1679,7 +1683,8 @@ impl VertexBridge {
         // (Llama/MaaS) rail uses. The model is KEPT in the body (Mistral /
         // AI21 on Vertex expect it in both the URL and the body).
         let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
+            let messages =
+                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
             let typed = build_openai_request(&req, upstream_id, &messages, false);
             let mut body = serde_json::to_value(&typed)
                 .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
@@ -1763,7 +1768,8 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
+            let messages =
+                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
             let typed = build_openai_request(&req, upstream_id, &messages, true);
             let mut body = serde_json::to_value(&typed)
                 .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
@@ -2796,9 +2802,8 @@ fn build_gemini_request(
 /// `generateContent` body.
 ///
 /// Translation rules:
-/// - System and developer messages → top-level `systemInstruction`
-///   (concatenated with `\n\n` if multiple). They do NOT appear in
-///   `contents`.
+/// - Leading system and developer messages → top-level `systemInstruction`.
+///   Later instructions become annotated user turns.
 /// - User messages → `{"role":"user","parts":[{"text":...}]}`
 /// - Assistant messages → `{"role":"model","parts":[{"text":...}]}`
 ///   (Gemini uses `"model"` not `"assistant"`)
@@ -2831,29 +2836,54 @@ fn build_gemini_request_with(
     upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    let mut system_parts: Vec<String> = Vec::new();
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut contents: Vec<GeminiContent> = Vec::new();
     let mut tool_responses: Vec<GeminiPart> = Vec::new();
+    let mut previous_role: Option<Role> = None;
     let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
-    for (index, m) in req.messages.iter().enumerate() {
+    let conversation = conversation.iter().enumerate().filter(|(_, m)| {
+        // Replayed reasoning alone has no wire slot, but generated images do.
+        !m.is_reasoning_only()
+            || m.extra.get("images").is_some_and(|images| {
+                !images.is_null() && !images.as_array().is_some_and(Vec::is_empty)
+            })
+    });
+    for (index, m) in instructions::tool_results_first(conversation) {
+        let index = prefix.len() + index;
         let replayed_images = gemini_replayed_image_parts(m, index)?;
-        // `generateContent` has no slot for replayed reasoning; a turn that
-        // holds only that would become an empty `model` turn.
-        if m.is_reasoning_only() && replayed_images.is_empty() {
-            continue;
-        }
-        if matches!(m.role, Role::User | Role::Assistant) && !tool_responses.is_empty() {
+        if !matches!(m.role, Role::Tool | Role::Function) && !tool_responses.is_empty() {
             contents.push(GeminiContent {
                 role: "user",
                 parts: std::mem::take(&mut tool_responses),
             });
         }
         match m.role {
-            Role::System | Role::Developer => system_parts.push(m.content_str().to_string()),
-            Role::User => contents.push(GeminiContent {
-                role: "user",
-                parts: gemini_user_parts(m, index, fetched)?,
-            }),
+            Role::User | Role::System | Role::Developer => {
+                let is_instruction = m.role.is_instruction();
+                let parts = if is_instruction {
+                    let mut parts: Vec<_> = instructions::text_parts(m)
+                        .map(|(text, _)| GeminiPart::text(text))
+                        .collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    instructions::annotate_user(&mut parts, GeminiPart::text);
+                    parts
+                } else {
+                    gemini_user_parts(m, index, fetched)?
+                };
+                // Keep any preceding functionResponse group as its own content.
+                let extend_user = previous_role.is_some_and(Role::is_instruction)
+                    || (is_instruction && previous_role == Some(Role::User));
+                if let Some(previous) = contents.last_mut().filter(|_| extend_user) {
+                    previous.parts.extend(parts);
+                } else {
+                    contents.push(GeminiContent {
+                        role: "user",
+                        parts,
+                    });
+                }
+            }
             Role::Tool | Role::Function => {
                 check_tool_result_parts(m, index).map_err(BridgeError::InvalidRequest)?;
                 tool_responses.push(GeminiPart::Raw(function_response_part(
@@ -2901,6 +2931,7 @@ fn build_gemini_request_with(
                 });
             }
         }
+        previous_role = Some(m.role);
     }
     if !tool_responses.is_empty() {
         contents.push(GeminiContent {
@@ -2918,14 +2949,24 @@ fn build_gemini_request_with(
             parts: vec![GeminiPart::text(" ")],
         });
     }
-    let system_instruction = if system_parts.is_empty() {
-        None
-    } else {
-        Some(GeminiContent {
-            role: "user", // Gemini ignores `role` inside systemInstruction; "user" is the convention.
-            parts: vec![GeminiPart::text(system_parts.join("\n\n"))],
-        })
-    };
+    let system_instruction = (!prefix.is_empty()).then(|| GeminiContent {
+        role: "user",
+        parts: if prefix.iter().all(|m| m.content_blocks.is_none()) {
+            vec![GeminiPart::text(
+                prefix
+                    .iter()
+                    .map(ChatMessage::content_str)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )]
+        } else {
+            prefix
+                .iter()
+                .flat_map(instructions::text_parts)
+                .map(|(text, _)| GeminiPart::text(text))
+                .collect()
+        },
+    });
     let tools = match req.extra.get("tools") {
         Some(tools) => gemini_tools(tools, upstream_model)?,
         None => None,

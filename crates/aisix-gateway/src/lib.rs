@@ -37,6 +37,7 @@ pub mod dns_cache;
 pub mod gemini;
 pub mod headroom;
 pub mod hub;
+pub mod instructions;
 pub mod media_fetch;
 pub mod response_tap;
 pub mod sse;

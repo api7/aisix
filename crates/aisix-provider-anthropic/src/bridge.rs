@@ -384,8 +384,9 @@ impl Bridge for AnthropicBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body = {
-            let (system, messages) = split_system_with(&req, MediaUrls::Accepted, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let (system, messages) =
+                split_system_with(&req, upstream, MediaUrls::Accepted, &fetched)
+                    .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
             let mut body = build_request(&req, upstream, system, messages, false)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
             outbound_bytes(&body)?
@@ -485,8 +486,9 @@ impl Bridge for AnthropicBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body = {
-            let (system, messages) = split_system_with(&req, MediaUrls::Accepted, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let (system, messages) =
+                split_system_with(&req, upstream, MediaUrls::Accepted, &fetched)
+                    .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
             let mut body = build_request(&req, upstream, system, messages, true)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
             outbound_bytes(&body)?
