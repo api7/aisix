@@ -19,6 +19,7 @@
 //! point at a private deployment / VPC endpoint.
 
 use aisix_gateway::aws_auth::{AssumeRole, AwsAuth, AwsAuthMode, AwsAuthSpec};
+use aisix_gateway::instructions;
 use aisix_gateway::structured_output::{
     response_into_fake_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
 };
@@ -1587,7 +1588,7 @@ impl BedrockBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_bytes = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(anthropic_model), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req = build_request(&req, anthropic_model, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -2108,24 +2109,43 @@ fn build_converse_inputs(
 ) -> Result<(Vec<SystemContentBlock>, Vec<BedrockMessage>), BridgeError> {
     let claude = publisher == Some(BedrockPublisher::Anthropic);
     let cache = CachePoints::for_publisher(publisher);
-    let mut systems: Vec<SystemContentBlock> = Vec::new();
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
+    let mut systems = Vec::new();
+    for msg in prefix {
+        let before = systems.len();
+        if marked_text_parts(msg, cache).is_some() {
+            for (text, point) in converse_instruction_parts(msg, cache) {
+                systems.push(SystemContentBlock::Text(text.to_string()));
+                if let Some(point) = point {
+                    systems.push(SystemContentBlock::CachePoint(point));
+                }
+            }
+        } else {
+            let text = msg.content_str();
+            if !text.trim().is_empty() {
+                systems.push(SystemContentBlock::Text(text.into_owned()));
+            }
+        }
+        if let Some(point) = cache.point(message_cache_control(msg)) {
+            if systems.len() > before && matches!(systems.last(), Some(SystemContentBlock::Text(_)))
+            {
+                systems.push(SystemContentBlock::CachePoint(point));
+            }
+        }
+    }
     let mut messages: Vec<BedrockMessage> = Vec::new();
-    // #560: buffer for coalescing consecutive `role:"tool"` results
-    // (parallel tool calls) into ONE Converse user message — Converse
-    // rejects two consecutive user messages.
+    // Parallel tool calls return in one Converse user message.
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
 
-    for (index, msg) in req.messages.iter().enumerate() {
-        // Converse has no slot for replayed reasoning, and a turn that
-        // holds only that would become a blank text block, which Converse
-        // rejects. Skipped before the flush below, so tool results on
-        // either side of it still coalesce as if it were not there.
-        if msg.is_reasoning_only() {
-            continue;
-        }
-        // Flush buffered tool results as one user message before any
-        // non-tool message opens.
-        if !matches!(msg.role, Role::Tool) && !pending_tool_results.is_empty() {
+    // Converse has no slot for replayed reasoning, so skip reasoning-only
+    // turns before grouping adjacent tool results.
+    let conversation = conversation
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| !msg.is_reasoning_only());
+    for (index, msg) in instructions::tool_results_first(conversation) {
+        let index = prefix.len() + index;
+        if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
             messages.push(build_message(
                 ConversationRole::User,
                 std::mem::take(&mut pending_tool_results),
@@ -2133,33 +2153,19 @@ fn build_converse_inputs(
         }
         match msg.role {
             Role::System | Role::Developer => {
-                let before = systems.len();
-                match marked_text_parts(msg, cache) {
-                    Some(parts) => {
-                        for part in parts {
-                            if let Some(text) = part_text(part) {
-                                systems.push(SystemContentBlock::Text(text.to_string()));
-                            }
-                            if let Some(point) = cache.point(part.get("cache_control")) {
-                                if matches!(systems.last(), Some(SystemContentBlock::Text(_))) {
-                                    systems.push(SystemContentBlock::CachePoint(point));
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let content = msg.content_str();
-                        if !content.is_empty() {
-                            systems.push(SystemContentBlock::Text(content.to_string()));
-                        }
+                let mut blocks = Vec::new();
+                for (text, point) in converse_instruction_parts(msg, cache) {
+                    blocks.push(ContentBlock::Text(text.to_string()));
+                    if let Some(point) = point {
+                        blocks.push(ContentBlock::CachePoint(point));
                     }
                 }
-                if let Some(point) = cache.point(message_cache_control(msg)) {
-                    if systems.len() > before
-                        && matches!(systems.last(), Some(SystemContentBlock::Text(_)))
-                    {
-                        systems.push(SystemContentBlock::CachePoint(point));
-                    }
+                instructions::annotate_user(&mut blocks, |text| {
+                    ContentBlock::Text(text.to_string())
+                });
+                if !blocks.is_empty() {
+                    mark_end_of_turn(&mut blocks, cache, msg);
+                    messages.push(build_message(ConversationRole::User, blocks)?);
                 }
             }
             Role::User => {
@@ -2215,6 +2221,15 @@ fn build_converse_inputs(
         inject_cache_points(&mut systems, &mut messages, cache, ttl)?;
     }
     Ok((systems, messages))
+}
+
+fn converse_instruction_parts(
+    message: &ChatMessage,
+    cache: CachePoints,
+) -> impl Iterator<Item = (&str, Option<CachePointBlock>)> {
+    instructions::text_parts(message)
+        .filter(|(text, _)| !text.trim().is_empty())
+        .map(move |(text, part)| (text, cache.point(part.and_then(|p| p.get("cache_control")))))
 }
 
 /// Which Converse prompt-cache checkpoints a publisher's models take

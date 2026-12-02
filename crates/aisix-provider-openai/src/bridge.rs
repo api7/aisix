@@ -21,7 +21,7 @@
 
 use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
 use aisix_gateway::structured_output::close_object_schemas;
-use aisix_gateway::url_cache::cached_endpoint_url;
+use aisix_gateway::url_cache::{cached_endpoint_url, EndpointUrl};
 use aisix_gateway::{
     apply_request_headers, Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream,
     ChatFormat, ChatResponse, EmbeddingRequest, EmbeddingResponse, SseDecoder, SseEvent,
@@ -46,8 +46,8 @@ use crate::overrides::{
 use crate::reasoning::{is_reasoning_model, ReasoningFamily};
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
-    response_into_chat_response, stream_chunk_into_chat_chunks, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    messages_with_instruction_fallback, response_into_chat_response, stream_chunk_into_chat_chunks,
+    DeveloperRoleMode, OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 /// Whether this dispatch moves a reasoning model's `max_tokens` to
@@ -196,6 +196,20 @@ impl OpenAiBridge {
             ));
         }
         Ok(normalize_api_base(&raw))
+    }
+}
+
+fn chat_messages<'a>(
+    req: &'a ChatFormat,
+    ctx: &BridgeContext,
+    url: &EndpointUrl,
+) -> Vec<crate::wire::OpenAiMessage<'a>> {
+    if !req.translated_from_other_api {
+        messages_from(req, developer_role_mode(ctx))
+    } else if matches!(url, EndpointUrl::Parsed(url) if url.host_str() == Some("api.openai.com")) {
+        messages_from(req, DeveloperRoleMode::Preserve)
+    } else {
+        messages_with_instruction_fallback(req)
     }
 }
 
@@ -542,8 +556,17 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
+        let url = cached_endpoint_url(
+            &ctx.provider_key_id,
+            "openai/chat",
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &ctx.provider_key.provider,
+            ],
+            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
+        )?;
         let body = {
-            let messages = messages_from(&req, developer_role_mode(ctx));
+            let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
             let outbound = prepare_outbound_body(
                 &typed,
@@ -558,15 +581,6 @@ impl Bridge for OpenAiBridge {
         // The owned request is not needed past its wire bytes.
         drop(req);
         let headers = build_request_headers(key, &ctx.request_id, false, &ctx.header_ctx())?;
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
         let client = self.client_for(ctx);
         let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
@@ -798,8 +812,17 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
+        let url = cached_endpoint_url(
+            &ctx.provider_key_id,
+            "openai/chat",
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &ctx.provider_key.provider,
+            ],
+            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
+        )?;
         let body = {
-            let messages = messages_from(&req, developer_role_mode(ctx));
+            let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);
             let outbound = prepare_outbound_body(
                 &typed,
@@ -814,15 +837,6 @@ impl Bridge for OpenAiBridge {
         // The owned request is not needed past its wire bytes.
         drop(req);
         let headers = build_request_headers(key, &ctx.request_id, true, &ctx.header_ctx())?;
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
         let client = self.client_for(ctx);
         let outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
@@ -1761,6 +1775,48 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
             DeveloperRoleMode::Preserve,
             "an explicitly declared OpenAI key preserves the canonical role through a proxy"
         );
+    }
+
+    #[test]
+    fn converted_instructions_follow_the_actual_chat_endpoint() {
+        let mut req = ChatFormat::new(
+            "my-gpt4",
+            vec![
+                ChatMessage::system("stable prompt"),
+                ChatMessage::user("hello"),
+                ChatMessage::developer("reminder"),
+            ],
+        );
+        req.translated_from_other_api = true;
+        for (provider, url, reminder_role) in [
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions",
+                "developer",
+            ),
+            (
+                "openai",
+                "https://compatible.example/v1/chat/completions",
+                "user",
+            ),
+            (
+                "byo",
+                "https://api.openai.com/v1/chat/completions",
+                "developer",
+            ),
+        ] {
+            let pk: ProviderKey = serde_json::from_value(serde_json::json!({
+                "display_name": "chat-key",
+                "provider": provider,
+                "api_key": "sk-test",
+            }))
+            .unwrap();
+            let ctx = BridgeContext::new("rid", sample_model(), Arc::new(pk));
+            let url = EndpointUrl::Parsed(url.parse().unwrap());
+            let messages = chat_messages(&req, &ctx, &url);
+            let roles: Vec<_> = messages.iter().map(|m| m.role).collect();
+            assert_eq!(roles, ["system", "user", reminder_role]);
+        }
     }
 
     /// `OpenAiBridge::new()` is the `Adapter::Openai` family bridge.

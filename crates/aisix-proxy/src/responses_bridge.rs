@@ -67,6 +67,7 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
     }
 
     let mut chat = ChatFormat::new(model, messages);
+    chat.translated_from_other_api = true;
     chat.temperature = body.get("temperature").and_then(|v| v.as_f64());
     chat.top_p = body.get("top_p").and_then(|v| v.as_f64());
     // Responses calls the cap `max_output_tokens`; tolerate `max_tokens`
@@ -272,10 +273,15 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
         }
         // A `message` item (or an untyped `{role, content}` element).
         _ => {
-            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let role = match item.get("role").and_then(Value::as_str) {
+                Some("assistant") => Role::Assistant,
+                Some("system") => Role::System,
+                Some("developer") => Role::Developer,
+                _ => Role::User,
+            };
             let content = item
                 .get("content")
-                .map(responses_content_to_chat)
+                .map(|content| responses_content_to_chat(content, role.is_instruction()))
                 .unwrap_or_else(|| ChatContent {
                     text: String::new(),
                     blocks: None,
@@ -286,11 +292,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
             if content.is_empty() {
                 return;
             }
-            messages.push(content.into_message(match role {
-                "assistant" => Role::Assistant,
-                "system" | "developer" => Role::System,
-                _ => Role::User,
-            }));
+            messages.push(content.into_message(role));
         }
     }
 }
@@ -490,7 +492,7 @@ impl ChatContent {
 ///   * `input_audio` → `{type:"input_audio", input_audio:{data, format}}`
 ///
 /// Parts that carry none of the above are skipped.
-fn responses_content_to_chat(v: &Value) -> ChatContent {
+fn responses_content_to_chat(v: &Value, preserve_text_parts: bool) -> ChatContent {
     match v {
         Value::String(s) => ChatContent {
             text: s.clone(),
@@ -538,8 +540,8 @@ fn responses_content_to_chat(v: &Value) -> ChatContent {
             }
             ChatContent {
                 text,
-                // Text-only slots keep the bare-string shape.
-                blocks: has_non_text.then_some(blocks),
+                blocks: (has_non_text || (preserve_text_parts && blocks.len() > 1))
+                    .then_some(blocks),
             }
         }
         _ => ChatContent {
@@ -654,7 +656,7 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
         }
         _ => {}
     }
-    let mut content = responses_content_to_chat(output);
+    let mut content = responses_content_to_chat(output, false);
     content.blocks = None;
     content
 }
