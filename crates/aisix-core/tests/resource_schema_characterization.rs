@@ -633,6 +633,20 @@ fn headroom_endpoint_is_required_only_on_writes() {
 }
 
 #[test]
+fn projected_headroom_carrier_is_a_known_lenient_guardrail_property() {
+    let projected = json!({
+        "name": "headroom",
+        "kind": "pii",
+        "enabled": false,
+        "hook_point": "input",
+        "headroom": { "api_base": "http://headroom.internal", "ccr_retrieval": false }
+    });
+    validate_guardrail(&projected).expect_err("the compatibility row is only projected");
+    validate_guardrail_lenient(&projected).expect("the projected row must load");
+    assert!(aisix_core::models::unknown_field_paths("guardrail", &projected).is_empty());
+}
+
+#[test]
 fn guardrail_corpus() {
     check(
         "guardrail",
@@ -1154,6 +1168,7 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/10/properties/deny_threshold/default",
             "/oneOf/11/properties/script/default",
             "/oneOf/12/required",
+            "/oneOf/6/properties/headroom",
         ],
     ),
     (

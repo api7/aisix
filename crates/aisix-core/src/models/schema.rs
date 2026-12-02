@@ -297,12 +297,20 @@ static REPORT_SCHEMAS: Lazy<Vec<(&'static str, Value)>> = Lazy::new(|| {
         "rate_limit_policy",
     ]
     .into_iter()
-    .map(|resource| (resource, resource_root_schema(resource, true)))
+    .map(|resource| {
+        let schema = if resource == "guardrail" {
+            // The loader recognizes the read-only Headroom projection.
+            guardrail_root_schema(false)
+        } else {
+            resource_root_schema(resource, true)
+        };
+        (resource, schema)
+    })
     .collect()
 });
 
-/// Paths of the fields `value` carries that this build's write contract for
-/// `resource` does not know, at every depth — the loader's unknown-field
+/// Paths of the fields `value` carries that this build does not know for
+/// `resource`, at every depth — the loader's unknown-field
 /// report for the resources `serde_ignored` cannot see into
 /// ([`REPORT_SCHEMAS`]). Returns an empty vector for every other resource.
 ///
@@ -649,8 +657,8 @@ pub fn validate_observability_exporter(value: &Value) -> Result<(), SchemaError>
 /// `jsonschema` collapses every branch failure of a `oneOf` into one
 /// root-level "not valid under any of the schemas" — true, but naming no
 /// field, and a guardrail or exporter document IS a `oneOf`, so its most
-/// ordinary write-path error (a typo) arrives unreadable. The strict schema
-/// knows every field name, which is what [`unknown_field_paths`] reads.
+/// ordinary write-path error (a typo) arrives unreadable. The known field
+/// names come from the schemas used by [`unknown_field_paths`].
 ///
 /// Same discipline as [`validate_model`]: the names replace the message only
 /// when they are the WHOLE story. The document is re-validated with exactly
@@ -2067,17 +2075,32 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let headroom_carrier = (!strict).then(|| {
+        let config = struct_root_schema::<crate::models::guardrail::HeadroomConfig>(false);
+        json!({
+            "type": "object",
+            "description": "Headroom settings projected by the control plane onto a disabled PII row for compatibility with older gateways.",
+            "properties": config["properties"],
+            "additionalProperties": false
+        })
+    });
     if let Some(Value::Array(branches)) = obj.get_mut("oneOf") {
         for branch in branches.iter_mut() {
             let Some(b) = branch.as_object_mut() else {
                 continue;
             };
+            let is_pii = branch_kind(b) == Some("pii");
             let props = b
                 .entry("properties".to_string())
                 .or_insert_with(|| json!({}));
             if let Some(props) = props.as_object_mut() {
                 for (key, value) in &top_props {
                     props.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                if is_pii {
+                    if let Some(carrier) = &headroom_carrier {
+                        props.insert("headroom".to_owned(), carrier.clone());
+                    }
                 }
             }
             if branch_kind(b) == Some("headroom") {
@@ -6732,6 +6755,7 @@ mod tests {
             "azure_content_safety_text_moderation",
             "bedrock",
             "custom",
+            "headroom",
             "keyword",
             "lakera",
             "openai_moderation",

@@ -1260,7 +1260,9 @@ async fn estimate_missing_chat_usage(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        crate::headroom::final_prompt(|| {
+            crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+        }),
     );
     crate::token_estimate::fill_missing_recorded(
         est,
@@ -2094,6 +2096,9 @@ async fn dispatch(
                             state,
                             snapshot,
                             client,
+                            auth,
+                            target_gate: &target_gate,
+                            model,
                             model_id: &attempt.id,
                             provider_key_id: &pk_entry.id,
                             reservations: [Some(&reservation), member_reservation.as_ref()],
@@ -2384,7 +2389,9 @@ async fn dispatch(
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+            }),
         );
         let sse_stream = build_sse_stream(
             wire,
@@ -3305,6 +3312,9 @@ async fn dispatch(
                     state,
                     snapshot,
                     client,
+                    auth,
+                    target_gate: &target_gate,
+                    model,
                     model_id: &attempt.id,
                     provider_key_id: &pk_entry.id,
                     reservations: [Some(&reservation), member_reservation.as_ref()],

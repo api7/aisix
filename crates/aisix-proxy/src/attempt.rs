@@ -347,6 +347,7 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
     match err {
         BridgeError::Timeout { .. } => "timeout",
         BridgeError::Headroom { .. } => "headroom_error",
+        BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
         BridgeError::UpstreamStatus { .. }
         | BridgeError::TokenExchangeStatus {
             status: 500..=599, ..
@@ -736,6 +737,14 @@ mod tests {
                 phase: "response relay",
                 diagnostic: "Headroom retrieval did not finish".into(),
             },
+            BridgeError::RedriveRateLimited {
+                message: "request limit exceeded for selected model".into(),
+                dimension: "rpm",
+                limit: 1,
+                remaining: 0,
+                reset_secs: 10,
+                policy: None,
+            },
             BridgeError::TokenExchangeDecode("unparseable token".into()),
             BridgeError::TokenExchangeStatus {
                 status: 503,
@@ -854,6 +863,7 @@ mod tests {
                 | BridgeError::TokenExchangeDecode(_) => (true, "upstream_decode"),
                 BridgeError::UpstreamInBand { .. } => (true, "upstream_in_band"),
                 BridgeError::Headroom { .. } => (false, "headroom_error"),
+                BridgeError::RedriveRateLimited { .. } => (false, "rate_limit_exceeded"),
                 BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
                     (true, "transport")
                 }

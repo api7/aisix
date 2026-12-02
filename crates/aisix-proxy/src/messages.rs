@@ -868,6 +868,9 @@ async fn dispatch(
                 state,
                 snapshot,
                 client,
+                auth,
+                target_gate: &target_gate,
+                model: &target.model,
                 model_id: &target.id,
                 provider_key_id: &pk_id,
                 reservations: [reservation.as_ref(), member_reservation.as_ref()],
@@ -1637,7 +1640,9 @@ async fn anthropic_passthrough_dispatch(
         // reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::AnthropicWire(body_bytes.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::AnthropicWire(body_bytes.clone())
+            }),
         );
         let parsed_stream = build_anthropic_passthrough_stream(
             body_stream,
@@ -2150,7 +2155,7 @@ async fn fill_missing_anthropic_metrics(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::token_estimate::PromptInput::Anthropic(prompt()),
+        crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::Anthropic(prompt())),
     );
     let filled = crate::token_estimate::fill_missing_recorded(
         est,
@@ -2596,7 +2601,9 @@ async fn cross_provider_dispatch(
         // an end-of-stream Drop.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::Anthropic(body.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Anthropic(body.clone())
+            }),
         );
         let sse_body = build_anthropic_sse_stream(
             upstream,

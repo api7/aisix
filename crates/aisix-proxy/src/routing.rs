@@ -125,6 +125,7 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
         // attempt would run (and charge for) the same request again.
         BridgeError::UpstreamDecode(_)
         | BridgeError::Headroom { .. }
+        | BridgeError::RedriveRateLimited { .. }
         | BridgeError::UpstreamDecodeWithPublicMessage(_)
         | BridgeError::UpstreamBodyUnread { .. } => false,
         BridgeError::Timeout { .. }

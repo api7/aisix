@@ -24,11 +24,16 @@ export const INVALID = "fixture-model-invalid";
 export const NO_MARKERS = "fixture-model-no-markers";
 export const PARTIAL_USAGE = "fixture-model-partial-usage";
 export const MISSING_USAGE = "fixture-model-missing-usage";
+export const FINAL_MISSING_USAGE = "fixture-model-final-missing-usage";
 export const FAILED_RELAY = "fixture-model-failed-relay";
+export const SLOW_RELAY = "fixture-model-slow-relay";
+export const SLOW_PROVIDER = "fixture-model-slow-provider";
 export const DUPLICATE_CALL = "fixture-duplicate-call";
 export const DUPLICATE_RESULT = "fixture-duplicate-result";
 export const RATE_LIMITED = "fixture-provider-throttled";
 export const TRUNCATED_BODY = "fixture-provider-truncated";
+export const TRUNCATED_TOOL = "fixture-provider-truncated-tool";
+export const TRUNCATED_TEXT = "visible provider prefix";
 export const LARGE_BODY = "fixture-provider-oversized";
 export const MIXED_TOOLS = "fixture-mixed-tool-calls";
 export const RESPONSES_BRIDGED_MODEL = "fixture-bridged-responses";
@@ -53,6 +58,7 @@ type Exchange = [JsonObject, JsonObject];
 export const LOGS = Array.from({ length: 180 }, (_, i) =>
   i === 113 ? `record ${i} WARN ${DIAGNOSTIC}` : `record ${i} INFO fixture gateway request completed normally`,
 ).join("\n");
+export const RETRIEVED_EXCERPT = LOGS.split("\n").slice(112, 115).join("\n");
 
 const READ_LOGS = "read_logs";
 
@@ -147,9 +153,11 @@ function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject
   if (wire === "responses" && JSON.stringify(body.tools ?? []).includes(RETRIEVE)) {
     reported.total_tokens = retrieve ? 24 : 50;
     reported.input_tokens_details = {
+      ...(retrieve ? { audio_tokens: 3, image_tokens: 0 } : { audio_tokens: 5 }),
       cache_write_tokens: retrieve ? 12 : 8,
       cache_write_tokens_details: { ttl_30m_tokens: retrieve ? 12 : 8, ttl_12h_tokens: 0 },
     };
+    reported.output_tokens_details = retrieve ? { audio_tokens: 0 } : { image_tokens: 2 };
   }
   if (wire === "chat" && model === RESPONSES_BRIDGED_MODEL) {
     reported.prompt_tokens_details = {
@@ -158,6 +166,9 @@ function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject
     };
   }
   if (retrieve && model === PARTIAL_USAGE) reported = { completion_tokens: 0 };
+  if (!retrieve && model === FINAL_MISSING_USAGE) {
+    reported = wire === "chat" ? { completion_tokens: 0 } : { output_tokens: 0 };
+  }
   const missing = retrieve && (model === MISSING_USAGE || model === FAILED_RELAY);
   const common = { model, usage: missing ? undefined : reported };
   const calls = retrieve ? [call] : [];
@@ -238,7 +249,7 @@ async function startFixture(handle: (call: Call, res: ServerResponse) => void | 
 // https://github.com/headroomlabs-ai/headroom/blob/v0.45.0/docs/content/docs/proxy.mdx#L703-L785
 export function startHeadroomFixture() {
   const turns = new Map<string, { wire: Wire; request: JsonObject; firstUsage?: JsonObject }>();
-  return startFixture(({ path, method, headers, body }, res) => {
+  return startFixture(async ({ path, method, headers, body }, res) => {
     if (headers.authorization !== `Bearer ${HEADROOM_TOKEN}`) return json(res, 401, { error: "no auth" });
     if (method !== "POST") return json(res, 405, { error: "POST required" });
 
@@ -264,7 +275,9 @@ export function startHeadroomFixture() {
       if (ccr) {
         const tools = [...(Array.isArray(request.tools) ? request.tools : []), tool(wire, RETRIEVE)];
         compressed.tools = tools;
-        const original = JSON.stringify({ hash: HASH, original_content: LOGS });
+        const original = JSON.stringify({
+          hash: HASH, original_content: body.model === FINAL_MISSING_USAGE ? RETRIEVED_EXCERPT : LOGS,
+        });
         const [assistant, result] = exchange(wire, RETRIEVE, original);
         const continuation = [assistant, result];
         if (body.model === DUPLICATE_CALL) continuation.unshift(assistant);
@@ -291,6 +304,7 @@ export function startHeadroomFixture() {
       }
       const reply = JSON.stringify(body.response ?? null);
       if (body.round === 0 && reply.includes(RETRIEVE) && reply.includes(HASH)) {
+        if (turn.request.model === SLOW_RELAY) await delay(750);
         turn.firstUsage = (body.usage as JsonObject | null) ?? {};
         return json(res, 200, { action: "redrive", turn_id: body.turn_id, round: 1, request: turn.request });
       }
@@ -298,7 +312,7 @@ export function startHeadroomFixture() {
         turns.delete(body.turn_id);
         const last = (body.usage as JsonObject | null) ?? {};
         const sum = (key: string) => Number(turn.firstUsage?.[key] ?? 0) + Number(last[key] ?? 0);
-        const input = "input_tokens" in last ? sum("input_tokens") : sum("prompt_tokens");
+        const input = "input_tokens" in last || "output_tokens" in last ? sum("input_tokens") : sum("prompt_tokens");
         const output = "output_tokens" in last ? sum("output_tokens") : sum("completion_tokens");
         const cache = turn.wire === "messages" ? {
           cache_creation_input_tokens: sum("cache_creation_input_tokens"),
@@ -324,11 +338,13 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
     if (body.model === RATE_LIMITED) {
       return json(res, 429, { error: { message: "fixture provider throttled", type: "rate_limit_error" } });
     }
-    if (body.model === TRUNCATED_BODY) {
+    if (body.model === TRUNCATED_BODY || body.model === TRUNCATED_TOOL) {
       res.writeHead(200, {
-        "content-type": "application/json", "content-length": "512", "x-request-id": TRUNCATED_BODY,
+        "content-type": "application/json", "content-length": "512", "x-request-id": String(body.model),
       });
-      res.write('{"choices":');
+      res.write(body.model === TRUNCATED_BODY
+        ? `{"choices":[{"message":{"content":"${TRUNCATED_TEXT}`
+        : `{"choices":[{"message":{"tool_calls":[{"function":{"arguments":"${HASH}`);
       await delay(40);
       res.destroy();
       return;
@@ -351,8 +367,9 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
       res.write(choice({ role: "assistant", content: STREAM_FIRST }));
       await streamTail;
       if (!res.destroyed) {
+        const reported = body.model === FINAL_MISSING_USAGE ? { completion_tokens: 0 } : STREAM_USAGE;
         res.end(choice({ content: STREAM_LAST }) + choice({}, "stop")
-          + frame({ choices: [], usage: STREAM_USAGE }) + "data: [DONE]\n\n");
+          + frame({ choices: [], usage: reported }) + "data: [DONE]\n\n");
       }
       return;
     }
@@ -360,6 +377,7 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
     const hasRetrieveTool = JSON.stringify(body.tools ?? []).includes(RETRIEVE);
     const hasRetrieveResult = JSON.stringify(body[surface.wire === "responses" ? "input" : "messages"] ?? [])
       .includes(surface.wire === "messages" ? `toolu_${RETRIEVE}` : `call_${RETRIEVE}`);
+    if (body.model === SLOW_PROVIDER && hasRetrieveResult) await delay(750);
     return json(res, 200, modelReply(surface.wire, body, hasRetrieveTool && !hasRetrieveResult));
   });
 }

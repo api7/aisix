@@ -447,6 +447,7 @@ struct Cell {
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
     headroom_usage: Option<aisix_gateway::UsageStats>,
+    headroom_prompt: Option<crate::token_estimate::PromptInput>,
     headroom_compression_started: bool,
     headroom_compression_failed: bool,
     cancel: CancelContext,
@@ -823,6 +824,10 @@ impl RequestAttribution {
 
     pub(crate) fn note_headroom_compression(&self) {
         self.lock().headroom_compression_started = true;
+    }
+
+    pub(crate) fn set_headroom_prompt(&self, prompt: Option<crate::token_estimate::PromptInput>) {
+        self.lock().headroom_prompt = prompt;
     }
 
     pub(crate) fn headroom_compression_failed(&self) {
@@ -1235,6 +1240,13 @@ pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {
 pub(crate) fn headroom_usage() -> Option<aisix_gateway::UsageStats> {
     CURRENT
         .try_with(|a| a.lock().headroom_usage.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn take_headroom_prompt() -> Option<crate::token_estimate::PromptInput> {
+    CURRENT
+        .try_with(|a| a.lock().headroom_prompt.take())
         .ok()
         .flatten()
 }

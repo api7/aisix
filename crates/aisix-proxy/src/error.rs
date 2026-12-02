@@ -602,6 +602,9 @@ impl ProxyError {
         match self {
             ProxyError::RateLimit(e) => e.retry_after_secs(),
             ProxyError::PolicyRateLimit { source, .. } => source.retry_after_secs(),
+            ProxyError::Bridge(BridgeError::RedriveRateLimited { reset_secs, .. }) => {
+                Some(*reset_secs)
+            }
             ProxyError::AllCandidatesUnavailable {
                 retry_after_secs, ..
             } => *retry_after_secs,
@@ -674,6 +677,10 @@ impl ProxyError {
                 policy_name,
                 ..
             } => env.with_policy(policy_id, policy_name),
+            ProxyError::Bridge(BridgeError::RedriveRateLimited {
+                policy: Some(policy),
+                ..
+            }) => env.with_policy(&policy.0, &policy.1),
             // Stable machine-readable code for SDKs to branch on, distinct
             // from the generic `permission_denied` type shared with
             // ModelForbidden (#557 AC-1).
@@ -856,6 +863,18 @@ impl ProxyError {
         match self {
             ProxyError::RateLimit(e) => Some(e.detail()),
             ProxyError::PolicyRateLimit { source, .. } => Some(source.detail()),
+            ProxyError::Bridge(BridgeError::RedriveRateLimited {
+                dimension,
+                limit,
+                remaining,
+                reset_secs,
+                ..
+            }) => Some(aisix_ratelimit::LimitDetail {
+                dimension,
+                limit: *limit,
+                remaining: *remaining,
+                reset_secs: *reset_secs,
+            }),
             _ => None,
         }
     }

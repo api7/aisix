@@ -147,8 +147,10 @@ pub struct IntermediateRound<'a> {
 pub trait Observer: Send + Sync {
     fn compression_started(&self);
     fn compressed(&self, elapsed: Duration, stats: Option<Compression>);
+    fn outbound(&self, wire: Wire, body: Bytes);
     async fn intermediate(&self, round: IntermediateRound<'_>);
     fn intermediate_on_drop(&self, round: IntermediateRound<'_>);
+    async fn admit_redrive(&self) -> Result<(), BridgeError>;
 }
 
 struct Context {
@@ -214,6 +216,7 @@ pub async fn prepare(
     let compressed = compress(&context, wire, model, body).await?;
     let mut turn = None;
     if let Some((body, plan)) = compressed {
+        context.observer.outbound(wire, body.clone());
         *request.body_mut() = Some(body.into());
         request.headers_mut().remove(http::header::CONTENT_LENGTH);
         turn = plan.map(Box::new);
@@ -226,6 +229,26 @@ pub async fn prepare(
 }
 
 impl Prepared {
+    /// Give each provider call its own deadline during a reversible turn.
+    /// The bridge keeps its usual outer deadline for a single provider call.
+    pub fn separate_provider_deadline(&mut self, deadline: Option<Duration>) -> Option<Duration> {
+        if let (
+            Some(deadline),
+            Outbound::Prepared {
+                request,
+                turn: Some(turn),
+                ..
+            },
+        ) = (deadline, &mut self.0)
+        {
+            let request_timeout = request.timeout().map_or(deadline, |d| (*d).min(deadline));
+            *request.timeout_mut() = Some(request_timeout);
+            turn.provider_deadline = Some(deadline);
+            return None;
+        }
+        deadline
+    }
+
     pub async fn send(self) -> Result<Response, BridgeError> {
         self.send_with(crate::send_error).await
     }
@@ -260,9 +283,12 @@ pub async fn marker_free_body(wire: Wire, model: &str, bytes: Bytes) -> Result<B
         observer: Arc::clone(&context.observer),
         streaming: true,
     });
-    Ok(compress(&context, wire, model, &bytes)
-        .await?
-        .map_or(bytes, |(body, _)| body))
+    if let Some((body, _)) = compress(&context, wire, model, &bytes).await? {
+        context.observer.outbound(wire, body.clone());
+        Ok(body)
+    } else {
+        Ok(bytes)
+    }
 }
 
 #[derive(Deserialize)]
@@ -285,6 +311,7 @@ struct Turn {
     id: String,
     wire: Wire,
     responses_view: Option<responses_view::TurnView>,
+    provider_deadline: Option<Duration>,
 }
 
 async fn compress(
@@ -343,6 +370,7 @@ async fn compress(
             wire,
             responses_view: (wire != relay_wire)
                 .then(|| responses_view::TurnView::new(answer.body["messages"].take())),
+            provider_deadline: None,
         });
         Ok((body, turn, stats))
     }
@@ -390,7 +418,7 @@ async fn call<T: serde::de::DeserializeOwned>(
         return Err(Failure::Http(response.status().as_u16()));
     }
     let bytes = read_capped(response).await.map_err(|error| match error {
-        BodyReadError::Read(error) => transport_failure(error),
+        BodyReadError::Read(error, _) => transport_failure(error),
         BodyReadError::TooLarge => Failure::InvalidAnswer,
     })?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidAnswer)
@@ -405,19 +433,23 @@ fn transport_failure(error: reqwest::Error) -> Failure {
 }
 
 enum BodyReadError {
-    Read(reqwest::Error),
+    Read(reqwest::Error, Bytes),
     TooLarge,
 }
 
 async fn read_capped(mut response: Response) -> Result<Bytes, BodyReadError> {
     let mut bytes = BytesMut::new();
-    while let Some(chunk) = response.chunk().await.map_err(BodyReadError::Read)? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(bytes.freeze()),
+            Err(error) => return Err(BodyReadError::Read(error, bytes.freeze())),
+        };
         if chunk.len() > RESPONSE_LIMIT - bytes.len() {
             return Err(BodyReadError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.freeze())
 }
 
 #[derive(Deserialize)]
@@ -483,7 +515,10 @@ async fn run_turn(
         let provider_request = request
             .try_clone()
             .ok_or_else(|| bridge_error(Phase::Relay, Failure::InvalidAnswer))?;
-        let response = client.execute(provider_request).await.map_err(&map_error)?;
+        let response = client.execute(provider_request).await.map_err(|error| {
+            provider_deadline_expired(turn.provider_deadline, started, &error)
+                .unwrap_or_else(|| map_error(error))
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Ok(response);
@@ -492,7 +527,29 @@ async fn run_turn(
         let bytes = read_capped(response).await.map_err(|error| {
             crate::note_upstream_response(&saved.headers);
             match error {
-                BodyReadError::Read(error) => crate::upstream_body_read_error(&error),
+                BodyReadError::Read(error, prefix) => {
+                    // A truncated tool invocation may include retrieval arguments
+                    // before its name. Only publish a prefix without tool data.
+                    let tool_fields = [
+                        RETRIEVE,
+                        "\"tools\"",
+                        "\"tool_calls\"",
+                        "\"tool_use\"",
+                        "\"function_call\"",
+                        "\"arguments\"",
+                    ];
+                    if !prefix.is_empty()
+                        && !tool_fields.iter().any(|field| {
+                            prefix
+                                .windows(field.len())
+                                .any(|bytes| bytes == field.as_bytes())
+                        })
+                    {
+                        crate::response_tap::note_partial_success_body(&saved.headers, &prefix);
+                    }
+                    provider_deadline_expired(turn.provider_deadline, started, &error)
+                        .unwrap_or_else(|| crate::upstream_body_read_error(&error))
+                }
                 BodyReadError::TooLarge => {
                     BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))
                 }
@@ -592,7 +649,9 @@ async fn run_turn(
                     )
                 };
                 held.record_intermediate().await;
+                turn.context.observer.admit_redrive().await?;
                 turn.responses_view = response_view;
+                turn.context.observer.outbound(turn.wire, body.clone());
                 *request.body_mut() = Some(body.into());
                 request.headers_mut().remove(http::header::CONTENT_LENGTH);
                 round = next_round;
@@ -600,6 +659,18 @@ async fn run_turn(
             _ => return Err(error(Failure::InvalidAnswer)),
         }
     }
+}
+
+fn provider_deadline_expired(
+    deadline: Option<Duration>,
+    started: Instant,
+    error: &reqwest::Error,
+) -> Option<BridgeError> {
+    let elapsed = started.elapsed();
+    (error.is_timeout() && deadline.is_some_and(|d| elapsed >= d)).then(|| BridgeError::Timeout {
+        elapsed_ms: elapsed.as_millis() as u64,
+        cause: String::new(),
+    })
 }
 
 struct BufferedResponse {

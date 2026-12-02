@@ -1112,6 +1112,76 @@ pub(crate) struct TargetGate<'a> {
     refused: bool,
 }
 
+pub(crate) struct RedriveQuota {
+    layers: Vec<(
+        PolicyLayer,
+        Option<std::sync::Arc<ResourceEntry<RateLimitPolicy>>>,
+    )>,
+}
+
+impl RedriveQuota {
+    pub(crate) async fn reserve(
+        &self,
+        state: &ProxyState,
+    ) -> Result<(), aisix_gateway::BridgeError> {
+        let now = chrono::Utc::now();
+        let mut reserved = MultiReservation::default();
+        for (layer, policy) in &self.layers {
+            if policy
+                .as_ref()
+                .is_some_and(|policy| policy.value.suspended_at(now))
+            {
+                continue;
+            }
+            match state
+                .limiter
+                .pre_commit(&layer.bucket_key, &layer.limits)
+                .await
+            {
+                Ok(reservation) => reserved.push(reservation),
+                Err(error) => {
+                    reserved.refund().await;
+                    let identity = policy
+                        .as_ref()
+                        .map(|policy| (policy.id.as_str(), policy.value.name.as_str()));
+                    let detail = error.detail();
+                    let refusal = reject(
+                        state,
+                        error,
+                        if identity.is_some() {
+                            "policy"
+                        } else {
+                            "model"
+                        },
+                        identity,
+                    );
+                    return Err(aisix_gateway::BridgeError::RedriveRateLimited {
+                        message: refusal.to_string(),
+                        dimension: detail.dimension,
+                        limit: detail.limit,
+                        remaining: detail.remaining,
+                        reset_secs: detail.reset_secs,
+                        policy: identity
+                            .map(|(id, name)| Box::new((id.to_owned(), name.to_owned()))),
+                    });
+                }
+            }
+        }
+        // These reservations only count requests. The original attempt
+        // handles token costs and holds its concurrency slots for the turn.
+        Ok(())
+    }
+}
+
+impl PolicyLayer {
+    fn request_windows(mut self) -> Option<Self> {
+        self.limits.tpm = None;
+        self.limits.tpd = None;
+        self.limits.concurrency = None;
+        (!self.limits.is_unrestricted()).then_some(self)
+    }
+}
+
 impl<'a> TargetGate<'a> {
     /// `routing_parent` is the caller-addressed group; `None` for a direct
     /// dispatch.
@@ -1128,6 +1198,77 @@ impl<'a> TargetGate<'a> {
             admitted: false,
             refused: false,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn redrive_quota(
+        &self,
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+        auth: &AuthenticatedKey,
+        target: &aisix_core::Model,
+        target_id: &str,
+        client: &crate::client_ip::ClientContext,
+    ) -> RedriveQuota {
+        let direct = self.parent.is_none();
+        let model_name = if direct {
+            self.requested_model
+        } else {
+            &target.display_name
+        };
+        let model = ModelRateLimit::from_model(model_name, target_id, target);
+        let mut quota = RedriveQuota { layers: Vec::new() };
+        if let Some(layer) = model.limits.as_ref().and_then(|limits| {
+            PolicyLayer {
+                bucket_key: format!("model:{}", model.bucket_name),
+                limits: limits.clone(),
+            }
+            .request_windows()
+        }) {
+            quota.layers.push((layer, None));
+        }
+        if snapshot.rate_limit_policies.is_empty() {
+            return quota;
+        }
+        let key =
+            crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface);
+        let input = with_provider_key(
+            condition_input(auth, Some(&model), self.parent),
+            key.as_deref(),
+        );
+        let index = state.policy_index.for_table(&snapshot.rate_limit_policies);
+        for entry in index.candidates(&input) {
+            let policy = &entry.value;
+            let layer = if direct {
+                let attempt =
+                    match_policy_layer(policy, &entry.id, &input, PolicyPhase::DirectTarget);
+                if attempt.is_none()
+                    && (policy.scope == Some(PolicyScope::Model)
+                        || policy.references_model_property())
+                {
+                    match_policy_layer(
+                        policy,
+                        &entry.id,
+                        &input,
+                        PolicyPhase::Request {
+                            defer_model_properties: false,
+                        },
+                    )
+                } else {
+                    attempt
+                }
+            } else if is_caller_facing(policy, &input) {
+                None
+            } else {
+                match_policy_layer(policy, &entry.id, &input, PolicyPhase::ModelTarget)
+            };
+            if let Some(layer) = layer.and_then(PolicyLayer::request_windows) {
+                quota
+                    .layers
+                    .push((layer, Some(std::sync::Arc::clone(entry))));
+            }
+        }
+        quota
     }
 
     /// Reserve one attempt's target layers. `Ok(None)` for a direct dispatch

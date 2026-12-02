@@ -295,6 +295,7 @@ pub fn supported_kinds() -> &'static [&'static str] {
         // No cargo feature either: the script engine is an unconditional
         // dependency, so every build can run a custom guardrail.
         "custom",
+        "headroom",
     ]
 }
 
@@ -1736,6 +1737,10 @@ mod tests {
                 "custom" => serde_json::json!({
                     "kind": "custom",
                     "script": "export function on_input() { return { action: 'allow' }; }",
+                }),
+                "headroom" => serde_json::json!({
+                    "kind": "headroom",
+                    "api_base": "https://headroom.example.com",
                 }),
                 other => panic!(
                     "guardrail kind {other:?} joined the schema vocabulary with no parse fixture"

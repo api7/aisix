@@ -433,6 +433,14 @@ pub fn note_checked_http_error_body(headers: &http::HeaderMap, bytes: &[u8]) {
     }
 }
 
+pub(crate) fn note_partial_success_body(headers: &http::HeaderMap, prefix: &[u8]) {
+    if let Some(body) =
+        text_content_type(headers).and_then(|format| tap_upstream_body(true, format))
+    {
+        body.push(prefix);
+    }
+}
+
 /// Record the response at its head. For a full-content request, observe its
 /// text bytes exactly where reqwest delivers them. In particular, a body read
 /// that gets dropped on timeout leaves the prefix it already consumed.

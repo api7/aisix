@@ -1137,6 +1137,35 @@
           "description": "Behavior when this guardrail cannot complete its check. Two causes: a remote provider that is unreachable, timing out, throttling, or rejecting the call; and a body the gateway could not give the guardrail at all — one that does not decode as UTF-8 or does not parse, which the proxy would otherwise refuse with `unscannable_body`. `true` allows the request; `false` (the default) blocks with 422.\n\nBoth causes apply to EVERY kind: the second one is the gateway failing to produce scannable text, which happens before any guardrail runs and so reaches all of them. `keyword` and `pii` never call out, so only the second can arise for them; a kind that calls out can meet either.\n\nThe per-hook split follows the same line. A kind that calls out carries its own `output_fail_open` for the output hook, leaving this field to govern the input hook. `keyword` and `pii` have no `output_fail_open`, so this one value governs both of their hooks.\n\nDefaults to fail-closed so an unchecked request is never released on the strength of a guardrail that did not run: an operator who prefers availability over enforcement opts in explicitly. This matches `output_fail_open` and `on_buffer_exceeded`, which have always defaulted closed (AISIX-Cloud#1382).",
           "type": "boolean"
         },
+        "headroom": {
+          "description": "Headroom settings projected by the control plane onto a disabled PII row for compatibility with older gateways.",
+          "properties": {
+            "api_base": {
+              "description": "HTTP(S) base URL of the Headroom service.",
+              "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?:/[^?#]*)?$",
+              "type": "string"
+            },
+            "api_key": {
+              "description": "Optional bearer token sent to the Headroom service.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "ccr_retrieval": {
+              "default": true,
+              "description": "Permit the gateway to retrieve compressed context during buffered generation. Route both halves of each turn to the same Headroom replica. Disable retrieval when the Headroom deployment cannot guarantee affinity within a turn.",
+              "type": "boolean"
+            },
+            "timeout_ms": {
+              "default": 60000,
+              "description": "Maximum time in milliseconds for each Headroom call.",
+              "format": "uint32",
+              "maximum": 4294967295.0,
+              "minimum": 1.0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "hook_point": {
           "allOf": [
             {

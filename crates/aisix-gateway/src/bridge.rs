@@ -406,6 +406,15 @@ pub enum BridgeError {
         phase: &'static str,
         diagnostic: String,
     },
+    #[error("{message}")]
+    RedriveRateLimited {
+        message: String,
+        dimension: &'static str,
+        limit: u64,
+        remaining: u64,
+        reset_secs: u64,
+        policy: Option<Box<(String, String)>>,
+    },
     /// A 2xx from a credential token exchange (Azure AAD, Vertex service
     /// account) the gateway could not read. Nothing was served or billed,
     /// so unlike [`UpstreamDecode`](Self::UpstreamDecode) it is retried and
@@ -1268,6 +1277,7 @@ impl BridgeError {
     /// its OpenAI-compatible `{error:{message,type,...}}` envelope.
     pub fn http_status(&self) -> u16 {
         match self {
+            BridgeError::RedriveRateLimited { .. } => 429,
             BridgeError::Timeout { .. } => 504,
             BridgeError::UpstreamStatus {
                 status,
@@ -1359,6 +1369,7 @@ impl BridgeError {
             | BridgeError::StreamAborted => true,
             BridgeError::Config(_)
             | BridgeError::Headroom { .. }
+            | BridgeError::RedriveRateLimited { .. }
             | BridgeError::UnsupportedCapability(_)
             | BridgeError::TokenExchangeStatus { .. }
             | BridgeError::InvalidUpstreamConfig(_)
@@ -1374,6 +1385,7 @@ impl BridgeError {
     pub fn error_type(&self) -> &'static str {
         match self {
             BridgeError::Headroom { .. } => "headroom_error",
+            BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
             BridgeError::Timeout { .. } => "timeout",
             BridgeError::UpstreamStatus { .. }
             | BridgeError::TokenExchangeStatus {

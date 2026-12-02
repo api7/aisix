@@ -884,6 +884,9 @@ async fn dispatch(
                 state,
                 snapshot,
                 client,
+                auth,
+                target_gate: &target_gate,
+                model: &target.model,
                 model_id: &target.id,
                 provider_key_id: &pk_id,
                 reservations: [reservation.as_ref(), member_reservation.as_ref()],
@@ -1783,9 +1786,9 @@ async fn responses_to_target(
             if usage.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2083,7 +2086,9 @@ async fn responses_to_target(
         // reports usage.
         let estimator_c = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+            }),
         );
         let parsed_stream = build_responses_passthrough_stream(
             body_stream,
@@ -2249,9 +2254,9 @@ async fn responses_to_target(
             if u.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2647,7 +2652,9 @@ async fn responses_cross_provider_to_target(
         // Drop. Tokenized only if the bridged upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             model.upstream_model().unwrap_or("unknown"),
-            crate::token_estimate::PromptInput::Responses(body.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Responses(body.clone())
+            }),
         );
         let sse_body = crate::responses_bridge::build_responses_bridge_stream(
             upstream,
@@ -2863,7 +2870,9 @@ async fn responses_cross_provider_to_target(
         if u.has_missing_count() {
             let est = crate::token_estimate::Estimator::new(
                 model.upstream_model().unwrap_or("unknown"),
-                crate::token_estimate::PromptInput::Responses(body.clone()),
+                crate::headroom::final_prompt(|| {
+                    crate::token_estimate::PromptInput::Responses(body.clone())
+                }),
             );
             let filled = crate::token_estimate::fill_missing_recorded(
                 est,
@@ -2972,6 +2981,11 @@ async fn responses_cross_provider_to_target(
     let mut output_redactions = crate::redact::redact_chat_response(chain.as_ref(), &mut resp);
     crate::redact::merge_counts(&mut output_redactions, output_seg_counts);
 
+    if aisix_gateway::headroom::is_active() {
+        if let Some(prior) = crate::attribution::headroom_usage() {
+            resp.usage = crate::headroom::combine_client_usage(&resp.usage, &prior);
+        }
+    }
     let created_at = chrono::Utc::now().timestamp();
     let mut json_body = crate::responses_bridge::chat_response_to_responses_json(
         &resp,
@@ -2994,7 +3008,6 @@ async fn responses_cross_provider_to_target(
         ),
         _ => None,
     };
-    crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
     mark.apply_to_body(&mut json_body);
     let mut response = Json(json_body).into_response();
     if let Ok(hv) = HeaderValue::from_str(request_id) {

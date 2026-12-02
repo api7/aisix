@@ -568,15 +568,16 @@ impl Bridge for OpenAiBridge {
             || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
         )?;
         let client = self.client_for(ctx);
-        let outbound = aisix_gateway::headroom::prepare(
+        let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Chat,
             upstream,
         )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
+        with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);

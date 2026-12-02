@@ -3,14 +3,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aisix_core::AisixSnapshot;
-use aisix_gateway::chat::UsageStats;
 use aisix_gateway::headroom::{self, Compression, IntermediateRound, Observer, Policy, Wire};
+use aisix_gateway::{chat::UsageStats, BridgeError};
 use aisix_ratelimit::MultiReservation;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::attribution::{InternalCall, RequestAttribution, Resolved};
+use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
+use crate::quota::{RedriveQuota, TargetGate};
 use crate::request_metrics::{self, Caller, Upstream};
 use crate::token_estimate::{self, CancelledUsage, Estimator, PromptInput, RateCommit};
 use crate::ProxyState;
@@ -34,6 +36,9 @@ pub(crate) struct Attempt<'a> {
     pub state: &'a ProxyState,
     pub snapshot: &'a AisixSnapshot,
     pub client: &'a ClientContext,
+    pub auth: &'a AuthenticatedKey,
+    pub target_gate: &'a TargetGate<'a>,
+    pub model: &'a aisix_core::Model,
     pub model_id: &'a str,
     pub provider_key_id: &'a str,
     pub reservations: [Option<&'a MultiReservation>; 2],
@@ -43,15 +48,29 @@ pub(crate) struct Attempt<'a> {
 impl Attempt<'_> {
     pub(crate) fn bind(&self, policy: Option<&Arc<Policy>>) -> Option<Arc<AttemptObserver>> {
         let policy = policy?;
+        let attribution = crate::attribution::handle();
+        if let Some(attribution) = &attribution {
+            attribution.set_headroom_prompt(None);
+        }
         Some(Arc::new(AttemptObserver {
             policy: Arc::clone(policy),
             state: self.state.clone(),
-            attribution: crate::attribution::handle(),
+            attribution,
             model_id: self.model_id.to_owned(),
             provider_key_id: self.provider_key_id.to_owned(),
             client: self.client.clone(),
             caller: Caller::from_api_key_id(self.snapshot, &self.client.caller.api_key_id),
             rate: RateCommit::new(&self.state.limiter, self.reservations, committed_tokens),
+            redrive_quota: (!self.streaming).then(|| {
+                self.target_gate.redrive_quota(
+                    self.state,
+                    self.snapshot,
+                    self.auth,
+                    self.model,
+                    self.model_id,
+                    self.client,
+                )
+            }),
             streaming: self.streaming,
         }))
     }
@@ -80,6 +99,7 @@ pub(crate) struct AttemptObserver {
     client: ClientContext,
     caller: request_metrics::Owned,
     rate: Option<RateCommit>,
+    redrive_quota: Option<RedriveQuota>,
     streaming: bool,
 }
 
@@ -88,6 +108,19 @@ impl Observer for AttemptObserver {
     fn compression_started(&self) {
         if let Some(attribution) = &self.attribution {
             attribution.note_headroom_compression();
+        }
+    }
+
+    fn outbound(&self, wire: Wire, body: bytes::Bytes) {
+        if let Some(attribution) = &self.attribution {
+            attribution.set_headroom_prompt(wire_prompt(wire, body));
+        }
+    }
+
+    async fn admit_redrive(&self) -> Result<(), BridgeError> {
+        match &self.redrive_quota {
+            Some(quota) => quota.reserve(&self.state).await,
+            None => Ok(()),
         }
     }
 
@@ -286,13 +319,21 @@ fn estimate_input(
     } else {
         bytes::Bytes::new()
     };
-    let prompt = match round.wire {
-        Wire::Chat => PromptInput::ChatWire(wire),
-        Wire::Messages => PromptInput::AnthropicWire(wire),
-        Wire::Responses => PromptInput::ResponsesWire(wire),
-        Wire::Gemini | Wire::Converse => return None,
-    };
+    let prompt = wire_prompt(round.wire, wire)?;
     Some((Estimator::new(model, prompt), output))
+}
+
+fn wire_prompt(wire: Wire, bytes: bytes::Bytes) -> Option<PromptInput> {
+    Some(match wire {
+        Wire::Chat => PromptInput::ChatWire(bytes),
+        Wire::Messages => PromptInput::AnthropicWire(bytes),
+        Wire::Responses => PromptInput::ResponsesWire(bytes),
+        Wire::Gemini | Wire::Converse => return None,
+    })
+}
+
+pub(crate) fn final_prompt(fallback: impl FnOnce() -> PromptInput) -> PromptInput {
+    crate::attribution::take_headroom_prompt().unwrap_or_else(fallback)
 }
 
 fn filled_accounting(usage: UsageStats, filled: token_estimate::Filled) -> CancelledUsage {
@@ -374,6 +415,24 @@ pub(crate) fn add_wire_usage(wire: Wire, body: &mut Value) {
             }
             if total.reasoning_tokens != 0 {
                 usage["output_tokens_details"]["reasoning_tokens"] = json!(total.reasoning_tokens);
+            }
+            for (side, audio, image) in [
+                (
+                    "input_tokens_details",
+                    total.modality.prompt_audio_tokens,
+                    total.modality.prompt_image_tokens,
+                ),
+                (
+                    "output_tokens_details",
+                    total.modality.completion_audio_tokens,
+                    total.modality.completion_image_tokens,
+                ),
+            ] {
+                for (name, count) in [("audio_tokens", audio), ("image_tokens", image)] {
+                    if let Some(count) = count {
+                        usage[side][name] = json!(count);
+                    }
+                }
             }
             crate::responses_bridge::add_cache_write_details(usage, &total);
         }

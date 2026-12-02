@@ -1200,15 +1200,16 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         retain_vertex_betas(&mut headers)?;
         let client = self.client_for(ctx);
-        let outbound = aisix_gateway::headroom::prepare(
+        let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body_value),
             aisix_gateway::headroom::Wire::Messages,
             upstream_id,
         )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
+        with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
@@ -1462,15 +1463,16 @@ impl VertexBridge {
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
-        let outbound = aisix_gateway::headroom::prepare(
+        let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Chat,
             upstream_id,
         )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
+        with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -1692,15 +1694,16 @@ impl VertexBridge {
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
-        let outbound = aisix_gateway::headroom::prepare(
+        let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Chat,
             upstream_id,
         )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
+        with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();

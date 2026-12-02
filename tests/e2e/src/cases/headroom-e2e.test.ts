@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
   ASSISTANT_HISTORY, DEFERRED_APPLICATION_CALL, DIAGNOSTIC, DUPLICATE_CALL, DUPLICATE_RESULT,
-  EMAIL, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
+  EMAIL, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
   LOGS, MASKED_PROMPT, MISSING_USAGE, MIXED_TOOLS, MODEL_TOKEN, NO_MARKERS, PARTIAL_USAGE, PREFIX,
-  RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, STREAM_FIRST,
-  STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM, TOKENS, TRUNCATED_BODY, UNAVAILABLE,
+  RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, RETRIEVED_EXCERPT,
+  SLOW_PROVIDER, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
+  TOKENS, TRUNCATED_BODY, TRUNCATED_TEXT, TRUNCATED_TOOL, UNAVAILABLE,
   generationRequest, startHeadroomFixture, startHeadroomModelFixture, usage, type Surface,
 } from "../harness/headroom-fixture.js";
 import {
@@ -15,6 +16,7 @@ import {
 
 const CALLER_KEY = "sk-headroom-e2e-caller";
 const RESPONSES_KEY = "sk-headroom-e2e-key-scope";
+const LOGICAL_KEY = "sk-headroom-e2e-logical-request-quota";
 const sha256 = (key: string) => createHash("sha256").update(key).digest("hex");
 const LOGSTORE = "headroom-e2e";
 const UNATTACHED = "headroom-unattached";
@@ -24,8 +26,15 @@ const CHAT = SURFACES[0];
 const CACHED_CHAT = "headroom-cached-chat";
 const WILDCARD = "headroom-wildcard/*";
 const BRIDGED_RESPONSES = "headroom-responses-via-chat";
+const BRIDGED_MESSAGES = "headroom-responses-via-messages";
+const PROTECTED_TRUNCATION = "headroom-protected-truncation";
+const LIMITED_MEMBER = "headroom-limited-member";
+const LIMITED_PROVIDER_KEY = "headroom-limited-provider-key";
+const CARRIER_ON = "headroom-projected-on";
+const CARRIER_OFF = "headroom-projected-off";
 const HEADROOM_APPLIED = { kind: "headroom", hook: "input" };
 const mixedEntry = (surface: Surface) => `${surface.entry}-mixed-tools`;
+const finalUsageEntry = (surface: Surface) => `${surface.entry}-final-missing-usage`;
 
 const failures = [
   { model: UNAVAILABLE, label: "unavailable", failOpen: false, status: 502 },
@@ -59,7 +68,7 @@ describe("Headroom compression and remote CCR", () => {
     const seed = new SeedClient(etcd, app.etcdPrefix);
     await seed.createObservabilityExporter({
       name: "headroom-usage", enabled: true, kind: "aliyun_sls", endpoint: sls.url,
-      project: "headroom-e2e", logstore: LOGSTORE, credential_ref: "mock", content_mode: "metadata_only",
+      project: "headroom-e2e", logstore: LOGSTORE, credential_ref: "mock", content_mode: "full",
     });
 
     const openai = await seed.createProviderKey({
@@ -74,10 +83,10 @@ describe("Headroom compression and remote CCR", () => {
       display_name: "headroom-fixture-chat-only", api_key: MODEL_TOKEN, api_base: `${upstream.baseUrl}/v1`,
       apis: {},
     });
-    const direct = (entry: string, model: string, provider = "openai") => seed.createModel({
+    const direct = (entry: string, model: string, provider = "openai", overrides: Record<string, unknown> = {}) => seed.createModel({
       display_name: entry, provider, model_name: model,
       provider_key_id: provider === "anthropic" ? anthropic.id : openai.id,
-      tags: { billing: entry },
+      tags: { billing: entry }, ...overrides,
     });
     const unattached = await direct(UNATTACHED, CHAT.model);
     await direct(SURFACES[2].entry, SURFACES[2].model);
@@ -92,6 +101,7 @@ describe("Headroom compression and remote CCR", () => {
       display_name: BRIDGED_RESPONSES, provider: "openai", model_name: RESPONSES_BRIDGED_MODEL,
       provider_key_id: chatOnly.id,
     });
+    const bridgedMessages = await direct(BRIDGED_MESSAGES, SURFACES[1].model, "anthropic");
     await seed.createCachePolicy({ name: "headroom-cache", applies_to: `model:${CACHED_CHAT}`, enabled: true });
 
     const headroomRule = (name: string, overrides: Record<string, unknown> = {}) => seed.createGuardrail({
@@ -103,6 +113,7 @@ describe("Headroom compression and remote CCR", () => {
     await seed.attachGuardrailToModel(active.id, messages.id);
     await seed.attachGuardrailToModel(active.id, cached.id);
     await seed.attachGuardrailToModel(active.id, bridged.id);
+    await seed.attachGuardrailToModel(active.id, bridgedMessages.id);
     for (const surface of SURFACES.slice(0, 2)) {
       const model = await direct(mixedEntry(surface), MIXED_TOOLS, surface.wire === "messages" ? "anthropic" : "openai");
       await seed.attachGuardrailToModel(active.id, model.id);
@@ -111,10 +122,63 @@ describe("Headroom compression and remote CCR", () => {
     await seed.attachGuardrailToModel(active.id, wildcard.id);
     for (const name of [
       NO_MARKERS, PARTIAL_USAGE, MISSING_USAGE, FAILED_RELAY, DUPLICATE_CALL, DUPLICATE_RESULT,
-      RATE_LIMITED, TRUNCATED_BODY, LARGE_BODY,
+      RATE_LIMITED, TRUNCATED_BODY, TRUNCATED_TOOL, LARGE_BODY,
     ]) {
       const model = await direct(name, name);
       await seed.attachGuardrailToModel(active.id, model.id);
+    }
+    for (const surface of SURFACES) {
+      const model = await direct(finalUsageEntry(surface), FINAL_MISSING_USAGE, surface.wire === "messages" ? "anthropic" : "openai");
+      await seed.attachGuardrailToModel(active.id, model.id);
+    }
+
+    const truncated = await direct(PROTECTED_TRUNCATION, TRUNCATED_BODY);
+    const outputRule = await seed.createGuardrail({
+      name: "protect-truncated-output", kind: "keyword", enabled: true, hook_point: "output",
+      patterns: [{ kind: "literal", value: "unrelated blocked keyword" }],
+    }, { attach: false });
+    await seed.attachGuardrailToModel(active.id, truncated.id);
+    await seed.attachGuardrailToModel(outputRule.id, truncated.id);
+
+    const budgeted = { timeout: 500, retries: 0, cooldown: { enabled: true, trigger_on_timeout: true } };
+    const slowRelay = await direct("headroom-slow-relay-target", SLOW_RELAY, "openai", budgeted);
+    const slowProvider = await direct(SLOW_PROVIDER, SLOW_PROVIDER, "openai", budgeted);
+    const limited = await direct("headroom-limited-target", CHAT.model, "openai", {
+      retries: 0, rate_limit: { rpm: 1, window_type: "sliding" },
+    });
+    for (const [name, modelId] of [[SLOW_RELAY, slowRelay.id], [LIMITED_MEMBER, limited.id]]) {
+      const routed = await seed.createModel({
+        display_name: name,
+        rate_limit: name === SLOW_RELAY ? { rpm: 1, rpd: 1 } : undefined,
+        routing: { strategy: "failover", targets: [{ model_id: modelId }, { model_id: unattached.id }] },
+      });
+      await seed.attachGuardrailToModel(active.id, routed.id);
+    }
+    await seed.attachGuardrailToModel(active.id, slowProvider.id);
+
+    const limitedKey = await seed.createProviderKey({
+      display_name: "headroom-provider-with-request-quota", api_key: MODEL_TOKEN, api_base: `${upstream.baseUrl}/v1`,
+      tags: { headroom_quota: "limited" },
+    });
+    const keyLimited = await direct(LIMITED_PROVIDER_KEY, CHAT.model, "openai", { provider_key_id: limitedKey.id });
+    await seed.attachGuardrailToModel(active.id, keyLimited.id);
+    await seed.createRateLimitPolicy({
+      name: "headroom-provider-request-quota", enabled: true,
+      conditions: [{ dimension: "provider_key_tag:headroom_quota", operator: "==", value: "limited" }],
+      group_by: ["provider_key"], limits: { rpd: 1 },
+    });
+
+    for (const name of [CARRIER_ON, CARRIER_OFF]) {
+      const row = await direct(name, CHAT.model);
+      const rule = await seed.createGuardrail({
+        name, kind: "pii", enabled: false, hook_point: "input", fail_open: false,
+        custom_patterns: name === CARRIER_OFF
+          ? [{ name: "inactive", regex: "Check the unusual record", action: "block" }] : undefined,
+        headroom: name === CARRIER_ON ? {
+          api_base: headroom.baseUrl, api_key: HEADROOM_TOKEN, timeout_ms: 3_000, ccr_retrieval: true,
+        } : undefined,
+      }, { attach: false });
+      await seed.attachGuardrailToModel(rule.id, row.id);
     }
     const responsesKeyID = randomUUID();
     await seed.update("guardrail_attachments", randomUUID(), {
@@ -143,6 +207,9 @@ describe("Headroom compression and remote CCR", () => {
     });
 
     await seed.createApiKey({ key_hash: sha256(CALLER_KEY), allowed_models: ["*"] });
+    await seed.createApiKey({
+      key_hash: sha256(LOGICAL_KEY), allowed_models: [SLOW_RELAY], rate_limit: { rpm: 1, rpd: 1 },
+    });
     await seed.update("api_keys", responsesKeyID, {
       key_hash: sha256(RESPONSES_KEY), allowed_models: [SURFACES[2].entry],
     });
@@ -205,7 +272,7 @@ describe("Headroom compression and remote CCR", () => {
     return JSON.parse(row?.get("applied_guardrails") ?? "[]");
   }
 
-  async function expectBilledRounds(requestId: string | null, wire: Surface["wire"]) {
+  async function expectBilledRounds(requestId: string | null, wire?: Surface["wire"]) {
     const rows = await billedRows(requestId);
     expect(rows.map((row) => ({
       purpose: row.get("internal_call_purpose"), status: row.get("status_code"),
@@ -254,9 +321,11 @@ describe("Headroom compression and remote CCR", () => {
         { type: "function", name: "read_logs", parameters: { type: "object", properties: {} } },
       ]);
       expect(answer.usage.input_tokens_details).toMatchObject({
+        audio_tokens: 8, image_tokens: 0,
         cache_write_tokens: 20,
         cache_write_tokens_details: { ttl_30m_tokens: 20, ttl_12h_tokens: 0 },
       });
+      expect(answer.usage.output_tokens_details).toMatchObject({ audio_tokens: 0, image_tokens: 2 });
     }
 
     expect(headroom.calls.map((c) => [c.method, c.path, c.headers.authorization])).toEqual([
@@ -385,6 +454,18 @@ describe("Headroom compression and remote CCR", () => {
     expect(body.usage.input_tokens_details.cache_write_tokens_details).not.toHaveProperty("ttl_30m_tokens");
   });
 
+  test("bridged Responses projects additive Messages usage from both rounds", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(SURFACES[2], BRIDGED_MESSAGES);
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(upstream.calls.map((call) => call.path)).toEqual([SURFACES[1].path, SURFACES[1].path]);
+    expect(body.usage).toMatchObject({
+      input_tokens: 74, output_tokens: 10, total_tokens: 84,
+      input_tokens_details: { cached_tokens: 8, cache_creation_tokens: 12 },
+    });
+  });
+
   test.for(SURFACES.slice(0, 2))("$wire re-plans an application tool after retrieving context", async (surface, ctx) => {
     if (!app) return ctx.skip();
     const response = await generate(surface, mixedEntry(surface));
@@ -422,9 +503,14 @@ describe("Headroom compression and remote CCR", () => {
     expect(upstream.calls).toHaveLength(1);
   });
 
-  test.for([TRUNCATED_BODY, LARGE_BODY])("%s keeps the provider body-error classification", async (model, ctx) => {
+  test.for([
+    { entry: TRUNCATED_BODY, model: TRUNCATED_BODY, raw: true },
+    { entry: PROTECTED_TRUNCATION, model: TRUNCATED_BODY, raw: false },
+    { entry: TRUNCATED_TOOL, model: TRUNCATED_TOOL, raw: false },
+    { entry: LARGE_BODY, model: LARGE_BODY, raw: false },
+  ])("$entry keeps the provider body-error classification and safe capture", async ({ entry, model, raw }, ctx) => {
     if (!app) return ctx.skip();
-    const response = await generate(CHAT, model);
+    const response = await generate(CHAT, entry);
     expect(response.status).toBe(502);
     expect((await response.json()).error.type).toBe("upstream_decode_error");
     expect(headroom.calls.map((call) => call.path)).toEqual(["/v1/compress"]);
@@ -433,6 +519,81 @@ describe("Headroom compression and remote CCR", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].get("error_class")).toBe("upstream_decode");
     expect(rows[0].get("provider_request_id")).toBe(model);
+    const content = rows[0].get("response") ?? "";
+    if (raw) expect(content).toContain(TRUNCATED_TEXT);
+    else expect(content).not.toContain(TRUNCATED_TEXT);
+    expect(content).not.toContain(HASH);
+  });
+
+  test("a slow Headroom relay leaves the provider deadline and routing health independent", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(CHAT, SLOW_RELAY, { key: LOGICAL_KEY });
+    expect(response.status, await response.text()).toBe(200);
+    expect(upstream.calls.map((call) => call.body.model)).toEqual([SLOW_RELAY, SLOW_RELAY]);
+    const after = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(before, after, "aisix_deployment_cooled_down_total", {
+      model: "headroom-slow-relay-target",
+    })).toBe(0);
+  });
+
+  test("a slow provider continuation still times out and cools the target", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(CHAT, SLOW_PROVIDER);
+    expect(response.status, await response.text()).toBe(504);
+    expect(upstream.calls.map((call) => call.body.model)).toEqual([SLOW_PROVIDER, SLOW_PROVIDER]);
+    const after = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: SLOW_PROVIDER })).toBe(1);
+  });
+
+  test.for([LIMITED_MEMBER, LIMITED_PROVIDER_KEY])("$s rejects redrive at the actual target quota", async (entry, ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, entry);
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(429);
+    expect(body.error.type).toBe("rate_limit_exceeded");
+    if (entry === LIMITED_PROVIDER_KEY) {
+      expect(body.error.policy?.name).toBe("headroom-provider-request-quota");
+    }
+    expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(response.headers.get("x-ratelimit-limit")).toBe("1");
+    expect(response.headers.get("x-ratelimit-remaining")).toBe("0");
+    expect(response.headers.get("x-ratelimit-scope")).toBe(entry === LIMITED_PROVIDER_KEY ? "rpd" : "rpm");
+    expect(upstream.calls).toHaveLength(1);
+    const rows = await billedRows(response.headers.get("x-aisix-request-id"));
+    expect(rows).toHaveLength(2);
+    const child = rows.find((row) => row.get("internal_call_purpose") === "headroom_redrive");
+    expect(child?.get("prompt_tokens")).toBe("17");
+    expect(child?.get("completion_tokens")).toBe("3");
+    const terminal = rows.find((row) => !row.get("internal_call_purpose"));
+    expect(terminal?.get("status_code")).toBe("429");
+    expect(Number(terminal?.get("prompt_tokens") ?? "0")).toBe(0);
+  });
+
+  test("etcd activates the projected Headroom object and leaves a disabled PII row inactive", async (ctx) => {
+    if (!app) return ctx.skip();
+    const config = await fetch(`${app.metricsUrl}/status/config`).then((status) => status.json());
+    expect(config.partially_compatible).not.toContainEqual(expect.objectContaining({
+      resource_kind: "guardrails", field: "headroom",
+    }));
+    const disabled = await generate(CHAT, CARRIER_OFF);
+    expect(disabled.status).toBe(200);
+    expect(headroom.calls).toHaveLength(0);
+    expect(upstream.calls).toHaveLength(1);
+    expect(JSON.stringify(upstream.calls[0].body)).toContain(DIAGNOSTIC);
+
+    const blocked = await generate(CHAT, CARRIER_ON, { blocked: true });
+    expect(blocked.status).toBe(422);
+    expect(headroom.calls).toHaveLength(0);
+    expect(upstream.calls).toHaveLength(1);
+
+    const enabled = await generate(CHAT, CARRIER_ON);
+    expect(enabled.status, await enabled.text()).toBe(200);
+    expect(headroom.calls).toHaveLength(3);
+    expectMasked(headroom.calls[0].body);
+    expect(JSON.stringify(upstream.calls[1].body)).toContain(SUMMARY);
+    await expectBilledRounds(enabled.headers.get("x-aisix-request-id"));
   });
 
   test.for([DUPLICATE_CALL, DUPLICATE_RESULT])("%s cannot reach a second provider call", async (model, ctx) => {
@@ -492,6 +653,28 @@ describe("Headroom compression and remote CCR", () => {
     });
   });
 
+  test.for(SURFACES)("$wire estimates the final prompt from the physical continuation", async (surface, ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(surface, finalUsageEntry(surface));
+    const answer = await response.json();
+    expect(response.status, JSON.stringify(answer)).toBe(200);
+    expect(upstream.calls).toHaveLength(2);
+    expect(JSON.stringify(upstream.calls[0].body)).toContain(SUMMARY);
+    const continuation = JSON.stringify(upstream.calls[1].body);
+    expect(continuation).toContain(RETRIEVED_EXCERPT.split("\n")[0]);
+    expect(continuation).not.toContain(LOGS.split("\n")[0]);
+    const rows = await billedRows(response.headers.get("x-aisix-request-id"));
+    const terminal = rows.find((row) => !row.get("internal_call_purpose"));
+    expect(terminal?.get("usage_estimated")).toBe("true");
+    expect(Number(terminal?.get("completion_tokens") ?? "0")).toBe(0);
+    const prompt = Number(terminal?.get("prompt_tokens"));
+    expect(prompt).toBeGreaterThan(0);
+    expect(prompt).toBeLessThan(500);
+    expect(answer.usage).toMatchObject(surface.wire === "chat"
+      ? { prompt_tokens: prompt + 17, completion_tokens: 3 }
+      : { input_tokens: prompt + 17, output_tokens: 3 });
+  });
+
   test("a failed response relay still records the completed provider call once", async (ctx) => {
     if (!app) return ctx.skip();
     const response = await generate(CHAT, FAILED_RELAY);
@@ -510,6 +693,8 @@ describe("Headroom compression and remote CCR", () => {
     const terminal = rows.find((row) => !row.get("internal_call_purpose"));
     expect(terminal?.get("status_code")).toBe("502");
     expect(Number(terminal?.get("prompt_tokens") ?? "0")).toBe(0);
+    expect(terminal?.get("response") ?? "").not.toContain(RETRIEVE);
+    expect(terminal?.get("response") ?? "").not.toContain(HASH);
   });
 
   test.for([
@@ -583,6 +768,20 @@ describe("Headroom compression and remote CCR", () => {
     expect(sent).not.toContain(RETRIEVE);
     expect(sent).not.toContain(HASH);
     expect(sent).not.toContain(DIAGNOSTIC);
+  });
+
+  test("streaming fallback estimates the compressed prompt while preserving reported zero", async (ctx) => {
+    if (!app) return ctx.skip();
+    finishStream();
+    const response = await generate(CHAT, finalUsageEntry(CHAT), { stream: true });
+    expect(response.status, await response.text()).toBe(200);
+    expect(upstream.calls).toHaveLength(1);
+    expect(JSON.stringify(upstream.calls[0].body)).toContain(SUMMARY);
+    const [row] = await billedRows(response.headers.get("x-aisix-request-id"));
+    expect(row.get("usage_estimated")).toBe("true");
+    expect(Number(row.get("prompt_tokens"))).toBeGreaterThan(0);
+    expect(Number(row.get("prompt_tokens"))).toBeLessThan(500);
+    expect(Number(row.get("completion_tokens") ?? "0")).toBe(0);
   });
 
   test.for(failures)("$entry returns $status when compression fails", async ({ entry, model, label, status, failOpen }, ctx) => {

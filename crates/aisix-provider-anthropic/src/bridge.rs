@@ -411,15 +411,16 @@ impl Bridge for AnthropicBridge {
         let request_id = ctx.request_id.clone();
         let headers =
             build_request_headers(key, api_version, &request_id, false, &ctx.header_ctx())?;
-        let outbound = aisix_gateway::headroom::prepare(
+        let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Messages,
             upstream,
         )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
+        with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
