@@ -9,9 +9,11 @@
 
 use aisix_core::models::schema::{
     resource_root_schema, unknown_field_paths, validate_apikey, validate_cache_policy,
-    validate_guardrail, validate_guardrail_attachment, validate_guardrail_lenient,
-    validate_observability_exporter, validate_provider_key, validate_rate_limit_policy, RESOURCES,
+    validate_guardrail, validate_guardrail_attachment, validate_guardrail_lenient, validate_model,
+    validate_model_lenient, validate_observability_exporter, validate_provider_key,
+    validate_rate_limit_policy, RESOURCES,
 };
+use aisix_core::Model;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -49,6 +51,63 @@ fn check(
                 "expected REJECT for `{label}`, but it was accepted"
             );
         }
+    }
+}
+
+#[test]
+fn mid_conversation_system_is_a_direct_generation_model_setting() {
+    let direct = json!({
+        "display_name": "direct",
+        "provider": "openai",
+        "model_name": "chat",
+        "provider_key_id": "key"
+    });
+    let mut configured = direct.clone();
+    for policy in ["preserve", "as_user"] {
+        configured["mid_conversation_system"] = json!(policy);
+        validate_model(&configured).unwrap();
+        validate_model_lenient(&configured).unwrap();
+    }
+    configured["mid_conversation_system"] = json!("unsupported");
+    assert!(validate_model(&configured).is_err());
+    assert!(validate_model_lenient(&configured).is_err());
+
+    let mut embedding = direct;
+    embedding["embedding"] = json!({"dimensions": 128});
+    for mut model in [
+        embedding,
+        json!({
+            "display_name": "routing",
+            "routing": {"strategy": "failover", "targets": [{"model": "direct"}]}
+        }),
+        json!({
+            "display_name": "ensemble",
+            "ensemble": {"panel": [{"model": "direct"}], "judge": {"model": "direct"}}
+        }),
+        json!({
+            "display_name": "semantic",
+            "semantic": {
+                "embedding_model": "embedding",
+                "routes": [{"name": "chat", "target": "direct", "examples": ["hi"]}],
+                "default": "direct",
+                "match": {"threshold": 0.5}
+            }
+        }),
+    ] {
+        validate_model(&model).unwrap();
+        model["mid_conversation_system"] = json!("preserve");
+        let error = validate_model(&model).unwrap_err();
+        assert!(
+            error.message.contains("`mid_conversation_system`"),
+            "{error}"
+        );
+        validate_model_lenient(&model).unwrap();
+        let mut loaded: Model = serde_json::from_value(model).unwrap();
+        assert_eq!(
+            loaded.strip_kind_inapplicable(),
+            ["mid_conversation_system"]
+        );
+        assert!(loaded.mid_conversation_system.is_none());
     }
 }
 

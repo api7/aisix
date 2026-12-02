@@ -20,7 +20,8 @@ use aisix_gateway::{
     SseDecoder, SseEvent,
 };
 use aisix_provider_openai::wire::{
-    build_request, messages_from, response_into_chat_response, stream_chunk_into_chat_chunks,
+    build_request, messages_with_system_policy, response_into_chat_response,
+    stream_chunk_into_chat_chunks, translated_chat_has_mid_instruction, with_system_placement_hint,
     DeveloperRoleMode, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 use futures::StreamExt;
@@ -387,8 +388,9 @@ async fn send(
     stream: bool,
 ) -> Result<(reqwest::Response, Instant, Option<Duration>), BridgeError> {
     let (req, deadline) = inline_remote_images(req, ctx).await?;
-    let body = {
-        let messages = messages_from(&req, DeveloperRoleMode::Preserve);
+    let (body, has_mid_instruction) = {
+        let messages =
+            messages_with_system_policy(&req, DeveloperRoleMode::Preserve, false, &ctx.model);
         let mut body = serde_json::to_value(build_request(
             &req,
             capability_id(model_id),
@@ -397,10 +399,11 @@ async fn send(
         ))
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         shape_body(&mut body);
-        bytes::Bytes::from(
+        let bytes = bytes::Bytes::from(
             serde_json::to_vec(&body)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
-        )
+        );
+        (bytes, translated_chat_has_mid_instruction(&req, &body))
     };
     drop(req);
     let body = aisix_gateway::headroom::marker_free_body(
@@ -455,10 +458,14 @@ async fn send(
     .await?;
     let resp = aisix_gateway::tap_upstream_response(resp);
     if !resp.status().is_success() {
-        return Err(
+        let error =
             aisix_gateway::upstream_error_within(deadline, resp, |resp| http_error(resp, started))
-                .await,
-        );
+                .await;
+        return Err(with_system_placement_hint(
+            error,
+            has_mid_instruction,
+            &ctx.model,
+        ));
     }
     Ok((resp, started, deadline))
 }

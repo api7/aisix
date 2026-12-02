@@ -46,8 +46,9 @@ use crate::overrides::{
 use crate::reasoning::{is_reasoning_model, ReasoningFamily};
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_instruction_fallback, response_into_chat_response, stream_chunk_into_chat_chunks,
-    DeveloperRoleMode, OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    messages_with_system_policy, response_into_chat_response, stream_chunk_into_chat_chunks,
+    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
+    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 /// Whether this dispatch moves a reasoning model's `max_tokens` to
@@ -205,12 +206,16 @@ fn chat_messages<'a>(
     url: &EndpointUrl,
 ) -> Vec<crate::wire::OpenAiMessage<'a>> {
     if !req.translated_from_other_api {
-        messages_from(req, developer_role_mode(ctx))
-    } else if matches!(url, EndpointUrl::Parsed(url) if url.host_str() == Some("api.openai.com")) {
-        messages_from(req, DeveloperRoleMode::Preserve)
-    } else {
-        messages_with_instruction_fallback(req)
+        return messages_from(req, developer_role_mode(ctx));
     }
+    let official =
+        matches!(url, EndpointUrl::Parsed(url) if url.host_str() == Some("api.openai.com"));
+    let mode = if official {
+        DeveloperRoleMode::Preserve
+    } else {
+        DeveloperRoleMode::MapToSystem
+    };
+    messages_with_system_policy(req, mode, !official, &ctx.model)
 }
 
 impl Default for OpenAiBridge {
@@ -565,7 +570,7 @@ impl Bridge for OpenAiBridge {
             ],
             || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
         )?;
-        let body = {
+        let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
             let outbound = prepare_outbound_body(
@@ -576,7 +581,10 @@ impl Bridge for OpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            outbound_bytes(&outbound)?
+            (
+                outbound_bytes(&outbound)?,
+                translated_chat_has_mid_instruction(&req, &outbound),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -597,7 +605,12 @@ impl Bridge for OpenAiBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
 
@@ -821,7 +834,7 @@ impl Bridge for OpenAiBridge {
             ],
             || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
         )?;
-        let body = {
+        let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);
             let outbound = prepare_outbound_body(
@@ -832,7 +845,10 @@ impl Bridge for OpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            outbound_bytes(&outbound)?
+            (
+                outbound_bytes(&outbound)?,
+                translated_chat_has_mid_instruction(&req, &outbound),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -852,12 +868,15 @@ impl Bridge for OpenAiBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         // Snapshot the response-side override knobs onto the stream
@@ -1778,7 +1797,9 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
     }
 
     #[test]
-    fn converted_instructions_follow_the_actual_chat_endpoint() {
+    fn converted_instructions_follow_the_target_policy_for_every_chat_endpoint() {
+        use aisix_core::models::MidConversationSystem::{AsUser, Preserve};
+
         let mut req = ChatFormat::new(
             "my-gpt4",
             vec![
@@ -1788,20 +1809,35 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
             ],
         );
         req.translated_from_other_api = true;
-        for (provider, url, reminder_role) in [
+        for (provider, url, policy, reminder_role) in [
             (
                 "openai",
                 "https://api.openai.com/v1/chat/completions",
+                None,
                 "developer",
             ),
             (
                 "openai",
                 "https://compatible.example/v1/chat/completions",
+                Some(Preserve),
+                "system",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions",
+                Some(AsUser),
+                "user",
+            ),
+            (
+                "byo",
+                "https://compatible.example/v1/chat/completions",
+                Some(AsUser),
                 "user",
             ),
             (
                 "byo",
                 "https://api.openai.com/v1/chat/completions",
+                None,
                 "developer",
             ),
         ] {
@@ -1811,7 +1847,9 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
                 "api_key": "sk-test",
             }))
             .unwrap();
-            let ctx = BridgeContext::new("rid", sample_model(), Arc::new(pk));
+            let mut model = sample_model();
+            Arc::make_mut(&mut model).mid_conversation_system = policy;
+            let ctx = BridgeContext::new("rid", model, Arc::new(pk));
             let url = EndpointUrl::Parsed(url.parse().unwrap());
             let messages = chat_messages(&req, &ctx, &url);
             let roles: Vec<_> = messages.iter().map(|m| m.role).collect();

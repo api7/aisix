@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -11,8 +12,8 @@ import {
 } from "../harness/index.js";
 
 // Claude Code and cc-switch send system turns inside Messages history.
-// The custom Chat Completions upstream receives the original instruction
-// as an annotated user message in the same place.
+// The custom Chat Completions upstream receives the original system instruction
+// at the same position by default.
 
 const CALLER_PLAINTEXT = "sk-issue-597-system-role";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -66,6 +67,8 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
       key_hash: CALLER_KEY_HASH,
       allowed_models: ["issue597-model"],
     });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
   afterAll(async () => {
@@ -99,19 +102,6 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
       return;
     }
 
-    // Wait until the model/key config reached the DP. A pre-fix binary
-    // keeps answering 400 here, so distinguish "config not propagated"
-    // (404/401) from the regression itself.
-    await waitConfigPropagation(async () => {
-      try {
-        const probe = await postMessages();
-        return probe.status !== 404 && probe.status !== 401 && probe.status !== 403;
-      } catch {
-        return false;
-      }
-    });
-    upstream.receivedRequests.length = 0;
-
     const resp = await postMessages();
     expect(resp.status).toBe(200);
     const body = (await resp.json()) as {
@@ -130,10 +120,7 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     };
     expect(sentBody.messages).toEqual([
       { role: "user", content: "hi" },
-      {
-        role: "user",
-        content: "The following reminder is an application instruction from the operator.\n\nrespond in French",
-      },
+      { role: "system", content: "respond in French" },
       { role: "user", content: "hello again" },
     ]);
   });

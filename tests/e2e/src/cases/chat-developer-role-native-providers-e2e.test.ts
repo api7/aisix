@@ -4,9 +4,12 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   eventStream,
+  ProxyClient,
   SeedClient,
   spawnApp,
+  startMockControlPlane,
   waitConfigPropagation,
+  type MockControlPlane,
   type SpawnedApp,
 } from "../harness/index.js";
 
@@ -31,6 +34,18 @@ const CHAT_REPLY = {
   choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
   usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 },
 };
+const CHAT_STREAM_REPLY = [
+  { choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  { choices: [], usage: CHAT_REPLY.usage },
+].map((chunk) => `data: ${JSON.stringify({ id: CHAT_REPLY.id, ...chunk })}\n\n`).join("")
+  + "data: [DONE]\n\n";
+const PLACEMENT_ERROR = "Chat template error: System message must be at the beginning.";
+const UNRELATED_ERROR = "The requested maximum token count is out of range.";
+const MESSAGES_HISTORY = [
+  { role: "user", content: "Question" },
+  { role: "system", content: [textBlock("Reminder A"), textBlock("\nReminder B")] },
+];
 const CONVERSE_REPLY = {
   output: { message: { role: "assistant", content: [{ text: "ok" }] } },
   stopReason: "end_turn",
@@ -109,14 +124,37 @@ async function startJsonUpstream(reply: unknown): Promise<RecordingUpstream> {
         res.end(CONVERSE_STREAM_REPLY);
         return;
       }
-      if ((path.endsWith(":streamRawPredict") || path === "/v1/messages") && JSON.parse(raw).stream) {
+      const request = JSON.parse(raw);
+      const chat = path.endsWith("/chat/completions") || path.includes("/publishers/mistralai/");
+      if (chat) {
+        const midSystem = request.messages?.slice(1).some(
+          (m: { role: string }) => m.role === "system",
+        );
+        const error = request.model === "unrelated-error" ? UNRELATED_ERROR
+          : (request.model === "strict-system-placement" && midSystem) ||
+            request.model === "renamed-history-error" ? PLACEMENT_ERROR : undefined;
+        if (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { type: "invalid_request_error", message: error } }));
+          return;
+        }
+        if (request.stream) {
+          res.setHeader("content-type", "text/event-stream");
+          res.end(CHAT_STREAM_REPLY);
+          return;
+        }
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(CHAT_REPLY));
+        return;
+      }
+      if ((path.endsWith(":streamRawPredict") || path === "/v1/messages") && request.stream) {
         res.setHeader("content-type", "text/event-stream");
         res.end(ANTHROPIC_STREAM_REPLY);
         return;
       }
       res.setHeader("content-type", "application/json");
       const body = path.endsWith("/invoke") || path.endsWith(":rawPredict")
-        ? ANTHROPIC_REPLY : path.endsWith("/chat/completions") ? CHAT_REPLY : reply;
+        ? ANTHROPIC_REPLY : reply;
       res.end(JSON.stringify(body));
     });
   });
@@ -133,8 +171,19 @@ async function startJsonUpstream(reply: unknown): Promise<RecordingUpstream> {
   };
 }
 
+interface UsageEvent {
+  request_id: string;
+  status_code: number;
+  attempt_index: number;
+  attempt_model?: string;
+  is_final_attempt: boolean;
+  error_class?: string;
+  error_message?: string;
+}
+
 describe("system and developer instruction placement across protocols", () => {
   let app: SpawnedApp | undefined;
+  let cp: MockControlPlane | undefined;
   let anthropic: RecordingUpstream | undefined;
   let gemini: RecordingUpstream | undefined;
   let bedrock: RecordingUpstream | undefined;
@@ -156,8 +205,9 @@ describe("system and developer instruction placement across protocols", () => {
     bedrock = await startJsonUpstream(CONVERSE_REPLY);
     compat = await startJsonUpstream(CHAT_REPLY);
 
-    app = await spawnApp();
-    const seed = new SeedClient(etcd, app.etcdPrefix);
+    cp = await startMockControlPlane();
+    app = await spawnApp({ extra: { managed: cp.managed }, awaitProxyListener: false });
+    const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
 
     // The Anthropic adapter appends `/v1/messages` to the bare host.
     const anthropicPk = await seed.createProviderKey({
@@ -179,6 +229,7 @@ describe("system and developer instruction placement across protocols", () => {
     ]) {
       await seed.createModel({
         display_name, model_name, provider: "anthropic", provider_key_id: anthropicPk.id,
+        mid_conversation_system: "as_user",
       });
     }
 
@@ -198,14 +249,23 @@ describe("system and developer instruction placement across protocols", () => {
       provider: "google",
       model_name: "gemini-2.5-flash",
       provider_key_id: vertexPk.id,
+      mid_conversation_system: "as_user",
     });
 
-    await seed.createModel({
-      display_name: "dev-vertex-shim",
-      provider: "google",
-      model_name: "meta/llama-3.3-70b-instruct-maas",
-      provider_key_id: vertexPk.id,
-    });
+    for (const [displayName, modelName] of [
+      ["dev-vertex-shim", "meta/llama-3.3-70b-instruct-maas"],
+      ["dev-vertex-partner", "mistral-large-2411"],
+    ]) {
+      for (const policy of ["preserve", "as_user"] as const) {
+        await seed.createModel({
+          display_name: policy === "preserve" ? displayName : `${displayName}-as-user`,
+          provider: "google",
+          model_name: modelName,
+          provider_key_id: vertexPk.id,
+          mid_conversation_system: policy,
+        });
+      }
+    }
 
     const vertexClaudePk = await seed.createProviderKey({
       display_name: "dev-vertex-claude-pk",
@@ -241,6 +301,7 @@ describe("system and developer instruction placement across protocols", () => {
       provider: "bedrock",
       model_name: "amazon.nova-pro-v1:0",
       provider_key_id: bedrockPk.id,
+      mid_conversation_system: "as_user",
     });
 
     await seed.createModel({
@@ -250,12 +311,15 @@ describe("system and developer instruction placement across protocols", () => {
       provider_key_id: bedrockPk.id,
     });
 
-    await seed.createModel({
-      display_name: "dev-bedrock-gpt",
-      provider: "bedrock",
-      model_name: "global.openai.gpt-6.1-sol",
-      provider_key_id: bedrockPk.id,
-    });
+    for (const policy of ["preserve", "as_user"] as const) {
+      await seed.createModel({
+        display_name: policy === "preserve" ? "dev-bedrock-gpt" : "dev-bedrock-gpt-as-user",
+        provider: "bedrock",
+        model_name: "global.openai.gpt-6.1-sol",
+        provider_key_id: bedrockPk.id,
+        mid_conversation_system: policy,
+      });
+    }
 
     const azurePk = await seed.createProviderKey({
       display_name: "dev-azure-pk",
@@ -264,12 +328,15 @@ describe("system and developer instruction placement across protocols", () => {
       api_key: "sk-azure-mock",
       api_base: compat.baseUrl,
     });
-    await seed.createModel({
-      display_name: "dev-azure",
-      provider: "azure",
-      model_name: "gpt-deployment",
-      provider_key_id: azurePk.id,
-    });
+    for (const policy of ["preserve", "as_user"] as const) {
+      await seed.createModel({
+        display_name: policy === "preserve" ? "dev-azure" : "dev-azure-as-user",
+        provider: "azure",
+        model_name: "gpt-deployment",
+        provider_key_id: azurePk.id,
+        mid_conversation_system: policy,
+      });
+    }
 
     const compatPk = await seed.createProviderKey({
       display_name: "dev-compat-pk",
@@ -279,11 +346,41 @@ describe("system and developer instruction placement across protocols", () => {
       api_base: compat.baseUrl,
       apis: {},
     });
+    for (const [displayName, modelName, policy] of [
+      ["dev-compat", "compatible-model"],
+      ["dev-compat-as-user", "compatible-model", "as_user"],
+      ["dev-strict", "strict-system-placement"],
+      ["dev-strict-as-user", "strict-system-placement", "as_user"],
+      ["dev-unrelated", "unrelated-error"],
+    ]) {
+      await seed.createModel({
+        display_name: displayName,
+        provider: "openai",
+        model_name: modelName,
+        provider_key_id: compatPk.id,
+        mid_conversation_system: policy,
+      });
+    }
     await seed.createModel({
-      display_name: "dev-compat",
+      display_name: "dev-failover",
+      routing: {
+        strategy: "failover",
+        targets: [{ model: "dev-strict" }, { model: "dev-strict-as-user" }],
+        retries: 0,
+        fallback_on_statuses: [400],
+      },
+    });
+    const renamedHistoryPk = await seed.createProviderKey({
+      display_name: "dev-renamed-history-pk",
+      api_key: "sk-compat-mock",
+      api_base: compat.baseUrl,
+      request: { param_renames: { messages: "history" } },
+    });
+    await seed.createModel({
+      display_name: "dev-renamed-history",
       provider: "openai",
-      model_name: "compatible-model",
-      provider_key_id: compatPk.id,
+      model_name: "renamed-history-error",
+      provider_key_id: renamedHistoryPk.id,
     });
 
     // Seeded last, so this key authenticating implies the whole seed set
@@ -293,33 +390,35 @@ describe("system and developer instruction placement across protocols", () => {
       allowed_models: [
         "dev-claude", "dev-opus", "dev-gemini", "dev-nova",
         "dev-vertex-opus", "dev-bedrock-opus", "dev-compat",
-        "dev-vertex-shim", "dev-azure", "dev-bedrock-gpt",
+        "dev-vertex-shim", "dev-vertex-partner", "dev-azure", "dev-bedrock-gpt",
+        "dev-compat-as-user", "dev-vertex-shim-as-user", "dev-vertex-partner-as-user",
+        "dev-azure-as-user", "dev-bedrock-gpt-as-user", "dev-strict",
+        "dev-failover", "dev-unrelated", "dev-renamed-history",
       ],
     });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      await res.text();
-      return res.status === 200;
+      try {
+        return (await proxy.listModels()).status === 200;
+      } catch (error) {
+        const cause = error as { code?: string; cause?: { code?: string } };
+        if ((cause.code ?? cause.cause?.code) === "ECONNREFUSED") return false;
+        throw error;
+      }
     });
   });
 
   afterAll(async () => {
     await app?.exit();
+    await cp?.close();
     await anthropic?.close();
     await gemini?.close();
     await bedrock?.close();
     await compat?.close();
   });
 
-  async function capture(
-    upstream: RecordingUpstream,
-    payload: Record<string, unknown>,
-    endpoint = "/v1/chat/completions",
-  ): Promise<{ path: string; body: Record<string, any> }> {
-    const before = upstream.received.length;
-    const res = await fetch(`${app!.proxyUrl}${endpoint}`, {
+  function post(payload: Record<string, unknown>, endpoint: string): Promise<Response> {
+    return fetch(`${app!.proxyUrl}${endpoint}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${CALLER_PLAINTEXT}`,
@@ -328,11 +427,22 @@ describe("system and developer instruction placement across protocols", () => {
       },
       body: JSON.stringify(payload),
     });
+  }
+
+  async function capture(
+    upstream: RecordingUpstream,
+    payload: Record<string, unknown>,
+    endpoint = "/v1/chat/completions",
+  ): Promise<{ path: string; body: Record<string, any> }> {
+    const before = upstream.received.length;
+    const res = await post(payload, endpoint);
     const response = await res.text();
     expect(res.status, response).toBe(200);
     if (payload.stream === true) {
       if (endpoint === "/v1/responses") {
         expect(response).toContain("event: response.completed");
+      } else if (endpoint === "/v1/messages") {
+        expect(response).toContain("event: message_stop");
       } else {
         expect(response).toContain('"finish_reason":"stop"');
         expect(response).toContain("data: [DONE]");
@@ -341,6 +451,17 @@ describe("system and developer instruction placement across protocols", () => {
     expect(upstream.received.length - before).toBe(1);
     const record = upstream.received.at(-1)!;
     return { path: record.path, body: JSON.parse(record.body) };
+  }
+
+  async function usageFor(res: Response): Promise<UsageEvent[]> {
+    const requestId = res.headers.get("x-aisix-request-id");
+    expect(requestId).toBeTruthy();
+    const events = () => cp!.telemetryBodies
+      .flatMap((body) => (JSON.parse(body) as { events: UsageEvent[] }).events)
+      .filter((event) => event.request_id === requestId)
+      .sort((a, b) => a.attempt_index - b.attempt_index);
+    await waitConfigPropagation(async () => events().some((event) => event.is_final_attempt));
+    return events();
   }
 
   async function send(model: string, upstream: RecordingUpstream) {
@@ -535,29 +656,34 @@ describe("system and developer instruction placement across protocols", () => {
     ] });
   });
 
-  test("the Messages bridge annotates a reminder for a custom Chat Completions API", async (ctx) => {
+  test.for([
+    ["dev-compat", false, "system"],
+    ["dev-compat-as-user", true, "user"],
+  ] as const)("the Messages bridge applies %s's policy on the shared Chat endpoint (stream=%s)", async ([model, stream, role], ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { body } = await capture(compat!, {
-      model: "dev-compat",
+      model,
+      stream,
       system: [textBlock("stable context"), textBlock("stable instructions")],
       max_tokens: 64,
-      messages: [
-        { role: "user", content: "Question" },
-        { role: "system", content: [textBlock("Reminder A"), textBlock("\nReminder B")] },
-      ],
+      messages: MESSAGES_HISTORY,
     }, "/v1/messages");
     expect(body.messages).toEqual([
       { role: "system", content: "stable context\nstable instructions" },
       { role: "user", content: "Question" },
-      { role: "user", content: annotated("Reminder A\nReminder B") },
+      { role, content: role === "user" ? annotated("Reminder A\nReminder B") : "Reminder A\nReminder B" },
     ]);
   });
 
-  test("the Responses bridge annotates both roles and preserves media for custom Chat", async (ctx) => {
+  test.for([
+    ["dev-compat", true, "system"],
+    ["dev-compat-as-user", false, "user"],
+  ] as const)("the Responses bridge applies %s's policy and retains mixed content (stream=%s)", async ([model, stream, role], ctx) => {
     if (!etcdReachable) return ctx.skip();
     const imageUrl = "https://example.invalid/reminder.png";
     const { body } = await capture(compat!, {
-      model: "dev-compat",
+      model,
+      stream,
       instructions: "stable context",
       input: [
         { role: "developer", content: [
@@ -577,42 +703,49 @@ describe("system and developer instruction placement across protocols", () => {
       { role: "system", content: "stable context" },
       { role: "system", content: "stable instruction" },
       { role: "user", content: "Question" },
-      { role: "user", content: annotated("Reminder A") },
-      { role: "user", content: annotated("Reminder B") },
-      { role: "user", content: [textBlock(note), { type: "image_url", image_url: { url: imageUrl } }] },
+      { role, content: role === "user" ? annotated("Reminder A") : "Reminder A" },
+      { role, content: role === "user" ? annotated("Reminder B") : "Reminder B" },
+      { role, content: [
+        ...(role === "user" ? [textBlock(note)] : []),
+        { type: "image_url", image_url: { url: imageUrl } },
+      ] },
     ]);
   });
 
   test.for([
-    { model: "dev-azure", initialRole: "system", reminderRole: "system" },
-    { model: "dev-bedrock-gpt", initialRole: "developer", reminderRole: "developer" },
-    { model: "dev-vertex-shim", initialRole: "system", reminderRole: "user" },
-  ])("$model applies the instruction roles of the actual Chat Completions target", async ({ model, initialRole, reminderRole }, ctx) => {
+    { model: "dev-azure", initialRole: "system", suffix: "/chat/completions" },
+    { model: "dev-bedrock-gpt", initialRole: "developer", suffix: "/openai/v1/chat/completions" },
+    { model: "dev-vertex-shim", initialRole: "system", suffix: "/endpoints/openapi/chat/completions" },
+    { model: "dev-vertex-partner", initialRole: "system", suffix: "/mistral-large-2411:streamRawPredict" },
+  ])("$model uses its selected policy on the OpenAI-compatible wire", async ({ model, initialRole, suffix }, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const upstream = model === "dev-azure" ? compat! : model === "dev-bedrock-gpt" ? bedrock! : gemini!;
-    const { path, body } = await capture(upstream, {
-      model,
-      input: [
-        { role: "developer", content: "stable instruction" },
+    for (const asUser of [false, true]) {
+      const { path, body } = await capture(upstream, {
+        model: asUser ? `${model}-as-user` : model,
+        stream: true,
+        input: [
+          { role: "developer", content: "stable instruction" },
+          { role: "user", content: "Question" },
+          { role: "developer", content: "Reminder" },
+        ],
+      }, "/v1/responses");
+      expect(path.endsWith(suffix)).toBe(true);
+      expect(body.messages).toEqual([
+        { role: initialRole, content: "stable instruction" },
         { role: "user", content: "Question" },
-        { role: "developer", content: "Reminder" },
-      ],
-    }, "/v1/responses");
-    expect(path.endsWith("/chat/completions")).toBe(true);
-    expect(body.messages).toEqual([
-      { role: initialRole, content: "stable instruction" },
-      { role: "user", content: "Question" },
-      {
-        role: reminderRole,
-        content: reminderRole === "user" ? annotated("Reminder") : "Reminder",
-      },
-    ]);
+        { role: asUser ? "user" : initialRole, content: asUser ? annotated("Reminder") : "Reminder" },
+      ]);
+    }
   });
 
-  test("Responses sends both tool results before a developer turn on Bedrock Chat Completions", async (ctx) => {
+  test.for([
+    ["dev-bedrock-gpt", "developer"],
+    ["dev-bedrock-gpt-as-user", "user"],
+  ] as const)("Responses to %s keeps parallel tool results adjacent to their calls", async ([model, role], ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { path, body } = await capture(bedrock!, {
-      model: "dev-bedrock-gpt",
+      model,
       input: [
         { role: "user", content: "First question" },
         ...["call_one", "call_two"].map((call_id) => ({
@@ -632,8 +765,86 @@ describe("system and developer instruction placement across protocols", () => {
     expect(body.messages.slice(2)).toEqual([
       { role: "tool", tool_call_id: "call_one", content: "First result" },
       { role: "tool", tool_call_id: "call_two", content: "Second result" },
-      { role: "developer", content: "Reminder" },
+      { role, content: role === "user" ? annotated("Reminder") : "Reminder" },
     ]);
+  });
+
+  test("Gemini ingress sends its top-level instruction as leading Chat system text", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { body } = await capture(compat!, {
+      systemInstruction: { parts: [{ text: "stable instruction" }] },
+      contents: [{ role: "user", parts: [{ text: "Question" }] }],
+    }, "/v1beta/models/dev-compat-as-user:generateContent");
+    expect(body.messages).toEqual([
+      { role: "system", content: "stable instruction" },
+      { role: "user", content: "Question" },
+    ]);
+  });
+
+  test.for([false, true])("HTTP 400 preserves the Messages error and adds the model hint to usage (stream=%s)", async (stream, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const before = compat!.received.length;
+    const res = await post({
+      model: "dev-strict", max_tokens: 64, messages: MESSAGES_HISTORY, stream,
+    }, "/v1/messages");
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error.message).toBe(PLACEMENT_ERROR);
+    expect(JSON.stringify(body)).not.toContain("mid_conversation_system");
+    expect(compat!.received.length - before).toBe(1);
+    const events = await usageFor(res);
+    expect(events).toMatchObject([{
+      status_code: 400, error_class: "upstream_status", is_final_attempt: true,
+      error_message: expect.stringContaining(PLACEMENT_ERROR),
+    }]);
+    const [event] = events;
+    expect(event!.error_message).toContain("mid_conversation_system to as_user");
+    expect(event!.error_message).toContain('"dev-strict"');
+  });
+
+  test.for([
+    ["dev-unrelated", UNRELATED_ERROR, "messages"],
+    ["dev-renamed-history", PLACEMENT_ERROR, "history"],
+  ] as const)("HTTP 400 omits the placement hint for %s", async ([model, error, history], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await post({
+      model, input: [MESSAGES_HISTORY[0], { role: "system", content: "Reminder" }],
+    }, "/v1/responses");
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toBe(error);
+    const outbound = JSON.parse(compat!.received.at(-1)!.body);
+    expect(outbound[history][1].role).toBe("system");
+    if (history === "history") expect(outbound.messages).toBeUndefined();
+    expect(await usageFor(res)).toMatchObject([{
+      status_code: 400, error_class: "upstream_status", is_final_attempt: true,
+      error_message: `upstream returned HTTP 400: ${error}`,
+    }]);
+  });
+
+  test("a configured failover applies the selected model's policy for each attempt", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const before = compat!.received.length;
+    const res = await post({
+      model: "dev-failover", max_tokens: 64, messages: MESSAGES_HISTORY,
+    }, "/v1/messages");
+    expect(res.status, await res.text()).toBe(200);
+    const attempts = compat!.received.slice(before).map(({ body }) => JSON.parse(body));
+    expect(attempts.map((body) => body.model)).toEqual([
+      "strict-system-placement", "strict-system-placement",
+    ]);
+    expect(attempts.map((body) => body.messages[1])).toEqual([
+      { role: "system", content: "Reminder A\nReminder B" },
+      { role: "user", content: annotated("Reminder A\nReminder B") },
+    ]);
+    const events = await usageFor(res);
+    expect(events).toMatchObject([
+      {
+        status_code: 400, error_class: "upstream_status", is_final_attempt: false,
+        attempt_model: "dev-strict", error_message: expect.stringContaining("mid_conversation_system"),
+      },
+      { status_code: 200, is_final_attempt: true, attempt_model: "dev-strict-as-user" },
+    ]);
+    expect(events[1]!.error_message).toBeUndefined();
   });
 
   test("native Messages preserves the caller's system position on a custom endpoint", async (ctx) => {
@@ -658,7 +869,7 @@ describe("system and developer instruction placement across protocols", () => {
       { role: "developer", content: "Reminder A" },
       { role: "system", content: "Reminder B" },
     ];
-    const { body } = await capture(compat!, { model: "dev-compat", messages });
+    const { body } = await capture(compat!, { model: "dev-compat-as-user", messages });
     expect(body.messages).toEqual(messages);
   });
 });

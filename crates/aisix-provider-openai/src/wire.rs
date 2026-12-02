@@ -29,13 +29,15 @@
 
 use std::borrow::Cow;
 
+use aisix_core::models::{MidConversationSystem, Model};
 use aisix_gateway::instructions;
 use aisix_gateway::{
-    ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
-    UsageStats,
+    BridgeError, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
+    FinishReason, Role, UsageStats,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenAiRequest<'a> {
@@ -182,19 +184,34 @@ pub fn messages_from(
     req: &ChatFormat,
     developer_role_mode: DeveloperRoleMode,
 ) -> Vec<OpenAiMessage<'_>> {
-    encode_messages(req, developer_role_mode, false)
+    encode_messages(
+        req,
+        developer_role_mode,
+        false,
+        MidConversationSystem::Preserve,
+    )
 }
 
-/// A compatible endpoint accepts leading `system` instructions and receives
-/// translated reminders as annotated user messages.
-pub fn messages_with_instruction_fallback(req: &ChatFormat) -> Vec<OpenAiMessage<'_>> {
-    encode_messages(req, DeveloperRoleMode::MapToSystem, true)
+/// Translate instructions with the policy of the model selected for this attempt.
+pub fn messages_with_system_policy<'a>(
+    req: &'a ChatFormat,
+    developer_role_mode: DeveloperRoleMode,
+    compact_text_instructions: bool,
+    model: &Model,
+) -> Vec<OpenAiMessage<'a>> {
+    encode_messages(
+        req,
+        developer_role_mode,
+        compact_text_instructions,
+        model.mid_conversation_system.unwrap_or_default(),
+    )
 }
 
 fn encode_messages(
     req: &ChatFormat,
     developer_role_mode: DeveloperRoleMode,
-    annotate_instructions: bool,
+    compact_text_instructions: bool,
+    policy: MidConversationSystem,
 ) -> Vec<OpenAiMessage<'_>> {
     if !req.translated_from_other_api {
         return req
@@ -205,21 +222,16 @@ fn encode_messages(
     }
     let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut messages = Vec::with_capacity(req.messages.len());
-    for message in prefix {
+    let placed = prefix.iter().map(|message| (false, message)).chain(
+        instructions::tool_results_first(conversation.iter().enumerate())
+            .map(|(_, message)| (true, message)),
+    );
+    for (mid_conversation, message) in placed {
         let mut wire = message_from(message, developer_role_mode);
-        // Compatible endpoints historically received translated, text-only
-        // instructions as strings, even when the source used several parts.
-        if annotate_instructions
-            && matches!(wire.content.as_ref(), Some(OpenAiContent::Blocks(parts))
-                if !has_non_text_part(parts))
+        if mid_conversation
+            && message.role.is_instruction()
+            && policy == MidConversationSystem::AsUser
         {
-            wire.content = Some(OpenAiContent::Text(message.content_str()));
-        }
-        messages.push(wire);
-    }
-    for (_, message) in instructions::tool_results_first(conversation.iter().enumerate()) {
-        let mut wire = message_from(message, developer_role_mode);
-        if annotate_instructions && message.role.is_instruction() {
             wire.content = Some(match wire.content {
                 Some(OpenAiContent::Blocks(parts)) if has_non_text_part(parts) => {
                     OpenAiContent::AnnotatedBlocks(parts)
@@ -236,10 +248,80 @@ fn encode_messages(
                 }
             });
             wire.role = "user";
+        } else if compact_text_instructions
+            && message.role.is_instruction()
+            && matches!(wire.content.as_ref(), Some(OpenAiContent::Blocks(parts))
+                if !has_non_text_part(parts))
+        {
+            wire.content = Some(OpenAiContent::Text(message.content_str()));
         }
         messages.push(wire);
     }
     messages
+}
+
+/// Inspect the body after request overrides. Chat compression preserves roles
+/// and positions, and a retrieval continuation appends only calls and results.
+pub fn translated_chat_has_mid_instruction(req: &ChatFormat, body: &Value) -> bool {
+    let is_instruction =
+        |message: &Value| matches!(message["role"].as_str(), Some("system" | "developer"));
+    req.translated_from_other_api
+        && body["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .skip_while(|message| is_instruction(message))
+                .any(is_instruction)
+        })
+}
+
+/// The hint is operator-facing. Keep the upstream message and envelope for the caller.
+pub fn with_system_placement_hint(
+    mut error: BridgeError,
+    has_mid_instruction: bool,
+    model: &Model,
+) -> BridgeError {
+    if let (
+        true,
+        BridgeError::UpstreamStatus {
+            status: 400,
+            message,
+            diagnostic,
+            ..
+        },
+    ) = (has_mid_instruction, &mut error)
+    {
+        if diagnostic.is_none() && is_system_placement_error(message) {
+            *diagnostic = Some(format!(
+                "upstream returned HTTP 400: {message} (Set mid_conversation_system to as_user in Advanced settings for the target model {:?}.)",
+                model.display_name,
+            ));
+        }
+    }
+    error
+}
+
+fn is_system_placement_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["system message", "developer message"]
+        .into_iter()
+        .any(|role| {
+            message.match_indices(role).any(|(start, _)| {
+                let suffix = &message[start + role.len()..];
+                let suffix = suffix.strip_prefix('s').unwrap_or(suffix);
+                [
+                    " must be at the beginning",
+                    " must be at the start",
+                    " must be the first message",
+                    " must appear at the beginning",
+                    " is only allowed at the beginning",
+                    " are only allowed at the beginning",
+                    " is not allowed in the middle",
+                    " are not allowed in the middle",
+                ]
+                .into_iter()
+                .any(|rule| suffix.starts_with(rule))
+            })
+        })
 }
 
 fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
