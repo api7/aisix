@@ -787,18 +787,26 @@ impl CacheCreationTtl {
             return Self::NONE;
         };
         let count = |key: &str| {
-            Some(
-                split
-                    .get(key)
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
-            )
+            split
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
         };
         Self {
             cache_creation_5m_tokens: count("ephemeral_5m_input_tokens"),
             cache_creation_1h_tokens: count("ephemeral_1h_input_tokens"),
             ..Self::NONE
         }
+    }
+
+    pub fn anthropic_details(self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("ephemeral_5m_input_tokens", self.cache_creation_5m_tokens),
+            ("ephemeral_1h_input_tokens", self.cache_creation_1h_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| count.map(|n| (key.to_owned(), n.into())))
+        .collect()
     }
 
     /// Bedrock Converse `cacheDetails[]`, given as `(ttl, inputTokens)`
@@ -2386,6 +2394,13 @@ mod tests {
         );
         assert!(CacheCreationTtl::from_anthropic(None).is_empty());
         assert!(CacheCreationTtl::from_anthropic(Some(&serde_json::Value::Null)).is_empty());
+        let short_only = serde_json::json!({"ephemeral_5m_input_tokens": 0});
+        assert_eq!(
+            serde_json::Value::Object(
+                CacheCreationTtl::from_anthropic(Some(&short_only)).anthropic_details()
+            ),
+            short_only
+        );
 
         assert_eq!(
             CacheCreationTtl::from_converse_details([("5m", 20), ("1h", 300)], 320),

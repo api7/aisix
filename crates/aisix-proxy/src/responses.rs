@@ -3238,9 +3238,13 @@ fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge 
 /// ([`extract_response_usage`]), shared with passthrough routes relaying the
 /// same envelope.
 pub(crate) fn response_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    extract_response_usage(body)
-        .filter(|u| u.usage_reported.prompt)
-        .map(|u| u.usage_stats())
+    response_usage_with_partial_counts(body).filter(|u| u.reported.prompt)
+}
+
+pub(crate) fn response_usage_with_partial_counts(
+    body: &Value,
+) -> Option<aisix_gateway::UsageStats> {
+    extract_response_usage(body).map(|u| u.usage_stats())
 }
 
 /// This endpoint's reading of one streamed Responses event's usage

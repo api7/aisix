@@ -1946,7 +1946,7 @@
         },
         "ccr_retrieval": {
           "default": true,
-          "description": "Permit the gateway to retrieve compressed context during buffered generation.",
+          "description": "Permit the gateway to retrieve compressed context during buffered generation. Route both halves of each turn to the same Headroom replica. Disable retrieval when the Headroom deployment cannot guarantee affinity within a turn.",
           "type": "boolean"
         },
         "created_at": {

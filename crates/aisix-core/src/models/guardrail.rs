@@ -1112,6 +1112,8 @@ pub struct HeadroomConfig {
     #[schemars(range(min = 1, max = 4_294_967_295u32))]
     pub timeout_ms: u32,
     /// Permit the gateway to retrieve compressed context during buffered generation.
+    /// Route both halves of each turn to the same Headroom replica. Disable retrieval
+    /// when the Headroom deployment cannot guarantee affinity within a turn.
     #[serde(default = "default_enabled")]
     pub ccr_retrieval: bool,
 }

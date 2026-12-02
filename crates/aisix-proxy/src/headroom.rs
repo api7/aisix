@@ -4,15 +4,15 @@ use std::time::{Duration, Instant};
 
 use aisix_core::AisixSnapshot;
 use aisix_gateway::chat::UsageStats;
-use aisix_gateway::headroom::{self, Compression, Observer, Policy, Wire};
+use aisix_gateway::headroom::{self, Compression, IntermediateRound, Observer, Policy, Wire};
 use aisix_ratelimit::MultiReservation;
-use axum::http;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::attribution::{InternalCall, RequestAttribution};
+use crate::attribution::{InternalCall, RequestAttribution, Resolved};
 use crate::client_ip::ClientContext;
 use crate::request_metrics::{self, Caller, Upstream};
-use crate::token_estimate::{CancelledUsage, RateCommit};
+use crate::token_estimate::{self, CancelledUsage, Estimator, PromptInput, RateCommit};
 use crate::ProxyState;
 
 pub(crate) fn policy(
@@ -47,7 +47,6 @@ impl Attempt<'_> {
             policy: Arc::clone(policy),
             state: self.state.clone(),
             attribution: crate::attribution::handle(),
-            targets: crate::attribution::current().unwrap_or_default(),
             model_id: self.model_id.to_owned(),
             provider_key_id: self.provider_key_id.to_owned(),
             client: self.client.clone(),
@@ -76,7 +75,6 @@ pub(crate) struct AttemptObserver {
     policy: Arc<Policy>,
     state: ProxyState,
     attribution: Option<Arc<RequestAttribution>>,
-    targets: crate::attribution::Resolved,
     model_id: String,
     provider_key_id: String,
     client: ClientContext,
@@ -85,6 +83,7 @@ pub(crate) struct AttemptObserver {
     streaming: bool,
 }
 
+#[async_trait::async_trait]
 impl Observer for AttemptObserver {
     fn compressed(&self, elapsed: Duration, stats: Option<Compression>) {
         self.state
@@ -110,14 +109,59 @@ impl Observer for AttemptObserver {
         }
     }
 
-    fn intermediate(
-        &self,
-        wire: Wire,
-        headers: &http::HeaderMap,
-        elapsed: Duration,
-        response: &Value,
-    ) {
-        let usage = read_usage(wire, response).unwrap_or_default();
+    async fn intermediate(&self, round: IntermediateRound<'_>) {
+        let target = self.target();
+        let usage = read_usage(round.wire, round.response).unwrap_or_default();
+        let accounting =
+            if let Some((est, output)) = estimate_input(&round, &target.upstream_model, &usage) {
+                let filled = token_estimate::fill_missing_pooled(
+                    est,
+                    usage.reported_prompt_tokens(),
+                    usage.reported_completion_tokens(),
+                    output,
+                )
+                .await;
+                filled_accounting(usage, filled)
+            } else {
+                CancelledUsage {
+                    usage,
+                    ..Default::default()
+                }
+            };
+        self.record(round, target, accounting);
+    }
+
+    fn intermediate_on_drop(&self, round: IntermediateRound<'_>) {
+        let target = self.target();
+        let usage = read_usage(round.wire, round.response).unwrap_or_default();
+        let accounting =
+            if let Some((est, output)) = estimate_input(&round, &target.upstream_model, &usage) {
+                let filled = token_estimate::fill_missing(
+                    &est,
+                    usage.reported_prompt_tokens(),
+                    usage.reported_completion_tokens(),
+                    output.as_deref(),
+                );
+                filled_accounting(usage, filled)
+            } else {
+                CancelledUsage {
+                    usage,
+                    ..Default::default()
+                }
+            };
+        self.record(round, target, accounting);
+    }
+}
+
+impl AttemptObserver {
+    fn target(&self) -> Resolved {
+        self.attribution
+            .as_ref()
+            .map_or_else(Resolved::default, |a| a.get())
+    }
+
+    fn record(&self, round: IntermediateRound<'_>, target: Resolved, accounting: CancelledUsage) {
+        let usage = &accounting.usage;
         let status_code = 200;
         crate::attempt::RoutingTelemetry::record_deployment(
             &self.state,
@@ -133,16 +177,16 @@ impl Observer for AttemptObserver {
             self.client.endpoint,
             self.caller.as_caller(),
             Upstream {
-                provider: &self.targets.provider,
-                model: &self.targets.requested_model,
-                upstream_model: &self.targets.upstream_model,
+                provider: &target.provider,
+                model: &target.requested_model,
+                upstream_model: &target.upstream_model,
                 pk: pk.labels(),
                 ..Default::default()
             },
             request_metrics::Tokens {
                 input: usage.prompt_tokens,
                 output: usage.completion_tokens,
-                total: committed_tokens(&usage).min(u64::from(u32::MAX)) as u32,
+                total: committed_tokens(usage).min(u64::from(u32::MAX)) as u32,
                 cached: usage.cached_prompt_tokens,
                 cache_read: usage.cache_read_tokens,
                 cache_creation: usage.cache_creation_tokens,
@@ -150,54 +194,57 @@ impl Observer for AttemptObserver {
             },
         );
         if let Some(rate) = &self.rate {
-            rate.commit(&CancelledUsage {
-                usage: usage.clone(),
-                ..Default::default()
-            });
+            rate.commit(&accounting);
         }
         if let Some(attribution) = &self.attribution {
             let operation = crate::operation::surface_for_endpoint(self.client.endpoint)
                 .unwrap_or(crate::operation::CHAT)
                 .operation;
-            let request_id = headers
-                .get("x-request-id")
-                .or_else(|| headers.get("request-id"))
-                .and_then(|value| value.to_str().ok())
-                .map_or_else(
-                    || crate::usage_attr::provider_response_id(response),
-                    str::to_owned,
-                );
-            let service_tier = match wire {
-                Wire::Messages => {
-                    aisix_gateway::chat::anthropic_usage_service_tier(&response["usage"])
-                }
-                _ => response["service_tier"].as_str().map(str::to_owned),
+            let request_id = crate::usage_attr::provider_response_id(round.response);
+            let request_id = if request_id.is_empty() {
+                crate::usage_attr::sanitize_provider_response_id(
+                    round
+                        .headers
+                        .get("x-request-id")
+                        .or_else(|| round.headers.get("request-id"))
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default(),
+                )
+            } else {
+                request_id
             };
+            let service_tier = match round.wire {
+                Wire::Messages => {
+                    aisix_gateway::chat::anthropic_usage_service_tier(&round.response["usage"])
+                }
+                _ => round.response["service_tier"].as_str().map(str::to_owned),
+            }
+            .map(crate::chat::sanitize_tag)
+            .filter(|value| !value.is_empty());
             attribution.record_headroom_call(
                 InternalCall {
                     purpose: Some(aisix_obs::InternalCallPurpose::HeadroomRedrive),
                     operation,
                     model_id: self.model_id.clone(),
-                    model_name: self.targets.requested_model.clone(),
+                    model_name: target.requested_model,
                     provider_key_id: self.provider_key_id.clone(),
                     dispatched: true,
-                    caller_credential: aisix_gateway::response_tap::upstream_used_caller_credential(
-                    ),
+                    caller_credential: attribution.used_caller_credential(),
                     completed_at: aisix_obs::UsageEvent::occurred_at_now(),
                     status_code,
-                    latency_ms: crate::attempt::measured_ms(elapsed),
+                    latency_ms: crate::attempt::measured_ms(round.elapsed),
                     settled_at: Some(Instant::now()),
                     provider_request_id: request_id,
-                    provider_model_version: response["model"]
+                    provider_model_version: round.response["model"]
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
                     ..Default::default()
                 },
                 crate::attribution::HeadroomCallUsage {
-                    usage,
-                    requested_model_id: self.targets.requested_model_id.clone(),
-                    route_target_model_id: self.targets.route_target_model_id.clone(),
+                    accounting,
+                    requested_model_id: target.requested_model_id,
+                    route_target_model_id: target.route_target_model_id,
                     service_tier,
                 },
             );
@@ -205,13 +252,60 @@ impl Observer for AttemptObserver {
     }
 }
 
+fn estimate_input(
+    round: &IntermediateRound<'_>,
+    model: &str,
+    usage: &UsageStats,
+) -> Option<(Estimator, Option<String>)> {
+    let missing_prompt = usage.reported_prompt_tokens().is_none();
+    let output = usage
+        .reported_completion_tokens()
+        .is_none()
+        .then(|| match round.wire {
+            Wire::Chat => aisix_provider_openai::wire::OpenAiResponse::deserialize(round.response)
+                .ok()
+                .map(aisix_provider_openai::wire::response_into_chat_response)
+                .map(|answer| crate::chat::estimation_output_text(&answer))
+                .unwrap_or_default(),
+            Wire::Messages => crate::messages::anthropic_estimation_output_text(round.response),
+            Wire::Responses => crate::responses::responses_output_text(round.response),
+            Wire::Gemini | Wire::Converse => String::new(),
+        })
+        .filter(|text| !text.is_empty());
+    if !missing_prompt && output.is_none() {
+        return None;
+    }
+    let wire = if missing_prompt {
+        bytes::Bytes::copy_from_slice(round.request)
+    } else {
+        bytes::Bytes::new()
+    };
+    let prompt = match round.wire {
+        Wire::Chat => PromptInput::ChatWire(wire),
+        Wire::Messages => PromptInput::AnthropicWire(wire),
+        Wire::Responses => PromptInput::ResponsesWire(wire),
+        Wire::Gemini | Wire::Converse => return None,
+    };
+    Some((Estimator::new(model, prompt), output))
+}
+
+fn filled_accounting(usage: UsageStats, filled: token_estimate::Filled) -> CancelledUsage {
+    let mut accounting = CancelledUsage::filled(usage, filled, None);
+    if filled.estimated {
+        accounting.usage.total_tokens = filled
+            .prompt_tokens
+            .saturating_add(filled.completion_tokens);
+    }
+    accounting
+}
+
 fn committed_tokens(usage: &UsageStats) -> u64 {
-    crate::usage_attr::total_tokens_with_cache(
+    u64::from(usage.upstream_total_tokens).max(crate::usage_attr::total_tokens_with_cache(
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.cache_creation_tokens,
         usage.cache_read_tokens,
-    )
+    ))
 }
 
 fn read_usage(wire: Wire, body: &Value) -> Option<UsageStats> {
@@ -221,14 +315,8 @@ fn read_usage(wire: Wire, body: &Value) -> Option<UsageStats> {
             Some(aisix_provider_openai::wire::into_usage(parsed))
         }
         Wire::Messages => crate::messages::anthropic_usage_stats(body),
-        Wire::Responses => crate::responses::response_usage_stats(body),
+        Wire::Responses => crate::responses::response_usage_with_partial_counts(body),
         Wire::Gemini | Wire::Converse => None,
-    }
-}
-
-pub(crate) fn add_chat_usage(usage: &mut UsageStats) {
-    if let Some(extra) = crate::attribution::headroom_usage() {
-        *usage = usage.saturating_add(&extra);
     }
 }
 
@@ -239,9 +327,7 @@ pub(crate) fn add_wire_usage(wire: Wire, body: &mut Value) {
     let Some(extra) = crate::attribution::headroom_usage() else {
         return;
     };
-    let total = read_usage(wire, body)
-        .unwrap_or_default()
-        .saturating_add(&extra);
+    let total = combine_client_usage(&read_usage(wire, body).unwrap_or_default(), &extra);
     if !body["usage"].is_object() {
         body["usage"] = json!({});
     }
@@ -257,6 +343,14 @@ pub(crate) fn add_wire_usage(wire: Wire, body: &mut Value) {
                 usage["cache_creation_input_tokens"] =
                     json!(total.anthropic_cache_creation_input_tokens());
             }
+            let details = total.cache_creation_ttl.anthropic_details();
+            if !details.is_empty() {
+                if let Some(existing) = usage["cache_creation"].as_object_mut() {
+                    existing.extend(details);
+                } else {
+                    usage["cache_creation"] = Value::Object(details);
+                }
+            }
         }
         Wire::Responses => {
             usage["input_tokens"] = json!(total.openai_prompt_tokens());
@@ -271,5 +365,14 @@ pub(crate) fn add_wire_usage(wire: Wire, body: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+pub(crate) fn combine_client_usage(last: &UsageStats, previous: &UsageStats) -> UsageStats {
+    UsageStats {
+        total_tokens: last
+            .openai_total_tokens()
+            .saturating_add(previous.openai_total_tokens()),
+        ..last.saturating_add(previous)
     }
 }

@@ -20,6 +20,10 @@ export const STREAM_LAST = "No further action.";
 export const STREAM_USAGE = { prompt_tokens: 11, completion_tokens: 4, total_tokens: 15 };
 export const UNAVAILABLE = "fixture-model-unavailable";
 export const INVALID = "fixture-model-invalid";
+export const NO_MARKERS = "fixture-model-no-markers";
+export const PARTIAL_USAGE = "fixture-model-partial-usage";
+export const MISSING_USAGE = "fixture-model-missing-usage";
+export const FAILED_RELAY = "fixture-model-failed-relay";
 export const TOKENS = { before: 1900, after: 120, saved: 1780 };
 
 export const SURFACES = [
@@ -33,7 +37,7 @@ type Wire = Surface["wire"];
 type JsonObject = Record<string, unknown>;
 type Exchange = [JsonObject, JsonObject];
 
-const LOGS = Array.from({ length: 180 }, (_, i) =>
+export const LOGS = Array.from({ length: 180 }, (_, i) =>
   i === 113 ? `record ${i} WARN ${DIAGNOSTIC}` : `record ${i} INFO fixture gateway request completed normally`,
 ).join("\n");
 
@@ -102,7 +106,7 @@ export function generationRequest(surface: Surface, entry: string, stream: boole
     case "responses": {
       const input = [...history];
       input.splice(-1, 0, { type: "reasoning", encrypted_content: REASONING, summary: [] });
-      return { ...base, instructions: SYSTEM, input };
+      return { ...base, instructions: SYSTEM, input, parallel_tool_calls: false };
     }
   }
 }
@@ -114,9 +118,23 @@ export function usage(wire: Wire, input: number, output: number): JsonObject {
   return { prompt_tokens: input, completion_tokens: output, total_tokens };
 }
 
-function modelReply(wire: Wire, model: unknown, retrieve: boolean): JsonObject {
+function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject {
   const call = toolCall(wire, RETRIEVE);
-  const common = { model, usage: retrieve ? usage(wire, 17, 3) : usage(wire, 37, 7) };
+  const { model } = body;
+  let reported = retrieve ? usage(wire, 17, 3) : usage(wire, 37, 7);
+  if (wire === "messages") {
+    Object.assign(reported, {
+      cache_creation_input_tokens: retrieve ? 12 : 0,
+      cache_creation: {
+        ephemeral_5m_input_tokens: retrieve ? 5 : 0,
+        ephemeral_1h_input_tokens: retrieve ? 7 : 0,
+      },
+      cache_read_input_tokens: retrieve ? 0 : 8,
+    });
+  }
+  if (retrieve && model === PARTIAL_USAGE) reported = { completion_tokens: 0 };
+  const missing = retrieve && (model === MISSING_USAGE || model === FAILED_RELAY);
+  const common = { model, usage: missing ? undefined : reported };
   switch (wire) {
     case "chat": {
       const message = retrieve
@@ -136,6 +154,7 @@ function modelReply(wire: Wire, model: unknown, retrieve: boolean): JsonObject {
     case "responses":
       return {
         ...common, id: "resp_headroom", object: "response", status: "completed",
+        tools: body.tools, parallel_tool_calls: body.parallel_tool_calls,
         output: retrieve ? [{ ...call, id: "fc_headroom", status: "completed" }] : [{
           id: "msg_headroom", type: "message", role: "assistant", status: "completed",
           content: [{ type: "output_text", text: FINAL }],
@@ -186,7 +205,7 @@ async function startFixture(handle: (call: Call, res: ServerResponse) => void | 
 // Service shapes from the Headroom v0.45.0 gateway turn protocol.
 // https://github.com/headroomlabs-ai/headroom/blob/v0.45.0/docs/content/docs/proxy.mdx#L703-L785
 export function startHeadroomFixture() {
-  const turns = new Map<string, { wire: Wire; request: JsonObject }>();
+  const turns = new Map<string, { wire: Wire; request: JsonObject; firstUsage?: JsonObject }>();
   return startFixture(({ path, method, headers, body }, res) => {
     if (headers.authorization !== `Bearer ${HEADROOM_TOKEN}`) return json(res, 401, { error: "no auth" });
     if (method !== "POST") return json(res, 405, { error: "POST required" });
@@ -200,7 +219,8 @@ export function startHeadroomFixture() {
       const historyKey = wire === "responses" ? "input" : "messages";
       const turnId = randomUUID().replaceAll("-", "");
       const ccr = (config as JsonObject | undefined)?.mode === "ccr"
-        && (gateway as JsonObject | undefined)?.can_redrive === true;
+        && (gateway as JsonObject | undefined)?.can_redrive === true
+        && body.model !== NO_MARKERS;
       const summary = ccr ? `${SUMMARY} [180 lines compressed; hash=${HASH}]` : SUMMARY;
       const history = JSON.parse(JSON.stringify(request[historyKey])
         .replace(JSON.stringify(LOGS), JSON.stringify(summary))
@@ -212,14 +232,15 @@ export function startHeadroomFixture() {
       if (ccr) {
         const tools = [...(Array.isArray(request.tools) ? request.tools : []), tool(wire, RETRIEVE)];
         compressed.tools = tools;
+        const original = JSON.stringify({ hash: HASH, original_content: LOGS });
         turns.set(turnId, {
           wire,
-          request: { ...compressed, [historyKey]: [...history, ...exchange(wire, RETRIEVE, LOGS)] },
+          request: { ...compressed, [historyKey]: [...history, ...exchange(wire, RETRIEVE, original)] },
         });
       }
       return json(res, 200, {
         body: compressed, wire_shape: wire === "responses" ? "openai_responses" : "messages",
-        turn_id: turnId, obligations: ccr ? ["redrive", "relay_usage"] : [],
+        turn_id: turnId, obligations: ccr ? ["redrive"] : [],
         tokens_before: TOKENS.before, tokens_after: TOKENS.after, tokens_saved: TOKENS.saved,
         ccr_hashes: ccr ? [HASH] : [],
       });
@@ -228,16 +249,30 @@ export function startHeadroomFixture() {
     if (path === "/v1/compress/response" && typeof body.turn_id === "string") {
       const turn = turns.get(body.turn_id);
       if (!turn) return json(res, 404, { error: "unknown turn" });
+      if (turn.request.model === FAILED_RELAY) {
+        turns.delete(body.turn_id);
+        return json(res, 503, { error: "Headroom relay unavailable" });
+      }
       const reply = JSON.stringify(body.response ?? null);
       if (body.round === 0 && reply.includes(RETRIEVE) && reply.includes(HASH)) {
+        turn.firstUsage = (body.usage as JsonObject | null) ?? {};
         return json(res, 200, { action: "redrive", turn_id: body.turn_id, round: 1, request: turn.request });
       }
       if (body.round === 1) {
         turns.delete(body.turn_id);
+        const last = (body.usage as JsonObject | null) ?? {};
+        const sum = (key: string) => Number(turn.firstUsage?.[key] ?? 0) + Number(last[key] ?? 0);
+        const input = sum(turn.wire === "chat" ? "prompt_tokens" : "input_tokens");
+        const output = sum(turn.wire === "chat" ? "completion_tokens" : "output_tokens");
+        const cache = turn.wire === "messages" ? {
+          cache_creation_input_tokens: sum("cache_creation_input_tokens"),
+          cache_read_input_tokens: sum("cache_read_input_tokens"),
+        } : {};
         return json(res, 200, {
           action: "done", turn_id: body.turn_id, rounds: 1,
-          response: { ...(body.response as JsonObject), usage: usage(turn.wire, 54, 10) },
-          billed_usage: { input_tokens: 54, output_tokens: 10 }, frozen_message_count: null, usage_applied: false,
+          response: { ...(body.response as JsonObject), usage: { ...last, ...usage(turn.wire, input, output), ...cache } },
+          billed_usage: { input_tokens: input, output_tokens: output, ...cache },
+          frozen_message_count: null, usage_applied: false,
         });
       }
     }
@@ -271,6 +306,6 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
     const hasRetrieveTool = JSON.stringify(body.tools ?? []).includes(RETRIEVE);
     const hasRetrieveResult = JSON.stringify(body[surface.wire === "responses" ? "input" : "messages"] ?? [])
       .includes(surface.wire === "messages" ? `toolu_${RETRIEVE}` : `call_${RETRIEVE}`);
-    return json(res, 200, modelReply(surface.wire, body.model, hasRetrieveTool && !hasRetrieveResult));
+    return json(res, 200, modelReply(surface.wire, body, hasRetrieveTool && !hasRetrieveResult));
   });
 }

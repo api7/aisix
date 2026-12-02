@@ -105,8 +105,10 @@ impl Transcript {
 
     pub(super) fn allows_retrieval(&self) -> bool {
         let o = &self.original;
+        let tools = o["tools"].as_array();
         // A forced tool choice can make the retrieval tool unreachable. A
         // stateful Responses turn must also keep its continuation envelope.
+        // Responses cannot safely resume a mixed application and retrieval call.
         let tool_choice = &o["tool_choice"];
         let function_call = &o["function_call"];
         (tool_choice.is_null() || tool_choice == "auto" || tool_choice["type"] == "auto")
@@ -115,8 +117,10 @@ impl Transcript {
             && o["stream"] != true
             && o["previous_response_id"].is_null()
             && o["conversation"].is_null()
-            && !o["tools"]
-                .as_array()
+            && (self.wire != Wire::Responses
+                || tools.is_none_or(Vec::is_empty)
+                || o["parallel_tool_calls"] == false)
+            && !tools
                 .into_iter()
                 .flatten()
                 .any(|tool| tool_name(tool) == Some(RETRIEVE))
@@ -127,7 +131,7 @@ impl Transcript {
         let mut payload = json!({
             "model": model,
             "config": {"frozen_message_count": self.frozen},
-            "gateway": {"can_redrive": redrive, "can_relay_response": redrive, "session_affinity": true},
+            "gateway": {"can_redrive": redrive, "can_relay_response": false, "session_affinity": true},
         });
         payload[self.key] = original[self.key].clone();
         // Anthropic's body can be ambiguous when all messages are strings.
@@ -468,6 +472,15 @@ fn tool_name(tool: &Value) -> Option<&str> {
     tool["name"]
         .as_str()
         .or_else(|| tool.pointer("/function/name")?.as_str())
+}
+
+pub(super) fn remove_retrieval_declaration(response: &mut Value) -> bool {
+    let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = tools.len();
+    tools.retain(|tool| tool_name(tool) != Some(RETRIEVE));
+    tools.len() != before
 }
 
 fn valid_tool(wire: Wire, tool: &Value) -> bool {

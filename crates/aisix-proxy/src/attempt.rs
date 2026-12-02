@@ -728,6 +728,14 @@ mod tests {
             BridgeError::upstream_status(502, "bad gateway"),
             BridgeError::UpstreamDecode("unparseable body".into()),
             BridgeError::UpstreamDecodeWithPublicMessage("missing response field".into()),
+            BridgeError::Headroom {
+                phase: "compression",
+                diagnostic: "Headroom call timed out".into(),
+            },
+            BridgeError::Headroom {
+                phase: "response relay",
+                diagnostic: "Headroom retrieval did not finish".into(),
+            },
             BridgeError::TokenExchangeDecode("unparseable token".into()),
             BridgeError::TokenExchangeStatus {
                 status: 503,
@@ -785,6 +793,8 @@ mod tests {
             ("upstream_status", "upstream_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
+            ("headroom_error", "headroom_error"),
+            ("headroom_error", "headroom_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_status", "upstream_error"),
             ("config", "config_error"),
@@ -843,6 +853,7 @@ mod tests {
                 | BridgeError::UpstreamBodyUnread { .. }
                 | BridgeError::TokenExchangeDecode(_) => (true, "upstream_decode"),
                 BridgeError::UpstreamInBand { .. } => (true, "upstream_in_band"),
+                BridgeError::Headroom { .. } => (false, "headroom_error"),
                 BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
                     (true, "transport")
                 }

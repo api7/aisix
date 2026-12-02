@@ -1642,6 +1642,10 @@ fn emit_internal_calls(
         } else {
             event.resource_tags.provider_key.clear();
         }
+        if event.internal_call_purpose == Some(aisix_obs::InternalCallPurpose::HeadroomRedrive) {
+            event.drop_total_beside_estimate();
+            stamp_resource_tags(state, snap, &mut event);
+        }
         apply_pk_telemetry(&mut event, &pk);
         let model = usage_event_model_label(snap, &event.requested_model);
         state.usage_sink.try_emit(
@@ -1753,11 +1757,7 @@ fn internal_call_event(
         event.requested_model_id = headroom.requested_model_id;
         event.route_target_model_id = headroom.route_target_model_id;
         event.service_tier = headroom.service_tier;
-        crate::token_estimate::CancelledUsage {
-            usage: headroom.usage,
-            ..Default::default()
-        }
-        .apply(&mut event);
+        headroom.accounting.apply(&mut event);
     }
     event
 }

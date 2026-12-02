@@ -2197,7 +2197,7 @@ fn estimated_usage_into_anthropic_body(body: &mut Value, metrics: &AnthropicUsag
 /// of the streaming accumulation. (`anthropic_response_text` below stays
 /// text-only: it feeds content capture, whose shape is an established
 /// contract.)
-fn anthropic_estimation_output_text(body: &Value) -> String {
+pub(crate) fn anthropic_estimation_output_text(body: &Value) -> String {
     let Some(blocks) = body.get("content").and_then(Value::as_array) else {
         return String::new();
     };
@@ -4232,9 +4232,13 @@ fn update_anthropic_usage(
 /// ([`anthropic_metrics_from_response_json`]), shared with passthrough routes
 /// relaying the same envelope. `None` when the body carries no `usage`.
 pub(crate) fn anthropic_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    body.get("usage")?;
+    let usage = body.get("usage")?;
     let m = anthropic_metrics_from_response_json(body);
     Some(aisix_gateway::UsageStats {
+        reported: aisix_gateway::ReportedCounts {
+            prompt: usage["input_tokens"].is_u64(),
+            completion: usage["output_tokens"].is_u64(),
+        },
         cache_creation_ttl: m.cache_creation_ttl,
         ..aisix_gateway::UsageStats::with_cache(
             m.prompt_tokens,

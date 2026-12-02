@@ -134,15 +134,19 @@ pub struct Compression {
     pub saved: u64,
 }
 
+pub struct IntermediateRound<'a> {
+    pub wire: Wire,
+    pub headers: &'a http::HeaderMap,
+    pub elapsed: Duration,
+    pub request: &'a [u8],
+    pub response: &'a Value,
+}
+
+#[async_trait::async_trait]
 pub trait Observer: Send + Sync {
     fn compressed(&self, elapsed: Duration, stats: Option<Compression>);
-    fn intermediate(
-        &self,
-        wire: Wire,
-        headers: &http::HeaderMap,
-        elapsed: Duration,
-        response: &Value,
-    );
+    async fn intermediate(&self, round: IntermediateRound<'_>);
+    fn intermediate_on_drop(&self, round: IntermediateRound<'_>);
 }
 
 struct Context {
@@ -278,7 +282,6 @@ struct Turn {
     context: Arc<Context>,
     id: String,
     wire: Wire,
-    redrive: bool,
 }
 
 async fn compress(
@@ -304,15 +307,13 @@ async fn compress(
         if answer.compression_skipped {
             return Err(Failure::Skipped);
         }
-        let owes_redrive = answer.obligations.iter().any(|item| item == "redrive");
+        let owes_redrive = answer.obligations.as_slice() == ["redrive"];
+        let valid_obligations = answer.obligations.is_empty() || (redrive && owes_redrive);
         let has_markers = !answer.ccr_hashes.is_empty();
         if answer.wire_shape != wire.shape()
             || answer.turn_id.trim().is_empty()
             || answer.turn_id.len() > 128
-            || answer
-                .obligations
-                .iter()
-                .any(|item| !redrive || !matches!(item.as_str(), "redrive" | "relay_usage"))
+            || !valid_obligations
             || owes_redrive != has_markers
         {
             return Err(Failure::InvalidAnswer);
@@ -325,11 +326,10 @@ async fn compress(
                 .tokens_saved
                 .unwrap_or_else(|| answer.tokens_before.saturating_sub(answer.tokens_after)),
         };
-        let turn = (!answer.obligations.is_empty()).then(|| Turn {
+        let turn = owes_redrive.then(|| Turn {
             context: Arc::clone(context),
             id: answer.turn_id,
             wire,
-            redrive: owes_redrive,
         });
         Ok((body, turn, stats))
     }
@@ -420,17 +420,32 @@ struct Held<'a> {
     elapsed: Duration,
     response: Option<Value>,
     headers: http::HeaderMap,
+    request: &'a [u8],
+}
+
+impl Held<'_> {
+    fn intermediate_round(&self) -> Option<IntermediateRound<'_>> {
+        Some(IntermediateRound {
+            wire: self.turn.wire,
+            headers: &self.headers,
+            elapsed: self.elapsed,
+            request: self.request,
+            response: self.response.as_ref()?,
+        })
+    }
+
+    async fn record_intermediate(mut self) {
+        if let Some(round) = self.intermediate_round() {
+            self.turn.context.observer.intermediate(round).await;
+            self.response.take();
+        }
+    }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        if let Some(response) = &self.response {
-            self.turn.context.observer.intermediate(
-                self.turn.wire,
-                &self.headers,
-                self.elapsed,
-                response,
-            );
+        if let Some(round) = self.intermediate_round() {
+            self.turn.context.observer.intermediate_on_drop(round);
         }
     }
 }
@@ -456,7 +471,7 @@ async fn run_turn(
                 call(&turn.context.policy, Phase::Relay, &payload).await;
             return Ok(response);
         }
-        let saved = BufferedResponse::from(&response);
+        let mut saved = BufferedResponse::from(&response);
         let bytes = read_capped(response)
             .await
             .map_err(|error| bridge_error(Phase::Relay, error))?;
@@ -468,22 +483,20 @@ async fn run_turn(
             elapsed: started.elapsed(),
             response,
             headers: saved.headers.clone(),
+            request: request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or_else(|| bridge_error(Phase::Relay, Failure::InvalidAnswer))?,
         };
         let usage = held.response.as_ref().and_then(|body| body.get("usage"));
         let payload = json!({
             "turn_id": turn.id, "round": round, "status": status.as_u16(),
             "latency_ms": held.elapsed.as_millis(), "usage": usage, "response": held.response,
         });
-        let answer: RelayAnswer = match call(&turn.context.policy, Phase::Relay, &payload).await {
-            Ok(answer) => answer,
-            Err(error) if turn.redrive => return Err(bridge_error(Phase::Relay, error)),
-            Err(error) => {
-                tracing::debug!(guardrail = %turn.context.policy.name, error = %error, "Headroom usage relay failed");
-                held.response.take();
-                return Ok(saved.into_response(bytes));
-            }
-        };
         let error = |failure| bridge_error(Phase::Relay, failure);
+        let answer: RelayAnswer = call(&turn.context.policy, Phase::Relay, &payload)
+            .await
+            .map_err(error)?;
         match answer {
             RelayAnswer::Done { turn_id, response } if turn_id == turn.id => {
                 if response.as_ref().is_some_and(|v| !v.is_object()) {
@@ -501,6 +514,16 @@ async fn run_turn(
                 }
                 // The latest provider answer owns its usage and response fields.
                 // Intermediate usage is accounted for independently.
+                let mut bytes = bytes;
+                if turn.wire == Wire::Responses {
+                    if let Some(answer) = held.response.as_mut() {
+                        if transcript::remove_retrieval_declaration(answer) {
+                            saved.headers.remove(http::header::CONTENT_LENGTH);
+                            bytes = crate::json_body(answer)
+                                .map_err(|_| error(Failure::InvalidAnswer))?;
+                        }
+                    }
+                }
                 held.response.take();
                 return Ok(saved.into_response(bytes));
             }
@@ -508,8 +531,7 @@ async fn run_turn(
                 turn_id,
                 round: next_round,
                 request: next,
-            } if turn.redrive
-                && turn_id == turn.id
+            } if turn_id == turn.id
                 && next_round == round + 1
                 && next_round <= MAX_REDRIVES
                 && held
@@ -517,16 +539,13 @@ async fn run_turn(
                     .as_ref()
                     .is_some_and(|v| transcript::calls_retrieve(turn.wire, v)) =>
             {
-                let previous = request
-                    .body()
-                    .and_then(reqwest::Body::as_bytes)
-                    .ok_or_else(|| error(Failure::InvalidAnswer))?;
                 let response = held
                     .response
                     .as_ref()
                     .ok_or_else(|| error(Failure::InvalidAnswer))?;
                 let body =
-                    transcript::redrive(turn.wire, previous, response, &next).map_err(error)?;
+                    transcript::redrive(turn.wire, held.request, response, &next).map_err(error)?;
+                held.record_intermediate().await;
                 *request.body_mut() = Some(body.into());
                 request.headers_mut().remove(http::header::CONTENT_LENGTH);
                 round = next_round;

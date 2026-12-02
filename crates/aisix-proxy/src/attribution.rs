@@ -687,7 +687,7 @@ pub(crate) struct InternalCall {
 }
 
 pub(crate) struct HeadroomCallUsage {
-    pub(crate) usage: aisix_gateway::UsageStats,
+    pub(crate) accounting: crate::token_estimate::CancelledUsage,
     pub(crate) requested_model_id: String,
     pub(crate) route_target_model_id: String,
     pub(crate) service_tier: Option<String>,
@@ -808,12 +808,16 @@ impl RequestAttribution {
     pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
         let mut cell = self.lock();
         cell.headroom_usage = Some(match cell.headroom_usage.take() {
-            Some(previous) => previous.saturating_add(&detail.usage),
-            None => detail.usage.clone(),
+            Some(previous) => previous.saturating_add(&detail.accounting.usage),
+            None => detail.accounting.usage.clone(),
         });
         drop(cell);
         call.headroom = Some(detail);
         self.internal_calls.record(call);
+    }
+
+    pub(crate) fn used_caller_credential(&self) -> bool {
+        self.response_tap.has_caller_credential()
     }
 
     pub(crate) fn headroom_compression_failed(&self) {

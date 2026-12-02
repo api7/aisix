@@ -3608,6 +3608,22 @@ async fn dispatch(
         crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut upstream),
     );
 
+    let prior_usage = headroom
+        .as_ref()
+        .and_then(|_| crate::attribution::headroom_usage());
+    if let Some(prior) = &prior_usage {
+        if usage_estimated {
+            apply_estimated_usage(
+                &mut upstream.usage,
+                prompt_tokens_u32,
+                completion_tokens_u32,
+            );
+        }
+        // Both cache layers replay the same usage the caller saw. Billing and
+        // quota have already consumed each provider round independently.
+        upstream.usage = crate::headroom::combine_client_usage(&upstream.usage, prior);
+    }
+
     // Cache write is gated on the same policy as the lookup at the
     // top of dispatch — without a matching enabled cache_policy in
     // snapshot, we skip both read AND write so the cache backend
@@ -3693,15 +3709,12 @@ async fn dispatch(
     // got. Deliberately here and not at the estimate above — the cache
     // entry and the quota total in between must see what the upstream
     // itself reported.
-    if usage_estimated {
+    if usage_estimated && prior_usage.is_none() {
         apply_estimated_usage(
             &mut upstream.usage,
             prompt_tokens_u32,
             completion_tokens_u32,
         );
-    }
-    if headroom.is_some() {
-        crate::headroom::add_chat_usage(&mut upstream.usage);
     }
     let (mut response, captured_content) = winner_wire.unary(now, upstream, req, content_cap);
     // Header only when the gate was open — policy-disabled requests have
