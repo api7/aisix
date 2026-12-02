@@ -1943,7 +1943,6 @@
         }
       },
       "required": [
-        "api_base",
         "kind",
         "hook_point"
       ],

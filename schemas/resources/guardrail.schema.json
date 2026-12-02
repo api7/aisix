@@ -2003,9 +2003,9 @@
         }
       },
       "required": [
-        "api_base",
         "kind",
-        "hook_point"
+        "hook_point",
+        "api_base"
       ],
       "type": "object"
     }

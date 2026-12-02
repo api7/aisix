@@ -315,7 +315,13 @@ fn read_usage(wire: Wire, body: &Value) -> Option<UsageStats> {
             Some(aisix_provider_openai::wire::into_usage(parsed))
         }
         Wire::Messages => crate::messages::anthropic_usage_stats(body),
-        Wire::Responses => crate::responses::response_usage_with_partial_counts(body),
+        Wire::Responses => {
+            let mut usage = crate::responses::response_usage_with_partial_counts(body)?;
+            if usage.upstream_total_tokens > 0 {
+                usage.total_tokens = usage.upstream_total_tokens;
+            }
+            Some(usage)
+        }
         Wire::Gemini | Wire::Converse => None,
     }
 }

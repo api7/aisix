@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const HEADROOM_TOKEN = "headroom-e2e-token";
 export const MODEL_TOKEN = "headroom-e2e-provider";
@@ -24,7 +25,15 @@ export const NO_MARKERS = "fixture-model-no-markers";
 export const PARTIAL_USAGE = "fixture-model-partial-usage";
 export const MISSING_USAGE = "fixture-model-missing-usage";
 export const FAILED_RELAY = "fixture-model-failed-relay";
+export const DUPLICATE_CALL = "fixture-duplicate-call";
+export const DUPLICATE_RESULT = "fixture-duplicate-result";
+export const RATE_LIMITED = "fixture-provider-throttled";
+export const TRUNCATED_BODY = "fixture-provider-truncated";
+export const LARGE_BODY = "fixture-provider-oversized";
 export const TOKENS = { before: 1900, after: 120, saved: 1780 };
+export const RESPONSES_REASONING = {
+  type: "reasoning", id: "rs_fixture", encrypted_content: "provider-opaque-state", summary: [],
+};
 
 export const SURFACES = [
   { wire: "chat", path: "/v1/chat/completions", entry: "headroom-chat", model: "gpt-4o-mini" },
@@ -111,9 +120,8 @@ export function generationRequest(surface: Surface, entry: string, stream: boole
   }
 }
 
-export function usage(wire: Wire, input: number, output: number): JsonObject {
+export function usage(wire: Wire, input: number, output: number, total_tokens = input + output): JsonObject {
   if (wire === "messages") return { input_tokens: input, output_tokens: output };
-  const total_tokens = input + output;
   if (wire === "responses") return { input_tokens: input, output_tokens: output, total_tokens };
   return { prompt_tokens: input, completion_tokens: output, total_tokens };
 }
@@ -131,6 +139,9 @@ function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject
       },
       cache_read_input_tokens: retrieve ? 0 : 8,
     });
+  }
+  if (wire === "responses" && JSON.stringify(body.tools ?? []).includes(RETRIEVE)) {
+    reported.total_tokens = retrieve ? 24 : 50;
   }
   if (retrieve && model === PARTIAL_USAGE) reported = { completion_tokens: 0 };
   const missing = retrieve && (model === MISSING_USAGE || model === FAILED_RELAY);
@@ -155,7 +166,7 @@ function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject
       return {
         ...common, id: "resp_headroom", object: "response", status: "completed",
         tools: body.tools, parallel_tool_calls: body.parallel_tool_calls,
-        output: retrieve ? [{ ...call, id: "fc_headroom", status: "completed" }] : [{
+        output: retrieve ? [RESPONSES_REASONING, { ...call, id: "fc_headroom", status: "completed" }] : [{
           id: "msg_headroom", type: "message", role: "assistant", status: "completed",
           content: [{ type: "output_text", text: FINAL }],
         }],
@@ -233,9 +244,13 @@ export function startHeadroomFixture() {
         const tools = [...(Array.isArray(request.tools) ? request.tools : []), tool(wire, RETRIEVE)];
         compressed.tools = tools;
         const original = JSON.stringify({ hash: HASH, original_content: LOGS });
+        const [assistant, result] = exchange(wire, RETRIEVE, original);
+        const continuation = [assistant, result];
+        if (body.model === DUPLICATE_CALL) continuation.unshift(assistant);
+        if (body.model === DUPLICATE_RESULT) continuation.push(result);
         turns.set(turnId, {
           wire,
-          request: { ...compressed, [historyKey]: [...history, ...exchange(wire, RETRIEVE, original)] },
+          request: { ...compressed, [historyKey]: [...history, ...continuation] },
         });
       }
       return json(res, 200, {
@@ -262,8 +277,8 @@ export function startHeadroomFixture() {
         turns.delete(body.turn_id);
         const last = (body.usage as JsonObject | null) ?? {};
         const sum = (key: string) => Number(turn.firstUsage?.[key] ?? 0) + Number(last[key] ?? 0);
-        const input = sum(turn.wire === "chat" ? "prompt_tokens" : "input_tokens");
-        const output = sum(turn.wire === "chat" ? "completion_tokens" : "output_tokens");
+        const input = "input_tokens" in last ? sum("input_tokens") : sum("prompt_tokens");
+        const output = "output_tokens" in last ? sum("output_tokens") : sum("completion_tokens");
         const cache = turn.wire === "messages" ? {
           cache_creation_input_tokens: sum("cache_creation_input_tokens"),
           cache_read_input_tokens: sum("cache_read_input_tokens"),
@@ -284,6 +299,24 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
   return startFixture(async ({ path, body }, res) => {
     const surface = SURFACES.find((s) => s.path === path);
     if (!surface) return json(res, 404, { error: "unknown model endpoint" });
+
+    if (body.model === RATE_LIMITED) {
+      return json(res, 429, { error: { message: "fixture provider throttled", type: "rate_limit_error" } });
+    }
+    if (body.model === TRUNCATED_BODY) {
+      res.writeHead(200, {
+        "content-type": "application/json", "content-length": "512", "x-request-id": TRUNCATED_BODY,
+      });
+      res.write('{"choices":');
+      await delay(40);
+      res.destroy();
+      return;
+    }
+    if (body.model === LARGE_BODY) {
+      res.writeHead(200, { "content-type": "application/json", "x-request-id": LARGE_BODY });
+      res.end(Buffer.alloc(33 * 1024 * 1024, " "));
+      return;
+    }
 
     if (body.stream === true && surface.wire === "chat") {
       const frame = (chunk: JsonObject) => `data: ${JSON.stringify({

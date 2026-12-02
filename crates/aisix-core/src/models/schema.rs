@@ -2082,6 +2082,9 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
             }
             if branch_kind(b) == Some("headroom") {
                 require_branch_property(b, "hook_point");
+                if strict {
+                    require_branch_property(b, "api_base");
+                }
                 if let Some(Value::Object(props)) = b.get_mut("properties") {
                     props.insert(
                         "hook_point".to_owned(),

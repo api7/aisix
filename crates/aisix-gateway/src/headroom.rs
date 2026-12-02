@@ -1,5 +1,6 @@
 //! Outbound input compression at the provider HTTP boundary.
 
+mod responses_view;
 mod transcript;
 
 use std::future::Future;
@@ -282,6 +283,7 @@ struct Turn {
     context: Arc<Context>,
     id: String,
     wire: Wire,
+    responses_view: Option<responses_view::TurnView>,
 }
 
 async fn compress(
@@ -301,16 +303,23 @@ async fn compress(
         && context.policy.config.ccr_retrieval
         && transcript.allows_retrieval();
     let started = Instant::now();
-    let payload = transcript.payload(model, redrive);
+    // Headroom 0.45 does not append retrieved tool items to its native
+    // Responses request. Use its Chat turn protocol behind the gateway.
+    let relay_wire = if wire == Wire::Responses && redrive {
+        Wire::Chat
+    } else {
+        wire
+    };
+    let payload = transcript.payload(model, relay_wire, redrive);
     let result = async {
-        let answer: CompressAnswer = call(&context.policy, Phase::Compress, &payload).await?;
+        let mut answer: CompressAnswer = call(&context.policy, Phase::Compress, &payload).await?;
         if answer.compression_skipped {
             return Err(Failure::Skipped);
         }
         let owes_redrive = answer.obligations.as_slice() == ["redrive"];
         let valid_obligations = answer.obligations.is_empty() || (redrive && owes_redrive);
         let has_markers = !answer.ccr_hashes.is_empty();
-        if answer.wire_shape != wire.shape()
+        if answer.wire_shape != relay_wire.shape()
             || answer.turn_id.trim().is_empty()
             || answer.turn_id.len() > 128
             || !valid_obligations
@@ -318,7 +327,7 @@ async fn compress(
         {
             return Err(Failure::InvalidAnswer);
         }
-        let body = transcript.compressed(&answer.body, owes_redrive)?;
+        let body = transcript.compressed(&payload, &answer.body, relay_wire, owes_redrive)?;
         let stats = Compression {
             before: answer.tokens_before,
             after: answer.tokens_after,
@@ -330,6 +339,8 @@ async fn compress(
             context: Arc::clone(context),
             id: answer.turn_id,
             wire,
+            responses_view: (wire != relay_wire)
+                .then(|| responses_view::TurnView::new(answer.body["messages"].take())),
         });
         Ok((body, turn, stats))
     }
@@ -376,7 +387,10 @@ async fn call<T: serde::de::DeserializeOwned>(
     if !response.status().is_success() {
         return Err(Failure::Http(response.status().as_u16()));
     }
-    let bytes = read_capped(response).await?;
+    let bytes = read_capped(response).await.map_err(|error| match error {
+        BodyReadError::Read(error) => transport_failure(error),
+        BodyReadError::TooLarge => Failure::InvalidAnswer,
+    })?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidAnswer)
 }
 
@@ -388,11 +402,16 @@ fn transport_failure(error: reqwest::Error) -> Failure {
     }
 }
 
-async fn read_capped(mut response: Response) -> Result<Bytes, Failure> {
+enum BodyReadError {
+    Read(reqwest::Error),
+    TooLarge,
+}
+
+async fn read_capped(mut response: Response) -> Result<Bytes, BodyReadError> {
     let mut bytes = BytesMut::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+    while let Some(chunk) = response.chunk().await.map_err(BodyReadError::Read)? {
         if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-            return Err(Failure::InvalidAnswer);
+            return Err(BodyReadError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -453,7 +472,7 @@ impl Drop for Held<'_> {
 async fn run_turn(
     client: Client,
     mut request: Request,
-    turn: Turn,
+    mut turn: Turn,
     map_error: impl Fn(reqwest::Error) -> BridgeError,
 ) -> Result<Response, BridgeError> {
     let mut round = 0;
@@ -465,16 +484,18 @@ async fn run_turn(
         let response = client.execute(provider_request).await.map_err(&map_error)?;
         let status = response.status();
         if !status.is_success() {
-            let payload = json!({ "turn_id": turn.id, "round": round, "status": status.as_u16(),
-                "latency_ms": started.elapsed().as_millis() });
-            let _: Result<RelayAnswer, _> =
-                call(&turn.context.policy, Phase::Relay, &payload).await;
             return Ok(response);
         }
         let mut saved = BufferedResponse::from(&response);
-        let bytes = read_capped(response)
-            .await
-            .map_err(|error| bridge_error(Phase::Relay, error))?;
+        let bytes = read_capped(response).await.map_err(|error| {
+            crate::note_upstream_response(&saved.headers);
+            match error {
+                BodyReadError::Read(error) => crate::upstream_body_read_error(&error),
+                BodyReadError::TooLarge => {
+                    BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))
+                }
+            }
+        })?;
         let response = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .filter(Value::is_object);
@@ -489,9 +510,15 @@ async fn run_turn(
                 .ok_or_else(|| bridge_error(Phase::Relay, Failure::InvalidAnswer))?,
         };
         let usage = held.response.as_ref().and_then(|body| body.get("usage"));
+        let projected = turn
+            .responses_view
+            .as_ref()
+            .and(held.response.as_ref())
+            .map(responses_view::relay_response);
+        let relay_response = projected.as_ref().or(held.response.as_ref());
         let payload = json!({
             "turn_id": turn.id, "round": round, "status": status.as_u16(),
-            "latency_ms": held.elapsed.as_millis(), "usage": usage, "response": held.response,
+            "latency_ms": held.elapsed.as_millis(), "usage": usage, "response": relay_response,
         });
         let error = |failure| bridge_error(Phase::Relay, failure);
         let answer: RelayAnswer = call(&turn.context.policy, Phase::Relay, &payload)
@@ -506,9 +533,14 @@ async fn run_turn(
                     .response
                     .as_ref()
                     .is_some_and(|v| transcript::calls_retrieve(turn.wire, v))
-                    || response
-                        .as_ref()
-                        .is_some_and(|v| transcript::calls_retrieve(turn.wire, v))
+                    || response.as_ref().is_some_and(|v| {
+                        let wire = if turn.responses_view.is_some() {
+                            Wire::Chat
+                        } else {
+                            turn.wire
+                        };
+                        transcript::calls_retrieve(wire, v)
+                    })
                 {
                     return Err(error(Failure::Unfinished));
                 }
@@ -543,9 +575,22 @@ async fn run_turn(
                     .response
                     .as_ref()
                     .ok_or_else(|| error(Failure::InvalidAnswer))?;
-                let body =
-                    transcript::redrive(turn.wire, held.request, response, &next).map_err(error)?;
+                let (body, response_view) = if let (Some(view), Some(projected)) =
+                    (&turn.responses_view, projected.as_ref())
+                {
+                    let (body, view) = view
+                        .redrive(held.request, response, projected, next)
+                        .map_err(error)?;
+                    (body, Some(view))
+                } else {
+                    (
+                        transcript::redrive(turn.wire, held.request, response, &next)
+                            .map_err(error)?,
+                        None,
+                    )
+                };
                 held.record_intermediate().await;
+                turn.responses_view = response_view;
                 *request.body_mut() = Some(body.into());
                 request.headers_mut().remove(http::header::CONTENT_LENGTH);
                 round = next_round;

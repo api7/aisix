@@ -1101,6 +1101,7 @@ fn default_custom_stream_processing_mode() -> String {
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct HeadroomConfig {
     /// HTTP(S) base URL of the Headroom service.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(regex(pattern = "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?:/[^?#]*)?$"))]
     pub api_base: String,
     /// Optional bearer token sent to the Headroom service.

@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use bytes::Bytes;
 use serde_json::{json, Value};
 
-use super::{Failure, Wire, RETRIEVE};
+use super::{responses_view, Failure, Wire, RETRIEVE};
 
 pub(super) struct Transcript {
     original: Value,
@@ -18,11 +19,7 @@ impl Transcript {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let key = match wire {
-            Wire::Responses => "input",
-            Wire::Gemini => "contents",
-            _ => "messages",
-        };
+        let key = history_key(wire);
         let rows = original.get(key)?.as_array()?;
         let frozen = if matches!(wire, Wire::Messages | Wire::Converse) {
             if original
@@ -126,14 +123,18 @@ impl Transcript {
                 .any(|tool| tool_name(tool) == Some(RETRIEVE))
     }
 
-    pub(super) fn payload(&self, model: &str, redrive: bool) -> Value {
+    pub(super) fn payload(&self, model: &str, relay_wire: Wire, redrive: bool) -> Value {
         let original = &self.original;
         let mut payload = json!({
             "model": model,
             "config": {"frozen_message_count": self.frozen},
             "gateway": {"can_redrive": redrive, "can_relay_response": false, "session_affinity": true},
         });
-        payload[self.key] = original[self.key].clone();
+        if relay_wire != self.wire {
+            payload["messages"] = responses_view::input_as_messages(&original[self.key]);
+        } else {
+            payload[self.key] = original[self.key].clone();
+        }
         // Anthropic's body can be ambiguous when all messages are strings.
         // Keep the protocol discriminator without sending the system prompt.
         if self.wire == Wire::Messages {
@@ -148,9 +149,16 @@ impl Transcript {
         payload
     }
 
-    pub(super) fn compressed(self, answer: &Value, retrieval: bool) -> Result<Bytes, Failure> {
-        let from = answer[self.key].as_array().ok_or(Failure::InvalidAnswer)?;
-        let originals = self.original[self.key]
+    pub(super) fn compressed(
+        self,
+        payload: &Value,
+        answer: &Value,
+        relay_wire: Wire,
+        retrieval: bool,
+    ) -> Result<Bytes, Failure> {
+        let key = history_key(relay_wire);
+        let from = answer[key].as_array().ok_or(Failure::InvalidAnswer)?;
+        let originals = payload[key]
             .as_array()
             .expect("initialized with a transcript");
         if from.len() != originals.len()
@@ -162,13 +170,19 @@ impl Transcript {
             return Err(Failure::InvalidAnswer);
         }
         let mut output = self.original;
+        let projected = relay_wire != self.wire;
         for path in &self.slots {
             let before = output
                 .pointer(path)
                 .and_then(Value::as_str)
                 .ok_or(Failure::InvalidAnswer)?;
+            let answer_path = if projected {
+                Cow::Owned(responses_view::compressed_slot(path))
+            } else {
+                Cow::Borrowed(path.as_str())
+            };
             let after = answer
-                .pointer(path)
+                .pointer(&answer_path)
                 .and_then(Value::as_str)
                 .ok_or(Failure::InvalidAnswer)?;
             if !retrieval && after != before && after.contains("<<ccr:") {
@@ -197,12 +211,16 @@ impl Transcript {
                 .filter(|tool| tool_name(tool) == Some(RETRIEVE));
             let tool = retrieve
                 .next()
-                .filter(|tool| valid_tool(self.wire, tool))
+                .filter(|tool| valid_tool(relay_wire, tool))
                 .ok_or(Failure::InvalidAnswer)?;
             if retrieve.next().is_some() {
                 return Err(Failure::InvalidAnswer);
             }
-            tools.push(tool.clone());
+            tools.push(if projected {
+                responses_view::flatten_tool(tool)?
+            } else {
+                tool.clone()
+            });
         }
         encode(&output)
     }
@@ -214,32 +232,32 @@ pub(super) fn redrive(
     upstream: &Value,
     proposed: &Value,
 ) -> Result<Bytes, Failure> {
-    let (key, upstream_calls) = match wire {
-        Wire::Chat => (
-            "messages",
-            upstream["choices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|row| calls(&row["message"]))
-                .collect(),
-        ),
-        Wire::Messages => ("messages", calls(upstream)),
-        Wire::Responses => (
-            "input",
-            upstream["output"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(calls)
-                .collect(),
-        ),
-        _ => return Err(Failure::InvalidAnswer),
-    };
+    let key = history_key(wire);
     let mut output: Value =
         serde_json::from_slice(previous_request).map_err(|_| Failure::InvalidAnswer)?;
     let history = output[key].as_array_mut().ok_or(Failure::InvalidAnswer)?;
     let offered = proposed[key].as_array().ok_or(Failure::InvalidAnswer)?;
+    let suffix = validate_continuation(wire, history, offered, upstream)?;
+    history.extend_from_slice(suffix);
+    encode(&output)
+}
+
+pub(super) fn validate_continuation<'a>(
+    wire: Wire,
+    history: &[Value],
+    offered: &'a [Value],
+    upstream: &Value,
+) -> Result<&'a [Value], Failure> {
+    let upstream_calls = match wire {
+        Wire::Chat => upstream["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|row| calls(&row["message"]))
+            .collect(),
+        Wire::Messages => calls(upstream),
+        _ => return Err(Failure::InvalidAnswer),
+    };
     if offered.len() <= history.len()
         || history
             .iter()
@@ -249,27 +267,32 @@ pub(super) fn redrive(
         return Err(Failure::InvalidAnswer);
     }
     let suffix = &offered[history.len()..];
-    let sent: HashSet<_> = suffix.iter().flat_map(calls).collect();
-    let expected: HashSet<_> = upstream_calls
-        .into_iter()
-        .filter(|(_, name)| *name == RETRIEVE)
-        .collect();
-    if expected.is_empty()
-        || sent != expected
-        || !expected
+    let mut missing_results = HashSet::new();
+    for (id, name) in upstream_calls {
+        if name == RETRIEVE && !missing_results.insert(id) {
+            return Err(Failure::InvalidAnswer);
+        }
+    }
+    let mut missing_calls = missing_results.clone();
+    if missing_calls.is_empty()
+        || suffix.iter().any(|row| !is_continuation(wire, row))
+        || !suffix
             .iter()
-            .all(|(id, _)| suffix.iter().any(|row| has_result(row, id)))
-        || suffix
+            .flat_map(calls)
+            .all(|(id, name)| name == RETRIEVE && missing_calls.remove(id))
+        || !missing_calls.is_empty()
+        || !suffix
             .iter()
-            .any(|row| !is_continuation(wire, row, upstream))
+            .flat_map(|row| continuation_result_ids(wire, row))
+            .all(|id| id.is_some_and(|id| missing_results.remove(id)))
+        || !missing_results.is_empty()
     {
         return Err(Failure::InvalidAnswer);
     }
-    history.extend_from_slice(suffix);
-    encode(&output)
+    Ok(suffix)
 }
 
-fn is_continuation(wire: Wire, row: &Value, upstream: &Value) -> bool {
+fn is_continuation(wire: Wire, row: &Value) -> bool {
     match wire {
         Wire::Chat => matches!(row["role"].as_str(), Some("assistant" | "tool")),
         Wire::Messages => {
@@ -279,21 +302,22 @@ fn is_continuation(wire: Wire, row: &Value, upstream: &Value) -> bool {
                         !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result")
                     }))
         }
-        Wire::Responses => {
-            row["type"] == "function_call_output"
-                || (row["type"] == "function_call" && row["name"] == RETRIEVE)
-                || upstream["output"]
-                    .as_array()
-                    .is_some_and(|items| items.contains(row))
-        }
         _ => false,
     }
 }
 
-fn encode(value: &Value) -> Result<Bytes, Failure> {
+pub(super) fn encode(value: &Value) -> Result<Bytes, Failure> {
     serde_json::to_vec(value)
         .map(Bytes::from)
         .map_err(|_| Failure::InvalidAnswer)
+}
+
+fn history_key(wire: Wire) -> &'static str {
+    match wire {
+        Wire::Responses => "input",
+        Wire::Gemini => "contents",
+        _ => "messages",
+    }
 }
 
 fn same_identity(before: &Value, after: &Value) -> bool {
@@ -389,18 +413,22 @@ fn result_id(row: &Value) -> Option<&str> {
         .find_map(|field| row[field].as_str())
 }
 
-fn has_result(row: &Value, id: &str) -> bool {
-    if row["role"] == "tool" || row["type"].as_str().is_some_and(is_responses_tool_result) {
-        return result_id(row) == Some(id);
-    }
-    row["content"].as_array().is_some_and(|parts| {
-        parts
-            .iter()
-            .any(|part| part["type"] == "tool_result" && result_id(part) == Some(id))
-    })
+fn continuation_result_ids(wire: Wire, row: &Value) -> impl Iterator<Item = Option<&str>> {
+    (wire == Wire::Chat && row["role"] == "tool")
+        .then(|| row["tool_call_id"].as_str())
+        .into_iter()
+        .chain(
+            (wire == Wire::Messages && row["role"] == "user")
+                .then(|| row["content"].as_array())
+                .flatten()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_result")
+                .map(|part| part["tool_use_id"].as_str()),
+        )
 }
 
-fn is_responses_tool_result(kind: &str) -> bool {
+pub(super) fn is_responses_tool_result(kind: &str) -> bool {
     matches!(
         kind,
         "function_call_output"
@@ -492,10 +520,7 @@ fn valid_tool(wire: Wire, tool: &Value) -> bool {
                     .is_some_and(Value::is_object)
         }
         Wire::Messages => tool["name"] == RETRIEVE && tool["input_schema"].is_object(),
-        Wire::Responses => {
-            tool["type"] == "function" && tool["name"] == RETRIEVE && tool["parameters"].is_object()
-        }
-        Wire::Gemini | Wire::Converse => false,
+        Wire::Responses | Wire::Gemini | Wire::Converse => false,
     }
 }
 
@@ -514,5 +539,36 @@ pub(super) fn calls_retrieve(wire: Wire, response: &Value) -> bool {
         Wire::Messages => contains(&response["content"]),
         Wire::Responses => contains(&response["output"]),
         Wire::Gemini | Wire::Converse => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_redrive_keeps_distinct_results_and_rejects_a_repeated_part() {
+        let upstream = json!({"content": [
+            {"type": "tool_use", "id": "a", "name": RETRIEVE, "input": {"hash": "a"}},
+            {"type": "tool_use", "id": "b", "name": RETRIEVE, "input": {"hash": "b"}}
+        ]});
+        let mut next = json!({"messages": [
+            {"role": "assistant", "content": upstream["content"]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": [
+                    {"type": "text", "text": "first"}, {"type": "text", "text": "second"}
+                ]},
+                {"type": "tool_result", "tool_use_id": "b", "content": "another result"}
+            ]}
+        ]});
+        let request = br#"{"messages":[]}"#;
+        let body = redrive(Wire::Messages, request, &upstream, &next).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), next);
+        let repeated = next["messages"][1]["content"][0].clone();
+        next["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        assert!(redrive(Wire::Messages, request, &upstream, &next).is_err());
     }
 }
