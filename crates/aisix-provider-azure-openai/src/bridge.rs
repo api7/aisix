@@ -15,6 +15,7 @@
 //! `aisix_provider_openai::overrides`.
 
 use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
+use aisix_gateway::upstream_http::with_deadline;
 use aisix_gateway::{
     apply_request_headers, Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream,
     ChatFormat, ChatResponse, EmbeddingRequest, EmbeddingResponse, SseDecoder, SseEvent,
@@ -622,27 +623,6 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
     Some(view)
 }
 
-/// Wrap a future in the optional deadline. `None` → no timeout.
-async fn with_deadline<T, F>(
-    deadline: Option<Duration>,
-    started: Instant,
-    fut: F,
-) -> Result<T, BridgeError>
-where
-    F: std::future::Future<Output = Result<T, BridgeError>>,
-{
-    match deadline {
-        None => fut.await,
-        Some(d) => match tokio::time::timeout(d, fut).await {
-            Ok(r) => r,
-            Err(_) => Err(BridgeError::Timeout {
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cause: String::new(),
-            }),
-        },
-    }
-}
-
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
 /// transforms before sending. Mirrors `OpenAiBridge::prepare_outbound_body`.
 fn prepare_outbound_body<T: serde::Serialize>(
@@ -848,15 +828,20 @@ impl Bridge for AzureOpenAiBridge {
         let key = &ctx.provider_key;
         let (url, body, encoding) = if key.uses_azure_cohere() {
             let (request, encoding) = crate::cohere::embed_body(req, deployment)?;
+            let mut body = prepare_outbound_body(
+                &request,
+                false,
+                false,
+                key.request.as_ref(),
+                key.response.as_ref(),
+            )?;
+            body.as_object_mut()
+                .expect("Cohere embed request is an object")
+                .entry("input_type")
+                .or_insert_with(|| "search_document".into());
             (
                 cohere_endpoint_url(&ctx.provider_key_id, key, CohereOperation::Embed)?,
-                prepare_outbound_body(
-                    &request,
-                    false,
-                    false,
-                    key.request.as_ref(),
-                    key.response.as_ref(),
-                )?,
+                body,
                 Some(encoding),
             )
         } else {
@@ -872,18 +857,18 @@ impl Bridge for AzureOpenAiBridge {
                 None,
             )
         };
-        let auth = self.resolve_auth(ctx).await?;
-        let auth = if encoding.is_some() {
-            (header::AUTHORIZATION, cohere_auth_header(&auth)?)
-        } else {
-            auth_header(&auth)?
-        };
         let body = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-        let headers = build_headers(auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
+            let auth = self.resolve_auth(ctx).await?;
+            let auth = if encoding.is_some() {
+                (header::AUTHORIZATION, cohere_auth_header(&auth)?)
+            } else {
+                auth_header(&auth)?
+            };
+            let headers = build_headers(auth, &ctx.request_id, false, &ctx.header_ctx())?;
             let resp = url
                 .post_on(&client)
                 .headers(headers)

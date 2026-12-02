@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  AdminClient,
   EtcdClient,
   SeedClient,
   spawnApp,
@@ -20,6 +21,8 @@ const VECTOR = [0.25, -0.5];
 const VECTOR_BASE64 = "AACAPgAAAL8=";
 const RESULTS = [{ index: 1, relevance_score: 0.984 }];
 const LOGSTORE = "cohere-provider-routes";
+const BLOCKED_TEXT = "blocked-rerank-sample";
+const STAGE_DELAY_MS = 600;
 
 const rerankCases = [
   {
@@ -79,6 +82,10 @@ const rerankCases = [
   },
 ] as const;
 
+const nativeOverrideCases = rerankCases
+  .filter((route) => route.name === "azure-rerank" || route.name === "bedrock-rerank-bearer")
+  .map((route) => ({ ...route, name: `${route.name}-overrides` }));
+
 const query = "What is the capital of France?";
 const documents = ["Berlin is the capital of Germany.", "Paris is the capital of France."];
 const rerankRequest = { query, documents, top_n: 1 };
@@ -100,9 +107,20 @@ const openAiEmbedResponse = {
   usage: { prompt_tokens: 7, total_tokens: 7 },
 };
 
+const entraTimeoutCases = [
+  { name: "cohere-embed-cold-token", route: "embeddings", cohere: true, slowBody: false },
+  { name: "openai-embed-cold-token", route: "embeddings", cohere: false, slowBody: false },
+  { name: "cohere-rerank-cold-token", route: "rerank", cohere: true, slowBody: false },
+  { name: "cohere-embed-shared-deadline", route: "embeddings", cohere: true, slowBody: true },
+  { name: "cohere-rerank-shared-deadline", route: "rerank", cohere: true, slowBody: true },
+] as const;
+
 describe("Cohere retrieval through provider keys", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
+  let entra: OpenAiUpstream | undefined;
+  let unavailableEntra: OpenAiUpstream | undefined;
+  let unavailableModelId: string;
   const upstreams = new Map<string, OpenAiUpstream>();
 
   beforeAll(async () => {
@@ -125,8 +143,15 @@ describe("Cohere retrieval through provider keys", () => {
       logstore: LOGSTORE,
       credential_ref: "cohere",
     });
+    await seed.createGuardrail({
+      name: "rerank-input-check",
+      enabled: true,
+      hook_point: "input",
+      kind: "keyword",
+      patterns: [{ kind: "literal", value: BLOCKED_TEXT }],
+    });
 
-    for (const route of rerankCases) {
+    for (const route of [...rerankCases, ...nativeOverrideCases]) {
       const body = route.provider === "openrouter" ? openRouterRerankResponse : cohereRerankResponse;
       const upstream = await startOpenAiUpstream({ nonStreamBody: body });
       upstreams.set(route.name, upstream);
@@ -137,7 +162,18 @@ describe("Cohere retrieval through provider keys", () => {
         api_base: `${upstream.baseUrl}${route.basePath}`,
         api_key: route.key,
         ...(route.provider === "azure" ? { azure_cohere: true, api_version: "v1" } : {}),
-        request: { default_headers: { "x-operator-test": "applied" } },
+        request: {
+          default_headers: { "x-operator-test": "applied" },
+          ...(route.name.endsWith("-overrides") ? {
+            param_renames: {
+              top_k: "top_n",
+              query_alias: "query",
+              documents_alias: "documents",
+              model_alias: "model",
+            },
+            default_body_fields: { max_tokens_per_doc: 128, api_version: 1, unrelated_default: true },
+          } : {}),
+        },
       });
       await seed.createModel({
         display_name: route.name,
@@ -147,12 +183,14 @@ describe("Cohere retrieval through provider keys", () => {
       });
     }
 
+    const nativeFloatResponse = { embeddings: { float: [VECTOR] } };
     const azureCases = [
-      ["azure-embed-float", { embeddings: { float: [VECTOR, [1, 0.5]] }, meta: { billed_units: { input_tokens: 37 } } }, true],
-      ["azure-embed-base64", { embeddings: { base64: [VECTOR_BASE64] }, meta: { billed_units: { input_tokens: 7 } } }, true],
-      ["azure-openai-embed", openAiEmbedResponse, false],
+      ["azure-embed-float", { embeddings: { float: [VECTOR, [1, 0.5]] }, meta: { billed_units: { input_tokens: 37 } } }, true, {}],
+      ["azure-embed-input-default", nativeFloatResponse, true, { input_type: "classification" }],
+      ["azure-embed-base64", { embeddings: { base64: [VECTOR_BASE64] }, meta: { billed_units: { input_tokens: 7 } } }, true, {}],
+      ["azure-openai-embed", openAiEmbedResponse, false, {}],
     ] as const;
-    for (const [name, body, cohere] of azureCases) {
+    for (const [name, body, cohere, defaults] of azureCases) {
       const upstream = await startOpenAiUpstream({ nonStreamBody: body });
       upstreams.set(name, upstream);
       const pk = await seed.createProviderKey({
@@ -162,7 +200,10 @@ describe("Cohere retrieval through provider keys", () => {
         api_base: upstream.baseUrl,
         api_key: "azure-embed-resource-key",
         ...(cohere ? { azure_cohere: true, api_version: "v1" } : {}),
-        request: { default_headers: { "x-operator-test": "applied" } },
+        request: {
+          default_headers: { "x-operator-test": "applied" },
+          default_body_fields: defaults,
+        },
       });
       await seed.createModel({
         display_name: name,
@@ -170,6 +211,51 @@ describe("Cohere retrieval through provider keys", () => {
         model_name: cohere ? "production-embedder" : "text-embedding-deployment",
         provider_key_id: pk.id,
       });
+    }
+
+    entra = await startOpenAiUpstream({
+      responseDelayMs: STAGE_DELAY_MS,
+      nonStreamBody: { access_token: "entra-token", expires_in: 3600, token_type: "Bearer" },
+    });
+    unavailableEntra = await startOpenAiUpstream({
+      status: 503,
+      errorBody: { error: "temporarily_unavailable" },
+    });
+    for (const testCase of [...entraTimeoutCases, {
+      name: "cohere-rerank-token-error", route: "rerank", cohere: true, slowBody: false,
+    }] as const) {
+      const { name, route, cohere, slowBody } = testCase;
+      const unavailable = name === "cohere-rerank-token-error";
+      const body = route === "rerank" ? cohereRerankResponse : cohere ? nativeFloatResponse : openAiEmbedResponse;
+      const upstream = await startOpenAiUpstream(slowBody ? {
+        rawBodyChunks: [JSON.stringify(body)],
+        rawContentType: "application/json",
+        eventDelayMs: STAGE_DELAY_MS,
+      } : { nonStreamBody: body });
+      upstreams.set(name, upstream);
+      const pk = await seed.createProviderKey({
+        display_name: `${name}-key`,
+        provider: "azure",
+        adapter: "azure-openai",
+        api_base: upstream.baseUrl,
+        api_key: JSON.stringify({
+          tenant_id: name,
+          client_id: "e2e-client-id",
+          client_secret: "e2e-client-secret",
+          authority_host: (unavailable ? unavailableEntra : entra).baseUrl,
+        }),
+        ...(cohere ? { azure_cohere: true } : {}),
+      });
+      const model = await seed.createModel({
+        display_name: name,
+        provider: "azure",
+        model_name: "production-retrieval",
+        provider_key_id: pk.id,
+        timeout: slowBody || unavailable ? 1000 : 350,
+        retries: unavailable || (route === "rerank" && slowBody) ? 1 : 0,
+        ...(unavailable ? { cooldown: { enabled: true, trigger_statuses: [503] } } : {}),
+      });
+      if (unavailable) unavailableModelId = model.id;
     }
 
     const openRouterEmbed = await startOpenAiUpstream({ nonStreamBody: openAiEmbedResponse });
@@ -188,23 +274,27 @@ describe("Cohere retrieval through provider keys", () => {
       provider_key_id: openRouterKey.id,
     });
 
-    const bedrockEmbed = await startOpenAiUpstream({
-      nonStreamBody: { embeddings: [VECTOR], response_type: "embeddings_floats" },
-    });
-    upstreams.set("bedrock-embed", bedrockEmbed);
-    const bedrockKey = await seed.createProviderKey({
-      display_name: "bedrock-embed-key",
-      provider: "bedrock",
-      adapter: "bedrock",
-      api_base: bedrockEmbed.baseUrl,
-      api_key: JSON.stringify({ auth_type: "api_key", api_key: "bedrock-embed-test-key", region: REGION }),
-    });
-    await seed.createModel({
-      display_name: "bedrock-embed",
-      provider: "bedrock",
-      model_name: "cohere.embed-v4:0",
-      provider_key_id: bedrockKey.id,
-    });
+    const bedrockEmbeddings = [
+      ["bedrock-embed", { embeddings: [VECTOR], response_type: "embeddings_floats" }],
+      ["bedrock-embed-int8", { embeddings: { int8: [[7, -3]] }, response_type: "embeddings_by_type" }],
+    ] as const;
+    for (const [name, body] of bedrockEmbeddings) {
+      const upstream = await startOpenAiUpstream({ nonStreamBody: body });
+      upstreams.set(name, upstream);
+      const key = await seed.createProviderKey({
+        display_name: `${name}-key`,
+        provider: "bedrock",
+        adapter: "bedrock",
+        api_base: upstream.baseUrl,
+        api_key: JSON.stringify({ auth_type: "api_key", api_key: "bedrock-embed-test-key", region: REGION }),
+      });
+      await seed.createModel({
+        display_name: name,
+        provider: "bedrock",
+        model_name: "cohere.embed-v4:0",
+        provider_key_id: key.id,
+      });
+    }
 
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
@@ -219,8 +309,12 @@ describe("Cohere retrieval through provider keys", () => {
 
   afterAll(async () => {
     await app?.exit();
-    await Promise.all([...upstreams.values()].map((server) => server.close()));
-    await sls?.close();
+    await Promise.all([
+      ...[...upstreams.values()].map((server) => server.close()),
+      sls?.close(),
+      entra?.close(),
+      unavailableEntra?.close(),
+    ]);
   });
 
   async function send(route: string, model: string, request: Record<string, unknown>, status = 200) {
@@ -258,6 +352,51 @@ describe("Cohere retrieval through provider keys", () => {
         ? { ...openRouterRerankResponse, model: route.name }
         : cohereRerankResponse,
     );
+  });
+
+  test.for(nativeOverrideCases)("$name applies native controls and keeps screened text", async (route, ctx) => {
+    if (!app) return ctx.skip();
+    const { sent } = await send("rerank", route.name, {
+      query,
+      documents,
+      top_k: 1,
+      api_version: 3,
+      query_alias: BLOCKED_TEXT,
+      documents_alias: [BLOCKED_TEXT],
+      model_alias: "unexpected-deployment",
+    });
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0].body)).toEqual({
+      ...rerankRequest,
+      max_tokens_per_doc: 128,
+      ...(route.adapter === "bedrock" ? { api_version: 2 } : { model: route.model }),
+    });
+    const blocked = await send("rerank", route.name, { query: BLOCKED_TEXT, documents }, 422);
+    expect(blocked.sent).toHaveLength(0);
+  });
+
+  test.for(entraTimeoutCases)("$name counts Entra exchange against the model timeout", async (testCase, ctx) => {
+    if (!app || !entra) return ctx.skip();
+    const { name, route, slowBody } = testCase;
+    const request = route === "rerank" ? rerankRequest : { input: query };
+    const status = slowBody && route === "rerank" ? 502 : 504;
+    const { sent } = await send(route, name, request, status);
+    expect(entra.receivedRequests.filter((req) => req.path === `/${name}/oauth2/v2.0/token`)).toHaveLength(1);
+    expect(sent).toHaveLength(slowBody ? 1 : 0);
+    if (slowBody) expect(sent[0].headers.authorization).toBe("Bearer entra-token");
+  });
+
+  test("Foundry rerank records an Entra 503 against the model's cooldown", async (ctx) => {
+    if (!app || !unavailableEntra) return ctx.skip();
+    const { sent } = await send("rerank", "cohere-rerank-token-error", rerankRequest, 502);
+    expect(unavailableEntra.receivedRequests).toHaveLength(2);
+    expect(sent).toHaveLength(0);
+    const admin = new AdminClient(app.adminUrl, app.adminKey, app.metricsUrl);
+    const statuses = await admin.listModelStatuses();
+    expect(statuses.find((row) => row.id === unavailableModelId)).toMatchObject({
+      status: "cooldown",
+      status_reason: "upstream_server_error",
+    });
   });
 
   test("Foundry embeds texts with deployment, dimensions, overrides and reported usage", async (ctx) => {
@@ -314,6 +453,19 @@ describe("Cohere retrieval through provider keys", () => {
       embedding_types: ["base64"],
     });
     expect(JSON.parse(text).data).toEqual([{ object: "embedding", index: 0, embedding: VECTOR_BASE64 }]);
+  });
+
+  test("Foundry uses the configured input purpose only when the caller omits it", async (ctx) => {
+    if (!app) return ctx.skip();
+    const fromKey = await send("embeddings", "azure-embed-input-default", { input: query });
+    expect(fromKey.sent).toHaveLength(1);
+    expect(JSON.parse(fromKey.sent[0].body).input_type).toBe("classification");
+    const fromCaller = await send("embeddings", "azure-embed-input-default", {
+      input: query,
+      input_type: "search_query",
+    });
+    expect(fromCaller.sent).toHaveLength(1);
+    expect(JSON.parse(fromCaller.sent[0].body).input_type).toBe("search_query");
   });
 
   test.for([
@@ -383,5 +535,24 @@ describe("Cohere retrieval through provider keys", () => {
     expect(JSON.parse(text).data).toEqual([
       { object: "embedding", index: 0, embedding: encoding === "float" ? VECTOR : VECTOR_BASE64 },
     ]);
+  });
+
+  test.for([
+    { type: "float", model: "bedrock-embed", vector: VECTOR_BASE64 },
+    { type: "int8", model: "bedrock-embed-int8", vector: [7, -3] },
+  ])("Bedrock Cohere Embed v4 keeps native $type while applying the client encoding to floats", async (embedding, ctx) => {
+    if (!app) return ctx.skip();
+    const { sent, text } = await send("embeddings", embedding.model, {
+      input: query,
+      encoding_format: "base64",
+      embedding_types: [embedding.type],
+    });
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0].body)).toEqual({
+      texts: [query],
+      input_type: "search_document",
+      embedding_types: [embedding.type],
+    });
+    expect(JSON.parse(text).data).toEqual([{ object: "embedding", index: 0, embedding: embedding.vector }]);
   });
 });

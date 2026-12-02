@@ -16,7 +16,7 @@
 //!   connection. The chain is what tells them apart.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aisix_core::error_redaction::redact_url_query;
 
@@ -296,6 +296,24 @@ pub fn send_error(err: reqwest::Error) -> BridgeError {
     } else {
         BridgeError::InvalidUpstreamConfig(diagnostic)
     }
+}
+
+/// Bound one upstream attempt, including credential work and body reads
+/// when the caller includes them in the future.
+pub async fn with_deadline<T>(
+    deadline: Option<Duration>,
+    started: Instant,
+    attempt: impl std::future::Future<Output = Result<T, BridgeError>>,
+) -> Result<T, BridgeError> {
+    let Some(deadline) = deadline else {
+        return attempt.await;
+    };
+    tokio::time::timeout_at((started + deadline).into(), attempt)
+        .await
+        .map_err(|_| BridgeError::Timeout {
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cause: String::new(),
+        })?
 }
 
 /// Serialize an upstream request body into an exactly-sized buffer.

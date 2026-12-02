@@ -489,6 +489,10 @@ async fn dispatch(
 
                 let azure_cohere = pk_entry.value.uses_azure_cohere();
                 let api_base = pk_entry.value.api_base.as_deref().unwrap_or_default();
+                let attempt_started = Instant::now();
+                let tracker = &state.runtime_status;
+                let model_id: &str = &target.id;
+                let cooldown_cfg = model.cooldown.as_ref();
                 let (url, auth_hv) = if azure_cohere {
                     use aisix_provider_azure_openai::{
                         cohere_auth_header, cohere_endpoint_url, resolve_credential,
@@ -499,7 +503,20 @@ async fn dispatch(
                         &pk_entry.value,
                         CohereOperation::Rerank,
                     )?;
-                    let credential = resolve_credential(&pk_entry.value.api_key).await?;
+                    let credential = aisix_gateway::upstream_http::with_deadline(
+                        timeouts.request,
+                        attempt_started,
+                        resolve_credential(&pk_entry.value.api_key),
+                    )
+                    .await
+                    .map_err(|err| {
+                        ProxyError::Bridge(crate::cooldown::note_failure(
+                            tracker,
+                            model_id,
+                            cooldown_cfg,
+                            err,
+                        ))
+                    })?;
                     (url, cohere_auth_header(&credential)?)
                 } else {
                     let url = aisix_gateway::url_cache::cached_endpoint_url(
@@ -526,17 +543,16 @@ async fn dispatch(
                         })?;
                     (url, auth)
                 };
-                let native_body;
-                let base_body = if azure_cohere {
-                    native_body = aisix_provider_openai::cohere::native_rerank_body(base_body);
-                    &native_body
-                } else {
-                    base_body
-                };
-
                 // This attempt's body exists only as its wire bytes past this
                 // block (see `crate::util::outbound_json`).
-                let body = if let Some(fields) =
+                let body = if azure_cohere {
+                    let mut body = aisix_provider_openai::cohere::native_rerank_body(
+                        base_body,
+                        pk_entry.value.request.as_ref(),
+                    );
+                    body["model"] = Value::String(upstream_model.clone());
+                    crate::util::outbound_json(&body)?
+                } else if let Some(fields) =
                     crate::util::model_only_fields(base_body, &pk_entry.value, None)
                 {
                     crate::util::outbound_json(&crate::util::ModelRenamed {
@@ -612,18 +628,20 @@ async fn dispatch(
                 // chat.rs: the cooldown decision is independent of the retry decision —
                 // a target that just failed should be deprioritised for the NEXT
                 // request even if this one recovers on retry.
-                let tracker = &state.runtime_status;
-                let model_id: &str = &target.id;
-                let cooldown_cfg = model.cooldown.as_ref();
                 let (upstream_headers, body_bytes) = match {
                     let mut req = url
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
                         .body(body.clone());
-                    // #554: rerank is non-streaming; apply the E2E request timeout.
+                    // The remaining attempt budget covers both send and body read.
                     if let Some(d) = timeouts.request {
-                        req = req.timeout(d);
+                        let remaining = if azure_cohere {
+                            d.saturating_sub(attempt_started.elapsed())
+                        } else {
+                            d
+                        };
+                        req = req.timeout(remaining);
                     }
                     async move {
                         let send_started = Instant::now();

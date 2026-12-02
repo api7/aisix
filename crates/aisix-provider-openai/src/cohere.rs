@@ -12,6 +12,11 @@
 //! <https://docs.cohere.com/docs/compatibility-api>,
 //! <https://docs.cohere.com/reference/rerank>
 
+use aisix_core::RequestOverrides;
+use serde_json::Value;
+
+use crate::overrides::{apply_default_body_fields, apply_param_constraints, apply_param_renames};
+
 /// Path of Cohere's OpenAI-compatible surface under the host root.
 pub const COMPATIBILITY_PATH: &str = "/compatibility/v1";
 
@@ -31,28 +36,42 @@ pub fn api_root(base: &str) -> &str {
         .trim_end_matches('/')
 }
 
-/// Cohere v2 rerank fields that keep their shape on native transports.
+/// Apply configured body overrides before selecting native Cohere v2
+/// rerank parameters. The original query and documents have already
+/// passed input guardrails, and each transport sets its own model route.
 ///
 /// <https://docs.cohere.com/v2/reference/rerank>
-pub fn native_rerank_body(body: &serde_json::Value) -> serde_json::Value {
-    const FIELDS: &[&str] = &[
-        "model",
-        "query",
-        "documents",
-        "top_n",
-        "max_tokens_per_doc",
-        "priority",
-        "relevant_spans",
-    ];
-    serde_json::Value::Object(
-        FIELDS
-            .iter()
-            .filter_map(|&field| {
-                body.get(field)
-                    .map(|value| (field.to_owned(), value.clone()))
+pub fn native_rerank_body(request: &Value, overrides: Option<&RequestOverrides>) -> Value {
+    const CONTENT_FIELDS: [&str; 2] = ["query", "documents"];
+    const CONTROL_FIELDS: [&str; 4] = ["top_n", "max_tokens_per_doc", "priority", "relevant_spans"];
+    let renames = overrides.is_some_and(|r| !r.param_renames.is_empty());
+    let mut body = Value::Object(
+        request
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(field, _)| {
+                let field = field.as_str();
+                CONTROL_FIELDS.contains(&field) || (renames && !CONTENT_FIELDS.contains(&field))
             })
+            .map(|(field, value)| (field.clone(), value.clone()))
             .collect(),
-    )
+    );
+    if let Some(overrides) = overrides {
+        apply_param_renames(&mut body, &overrides.param_renames);
+        if let Some(constraints) = &overrides.param_constraints {
+            apply_param_constraints(&mut body, constraints);
+        }
+        apply_default_body_fields(&mut body, &overrides.default_body_fields);
+    }
+    let params = body.as_object_mut().expect("rerank body is an object");
+    params.retain(|field, _| CONTROL_FIELDS.contains(&field.as_str()));
+    for field in CONTENT_FIELDS {
+        if let Some(value) = request.get(field) {
+            params.insert(field.to_owned(), value.clone());
+        }
+    }
+    body
 }
 
 #[cfg(test)]

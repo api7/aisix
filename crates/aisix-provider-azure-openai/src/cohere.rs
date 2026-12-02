@@ -35,7 +35,8 @@ impl Encoding {
 pub(crate) struct EmbedRequest<'a> {
     model: &'a str,
     texts: &'a [String],
-    input_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_type: Option<&'a str>,
     embedding_types: [&'static str; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     output_dimension: Option<Value>,
@@ -99,7 +100,7 @@ pub(crate) fn embed_body<'a>(
         EmbedRequest {
             model: deployment,
             texts: &req.input,
-            input_type: req.input_type.as_deref().unwrap_or("search_document"),
+            input_type: req.input_type.as_deref(),
             embedding_types: [encoding.as_str()],
             output_dimension: req
                 .dimensions

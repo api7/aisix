@@ -1254,14 +1254,13 @@ impl Bridge for BedrockBridge {
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
             ));
         }
-        let mut body = aisix_provider_openai::cohere::native_rerank_body(request);
-        apply_body_overrides(&mut body, ctx);
+        let mut body = aisix_provider_openai::cohere::native_rerank_body(
+            request,
+            ctx.provider_key.request.as_ref(),
+        );
         // InvokeModel selects the model in the URL and takes the Cohere
         // version as a number in the JSON body.
         // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
-        body.as_object_mut()
-            .expect("rerank body is an object")
-            .remove("model");
         body["api_version"] = 2.into();
         let body = serde_json::to_vec(&body)
             .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?;
@@ -1358,12 +1357,15 @@ impl Bridge for BedrockBridge {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 max_tokens: Option<&'a serde_json::Value>,
             }
-            // `encoding_format` names the embedding type when the caller
-            // gave no `embedding_types`. Bedrock's Embed API lists floats
-            // but no base64 encoding, so encode the float32 vectors here.
-            // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed.html
-            let encode_base64 =
-                req.embedding_types.is_none() && req.encoding_format.as_deref() == Some("base64");
+            // Encode float32 vectors for the standard API and preserve
+            // requests for other native vector representations.
+            // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
+            let encode_base64 = req.encoding_format.as_deref() == Some("base64")
+                && req.embedding_types.as_ref().is_none_or(|types| {
+                    types
+                        .as_array()
+                        .is_some_and(|types| types.as_slice() == ["float"])
+                });
             let embed_v4 = base_id.contains("embed-v4");
             let embedding_types = req.embedding_types.clone().or_else(|| {
                 req.encoding_format.as_deref().map(|f| {
