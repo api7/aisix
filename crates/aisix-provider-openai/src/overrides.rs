@@ -81,6 +81,35 @@ pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) 
     }
 }
 
+/// Remove each name in `fields` from every object in `body["messages"]`.
+///
+/// A missing or non-array `messages` is a no-op; so is an entry that is not
+/// an object. A field absent from a message is not an error. Only the
+/// message object itself is touched — never a part's content blocks, where
+/// the same key would mean something else.
+///
+/// Returns how many keys were removed, which is what the tests assert on.
+pub fn apply_drop_message_fields(body: &mut Value, fields: &[String]) -> usize {
+    if fields.is_empty() {
+        return 0;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for message in messages {
+        let Some(obj) = message.as_object_mut() else {
+            continue;
+        };
+        for field in fields {
+            if obj.remove(field).is_some() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Apply `request.param_constraints` to a JSON request body.
 ///
 /// Phase A handles `temperature` only — other parameter clamps are
@@ -388,6 +417,107 @@ mod tests {
         let renames = HashMap::from([("a".to_string(), "b".to_string())]);
         apply_param_renames(&mut body, &renames);
         assert_eq!(body, json!(42));
+    }
+
+    // --- apply_drop_message_fields --------------------------------
+
+    #[test]
+    fn drop_message_fields_removes_key_from_every_object() {
+        let mut body = json!({
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello", "reasoning_content": "why" }
+            ]
+        });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 1);
+        assert_eq!(
+            body,
+            json!({
+                "messages": [
+                    { "role": "user", "content": "hi" },
+                    { "role": "assistant", "content": "hello" }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn drop_message_fields_leaves_other_messages_untouched() {
+        // The user turn never carried the key, so it must come out byte for
+        // byte the same: dropping is not a rebuild of the message.
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": "hi", "name": "katia" }]
+        });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(
+            body,
+            json!({ "messages": [{ "role": "user", "content": "hi", "name": "katia" }] })
+        );
+    }
+
+    #[test]
+    fn drop_message_fields_is_noop_without_messages() {
+        let mut body = json!({ "model": "m" });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(body, json!({ "model": "m" }));
+    }
+
+    #[test]
+    fn drop_message_fields_is_noop_when_messages_is_not_an_array() {
+        let mut body = json!({ "messages": "nope" });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(body, json!({ "messages": "nope" }));
+    }
+
+    #[test]
+    fn drop_message_fields_skips_non_object_entries() {
+        let mut body = json!({ "messages": [42, { "reasoning_content": "x" }] });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 1);
+        assert_eq!(body, json!({ "messages": [42, {}] }));
+    }
+
+    #[test]
+    fn drop_message_fields_removes_several_names() {
+        let mut body = json!({
+            "messages": [{ "role": "assistant", "reasoning_content": "x", "reasoning": "y" }]
+        });
+        let removed = apply_drop_message_fields(
+            &mut body,
+            &["reasoning_content".to_string(), "reasoning".to_string()],
+        );
+        assert_eq!(removed, 2);
+        assert_eq!(body, json!({ "messages": [{ "role": "assistant" }] }));
+    }
+
+    #[test]
+    fn drop_message_fields_empty_list_is_noop() {
+        let mut body = json!({ "messages": [{ "reasoning_content": "x" }] });
+        let removed = apply_drop_message_fields(&mut body, &[]);
+        assert_eq!(removed, 0);
+        assert_eq!(body, json!({ "messages": [{ "reasoning_content": "x" }] }));
+    }
+
+    #[test]
+    fn drop_message_fields_does_not_touch_content_parts() {
+        // A part carrying the same key is a different thing: flattening or
+        // stripping it is not this function's job.
+        let mut body = json!({
+            "messages": [{
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "hi", "reasoning_content": "keep" }]
+            }]
+        });
+        let removed = apply_drop_message_fields(&mut body, &["reasoning_content".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(
+            body["messages"][0]["content"][0]["reasoning_content"],
+            json!("keep")
+        );
     }
 
     // --- apply_param_constraints ----------------------------------

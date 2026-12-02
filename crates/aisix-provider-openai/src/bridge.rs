@@ -39,9 +39,9 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames, apply_stream_done_marker_policy, extract_reasoning_field,
-    StreamDoneOutcome,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_message_fields,
+    apply_param_constraints, apply_param_renames, apply_stream_done_marker_policy,
+    extract_reasoning_field, StreamDoneOutcome,
 };
 use crate::reasoning::{is_reasoning_model, ReasoningFamily};
 use crate::wire::{
@@ -377,7 +377,9 @@ where
 /// `default_body_fields` (request side), `content_list_to_string`
 /// (response side flag, but it transforms the *request* body before
 /// send when the upstream only accepts string content per the common
-/// gateway convention). Anything not configured is a no-op.
+/// gateway convention), then `drop_message_fields` last so nothing
+/// earlier can put a dropped name back. Anything not configured is a
+/// no-op.
 fn prepare_outbound_body<T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
@@ -420,6 +422,11 @@ fn apply_outbound_overrides(
     }
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(body);
+    }
+    // Last, after everything that can put a field back: a default body field
+    // or an operator rename must not resurrect a name the upstream refuses.
+    if let Some(r) = request {
+        apply_drop_message_fields(body, &r.drop_message_fields);
     }
 }
 
@@ -1961,6 +1968,98 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
             .chat(&request, &ctx)
             .await
             .expect("matcher pinned the renamed key");
+    }
+
+    /// `drop_message_fields` must remove the named key from the outbound
+    /// `messages[]`. The caller replays an assistant turn carrying
+    /// `reasoning_content`; the operator names that field; the bytes leaving
+    /// the bridge must not carry it anywhere, and the rest of the message
+    /// must survive.
+    #[tokio::test]
+    async fn chat_applies_drop_message_fields_to_outbound_body() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_chat_response()))
+            .mount(&server)
+            .await;
+
+        let bridge = OpenAiBridge::new();
+        let pk = pk_with_overrides(
+            &server.uri(),
+            r#""request": {"drop_message_fields": ["reasoning_content"]}"#,
+        );
+        let ctx = BridgeContext::new("req-1", sample_model(), pk);
+        let mut assistant = ChatMessage::assistant("hello");
+        assistant.extra.insert(
+            "reasoning_content".into(),
+            serde_json::json!("the field the upstream refuses"),
+        );
+        let request = ChatFormat::new(
+            "my-gpt4",
+            vec![
+                ChatMessage::user("hi"),
+                assistant,
+                ChatMessage::user("again"),
+            ],
+        );
+        bridge
+            .chat(&request, &ctx)
+            .await
+            .expect("upstream accepted the request");
+
+        let sent = server.received_requests().await.expect("requests recorded");
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).expect("json body");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 3, "no message may be added or lost");
+        let raw = String::from_utf8_lossy(&sent[0].body);
+        assert!(
+            !raw.contains("reasoning_content"),
+            "the dropped field reached the upstream: {raw}"
+        );
+    }
+
+    /// Without the override the same request keeps whatever the client sent:
+    /// the feature must be inert until an operator asks for it. The field has
+    /// to be genuinely present on the way out, otherwise the test would pass
+    /// even if the bridge dropped it for an unrelated reason.
+    #[tokio::test]
+    async fn chat_keeps_message_fields_when_drop_not_configured() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_chat_response()))
+            .mount(&server)
+            .await;
+
+        let bridge = OpenAiBridge::new();
+        let pk = pk_with_overrides(&server.uri(), r#""request": {}"#);
+        let ctx = BridgeContext::new("req-1", sample_model(), pk);
+        let mut assistant = ChatMessage::assistant("hello");
+        assistant.extra.insert(
+            "reasoning_content".into(),
+            serde_json::json!("kept because no override asks to drop it"),
+        );
+        let request = ChatFormat::new(
+            "my-gpt4",
+            vec![ChatMessage::user("hi"), assistant],
+        );
+        bridge
+            .chat(&request, &ctx)
+            .await
+            .expect("upstream accepted the request");
+
+        let sent = server.received_requests().await.expect("requests recorded");
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).expect("json body");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 2, "no message may be added or lost");
+        assert_eq!(
+            messages[1]["reasoning_content"], "kept because no override asks to drop it",
+            "the bridge dropped a field nobody asked it to drop: {}",
+            String::from_utf8_lossy(&sent[0].body)
+        );
     }
 
     /// `param_constraints.temperature_max` clamps the outbound value.

@@ -590,6 +590,19 @@ pub struct RequestOverrides {
     /// insertion order on serialize, matching the etcd round-trip.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub default_body_fields: Map<String, Value>,
+
+    /// `apply_drop_message_fields` input. Field names removed from every
+    /// object in `messages[]` before dispatch. Leave empty to preserve the
+    /// caller's messages untouched.
+    ///
+    /// Upstreams disagree on whether they accept reasoning carried over in
+    /// the history: Mistral rejects `reasoning_content` on an assistant
+    /// message with 422 `extra_forbidden`, so a client that replays it
+    /// cannot get past its second turn. Naming the field here lets such a
+    /// client keep working against such an upstream, without the client
+    /// changing and without a Bridge of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_message_fields: Vec<String>,
 }
 
 impl RequestOverrides {
@@ -599,6 +612,7 @@ impl RequestOverrides {
         !self.param_renames.is_empty()
             || self.param_constraints.is_some()
             || !self.default_body_fields.is_empty()
+            || !self.drop_message_fields.is_empty()
     }
 }
 
