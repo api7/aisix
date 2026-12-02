@@ -17,6 +17,7 @@ import {
 const CALLER_KEY = "sk-headroom-e2e-caller";
 const RESPONSES_KEY = "sk-headroom-e2e-key-scope";
 const LOGICAL_KEY = "sk-headroom-e2e-logical-request-quota";
+const SHARED_QUOTA_KEY = "sk-headroom-e2e-shared-quota";
 const sha256 = (key: string) => createHash("sha256").update(key).digest("hex");
 const LOGSTORE = "headroom-e2e";
 const UNATTACHED = "headroom-unattached";
@@ -30,9 +31,11 @@ const BRIDGED_MESSAGES = "headroom-responses-via-messages";
 const PROTECTED_TRUNCATION = "headroom-protected-truncation";
 const LIMITED_MEMBER = "headroom-limited-member";
 const LIMITED_PROVIDER_KEY = "headroom-limited-provider-key";
+const DIRECT_SHARED_QUOTA = "headroom-direct-shared-quota";
 const DIRECT_CALLER_QUOTAS = [
-  { entry: "headroom-direct-caller-tag", dimension: "model_tag:tier", value: "gold", tags: { tier: "gold" } },
-  { entry: "headroom-direct-caller-name", dimension: "model_name", value: "headroom-direct-caller-name", tags: {} },
+  { entry: "headroom-direct-caller-tag", dimension: "model_tag:tier", value: "gold", tags: { tier: "gold" }, groupBy: ["api_key"] },
+  { entry: "headroom-direct-caller-name", dimension: "model_name", value: "headroom-direct-caller-name", tags: {}, groupBy: ["api_key"] },
+  { entry: DIRECT_SHARED_QUOTA, dimension: "model", tags: {}, nextKey: SHARED_QUOTA_KEY },
 ];
 const CARRIER_ON = "headroom-projected-on";
 const CARRIER_OFF = "headroom-projected-off";
@@ -174,13 +177,13 @@ describe("Headroom compression and remote CCR", () => {
       conditions: [{ dimension: "provider_key_tag:headroom_quota", operator: "==", value: "limited" }],
       group_by: ["provider_key"], limits: { rpd: 1 },
     });
-    for (const { entry, dimension, value, tags } of DIRECT_CALLER_QUOTAS) {
+    for (const { entry, dimension, value, tags, groupBy } of DIRECT_CALLER_QUOTAS) {
       const callerLimited = await direct(entry, CHAT.model, "openai", { tags });
       await seed.attachGuardrailToModel(active.id, callerLimited.id);
       await seed.createRateLimitPolicy({
         name: `${entry}-policy`, enabled: true,
-        conditions: [{ dimension, operator: "==", value }],
-        group_by: ["api_key"], limits: { rpd: 1, window_type: "sliding" },
+        conditions: [{ dimension, operator: "==", value: value ?? callerLimited.id }],
+        group_by: groupBy, limits: { rpd: 1, window_type: "sliding" },
       });
     }
 
@@ -226,10 +229,11 @@ describe("Headroom compression and remote CCR", () => {
     await seed.createApiKey({
       key_hash: sha256(LOGICAL_KEY), allowed_models: [SLOW_RELAY], rate_limit: { rpm: 1, rpd: 1 },
     });
+    await seed.createApiKey({ key_hash: sha256(SHARED_QUOTA_KEY), allowed_models: [DIRECT_SHARED_QUOTA] });
     await seed.update("api_keys", responsesKeyID, {
       key_hash: sha256(RESPONSES_KEY), allowed_models: [SURFACES[2].entry],
     });
-    for (const key of [CALLER_KEY, RESPONSES_KEY]) {
+    for (const key of [CALLER_KEY, RESPONSES_KEY, SHARED_QUOTA_KEY]) {
       const proxy = new ProxyClient(app.proxyUrl, key);
       await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
     }
@@ -566,7 +570,7 @@ describe("Headroom compression and remote CCR", () => {
   test("a CCR provider body deadline after success headers does not retry or cool the target", async (ctx) => {
     if (!app) return ctx.skip();
     const before = await scrapeMetrics(app.metricsUrl);
-    const response = await generate(CHAT, SLOW_PROVIDER_BODY);
+    const response = await generate(CHAT, SLOW_PROVIDER_BODY, { signal: AbortSignal.timeout(5_000) });
     const after = await scrapeMetrics(app.metricsUrl);
     expect({
       status: response.status,
@@ -605,7 +609,7 @@ describe("Headroom compression and remote CCR", () => {
     expect(Number(terminal?.get("prompt_tokens") ?? "0")).toBe(0);
   });
 
-  test.for(DIRECT_CALLER_QUOTAS)("$dimension caller quota allows both CCR rounds and rejects the next request", async ({ entry }, ctx) => {
+  test.for(DIRECT_CALLER_QUOTAS)("$dimension request quota allows both CCR rounds and rejects the next request", async ({ entry, nextKey }, ctx) => {
     if (!app) return ctx.skip();
     const first = await generate(CHAT, entry);
     const answer = await first.json();
@@ -613,7 +617,7 @@ describe("Headroom compression and remote CCR", () => {
     expect(answer.usage).toMatchObject(usage("chat", 54, 10));
     expect(upstream.calls).toHaveLength(2);
 
-    const next = await generate(CHAT, entry, { bypass: true });
+    const next = await generate(CHAT, entry, { bypass: true, key: nextKey });
     expect(next.status).toBe(429);
     expect(await next.json()).toMatchObject({ error: { policy: { name: `${entry}-policy` } } });
     expect(next.headers.get("x-ratelimit-scope")).toBe("rpd");

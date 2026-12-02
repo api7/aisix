@@ -242,7 +242,10 @@ async function startFixture(handle: (call: Call, res: ServerResponse) => void | 
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     calls,
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve())),
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve());
+      server.closeAllConnections();
+    }),
   };
 }
 
@@ -346,7 +349,9 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
       res.write(body.model === TRUNCATED_TOOL
         ? `{"choices":[{"message":{"tool_calls":[{"function":{"arguments":"${HASH}`
         : `{"choices":[{"message":{"content":"${TRUNCATED_TEXT}`);
-      await delay(body.model === SLOW_PROVIDER_BODY ? 1_250 : 40);
+      // Leave this response open until the gateway enforces its deadline.
+      if (body.model === SLOW_PROVIDER_BODY) return;
+      await delay(40);
       res.destroy();
       return;
     }
