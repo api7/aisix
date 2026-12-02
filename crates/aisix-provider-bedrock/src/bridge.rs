@@ -2056,10 +2056,17 @@ fn build_converse_inputs(
     let mut systems = Vec::new();
     for msg in prefix {
         let before = systems.len();
-        for (text, point) in converse_instruction_parts(msg, cache) {
-            systems.push(SystemContentBlock::Text(text.to_string()));
-            if let Some(point) = point {
-                systems.push(SystemContentBlock::CachePoint(point));
+        if marked_text_parts(msg, cache).is_some() {
+            for (text, point) in converse_instruction_parts(msg, cache) {
+                systems.push(SystemContentBlock::Text(text.to_string()));
+                if let Some(point) = point {
+                    systems.push(SystemContentBlock::CachePoint(point));
+                }
+            }
+        } else {
+            let text = msg.content_str();
+            if !text.trim().is_empty() {
+                systems.push(SystemContentBlock::Text(text.into_owned()));
             }
         }
         if let Some(point) = cache.point(message_cache_control(msg)) {
