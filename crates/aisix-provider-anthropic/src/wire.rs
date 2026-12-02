@@ -475,16 +475,17 @@ pub fn split_system<'a>(
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
     split_system_with(
         req,
-        &req.model,
+        Some(&req.model),
         MediaUrls::Accepted,
         &FetchedMedia::default(),
     )
 }
 
-/// [`split_system`] for the resolved upstream model, with any downloaded media.
+/// For Messages targets with mid-conversation system support, pass the
+/// resolved Claude model name. Custom compatible endpoints pass `None`.
 pub fn split_system_with<'a>(
     req: &'a ChatFormat,
-    upstream_model: &str,
+    mid_system_model: Option<&str>,
     urls: MediaUrls,
     fetched: &FetchedMedia,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
@@ -539,17 +540,17 @@ pub fn split_system_with<'a>(
         }
     }
 
-    place_system_turns(&mut messages, upstream_model);
+    place_system_turns(&mut messages, mid_system_model);
     Ok((build_system(prefix), merge_consecutive_roles(messages)))
 }
 
 /// Text instructions can follow a user turn and precede an assistant turn or end the array.
 /// <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
-fn place_system_turns(messages: &mut [AnthropicMessage<'_>], upstream_model: &str) {
+fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: Option<&str>) {
     let Some(mut index) = messages.iter().position(|message| message.role == "system") else {
         return;
     };
-    let supported = supports_mid_conversation_system(upstream_model);
+    let supported = mid_system_model.is_some_and(supports_mid_conversation_system);
     while index < messages.len() {
         if messages[index].role != "system" {
             index += 1;
@@ -704,6 +705,7 @@ fn build_system(system_msgs: &[ChatMessage]) -> Option<AnthropicSystem> {
 
 fn instruction_blocks(message: &ChatMessage) -> Vec<serde_json::Value> {
     let mut blocks: Vec<_> = instructions::text_parts(message)
+        .filter(|(text, _)| !text.trim().is_empty())
         .filter_map(|(text, block)| match block {
             Some(block) => anthropic_text_block(block),
             None => Some(serde_json::json!({"type": "text", "text": text})),
@@ -3072,7 +3074,7 @@ fn parse_inbound(
     // `system`: prepend as leading system message. Anthropic accepts
     // string OR array of text blocks; we accept both shapes.
     if let Some(system) = obj.get("system") {
-        if let Some(msg) = system_block_message(system, purpose, markers) {
+        if let Some(msg) = system_block_message(system, markers) {
             messages.push(msg);
         } else {
             let system_text = match system {
@@ -3116,7 +3118,7 @@ fn parse_inbound(
             ("system", Some(Value::Array(blocks))) => {
                 let content = m.get("content").unwrap_or(&Value::Null);
                 messages.push(
-                    system_block_message(content, purpose, markers)
+                    system_block_message(content, markers)
                         .unwrap_or_else(|| ChatMessage::system(concat_text_blocks(blocks))),
                 );
             }
@@ -3223,16 +3225,11 @@ fn truncate_tool_name(name: &str) -> &str {
     }
 }
 
-/// Preserve instruction block boundaries for dispatch and cache markers
-/// where the target can read them. Single unmarked text blocks stay strings.
-fn system_block_message(
-    system: &serde_json::Value,
-    purpose: InboundUse,
-    markers: CacheMarkers,
-) -> Option<ChatMessage> {
+/// Preserve instruction blocks on the targets that read cache markers.
+fn system_block_message(system: &serde_json::Value, markers: CacheMarkers) -> Option<ChatMessage> {
     let blocks = system.as_array()?;
-    let marked = markers == CacheMarkers::Keep && blocks.iter().any(has_cache_control);
-    if !marked && (purpose != InboundUse::Dispatch || blocks.len() <= 1) {
+    if markers == CacheMarkers::Drop || (blocks.len() <= 1 && !blocks.iter().any(has_cache_control))
+    {
         return None;
     }
     let parts: Vec<serde_json::Value> = blocks
@@ -5118,7 +5115,7 @@ mod tests {
                     serde_json::json!([{"type": "text", "text": "hi"}, part]),
                 )],
             );
-            let err = split_system_with(&req, &req.model, urls, &FetchedMedia::default())
+            let err = split_system_with(&req, Some(&req.model), urls, &FetchedMedia::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.starts_with("messages[0].content[1]: "), "{err}");
@@ -6648,12 +6645,15 @@ mod tests {
             ],
             "messages": [{"role": "user", "content": "hi"}],
         });
-        let chat = parse_inbound_request(&body).unwrap();
+        let chat = parse_inbound_request_with(&body, CacheMarkers::Keep).unwrap();
         assert_eq!(chat.messages[0].role, Role::System);
         assert_eq!(
             chat.messages[0].content_blocks.as_ref().unwrap(),
             body["system"].as_array().unwrap()
         );
+        let dropped = parse_inbound_request_with(&body, CacheMarkers::Drop).unwrap();
+        assert!(dropped.messages[0].content_blocks.is_none());
+        assert_eq!(dropped.messages[0].content_str(), "line1\nline2");
     }
 
     #[test]
@@ -8746,7 +8746,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_markers_preserve_the_instruction_blocks() {
+    fn dropped_markers_preserve_the_instruction_string() {
         let body = marked_messages_body();
         let plain = parse_inbound_request(&body).unwrap();
         let dropped = parse_inbound_request_with(&body, CacheMarkers::Drop).unwrap();
@@ -8756,13 +8756,8 @@ mod tests {
             !plain["messages"].to_string().contains("cache_control"),
             "{plain}"
         );
-        assert_eq!(
-            plain["messages"][0]["content_blocks"],
-            serde_json::json!([
-                {"type": "text", "text": "rules"},
-                {"type": "text", "text": "context"},
-            ])
-        );
+        assert_eq!(plain["messages"][0]["content"], "rules\ncontext");
+        assert!(plain["messages"][0].get("content_blocks").is_none());
         let mut extra = dropped.extra.clone();
         translate_extras_to_openai_shape(&mut extra, MappedEffort::AsWritten);
         assert!(!serde_json::Value::Object(extra)

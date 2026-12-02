@@ -1531,7 +1531,7 @@ impl BedrockBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_bytes = {
-            let (system, messages) = split_system_with(&req, anthropic_model, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(anthropic_model), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req = build_request(&req, anthropic_model, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -2056,9 +2056,9 @@ fn build_converse_inputs(
     let mut systems = Vec::new();
     for msg in prefix {
         let before = systems.len();
-        for (text, part) in instructions::text_parts(msg) {
+        for (text, point) in converse_instruction_parts(msg, cache) {
             systems.push(SystemContentBlock::Text(text.to_string()));
-            if let Some(point) = cache.point(part.and_then(|p| p.get("cache_control"))) {
+            if let Some(point) = point {
                 systems.push(SystemContentBlock::CachePoint(point));
             }
         }
@@ -2090,9 +2090,9 @@ fn build_converse_inputs(
         match msg.role {
             Role::System | Role::Developer => {
                 let mut blocks = Vec::new();
-                for (text, part) in instructions::text_parts(msg) {
+                for (text, point) in converse_instruction_parts(msg, cache) {
                     blocks.push(ContentBlock::Text(text.to_string()));
-                    if let Some(point) = cache.point(part.and_then(|p| p.get("cache_control"))) {
+                    if let Some(point) = point {
                         blocks.push(ContentBlock::CachePoint(point));
                     }
                 }
@@ -2157,6 +2157,15 @@ fn build_converse_inputs(
         inject_cache_points(&mut systems, &mut messages, cache, ttl)?;
     }
     Ok((systems, messages))
+}
+
+fn converse_instruction_parts(
+    message: &ChatMessage,
+    cache: CachePoints,
+) -> impl Iterator<Item = (&str, Option<CachePointBlock>)> {
+    instructions::text_parts(message)
+        .filter(|(text, _)| !text.trim().is_empty())
+        .map(move |(text, part)| (text, cache.point(part.and_then(|p| p.get("cache_control")))))
 }
 
 /// Which Converse prompt-cache checkpoints a publisher's models take

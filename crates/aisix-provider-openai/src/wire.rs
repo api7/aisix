@@ -128,8 +128,19 @@ pub struct OpenAiMessage<'a> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum OpenAiContent<'a> {
-    Text(&'a str),
-    Blocks(Cow<'a, [serde_json::Value]>),
+    Text(Cow<'a, str>),
+    Blocks(&'a [serde_json::Value]),
+    AnnotatedBlocks(
+        #[serde(serialize_with = "serialize_annotated_blocks")] &'a [serde_json::Value],
+    ),
+}
+
+fn serialize_annotated_blocks<S: serde::Serializer>(
+    parts: &&[serde_json::Value],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let note = serde_json::json!({"type": "text", "text": instructions::USER_ANNOTATION});
+    serializer.collect_seq(std::iter::once(&note).chain(parts.iter()))
 }
 
 /// Build the upstream request from the gateway's normalised format.
@@ -171,46 +182,68 @@ pub fn messages_from(
     req: &ChatFormat,
     developer_role_mode: DeveloperRoleMode,
 ) -> Vec<OpenAiMessage<'_>> {
-    req.messages
-        .iter()
-        .map(|message| message_from(message, developer_role_mode))
-        .collect()
+    encode_messages(req, developer_role_mode, false)
 }
 
-/// Serialize for a Chat Completions endpoint without a contract for
-/// interleaved instruction roles. Requests already in chat shape retain
-/// their original message sequence.
-pub fn messages_with_instruction_fallback(
+/// A compatible endpoint accepts leading `system` instructions and receives
+/// translated reminders as annotated user messages.
+pub fn messages_with_instruction_fallback(req: &ChatFormat) -> Vec<OpenAiMessage<'_>> {
+    encode_messages(req, DeveloperRoleMode::MapToSystem, true)
+}
+
+fn encode_messages(
     req: &ChatFormat,
     developer_role_mode: DeveloperRoleMode,
+    annotate_instructions: bool,
 ) -> Vec<OpenAiMessage<'_>> {
     if !req.translated_from_other_api {
-        return messages_from(req, developer_role_mode);
+        return req
+            .messages
+            .iter()
+            .map(|message| message_from(message, developer_role_mode))
+            .collect();
     }
     let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut messages = Vec::with_capacity(req.messages.len());
-    messages.extend(
-        prefix
-            .iter()
-            .map(|message| message_from(message, developer_role_mode)),
-    );
+    for message in prefix {
+        let mut wire = message_from(message, developer_role_mode);
+        // Compatible endpoints historically received translated, text-only
+        // instructions as strings, even when the source used several parts.
+        if annotate_instructions
+            && matches!(wire.content.as_ref(), Some(OpenAiContent::Blocks(parts))
+                if !has_non_text_part(parts))
+        {
+            wire.content = Some(OpenAiContent::Text(message.content_str()));
+        }
+        messages.push(wire);
+    }
     for (_, message) in instructions::tool_results_first(conversation.iter().enumerate()) {
         let mut wire = message_from(message, developer_role_mode);
-        if message.role.is_instruction() {
-            let text_block = |text: &str| serde_json::json!({"type": "text", "text": text});
-            let mut blocks: Vec<_> = instructions::text_parts(message)
-                .map(|(text, part)| part.cloned().unwrap_or_else(|| text_block(text)))
-                .collect();
-            if blocks.is_empty() {
-                continue;
-            }
-            instructions::annotate_user(&mut blocks, text_block);
+        if annotate_instructions && message.role.is_instruction() {
+            wire.content = Some(match wire.content {
+                Some(OpenAiContent::Blocks(parts)) if has_non_text_part(parts) => {
+                    OpenAiContent::AnnotatedBlocks(parts)
+                }
+                _ => {
+                    let text = message.content_str();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    OpenAiContent::Text(Cow::Owned(format!(
+                        "{}{text}",
+                        instructions::USER_ANNOTATION,
+                    )))
+                }
+            });
             wire.role = "user";
-            wire.content = Some(OpenAiContent::Blocks(Cow::Owned(blocks)));
         }
         messages.push(wire);
     }
     messages
+}
+
+fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
+    parts.iter().any(|part| part["type"] != "text")
 }
 
 fn message_from(
@@ -223,10 +256,10 @@ fn message_from(
             message.content_blocks.as_deref(),
             message.content.as_deref(),
         ) {
-            (Some(blocks), _) => Some(OpenAiContent::Blocks(Cow::Borrowed(blocks))),
-            (None, Some(text)) => Some(OpenAiContent::Text(text)),
+            (Some(blocks), _) => Some(OpenAiContent::Blocks(blocks)),
+            (None, Some(text)) => Some(OpenAiContent::Text(Cow::Borrowed(text))),
             (None, None) if message.role == Role::Assistant => None,
-            (None, None) => Some(OpenAiContent::Text("")),
+            (None, None) => Some(OpenAiContent::Text(Cow::Borrowed(""))),
         },
         name: message.name.as_deref(),
         tool_call_id: message.tool_call_id.as_deref(),
@@ -1112,7 +1145,9 @@ mod tests {
         assert_eq!(messages[0].role, "developer");
         assert!(matches!(
             messages[0].content,
-            Some(OpenAiContent::Text("Follow application instructions"))
+            Some(OpenAiContent::Text(Cow::Borrowed(
+                "Follow application instructions"
+            )))
         ));
         assert_eq!(messages[1].role, "user");
     }
@@ -1131,7 +1166,9 @@ mod tests {
         assert_eq!(messages[0].role, "system");
         assert!(matches!(
             messages[0].content,
-            Some(OpenAiContent::Text("Follow application instructions"))
+            Some(OpenAiContent::Text(Cow::Borrowed(
+                "Follow application instructions"
+            )))
         ));
         assert_eq!(messages[1].role, "user");
     }

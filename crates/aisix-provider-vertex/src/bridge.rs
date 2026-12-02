@@ -87,8 +87,8 @@ use aisix_provider_openai::wire::{
     build_request as build_openai_request,
     messages_with_instruction_fallback as openai_messages_with_instruction_fallback,
     response_into_chat_response as openai_response_into_chat_response,
-    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks, DeveloperRoleMode,
-    OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks, OpenAiResponse,
+    OpenAiStreamChunk, ToolCallIndexer,
 };
 
 // Per-`ProviderKey` request/response override pipeline (#302 §5 / #339).
@@ -1168,7 +1168,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, upstream_id, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, false)?;
@@ -1289,7 +1289,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, upstream_id, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, true)?;
@@ -1448,8 +1448,7 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages =
-                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
+            let messages = openai_messages_with_instruction_fallback(&req);
             let typed = build_openai_request(&req, upstream_id, &messages, false);
             let mut body = serde_json::to_value(&typed).map_err(|e| {
                 BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
@@ -1518,8 +1517,7 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages =
-                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
+            let messages = openai_messages_with_instruction_fallback(&req);
             let typed = build_openai_request(&req, upstream_id, &messages, true);
             let mut body = serde_json::to_value(&typed).map_err(|e| {
                 BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
@@ -1683,8 +1681,7 @@ impl VertexBridge {
         // (Llama/MaaS) rail uses. The model is KEPT in the body (Mistral /
         // AI21 on Vertex expect it in both the URL and the body).
         let body = {
-            let messages =
-                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
+            let messages = openai_messages_with_instruction_fallback(&req);
             let typed = build_openai_request(&req, upstream_id, &messages, false);
             let mut body = serde_json::to_value(&typed)
                 .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
@@ -1768,8 +1765,7 @@ impl VertexBridge {
         )?;
 
         let body = {
-            let messages =
-                openai_messages_with_instruction_fallback(&req, DeveloperRoleMode::MapToSystem);
+            let messages = openai_messages_with_instruction_fallback(&req);
             let typed = build_openai_request(&req, upstream_id, &messages, true);
             let mut body = serde_json::to_value(&typed)
                 .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;

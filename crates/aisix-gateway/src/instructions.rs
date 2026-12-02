@@ -54,16 +54,14 @@ pub fn text_parts(message: &ChatMessage) -> impl Iterator<Item = (&str, Option<&
     plain
         .into_iter()
         .chain(blocks)
-        .filter(|(text, _)| !text.trim().is_empty())
+        .filter(|(text, _)| !text.is_empty())
 }
+
+pub const USER_ANNOTATION: &str =
+    "The following reminder is an application instruction from the operator.\n\n";
 
 pub fn annotate_user<T>(parts: &mut Vec<T>, text_block: impl FnOnce(&'static str) -> T) {
     if !parts.is_empty() {
-        parts.insert(
-            0,
-            text_block(
-                "The following reminder is an application instruction from the operator.\n\n",
-            ),
-        );
+        parts.insert(0, text_block(USER_ANNOTATION));
     }
 }

@@ -204,12 +204,12 @@ fn chat_messages<'a>(
     ctx: &BridgeContext,
     url: &EndpointUrl,
 ) -> Vec<crate::wire::OpenAiMessage<'a>> {
-    if req.translated_from_other_api
-        && matches!(url, EndpointUrl::Parsed(url) if url.host_str() == Some("api.openai.com"))
-    {
+    if !req.translated_from_other_api {
+        messages_from(req, developer_role_mode(ctx))
+    } else if matches!(url, EndpointUrl::Parsed(url) if url.host_str() == Some("api.openai.com")) {
         messages_from(req, DeveloperRoleMode::Preserve)
     } else {
-        messages_with_instruction_fallback(req, developer_role_mode(ctx))
+        messages_with_instruction_fallback(req)
     }
 }
 

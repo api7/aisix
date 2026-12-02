@@ -59,6 +59,8 @@ const CONVERSE_STREAM_REPLY = eventStream([
 ]);
 
 const note = expect.stringMatching(/^The following reminder is an application instruction from the operator/);
+const annotated = (value: string) =>
+  `The following reminder is an application instruction from the operator.\n\n${value}`;
 const marker = { type: "ephemeral", ttl: "1h" };
 const lead = [
   { role: "system", content: [{ ...textBlock("stable context"), cache_control: marker }] },
@@ -174,7 +176,6 @@ describe("system and developer instruction placement across protocols", () => {
 
     for (const [display_name, model_name] of [
       ["dev-opus", "claude-opus-4-8"],
-      ["dev-sonnet-5", "claude-sonnet-5"],
     ]) {
       await seed.createModel({
         display_name, model_name, provider: "anthropic", provider_key_id: anthropicPk.id,
@@ -290,7 +291,7 @@ describe("system and developer instruction placement across protocols", () => {
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
       allowed_models: [
-        "dev-claude", "dev-opus", "dev-sonnet-5", "dev-gemini", "dev-nova",
+        "dev-claude", "dev-opus", "dev-gemini", "dev-nova",
         "dev-vertex-opus", "dev-bedrock-opus", "dev-compat",
         "dev-vertex-shim", "dev-azure", "dev-bedrock-gpt",
       ],
@@ -327,7 +328,16 @@ describe("system and developer instruction placement across protocols", () => {
       },
       body: JSON.stringify(payload),
     });
-    expect(res.status, await res.text()).toBe(200);
+    const response = await res.text();
+    expect(res.status, response).toBe(200);
+    if (payload.stream === true) {
+      if (endpoint === "/v1/responses") {
+        expect(response).toContain("event: response.completed");
+      } else {
+        expect(response).toContain('"finish_reason":"stop"');
+        expect(response).toContain("data: [DONE]");
+      }
+    }
     expect(upstream.received.length - before).toBe(1);
     const record = upstream.received.at(-1)!;
     return { path: record.path, body: JSON.parse(record.body) };
@@ -379,7 +389,6 @@ describe("system and developer instruction placement across protocols", () => {
   });
 
   test.for([
-    ["dev-opus", "/v1/messages"],
     ["dev-vertex-opus", ":rawPredict"],
     ["dev-bedrock-opus", "/invoke"],
   ])("%s keeps a supported positional system turn after the full tool result group", async ([model, suffix], ctx) => {
@@ -403,9 +412,9 @@ describe("system and developer instruction placement across protocols", () => {
   });
 
   test.for([
-    ["dev-opus", "/v1/messages"],
-    ["dev-vertex-opus", ":streamRawPredict"],
-  ])("%s preserves Responses instruction blocks in a streamed Messages request", async ([model, suffix], ctx) => {
+    { model: "dev-opus", suffix: "/v1/messages", positional: false },
+    { model: "dev-vertex-opus", suffix: ":streamRawPredict", positional: true },
+  ])("$model preserves Responses instruction blocks in a streamed Messages request", async ({ model, suffix, positional }, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { path, body } = await capture(anthropic!, {
       model,
@@ -421,13 +430,16 @@ describe("system and developer instruction placement across protocols", () => {
     }, "/v1/responses");
     expect(path.endsWith(suffix)).toBe(true);
     expect(body.system).toBe("stable context");
-    expect(body.messages).toEqual([
+    const reminders = [textBlock("Reminder A"), textBlock("Reminder B")];
+    expect(body.messages).toEqual(positional ? [
       { role: "user", content: [textBlock("Question")] },
-      { role: "system", content: [textBlock("Reminder A"), textBlock("Reminder B")] },
+      { role: "system", content: reminders },
+    ] : [
+      { role: "user", content: [textBlock("Question"), textBlock(note), ...reminders] },
     ]);
   });
 
-  test.for(["dev-claude", "dev-sonnet-5"])("%s annotates in place if the model lacks positional system", async (model, ctx) => {
+  test.for(["dev-claude", "dev-opus"])("%s annotates reminders for a custom Messages endpoint", async (model, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { body } = await capture(anthropic!, { model, messages: toolHistory, tools });
     expect(body.system).toEqual([
@@ -447,7 +459,7 @@ describe("system and developer instruction placement across protocols", () => {
 
   test("a later assistant, user and instruction preserve the prior Claude request prefix", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const model = "dev-opus";
+    const model = "dev-vertex-opus";
     const openingReply = { role: "assistant", content: "First answer" };
     const followup = { role: "user", content: "Second question" };
     const messages = [...opening, openingReply, { role: "developer", content: "Reminder A" }];
@@ -468,16 +480,26 @@ describe("system and developer instruction placement across protocols", () => {
   test("Gemini appends reminders after the prior parts and the full function response group", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const model = "dev-gemini";
-    const { body: first } = await capture(gemini!, { model, messages: opening });
+    const systemParts = ["Heading", "\n\n", "Details"];
+    const geminiOpening = [
+      { role: "system", content: systemParts.map(textBlock) },
+      ...opening.slice(1),
+    ];
+    const { body: first } = await capture(gemini!, { model, messages: geminiOpening });
+    expect(first.systemInstruction.parts).toEqual(
+      [...systemParts, "stable instruction"].map((text) => ({ text })),
+    );
     const { body: appended } = await capture(gemini!, {
       model,
-      messages: [...opening, { role: "system", content: "New reminder" }],
+      messages: [...geminiOpening, { role: "system", content: "New reminder" }],
     });
     expect(appended.systemInstruction).toEqual(first.systemInstruction);
     expect(appended.contents).toEqual([
       { role: "user", parts: [...first.contents[0].parts, { text: note }, { text: "New reminder" }] },
     ]);
-    const { body: replay } = await capture(gemini!, { model, messages: toolHistory, tools });
+    const { body: replay } = await capture(gemini!, {
+      model, messages: [...geminiOpening, ...toolHistory.slice(opening.length)], tools,
+    });
     expect(replay.systemInstruction).toEqual(first.systemInstruction);
     expect(replay.contents.slice(0, first.contents.length)).toEqual(first.contents);
     expect(replay.contents.slice(2)).toEqual([
@@ -517,38 +539,47 @@ describe("system and developer instruction placement across protocols", () => {
     if (!etcdReachable) return ctx.skip();
     const { body } = await capture(compat!, {
       model: "dev-compat",
-      system: "stable context",
+      system: [textBlock("stable context"), textBlock("stable instructions")],
       max_tokens: 64,
       messages: [
         { role: "user", content: "Question" },
-        { role: "system", content: [textBlock("Reminder A"), textBlock("Reminder B")] },
+        { role: "system", content: [textBlock("Reminder A"), textBlock("\nReminder B")] },
       ],
     }, "/v1/messages");
     expect(body.messages).toEqual([
-      { role: "system", content: "stable context" },
+      { role: "system", content: "stable context\nstable instructions" },
       { role: "user", content: "Question" },
-      { role: "user", content: [textBlock(note), textBlock("Reminder A"), textBlock("Reminder B")] },
+      { role: "user", content: annotated("Reminder A\nReminder B") },
     ]);
   });
 
-  test("the Responses bridge annotates both roles for a custom Chat Completions API", async (ctx) => {
+  test("the Responses bridge annotates both roles and preserves media for custom Chat", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
+    const imageUrl = "https://example.invalid/reminder.png";
     const { body } = await capture(compat!, {
       model: "dev-compat",
       instructions: "stable context",
       input: [
-        { role: "developer", content: "stable instruction" },
+        { role: "developer", content: [
+          { type: "input_text", text: "stable " },
+          { type: "input_text", text: "instruction" },
+        ] },
         { role: "user", content: "Question" },
-        { role: "developer", content: [{ type: "input_text", text: "Reminder A" }] },
+        { role: "developer", content: [
+          { type: "input_text", text: "Reminder " },
+          { type: "input_text", text: "A" },
+        ] },
         { role: "system", content: "Reminder B" },
+        { role: "developer", content: [{ type: "input_image", image_url: imageUrl }] },
       ],
     }, "/v1/responses");
     expect(body.messages).toEqual([
       { role: "system", content: "stable context" },
-      { role: "developer", content: "stable instruction" },
+      { role: "system", content: "stable instruction" },
       { role: "user", content: "Question" },
-      { role: "user", content: [textBlock(note), textBlock("Reminder A")] },
-      { role: "user", content: [textBlock(note), textBlock("Reminder B")] },
+      { role: "user", content: annotated("Reminder A") },
+      { role: "user", content: annotated("Reminder B") },
+      { role: "user", content: [textBlock(note), { type: "image_url", image_url: { url: imageUrl } }] },
     ]);
   });
 
@@ -573,9 +604,50 @@ describe("system and developer instruction placement across protocols", () => {
       { role: "user", content: "Question" },
       {
         role: reminderRole,
-        content: reminderRole === "user" ? [textBlock(note), textBlock("Reminder")] : "Reminder",
+        content: reminderRole === "user" ? annotated("Reminder") : "Reminder",
       },
     ]);
+  });
+
+  test("Responses sends both tool results before a developer turn on Bedrock Chat Completions", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { path, body } = await capture(bedrock!, {
+      model: "dev-bedrock-gpt",
+      input: [
+        { role: "user", content: "First question" },
+        ...["call_one", "call_two"].map((call_id) => ({
+          type: "function_call",
+          call_id,
+          name: "lookup",
+          arguments: "{}",
+        })),
+        { type: "function_call_output", call_id: "call_one", output: "First result" },
+        { role: "developer", content: "Reminder" },
+        { type: "function_call_output", call_id: "call_two", output: "Second result" },
+      ],
+    }, "/v1/responses");
+    expect(path.endsWith("/openai/v1/chat/completions")).toBe(true);
+    expect(body.messages[1].tool_calls.map((call: { id: string }) => call.id))
+      .toEqual(["call_one", "call_two"]);
+    expect(body.messages.slice(2)).toEqual([
+      { role: "tool", tool_call_id: "call_one", content: "First result" },
+      { role: "tool", tool_call_id: "call_two", content: "Second result" },
+      { role: "developer", content: "Reminder" },
+    ]);
+  });
+
+  test("native Messages preserves the caller's system position on a custom endpoint", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const messages = [
+      { role: "user", content: "Question" },
+      { role: "system", content: "Reminder" },
+      { role: "assistant", content: "Answer" },
+    ];
+    const { body } = await capture(anthropic!, {
+      model: "dev-opus", max_tokens: 64, system: "stable context", messages,
+    }, "/v1/messages");
+    expect(body.system).toBe("stable context");
+    expect(body.messages).toEqual(messages);
   });
 
   test("native Chat Completions preserves instruction positions on the same custom endpoint", async (ctx) => {
