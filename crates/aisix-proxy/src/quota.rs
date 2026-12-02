@@ -1239,30 +1239,26 @@ impl<'a> TargetGate<'a> {
         let index = state.policy_index.for_table(&snapshot.rate_limit_policies);
         for entry in index.candidates(&input) {
             let policy = &entry.value;
-            let layer = if direct {
-                let attempt =
-                    match_policy_layer(policy, &entry.id, &input, PolicyPhase::DirectTarget);
-                if attempt.is_none()
-                    && (policy.scope == Some(PolicyScope::Model)
-                        || policy.references_model_property())
+            let phase = if direct {
+                // DirectTarget already separates resource policies that
+                // depend on the actual dispatch from resolved entry policies.
+                if !policy.references_resource_tags()
+                    && (policy.scope == Some(PolicyScope::Model) || splits_by_target(policy))
                 {
-                    match_policy_layer(
-                        policy,
-                        &entry.id,
-                        &input,
-                        PolicyPhase::Request {
-                            defer_model_properties: false,
-                        },
-                    )
+                    PolicyPhase::Request {
+                        defer_model_properties: false,
+                    }
                 } else {
-                    attempt
+                    PolicyPhase::DirectTarget
                 }
             } else if is_caller_facing(policy, &input) {
-                None
+                continue;
             } else {
-                match_policy_layer(policy, &entry.id, &input, PolicyPhase::ModelTarget)
+                PolicyPhase::ModelTarget
             };
-            if let Some(layer) = layer.and_then(PolicyLayer::request_windows) {
+            if let Some(layer) = match_policy_layer(policy, &entry.id, &input, phase)
+                .and_then(PolicyLayer::request_windows)
+            {
                 quota
                     .layers
                     .push((layer, Some(std::sync::Arc::clone(entry))));

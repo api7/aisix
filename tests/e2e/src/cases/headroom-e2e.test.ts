@@ -30,6 +30,10 @@ const BRIDGED_MESSAGES = "headroom-responses-via-messages";
 const PROTECTED_TRUNCATION = "headroom-protected-truncation";
 const LIMITED_MEMBER = "headroom-limited-member";
 const LIMITED_PROVIDER_KEY = "headroom-limited-provider-key";
+const DIRECT_CALLER_QUOTAS = [
+  { entry: "headroom-direct-caller-tag", dimension: "model_tag:tier", value: "gold", tags: { tier: "gold" } },
+  { entry: "headroom-direct-caller-name", dimension: "model_name", value: "headroom-direct-caller-name", tags: {} },
+];
 const CARRIER_ON = "headroom-projected-on";
 const CARRIER_OFF = "headroom-projected-off";
 const HEADROOM_APPLIED = { kind: "headroom", hook: "input" };
@@ -167,6 +171,15 @@ describe("Headroom compression and remote CCR", () => {
       conditions: [{ dimension: "provider_key_tag:headroom_quota", operator: "==", value: "limited" }],
       group_by: ["provider_key"], limits: { rpd: 1 },
     });
+    for (const { entry, dimension, value, tags } of DIRECT_CALLER_QUOTAS) {
+      const callerLimited = await direct(entry, CHAT.model, "openai", { tags });
+      await seed.attachGuardrailToModel(active.id, callerLimited.id);
+      await seed.createRateLimitPolicy({
+        name: `${entry}-policy`, enabled: true,
+        conditions: [{ dimension, operator: "==", value }],
+        group_by: ["api_key"], limits: { rpd: 1, window_type: "sliding" },
+      });
+    }
 
     for (const name of [CARRIER_ON, CARRIER_OFF]) {
       const row = await direct(name, CHAT.model);
@@ -569,6 +582,21 @@ describe("Headroom compression and remote CCR", () => {
     const terminal = rows.find((row) => !row.get("internal_call_purpose"));
     expect(terminal?.get("status_code")).toBe("429");
     expect(Number(terminal?.get("prompt_tokens") ?? "0")).toBe(0);
+  });
+
+  test.for(DIRECT_CALLER_QUOTAS)("$dimension caller quota allows both CCR rounds and rejects the next request", async ({ entry }, ctx) => {
+    if (!app) return ctx.skip();
+    const first = await generate(CHAT, entry);
+    const answer = await first.json();
+    expect(first.status, JSON.stringify(answer)).toBe(200);
+    expect(answer.usage).toMatchObject(usage("chat", 54, 10));
+    expect(upstream.calls).toHaveLength(2);
+
+    const next = await generate(CHAT, entry, { bypass: true });
+    expect(next.status).toBe(429);
+    expect(await next.json()).toMatchObject({ error: { policy: { name: `${entry}-policy` } } });
+    expect(next.headers.get("x-ratelimit-scope")).toBe("rpd");
+    expect(upstream.calls).toHaveLength(2);
   });
 
   test("etcd activates the projected Headroom object and leaves a disabled PII row inactive", async (ctx) => {
