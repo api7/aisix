@@ -633,7 +633,9 @@ where
             checked_ancestor_tags: None,
             client: Some(client),
         },
-    )?;
+    );
+    let attempt_models =
+        crate::quota::refund_budget_refusal(attempt_models, request_reservation).await?;
     let routing = entry.value.routing.as_ref();
     let retry_on_429 = routing.is_some_and(|r| r.retry_on_429_or_default());
     let fallback_statuses: &[u16] = routing

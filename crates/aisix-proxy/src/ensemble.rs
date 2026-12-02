@@ -200,11 +200,32 @@ impl ModelCaller for ProxyModelCaller<'_> {
             Some(self.client),
             crate::dispatch::CredentialSurface::Bridge,
         );
+        let check_live_budget = || {
+            crate::budget::current_resource_gate(self.state).map_or(Ok(()), |budget| {
+                budget.check_attempt(
+                    self.auth,
+                    self.routing_parent.tags,
+                    None,
+                    Some(&model.tags),
+                    selected_key.as_deref(),
+                    true,
+                )
+            })
+        };
         if let Err(err) = crate::budget::gate(self.state, self.snapshot).check_scoped_model(
             model,
             &[self.routing_parent.tags],
             selected_key.as_deref(),
         ) {
+            if matches!(err, ProxyError::BudgetUnverified) {
+                if let Err(source @ ProxyError::BudgetExceeded(_)) = check_live_budget() {
+                    return Err(CallError {
+                        source,
+                        rate_limited: false,
+                        provider_key_id: String::new(),
+                    });
+                }
+            }
             tracing::warn!(member = %target, error = %err, "ensemble sub-call refused by its provider key's budget");
             return Err(CallError::from(BridgeError::upstream_status(
                 err.status().as_u16(),
@@ -275,19 +296,11 @@ impl ModelCaller for ProxyModelCaller<'_> {
             let key = selected_key.as_deref();
             let bridge = &bridge;
             let ctx = &ctx;
+            let check_live_budget = &check_live_budget;
             async move {
                 aisix_gateway::response_tap::clear_upstream_body();
-                if let Some(budget) = crate::budget::current_resource_gate(self.state) {
-                    if let Err(error) = budget.check_attempt(
-                        self.auth,
-                        self.routing_parent.tags,
-                        None,
-                        Some(&model_rl.tags),
-                        key,
-                        true,
-                    ) {
-                        return Ok(Err((initial, error)));
-                    }
+                if let Err(error) = check_live_budget() {
+                    return Ok(Err((initial, error)));
                 }
                 let attempt_reservation = match reserve_ensemble(
                     self.state,

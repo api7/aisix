@@ -861,6 +861,7 @@ async fn prepare(
             &model_entry.id,
             &model_entry.value,
         )),
+        Some(&model.tags),
         (!caller_credential).then_some(pk_entry.as_ref()),
         Some(&pk_entry.id),
     )

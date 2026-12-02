@@ -244,6 +244,21 @@ impl Verdict {
     }
 }
 
+/// A known exhausted budget takes precedence over unverified spend.
+pub(crate) fn prefer_exhausted(
+    first: Result<(), ProxyError>,
+    check_next: impl FnOnce() -> Result<(), ProxyError>,
+) -> Result<(), ProxyError> {
+    match first {
+        Ok(()) => check_next(),
+        Err(ProxyError::BudgetUnverified) => match check_next() {
+            Err(error @ ProxyError::BudgetExceeded(_)) => Err(error),
+            _ => Err(ProxyError::BudgetUnverified),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 /// The budget state at a request or attempt admission point.
 pub(crate) struct BudgetGate {
     index: Arc<BudgetIndex>,
@@ -424,25 +439,22 @@ impl BudgetGate {
                 )
             })
             .flatten();
-        self.check_scoped_model(model, checked_model_tags, key.as_deref())?;
-        if self.index.conditional_attempts.is_empty() {
-            return Ok(());
-        }
-        let caller = client.map(|client| &client.caller);
-        let input = ConditionInput {
-            api_key: caller.map(|caller| caller.api_key_id.as_str()),
-            team: caller.and_then(|caller| caller.team_id.as_deref()),
-            member: caller.and_then(|caller| caller.user_id.as_deref()),
-            tags: caller.map(|caller| caller.tags.as_ref()),
-            routing_parent_model_tags: checked_model_tags.first().copied().flatten(),
-            routing_group_model_tags: checked_model_tags.get(1).copied().flatten(),
-            model_tags: Some(&model.tags),
-            provider_key_id: key.as_ref().map(|key| key.id.as_str()),
-            provider_key_tags: key.as_ref().map(|key| &key.value.tags),
-            ..Default::default()
-        };
-        self.conditional_verdict(&self.index.conditional_attempts, &input)
-            .into_result()
+        let scoped = self.check_scoped_model(model, checked_model_tags, key.as_deref());
+        self.check_conditional_attempt(scoped, || {
+            let caller = client.map(|client| &client.caller);
+            ConditionInput {
+                api_key: caller.map(|caller| caller.api_key_id.as_str()),
+                team: caller.and_then(|caller| caller.team_id.as_deref()),
+                member: caller.and_then(|caller| caller.user_id.as_deref()),
+                tags: caller.map(|caller| caller.tags.as_ref()),
+                routing_parent_model_tags: checked_model_tags.first().copied().flatten(),
+                routing_group_model_tags: checked_model_tags.get(1).copied().flatten(),
+                model_tags: Some(&model.tags),
+                provider_key_id: key.as_ref().map(|key| key.id.as_str()),
+                provider_key_tags: key.as_ref().map(|key| &key.value.tags),
+                ..Default::default()
+            }
+        })
     }
 
     pub(crate) fn check_scoped_model(
@@ -451,14 +463,14 @@ impl BudgetGate {
         checked_model_tags: &[Option<&Tags>],
         selected_key: Option<&ResourceEntry<ProviderKey>>,
     ) -> Result<(), ProxyError> {
-        self.check_entry_model(&model.tags, checked_model_tags)?;
+        let mut result = self.check_entry_model(&model.tags, checked_model_tags);
         if let Some(id) = model.provider_key_id.as_deref() {
-            self.check_provider_key(id)?;
+            result = prefer_exhausted(result, || self.check_provider_key(id));
         }
         if let Some(key) = selected_key {
-            self.check_provider_key_tags(&key.value.tags)?;
+            result = prefer_exhausted(result, || self.check_provider_key_tags(&key.value.tags));
         }
-        Ok(())
+        result
     }
 
     fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
@@ -481,19 +493,17 @@ impl BudgetGate {
         provider_key: Option<&ResourceEntry<ProviderKey>>,
         check_target_tag_budget: bool,
     ) -> Result<(), ProxyError> {
-        if let Some(group) = group_tags {
-            self.check_entry_model(group, &[entry_tags])?;
-        }
+        let mut scoped =
+            group_tags.map_or(Ok(()), |group| self.check_entry_model(group, &[entry_tags]));
         if let Some(target) = target_tags.filter(|_| check_target_tag_budget) {
-            self.check_entry_model(target, &[entry_tags, group_tags])?;
+            scoped = prefer_exhausted(scoped, || {
+                self.check_entry_model(target, &[entry_tags, group_tags])
+            });
         }
         if let Some(key) = provider_key {
-            self.check_provider_key_tags(&key.value.tags)?;
+            scoped = prefer_exhausted(scoped, || self.check_provider_key_tags(&key.value.tags));
         }
-        if self.index.conditional_attempts.is_empty() {
-            return Ok(());
-        }
-        let input = ConditionInput {
+        self.check_conditional_attempt(scoped, || ConditionInput {
             api_key: Some(&auth.entry.id),
             team: auth.entry.value.team_id.as_deref(),
             member: auth.entry.value.user_id.as_deref(),
@@ -504,9 +514,21 @@ impl BudgetGate {
             provider_key_id: provider_key.map(|key| key.id.as_str()),
             provider_key_tags: provider_key.map(|key| &key.value.tags),
             ..Default::default()
-        };
-        self.conditional_verdict(&self.index.conditional_attempts, &input)
-            .into_result()
+        })
+    }
+
+    fn check_conditional_attempt<'a>(
+        &self,
+        scoped: Result<(), ProxyError>,
+        input: impl FnOnce() -> ConditionInput<'a>,
+    ) -> Result<(), ProxyError> {
+        if self.index.conditional_attempts.is_empty() {
+            return scoped;
+        }
+        prefer_exhausted(scoped, || {
+            self.conditional_verdict(&self.index.conditional_attempts, &input())
+                .into_result()
+        })
     }
 
     fn conditional_verdict(&self, entries: &[Entry], input: &ConditionInput<'_>) -> Verdict {

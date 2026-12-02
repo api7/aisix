@@ -4,6 +4,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -23,6 +24,13 @@ const teamId = randomUUID();
 const memberId = randomUUID();
 const upgradeBlock = { reason: { message: "upgrade compatibility block", scope: "org" } };
 const exhausted = { reason: { limit: "0", spent: "0" } };
+const messages = [{ role: "user", content: "hello" }];
+const refundCases = [
+  { path: "completions", key: caller("refund-completions"), body: { model: "on-google", prompt: "hello" } },
+  { path: "messages", key: caller("refund-messages"), body: { model: "on-google", max_tokens: 8, messages } },
+  { path: "responses", key: caller("refund-responses"), body: { model: "on-google", input: "hello" } },
+  { path: "messages/count_tokens", key: caller("refund-count"), body: { model: "on-google-anthropic", messages } },
+];
 
 describe("conditional spend budgets", () => {
   let app: SpawnedApp;
@@ -93,6 +101,19 @@ describe("conditional spend budgets", () => {
     await model("on-google-second", googleKey.id);
     await model("on-aws", awsKey.id);
     await model("on-shared", sharedKey.id);
+    const googleAnthropicKey = await seed.createProviderKey({
+      display_name: "google-anthropic-credential",
+      provider: "anthropic",
+      adapter: "anthropic",
+      api_key: "sk-mock-anthropic",
+      api_base: google.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "on-google-anthropic",
+      provider: "anthropic",
+      model_name: "claude-sonnet-4-5",
+      provider_key_id: googleAnthropicKey.id,
+    });
     const group = (name: string, first: string, second: string, tags = {}) =>
       seed.createModel({
         display_name: name,
@@ -187,6 +208,16 @@ describe("conditional spend budgets", () => {
         conditions: [condition("api_key", keyB.id), condition("model_tag:pool", "premium")],
       },
     });
+    for (const scenario of refundCases) {
+      const credential = scenario.body.model === "on-google" ? googleKey : googleAnthropicKey;
+      await budget({
+        scope: "api_key", scope_ref: scenario.key.id, period: "month", exhausted: upgradeBlock,
+        conditional: {
+          conditions: [condition("api_key", scenario.key.id), condition("provider_key", credential.id)],
+          exhausted,
+        },
+      });
+    }
 
     const key = ({ id, token }: typeof keyA, extra: Record<string, unknown> = {}) =>
       seed.update("api_keys", id, {
@@ -199,6 +230,9 @@ describe("conditional spend budgets", () => {
     await key(keyTeam, { team_id: teamId });
     await key(keyScoped, { team_id: teamId, user_id: memberId });
     await key(keyLifted);
+    for (const scenario of refundCases) {
+      await key(scenario.key, { rate_limit: { rpm: 1 } });
+    }
     await key(keySentinel);
     await waitConfigPropagation(
       async () => (await new ProxyClient(app.proxyUrl, keySentinel.token).listModels()).status === 200,
@@ -249,6 +283,29 @@ describe("conditional spend budgets", () => {
     expect(denied.body).toMatchObject({ error: { scope: "conditional" } });
     expect((await chat(keyB, "premium-entry")).status).toBe(200);
     expect(google.receivedRequests).toHaveLength(googleBefore + 1);
+  });
+
+  test.for(refundCases)("/v1/$path refunds the caller's request quota when its credential budget blocks", async (scenario, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    await awaitWindowHeadroom();
+    const googleBefore = google.receivedRequests.length;
+    const awsBefore = aws.receivedRequests.length;
+    const refused = await fetch(`${app.proxyUrl}/v1/${scenario.path}`, {
+      method: "POST",
+      headers: {
+        "x-aisix-api-key": scenario.key.token,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(scenario.body),
+    });
+    expect(refused.status, await refused.text()).toBe(429);
+    expect(google.receivedRequests).toHaveLength(googleBefore);
+    expect((await chat(scenario.key, "on-aws")).status).toBe(200);
+    expect(aws.receivedRequests).toHaveLength(awsBefore + 1);
+    const limited = await chat(scenario.key, "on-aws");
+    expect(limited.status).toBe(429);
+    expect(limited.body).toMatchObject({ error: { type: "rate_limit_exceeded" } });
   });
 
   test("a semantic group's model tag combines with the caller and each actual credential", async (ctx) => {

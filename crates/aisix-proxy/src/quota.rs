@@ -737,6 +737,19 @@ pub(crate) async fn enforce(
     reserved
 }
 
+pub(crate) async fn refund_budget_refusal<T>(
+    result: Result<T, ProxyError>,
+    request: &mut MultiReservation,
+) -> Result<T, ProxyError> {
+    if matches!(
+        result,
+        Err(ProxyError::BudgetExceeded(_) | ProxyError::BudgetUnverified)
+    ) {
+        std::mem::take(request).refund().await;
+    }
+    result
+}
+
 /// Reserve caller layers for a model-exempt request that may make several
 /// credential attempts, as in the video follow-up routes.
 pub(crate) async fn enforce_credential_request(
@@ -780,29 +793,25 @@ pub(crate) async fn reserve_credential_attempt(
 }
 
 /// A single-shot route with the upstream credential already selected.
+/// Passthrough routes can borrow a named model's existing quota layers.
+/// Conditional budgets take tags from the model selected for dispatch.
 pub(crate) async fn enforce_single_attempt(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     model_rl: Option<&ModelRateLimit>,
+    dispatched_model_tags: Option<&Tags>,
     provider_key: Option<&ResourceEntry<ProviderKey>>,
     configured_key_id: Option<&str>,
 ) -> Result<QuotaReservations, ProxyError> {
     crate::budget::enforce_key(state, snapshot, auth)?;
     let budget = crate::budget::gate(state, snapshot);
-    if let Some(model) = model_rl {
-        budget.check_entry_model(&model.tags, &[])?;
-    }
-    if let Some(live) = crate::budget::current_resource_gate(state) {
-        live.check_attempt(
-            auth,
-            None,
-            None,
-            model_rl.map(|m| &m.tags),
-            provider_key,
-            false,
-        )?;
-    }
+    let scoped = model_rl.map_or(Ok(()), |model| budget.check_entry_model(&model.tags, &[]));
+    crate::budget::prefer_exhausted(scoped, || {
+        crate::budget::current_resource_gate(state).map_or(Ok(()), |live| {
+            live.check_attempt(auth, None, None, dispatched_model_tags, provider_key, false)
+        })
+    })?;
     let reserved = reserve_request(
         state,
         snapshot,
@@ -1202,14 +1211,17 @@ impl<'a> TargetGate<'a> {
         .flatten();
         if let Some(budget) = budget {
             let group_tags = self.parent.and_then(|p| p.group).and_then(|g| g.tags);
-            budget.check_attempt(
+            if let Err(error) = budget.check_attempt(
                 auth,
                 self.parent.and_then(|p| p.tags),
                 group_tags,
                 Some(&target.tags),
                 key.as_deref(),
                 !direct,
-            )?;
+            ) {
+                self.refused = true;
+                return Err(error);
+            }
         }
         if direct && !has_resource_policy {
             self.admitted = true;
@@ -1262,8 +1274,7 @@ impl<'a> TargetGate<'a> {
 
     /// On the request's failure path: refund `request` (the request gate's
     /// layers and the caller-facing policies held in it) when every
-    /// attempt was refused by its target's own limits, i.e. nothing went
-    /// upstream and the gateway's limiter alone turned the request away.
+    /// attempt was refused by its target's budget or rate limits.
     pub(crate) async fn refund_unserved(&self, request: &mut MultiReservation) {
         if self.refused && !self.admitted {
             std::mem::take(request).refund().await;
@@ -1307,6 +1318,95 @@ pub(crate) fn retry_after_of(err: &ProxyError) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_live_budget_refusal_refunds_only_when_no_attempt_was_admitted() {
+        use std::sync::Arc;
+
+        use aisix_core::{snapshot::SnapshotHandle, AisixSnapshot, Model};
+        use serde_json::json;
+
+        let target: Model = serde_json::from_value(json!({
+            "display_name": "target",
+            "provider": "openai",
+            "model_name": "gpt-4o-mini",
+            "tags": {"site": "west", "pool": "premium"},
+        }))
+        .unwrap();
+        let client = crate::client_ip::ClientContext::default();
+        let config = serde_json::from_value(json!({"addr": "127.0.0.1:0"})).unwrap();
+        for admitted in [false, true] {
+            let state = ProxyState::new(
+                SnapshotHandle::new(AisixSnapshot::new()),
+                Arc::new(aisix_gateway::Hub::new()),
+                &config,
+            );
+            let original = state.snapshot.load();
+            let mut auth = make_auth(None, None);
+            Arc::get_mut(&mut auth.entry).unwrap().value.rate_limit =
+                Some(serde_json::from_value(json!({"rpm": 1})).unwrap());
+            let mut request = enforce_rate_limit(&state, &original, &auth, None)
+                .await
+                .unwrap();
+            let mut gate = TargetGate::new(None, "target", Default::default());
+            if admitted {
+                assert!(gate
+                    .reserve_attempt(
+                        &state,
+                        &original,
+                        &auth,
+                        &mut request,
+                        "target",
+                        "m",
+                        &target,
+                        &client
+                    )
+                    .await
+                    .is_ok());
+            }
+
+            let live = AisixSnapshot::new();
+            live.budgets.insert(ResourceEntry::new(
+                "budget",
+                serde_json::from_value(json!({
+                    "scope": "org",
+                    "period": "month",
+                    "conditional": {
+                        "conditions": [
+                            {"dimension": "model_tag:site", "operator": "==", "value": "west"},
+                            {"dimension": "model_tag:pool", "operator": "==", "value": "premium"},
+                        ],
+                        "exhausted": {"reason": {}},
+                    },
+                }))
+                .unwrap(),
+                1,
+            ));
+            state.snapshot.store(live);
+            assert!(matches!(
+                gate.reserve_attempt(
+                    &state,
+                    &original,
+                    &auth,
+                    &mut request,
+                    "target",
+                    "m",
+                    &target,
+                    &client
+                )
+                .await,
+                Err(ProxyError::BudgetExceeded(_))
+            ));
+            gate.refund_unserved(&mut request).await;
+            assert_eq!(
+                enforce_rate_limit(&state, &original, &auth, None)
+                    .await
+                    .is_ok(),
+                !admitted,
+                "earlier attempt admitted: {admitted}",
+            );
+        }
+    }
 
     fn make_policy(window: &str, max_req: Option<u64>, max_tok: Option<u64>) -> RateLimitPolicy {
         serde_json::from_value(serde_json::json!({

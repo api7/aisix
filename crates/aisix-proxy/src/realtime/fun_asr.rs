@@ -363,6 +363,7 @@ impl Task {
                 &entry.id,
                 model,
             )),
+            Some(&model.tags),
             (!forwarded.claims("authorization")).then_some(pk.as_ref()),
             None,
         )

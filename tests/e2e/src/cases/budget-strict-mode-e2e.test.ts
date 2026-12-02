@@ -60,11 +60,13 @@ describe("strict budget mode follows usage delivery", () => {
     const pkPlain = await seed.createProviderKey({ display_name: "bs-pk-plain", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
     const pkBudgeted = await seed.createProviderKey({ display_name: "bs-pk-budgeted", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
     const pkConditional = await seed.createProviderKey({ display_name: "bs-pk-conditional", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    const pkPriority = await seed.createProviderKey({ display_name: "bs-pk-priority", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
     const model = (display_name: string, provider_key_id: string) =>
       seed.createModel({ display_name, provider: "openai", model_name: "gpt-4o-mini", provider_key_id });
     await model("bs-plain", pkPlain.id);
     await model("bs-budgeted", pkBudgeted.id);
     await model("bs-conditional", pkConditional.id);
+    await model("bs-priority", pkPriority.id);
     await seed.createModel({
       display_name: "bs-group",
       routing: {
@@ -82,6 +84,7 @@ describe("strict budget mode follows usage delivery", () => {
     // Only strict mode can refuse these budgets.
     await seed.update("budgets", randomUUID(), { scope: "api_key", scope_ref: budgetedKeyId, period: "month" });
     await seed.update("budgets", randomUUID(), { scope: "provider_key", scope_ref: pkBudgeted.id, period: "month" });
+    await seed.update("budgets", randomUUID(), { scope: "provider_key", scope_ref: pkPriority.id, period: "month" });
     await seed.update("budgets", randomUUID(), {
       scope: "api_key", scope_ref: conditionalKeyId, period: "month",
       conditional: {
@@ -89,6 +92,16 @@ describe("strict budget mode follows usage delivery", () => {
           { dimension: "api_key", operator: "==", value: conditionalKeyId },
           { dimension: "provider_key", operator: "==", value: pkConditional.id },
         ],
+      },
+    });
+    await seed.update("budgets", randomUUID(), {
+      scope: "api_key", scope_ref: conditionalKeyId, period: "month",
+      conditional: {
+        conditions: [
+          { dimension: "api_key", operator: "==", value: conditionalKeyId },
+          { dimension: "provider_key", operator: "==", value: pkPriority.id },
+        ],
+        exhausted: { reason: { limit: "0", spent: "0" } },
       },
     });
     await seed.update("api_keys", budgetedKeyId, { key_hash: hash(KEYS.budgeted), allowed_models: ["*"] });
@@ -151,6 +164,19 @@ describe("strict budget mode follows usage delivery", () => {
     expect(conditional.body).toMatchObject({ error: { code: "budget_unverified" } });
     expect((await chat(KEYS.conditional, "bs-plain")).status).toBe(200);
     expect((await chat(KEYS.plain, "bs-conditional")).status).toBe(200);
+
+    expect((await chat(KEYS.plain, "bs-priority")).status).toBe(503);
+    const priority = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${KEYS.conditional}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "bs-priority", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(priority.status).toBe(429);
+    expect(await priority.json()).toMatchObject({ error: {
+      code: "budget_exceeded", scope: "conditional",
+      period_resets_at: expect.any(String),
+    } });
+    expect(Number(priority.headers.get("retry-after"))).toBeGreaterThan(0);
 
     // Delivery comes back: the next POST that reaches the control plane
     // lifts strict mode.
