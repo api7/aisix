@@ -24,7 +24,7 @@ use aisix_core::{ConfigStatus, IncomingRejection, SnapshotHandle};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 
-use crate::index::{GuardrailIndex, RequestContext, ScopeKind};
+use crate::index::{GuardrailIndex, IndexedGuardrail, RequestContext, ScopeKind};
 use crate::keyword::{KeywordBlocklist, KeywordRule};
 use crate::pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule};
 use crate::{
@@ -318,6 +318,7 @@ fn build_one_inner(
     embedder: &GuardrailEmbedderSlot,
 ) -> Result<Option<Arc<dyn Guardrail>>, BuildError> {
     match &row.config {
+        GuardrailKind::Headroom(_) => Ok(None),
         GuardrailKind::Keyword(cfg) => {
             if cfg.patterns.is_empty() {
                 return Ok(None);
@@ -1411,15 +1412,33 @@ fn build_index_from_snapshot_reported(
         // One instance per ROW, shared by all its attachments: `build_one`
         // reads only the row, and everything the attachment contributes
         // (scope, priority) lands on the index entry below.
-        let runtime_guardrail =
-            match instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse) {
-                Ok(Some(g)) => g,
-                Ok(None) => continue, // inert (e.g. empty keyword list)
-                Err(rejection) => {
-                    rejected.entry(gid.clone()).or_insert(rejection);
-                    continue;
+        let runtime_guardrail = match &row.config {
+            GuardrailKind::Headroom(config)
+                if row.hook_point == GuardrailHookPoint::Input
+                    && row.enforcement_mode == "block"
+                    && row.input_messages == GuardrailInputMessages::All =>
+            {
+                IndexedGuardrail::Headroom(Arc::new(aisix_gateway::headroom::Policy::new(
+                    gid,
+                    guardrail_arc.revision,
+                    &row.name,
+                    row.fail_open,
+                    config,
+                )))
+            }
+            GuardrailKind::Headroom(_) => continue,
+            _ => {
+                match instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse)
+                {
+                    Ok(Some(g)) => IndexedGuardrail::Content(g),
+                    Ok(None) => continue, // inert (e.g. empty keyword list)
+                    Err(rejection) => {
+                        rejected.entry(gid.clone()).or_insert(rejection);
+                        continue;
+                    }
                 }
-            };
+            }
+        };
 
         let scope_kind = match attachment.scope_type {
             GuardrailScopeType::Env => attachment

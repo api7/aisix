@@ -1,0 +1,567 @@
+//! Outbound input compression at the provider HTTP boundary.
+
+mod transcript;
+
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use aisix_core::models::guardrail::HeadroomConfig;
+use bytes::{Bytes, BytesMut};
+use reqwest::{Client, Request, RequestBuilder, Response, Url};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::BridgeError;
+
+const RETRIEVE: &str = "headroom_retrieve";
+const MAX_REDRIVES: u32 = 8;
+const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    Chat,
+    Messages,
+    Responses,
+    Gemini,
+    Converse,
+}
+
+impl Wire {
+    fn shape(self) -> &'static str {
+        match self {
+            Self::Chat | Self::Messages => "messages",
+            Self::Responses => "openai_responses",
+            Self::Gemini => "gemini",
+            Self::Converse => "converse",
+        }
+    }
+
+    fn allows_redrive(self) -> bool {
+        matches!(self, Self::Chat | Self::Messages | Self::Responses)
+    }
+}
+
+pub struct Policy {
+    pub cache_key: String,
+    pub name: String,
+    fail_open: bool,
+    config: HeadroomConfig,
+}
+
+impl Policy {
+    pub fn new(
+        id: &str,
+        revision: i64,
+        name: &str,
+        fail_open: bool,
+        config: &HeadroomConfig,
+    ) -> Self {
+        Self {
+            cache_key: format!("{id}:{revision}"),
+            name: name.to_owned(),
+            fail_open,
+            config: config.clone(),
+        }
+    }
+
+    fn endpoint(&self, phase: Phase) -> Result<Url, Failure> {
+        let mut url = Url::parse(&self.config.api_base)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .ok_or(Failure::InvalidBase)?;
+        url.path_segments_mut()
+            .map_err(|_| Failure::InvalidBase)?
+            .pop_if_empty()
+            .extend(["v1", "compress"]);
+        if matches!(phase, Phase::Relay) {
+            url.path_segments_mut()
+                .map_err(|_| Failure::InvalidBase)?
+                .push("response");
+        }
+        Ok(url)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Compress,
+    Relay,
+}
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Compress => "compression",
+            Self::Relay => "response relay",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error("invalid Headroom base URL")]
+    InvalidBase,
+    #[error("Headroom call timed out")]
+    Timeout,
+    #[error("Headroom transport failed")]
+    Transport,
+    #[error("Headroom returned HTTP {0}")]
+    Http(u16),
+    #[error("Headroom returned an invalid compression or turn response")]
+    InvalidAnswer,
+    #[error("Headroom skipped compression")]
+    Skipped,
+    #[error("Headroom retrieval did not finish")]
+    Unfinished,
+}
+
+fn bridge_error(phase: Phase, failure: Failure) -> BridgeError {
+    BridgeError::Headroom {
+        phase: phase.as_str(),
+        diagnostic: failure.to_string(),
+    }
+}
+
+pub struct Compression {
+    pub before: u64,
+    pub after: u64,
+    pub saved: u64,
+}
+
+pub trait Observer: Send + Sync {
+    fn compressed(&self, elapsed: Duration, stats: Option<Compression>);
+    fn intermediate(
+        &self,
+        wire: Wire,
+        headers: &http::HeaderMap,
+        elapsed: Duration,
+        response: &Value,
+    );
+}
+
+struct Context {
+    policy: Arc<Policy>,
+    observer: Arc<dyn Observer>,
+    streaming: bool,
+}
+
+tokio::task_local! {
+    static CURRENT: Arc<Context>;
+}
+
+pub fn is_active() -> bool {
+    CURRENT.try_with(|_| ()).is_ok()
+}
+
+pub async fn scope<T>(
+    policy: Arc<Policy>,
+    observer: Arc<dyn Observer>,
+    streaming: bool,
+    future: impl Future<Output = T>,
+) -> T {
+    CURRENT
+        .scope(
+            Arc::new(Context {
+                policy,
+                observer,
+                streaming,
+            }),
+            future,
+        )
+        .await
+}
+
+enum Outbound {
+    Original(RequestBuilder),
+    Prepared {
+        client: Client,
+        request: Request,
+        turn: Option<Box<Turn>>,
+    },
+}
+
+pub struct Prepared(Outbound);
+
+pub async fn prepare(
+    request: RequestBuilder,
+    wire: Wire,
+    model: &str,
+) -> Result<Prepared, BridgeError> {
+    let Ok(context) = CURRENT.try_with(Arc::clone) else {
+        return Ok(Prepared(Outbound::Original(request)));
+    };
+    let (client, request) = request.build_split();
+    let mut request = request.map_err(crate::send_error)?;
+    let Some(body) = request.body().and_then(reqwest::Body::as_bytes) else {
+        return Ok(Prepared(Outbound::Prepared {
+            client,
+            request,
+            turn: None,
+        }));
+    };
+    let compressed = compress(&context, wire, model, body).await?;
+    let mut turn = None;
+    if let Some((body, plan)) = compressed {
+        *request.body_mut() = Some(body.into());
+        request.headers_mut().remove(http::header::CONTENT_LENGTH);
+        turn = plan.map(Box::new);
+    }
+    Ok(Prepared(Outbound::Prepared {
+        client,
+        request,
+        turn,
+    }))
+}
+
+impl Prepared {
+    pub async fn send(self) -> Result<Response, BridgeError> {
+        self.send_with(crate::send_error).await
+    }
+
+    pub async fn send_with(
+        self,
+        map_error: impl Fn(reqwest::Error) -> BridgeError,
+    ) -> Result<Response, BridgeError> {
+        match self.0 {
+            Outbound::Original(builder) => builder.send().await.map_err(map_error),
+            Outbound::Prepared {
+                client,
+                request,
+                turn: None,
+            } => client.execute(request).await.map_err(map_error),
+            Outbound::Prepared {
+                client,
+                request,
+                turn: Some(turn),
+            } => run_turn(client, request, *turn, map_error).await,
+        }
+    }
+}
+
+/// Compress a body whose transport must build or sign the request itself.
+pub async fn marker_free_body(wire: Wire, model: &str, bytes: Bytes) -> Result<Bytes, BridgeError> {
+    let Ok(context) = CURRENT.try_with(Arc::clone) else {
+        return Ok(bytes);
+    };
+    let context = Arc::new(Context {
+        policy: Arc::clone(&context.policy),
+        observer: Arc::clone(&context.observer),
+        streaming: true,
+    });
+    Ok(compress(&context, wire, model, &bytes)
+        .await?
+        .map_or(bytes, |(body, _)| body))
+}
+
+#[derive(Deserialize)]
+struct CompressAnswer {
+    body: Value,
+    wire_shape: String,
+    turn_id: String,
+    obligations: Vec<String>,
+    #[serde(default)]
+    ccr_hashes: Vec<String>,
+    tokens_before: u64,
+    tokens_after: u64,
+    tokens_saved: Option<u64>,
+    #[serde(default)]
+    compression_skipped: bool,
+}
+
+struct Turn {
+    context: Arc<Context>,
+    id: String,
+    wire: Wire,
+    redrive: bool,
+}
+
+async fn compress(
+    context: &Arc<Context>,
+    wire: Wire,
+    model: &str,
+    bytes: &[u8],
+) -> Result<Option<(Bytes, Option<Turn>)>, BridgeError> {
+    let original = serde_json::from_slice(bytes).map_err(|_| {
+        BridgeError::Config("could not decode outbound JSON for compression".into())
+    })?;
+    let Some(transcript) = transcript::Transcript::new(wire, original) else {
+        return Ok(None);
+    };
+    let redrive = wire.allows_redrive()
+        && !context.streaming
+        && context.policy.config.ccr_retrieval
+        && transcript.allows_retrieval();
+    let started = Instant::now();
+    let payload = transcript.payload(model, redrive);
+    let result = async {
+        let answer: CompressAnswer = call(&context.policy, Phase::Compress, &payload).await?;
+        if answer.compression_skipped {
+            return Err(Failure::Skipped);
+        }
+        let owes_redrive = answer.obligations.iter().any(|item| item == "redrive");
+        let has_markers = !answer.ccr_hashes.is_empty();
+        if answer.wire_shape != wire.shape()
+            || answer.turn_id.trim().is_empty()
+            || answer.turn_id.len() > 128
+            || answer
+                .obligations
+                .iter()
+                .any(|item| !redrive || !matches!(item.as_str(), "redrive" | "relay_usage"))
+            || owes_redrive != has_markers
+        {
+            return Err(Failure::InvalidAnswer);
+        }
+        let body = transcript.compressed(&answer.body, owes_redrive)?;
+        let stats = Compression {
+            before: answer.tokens_before,
+            after: answer.tokens_after,
+            saved: answer
+                .tokens_saved
+                .unwrap_or_else(|| answer.tokens_before.saturating_sub(answer.tokens_after)),
+        };
+        let turn = (!answer.obligations.is_empty()).then(|| Turn {
+            context: Arc::clone(context),
+            id: answer.turn_id,
+            wire,
+            redrive: owes_redrive,
+        });
+        Ok((body, turn, stats))
+    }
+    .await;
+    match result {
+        Ok((body, turn, stats)) => {
+            context.observer.compressed(started.elapsed(), Some(stats));
+            Ok(Some((body, turn)))
+        }
+        Err(error) => {
+            context.observer.compressed(started.elapsed(), None);
+            tracing::warn!(guardrail = %context.policy.name, error = %error, "Headroom compression failed");
+            if context.policy.fail_open {
+                Ok(None)
+            } else {
+                Err(bridge_error(Phase::Compress, error))
+            }
+        }
+    }
+}
+
+async fn call<T: serde::de::DeserializeOwned>(
+    policy: &Policy,
+    phase: Phase,
+    payload: &Value,
+) -> Result<T, Failure> {
+    static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            crate::upstream_http::client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| Failure::Transport)?;
+    let mut request = client
+        .post(policy.endpoint(phase)?)
+        .timeout(Duration::from_millis(u64::from(policy.config.timeout_ms)))
+        .json(payload);
+    if let Some(token) = &policy.config.api_key {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(transport_failure)?;
+    if !response.status().is_success() {
+        return Err(Failure::Http(response.status().as_u16()));
+    }
+    let bytes = read_capped(response).await?;
+    serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidAnswer)
+}
+
+fn transport_failure(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Timeout
+    } else {
+        Failure::Transport
+    }
+}
+
+async fn read_capped(mut response: Response) -> Result<Bytes, Failure> {
+    let mut bytes = BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+        if chunk.len() > RESPONSE_LIMIT - bytes.len() {
+            return Err(Failure::InvalidAnswer);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes.freeze())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum RelayAnswer {
+    Done {
+        turn_id: String,
+        response: Option<Value>,
+    },
+    Redrive {
+        turn_id: String,
+        round: u32,
+        request: Value,
+    },
+}
+
+/// A successful model answer is either handed back to the ordinary handler
+/// or accounted for as an intermediate call, including on cancellation.
+struct Held<'a> {
+    turn: &'a Turn,
+    elapsed: Duration,
+    response: Option<Value>,
+    headers: http::HeaderMap,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(response) = &self.response {
+            self.turn.context.observer.intermediate(
+                self.turn.wire,
+                &self.headers,
+                self.elapsed,
+                response,
+            );
+        }
+    }
+}
+
+async fn run_turn(
+    client: Client,
+    mut request: Request,
+    turn: Turn,
+    map_error: impl Fn(reqwest::Error) -> BridgeError,
+) -> Result<Response, BridgeError> {
+    let mut round = 0;
+    loop {
+        let started = Instant::now();
+        let provider_request = request
+            .try_clone()
+            .ok_or_else(|| bridge_error(Phase::Relay, Failure::InvalidAnswer))?;
+        let response = client.execute(provider_request).await.map_err(&map_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let payload = json!({ "turn_id": turn.id, "round": round, "status": status.as_u16(),
+                "latency_ms": started.elapsed().as_millis() });
+            let _: Result<RelayAnswer, _> =
+                call(&turn.context.policy, Phase::Relay, &payload).await;
+            return Ok(response);
+        }
+        let saved = BufferedResponse::from(&response);
+        let bytes = read_capped(response)
+            .await
+            .map_err(|error| bridge_error(Phase::Relay, error))?;
+        let response = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(Value::is_object);
+        let mut held = Held {
+            turn: &turn,
+            elapsed: started.elapsed(),
+            response,
+            headers: saved.headers.clone(),
+        };
+        let usage = held.response.as_ref().and_then(|body| body.get("usage"));
+        let payload = json!({
+            "turn_id": turn.id, "round": round, "status": status.as_u16(),
+            "latency_ms": held.elapsed.as_millis(), "usage": usage, "response": held.response,
+        });
+        let answer: RelayAnswer = match call(&turn.context.policy, Phase::Relay, &payload).await {
+            Ok(answer) => answer,
+            Err(error) if turn.redrive => return Err(bridge_error(Phase::Relay, error)),
+            Err(error) => {
+                tracing::debug!(guardrail = %turn.context.policy.name, error = %error, "Headroom usage relay failed");
+                held.response.take();
+                return Ok(saved.into_response(bytes));
+            }
+        };
+        let error = |failure| bridge_error(Phase::Relay, failure);
+        match answer {
+            RelayAnswer::Done { turn_id, response } if turn_id == turn.id => {
+                if response.as_ref().is_some_and(|v| !v.is_object()) {
+                    return Err(error(Failure::InvalidAnswer));
+                }
+                if held
+                    .response
+                    .as_ref()
+                    .is_some_and(|v| transcript::calls_retrieve(turn.wire, v))
+                    || response
+                        .as_ref()
+                        .is_some_and(|v| transcript::calls_retrieve(turn.wire, v))
+                {
+                    return Err(error(Failure::Unfinished));
+                }
+                // The latest provider answer owns its usage and response fields.
+                // Intermediate usage is accounted for independently.
+                held.response.take();
+                return Ok(saved.into_response(bytes));
+            }
+            RelayAnswer::Redrive {
+                turn_id,
+                round: next_round,
+                request: next,
+            } if turn.redrive
+                && turn_id == turn.id
+                && next_round == round + 1
+                && next_round <= MAX_REDRIVES
+                && held
+                    .response
+                    .as_ref()
+                    .is_some_and(|v| transcript::calls_retrieve(turn.wire, v)) =>
+            {
+                let previous = request
+                    .body()
+                    .and_then(reqwest::Body::as_bytes)
+                    .ok_or_else(|| error(Failure::InvalidAnswer))?;
+                let response = held
+                    .response
+                    .as_ref()
+                    .ok_or_else(|| error(Failure::InvalidAnswer))?;
+                let body =
+                    transcript::redrive(turn.wire, previous, response, &next).map_err(error)?;
+                *request.body_mut() = Some(body.into());
+                request.headers_mut().remove(http::header::CONTENT_LENGTH);
+                round = next_round;
+            }
+            _ => return Err(error(Failure::InvalidAnswer)),
+        }
+    }
+}
+
+struct BufferedResponse {
+    status: http::StatusCode,
+    version: http::Version,
+    headers: http::HeaderMap,
+    url: Url,
+}
+
+impl BufferedResponse {
+    fn from(response: &Response) -> Self {
+        Self {
+            status: response.status(),
+            version: response.version(),
+            headers: response.headers().clone(),
+            url: response.url().clone(),
+        }
+    }
+
+    fn into_response(self, body: Bytes) -> Response {
+        use reqwest::ResponseBuilderExt as _;
+        let mut response = http::Response::builder()
+            .status(self.status)
+            .version(self.version)
+            .url(self.url)
+            .body(body)
+            .expect("upstream response head is valid");
+        *response.headers_mut() = self.headers;
+        response.into()
+    }
+}

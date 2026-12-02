@@ -446,6 +446,8 @@ impl LineTokens {
 struct Cell {
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
+    headroom_usage: Option<aisix_gateway::UsageStats>,
+    headroom_compression_failed: bool,
     cancel: CancelContext,
     /// See [`PendingAccessLog`]. `Some` only between a streaming handler
     /// returning and the request's terminal usage event going out.
@@ -681,6 +683,14 @@ pub(crate) struct InternalCall {
     pub(crate) abandoned: bool,
     pub(crate) provider_request_id: String,
     pub(crate) provider_model_version: String,
+    pub(crate) headroom: Option<HeadroomCallUsage>,
+}
+
+pub(crate) struct HeadroomCallUsage {
+    pub(crate) usage: aisix_gateway::UsageStats,
+    pub(crate) requested_model_id: String,
+    pub(crate) route_target_model_id: String,
+    pub(crate) service_tier: Option<String>,
 }
 
 /// The internal calls a request caused while it was being served.
@@ -795,6 +805,21 @@ pub(crate) struct RequestAttribution {
 }
 
 impl RequestAttribution {
+    pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
+        let mut cell = self.lock();
+        cell.headroom_usage = Some(match cell.headroom_usage.take() {
+            Some(previous) => previous.saturating_add(&detail.usage),
+            None => detail.usage.clone(),
+        });
+        drop(cell);
+        call.headroom = Some(detail);
+        self.internal_calls.record(call);
+    }
+
+    pub(crate) fn headroom_compression_failed(&self) {
+        self.lock().headroom_compression_failed = true;
+    }
+
     /// A sub-call scope that cannot change the parent request's target
     /// attribution but still records its internal calls on the parent.
     fn detached_child(&self) -> Self {
@@ -1192,6 +1217,23 @@ pub(crate) fn note_cache_hit_entry(entry: &Model, hit_layer: &'static str) {
 /// What the current request has resolved, or `None` outside a request.
 pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
+}
+
+pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {
+    CURRENT.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn headroom_usage() -> Option<aisix_gateway::UsageStats> {
+    CURRENT
+        .try_with(|a| a.lock().headroom_usage.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn headroom_compression_failed() -> bool {
+    CURRENT
+        .try_with(|a| a.lock().headroom_compression_failed)
+        .unwrap_or(false)
 }
 
 /// Start one internal call: `call` is its child as known before the call

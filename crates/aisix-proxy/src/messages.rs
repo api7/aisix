@@ -590,6 +590,7 @@ async fn dispatch(
     // Arc so the chain can be cloned into the streaming-response body
     // (which outlives this handler) for end-of-stream output guardrails.
     let resolved_chain = std::sync::Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
+    let headroom = crate::headroom::policy(&resolved_chain, client);
     // Surface the applied `{kind, hook}` set to the caller so the telemetry
     // event records which guardrails governed the request even when the input
     // check below blocks it (#379 / closes the anthropic gap in #519).
@@ -863,30 +864,43 @@ async fn dispatch(
                 }
             };
             let attempt_started = Instant::now();
-            match dispatch_to_target(
+            let compression = crate::headroom::Attempt {
                 state,
                 snapshot,
-                body,
-                target,
-                timeouts,
-                &model_name,
-                request_id,
-                started,
-                attempt_started,
-                &auth.entry.id,
-                &crate::request_metrics::Owned::from_auth(auth),
-                resolved_chain.clone(),
                 client,
-                AttemptInfo {
-                    index: idx,
-                    kind: kind.to_string(),
-                    model: target_model.clone(),
-                    ..Default::default()
-                },
-                &mut reservation,
-                &mut member_reservation,
-                redactions_out.clone(),
-                monitor_hits_out.clone(),
+                model_id: &target.id,
+                provider_key_id: &pk_id,
+                reservations: [reservation.as_ref(), member_reservation.as_ref()],
+                streaming: body["stream"] == true,
+            }
+            .bind(headroom.as_ref());
+            match crate::headroom::scope(
+                compression,
+                dispatch_to_target(
+                    state,
+                    snapshot,
+                    body,
+                    target,
+                    timeouts,
+                    &model_name,
+                    request_id,
+                    started,
+                    attempt_started,
+                    &auth.entry.id,
+                    &crate::request_metrics::Owned::from_auth(auth),
+                    resolved_chain.clone(),
+                    client,
+                    AttemptInfo {
+                        index: idx,
+                        kind: kind.to_string(),
+                        model: target_model.clone(),
+                        ..Default::default()
+                    },
+                    &mut reservation,
+                    &mut member_reservation,
+                    redactions_out.clone(),
+                    monitor_hits_out.clone(),
+                ),
             )
             .await
             {
@@ -1365,21 +1379,24 @@ async fn anthropic_passthrough_dispatch(
                     req_builder = req_builder.timeout(d);
                 }
             }
-            let upstream_resp = crate::stream_timeout::send_with_deadline(
+            let outbound = aisix_gateway::headroom::prepare(
                 req_builder,
-                connect_deadline,
-                send_started,
+                aisix_gateway::headroom::Wire::Messages,
+                &upstream_model,
             )
-            .await
-            .map_err(|be| {
-                crate::cooldown::note_failure(
-                    &state.runtime_status,
-                    model_id,
-                    model.cooldown.as_ref(),
-                    be,
-                )
-            })
-            .map_err(ProxyError::Bridge)?;
+            .await?;
+            let upstream_resp =
+                crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
+                    .await
+                    .map_err(|be| {
+                        crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            model_id,
+                            model.cooldown.as_ref(),
+                            be,
+                        )
+                    })
+                    .map_err(ProxyError::Bridge)?;
 
             let status = upstream_resp.status();
 
@@ -1985,6 +2002,7 @@ async fn anthropic_passthrough_dispatch(
             )))
         });
 
+        crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json_body);
         Ok(DispatchOutcome {
             response: Json(json_body).into_response(),
             provider_label,
@@ -2879,6 +2897,7 @@ async fn cross_provider_dispatch(
             &json,
         )))
     });
+    crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json);
     Ok(DispatchOutcome {
         response: Json(json).into_response(),
         provider_label,

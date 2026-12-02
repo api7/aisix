@@ -67,6 +67,11 @@ const FALLBACK_ALL_UNHEALTHY_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// retryable regardless of the default classification. Empty by default,
 /// which preserves the historical behavior exactly.
 pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses: &[u16]) -> bool {
+    // A Headroom continuation has already spent a model round. Starting the
+    // caller's original request again would charge it twice.
+    if crate::attribution::headroom_usage().is_some() {
+        return false;
+    }
     match err {
         BridgeError::UpstreamStatus { status, .. } => {
             if fallback_on_statuses.contains(status) {
@@ -119,6 +124,7 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
         // body: the call was served — and billed — already, so another
         // attempt would run (and charge for) the same request again.
         BridgeError::UpstreamDecode(_)
+        | BridgeError::Headroom { .. }
         | BridgeError::UpstreamDecodeWithPublicMessage(_)
         | BridgeError::UpstreamBodyUnread { .. } => false,
         BridgeError::Timeout { .. }

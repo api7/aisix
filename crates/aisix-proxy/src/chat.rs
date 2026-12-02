@@ -1650,6 +1650,11 @@ async fn dispatch(
         team_id: auth.key().team_id.as_deref(),
     };
     let resolved = state.resolve_output_guardrails(&guardrail_ctx);
+    // Attachments bind the addressed entry, including routing and semantic
+    // models. Ensemble and the Gemini inbound endpoint keep their own paths.
+    let headroom = (client.endpoint == "/v1/chat/completions")
+        .then(|| crate::headroom::policy(&resolved, client))
+        .flatten();
     // Capture the applied `{kind, hook}` set before the concrete chain is
     // erased to `Arc<dyn Guardrail>` (the trait has no `applied()`). Fill the
     // caller's out-param so the failure path can surface it too, and keep a
@@ -2084,7 +2089,19 @@ async fn dispatch(
                     // request is a whole-request copy, which the bridge drops
                     // once it has built the wire body rather than keeping it
                     // for the upstream wait.
-                    match target.chat_stream(req,&ctx).await {
+                    match crate::headroom::scope(
+                        crate::headroom::Attempt {
+                            state,
+                            snapshot,
+                            client,
+                            model_id: &attempt.id,
+                            provider_key_id: &pk_entry.id,
+                            reservations: [Some(&reservation), member_reservation.as_ref()],
+                            streaming: true,
+                        }
+                        .bind(headroom.as_ref()),
+                        target.chat_stream(req, &ctx),
+                    ).await {
                         Err(e) => Err(e),
                         Ok(up) => {
                             let up = crate::stream_timeout::with_read_timeout(up, stream_budget);
@@ -2701,11 +2718,11 @@ async fn dispatch(
                 CacheScope::ApiKey => Some(auth.entry.id.as_str()),
                 CacheScope::Env => None,
             };
-            Some(CacheKey::from_request(req).with_scope(
-                &entry.id,
-                entry.value.purge_generation,
-                scope_api_key,
-            ))
+            Some(
+                CacheKey::from_request(req)
+                    .with_scope(&entry.id, entry.value.purge_generation, scope_api_key)
+                    .with_context_compression(headroom.as_ref().map(|p| p.cache_key.as_str())),
+            )
         }
         _ => None,
     };
@@ -3283,7 +3300,20 @@ async fn dispatch(
             // Mapped per attempt and handed over by value: a rewritten request
             // is a whole-request copy, which the bridge drops once it has
             // built the wire body rather than keeping it for the upstream wait.
-            let result = target.chat(req, &ctx).await;
+            let result = crate::headroom::scope(
+                crate::headroom::Attempt {
+                    state,
+                    snapshot,
+                    client,
+                    model_id: &attempt.id,
+                    provider_key_id: &pk_entry.id,
+                    reservations: [Some(&reservation), member_reservation.as_ref()],
+                    streaming: false,
+                }
+                .bind(headroom.as_ref()),
+                target.chat(req, &ctx),
+            )
+            .await;
             let attempt_latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
             match result {
                 Ok(resp) => {
@@ -3593,7 +3623,7 @@ async fn dispatch(
         policy_cache.as_ref(),
         cache_key.as_ref(),
         // `Cache-Control: no-store` suppresses both layers' writes.
-        cc.no_store,
+        cc.no_store || crate::attribution::headroom_compression_failed(),
         // Generated images run to megabytes each.
         upstream.messages().any(|m| m.extra.contains_key("images")),
     ) {
@@ -3669,6 +3699,9 @@ async fn dispatch(
             prompt_tokens_u32,
             completion_tokens_u32,
         );
+    }
+    if headroom.is_some() {
+        crate::headroom::add_chat_usage(&mut upstream.usage);
     }
     let (mut response, captured_content) = winner_wire.unary(now, upstream, req, content_cap);
     // Header only when the gate was open — policy-disabled requests have

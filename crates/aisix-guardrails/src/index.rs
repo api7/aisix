@@ -34,6 +34,7 @@ use aisix_core::models::guardrail::{
 };
 use aisix_core::models::{GuardrailInputMessages, Tags};
 use aisix_core::AppliedGuardrail;
+use aisix_gateway::headroom::Policy;
 
 use crate::{Guardrail, GuardrailChain};
 
@@ -63,7 +64,7 @@ pub(crate) struct IndexEntry {
     scope_id: Option<String>,
     /// Higher = higher precedence. Entries are pre-sorted descending.
     priority: i32,
-    guardrail: Arc<dyn Guardrail>,
+    guardrail: IndexedGuardrail,
     /// The row's `input_messages`, carried onto the resolved chain so a
     /// `latest_turn` rule is handed only the part of the conversation the
     /// model has not answered yet.
@@ -75,6 +76,11 @@ pub(crate) struct IndexEntry {
     applied: AppliedGuardrail,
 }
 
+pub(crate) enum IndexedGuardrail {
+    Content(Arc<dyn Guardrail>),
+    Headroom(Arc<Policy>),
+}
+
 impl std::fmt::Debug for IndexEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexEntry")
@@ -82,7 +88,7 @@ impl std::fmt::Debug for IndexEntry {
             .field("scope_kind", &self.scope_kind)
             .field("scope_id", &self.scope_id)
             .field("priority", &self.priority)
-            .field("guardrail", &self.guardrail.name())
+            .field("guardrail", &self.applied.kind)
             .finish()
     }
 }
@@ -226,6 +232,7 @@ impl GuardrailIndex {
         // we keep, for applied-guardrail telemetry (#379). Pushed on the same
         // (matched + not-deduplicated) path so it never drifts from `chain`.
         let mut applied: Vec<AppliedGuardrail> = Vec::new();
+        let mut headroom = None;
 
         for entry in &self.entries {
             if !entry.applies_to(ctx) {
@@ -241,15 +248,22 @@ impl GuardrailIndex {
             {
                 continue;
             }
-            chain.push((
-                entry.guardrail_name.clone(),
-                Arc::clone(&entry.guardrail),
-                entry.input_messages,
-            ));
-            applied.push(entry.applied.clone());
+            match &entry.guardrail {
+                IndexedGuardrail::Content(guardrail) => {
+                    chain.push((
+                        entry.guardrail_name.clone(),
+                        Arc::clone(guardrail),
+                        entry.input_messages,
+                    ));
+                    applied.push(entry.applied.clone());
+                }
+                IndexedGuardrail::Headroom(policy) => {
+                    headroom.get_or_insert_with(|| Arc::clone(policy));
+                }
+            }
         }
 
-        GuardrailChain::new_with_applied(chain, applied)
+        GuardrailChain::new_with_applied(chain, applied).with_headroom(headroom)
     }
 }
 
@@ -265,7 +279,7 @@ impl GuardrailIndex {
         scope_kind: ScopeKind,
         scope_id: Option<String>,
         priority: i32,
-        guardrail: Arc<dyn Guardrail>,
+        guardrail: IndexedGuardrail,
         input_messages: GuardrailInputMessages,
         applied: AppliedGuardrail,
     ) -> IndexEntry {
@@ -298,7 +312,10 @@ impl GuardrailIndex {
         self.entries
             .iter()
             .find(|e| e.guardrail_id == guardrail_id)
-            .map(|e| &e.guardrail)
+            .and_then(|e| match &e.guardrail {
+                IndexedGuardrail::Content(guardrail) => Some(guardrail),
+                IndexedGuardrail::Headroom(_) => None,
+            })
     }
 
     /// One entry per attachment, so a guardrail with several attachments
@@ -308,7 +325,10 @@ impl GuardrailIndex {
     pub(crate) fn instances(&self) -> Vec<Arc<dyn Guardrail>> {
         self.entries
             .iter()
-            .map(|e| Arc::clone(&e.guardrail))
+            .filter_map(|e| match &e.guardrail {
+                IndexedGuardrail::Content(guardrail) => Some(Arc::clone(guardrail)),
+                IndexedGuardrail::Headroom(_) => None,
+            })
             .collect()
     }
 }
@@ -361,7 +381,7 @@ mod tests {
             scope,
             sid.map(str::to_owned),
             priority,
-            g,
+            IndexedGuardrail::Content(g),
             GuardrailInputMessages::All,
             AppliedGuardrail {
                 kind: "keyword".to_owned(),

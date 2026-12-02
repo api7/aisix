@@ -436,7 +436,7 @@ impl RateCommit {
     /// Charge `usage`'s token cost to every layer, as the handler's own
     /// `commit_tokens` would; the dropped reservations release their
     /// concurrency slots themselves.
-    fn commit(&self, usage: &CancelledUsage) {
+    pub(crate) fn commit(&self, usage: &CancelledUsage) {
         let charge =
             aisix_ratelimit::TokenCharge::new((self.tokens)(&usage.usage), usage.usage_estimated);
         for key in &self.keys {

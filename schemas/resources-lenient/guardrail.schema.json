@@ -1870,6 +1870,84 @@
         "script"
       ],
       "type": "object"
+    },
+    {
+      "description": "Input context compression through a customer-operated Headroom service.",
+      "properties": {
+        "api_base": {
+          "description": "HTTP(S) base URL of the Headroom service.",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?:/[^?#]*)?$",
+          "type": "string"
+        },
+        "api_key": {
+          "description": "Optional bearer token sent to the Headroom service.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "ccr_retrieval": {
+          "default": true,
+          "description": "Permit the gateway to retrieve compressed context during buffered generation.",
+          "type": "boolean"
+        },
+        "created_at": {
+          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "direction": {
+          "default": "both",
+          "description": "Attachment direction hint. Guardrail execution still follows `hook_point`.",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "When false, the chain skips this rule entirely. Allows operators to stage a rule before enabling it.",
+          "type": "boolean"
+        },
+        "enforcement_mode": {
+          "const": "block",
+          "default": "block"
+        },
+        "fail_open": {
+          "default": false,
+          "description": "Allow the uncompressed request when compression fails before the upstream call.",
+          "type": "boolean"
+        },
+        "hook_point": {
+          "const": "input",
+          "description": "Headroom runs before the upstream call."
+        },
+        "input_messages": {
+          "const": "all",
+          "default": "all"
+        },
+        "kind": {
+          "description": "Input context compression through a customer-operated Headroom service.",
+          "enum": [
+            "headroom"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "description": "Operator-facing name that surfaces in metric labels and error reasons.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "timeout_ms": {
+          "default": 60000,
+          "description": "Maximum time in milliseconds for each Headroom call.",
+          "format": "uint32",
+          "maximum": 4294967295.0,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "api_base",
+        "kind",
+        "hook_point"
+      ],
+      "type": "object"
     }
   ],
   "properties": {

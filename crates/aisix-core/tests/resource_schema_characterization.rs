@@ -703,6 +703,26 @@ fn guardrail_corpus() {
                 false,
                 json!({"name": "k", "kind": "keyword", "patterns": [], "hook_point": "sideways"}),
             ),
+            (
+                "headroom registered input configuration",
+                true,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://login:password@headroom.internal/compress", "hook_point": "input"}),
+            ),
+            (
+                "headroom cannot run on output",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://headroom.internal", "hook_point": "output"}),
+            ),
+            (
+                "headroom cannot use non-HTTP endpoints",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "ftp://headroom.internal", "hook_point": "input"}),
+            ),
+            (
+                "headroom does not accept monitor mode",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "https://headroom.internal", "hook_point": "input", "enforcement_mode": "monitor"}),
+            ),
             // bedrock
             (
                 "bedrock serial",

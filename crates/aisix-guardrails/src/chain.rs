@@ -58,6 +58,7 @@ impl ChainMember {
 #[derive(Clone)]
 pub struct GuardrailChain {
     members: Vec<ChainMember>,
+    headroom: Option<Arc<aisix_gateway::headroom::Policy>>,
     /// The `{kind, hook}` of each guardrail that materialised into this
     /// chain, captured at build time. Carried onto the telemetry
     /// `UsageEvent` so the dashboard can show which guardrails governed a
@@ -125,6 +126,7 @@ impl GuardrailChain {
                 })
                 .collect(),
             applied: Vec::new(),
+            headroom: None,
             sink: None,
             audit: None,
         }
@@ -156,9 +158,22 @@ impl GuardrailChain {
                 })
                 .collect(),
             applied,
+            headroom: None,
             sink: None,
             audit: None,
         }
+    }
+
+    pub(crate) fn with_headroom(
+        mut self,
+        policy: Option<Arc<aisix_gateway::headroom::Policy>>,
+    ) -> Self {
+        self.headroom = policy;
+        self
+    }
+
+    pub fn headroom(&self) -> Option<&Arc<aisix_gateway::headroom::Policy>> {
+        self.headroom.as_ref()
     }
 
     /// Test shorthand for a chain whose every member is left on

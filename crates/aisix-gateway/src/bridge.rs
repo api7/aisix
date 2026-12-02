@@ -401,6 +401,11 @@ pub enum BridgeError {
     /// A decode failure whose wording is generated from known-safe fields.
     #[error("upstream returned an unparseable body: {0}")]
     UpstreamDecodeWithPublicMessage(String),
+    #[error("Headroom {phase} failed: {diagnostic}")]
+    Headroom {
+        phase: &'static str,
+        diagnostic: String,
+    },
     /// A 2xx from a credential token exchange (Azure AAD, Vertex service
     /// account) the gateway could not read. Nothing was served or billed,
     /// so unlike [`UpstreamDecode`](Self::UpstreamDecode) it is retried and
@@ -621,6 +626,7 @@ impl BridgeError {
             Self::TokenExchangeDecode(_) | Self::TokenExchangeStatus { .. } => {
                 "upstream authentication failed".into()
             }
+            Self::Headroom { phase, .. } => format!("Headroom {phase} failed"),
             Self::UpstreamStatus { message, .. }
             | Self::UpstreamInBand { message, .. }
             | Self::InvalidRequestWithDiagnostic { message, .. } => message.clone(),
@@ -1283,6 +1289,7 @@ impl BridgeError {
                 }
             }
             BridgeError::UpstreamDecode(_)
+            | BridgeError::Headroom { .. }
             | BridgeError::UpstreamDecodeWithPublicMessage(_)
             | BridgeError::UpstreamBodyUnread { .. }
             | BridgeError::TokenExchangeDecode(_)
@@ -1351,6 +1358,7 @@ impl BridgeError {
             | BridgeError::TransportWithDiagnostic { .. }
             | BridgeError::StreamAborted => true,
             BridgeError::Config(_)
+            | BridgeError::Headroom { .. }
             | BridgeError::UnsupportedCapability(_)
             | BridgeError::TokenExchangeStatus { .. }
             | BridgeError::InvalidUpstreamConfig(_)
@@ -1365,6 +1373,7 @@ impl BridgeError {
     /// Stable error-type token for the error envelope's `type` field.
     pub fn error_type(&self) -> &'static str {
         match self {
+            BridgeError::Headroom { .. } => "headroom_error",
             BridgeError::Timeout { .. } => "timeout",
             BridgeError::UpstreamStatus { .. }
             | BridgeError::TokenExchangeStatus {

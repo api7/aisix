@@ -408,19 +408,19 @@ impl Bridge for AnthropicBridge {
         )?;
         let client = self.client_for(ctx);
         let api_version = self.api_version;
-        let started = Instant::now();
         let request_id = ctx.request_id.clone();
         let headers =
             build_request_headers(key, api_version, &request_id, false, &ctx.header_ctx())?;
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream,
+        )
+        .await?;
+        let started = Instant::now();
 
         with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+            let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -504,20 +504,19 @@ impl Bridge for AnthropicBridge {
         )?;
         let client = self.client_for(ctx);
         let api_version = self.api_version;
-        let started = Instant::now();
         let request_id = ctx.request_id.clone();
         let headers =
             build_request_headers(key, api_version, &request_id, true, &ctx.header_ctx())?;
-
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream,
+        )
         .await?;
+        let started = Instant::now();
+
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();

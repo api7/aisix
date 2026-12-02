@@ -55,6 +55,7 @@ pub struct CacheKey {
     /// `None` under `scope: env`. Part of BOTH fingerprints, so scoped
     /// entries are invisible across callers.
     pub scope_api_key: Option<String>,
+    context_compression: Option<String>,
 }
 
 impl CacheKey {
@@ -76,6 +77,7 @@ impl CacheKey {
             policy_id: String::new(),
             purge_generation: 0,
             scope_api_key: None,
+            context_compression: None,
         }
     }
 
@@ -91,6 +93,11 @@ impl CacheKey {
         self.policy_id = policy_id.to_string();
         self.purge_generation = purge_generation;
         self.scope_api_key = scope_api_key.map(str::to_string);
+        self
+    }
+
+    pub fn with_context_compression(mut self, policy_key: Option<&str>) -> Self {
+        self.context_compression = policy_key.map(str::to_owned);
         self
     }
 
@@ -129,6 +136,10 @@ impl CacheKey {
         self.policy_id.hash(state);
         self.purge_generation.hash(state);
         self.scope_api_key.hash(state);
+        if let Some(policy) = &self.context_compression {
+            "context_compression".hash(state);
+            policy.hash(state);
+        }
     }
 }
 

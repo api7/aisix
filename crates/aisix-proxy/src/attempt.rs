@@ -346,6 +346,7 @@ pub(crate) fn error_class(err: &ProxyError) -> &'static str {
 pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
     match err {
         BridgeError::Timeout { .. } => "timeout",
+        BridgeError::Headroom { .. } => "headroom_error",
         BridgeError::UpstreamStatus { .. }
         | BridgeError::TokenExchangeStatus {
             status: 500..=599, ..

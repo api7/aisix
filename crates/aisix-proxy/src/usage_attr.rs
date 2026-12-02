@@ -1749,6 +1749,16 @@ fn internal_call_event(
     event.resource_tags.requested_model = call.model_tags.clone();
     event.resource_tags.model = call.model_tags;
     event.resource_tags.provider_key = call.provider_key_tags;
+    if let Some(headroom) = call.headroom {
+        event.requested_model_id = headroom.requested_model_id;
+        event.route_target_model_id = headroom.route_target_model_id;
+        event.service_tier = headroom.service_tier;
+        crate::token_estimate::CancelledUsage {
+            usage: headroom.usage,
+            ..Default::default()
+        }
+        .apply(&mut event);
+    }
     event
 }
 

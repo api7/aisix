@@ -639,6 +639,9 @@ async fn dispatch(
     // response body (which outlives this handler) for end-of-stream output
     // guardrails (#825), mirroring /v1/messages.
     let resolved_chain = Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
+    let headroom = (body["background"] != true)
+        .then(|| crate::headroom::policy(&resolved_chain, client))
+        .flatten();
     *audit_out = resolved_chain.audit_log();
     if !resolved_chain.is_empty() {
         let chat = responses_input_to_chat(&model_name, body);
@@ -877,57 +880,70 @@ async fn dispatch(
                 target.model.provider_key_id.as_deref(),
                 is_routing_request,
             );
-            let result = if crate::dispatch::responses_served_natively(
+            let compression = crate::headroom::Attempt {
+                state,
                 snapshot,
-                &target.model,
-                declares_additional_tools,
-            ) {
-                responses_to_target(
-                    state,
+                client,
+                model_id: &target.id,
+                provider_key_id: &pk_id,
+                reservations: [reservation.as_ref(), member_reservation.as_ref()],
+                streaming: body["stream"] == true,
+            }
+            .bind(headroom.as_ref());
+            let result = crate::headroom::scope(compression, async {
+                if crate::dispatch::responses_served_natively(
                     snapshot,
-                    attempt_body,
-                    mark,
                     &target.model,
-                    &target.id,
-                    timeouts,
-                    request_id,
-                    resolved_chain.clone(),
-                    started,
-                    attempt_started,
-                    &model_name,
-                    &auth.entry.id,
-                    client,
-                    attempt,
-                    &mut reservation,
-                    &mut member_reservation,
-                    redactions_out.clone(),
-                    monitor_hits_out.clone(),
-                )
-                .await
-            } else {
-                responses_cross_provider_to_target(
-                    state,
-                    snapshot,
-                    attempt_body,
-                    mark,
-                    &target.model,
-                    &target.id,
-                    timeouts,
-                    request_id,
-                    resolved_chain.clone(),
-                    started,
-                    attempt_started,
-                    &model_name,
-                    &auth.entry.id,
-                    client,
-                    attempt,
-                    &mut reservation,
-                    &mut member_reservation,
-                    redactions_out.clone(),
-                    monitor_hits_out.clone(),
-                )
-                .await
-            };
+                    declares_additional_tools,
+                ) {
+                    responses_to_target(
+                        state,
+                        snapshot,
+                        attempt_body,
+                        mark,
+                        &target.model,
+                        &target.id,
+                        timeouts,
+                        request_id,
+                        resolved_chain.clone(),
+                        started,
+                        attempt_started,
+                        &model_name,
+                        &auth.entry.id,
+                        client,
+                        attempt,
+                        &mut reservation,
+                        &mut member_reservation,
+                        redactions_out.clone(),
+                        monitor_hits_out.clone(),
+                    )
+                    .await
+                } else {
+                    responses_cross_provider_to_target(
+                        state,
+                        snapshot,
+                        attempt_body,
+                        mark,
+                        &target.model,
+                        &target.id,
+                        timeouts,
+                        request_id,
+                        resolved_chain.clone(),
+                        started,
+                        attempt_started,
+                        &model_name,
+                        &auth.entry.id,
+                        client,
+                        attempt,
+                        &mut reservation,
+                        &mut member_reservation,
+                        redactions_out.clone(),
+                        monitor_hits_out.clone(),
+                    )
+                    .await
+                }
+            })
+            .await;
             match result {
                 Ok(mut success) => {
                     let latency_ms = ms_since(attempt_started);
@@ -1426,8 +1442,14 @@ async fn responses_to_target(
     // request-level timeout can't be used — it would cap the whole stream);
     // non-streaming relies on the request-level timeout set above.
     let connect_deadline = if is_stream { timeouts.stream } else { None };
+    let outbound = aisix_gateway::headroom::prepare(
+        req,
+        aisix_gateway::headroom::Wire::Responses,
+        &upstream_model,
+    )
+    .await?;
     let upstream_resp =
-        crate::stream_timeout::send_with_deadline(req, connect_deadline, send_started)
+        crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
             .await
             .map_err(|be| {
                 crate::cooldown::note_failure(
@@ -2360,6 +2382,7 @@ async fn responses_to_target(
             _ => None,
         };
 
+        crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
         // Last, after every telemetry read of the body.
         mark.apply_to_body(&mut json_body);
         Ok(ResponseDispatchSuccess {
@@ -2971,6 +2994,7 @@ async fn responses_cross_provider_to_target(
         ),
         _ => None,
     };
+    crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
     mark.apply_to_body(&mut json_body);
     let mut response = Json(json_body).into_response();
     if let Ok(hv) = HeaderValue::from_str(request_id) {

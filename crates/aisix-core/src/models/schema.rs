@@ -2080,6 +2080,31 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                     props.entry(key.clone()).or_insert_with(|| value.clone());
                 }
             }
+            if branch_kind(b) == Some("headroom") {
+                require_branch_property(b, "hook_point");
+                if let Some(Value::Object(props)) = b.get_mut("properties") {
+                    props.insert(
+                        "hook_point".to_owned(),
+                        json!({
+                            "const": "input",
+                            "description": "Headroom runs before the upstream call."
+                        }),
+                    );
+                    props.insert("fail_open".to_owned(), json!({
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow the uncompressed request when compression fails before the upstream call."
+                    }));
+                    props.insert(
+                        "enforcement_mode".to_owned(),
+                        json!({"const": "block", "default": "block"}),
+                    );
+                    props.insert(
+                        "input_messages".to_owned(),
+                        json!({"const": "all", "default": "all"}),
+                    );
+                }
+            }
             b.insert("additionalProperties".to_string(), json!(false));
         }
     }
@@ -2162,6 +2187,7 @@ fn guardrail_kind_description(kind: &str) -> Option<&'static str> {
             "Guardrail provider type for screening by an operator-supplied \
              script the gateway runs in a sandboxed engine.",
         ),
+        "headroom" => Some("Input context compression through a customer-operated Headroom service."),
         _ => None,
     }
 }
