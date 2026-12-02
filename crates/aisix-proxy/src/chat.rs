@@ -4125,11 +4125,13 @@ async fn dispatch_ensemble(
             &judge_entry.value,
         );
         if let Some(budget) = crate::budget::current_resource_gate(state) {
-            if let Err(refused) = budget.check_attempt_tags(
+            if let Err(refused) = budget.check_attempt(
+                auth,
                 Some(&virtual_entry.value.tags),
                 None,
                 Some(&judge_rl.tags),
-                selected_judge_key.as_deref().map(|key| &key.value.tags),
+                selected_judge_key.as_deref(),
+                true,
             ) {
                 crate::attribution::settle_ensemble();
                 let judge = crate::ensemble::SubcallFailure::admission_refusal(

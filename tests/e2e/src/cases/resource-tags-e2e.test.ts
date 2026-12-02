@@ -559,9 +559,10 @@ describe("resolved resource tags", () => {
   test.for([
     { endpoint: "chat/completions", kind: "model", scope: "model_tag" },
     { endpoint: "completions", kind: "provider_key", scope: "provider_key_tag" },
+    { endpoint: "completions", kind: "provider_key", scope: "conditional" },
   ])("$endpoint checks newly exhausted $scope on fallback using the request's tags", async (scenario, ctx) => {
     if (!app) return ctx.skip();
-    const name = `tag-budget-refresh-${scenario.kind}`;
+    const name = `tag-budget-refresh-${scenario.scope}`;
     const budgetId = randomUUID();
     const abort = new AbortController();
     let release = () => {};
@@ -616,23 +617,27 @@ describe("resolved resource tags", () => {
           retries: 0,
         },
       });
+      const selector = { dimension: `${scenario.kind}_tag:rollout`, operator: "==", value: name };
       await withPolicy({
-        conditions: [{ dimension: `${scenario.scope}:rollout`, operator: "==", value: name }],
+        conditions: [selector],
         limits: { rpd: 1 },
       }, async () => {
         pending = call(name);
         void pending.catch(() => undefined);
         await waitConfigPropagation(async () => first.receivedRequests.length === 1, 5000);
+        const exhausted = { reason: { message: "fallback tag budget exhausted" } };
         await seed.update("budgets", budgetId, {
           scope: "org",
           scope_ref: randomUUID(),
           period: "month",
-          resource_tag: {
-            kind: scenario.kind,
-            key: "rollout",
-            value: name,
-            exhausted: { reason: { message: "fallback tag budget exhausted" } },
-          },
+          ...(scenario.scope === "conditional" ? {
+            conditional: {
+              conditions: [{ dimension: "api_key", operator: "==", value: caller.id }, selector],
+              exhausted,
+            },
+          } : {
+            resource_tag: { kind: scenario.kind, key: "rollout", value: name, exhausted },
+          }),
         });
         await waitForWrites();
         const probe = await call(fallbackName);
@@ -672,9 +677,10 @@ describe("resolved resource tags", () => {
     }
   });
 
-  test("an ensemble judge rechecks its credential tag budget before retrying", async (ctx) => {
+  test.for(["provider_key_tag", "conditional"])("an ensemble judge rechecks its %s budget before retrying", async (scope, ctx) => {
     if (!app) return ctx.skip();
     const budgetId = randomUUID();
+    const name = `tag-budget-judge-${scope}`;
     const abort = new AbortController();
     let release = () => {};
     const judge = await startOpenAiUpstream({
@@ -687,50 +693,56 @@ describe("resolved resource tags", () => {
     let pending: Promise<Response> | undefined;
     try {
       const key = await seed.createProviderKey({
-        display_name: "tag-budget-judge-key",
+        display_name: `${name}-key`,
         api_key: "sk-tag-budget-judge",
         api_base: `${judge.baseUrl}/v1`,
-        tags: { rollout: "judge" },
+        tags: { rollout: name },
       });
       await seed.createModel({
-        display_name: "tag-budget-judge",
+        display_name: name,
         provider: "openai",
         model_name: "gpt-4o-mini",
         provider_key_id: key.id,
         retries: 1,
       });
       await seed.createModel({
-        display_name: "tag-budget-ensemble",
+        display_name: `${name}-ensemble`,
         ensemble: {
           panel: [{ model: "tag-fallback" }, { model: "tag-fallback-second" }],
-          judge: { model: "tag-budget-judge" },
+          judge: { model: name },
           min_responses: 2,
         },
       });
       await waitForWrites();
-      pending = request("tag-budget-ensemble", {
+      pending = request(`${name}-ensemble`, {
         signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]),
       });
       void pending.catch(() => undefined);
       await waitConfigPropagation(async () => judge.receivedRequests.length === 1, 5000);
+      const exhausted = { reason: { message: "judge credential budget exhausted" } };
       await seed.update("budgets", budgetId, {
         scope: "org",
         scope_ref: randomUUID(),
         period: "month",
-        resource_tag: {
-          kind: "provider_key",
-          key: "rollout",
-          value: "judge",
-          exhausted: { reason: { message: "judge credential budget exhausted" } },
-        },
+        ...(scope === "conditional" ? {
+          conditional: {
+            conditions: [
+              { dimension: "api_key", operator: "==", value: caller.id },
+              { dimension: "provider_key_tag:rollout", operator: "==", value: name },
+            ],
+            exhausted,
+          },
+        } : {
+          resource_tag: { kind: "provider_key", key: "rollout", value: name, exhausted },
+        }),
       });
       await waitForWrites();
-      expect(await status("tag-budget-judge")).toBe(429);
+      expect(await status(name)).toBe(429);
       release();
       const response = await pending;
       expect(judge.receivedRequests).toHaveLength(1);
       expect(response.status).toBe(429);
-      expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope: "provider_key_tag" } });
+      expect(await response.json()).toMatchObject({ error: { code: "budget_exceeded", scope } });
       expect(await usageFor(response)).toContainEqual(expect.objectContaining({
         attempt_kind: "judge",
         status_code: 429,

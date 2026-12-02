@@ -761,7 +761,11 @@ pub(crate) async fn reserve_credential_attempt(
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     provider_key: Option<&ResourceEntry<ProviderKey>>,
+    model_tags: Option<&Tags>,
 ) -> Result<MultiReservation, ProxyError> {
+    if let Some(budget) = crate::budget::current_resource_gate(state) {
+        budget.check_attempt(auth, None, None, model_tags, provider_key, false)?;
+    }
     let input = with_provider_key(condition_input(auth, None, None), provider_key);
     reserve_target_layers(
         state,
@@ -789,8 +793,15 @@ pub(crate) async fn enforce_single_attempt(
     if let Some(model) = model_rl {
         budget.check_entry_model(&model.tags, &[])?;
     }
-    if let Some(key) = provider_key {
-        crate::budget::check_current_credential_tags(state, &key.value.tags)?;
+    if let Some(live) = crate::budget::current_resource_gate(state) {
+        live.check_attempt(
+            auth,
+            None,
+            None,
+            model_rl.map(|m| &m.tags),
+            provider_key,
+            false,
+        )?;
     }
     let reserved = reserve_request(
         state,
@@ -1184,18 +1195,20 @@ impl<'a> TargetGate<'a> {
         let key = (has_resource_policy
             || budget
                 .as_ref()
-                .is_some_and(crate::budget::BudgetGate::checks_provider_key_tags))
+                .is_some_and(crate::budget::BudgetGate::checks_selected_provider_key))
         .then(|| {
             crate::dispatch::selected_provider_key(snapshot, target, Some(client), self.surface)
         })
         .flatten();
         if let Some(budget) = budget {
             let group_tags = self.parent.and_then(|p| p.group).and_then(|g| g.tags);
-            budget.check_attempt_tags(
+            budget.check_attempt(
+                auth,
                 self.parent.and_then(|p| p.tags),
                 group_tags,
-                self.parent.map(|_| &target.tags),
-                key.as_deref().map(|key| &key.value.tags),
+                Some(&target.tags),
+                key.as_deref(),
+                !direct,
             )?;
         }
         if direct && !has_resource_policy {

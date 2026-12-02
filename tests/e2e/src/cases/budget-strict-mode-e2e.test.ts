@@ -29,7 +29,12 @@ import {
 
 const hash = (plaintext: string) => createHash("sha256").update(plaintext).digest("hex");
 const GRACE_SECONDS = 8;
-const KEYS = { budgeted: "sk-bs-e2e-budgeted", plain: "sk-bs-e2e-plain", sentinel: "sk-bs-e2e-sentinel" };
+const KEYS = {
+  budgeted: "sk-bs-e2e-budgeted",
+  conditional: "sk-bs-e2e-conditional",
+  plain: "sk-bs-e2e-plain",
+  sentinel: "sk-bs-e2e-sentinel",
+};
 
 describe("strict budget mode follows usage delivery", () => {
   let cp: MockControlPlane | undefined;
@@ -54,10 +59,12 @@ describe("strict budget mode follows usage delivery", () => {
 
     const pkPlain = await seed.createProviderKey({ display_name: "bs-pk-plain", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
     const pkBudgeted = await seed.createProviderKey({ display_name: "bs-pk-budgeted", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    const pkConditional = await seed.createProviderKey({ display_name: "bs-pk-conditional", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
     const model = (display_name: string, provider_key_id: string) =>
       seed.createModel({ display_name, provider: "openai", model_name: "gpt-4o-mini", provider_key_id });
     await model("bs-plain", pkPlain.id);
     await model("bs-budgeted", pkBudgeted.id);
+    await model("bs-conditional", pkConditional.id);
     await seed.createModel({
       display_name: "bs-group",
       routing: {
@@ -71,10 +78,21 @@ describe("strict budget mode follows usage delivery", () => {
     });
     await seed.update("budget_policy", cp.envId, { fail_mode: "closed", closed_grace_seconds: GRACE_SECONDS });
     const budgetedKeyId = randomUUID();
-    // Neither budget is exhausted: only strict mode can refuse them.
+    const conditionalKeyId = randomUUID();
+    // Only strict mode can refuse these budgets.
     await seed.update("budgets", randomUUID(), { scope: "api_key", scope_ref: budgetedKeyId, period: "month" });
     await seed.update("budgets", randomUUID(), { scope: "provider_key", scope_ref: pkBudgeted.id, period: "month" });
+    await seed.update("budgets", randomUUID(), {
+      scope: "api_key", scope_ref: conditionalKeyId, period: "month",
+      conditional: {
+        conditions: [
+          { dimension: "api_key", operator: "==", value: conditionalKeyId },
+          { dimension: "provider_key", operator: "==", value: pkConditional.id },
+        ],
+      },
+    });
     await seed.update("api_keys", budgetedKeyId, { key_hash: hash(KEYS.budgeted), allowed_models: ["*"] });
+    await seed.update("api_keys", conditionalKeyId, { key_hash: hash(KEYS.conditional), allowed_models: ["*"] });
     await seed.createApiKey({ key_hash: hash(KEYS.plain), allowed_models: ["*"] });
     await seed.createApiKey({ key_hash: hash(KEYS.sentinel), allowed_models: ["*"] });
 
@@ -100,6 +118,7 @@ describe("strict budget mode follows usage delivery", () => {
     // Delivery healthy: strict mode changes nothing.
     expect((await chat(KEYS.budgeted, "bs-plain")).status).toBe(200);
     expect((await chat(KEYS.plain, "bs-budgeted")).status).toBe(200);
+    expect((await chat(KEYS.conditional, "bs-conditional")).status).toBe(200);
 
     // The control plane stops taking usage. Within the grace period the
     // budgeted key is still served.
@@ -127,6 +146,12 @@ describe("strict budget mode follows usage delivery", () => {
     expect((direct.body as { error: { code: string } }).error.code).toBe("budget_unverified");
     expect((await chat(KEYS.plain, "bs-group")).status).toBe(200);
 
+    const conditional = await chat(KEYS.conditional, "bs-conditional");
+    expect(conditional.status).toBe(503);
+    expect(conditional.body).toMatchObject({ error: { code: "budget_unverified" } });
+    expect((await chat(KEYS.conditional, "bs-plain")).status).toBe(200);
+    expect((await chat(KEYS.plain, "bs-conditional")).status).toBe(200);
+
     // Delivery comes back: the next POST that reaches the control plane
     // lifts strict mode.
     cp!.telemetryStatus = 200;
@@ -136,6 +161,7 @@ describe("strict budget mode follows usage delivery", () => {
     );
     expect(await unhealthySeconds()).toBeLessThan(GRACE_SECONDS);
     expect((await chat(KEYS.plain, "bs-budgeted")).status).toBe(200);
+    expect((await chat(KEYS.conditional, "bs-conditional")).status).toBe(200);
   }, 120_000);
 
   test("no request asks the control plane for a budget decision", async (ctx) => {
