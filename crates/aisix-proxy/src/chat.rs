@@ -4061,20 +4061,39 @@ async fn dispatch_ensemble(
                 return Err(failure);
             }
         };
-        if let Err(refused) = crate::budget::gate(state, snapshot).check_model(
+        let selected_judge_key = crate::dispatch::selected_provider_key(
             snapshot,
             judge_model,
-            &[Some(&virtual_entry.value.tags)],
             Some(client),
-        ) {
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let scoped = crate::budget::gate(state, snapshot).check_scoped_model(
+            judge_model,
+            &[Some(&virtual_entry.value.tags)],
+            selected_judge_key.as_deref(),
+        );
+        let judge_budget = crate::budget::prefer_exhausted(scoped, || {
+            crate::budget::current_resource_gate(state).map_or(Ok(()), |budget| {
+                budget.check_attempt(
+                    auth,
+                    Some(&virtual_entry.value.tags),
+                    None,
+                    Some(&judge_model.tags),
+                    selected_judge_key.as_deref(),
+                    true,
+                )
+            })
+        });
+        if let Err(refused) = judge_budget {
             crate::attribution::settle_ensemble();
-            let err = BridgeError::upstream_status(refused.status().as_u16(), refused.to_string());
-            let failure = emit_panel_then_fail(
-                &panel,
-                &failed,
-                Some(&judge_failure(&err, false, Instant::now())),
-                refused,
+            let judge = crate::ensemble::SubcallFailure::admission_refusal(
+                judge_index,
+                "judge",
+                &ensemble_cfg.judge.model,
+                &refused,
+                Instant::now(),
             );
+            let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), refused);
             reservation.commit_tokens(panel_spent).await;
             return Err(failure);
         }
@@ -4113,37 +4132,11 @@ async fn dispatch_ensemble(
         // before opening the stream so a rate-limited judge fails fast (429);
         // the slot is then held for the stream's lifetime and the judge's own
         // tokens are added post-stream, mirroring the entry reservation below.
-        let selected_judge_key = crate::dispatch::selected_provider_key(
-            snapshot,
-            judge_model,
-            Some(client),
-            crate::dispatch::CredentialSurface::Bridge,
-        );
         let judge_rl = crate::quota::ModelRateLimit::from_model(
             &ensemble_cfg.judge.model,
             &judge_entry.id,
             &judge_entry.value,
         );
-        if let Some(budget) = crate::budget::current_resource_gate(state) {
-            if let Err(refused) = budget.check_attempt_tags(
-                Some(&virtual_entry.value.tags),
-                None,
-                Some(&judge_rl.tags),
-                selected_judge_key.as_deref().map(|key| &key.value.tags),
-            ) {
-                crate::attribution::settle_ensemble();
-                let judge = crate::ensemble::SubcallFailure::admission_refusal(
-                    judge_index,
-                    "judge",
-                    &ensemble_cfg.judge.model,
-                    &refused,
-                    Instant::now(),
-                );
-                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), refused);
-                reservation.commit_tokens(panel_spent).await;
-                return Err(failure);
-            }
-        }
         let judge_reservation = match crate::quota::reserve_ensemble(
             state,
             snapshot,

@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use aisix_core::models::{
     budget_next_period_start, budget_period_start, parse_budget_timezone, Budget, BudgetExhausted,
-    BudgetFailMode, BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope, Tags,
+    BudgetFailMode, BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope,
+    ConditionInput, ProviderKey, Tags,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::ResourceTable;
@@ -101,6 +102,8 @@ pub(crate) struct BudgetIndex {
     provider_key: HashMap<String, Vec<Entry>>,
     model_tags: ResourceTagIndex,
     provider_key_tags: ResourceTagIndex,
+    conditional_callers: Vec<Entry>,
+    conditional_attempts: Vec<Entry>,
 }
 
 impl BudgetIndex {
@@ -116,6 +119,8 @@ impl BudgetIndex {
             provider_key: HashMap::new(),
             model_tags: HashMap::new(),
             provider_key_tags: HashMap::new(),
+            conditional_callers: Vec::new(),
+            conditional_attempts: Vec::new(),
         };
         let mut entries = table.entries();
         // Deterministic order, so ties between equally specific budgets
@@ -123,6 +128,15 @@ impl BudgetIndex {
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         for entry in entries {
             let budget = &entry.value;
+            if let Some(conditional) = &budget.conditional {
+                let matching_phase = if conditional.requires_attempt() {
+                    &mut index.conditional_attempts
+                } else {
+                    &mut index.conditional_callers
+                };
+                matching_phase.push(entry);
+                continue;
+            }
             if let Some(tag) = &budget.resource_tag {
                 use aisix_core::models::budget::ResourceTagBudgetKind;
                 let by_tags = match tag.kind {
@@ -230,6 +244,21 @@ impl Verdict {
     }
 }
 
+/// A known exhausted budget takes precedence over unverified spend.
+pub(crate) fn prefer_exhausted(
+    first: Result<(), ProxyError>,
+    check_next: impl FnOnce() -> Result<(), ProxyError>,
+) -> Result<(), ProxyError> {
+    match first {
+        Ok(()) => check_next(),
+        Err(ProxyError::BudgetUnverified) => match check_next() {
+            Err(error @ ProxyError::BudgetExceeded(_)) => Err(error),
+            _ => Err(ProxyError::BudgetUnverified),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 /// The budget state at a request or attempt admission point.
 pub(crate) struct BudgetGate {
     index: Arc<BudgetIndex>,
@@ -255,20 +284,13 @@ pub(crate) fn current_resource_gate(state: &crate::ProxyState) -> Option<BudgetG
         return None;
     }
     let index = state.budgets.for_table(&snapshot.budgets);
-    if index.model_tags.is_empty() && index.provider_key_tags.is_empty() {
+    if index.model_tags.is_empty()
+        && index.provider_key_tags.is_empty()
+        && index.conditional_attempts.is_empty()
+    {
         return None;
     }
     Some(gate_with_index(state, &snapshot, index))
-}
-
-pub(crate) fn check_current_credential_tags(
-    state: &crate::ProxyState,
-    tags: &Tags,
-) -> Result<(), ProxyError> {
-    match current_resource_gate(state) {
-        Some(gate) => gate.check_provider_key_tags(tags),
-        None => Ok(()),
-    }
 }
 
 fn gate_with_index(
@@ -350,8 +372,19 @@ impl BudgetGate {
             Some((_, _, entry, reason)) => {
                 Verdict::Exceeded(Box::new(self.reason(&entry.value, reason)))
             }
-            None if applies && self.unverified => Verdict::Unverified,
-            None => Verdict::Allow,
+            None => match self.conditional_verdict(
+                &self.index.conditional_callers,
+                &ConditionInput {
+                    api_key: Some(&auth.entry.id),
+                    team: auth.entry.value.team_id.as_deref(),
+                    member: user_id,
+                    tags: Some(&auth.tags),
+                    ..Default::default()
+                },
+            ) {
+                Verdict::Allow if applies && self.unverified => Verdict::Unverified,
+                verdict => verdict,
+            },
         }
     }
 
@@ -383,8 +416,11 @@ impl BudgetGate {
             .into_result()
     }
 
-    /// Check a concrete candidate's model and credential. A tag already
-    /// checked on the addressed entry does not acquire a second budget.
+    /// Check a concrete candidate's model and credential before ordering the
+    /// attempts. Conditional model tags see the addressed row (including a
+    /// wildcard row), a semantic route's selected group, and this target.
+    /// Direct and embedding entries are their own target. An ensemble
+    /// checks its panel and judge separately against their shared entry.
     pub(crate) fn check_model(
         &self,
         snapshot: &AisixSnapshot,
@@ -392,50 +428,131 @@ impl BudgetGate {
         checked_model_tags: &[Option<&Tags>],
         client: Option<&crate::client_ip::ClientContext>,
     ) -> Result<(), ProxyError> {
-        self.resource_verdict(&self.index.model_tags, &model.tags, checked_model_tags)
-            .into_result()?;
-        if let Some(id) = model.provider_key_id.as_deref() {
-            self.check_provider_key(id)?;
-            if !self.index.provider_key_tags.is_empty() {
-                if let Some(key) = crate::dispatch::selected_provider_key(
+        let key = self
+            .checks_selected_provider_key()
+            .then(|| {
+                crate::dispatch::selected_provider_key(
                     snapshot,
                     model,
                     client,
                     self.credential_surface,
-                ) {
-                    self.check_provider_key_tags(&key.value.tags)?;
-                }
+                )
+            })
+            .flatten();
+        let scoped = self.check_scoped_model(model, checked_model_tags, key.as_deref());
+        self.check_conditional_attempt(scoped, || {
+            let caller = client.map(|client| &client.caller);
+            ConditionInput {
+                api_key: caller.map(|caller| caller.api_key_id.as_str()),
+                team: caller.and_then(|caller| caller.team_id.as_deref()),
+                member: caller.and_then(|caller| caller.user_id.as_deref()),
+                tags: caller.map(|caller| caller.tags.as_ref()),
+                routing_parent_model_tags: checked_model_tags.first().copied().flatten(),
+                routing_group_model_tags: checked_model_tags.get(1).copied().flatten(),
+                model_tags: Some(&model.tags),
+                provider_key_id: key.as_ref().map(|key| key.id.as_str()),
+                provider_key_tags: key.as_ref().map(|key| &key.value.tags),
+                ..Default::default()
             }
-        }
-        Ok(())
+        })
     }
 
-    pub(crate) fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
+    pub(crate) fn check_scoped_model(
+        &self,
+        model: &aisix_core::Model,
+        checked_model_tags: &[Option<&Tags>],
+        selected_key: Option<&ResourceEntry<ProviderKey>>,
+    ) -> Result<(), ProxyError> {
+        let mut result = self.check_entry_model(&model.tags, checked_model_tags);
+        if let Some(id) = model.provider_key_id.as_deref() {
+            result = prefer_exhausted(result, || self.check_provider_key(id));
+        }
+        if let Some(key) = selected_key {
+            result = prefer_exhausted(result, || self.check_provider_key_tags(&key.value.tags));
+        }
+        result
+    }
+
+    fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
         self.resource_verdict(&self.index.provider_key_tags, tags, &[])
             .into_result()
     }
 
-    pub(crate) fn checks_provider_key_tags(&self) -> bool {
-        !self.index.provider_key_tags.is_empty()
+    pub(crate) fn checks_selected_provider_key(&self) -> bool {
+        !self.index.provider_key_tags.is_empty() || !self.index.conditional_attempts.is_empty()
     }
 
-    pub(crate) fn check_attempt_tags(
+    /// Recheck the live budget against the request's pinned target properties.
+    /// Direct routes check their single-scope model tag budget at entry.
+    pub(crate) fn check_attempt(
         &self,
+        auth: &AuthenticatedKey,
         entry_tags: Option<&Tags>,
         group_tags: Option<&Tags>,
         target_tags: Option<&Tags>,
-        provider_key_tags: Option<&Tags>,
+        provider_key: Option<&ResourceEntry<ProviderKey>>,
+        check_target_tag_budget: bool,
     ) -> Result<(), ProxyError> {
-        if let Some(group) = group_tags {
-            self.check_entry_model(group, &[entry_tags])?;
+        let mut scoped =
+            group_tags.map_or(Ok(()), |group| self.check_entry_model(group, &[entry_tags]));
+        if let Some(target) = target_tags.filter(|_| check_target_tag_budget) {
+            scoped = prefer_exhausted(scoped, || {
+                self.check_entry_model(target, &[entry_tags, group_tags])
+            });
         }
-        if let Some(target) = target_tags {
-            self.check_entry_model(target, &[entry_tags, group_tags])?;
+        if let Some(key) = provider_key {
+            scoped = prefer_exhausted(scoped, || self.check_provider_key_tags(&key.value.tags));
         }
-        if let Some(provider_key) = provider_key_tags {
-            self.check_provider_key_tags(provider_key)?;
+        self.check_conditional_attempt(scoped, || ConditionInput {
+            api_key: Some(&auth.entry.id),
+            team: auth.entry.value.team_id.as_deref(),
+            member: auth.entry.value.user_id.as_deref(),
+            tags: Some(&auth.tags),
+            routing_parent_model_tags: entry_tags,
+            routing_group_model_tags: group_tags,
+            model_tags: target_tags,
+            provider_key_id: provider_key.map(|key| key.id.as_str()),
+            provider_key_tags: provider_key.map(|key| &key.value.tags),
+            ..Default::default()
+        })
+    }
+
+    fn check_conditional_attempt<'a>(
+        &self,
+        scoped: Result<(), ProxyError>,
+        input: impl FnOnce() -> ConditionInput<'a>,
+    ) -> Result<(), ProxyError> {
+        if self.index.conditional_attempts.is_empty() {
+            return scoped;
         }
-        Ok(())
+        prefer_exhausted(scoped, || {
+            self.conditional_verdict(&self.index.conditional_attempts, &input())
+                .into_result()
+        })
+    }
+
+    fn conditional_verdict(&self, entries: &[Entry], input: &ConditionInput<'_>) -> Verdict {
+        let mut applies = false;
+        for entry in entries {
+            let budget = &entry.value;
+            let Some(conditional) = &budget.conditional else {
+                continue;
+            };
+            if !conditional.matches(input) {
+                continue;
+            }
+            applies = true;
+            if let Some(mark) =
+                self.active_mark(budget.effective_period(), conditional.exhausted.as_ref())
+            {
+                return Verdict::Exceeded(Box::new(self.reason(budget, mark)));
+            }
+        }
+        if applies && self.unverified {
+            Verdict::Unverified
+        } else {
+            Verdict::Allow
+        }
     }
 
     fn resource_verdict(
@@ -571,7 +688,9 @@ impl BudgetGate {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .map(|n| format!("{n:.2}"))
         };
-        let (scope, scope_ref) = if let Some(tag) = &budget.resource_tag {
+        let (scope, scope_ref) = if budget.conditional.is_some() {
+            ("conditional".to_owned(), doc.scope_ref.clone())
+        } else if let Some(tag) = &budget.resource_tag {
             (tag.kind.scope().to_owned(), doc.scope_ref.clone())
         } else {
             (

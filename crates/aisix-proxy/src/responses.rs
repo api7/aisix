@@ -706,11 +706,7 @@ async fn dispatch(
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
-    // `Option` so the winning streaming attempt can `take()` the reservation
-    // and carry it into the end-of-stream guard (#688); non-streaming / failed
-    // attempts leave it in place for the post-dispatch commit or a retry.
-    let mut reservation =
-        Some(crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?);
+    let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
 
     // Resolve the attempt list (routing-aware). A Model Group walks its
     // targets in order; a direct model resolves to itself (#471). Those
@@ -751,14 +747,13 @@ async fn dispatch(
             create_pins: true,
         },
     )
-    .await?;
-    plan.reserve_group(
-        state,
-        snapshot,
-        auth,
-        reservation.get_or_insert_with(Default::default),
-    )
-    .await?;
+    .await;
+    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    plan.reserve_group(state, snapshot, auth, &mut reservation)
+        .await?;
+    // The winning streaming attempt takes the reservation into its
+    // end-of-stream guard. Buffered responses commit it after dispatch.
+    let mut reservation = Some(reservation);
     let attempt_models = &plan.attempts;
     let retry_on_429 = plan.retry_on_429(&model_entry.value);
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);

@@ -194,12 +194,38 @@ impl ModelCaller for ProxyModelCaller<'_> {
         })?;
         // A member whose provider key's budget is exhausted is a failed
         // member; for the judge, a failed ensemble.
-        if let Err(err) = crate::budget::gate(self.state, self.snapshot).check_model(
+        let selected_key = crate::dispatch::selected_provider_key(
             self.snapshot,
             model,
-            &[self.routing_parent.tags],
             Some(self.client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let check_live_budget = || {
+            crate::budget::current_resource_gate(self.state).map_or(Ok(()), |budget| {
+                budget.check_attempt(
+                    self.auth,
+                    self.routing_parent.tags,
+                    None,
+                    Some(&model.tags),
+                    selected_key.as_deref(),
+                    true,
+                )
+            })
+        };
+        if let Err(err) = crate::budget::gate(self.state, self.snapshot).check_scoped_model(
+            model,
+            &[self.routing_parent.tags],
+            selected_key.as_deref(),
         ) {
+            if matches!(err, ProxyError::BudgetUnverified) {
+                if let Err(source @ ProxyError::BudgetExceeded(_)) = check_live_budget() {
+                    return Err(CallError {
+                        source,
+                        rate_limited: false,
+                        provider_key_id: String::new(),
+                    });
+                }
+            }
             tracing::warn!(member = %target, error = %err, "ensemble sub-call refused by its provider key's budget");
             return Err(CallError::from(BridgeError::upstream_status(
                 err.status().as_u16(),
@@ -263,12 +289,6 @@ impl ModelCaller for ProxyModelCaller<'_> {
         .await
         .map_err(refused)?;
 
-        let selected_key = crate::dispatch::selected_provider_key(
-            self.snapshot,
-            model,
-            Some(self.client),
-            crate::dispatch::CredentialSurface::Bridge,
-        );
         let mut first_attempt = true;
         let response = crate::routing::retrying_dispatch(self.state, model, "ensemble", || {
             let initial = std::mem::take(&mut first_attempt);
@@ -276,17 +296,11 @@ impl ModelCaller for ProxyModelCaller<'_> {
             let key = selected_key.as_deref();
             let bridge = &bridge;
             let ctx = &ctx;
+            let check_live_budget = &check_live_budget;
             async move {
                 aisix_gateway::response_tap::clear_upstream_body();
-                if let Some(budget) = crate::budget::current_resource_gate(self.state) {
-                    if let Err(error) = budget.check_attempt_tags(
-                        self.routing_parent.tags,
-                        None,
-                        Some(&model_rl.tags),
-                        key.map(|key| &key.value.tags),
-                    ) {
-                        return Ok(Err((initial, error)));
-                    }
+                if let Err(error) = check_live_budget() {
+                    return Ok(Err((initial, error)));
                 }
                 let attempt_reservation = match reserve_ensemble(
                     self.state,

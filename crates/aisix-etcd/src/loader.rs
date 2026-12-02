@@ -529,12 +529,13 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 }
             }
             "budgets" => {
-                if let Some(entry) = validate_and_parse::<Budget>(
+                if let Some(entry) = validate_and_parse_with_semantics::<Budget>(
                     &raw.key,
                     raw.revision,
                     parsed,
                     &value,
                     validate_budget_lenient,
+                    Budget::validate_semantics,
                     &mut stats,
                 ) {
                     snapshot.budgets.insert(entry);

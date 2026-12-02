@@ -1148,6 +1148,7 @@ pub(crate) async fn create_file(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
             target.configured_credential(),
             Some(&target.pk_entry.id),
         )
@@ -1414,6 +1415,7 @@ pub(crate) async fn create_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
             target.configured_credential(),
             Some(&target.pk_entry.id),
         )
@@ -1502,6 +1504,7 @@ pub(crate) async fn get_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
             target.configured_credential(),
             Some(&target.pk_entry.id),
         )
@@ -1725,6 +1728,7 @@ pub(crate) async fn create_ft_job(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
             target.configured_credential(),
             Some(&target.pk_entry.id),
         )
@@ -1948,6 +1952,7 @@ async fn forward_simple(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
             target.configured_credential(),
             Some(&target.pk_entry.id),
         )

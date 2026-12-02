@@ -964,6 +964,7 @@ async fn dispatch(
         snapshot,
         &auth,
         model_rl.as_ref(),
+        None,
         pk_entry.as_deref().filter(|_| !caller_credential),
         pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )

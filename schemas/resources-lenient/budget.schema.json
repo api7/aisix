@@ -1,6 +1,64 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "BudgetCondition": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "dimension": {
+                "enum": [
+                  "api_key",
+                  "team",
+                  "member",
+                  "provider_key"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "format": "uuid"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "dimension": {
+          "oneOf": [
+            {
+              "enum": [
+                "api_key",
+                "team",
+                "member",
+                "provider_key"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^(tag|model_tag|provider_key_tag):[a-z][a-z0-9_]{0,62}$",
+              "type": "string"
+            }
+          ]
+        },
+        "operator": {
+          "$ref": "#/definitions/BudgetOperator"
+        },
+        "value": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "dimension",
+        "operator",
+        "value"
+      ],
+      "type": "object"
+    },
     "BudgetExhausted": {
       "description": "The budget is exhausted for everything it applies to.",
       "properties": {
@@ -51,6 +109,12 @@
         "reason"
       ],
       "type": "object"
+    },
+    "BudgetOperator": {
+      "enum": [
+        "=="
+      ],
+      "type": "string"
     },
     "BudgetPeriod": {
       "enum": [
@@ -143,6 +207,31 @@
       ],
       "type": "object"
     },
+    "ConditionalBudget": {
+      "properties": {
+        "conditions": {
+          "description": "All conditions must match. A missing dimension does not match.",
+          "items": {
+            "$ref": "#/definitions/BudgetCondition"
+          },
+          "maxItems": 16,
+          "minItems": 2,
+          "type": "array"
+        },
+        "exhausted": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BudgetExhausted"
+            }
+          ],
+          "description": "Exhaustion state for requests that satisfy the conditions."
+        }
+      },
+      "required": [
+        "conditions"
+      ],
+      "type": "object"
+    },
     "QuarterlyBudgetState": {
       "description": "Exhaustion state for a calendar quarter.",
       "properties": {
@@ -199,6 +288,14 @@
   },
   "description": "A hard-stop spend cap that applies in this environment, and whether it is currently exhausted.\n\nThe document's id is the budget's id. Only hard-stop budgets are present: a budget that only warns never blocks a request, so it has no document.",
   "properties": {
+    "conditional": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ConditionalBudget"
+        }
+      ],
+      "description": "A shared spend cap for requests that match every condition. When set, this supplies the budget's match and exhaustion state in place of the scope and exhaustion fields used for older gateways."
+    },
     "exhausted": {
       "allOf": [
         {
@@ -228,7 +325,7 @@
           "$ref": "#/definitions/QuarterlyBudgetState"
         }
       ],
-      "description": "When present, selects a calendar quarter and supplies the current exhaustion state in place of the top-level marks. A resource tag budget continues to use the exhaustion state in `resource_tag`."
+      "description": "When present, selects a calendar quarter and supplies the current exhaustion state in place of the top-level marks. Conditional and resource tag budgets use their own exhaustion state."
     },
     "resource_tag": {
       "anyOf": [

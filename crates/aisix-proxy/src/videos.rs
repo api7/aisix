@@ -1134,6 +1134,7 @@ struct VideoFollowup<'a> {
     state: &'a ProxyState,
     snapshot: &'a AisixSnapshot,
     auth: &'a AuthenticatedKey,
+    model_tags: &'a aisix_core::Tags,
     provider_key: Option<Arc<ResourceEntry<ProviderKey>>>,
     budget: crate::budget::BudgetGate,
 }
@@ -1143,7 +1144,7 @@ impl<'a> VideoFollowup<'a> {
         state: &'a ProxyState,
         snapshot: &'a AisixSnapshot,
         auth: &'a AuthenticatedKey,
-        target: &VideoTarget,
+        target: &'a VideoTarget,
     ) -> Self {
         let provider_key = if target.forwarded_client.claims("authorization") {
             None
@@ -1154,20 +1155,19 @@ impl<'a> VideoFollowup<'a> {
             state,
             snapshot,
             auth,
+            model_tags: &target.model_entry.value.tags,
             provider_key,
             budget: crate::budget::gate(state, snapshot),
         }
     }
 
     async fn reserve_attempt(&self) -> Result<aisix_ratelimit::MultiReservation, ProxyError> {
-        if let Some(key) = &self.provider_key {
-            crate::budget::check_current_credential_tags(self.state, &key.value.tags)?;
-        }
         crate::quota::reserve_credential_attempt(
             self.state,
             self.snapshot,
             self.auth,
             self.provider_key.as_deref(),
+            Some(self.model_tags),
         )
         .await
     }

@@ -536,7 +536,8 @@ async fn dispatch(
             create_pins: false,
         },
     )
-    .await?;
+    .await;
+    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     let attempt_models = &plan.attempts;

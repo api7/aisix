@@ -46,6 +46,7 @@ http.workspace = true
 # awaitable first-apply signal the boot path gates the proxy listener on.
 # Runtime-agnostic: no reactor or driver is pulled into this crate.
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

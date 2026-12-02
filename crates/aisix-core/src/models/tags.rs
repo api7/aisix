@@ -27,6 +27,20 @@ pub fn is_valid_tag_key(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+pub(super) fn validate_tag_value(text: &str) -> Result<(), &'static str> {
+    let chars = text.chars().count();
+    if chars == 0 || chars > MAX_TAG_VALUE_CHARS {
+        return Err("length");
+    }
+    if text.chars().any(char::is_control) {
+        return Err("control_character");
+    }
+    if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
+        return Err("surrounding_whitespace");
+    }
+    Ok(())
+}
+
 /// The tags a request takes from documents, resolved per key with the nearest
 /// document winning: the API key's own value, else the value of the team its
 /// `team_id` names, else the value of the member its `user_id` names. One
@@ -62,22 +76,9 @@ pub fn tag_value_from_claim(claim: &Value) -> Result<String, &'static str> {
             _ => None,
         }
     }
-    fn check(text: &str) -> Result<(), &'static str> {
-        let chars = text.chars().count();
-        if chars == 0 || chars > MAX_TAG_VALUE_CHARS {
-            return Err("length");
-        }
-        if text.chars().any(char::is_control) {
-            return Err("control_character");
-        }
-        if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
-            return Err("surrounding_whitespace");
-        }
-        Ok(())
-    }
     let Value::Array(items) = claim else {
         let text = scalar_text(claim).ok_or("value_type")?;
-        check(&text)?;
+        validate_tag_value(&text)?;
         return Ok(text);
     };
     if items.is_empty() {
@@ -88,11 +89,11 @@ pub fn tag_value_from_claim(claim: &Value) -> Result<String, &'static str> {
         .map(scalar_text)
         .collect::<Option<Vec<_>>>()
         .ok_or("array_element_type")?;
-    texts.iter().try_for_each(|text| check(text))?;
+    texts.iter().try_for_each(|text| validate_tag_value(text))?;
     texts.sort_unstable();
     texts.dedup();
     let joined = texts.join(",");
-    check(&joined)?;
+    validate_tag_value(&joined)?;
     Ok(joined)
 }
 

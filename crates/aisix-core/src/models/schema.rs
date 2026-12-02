@@ -2268,6 +2268,12 @@ pub fn budget_root_schema(strict: bool) -> Value {
     let resource_tag = &mut schema["properties"]["resource_tag"];
     let tag_schema = std::mem::take(resource_tag);
     *resource_tag = json!({ "anyOf": [tag_schema, { "type": "null" }] });
+    schema["definitions"]["BudgetCondition"]["allOf"] = json!([{
+        "if": {
+            "properties": { "dimension": { "enum": ["api_key", "team", "member", "provider_key"] } }
+        },
+        "then": { "properties": { "value": { "format": "uuid" } } }
+    }]);
     if strict {
         schema["definitions"]["BudgetExhausted"]["dependencies"] =
             json!({"period_end": ["period_start"]});
@@ -2303,6 +2309,10 @@ pub fn budget_root_schema(strict: bool) -> Value {
                                 "quarterly": { "not": { "required": ["exhausted"] } }
                             }
                         }
+                    },
+                    {
+                        "if": { "required": ["conditional"] },
+                        "then": { "not": { "required": ["resource_tag"] } }
                     }
                 ]),
             );

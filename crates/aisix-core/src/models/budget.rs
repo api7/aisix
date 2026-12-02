@@ -10,12 +10,14 @@
 //! to the control plane — the only input those counters have — and which
 //! calendar timezone defines budget period boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 
+use super::policy_conditions::{ConditionInput, PolicyDimension};
+use super::tags::{validate_tag_value, TAG_KEY_PATTERN};
 use crate::resource::Resource;
 
 /// A hard-stop spend cap that applies in this environment, and whether it
@@ -56,6 +58,12 @@ pub struct Budget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_tag: Option<ResourceTagBudget>,
 
+    /// A shared spend cap for requests that match every condition. When set,
+    /// this supplies the budget's match and exhaustion state in place of
+    /// the scope and exhaustion fields used for older gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional: Option<ConditionalBudget>,
+
     /// Accounting period. Calendar boundaries follow `budget_policy.timezone`
     /// when configured, or UTC when omitted: a day starts at 00:00, a week on
     /// Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00
@@ -63,8 +71,8 @@ pub struct Budget {
     pub period: BudgetPeriod,
 
     /// When present, selects a calendar quarter and supplies the current
-    /// exhaustion state in place of the top-level marks. A resource tag budget
-    /// continues to use the exhaustion state in `resource_tag`.
+    /// exhaustion state in place of the top-level marks. Conditional and
+    /// resource tag budgets use their own exhaustion state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarterly: Option<QuarterlyBudgetState>,
 
@@ -93,6 +101,152 @@ impl Budget {
             self.period
         }
     }
+
+    pub fn validate_semantics(&self) -> Result<(), String> {
+        let Some(conditional) = &self.conditional else {
+            return Ok(());
+        };
+        let mut dimensions = HashSet::new();
+        for condition in &conditional.conditions {
+            if !dimensions.insert(&condition.dimension) {
+                return Err("conditional budget dimensions must be distinct".into());
+            }
+            condition.validate_value()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConditionalBudget {
+    /// All conditions must match. A missing dimension does not match.
+    #[schemars(length(min = 2, max = 16))]
+    pub conditions: Vec<BudgetCondition>,
+    /// Exhaustion state for requests that satisfy the conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
+}
+
+impl ConditionalBudget {
+    pub fn requires_attempt(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|condition| match &condition.dimension {
+                BudgetDimension::ProviderKey => true,
+                BudgetDimension::Policy(dimension) => dimension.is_model_property(),
+            })
+    }
+
+    pub fn matches(&self, input: &ConditionInput<'_>) -> bool {
+        self.conditions
+            .iter()
+            .all(|condition| condition.matches(input))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BudgetCondition {
+    #[schemars(schema_with = "budget_dimension_schema")]
+    dimension: BudgetDimension,
+    operator: BudgetOperator,
+    #[schemars(length(min = 1, max = 128))]
+    value: String,
+}
+
+impl BudgetCondition {
+    fn validate_value(&self) -> Result<(), String> {
+        if self.dimension.is_id() {
+            if self.value.len() != 36 || uuid::Uuid::parse_str(&self.value).is_err() {
+                return Err("conditional budget identity conditions require a UUID".into());
+            }
+        } else {
+            validate_tag_value(&self.value)
+                .map_err(|reason| format!("invalid conditional budget tag value: {reason}"))?;
+        }
+        Ok(())
+    }
+
+    fn matches(&self, input: &ConditionInput<'_>) -> bool {
+        let matches = |value: &str| {
+            if self.dimension.is_id() {
+                value.eq_ignore_ascii_case(&self.value)
+            } else {
+                value == self.value
+            }
+        };
+        match &self.dimension {
+            BudgetDimension::ProviderKey => input.provider_key_id.is_some_and(matches),
+            BudgetDimension::Policy(dimension) => input
+                .get(dimension)
+                .into_iter()
+                .chain(input.routing_parents(dimension).into_iter().flatten())
+                .any(matches),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+enum BudgetDimension {
+    ProviderKey,
+    Policy(PolicyDimension),
+}
+
+impl BudgetDimension {
+    fn is_id(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderKey
+                | Self::Policy(
+                    PolicyDimension::ApiKey | PolicyDimension::Team | PolicyDimension::Member
+                )
+        )
+    }
+}
+
+impl TryFrom<String> for BudgetDimension {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value == "provider_key" {
+            return Ok(Self::ProviderKey);
+        }
+        let dimension = value.parse()?;
+        match dimension {
+            PolicyDimension::ApiKey
+            | PolicyDimension::Team
+            | PolicyDimension::Member
+            | PolicyDimension::Tag(_)
+            | PolicyDimension::ModelTag(_)
+            | PolicyDimension::ProviderKeyTag(_) => Ok(Self::Policy(dimension)),
+            _ => Err(format!("unsupported budget dimension `{value}`")),
+        }
+    }
+}
+
+impl From<BudgetDimension> for String {
+    fn from(dimension: BudgetDimension) -> Self {
+        match dimension {
+            BudgetDimension::ProviderKey => "provider_key".to_owned(),
+            BudgetDimension::Policy(dimension) => dimension.name().into_owned(),
+        }
+    }
+}
+
+fn budget_dimension_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            { "type": "string", "enum": ["api_key", "team", "member", "provider_key"] },
+            { "type": "string", "pattern": format!("^(tag|model_tag|provider_key_tag):{}", &TAG_KEY_PATTERN[1..]) }
+        ]
+    }))
+    .expect("budget dimension schema is a valid schema")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+enum BudgetOperator {
+    #[serde(rename = "==")]
+    Equals,
 }
 
 /// Exhaustion state for a calendar quarter.
@@ -417,11 +571,86 @@ mod tests {
     use chrono_tz::Tz;
     use serde_json::json;
 
-    use super::{budget_next_period_start, budget_period_start, BudgetPeriod, BudgetPolicy};
+    use super::{
+        budget_next_period_start, budget_period_start, Budget, BudgetPeriod, BudgetPolicy,
+    };
+    use crate::models::schema::unknown_field_paths;
     use crate::models::{
         validate_budget, validate_budget_lenient, validate_budget_policy,
         validate_budget_policy_lenient,
     };
+
+    #[test]
+    fn conditional_budget_validates_dimensions_values_and_bounds() {
+        let doc = json!({
+            "scope": "org",
+            "scope_ref": "org-1",
+            "period": "month",
+            "exhausted": {"reason": {"scope": "org"}},
+            "quarterly": {"exhausted": {"reason": {"scope": "org"}}},
+            "conditional": {
+                "conditions": [
+                    {"dimension": "team", "operator": "==", "value": "ede910f0-3d66-47d2-937b-eb669190c5c0"},
+                    {"dimension": "model_tag:pool", "operator": "==", "value": "premium"}
+                ],
+                "exhausted": {"reason": {}}
+            }
+        });
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        assert!(unknown_field_paths("budget", &doc).is_empty());
+        assert!(serde_json::from_value::<Budget>(doc.clone())
+            .unwrap()
+            .validate_semantics()
+            .is_ok());
+
+        for (path, value) in [
+            ("/conditional/conditions", json!([])),
+            (
+                "/conditional/conditions",
+                json!((0..17)
+                    .map(|i| json!({
+                        "dimension": format!("tag:pool{i}"),
+                        "operator": "==",
+                        "value": "premium",
+                    }))
+                    .collect::<Vec<_>>()),
+            ),
+            ("/conditional/conditions/0/operator", json!("in")),
+            ("/conditional/conditions/0/dimension", json!("provider")),
+            (
+                "/conditional/conditions/1/dimension",
+                json!("model_tag:POOL"),
+            ),
+        ] {
+            let mut invalid = doc.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(validate_budget(&invalid).is_err(), "{invalid}");
+            assert!(validate_budget_lenient(&invalid).is_err(), "{invalid}");
+        }
+        for (path, value) in [
+            ("/conditional/conditions/0/value", json!("not-a-uuid")),
+            (
+                "/conditional/conditions/1",
+                json!({
+                    "dimension": "team",
+                    "operator": "==",
+                    "value": "83b11182-4f2c-4bc2-9759-9fe157c64c5d",
+                }),
+            ),
+            ("/conditional/conditions/1/value", json!("premium ")),
+        ] {
+            let mut invalid = doc.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(
+                serde_json::from_value::<Budget>(invalid.clone())
+                    .unwrap()
+                    .validate_semantics()
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
