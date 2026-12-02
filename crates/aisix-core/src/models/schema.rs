@@ -1393,10 +1393,15 @@ pub fn provider_key_root_schema(strict: bool) -> Value {
     // Duplicates are deliberately allowed: a repeated address costs one
     // wasted connect attempt and nothing else, and leaving it out is one
     // fewer rule for the control plane to mirror exactly.
-    let resolve_addresses = schema
+    let properties = schema
         .get_mut("properties")
         .and_then(Value::as_object_mut)
-        .expect("provider_key schema has properties")
+        .expect("provider_key schema has properties");
+    // The default is omitted when serializing the resource.
+    properties
+        .get_mut("azure_cohere")
+        .expect("provider_key schema declares azure_cohere")["default"] = json!(false);
+    let resolve_addresses = properties
         .get_mut("resolve_addresses")
         .and_then(Value::as_object_mut)
         .expect("provider_key schema declares resolve_addresses");

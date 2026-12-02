@@ -62,8 +62,8 @@ pub struct ProviderKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<Adapter>,
 
-    /// Azure OpenAI REST API version for this key's requests. Applies only
-    /// when `adapter` is `azure-openai`; every other adapter ignores it.
+    /// REST API version for requests to the Azure OpenAI API. Applies to
+    /// `azure-openai` keys and the operations using that API.
     ///
     /// A dated version (`2024-10-21`, `2025-04-01-preview`) keeps each
     /// request on its versioned route with that value as the `api-version`
@@ -91,6 +91,14 @@ pub struct ProviderKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = r"^(\d{4}-\d{2}-\d{2}(-preview)?|v1|preview|latest)$"))]
     pub api_version: Option<String>,
+
+    /// Use the native Cohere API in Microsoft Foundry for embeddings and
+    /// reranking. Applies to `azure-openai` keys, whose `api_base` must be
+    /// a Foundry resource URL. These requests use Bearer authentication and
+    /// address the configured deployment by name. The setting uses Cohere v2
+    /// for both operations regardless of `api_version`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub azure_cohere: bool,
 
     /// API surfaces this upstream serves natively, beyond the one its
     /// `adapter` already implies, and the base URL each one lives at.
@@ -362,6 +370,11 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
+    /// Whether embeddings and reranking use the native Cohere API in Foundry.
+    pub fn uses_azure_cohere(&self) -> bool {
+        self.azure_cohere && self.adapter == Some(Adapter::AzureOpenai)
+    }
+
     /// The overrides this key's upstream connections are made with, or
     /// `None` when it configures none — the overwhelmingly common case,
     /// and the one that must keep sharing the gateway's connection pool.
@@ -978,6 +991,7 @@ mod tests {
             provider: String::new(),
             adapter: None,
             api_version: None,
+            azure_cohere: false,
             apis: None,
             telemetry_tags: TelemetryTags::default(),
             request: None,

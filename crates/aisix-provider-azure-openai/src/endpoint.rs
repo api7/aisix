@@ -13,7 +13,7 @@
 //!   with no `api-version` query, which routes by the body's `model`.
 
 use aisix_core::ProviderKey;
-use aisix_gateway::url_cache::{cached_model_endpoint_url, EndpointUrl};
+use aisix_gateway::url_cache::{cached_endpoint_url, cached_model_endpoint_url, EndpointUrl};
 use aisix_gateway::BridgeError;
 use http::{HeaderName, HeaderValue};
 
@@ -29,6 +29,53 @@ pub enum AzureOperation {
     AudioSpeech,
     ImageGenerations,
     ImageEdits,
+}
+
+/// An operation on the native Cohere API in Microsoft Foundry.
+#[derive(Clone, Copy)]
+pub enum CohereOperation {
+    Embed,
+    Rerank,
+}
+
+/// The Foundry resource URL may include the Cohere prefix shown in its SDK
+/// configuration. The deployment is selected by the JSON body.
+///
+/// <https://github.com/cohere-ai/cohere-azure-workshops/blob/61aaa32b514161b71d48ab35443670acbf9d2d4b/README.md#setup>
+pub fn cohere_endpoint_url(
+    provider_key_id: &str,
+    provider_key: &ProviderKey,
+    operation: CohereOperation,
+) -> Result<EndpointUrl, BridgeError> {
+    let (cache_key, path) = match operation {
+        CohereOperation::Embed => ("azure/cohere/embed", "embed"),
+        CohereOperation::Rerank => ("azure/cohere/rerank", "rerank"),
+    };
+    let api_base = provider_key.api_base.as_deref().unwrap_or_default().trim();
+    cached_endpoint_url(provider_key_id, cache_key, &[api_base], || {
+        if !api_base.contains("://") {
+            return Err(BridgeError::InvalidUpstreamConfig(
+                "Azure Cohere requires a Foundry resource URL in provider_key.api_base".into(),
+            ));
+        }
+        let base = AzureUpstreamRef::api_base_url(Some(api_base))?;
+        let prefix = "/providers/cohere";
+        let root = base
+            .strip_suffix("/providers/cohere/v2")
+            .or_else(|| base.strip_suffix(prefix))
+            .unwrap_or(&base);
+        Ok(format!("{root}{prefix}/v2/{path}"))
+    })
+}
+
+/// Foundry's native Cohere API takes either credential as a Bearer value.
+pub fn cohere_auth_header(credential: &AzureCredential) -> Result<HeaderValue, BridgeError> {
+    let (AzureCredential::ApiKey(secret) | AzureCredential::Bearer(secret)) = credential;
+    HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
+        BridgeError::InvalidUpstreamCredentials(
+            "Azure Cohere credential contains invalid header characters".into(),
+        )
+    })
 }
 
 impl AzureOperation {

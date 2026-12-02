@@ -1242,6 +1242,42 @@ impl Bridge for BedrockBridge {
             .map(|stream| legacy.reply_stream(stream))
     }
 
+    async fn rerank(
+        &self,
+        request: &serde_json::Value,
+        ctx: &BridgeContext,
+    ) -> Result<bytes::Bytes, BridgeError> {
+        let model_id = upstream_model(ctx)?;
+        validate_model_id_chars(model_id)?;
+        if !strip_region_prefix(capability_id(model_id)).starts_with("cohere.rerank-") {
+            return Err(BridgeError::InvalidRequest(
+                "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
+            ));
+        }
+        let mut body = aisix_provider_openai::cohere::native_rerank_body(
+            request,
+            ctx.provider_key.request.as_ref(),
+        );
+        // InvokeModel selects the model in the URL and takes the Cohere
+        // version as a number in the JSON body.
+        // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
+        body["api_version"] = 2.into();
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?;
+        let client = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now();
+        let response = client
+            .invoke_model()
+            .model_id(model_id)
+            .content_type("application/json")
+            .accept("application/json")
+            .body(Blob::new(body))
+            .send()
+            .await
+            .map_err(|e| crate::errors::sdk_error(e, started, ctx.deadline))?;
+        Ok(bytes::Bytes::from(response.body.into_inner()))
+    }
+
     /// Native Bedrock embeddings (#723), LiteLLM `litellm/llms/bedrock/embed/`
     /// parity: `amazon.titan-embed-*` (Titan G1/V2 — the model embeds ONE
     /// text per InvokeModel, so batch inputs loop; LiteLLM iterates the
@@ -1316,9 +1352,21 @@ impl Bridge for BedrockBridge {
                 embedding_types: Option<serde_json::Value>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 output_dimension: Option<u32>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                truncate: Option<&'a serde_json::Value>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                max_tokens: Option<&'a serde_json::Value>,
             }
-            // `encoding_format` names the embedding type when the caller
-            // gave no `embedding_types`; base64 is served from floats.
+            // Encode float32 vectors for the standard API and preserve
+            // requests for other native vector representations.
+            // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
+            let encode_base64 = req.encoding_format.as_deref() == Some("base64")
+                && req.embedding_types.as_ref().is_none_or(|types| {
+                    types
+                        .as_array()
+                        .is_some_and(|types| types.as_slice() == ["float"])
+                });
+            let embed_v4 = base_id.contains("embed-v4");
             let embedding_types = req.embedding_types.clone().or_else(|| {
                 req.encoding_format.as_deref().map(|f| {
                     let f = if f == "base64" { "float" } else { f };
@@ -1332,7 +1380,9 @@ impl Bridge for BedrockBridge {
                     input_type: req.input_type.as_deref().unwrap_or("search_document"),
                     embedding_types,
                     // Embed v4 takes a vector length; v3 has a fixed one.
-                    output_dimension: req.dimensions.filter(|_| base_id.contains("embed-v4")),
+                    output_dimension: req.dimensions.filter(|_| embed_v4),
+                    truncate: req.extra.get("truncate"),
+                    max_tokens: req.extra.get("max_tokens").filter(|_| embed_v4),
                 })
                 .map_err(|e| BridgeError::Config(format!("serialize Cohere embed body: {e}")))?,
             );
@@ -1350,10 +1400,19 @@ impl Bridge for BedrockBridge {
                     BridgeError::upstream_json_decode("Bedrock Cohere embedding response", &e)
                 })?;
             for (i, values) in parsed.embeddings.into_vectors().into_iter().enumerate() {
+                let embedding = if encode_base64 {
+                    let bytes: Vec<_> = values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    EmbeddingVector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+                } else {
+                    EmbeddingVector::Float(values)
+                };
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding: EmbeddingVector::Float(values),
+                    embedding,
                 });
             }
             // Cohere reports billed tokens under `meta.billed_units` when it

@@ -616,13 +616,24 @@ impl Bridge for OpenAiBridge {
     ) -> Result<EmbeddingResponse, BridgeError> {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
+        let mut request = embed_request_body(req, upstream);
+        // The OpenRouter embeddings API accepts the retrieval purpose.
+        // https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request
+        if ctx
+            .provider_key
+            .provider
+            .trim()
+            .eq_ignore_ascii_case("openrouter")
+        {
+            request.input_type = req.input_type.as_deref();
+        }
 
         // Apply the PK's request overrides (param_renames / param_constraints /
         // default_body_fields / default_headers) just like `chat()` — operators
         // expect them on every endpoint that key serves, not chat only (#867
         // consistency follow-up). No-op when the PK carries no overrides.
         let body = outbound_bytes(&prepare_outbound_body(
-            &embed_request_body(req, upstream),
+            &request,
             false,
             false,
             ctx.provider_key.request.as_ref(),

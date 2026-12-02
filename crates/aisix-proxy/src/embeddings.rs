@@ -619,7 +619,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
-        crate::dispatch::CredentialSurface::Bridge,
+        crate::dispatch::CredentialSurface::Embeddings,
         &client_facing_model,
         &model_entry,
         routing_out,

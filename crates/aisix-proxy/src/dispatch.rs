@@ -102,8 +102,10 @@ pub(crate) fn resolve_provider_key(
 pub(crate) enum CredentialSurface {
     #[default]
     Bridge,
+    Embeddings,
     OpenAiOperation,
     Bearer,
+    Rerank,
     Decisions,
     Messages,
     Responses {
@@ -134,8 +136,12 @@ impl CredentialSurface {
                 Some("x-goog-api-key")
             }
             Self::OpenAiOperation if is_azure_key(key) => Some(azure_slot()),
+            Self::Embeddings if key.uses_azure_cohere() => Some("authorization"),
             Self::Decisions if crate::decisions::uses_foundry_credential(key) => Some(azure_slot()),
-            Self::OpenAiOperation | Self::Bearer | Self::Decisions => Some("authorization"),
+            Self::Rerank if key.adapter == Some(aisix_core::Adapter::Bedrock) => None,
+            Self::OpenAiOperation | Self::Bearer | Self::Rerank | Self::Decisions => {
+                Some("authorization")
+            }
             _ => match aisix_gateway::upstream_protocol(key) {
                 "anthropic" => Some("x-api-key"),
                 "azure-openai" => Some(azure_slot()),

@@ -7,9 +7,7 @@
 //! verbatim except for that same field, restamped back to the name the
 //! caller addressed (`model_echo`).
 //!
-//! Providers that support rerank natively (Cohere, Voyage, etc.) should
-//! be configured with a `base_url` pointing to their rerank endpoint root.
-//! The gateway appends `/v1/rerank`.
+//! The upstream path and credential depend on the target provider.
 
 use aisix_core::AppliedGuardrail;
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
@@ -435,7 +433,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
-        crate::dispatch::CredentialSurface::Bearer,
+        crate::dispatch::CredentialSurface::Rerank,
         &model_name,
         &model_entry,
         routing_out,
@@ -446,55 +444,115 @@ async fn dispatch(
             async move {
                 let model = &target.model;
 
-                // Provider routing key, derived from `Model.provider` as a
-                // lowercase string. Per #302 Phase A this dispatch path
-                // identifies Cohere/Jina by their models.dev catalog id rather
-                // than by a closed enum variant — the `Provider` enum was
-                // collapsed into the open `ProviderKey.provider` string + the
-                // closed 5-value `Adapter` set used by `Hub::dispatch_two_tier`,
-                // but rerank's vendor-specific wire shape (Cohere/Jina each
-                // have a native rerank surface that bypasses the Bridge trait)
-                // doesn't fit either of those, so this path stays keyed on
-                // `Model.provider`. The string values ("openai", "cohere",
-                // "jina") are the same labels emitted in metrics/access logs
-                // today, so dashboards keep working unchanged.
                 let provider_label = model
                     .provider
                     .clone()
                     .unwrap_or_else(|| "unknown".to_string());
 
-                // Per #168 + #213 Phases 1–2: `/v1/rerank` accepts OpenAI-,
-                // Cohere-, and Jina-shape upstreams. All three speak the same
-                // body shape (`{model, query, documents, top_n, ...}`) at
-                // `…/v1/rerank` with `Authorization: Bearer …` auth, so the
-                // gateway forwards verbatim with only the `model` field
-                // rewritten. Anthropic, Gemini, and DeepSeek do not expose
-                // this surface — routing a Model with one of those providers
-                // here would silently 404 upstream, so reject explicitly at
-                // the gateway boundary (parallel to `/v1/responses` §4.6).
-                //
-                // Voyage AI is intentionally NOT in this set despite also
-                // having `/v1/rerank` — Voyage uses `top_k` (not `top_n`) on
-                // request and `data` (not `results`) on response, so it
-                // requires a request/response adapter that's out of scope
-                // for this phase. Tracked in the #213 follow-up.
-                let provider_allowed =
-                    matches!(provider_label.as_str(), "openai" | "cohere" | "jina");
-                if !provider_allowed {
-                    return Err(ProxyError::InvalidRequest(format!(
-                        "{} is not an OpenAI, Cohere, or Jina provider; \
-                     /v1/rerank requires OpenAI, Cohere, or Jina",
-                        crate::routing::refused_model_label(model_name, &target.model)
-                    )));
+                let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
+                let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
+                if pk_entry.value.adapter == Some(aisix_core::Adapter::Bedrock) {
+                    let bridge = state
+                        .hub
+                        .family_bridge_for(aisix_core::Adapter::Bedrock)
+                        .ok_or(ProxyError::ProviderUnavailable)?;
+                    let mut ctx = crate::dispatch::bridge_ctx(
+                        request_id,
+                        &target.id,
+                        std::sync::Arc::new(model.clone()),
+                        &pk_entry.id,
+                        std::sync::Arc::new(pk_entry.value.clone()),
+                        Some(client_ctx),
+                    );
+                    ctx.deadline = timeouts.request;
+                    let body = bridge.rerank(base_body, &ctx).await.map_err(|err| {
+                        ProxyError::Bridge(crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            &target.id,
+                            model.cooldown.as_ref(),
+                            err,
+                        ))
+                    })?;
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    return Ok((
+                        headers,
+                        body,
+                        provider_label,
+                        pk_entry.id.clone(),
+                        upstream_model,
+                    ));
                 }
 
-                let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
-                let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?.to_string();
-                let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
-
+                let azure_cohere = pk_entry.value.uses_azure_cohere();
+                let api_base = pk_entry.value.api_base.as_deref().unwrap_or_default();
+                let attempt_started = Instant::now();
+                let tracker = &state.runtime_status;
+                let model_id: &str = &target.id;
+                let cooldown_cfg = model.cooldown.as_ref();
+                let (url, auth_hv) = if azure_cohere {
+                    use aisix_provider_azure_openai::{
+                        cohere_auth_header, cohere_endpoint_url, resolve_credential,
+                        CohereOperation,
+                    };
+                    let url = cohere_endpoint_url(
+                        &pk_entry.id,
+                        &pk_entry.value,
+                        CohereOperation::Rerank,
+                    )?;
+                    let credential = aisix_gateway::upstream_http::with_deadline(
+                        timeouts.request,
+                        attempt_started,
+                        resolve_credential(&pk_entry.value.api_key),
+                    )
+                    .await
+                    .map_err(|err| {
+                        ProxyError::Bridge(crate::cooldown::note_failure(
+                            tracker,
+                            model_id,
+                            cooldown_cfg,
+                            err,
+                        ))
+                    })?;
+                    (url, cohere_auth_header(&credential)?)
+                } else {
+                    let url = aisix_gateway::url_cache::cached_endpoint_url(
+                        &pk_entry.id,
+                        "proxy/rerank",
+                        &[api_base, &provider_label],
+                        || {
+                            rerank_url(&provider_label, api_base).ok_or_else(|| {
+                                ProxyError::InvalidRequest(format!(
+                                    "/v1/rerank does not support {}. Supported upstreams are \
+                                     OpenAI, Cohere, Jina, OpenRouter, Vercel, Azure with Cohere \
+                                     enabled, and Cohere Rerank on Amazon Bedrock",
+                                    crate::routing::refused_model_label(model_name, model),
+                                ))
+                            })
+                        },
+                    )?;
+                    let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
+                    let auth =
+                        HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
+                            ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
+                                "api key contains invalid header chars: {e}"
+                            )))
+                        })?;
+                    (url, auth)
+                };
                 // This attempt's body exists only as its wire bytes past this
                 // block (see `crate::util::outbound_json`).
-                let body = if let Some(fields) =
+                let body = if azure_cohere {
+                    let mut body = aisix_provider_openai::cohere::native_rerank_body(
+                        base_body,
+                        pk_entry.value.request.as_ref(),
+                    );
+                    body["model"] = Value::String(upstream_model.clone());
+                    crate::util::outbound_json(&body)?
+                } else if let Some(fields) =
                     crate::util::model_only_fields(base_body, &pk_entry.value, None)
                 {
                     crate::util::outbound_json(&crate::util::ModelRenamed {
@@ -532,50 +590,10 @@ async fn dispatch(
                     crate::util::outbound_json(body)?
                 };
 
-                // The provider arm of `default_base_for_provider` is guaranteed to
-                // return `Some` here because the gate above already rejected any
-                // provider label outside `{"openai", "cohere", "jina"}` — all three
-                // have explicit arms in the helper. The `unwrap_or_else` is
-                // defensive against a future provider string that gets through the
-                // gate without an arm in the helper; the audit-trail-friendly
-                // default is OpenAI's host (it's a 4xx-from-OpenAI rather than
-                // dispatching to a stale legacy domain).
-                let url = aisix_gateway::url_cache::cached_endpoint_url(
-                    &pk_entry.id,
-                    "proxy/rerank",
-                    &[
-                        pk_entry.value.api_base.as_deref().unwrap_or(""),
-                        &provider_label,
-                    ],
-                    || {
-                        let base = match pk_entry.value.api_base.as_deref() {
-                            Some(b) if !b.trim().is_empty() => b.trim_end_matches('/').to_string(),
-                            _ => default_base_for_provider(&provider_label)
-                                .unwrap_or_else(|| "https://api.openai.com".to_string()),
-                        };
-                        // Cohere's OpenAI-compatible surface has no rerank;
-                        // its native one is under the host root.
-                        if aisix_provider_openai::cohere::is_cohere(&provider_label) {
-                            return Ok(format!(
-                                "{}/v2/rerank",
-                                aisix_provider_openai::cohere::api_root(&base)
-                            ));
-                        }
-                        Ok::<_, crate::error::ProxyError>(crate::dispatch::build_openai_url(
-                            &base, "/rerank",
-                        ))
-                    },
-                )?;
-
                 // Build headers explicitly so the PK's `request.default_headers` and
                 // `request.forward_client_headers` can inject operator/client headers
                 // (reserved auth headers are protected by the apply step).
                 let mut headers = axum::http::HeaderMap::new();
-                let auth_hv = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
-                    ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-                        "api key contains invalid header chars: {e}"
-                    )))
-                })?;
                 headers.insert(axum::http::header::AUTHORIZATION, auth_hv);
                 headers.insert(
                     axum::http::header::CONTENT_TYPE,
@@ -610,18 +628,20 @@ async fn dispatch(
                 // chat.rs: the cooldown decision is independent of the retry decision —
                 // a target that just failed should be deprioritised for the NEXT
                 // request even if this one recovers on retry.
-                let tracker = &state.runtime_status;
-                let model_id: &str = &target.id;
-                let cooldown_cfg = model.cooldown.as_ref();
                 let (upstream_headers, body_bytes) = match {
                     let mut req = url
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
                         .body(body.clone());
-                    // #554: rerank is non-streaming; apply the E2E request timeout.
+                    // The remaining attempt budget covers both send and body read.
                     if let Some(d) = timeouts.request {
-                        req = req.timeout(d);
+                        let remaining = if azure_cohere {
+                            d.saturating_sub(attempt_started.elapsed())
+                        } else {
+                            d
+                        };
+                        req = req.timeout(remaining);
                     }
                     async move {
                         let send_started = Instant::now();
@@ -641,7 +661,8 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_provider_openai::held_route_http_error(upstream_resp).await,
+                                crate::dispatch::held_route_http_error(azure_cohere, upstream_resp)
+                                    .await,
                             ));
                         }
 
@@ -731,13 +752,9 @@ async fn dispatch(
 
     // #1087: echo the model name the CALLER addressed, not the id the
     // upstream answered with (the `model_echo` contract). The request half
-    // already rewrote `model` to the upstream id, so without this the
-    // response half handed that id straight back. Among the supported
-    // rerank shapes only Jina's response names a model — Cohere's and the
-    // OpenAI-compatible one carry none, so this is a no-op there rather
-    // than inventing the field. Spliced rather than re-serialised so every
-    // other byte the provider wrote (relevance-score spellings included)
-    // still reaches the caller exactly as written.
+    // already rewrote `model` to the upstream id. If the response names a
+    // model, splice the alias so the other bytes the provider wrote
+    // (relevance-score spellings included) still reach the caller.
     let body_bytes = match crate::model_echo::restamp_json_bytes(
         &body_bytes,
         &model_name,
@@ -953,29 +970,29 @@ fn emit_usage_event(
         },
     );
 }
-/// Default upstream host for the rerank-supporting providers,
-/// keyed by the lowercase `Model.provider` string. Per #302 Phase A
-/// this is a string-keyed match: the `Provider` enum has been
-/// replaced by `ProviderKey.adapter` (closed 5-value enum) +
-/// `ProviderKey.provider` (open string) for dispatch via
-/// `Hub::dispatch_two_tier`, but rerank's vendor-specific wire
-/// shapes (Cohere and Jina each have a native rerank surface) don't
-/// fit either of those, so this helper stays keyed on
-/// `Model.provider`. The `{"openai", "cohere", "jina"}` set mirrors
-/// the rerank gate in `dispatch`; any other string returns `None`
-/// and the caller falls back to OpenAI's host.
-fn default_base_for_provider(provider: &str) -> Option<String> {
-    match provider {
-        "openai" => Some("https://api.openai.com".to_string()),
-        // The caller turns this into `…/v2/rerank`
-        // (`aisix_provider_openai::cohere`).
-        "cohere" => Some("https://api.cohere.com".to_string()),
-        // Jina rerank is identity-mapped to the OpenAI-compat /
-        // Cohere wire shape on both request AND response — same
-        // body fields, same `results` array shape, Bearer auth.
-        "jina" => Some("https://api.jina.ai".to_string()),
-        _ => None,
+/// Only vendors with a compatible HTTP rerank route have a built-in base.
+fn rerank_url(provider: &str, api_base: &str) -> Option<String> {
+    let default_base = match provider {
+        "openai" => "https://api.openai.com",
+        "cohere" => "https://api.cohere.com",
+        "jina" => "https://api.jina.ai",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "vercel" => "https://ai-gateway.vercel.sh/v1",
+        _ => return None,
+    };
+    let api_base = api_base.trim();
+    let base = if api_base.is_empty() {
+        default_base
+    } else {
+        api_base
+    };
+    if provider == "cohere" {
+        return Some(format!(
+            "{}/v2/rerank",
+            aisix_provider_openai::cohere::api_root(base)
+        ));
     }
+    Some(crate::dispatch::build_openai_url(base, "/rerank"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,6 +1058,19 @@ mod tests {
     use tower::ServiceExt;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn compatible_retrieval_vendors_have_their_own_rerank_base() {
+        assert_eq!(
+            super::rerank_url("openrouter", "").as_deref(),
+            Some("https://openrouter.ai/api/v1/rerank")
+        );
+        assert_eq!(
+            super::rerank_url("vercel", "").as_deref(),
+            Some("https://ai-gateway.vercel.sh/v1/rerank")
+        );
+        assert_eq!(super::rerank_url("custom", "https://example.com/v1"), None);
+    }
 
     fn cfg() -> ProxyConfig {
         ProxyConfig {
