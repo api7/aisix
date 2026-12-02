@@ -547,8 +547,7 @@ async fn run_turn(
                     {
                         crate::response_tap::note_partial_success_body(&saved.headers, &prefix);
                     }
-                    provider_deadline_expired(turn.provider_deadline, started, &error)
-                        .unwrap_or_else(|| crate::upstream_body_read_error(&error))
+                    crate::upstream_body_read_error(&error)
                 }
                 BodyReadError::TooLarge => {
                     BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))

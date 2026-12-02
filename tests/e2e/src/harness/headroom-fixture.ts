@@ -28,6 +28,7 @@ export const FINAL_MISSING_USAGE = "fixture-model-final-missing-usage";
 export const FAILED_RELAY = "fixture-model-failed-relay";
 export const SLOW_RELAY = "fixture-model-slow-relay";
 export const SLOW_PROVIDER = "fixture-model-slow-provider";
+export const SLOW_PROVIDER_BODY = "fixture-model-slow-provider-body";
 export const DUPLICATE_CALL = "fixture-duplicate-call";
 export const DUPLICATE_RESULT = "fixture-duplicate-result";
 export const RATE_LIMITED = "fixture-provider-throttled";
@@ -338,14 +339,14 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
     if (body.model === RATE_LIMITED) {
       return json(res, 429, { error: { message: "fixture provider throttled", type: "rate_limit_error" } });
     }
-    if (body.model === TRUNCATED_BODY || body.model === TRUNCATED_TOOL) {
+    if (body.model === TRUNCATED_BODY || body.model === TRUNCATED_TOOL || body.model === SLOW_PROVIDER_BODY) {
       res.writeHead(200, {
         "content-type": "application/json", "content-length": "512", "x-request-id": String(body.model),
       });
-      res.write(body.model === TRUNCATED_BODY
-        ? `{"choices":[{"message":{"content":"${TRUNCATED_TEXT}`
-        : `{"choices":[{"message":{"tool_calls":[{"function":{"arguments":"${HASH}`);
-      await delay(40);
+      res.write(body.model === TRUNCATED_TOOL
+        ? `{"choices":[{"message":{"tool_calls":[{"function":{"arguments":"${HASH}`
+        : `{"choices":[{"message":{"content":"${TRUNCATED_TEXT}`);
+      await delay(body.model === SLOW_PROVIDER_BODY ? 1_250 : 40);
       res.destroy();
       return;
     }

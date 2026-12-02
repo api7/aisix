@@ -5,7 +5,7 @@ import {
   EMAIL, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
   LOGS, MASKED_PROMPT, MISSING_USAGE, MIXED_TOOLS, MODEL_TOKEN, NO_MARKERS, PARTIAL_USAGE, PREFIX,
   RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, RETRIEVED_EXCERPT,
-  SLOW_PROVIDER, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
+  SLOW_PROVIDER, SLOW_PROVIDER_BODY, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
   TOKENS, TRUNCATED_BODY, TRUNCATED_TEXT, TRUNCATED_TOOL, UNAVAILABLE,
   generationRequest, startHeadroomFixture, startHeadroomModelFixture, usage, type Surface,
 } from "../harness/headroom-fixture.js";
@@ -147,10 +147,13 @@ describe("Headroom compression and remote CCR", () => {
     const budgeted = { timeout: 500, retries: 0, cooldown: { enabled: true, trigger_on_timeout: true } };
     const slowRelay = await direct("headroom-slow-relay-target", SLOW_RELAY, "openai", budgeted);
     const slowProvider = await direct(SLOW_PROVIDER, SLOW_PROVIDER, "openai", budgeted);
+    const slowBody = await direct("headroom-slow-body-target", SLOW_PROVIDER_BODY, "openai", budgeted);
     const limited = await direct("headroom-limited-target", CHAT.model, "openai", {
       retries: 0, rate_limit: { rpm: 1, window_type: "sliding" },
     });
-    for (const [name, modelId] of [[SLOW_RELAY, slowRelay.id], [LIMITED_MEMBER, limited.id]]) {
+    for (const [name, modelId] of [
+      [SLOW_RELAY, slowRelay.id], [SLOW_PROVIDER_BODY, slowBody.id], [LIMITED_MEMBER, limited.id],
+    ]) {
       const routed = await seed.createModel({
         display_name: name,
         rate_limit: name === SLOW_RELAY ? { rpm: 1, rpd: 1 } : undefined,
@@ -558,6 +561,24 @@ describe("Headroom compression and remote CCR", () => {
     expect(upstream.calls.map((call) => call.body.model)).toEqual([SLOW_PROVIDER, SLOW_PROVIDER]);
     const after = await scrapeMetrics(app.metricsUrl);
     expect(metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: SLOW_PROVIDER })).toBe(1);
+  });
+
+  test("a CCR provider body deadline after success headers does not retry or cool the target", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(CHAT, SLOW_PROVIDER_BODY);
+    const after = await scrapeMetrics(app.metricsUrl);
+    expect({
+      status: response.status,
+      upstreamModels: upstream.calls.map((call) => call.body.model),
+      cooldowns: metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: "headroom-slow-body-target" }),
+    }).toEqual({ status: 502, upstreamModels: [SLOW_PROVIDER_BODY], cooldowns: 0 });
+    expect((await response.json()).error.type).toBe("upstream_decode_error");
+    expect(headroom.calls.map((call) => call.path)).toEqual(["/v1/compress"]);
+    const [row] = await billedRows(response.headers.get("x-aisix-request-id"));
+    expect(row.get("error_class")).toBe("upstream_decode");
+    expect(row.get("provider_request_id")).toBe(SLOW_PROVIDER_BODY);
+    expect(row.get("response")).toContain(TRUNCATED_TEXT);
   });
 
   test.for([LIMITED_MEMBER, LIMITED_PROVIDER_KEY])("$s rejects redrive at the actual target quota", async (entry, ctx) => {
