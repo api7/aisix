@@ -531,6 +531,9 @@ pub struct ChatFormat {
     /// who asked, for a target that returns thoughts only on request.
     #[serde(skip)]
     pub thoughts_requested: bool,
+    /// The gateway decoded this request from another API protocol.
+    #[serde(skip)]
+    pub translated_from_other_api: bool,
 }
 
 /// Whether a `reasoning_effort` or `reasoning.effort` value, as the caller
@@ -555,6 +558,7 @@ impl ChatFormat {
             top_k: None,
             thinking_budget_tokens: None,
             thoughts_requested: false,
+            translated_from_other_api: false,
         }
     }
 
@@ -1949,6 +1953,7 @@ mod tests {
     #[test]
     fn chat_format_round_trips_through_json() {
         let f = ChatFormat {
+            translated_from_other_api: true,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -1967,6 +1972,8 @@ mod tests {
 
         let json = serde_json::to_string(&f).unwrap();
         let back: ChatFormat = serde_json::from_str(&json).unwrap();
+        assert!(!json.contains("translated_from_other_api"));
+        assert!(!back.translated_from_other_api);
         assert_eq!(back.model, "my-gpt4");
         assert_eq!(back.messages.len(), 2);
         assert_eq!(back.temperature, Some(0.2));

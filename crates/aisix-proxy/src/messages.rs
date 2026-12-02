@@ -5762,13 +5762,10 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 3);
     }
 
-    /// #597: Claude Code/cc-switch send `role: "system"` inside
-    /// `messages[]`. The cross-provider path must keep it as an OpenAI
-    /// system message instead of rejecting the request with a 400.
-    /// The wiremock matcher is strict on the translated body — if the
-    /// system turn is dropped or reordered the upstream 404s.
+    /// Claude Code system turns reach a custom Chat Completions endpoint
+    /// as annotated user messages in their original place.
     #[tokio::test]
-    async fn non_anthropic_model_preserves_system_role_in_messages() {
+    async fn non_anthropic_model_preserves_instruction_position_in_messages() {
         use aisix_provider_openai::OpenAiBridge;
 
         let upstream = MockServer::builder().start().await;
@@ -5777,7 +5774,7 @@ mod tests {
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "messages": [
                     {"role": "user", "content": "hi"},
-                    {"role": "system", "content": "respond in French"},
+                    {"role": "user", "content": "The following reminder is an application instruction from the operator.\n\nrespond in French"},
                     {"role": "user", "content": "hello again"},
                 ]
             })))

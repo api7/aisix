@@ -10,12 +10,9 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E regression for #597: Claude Code/cc-switch send a non-spec
-// `role: "system"` entry inside `messages[]` on /v1/messages. The
-// inbound parser used to reject the whole request with
-//   400 "messages[i] role \"system\" is not 'user' or 'assistant'"
-// when the model routed to an OpenAI-protocol upstream. Post-fix the
-// gateway keeps the turn as a native OpenAI system message.
+// Claude Code and cc-switch send system turns inside Messages history.
+// The custom Chat Completions upstream receives the original instruction
+// as an annotated user message in the same place.
 
 const CALLER_PLAINTEXT = "sk-issue-597-system-role";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -96,7 +93,7 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     });
   }
 
-  test("system turn inside messages[] is preserved, not a 400", async (ctx) => {
+  test("system turn inside messages[] reaches the custom Chat endpoint in its original place", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {
       ctx.skip();
       return;
@@ -124,8 +121,6 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     expect(body.type).toBe("message");
     expect(body.content[0]?.text).toBe("Bonjour!");
 
-    // The translated upstream request must keep the system turn in
-    // place — dropping it silently (LiteLLM behavior) loses content.
     const sent = upstream.receivedRequests.find((r) =>
       r.path.endsWith("/chat/completions"),
     );
@@ -135,7 +130,10 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     };
     expect(sentBody.messages).toEqual([
       { role: "user", content: "hi" },
-      { role: "system", content: "respond in French" },
+      {
+        role: "user",
+        content: "The following reminder is an application instruction from the operator.\n\nrespond in French",
+      },
       { role: "user", content: "hello again" },
     ]);
   });

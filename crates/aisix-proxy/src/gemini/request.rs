@@ -460,6 +460,7 @@ pub(crate) fn translate(
         req["tool_choice"] = choice;
     }
     let mut chat: ChatFormat = serde_json::from_value(req).map_err(|e| invalid(e.to_string()))?;
+    chat.translated_from_other_api = true;
     chat.thoughts_requested = field(thinking, "includeThoughts", "include_thoughts")
         .and_then(Value::as_bool)
         .unwrap_or(false);
