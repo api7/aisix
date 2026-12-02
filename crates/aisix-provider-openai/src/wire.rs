@@ -903,6 +903,8 @@ pub struct OpenAiEmbedRequest<'a> {
     pub encoding_format: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<&'a str>,
     /// The caller's other fields (`user`, …).
     #[serde(flatten)]
     pub extra: &'a serde_json::Map<String, serde_json::Value>,
@@ -983,6 +985,7 @@ pub fn embed_request_body<'a>(
         input,
         encoding_format: req.encoding_format.as_deref(),
         dimensions: req.dimensions,
+        input_type: None,
         extra: &req.extra,
     }
 }

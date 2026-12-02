@@ -310,6 +310,8 @@ fn timeout_cause_suffix(cause: &str) -> String {
 pub enum BridgeCapability {
     /// [`Bridge::embed`] — `/v1/embeddings`.
     Embeddings,
+    /// [`Bridge::rerank`] — `/v1/rerank`.
+    Rerank,
     /// [`Bridge::complete`] — `/v1/completions`.
     TextCompletions,
     /// [`Bridge::generate_image`] — `/v1/images/generations`.
@@ -324,6 +326,7 @@ impl BridgeCapability {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Embeddings => "embeddings",
+            Self::Rerank => "reranking",
             Self::TextCompletions => "text completions",
             Self::ImageGeneration => "image generation",
             Self::AnthropicMessages => "Anthropic messages",
@@ -1514,6 +1517,16 @@ pub trait Bridge: Send + Sync + 'static {
         Err(BridgeError::UnsupportedCapability(
             BridgeCapability::Embeddings,
         ))
+    }
+
+    /// Native rerank dispatch for platforms whose transport differs from
+    /// the gateway's Cohere-compatible HTTP route.
+    async fn rerank(
+        &self,
+        _body: &serde_json::Value,
+        _ctx: &BridgeContext,
+    ) -> Result<bytes::Bytes, BridgeError> {
+        Err(BridgeError::UnsupportedCapability(BridgeCapability::Rerank))
     }
 
     /// Legacy text completions passthrough (`/v1/completions`).

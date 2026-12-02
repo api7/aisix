@@ -31,6 +31,30 @@ pub fn api_root(base: &str) -> &str {
         .trim_end_matches('/')
 }
 
+/// Cohere v2 rerank fields that keep their shape on native transports.
+///
+/// <https://docs.cohere.com/v2/reference/rerank>
+pub fn native_rerank_body(body: &serde_json::Value) -> serde_json::Value {
+    const FIELDS: &[&str] = &[
+        "model",
+        "query",
+        "documents",
+        "top_n",
+        "max_tokens_per_doc",
+        "priority",
+        "relevant_spans",
+    ];
+    serde_json::Value::Object(
+        FIELDS
+            .iter()
+            .filter_map(|&field| {
+                body.get(field)
+                    .map(|value| (field.to_owned(), value.clone()))
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
