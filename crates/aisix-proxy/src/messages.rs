@@ -5762,8 +5762,8 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 3);
     }
 
-    /// Claude Code system turns reach a custom Chat Completions endpoint
-    /// as annotated user messages in their original place.
+    /// Claude Code system turns retain their role and position on a
+    /// custom Chat Completions endpoint by default.
     #[tokio::test]
     async fn non_anthropic_model_preserves_instruction_position_in_messages() {
         use aisix_provider_openai::OpenAiBridge;
@@ -5774,7 +5774,7 @@ mod tests {
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "messages": [
                     {"role": "user", "content": "hi"},
-                    {"role": "user", "content": "The following reminder is an application instruction from the operator.\n\nrespond in French"},
+                    {"role": "system", "content": "respond in French"},
                     {"role": "user", "content": "hello again"},
                 ]
             })))

@@ -41,6 +41,25 @@ pub enum Adapter {
     AzureOpenai,
 }
 
+/// Handling of instructions after the opening messages when translating to Chat Completions.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MidConversationSystem {
+    /// Keep system-level instructions at their position in the conversation.
+    #[default]
+    Preserve,
+    /// Send each mid-conversation instruction as an annotated user message.
+    AsUser,
+}
+
+impl MidConversationSystem {
+    fn schema_default() -> Option<Self> {
+        Some(Self::default())
+    }
+}
+
 impl Adapter {
     /// Every variant, for the exhaustive sweeps that cannot express
     /// themselves as a `match` — the `upstream_protocol` metric label's
@@ -326,6 +345,11 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_prompt_caching: Option<AutoPromptCaching>,
 
+    /// How to send mid-conversation system and developer instructions when translating to OpenAI-compatible Chat Completions. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` only for upstreams that require system instructions at the start of the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default = "MidConversationSystem::schema_default")]
+    pub mid_conversation_system: Option<MidConversationSystem>,
+
     /// Direct-model-only mapping from a client-requested reasoning effort to the value sent upstream. After resolving the final target the gateway looks the requested effort up once — the exact entry first, then the `*` entry — and never looks the result up again. A requested value that matches neither is sent unchanged.
     ///
     /// Three entries are reserved. The empty-string key matches a request that sets no effort at all, meaning the effort field is absent, `null`, or empty, and its value is added to the outbound request. The `*` key matches any other present value that has no entry of its own, and never matches a request that sets no effort. A `null` value removes the effort field from the outbound request so the provider's own default applies; mapping `*` to `null` therefore strips the effort from every request whose value has no entry of its own. The empty-string key may not be mapped to `null`, because a request that sets no effort has nothing to remove, and no entry may be mapped to an empty value.
@@ -412,8 +436,13 @@ impl Model {
     /// never resolved.
     pub fn strip_kind_inapplicable(&mut self) -> Vec<&'static str> {
         let mut stripped = Vec::new();
-        if self.is_embedding() && self.effort_mapping.take().is_some() {
-            stripped.push("effort_mapping");
+        if self.is_embedding() {
+            if self.effort_mapping.take().is_some() {
+                stripped.push("effort_mapping");
+            }
+            if self.mid_conversation_system.take().is_some() {
+                stripped.push("mid_conversation_system");
+            }
         }
         if !(self.is_routing() || self.is_ensemble() || self.is_semantic()) {
             return stripped;
@@ -426,6 +455,9 @@ impl Model {
         }
         if self.effort_mapping.take().is_some() {
             stripped.push("effort_mapping");
+        }
+        if self.mid_conversation_system.take().is_some() {
+            stripped.push("mid_conversation_system");
         }
         if self.pricing_key.take().is_some() {
             stripped.push("pricing_key");
@@ -539,8 +571,7 @@ pub fn model_one_of() -> Value {
 /// [`Model::strip_kind_inapplicable`]). Kind policy (project decision):
 /// generic call knobs (`timeout`/`stream_timeout`/`retries`) resolve
 /// member → group → deployment default wherever a group slot exists;
-/// model-specific knobs (`auto_prompt_caching`, `cost`, `pricing_key`) are
-/// direct-only.
+/// model-specific knobs are direct-only.
 pub fn model_one_of_strict() -> Value {
     model_one_of_variant(true)
 }
@@ -566,15 +597,16 @@ fn model_one_of_variant(strict: bool) -> Value {
                 "cost",
                 "pricing_key",
                 "effort_mapping",
+                "mid_conversation_system",
             ],
         );
-        // The direct-shaped branch also carries embedding models. They do
-        // not accept generation effort, so forbid the mapping only when the
-        // embedding marker is present; ordinary direct models keep it.
-        arr[1]["not"]["anyOf"]
+        // The direct-shaped branch also carries embedding models.
+        let embedding_exclusions = arr[1]["not"]["anyOf"]
             .as_array_mut()
-            .expect("direct not.anyOf array")
-            .push(json!({ "required": ["embedding", "effort_mapping"] }));
+            .expect("direct not.anyOf array");
+        for field in ["effort_mapping", "mid_conversation_system"] {
+            embedding_exclusions.push(json!({ "required": ["embedding", field] }));
+        }
         // ensemble: sub-calls resolve member-level knobs only; the
         // parent-level deadline is `ensemble.timeout_ms`.
         extend(
@@ -587,6 +619,7 @@ fn model_one_of_variant(strict: bool) -> Value {
                 "cost",
                 "pricing_key",
                 "effort_mapping",
+                "mid_conversation_system",
             ],
         );
         // semantic: top-level timeout/stream_timeout/retries ARE the group
@@ -599,6 +632,7 @@ fn model_one_of_variant(strict: bool) -> Value {
                 "cost",
                 "pricing_key",
                 "effort_mapping",
+                "mid_conversation_system",
             ],
         );
     }

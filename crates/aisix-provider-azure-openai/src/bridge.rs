@@ -34,13 +34,14 @@ use std::time::{Duration, Instant};
 use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames, apply_stream_done_marker_policy, extract_reasoning_field,
+    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
     StreamDoneOutcome,
 };
 use aisix_provider_openai::reasoning::{is_reasoning_model, ReasoningFamily};
 use aisix_provider_openai::wire::{
-    build_request, embed_request_body, embed_response_into, messages_from,
-    response_into_chat_response, stream_chunk_into_chat_chunks, DeveloperRoleMode,
+    build_request, embed_request_body, embed_response_into, messages_with_system_policy,
+    response_into_chat_response, stream_chunk_into_chat_chunks,
+    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
@@ -625,13 +626,13 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
 
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
 /// transforms before sending. Mirrors `OpenAiBridge::prepare_outbound_body`.
-fn prepare_outbound_body<T: serde::Serialize>(
+fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
     reasoning_model: bool,
-    request: Option<&RequestOverrides>,
+    request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
-) -> Result<Value, BridgeError> {
+) -> Result<(Value, Option<&'a str>), BridgeError> {
     let mut body = serde_json::to_value(typed)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
     // Azure serves the OpenAI wire, so it owes the same strict-mode
@@ -642,8 +643,9 @@ fn prepare_outbound_body<T: serde::Serialize>(
     if reasoning_model {
         aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
     }
+    let mut messages_field = Some("messages");
     if let Some(r) = request {
-        apply_param_renames(&mut body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(&mut body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(&mut body, constraints);
         }
@@ -659,7 +661,7 @@ fn prepare_outbound_body<T: serde::Serialize>(
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(&mut body);
     }
-    Ok(body)
+    Ok((body, messages_field))
 }
 
 /// Build the base outbound `HeaderMap` for Azure. The auth header
@@ -761,10 +763,11 @@ impl Bridge for AzureOpenAiBridge {
         // body's `model` field is ignored by Azure (or echoed back).
         // We still set it to the deployment name for log-trace clarity
         // and to mirror the upstream OpenAI SDK convention.
-        let body = {
-            let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
+        let (body, has_mid_instruction) = {
+            let messages =
+                messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, false);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
@@ -772,8 +775,12 @@ impl Bridge for AzureOpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?
+            let body = aisix_gateway::json_body(&outbound)
+                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+            (
+                body,
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -794,7 +801,12 @@ impl Bridge for AzureOpenAiBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
 
             // Azure injects `prompt_filter_results` /
@@ -828,7 +840,7 @@ impl Bridge for AzureOpenAiBridge {
         let key = &ctx.provider_key;
         let (url, body, encoding) = if key.uses_azure_cohere() {
             let (request, encoding) = crate::cohere::embed_body(req, deployment)?;
-            let mut body = prepare_outbound_body(
+            let (mut body, _) = prepare_outbound_body(
                 &request,
                 false,
                 false,
@@ -853,7 +865,8 @@ impl Bridge for AzureOpenAiBridge {
                     false,
                     key.request.as_ref(),
                     key.response.as_ref(),
-                )?,
+                )?
+                .0,
                 None,
             )
         };
@@ -918,7 +931,7 @@ impl Bridge for AzureOpenAiBridge {
                 obj.remove("model");
             }
         }
-        let outbound = prepare_outbound_body(
+        let (outbound, _) = prepare_outbound_body(
             &outbound,
             false,
             false,
@@ -963,10 +976,11 @@ impl Bridge for AzureOpenAiBridge {
 
         // See chat() — resolve auth before the request future.
         let auth = self.resolve_auth(ctx).await?;
-        let body = {
-            let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
+        let (body, has_mid_instruction) = {
+            let messages =
+                messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, true);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
@@ -974,8 +988,12 @@ impl Bridge for AzureOpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?
+            let body = aisix_gateway::json_body(&outbound)
+                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+            (
+                body,
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -995,12 +1013,15 @@ impl Bridge for AzureOpenAiBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         // Snapshot the response-side override knobs onto the stream
@@ -1152,6 +1173,7 @@ fn parse_stream_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_provider_openai::wire::messages_from;
 
     /// Azure serves the OpenAI wire, so an Anthropic-shaped
     /// `/v1/messages` request translated onto an Azure deployment must
@@ -1194,7 +1216,7 @@ mod tests {
         req.extra = extra;
         let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
         let typed = build_request(&req, "ci-chat", &messages, false);
-        let body = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
+        let (body, _) = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
 
         assert_eq!(
             body["response_format"],

@@ -84,11 +84,11 @@ use aisix_provider_anthropic::wire::{
 // chat-completions shim, so reuse the OpenAI request serializer +
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
-    build_request as build_openai_request,
-    messages_with_instruction_fallback as openai_messages_with_instruction_fallback,
+    build_request as build_openai_request, messages_with_system_policy,
     response_into_chat_response as openai_response_into_chat_response,
-    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks, OpenAiResponse,
-    OpenAiStreamChunk, ToolCallIndexer,
+    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks,
+    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
+    OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 // Per-`ProviderKey` request/response override pipeline (#302 §5 / #339).
@@ -101,7 +101,7 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, ServiceTier, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames,
+    apply_param_renames_tracking,
 };
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
@@ -1447,18 +1447,7 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let body = {
-            let messages = openai_messages_with_instruction_fallback(&req);
-            let typed = build_openai_request(&req, upstream_id, &messages, false);
-            let mut body = serde_json::to_value(&typed).map_err(|e| {
-                BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
-            })?;
-            // Apply the per-ProviderKey override pipeline (#339). The shim
-            // speaks the OpenAI wire, so renames / clamps / default fields all
-            // apply directly; the model id is kept in the body.
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1479,7 +1468,12 @@ impl VertexBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
             let parsed: OpenAiResponse =
@@ -1516,17 +1510,7 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let body = {
-            let messages = openai_messages_with_instruction_fallback(&req);
-            let typed = build_openai_request(&req, upstream_id, &messages, true);
-            let mut body = serde_json::to_value(&typed).map_err(|e| {
-                BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
-            })?;
-            // Apply the per-ProviderKey override pipeline (#339); `stream: true`
-            // stays in the body.
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1549,12 +1533,15 @@ impl VertexBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
@@ -1680,16 +1667,7 @@ impl VertexBridge {
         // OpenAI chat-completions body — same serializer the OpenAI-shim
         // (Llama/MaaS) rail uses. The model is KEPT in the body (Mistral /
         // AI21 on Vertex expect it in both the URL and the body).
-        let body = {
-            let messages = openai_messages_with_instruction_fallback(&req);
-            let typed = build_openai_request(&req, upstream_id, &messages, false);
-            let mut body = serde_json::to_value(&typed)
-                .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
-            // Apply the per-ProviderKey override pipeline (#339). The model id
-            // is kept in the body (Mistral / AI21 expect it in both URL + body).
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1710,7 +1688,12 @@ impl VertexBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
             let parsed: OpenAiResponse =
@@ -1764,16 +1747,7 @@ impl VertexBridge {
             },
         )?;
 
-        let body = {
-            let messages = openai_messages_with_instruction_fallback(&req);
-            let typed = build_openai_request(&req, upstream_id, &messages, true);
-            let mut body = serde_json::to_value(&typed)
-                .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
-            // Apply the per-ProviderKey override pipeline (#339); `stream: true`
-            // stays in the body (model id rides in both URL + body).
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1796,12 +1770,15 @@ impl VertexBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
@@ -2293,6 +2270,24 @@ fn with_shared_request_type(headers: &mut HeaderMap, tier: Option<&'static str>)
     }
 }
 
+fn openai_chat_body(
+    req: &ChatFormat,
+    ctx: &BridgeContext,
+    upstream_id: &str,
+    stream: bool,
+) -> Result<(bytes::Bytes, bool), BridgeError> {
+    let messages =
+        messages_with_system_policy(req, DeveloperRoleMode::MapToSystem, true, &ctx.model);
+    let typed = build_openai_request(req, upstream_id, &messages, stream);
+    let mut body = serde_json::to_value(&typed)
+        .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
+    let messages_field = apply_body_overrides(&mut body, ctx);
+    Ok((
+        outbound_bytes(&body)?,
+        translated_chat_has_mid_instruction(req, &body, messages_field),
+    ))
+}
+
 /// The wire bytes of an outbound body. Called where the `Value` is a
 /// temporary, so it is gone before the upstream is awaited — see
 /// [`aisix_gateway::json_body`].
@@ -2312,9 +2307,13 @@ fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError>
 /// shaping (e.g. the Anthropic `model`/`stream` strip), so the rail-invariant
 /// shaping always has the final say and the override block can never
 /// reintroduce a URL-borne `model` into a `:rawPredict` body.
-fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+fn apply_body_overrides<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+) -> Option<&'a str> {
+    let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
-        apply_param_renames(body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
@@ -2328,6 +2327,7 @@ fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
     {
         apply_content_list_to_string(body);
     }
+    messages_field
 }
 
 // ─── Gemini wire shapes ────────────────────────────────────────────────

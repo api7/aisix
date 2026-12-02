@@ -2252,6 +2252,10 @@ fn add_variant_titles(doc: &mut Value) {
             &["MCP 2026-07-28"],
         ),
         (
+            "/components/schemas/MidConversationSystem/oneOf",
+            &["Preserve", "Send as user"],
+        ),
+        (
             // Model's top-level direct/routing/ensemble/semantic
             // mutual-exclusion `oneOf` (injected by
             // `aisix_core::models::schema::model_root_schema`). Order must

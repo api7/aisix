@@ -74,8 +74,8 @@ pub use mcp_server::{
     McpTokenExchangeProfile, McpTransport,
 };
 pub use model::{
-    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort, Model,
-    DEFAULT_COOLDOWN_TRIGGER_STATUSES,
+    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
+    MidConversationSystem, Model, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use model_ref::resolve_model_ref;
 pub use observability_exporter::{
