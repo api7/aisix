@@ -374,6 +374,7 @@ describe("system and developer instruction placement across protocols", () => {
       display_name: "dev-renamed-history-pk",
       api_key: "sk-compat-mock",
       api_base: compat.baseUrl,
+      apis: {},
       request: { param_renames: { messages: "history" } },
     });
     await seed.createModel({
