@@ -23,6 +23,7 @@
 //! "the gateway does not abort on a single bad entry; it serves the
 //! rest."
 
+use aisix_core::models::guardrail::HeadroomConfig;
 use aisix_core::models::{
     validate_a2a_agent_lenient, validate_apikey_lenient, validate_cache_policy_lenient,
     validate_claim_mapping_lenient, validate_guardrail_attachment_lenient,
@@ -30,9 +31,9 @@ use aisix_core::models::{
     validate_mcp_server_lenient, validate_model_lenient, validate_observability_exporter_lenient,
     validate_oidc_provider_lenient, validate_passthrough_route_lenient,
     validate_provider_key_lenient, validate_rate_limit_policy_lenient, A2aAgent, ApiKey,
-    CachePolicy, ClaimMapping, Guardrail, GuardrailAttachment, McpAuthSettings, McpPolicy,
-    McpServer, Model, ObservabilityExporter, OidcProvider, PassthroughRoute, ProviderKey,
-    RateLimitPolicy, SchemaError,
+    CachePolicy, ClaimMapping, Guardrail, GuardrailAttachment, GuardrailHookPoint, GuardrailKind,
+    McpAuthSettings, McpPolicy, McpServer, Model, ObservabilityExporter, OidcProvider,
+    PassthroughRoute, ProviderKey, RateLimitPolicy, SchemaError,
 };
 use aisix_core::models::{
     validate_budget_lenient, validate_budget_policy_lenient, validate_pricing_lenient,
@@ -42,6 +43,7 @@ use aisix_core::models::{
 use aisix_core::resource::ResourceEntry;
 use aisix_core::AisixSnapshot;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -341,7 +343,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 }
             }
             "guardrails" => {
-                if let Some(entry) = validate_and_parse::<Guardrail>(
+                if let Some(mut entry) = validate_and_parse::<Guardrail>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -349,6 +351,19 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     validate_guardrail_lenient,
                     &mut stats,
                 ) {
+                    // Older gateways can load the disabled PII row without enforcing it.
+                    if !entry.value.enabled
+                        && entry.value.hook_point == GuardrailHookPoint::Input
+                        && matches!(entry.value.config, GuardrailKind::Pii(_))
+                    {
+                        if let Some(config) = value
+                            .get("headroom")
+                            .and_then(|config| HeadroomConfig::deserialize(config).ok())
+                        {
+                            entry.value.config = GuardrailKind::Headroom(config);
+                            entry.value.enabled = true;
+                        }
+                    }
                     snapshot.guardrails.insert(entry);
                 }
             }

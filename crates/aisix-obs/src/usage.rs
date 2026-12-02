@@ -51,6 +51,7 @@ pub enum InternalCallPurpose {
     SemanticRouteDecision,
     SemanticCacheEmbedding,
     GuardrailEmbedding,
+    HeadroomRedrive,
 }
 
 impl InternalCallPurpose {
@@ -60,6 +61,7 @@ impl InternalCallPurpose {
             Self::SemanticRouteDecision => "semantic_route_decision",
             Self::SemanticCacheEmbedding => "semantic_cache_embedding",
             Self::GuardrailEmbedding => "guardrail_embedding",
+            Self::HeadroomRedrive => "headroom_redrive",
         }
     }
 }

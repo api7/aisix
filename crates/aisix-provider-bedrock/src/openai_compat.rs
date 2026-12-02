@@ -403,6 +403,12 @@ async fn send(
         )
     };
     drop(req);
+    let body = aisix_gateway::headroom::marker_free_body(
+        aisix_gateway::headroom::Wire::Chat,
+        model_id,
+        body,
+    )
+    .await?;
     let url = aisix_gateway::url_cache::cached_endpoint_url::<BridgeError>(
         &ctx.provider_key_id,
         "bedrock/chat_completions",

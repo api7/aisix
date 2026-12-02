@@ -1260,7 +1260,9 @@ async fn estimate_missing_chat_usage(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        crate::headroom::final_prompt(|| {
+            crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+        }),
     );
     crate::token_estimate::fill_missing_recorded(
         est,
@@ -1650,6 +1652,11 @@ async fn dispatch(
         team_id: auth.key().team_id.as_deref(),
     };
     let resolved = state.resolve_output_guardrails(&guardrail_ctx);
+    // Attachments bind the addressed entry, including routing and semantic
+    // models. Ensemble and the Gemini inbound endpoint keep their own paths.
+    let headroom = (client.endpoint == "/v1/chat/completions")
+        .then(|| crate::headroom::policy(&resolved, client))
+        .flatten();
     // Capture the applied `{kind, hook}` set before the concrete chain is
     // erased to `Arc<dyn Guardrail>` (the trait has no `applied()`). Fill the
     // caller's out-param so the failure path can surface it too, and keep a
@@ -2084,7 +2091,22 @@ async fn dispatch(
                     // request is a whole-request copy, which the bridge drops
                     // once it has built the wire body rather than keeping it
                     // for the upstream wait.
-                    match target.chat_stream(req,&ctx).await {
+                    match crate::headroom::scope(
+                        crate::headroom::Attempt {
+                            state,
+                            snapshot,
+                            client,
+                            auth,
+                            target_gate: &target_gate,
+                            model,
+                            model_id: &attempt.id,
+                            provider_key_id: &pk_entry.id,
+                            reservations: [Some(&reservation), member_reservation.as_ref()],
+                            streaming: true,
+                        }
+                        .bind(headroom.as_ref()),
+                        target.chat_stream(req, &ctx),
+                    ).await {
                         Err(e) => Err(e),
                         Ok(up) => {
                             let up = crate::stream_timeout::with_read_timeout(up, stream_budget);
@@ -2367,7 +2389,9 @@ async fn dispatch(
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+            }),
         );
         let sse_stream = build_sse_stream(
             wire,
@@ -2701,11 +2725,11 @@ async fn dispatch(
                 CacheScope::ApiKey => Some(auth.entry.id.as_str()),
                 CacheScope::Env => None,
             };
-            Some(CacheKey::from_request(req).with_scope(
-                &entry.id,
-                entry.value.purge_generation,
-                scope_api_key,
-            ))
+            Some(
+                CacheKey::from_request(req)
+                    .with_scope(&entry.id, entry.value.purge_generation, scope_api_key)
+                    .with_context_compression(headroom.as_ref().map(|p| p.cache_key.as_str())),
+            )
         }
         _ => None,
     };
@@ -3283,7 +3307,23 @@ async fn dispatch(
             // Mapped per attempt and handed over by value: a rewritten request
             // is a whole-request copy, which the bridge drops once it has
             // built the wire body rather than keeping it for the upstream wait.
-            let result = target.chat(req, &ctx).await;
+            let result = crate::headroom::scope(
+                crate::headroom::Attempt {
+                    state,
+                    snapshot,
+                    client,
+                    auth,
+                    target_gate: &target_gate,
+                    model,
+                    model_id: &attempt.id,
+                    provider_key_id: &pk_entry.id,
+                    reservations: [Some(&reservation), member_reservation.as_ref()],
+                    streaming: false,
+                }
+                .bind(headroom.as_ref()),
+                target.chat(req, &ctx),
+            )
+            .await;
             let attempt_latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
             match result {
                 Ok(resp) => {
@@ -3578,6 +3618,22 @@ async fn dispatch(
         crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut upstream),
     );
 
+    let prior_usage = headroom
+        .as_ref()
+        .and_then(|_| crate::attribution::headroom_usage());
+    if let Some(prior) = &prior_usage {
+        if usage_estimated {
+            apply_estimated_usage(
+                &mut upstream.usage,
+                prompt_tokens_u32,
+                completion_tokens_u32,
+            );
+        }
+        // Both cache layers replay the same usage the caller saw. Billing and
+        // quota have already consumed each provider round independently.
+        upstream.usage = crate::headroom::combine_client_usage(&upstream.usage, prior);
+    }
+
     // Cache write is gated on the same policy as the lookup at the
     // top of dispatch — without a matching enabled cache_policy in
     // snapshot, we skip both read AND write so the cache backend
@@ -3593,7 +3649,7 @@ async fn dispatch(
         policy_cache.as_ref(),
         cache_key.as_ref(),
         // `Cache-Control: no-store` suppresses both layers' writes.
-        cc.no_store,
+        cc.no_store || crate::attribution::headroom_compression_failed(),
         // Generated images run to megabytes each.
         upstream.messages().any(|m| m.extra.contains_key("images")),
     ) {
@@ -3663,7 +3719,7 @@ async fn dispatch(
     // got. Deliberately here and not at the estimate above — the cache
     // entry and the quota total in between must see what the upstream
     // itself reported.
-    if usage_estimated {
+    if usage_estimated && prior_usage.is_none() {
         apply_estimated_usage(
             &mut upstream.usage,
             prompt_tokens_u32,

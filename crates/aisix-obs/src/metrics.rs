@@ -1768,6 +1768,16 @@ impl Metrics {
         );
     }
 
+    pub fn record_headroom_tokens(&self, before: u64, after: u64, saved: u64) {
+        for (name, count) in [
+            ("aisix_headroom_tokens_before_total", before),
+            ("aisix_headroom_tokens_after_total", after),
+            ("aisix_headroom_tokens_saved_total", saved),
+        ] {
+            self.cached_counter(name, count, |_| {}, || metrics::counter!(name));
+        }
+    }
+
     /// Bump `aisix_guardrail_bypasses_total` for one bypass under
     /// `reason`. Reached from both producers: a bypassed member execution
     /// (below) and the proxy's pre-execution bypass (the

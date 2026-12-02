@@ -112,6 +112,8 @@ pub enum PromptInput {
     ResponsesWire(bytes::Bytes),
     /// Outbound `/v1/messages` bytes with the same deferred parsing.
     AnthropicWire(bytes::Bytes),
+    /// Outbound Chat Completions bytes with the same deferred parsing.
+    ChatWire(bytes::Bytes),
 }
 
 /// Prompt shape + the model name that selects the tokenizer encoding.
@@ -156,6 +158,9 @@ impl Estimator {
             PromptInput::AnthropicWire(wire) => {
                 count_anthropic_prompt(bpe, &crate::util::outbound_value(wire))
             }
+            PromptInput::ChatWire(wire) => serde_json::from_slice(wire)
+                .map(|req| count_chat_prompt(bpe, &req))
+                .unwrap_or(0),
         }
     }
 
@@ -175,7 +180,9 @@ impl Estimator {
             PromptInput::Anthropic(body) | PromptInput::Responses(body) => {
                 serialized_bytes_bound(body)
             }
-            PromptInput::ResponsesWire(wire) | PromptInput::AnthropicWire(wire) => wire.len(),
+            PromptInput::ResponsesWire(wire)
+            | PromptInput::AnthropicWire(wire)
+            | PromptInput::ChatWire(wire) => wire.len(),
         }
     }
 }
@@ -436,7 +443,7 @@ impl RateCommit {
     /// Charge `usage`'s token cost to every layer, as the handler's own
     /// `commit_tokens` would; the dropped reservations release their
     /// concurrency slots themselves.
-    fn commit(&self, usage: &CancelledUsage) {
+    pub(crate) fn commit(&self, usage: &CancelledUsage) {
         let charge =
             aisix_ratelimit::TokenCharge::new((self.tokens)(&usage.usage), usage.usage_estimated);
         for key in &self.keys {

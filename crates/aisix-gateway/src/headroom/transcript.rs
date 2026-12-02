@@ -1,0 +1,574 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use bytes::Bytes;
+use serde_json::{json, Value};
+
+use super::{responses_view, Failure, Wire, RETRIEVE};
+
+pub(super) struct Transcript {
+    original: Value,
+    wire: Wire,
+    key: &'static str,
+    slots: Vec<String>,
+    frozen: usize,
+}
+
+impl Transcript {
+    pub(super) fn new(wire: Wire, original: Value) -> Option<Self> {
+        if original.get("background").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let key = history_key(wire);
+        let rows = original.get(key)?.as_array()?;
+        let frozen = if matches!(wire, Wire::Messages | Wire::Converse) {
+            if original
+                .get("cache_control")
+                .is_some_and(|value| !value.is_null())
+            {
+                rows.len()
+            } else {
+                rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
+            }
+        } else {
+            0
+        };
+        let latest_user = rows.iter().rposition(is_user);
+        let latest_assistant = rows.iter().rposition(is_assistant);
+        let mut pinned = HashSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            for (id, name) in calls(row) {
+                if i < frozen || Some(i) == latest_assistant || name == RETRIEVE {
+                    pinned.insert(id);
+                }
+            }
+        }
+        // The Responses API represents parallel function calls as adjacent items.
+        if wire == Wire::Responses {
+            if let Some(latest) = latest_assistant.filter(|i| !calls(&rows[*i]).is_empty()) {
+                for row in rows[..latest]
+                    .iter()
+                    .rev()
+                    .take_while(|row| !calls(row).is_empty())
+                {
+                    pinned.extend(calls(row).into_iter().map(|(id, _)| id));
+                }
+            }
+        }
+        let mut slots = Vec::new();
+        for (i, row) in rows.iter().enumerate().skip(frozen) {
+            if Some(i) == latest_user
+                || is_assistant(row)
+                || matches!(row["role"].as_str(), Some("system" | "developer"))
+                || result_id(row).is_some_and(|id| pinned.contains(id))
+            {
+                continue;
+            }
+            let path = format!("/{key}/{i}");
+            if wire == Wire::Responses && row["type"].as_str().is_some_and(is_responses_tool_result)
+            {
+                text_slots(&row["output"], &format!("{path}/output"), &mut slots);
+            } else if wire == Wire::Gemini {
+                native_slots(row, &path, "parts", "functionResponse", &mut slots, &pinned);
+            } else if wire == Wire::Converse {
+                native_slots(row, &path, "content", "toolResult", &mut slots, &pinned);
+            } else if matches!(row["role"].as_str(), Some("user" | "tool" | "function")) {
+                text_slots(&row["content"], &format!("{path}/content"), &mut slots);
+                if wire == Wire::Messages {
+                    if let Some(parts) = row["content"].as_array() {
+                        for (j, part) in parts.iter().enumerate() {
+                            if part["type"] == "tool_result"
+                                && !result_id(part).is_some_and(|id| pinned.contains(id))
+                            {
+                                text_slots(
+                                    &part["content"],
+                                    &format!("{path}/content/{j}/content"),
+                                    &mut slots,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (!slots.is_empty()).then_some(Self {
+            original,
+            wire,
+            key,
+            slots,
+            frozen,
+        })
+    }
+
+    pub(super) fn allows_retrieval(&self) -> bool {
+        let o = &self.original;
+        let tools = o["tools"].as_array();
+        // A forced tool choice can make the retrieval tool unreachable. A
+        // stateful Responses turn must also keep its continuation envelope.
+        // Responses cannot safely resume a mixed application and retrieval call.
+        let tool_choice = &o["tool_choice"];
+        let function_call = &o["function_call"];
+        (tool_choice.is_null() || tool_choice == "auto" || tool_choice["type"] == "auto")
+            && (function_call.is_null() || function_call == "auto")
+            && o["n"].as_u64().is_none_or(|n| n <= 1)
+            && o["stream"] != true
+            && o["previous_response_id"].is_null()
+            && o["conversation"].is_null()
+            && (self.wire != Wire::Responses
+                || tools.is_none_or(Vec::is_empty)
+                || o["parallel_tool_calls"] == false)
+            && !tools
+                .into_iter()
+                .flatten()
+                .any(|tool| tool_name(tool) == Some(RETRIEVE))
+    }
+
+    pub(super) fn payload(&self, model: &str, relay_wire: Wire, redrive: bool) -> Value {
+        let original = &self.original;
+        let mut payload = json!({
+            "model": model,
+            "config": {"frozen_message_count": self.frozen},
+            "gateway": {"can_redrive": redrive, "can_relay_response": false, "session_affinity": true},
+        });
+        if relay_wire != self.wire {
+            payload["messages"] = responses_view::input_as_messages(&original[self.key]);
+        } else {
+            payload[self.key] = original[self.key].clone();
+        }
+        // Anthropic's body can be ambiguous when all messages are strings.
+        // Keep the protocol discriminator without sending the system prompt.
+        if self.wire == Wire::Messages {
+            payload["system"] = json!("");
+        }
+        if let Some(stream) = original.get("stream") {
+            payload["stream"] = stream.clone();
+        }
+        if redrive {
+            payload["config"]["mode"] = json!("ccr");
+        }
+        payload
+    }
+
+    pub(super) fn compressed(
+        self,
+        payload: &Value,
+        answer: &Value,
+        relay_wire: Wire,
+        retrieval: bool,
+    ) -> Result<Bytes, Failure> {
+        let key = history_key(relay_wire);
+        let from = answer[key].as_array().ok_or(Failure::InvalidAnswer)?;
+        let originals = payload[key]
+            .as_array()
+            .expect("initialized with a transcript");
+        if from.len() != originals.len()
+            || originals
+                .iter()
+                .zip(from)
+                .any(|(before, after)| !same_identity(before, after))
+        {
+            return Err(Failure::InvalidAnswer);
+        }
+        let mut output = self.original;
+        let projected = relay_wire != self.wire;
+        for path in &self.slots {
+            let before = output
+                .pointer(path)
+                .and_then(Value::as_str)
+                .ok_or(Failure::InvalidAnswer)?;
+            let answer_path = if projected {
+                Cow::Owned(responses_view::compressed_slot(path))
+            } else {
+                Cow::Borrowed(path.as_str())
+            };
+            let after = answer
+                .pointer(&answer_path)
+                .and_then(Value::as_str)
+                .ok_or(Failure::InvalidAnswer)?;
+            if !retrieval && after != before && after.contains("<<ccr:") {
+                return Err(Failure::InvalidAnswer);
+            }
+            // Wire metadata, including call ids and signatures, always
+            // comes from the original request. Only these text slots move.
+            if after != before && !after.is_empty() {
+                *output.pointer_mut(path).ok_or(Failure::InvalidAnswer)? = json!(after);
+            }
+        }
+        if retrieval {
+            let tools = output
+                .as_object_mut()
+                .ok_or(Failure::InvalidAnswer)?
+                .entry("tools")
+                .or_insert_with(|| json!([]));
+            if tools.is_null() {
+                *tools = json!([]);
+            }
+            let tools = tools.as_array_mut().ok_or(Failure::InvalidAnswer)?;
+            let mut retrieve = answer["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| tool_name(tool) == Some(RETRIEVE));
+            let tool = retrieve
+                .next()
+                .filter(|tool| valid_tool(relay_wire, tool))
+                .ok_or(Failure::InvalidAnswer)?;
+            if retrieve.next().is_some() {
+                return Err(Failure::InvalidAnswer);
+            }
+            tools.push(if projected {
+                responses_view::flatten_tool(tool)?
+            } else {
+                tool.clone()
+            });
+        }
+        encode(&output)
+    }
+}
+
+pub(super) fn redrive(
+    wire: Wire,
+    previous_request: &[u8],
+    upstream: &Value,
+    proposed: &Value,
+) -> Result<Bytes, Failure> {
+    let key = history_key(wire);
+    let mut output: Value =
+        serde_json::from_slice(previous_request).map_err(|_| Failure::InvalidAnswer)?;
+    let history = output[key].as_array_mut().ok_or(Failure::InvalidAnswer)?;
+    let offered = proposed[key].as_array().ok_or(Failure::InvalidAnswer)?;
+    let suffix = validate_continuation(wire, history, offered, upstream)?;
+    history.extend_from_slice(suffix);
+    encode(&output)
+}
+
+pub(super) fn validate_continuation<'a>(
+    wire: Wire,
+    history: &[Value],
+    offered: &'a [Value],
+    upstream: &Value,
+) -> Result<&'a [Value], Failure> {
+    let upstream_calls = match wire {
+        Wire::Chat => upstream["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|row| calls(&row["message"]))
+            .collect(),
+        Wire::Messages => calls(upstream),
+        _ => return Err(Failure::InvalidAnswer),
+    };
+    if offered.len() <= history.len()
+        || history
+            .iter()
+            .zip(offered)
+            .any(|(before, after)| !same_identity(before, after))
+    {
+        return Err(Failure::InvalidAnswer);
+    }
+    let suffix = &offered[history.len()..];
+    let mut missing_results = HashSet::new();
+    for (id, name) in upstream_calls {
+        if name == RETRIEVE && !missing_results.insert(id) {
+            return Err(Failure::InvalidAnswer);
+        }
+    }
+    let mut missing_calls = missing_results.clone();
+    if missing_calls.is_empty()
+        || suffix.iter().any(|row| !is_continuation(wire, row))
+        || !suffix
+            .iter()
+            .flat_map(calls)
+            .all(|(id, name)| name == RETRIEVE && missing_calls.remove(id))
+        || !missing_calls.is_empty()
+        || !suffix
+            .iter()
+            .flat_map(|row| continuation_result_ids(wire, row))
+            .all(|id| id.is_some_and(|id| missing_results.remove(id)))
+        || !missing_results.is_empty()
+    {
+        return Err(Failure::InvalidAnswer);
+    }
+    Ok(suffix)
+}
+
+fn is_continuation(wire: Wire, row: &Value) -> bool {
+    match wire {
+        Wire::Chat => matches!(row["role"].as_str(), Some("assistant" | "tool")),
+        Wire::Messages => {
+            row["role"] == "assistant"
+                || (row["role"] == "user"
+                    && row["content"].as_array().is_some_and(|parts| {
+                        !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result")
+                    }))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn encode(value: &Value) -> Result<Bytes, Failure> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|_| Failure::InvalidAnswer)
+}
+
+fn history_key(wire: Wire) -> &'static str {
+    match wire {
+        Wire::Responses => "input",
+        Wire::Gemini => "contents",
+        _ => "messages",
+    }
+}
+
+fn same_identity(before: &Value, after: &Value) -> bool {
+    before.is_object()
+        && after.is_object()
+        && ["role", "type", "id", "call_id", "tool_call_id", "name"]
+            .iter()
+            .all(|key| before.get(key) == after.get(key))
+}
+
+fn has_breakpoint(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            object.get("cache_control").is_some_and(|v| !v.is_null())
+                || object.contains_key("cachePoint")
+                || object.get("content").is_some_and(has_breakpoint)
+        }
+        Value::Array(items) => items.iter().any(has_breakpoint),
+        _ => false,
+    }
+}
+
+fn is_user(row: &Value) -> bool {
+    row["role"] == "user"
+        && (row["content"].as_str().is_some()
+            || row["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["type"] != "tool_result" && part.get("toolResult").is_none())
+            })
+            || row["parts"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part.get("functionResponse").is_none())
+            }))
+}
+
+fn is_assistant(row: &Value) -> bool {
+    matches!(row["role"].as_str(), Some("assistant" | "model"))
+        || (row["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_call")))
+}
+
+fn calls(row: &Value) -> Vec<(&str, &str)> {
+    let mut calls = Vec::new();
+    let id = |tool| row[tool].as_str();
+    if row["type"]
+        .as_str()
+        .is_some_and(|kind| kind.ends_with("_call"))
+    {
+        if let Some(pair) = id("call_id").zip(id("name")) {
+            calls.push(pair);
+        }
+    }
+    if let Some(name) = row.pointer("/function_call/name").and_then(Value::as_str) {
+        calls.push((name, name));
+    }
+    if let Some(tools) = row["tool_calls"].as_array() {
+        calls.extend(tools.iter().filter_map(|tool| {
+            tool["id"]
+                .as_str()
+                .zip(tool.pointer("/function/name").and_then(Value::as_str))
+        }));
+    }
+    if let Some(content) = row["content"].as_array() {
+        calls.extend(content.iter().filter_map(|tool| {
+            if tool["type"] == "tool_use" {
+                tool["id"].as_str().zip(tool["name"].as_str())
+            } else {
+                tool.pointer("/toolUse/toolUseId")
+                    .and_then(Value::as_str)
+                    .zip(tool.pointer("/toolUse/name").and_then(Value::as_str))
+            }
+        }));
+    }
+    if let Some(parts) = row["parts"].as_array() {
+        calls.extend(parts.iter().filter_map(|tool| {
+            let call = tool.get("functionCall")?;
+            let name = call["name"].as_str()?;
+            Some((call["id"].as_str().unwrap_or(name), name))
+        }));
+    }
+    calls
+}
+
+fn result_id(row: &Value) -> Option<&str> {
+    if row["role"] == "function" {
+        return row["name"].as_str();
+    }
+    ["tool_call_id", "tool_use_id", "call_id"]
+        .into_iter()
+        .find_map(|field| row[field].as_str())
+}
+
+fn continuation_result_ids(wire: Wire, row: &Value) -> impl Iterator<Item = Option<&str>> {
+    (wire == Wire::Chat && row["role"] == "tool")
+        .then(|| row["tool_call_id"].as_str())
+        .into_iter()
+        .chain(
+            (wire == Wire::Messages && row["role"] == "user")
+                .then(|| row["content"].as_array())
+                .flatten()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_result")
+                .map(|part| part["tool_use_id"].as_str()),
+        )
+}
+
+pub(super) fn is_responses_tool_result(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_call_output"
+            | "custom_tool_call_output"
+            | "local_shell_call_output"
+            | "apply_patch_call_output"
+    )
+}
+
+fn native_slots(
+    row: &Value,
+    path: &str,
+    key: &str,
+    result_key: &str,
+    slots: &mut Vec<String>,
+    pinned: &HashSet<&str>,
+) {
+    if let Some(parts) = row[key].as_array() {
+        for (j, part) in parts.iter().enumerate() {
+            let path = format!("{path}/{key}/{j}");
+            if part["text"].is_string() {
+                slots.push(format!("{path}/text"));
+            } else if let Some(result) = part.get(result_key) {
+                if ["toolUseId", "id", "name"]
+                    .into_iter()
+                    .find_map(|key| result[key].as_str())
+                    .is_some_and(|id| pinned.contains(id))
+                {
+                    continue;
+                }
+                if result_key == "toolResult" {
+                    text_slots(
+                        &result["content"],
+                        &format!("{path}/toolResult/content"),
+                        slots,
+                    );
+                } else if let Some(response) = result["response"].as_object() {
+                    for (field, value) in response {
+                        if value.is_string() {
+                            let field = field.replace('~', "~0").replace('/', "~1");
+                            slots.push(format!("{path}/functionResponse/response/{field}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn text_slots(content: &Value, path: &str, slots: &mut Vec<String>) {
+    if content.is_string() {
+        slots.push(path.to_owned());
+    } else if let Some(parts) = content.as_array() {
+        for (i, part) in parts.iter().enumerate() {
+            if part["text"].is_string()
+                && (part.get("type").is_none()
+                    || matches!(
+                        part["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    ))
+            {
+                slots.push(format!("{path}/{i}/text"));
+            }
+        }
+    }
+}
+
+fn tool_name(tool: &Value) -> Option<&str> {
+    tool["name"]
+        .as_str()
+        .or_else(|| tool.pointer("/function/name")?.as_str())
+}
+
+pub(super) fn remove_retrieval_declaration(response: &mut Value) -> bool {
+    let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = tools.len();
+    tools.retain(|tool| tool_name(tool) != Some(RETRIEVE));
+    tools.len() != before
+}
+
+fn valid_tool(wire: Wire, tool: &Value) -> bool {
+    match wire {
+        Wire::Chat => {
+            tool["type"] == "function"
+                && tool
+                    .pointer("/function/parameters")
+                    .is_some_and(Value::is_object)
+        }
+        Wire::Messages => tool["name"] == RETRIEVE && tool["input_schema"].is_object(),
+        Wire::Responses | Wire::Gemini | Wire::Converse => false,
+    }
+}
+
+pub(super) fn calls_retrieve(wire: Wire, response: &Value) -> bool {
+    let contains = |calls: &Value| {
+        calls
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|call| tool_name(call) == Some(RETRIEVE)))
+    };
+    match wire {
+        Wire::Chat => response["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| contains(&choice["message"]["tool_calls"]))
+        }),
+        Wire::Messages => contains(&response["content"]),
+        Wire::Responses => contains(&response["output"]),
+        Wire::Gemini | Wire::Converse => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_redrive_keeps_distinct_results_and_rejects_a_repeated_part() {
+        let upstream = json!({"content": [
+            {"type": "tool_use", "id": "a", "name": RETRIEVE, "input": {"hash": "a"}},
+            {"type": "tool_use", "id": "b", "name": RETRIEVE, "input": {"hash": "b"}}
+        ]});
+        let mut next = json!({"messages": [
+            {"role": "assistant", "content": upstream["content"]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": [
+                    {"type": "text", "text": "first"}, {"type": "text", "text": "second"}
+                ]},
+                {"type": "tool_result", "tool_use_id": "b", "content": "another result"}
+            ]}
+        ]});
+        let request = br#"{"messages":[]}"#;
+        let body = redrive(Wire::Messages, request, &upstream, &next).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), next);
+        let repeated = next["messages"][1]["content"][0].clone();
+        next["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        assert!(redrive(Wire::Messages, request, &upstream, &next).is_err());
+    }
+}

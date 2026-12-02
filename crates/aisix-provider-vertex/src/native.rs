@@ -103,16 +103,15 @@ impl VertexBridge {
         drop(body);
 
         let client = self.client_for(ctx);
-        let started = Instant::now();
-        let resp = with_deadline(ctx.deadline, started, async {
-            url.post_on(&client)
-                .headers(headers)
-                .body(bytes)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(bytes),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+        )
         .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
+        let started = Instant::now();
+        let resp = with_deadline(deadline, started, async { outbound.send().await }).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {

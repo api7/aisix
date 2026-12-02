@@ -1558,22 +1558,43 @@ fn custom_tool_call_item(
 /// `cached_tokens > input_tokens` (AISIX-Cloud#1447).
 fn responses_usage_json(u: &UsageStats) -> Value {
     let mut input_details = json!({"cached_tokens": u.openai_cached_tokens()});
-    if let Some(cache_write) = u.cache_write_tokens {
-        input_details["cache_write_tokens"] = cache_write.into();
-    }
     // Preserve the additive Anthropic counter separately from OpenAI's
     // raw cache_write_tokens value. Their accounting is different.
     let cache_creation = u.anthropic_cache_creation_input_tokens();
     if cache_creation > 0 {
         input_details["cache_creation_tokens"] = cache_creation.into();
     }
-    json!({
+    let mut usage = json!({
         "input_tokens": u.openai_prompt_tokens(),
         "input_tokens_details": input_details,
         "output_tokens": u.completion_tokens,
         "output_tokens_details": {"reasoning_tokens": u.reasoning_tokens},
         "total_tokens": u.openai_total_tokens(),
-    })
+    });
+    add_cache_write_details(&mut usage, u);
+    usage
+}
+
+pub(crate) fn add_cache_write_details(usage: &mut Value, stats: &UsageStats) {
+    let ttl = stats.cache_creation_ttl.openai_cache_write_details();
+    if stats.cache_write_tokens.is_none() && ttl.is_empty() {
+        return;
+    }
+    let input = &mut usage["input_tokens_details"];
+    if !input.is_object() {
+        *input = json!({});
+    }
+    if let Some(count) = stats.cache_write_tokens {
+        input["cache_write_tokens"] = count.into();
+    }
+    if !ttl.is_empty() {
+        let details = &mut input["cache_write_tokens_details"];
+        if let Some(existing) = details.as_object_mut() {
+            existing.extend(ttl);
+        } else {
+            *details = Value::Object(ttl);
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────

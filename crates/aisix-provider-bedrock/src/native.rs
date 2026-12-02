@@ -53,11 +53,15 @@ impl BedrockBridge {
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
         platform::shape_request(&mut body, Platform::Bedrock, upstream_id, betas);
-        let bytes = Vec::from(
-            aisix_gateway::json_body(&body)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
-        );
+        let bytes = aisix_gateway::json_body(&body)
+            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
+        let bytes = aisix_gateway::headroom::marker_free_body(
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+            bytes,
+        )
+        .await?;
 
         let client = self.build_client_from_ctx(ctx).await?;
         let started = Instant::now();
@@ -68,7 +72,7 @@ impl BedrockBridge {
                 .model_id(upstream_id)
                 .content_type("application/json")
                 .accept("application/json")
-                .body(Blob::new(bytes))
+                .body(Blob::new(Vec::from(bytes)))
                 .send()
                 .await
                 .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -82,7 +86,7 @@ impl BedrockBridge {
             .model_id(upstream_id)
             .content_type("application/json")
             .accept("application/json")
-            .body(Blob::new(bytes))
+            .body(Blob::new(Vec::from(bytes)))
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;

@@ -346,6 +346,8 @@ pub(crate) fn error_class(err: &ProxyError) -> &'static str {
 pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
     match err {
         BridgeError::Timeout { .. } => "timeout",
+        BridgeError::Headroom { .. } => "headroom_error",
+        BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
         BridgeError::UpstreamStatus { .. }
         | BridgeError::TokenExchangeStatus {
             status: 500..=599, ..
@@ -727,6 +729,27 @@ mod tests {
             BridgeError::upstream_status(502, "bad gateway"),
             BridgeError::UpstreamDecode("unparseable body".into()),
             BridgeError::UpstreamDecodeWithPublicMessage("missing response field".into()),
+            BridgeError::UpstreamBodyUnread {
+                status: None,
+                decode_error: "error decoding response body".into(),
+                reason: "upstream closed the response body early".into(),
+            },
+            BridgeError::Headroom {
+                phase: "compression",
+                diagnostic: "Headroom call timed out".into(),
+            },
+            BridgeError::Headroom {
+                phase: "response relay",
+                diagnostic: "Headroom retrieval did not finish".into(),
+            },
+            BridgeError::RedriveRateLimited {
+                message: "request limit exceeded for selected model".into(),
+                dimension: "rpm",
+                limit: 1,
+                remaining: 0,
+                reset_secs: 10,
+                policy: None,
+            },
             BridgeError::TokenExchangeDecode("unparseable token".into()),
             BridgeError::TokenExchangeStatus {
                 status: 503,
@@ -785,6 +808,10 @@ mod tests {
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
+            ("headroom_error", "headroom_error"),
+            ("headroom_error", "headroom_error"),
+            ("rate_limit_exceeded", "rate_limit_exceeded"),
+            ("upstream_decode", "upstream_decode_error"),
             ("upstream_status", "upstream_error"),
             ("config", "config_error"),
             ("upstream_in_band", "upstream_in_band_error"),
@@ -842,6 +869,8 @@ mod tests {
                 | BridgeError::UpstreamBodyUnread { .. }
                 | BridgeError::TokenExchangeDecode(_) => (true, "upstream_decode"),
                 BridgeError::UpstreamInBand { .. } => (true, "upstream_in_band"),
+                BridgeError::Headroom { .. } => (false, "headroom_error"),
+                BridgeError::RedriveRateLimited { .. } => (false, "rate_limit_exceeded"),
                 BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
                     (true, "transport")
                 }

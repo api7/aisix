@@ -1357,6 +1357,12 @@ pub(crate) fn emit_usage(
         event.client_type = crate::attribution::client_type();
     }
     event.is_final_attempt = terminal;
+    if terminal && crate::attribution::headroom_compression_started() {
+        event.applied_guardrails.push(aisix_core::AppliedGuardrail {
+            kind: "headroom".to_owned(),
+            hook: "input".to_owned(),
+        });
+    }
     event.drop_total_beside_estimate();
     stamp_requested_model_id(&mut event);
     if event.route_target_model_id.is_empty() {
@@ -1642,6 +1648,10 @@ fn emit_internal_calls(
         } else {
             event.resource_tags.provider_key.clear();
         }
+        if event.internal_call_purpose == Some(aisix_obs::InternalCallPurpose::HeadroomRedrive) {
+            event.drop_total_beside_estimate();
+            stamp_resource_tags(state, snap, &mut event);
+        }
         apply_pk_telemetry(&mut event, &pk);
         let model = usage_event_model_label(snap, &event.requested_model);
         state.usage_sink.try_emit(
@@ -1749,6 +1759,12 @@ fn internal_call_event(
     event.resource_tags.requested_model = call.model_tags.clone();
     event.resource_tags.model = call.model_tags;
     event.resource_tags.provider_key = call.provider_key_tags;
+    if let Some(headroom) = call.headroom {
+        event.requested_model_id = headroom.requested_model_id;
+        event.route_target_model_id = headroom.route_target_model_id;
+        event.service_tier = headroom.service_tier;
+        headroom.accounting.apply(&mut event);
+    }
     event
 }
 

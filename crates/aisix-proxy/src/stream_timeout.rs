@@ -137,18 +137,45 @@ pub(crate) async fn send_with_deadline(
     deadline: Option<Duration>,
     started: Instant,
 ) -> Result<reqwest::Response, BridgeError> {
+    resolve_send(
+        async {
+            req.send()
+                .await
+                .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started))
+        },
+        deadline,
+        started,
+    )
+    .await
+}
+
+pub(crate) async fn send_prepared(
+    request: aisix_gateway::headroom::Prepared,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> Result<reqwest::Response, BridgeError> {
+    resolve_send(
+        request.send_with(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        deadline,
+        started,
+    )
+    .await
+}
+
+async fn resolve_send(
+    send: impl std::future::Future<Output = Result<reqwest::Response, BridgeError>>,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> Result<reqwest::Response, BridgeError> {
     let sent = match deadline {
-        Some(d) => match tokio::time::timeout(d, req.send()).await {
-            Ok(res) => res.map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        Some(d) => match tokio::time::timeout(d, send).await {
+            Ok(res) => res,
             Err(_) => Err(BridgeError::Timeout {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cause: String::new(),
             }),
         },
-        None => req
-            .send()
-            .await
-            .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        None => send.await,
     };
     sent.map(aisix_gateway::tap_upstream_response)
 }

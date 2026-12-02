@@ -2232,6 +2232,7 @@ fn add_variant_titles(doc: &mut Value) {
                 "Presidio",
                 "Semantic Screening",
                 "Custom Script",
+                "Headroom Context Compression",
             ],
         ),
         (
@@ -3183,6 +3184,7 @@ mod tests {
             ("presidio", "Presidio"),
             ("semantic", "Semantic Screening"),
             ("custom", "Custom Script"),
+            ("headroom", "Headroom Context Compression"),
         ];
 
         let parsed: serde_json::Value =

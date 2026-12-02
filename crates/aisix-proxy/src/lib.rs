@@ -56,6 +56,7 @@ mod guardrail_blocked_telemetry;
 mod guardrail_coverage;
 mod guardrail_embedder;
 mod guardrail_stream;
+mod headroom;
 pub mod health;
 mod held_content;
 mod host;

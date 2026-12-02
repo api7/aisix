@@ -1554,14 +1554,20 @@ impl BedrockBridge {
                     serde_json::Value::String(BEDROCK_ANTHROPIC_VERSION.to_string()),
                 );
             }
-            Vec::from(aisix_gateway::json_body(&body_value).map_err(|e| {
+            aisix_gateway::json_body(&body_value).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body bytes: {e}"))
-            })?)
+            })?
         };
 
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let body_bytes = aisix_gateway::headroom::marker_free_body(
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+            body_bytes,
+        )
+        .await?;
         let started = Instant::now();
         let deadline = ctx.deadline;
         let mut call = client
@@ -1569,7 +1575,7 @@ impl BedrockBridge {
             .model_id(upstream_id)
             .content_type("application/json")
             .accept("application/json")
-            .body(Blob::new(body_bytes));
+            .body(Blob::new(Vec::from(body_bytes)));
         // InvokeModel takes the Bedrock-native blocks as request headers.
         if let Some(g) = native.guardrail.as_ref() {
             let field = |k: &str| g.get(k).and_then(|v| v.as_str()).map(str::to_string);
@@ -1702,7 +1708,7 @@ impl BedrockBridge {
             _ => None,
         };
         let tool_config = build_tool_config(&req, json_tool_schema, publisher, upstream_id)?;
-        let parts = ConverseParts::build(
+        let mut parts = ConverseParts::build(
             &req,
             upstream_id,
             &fetched,
@@ -1710,6 +1716,7 @@ impl BedrockBridge {
             native.guardrail.is_some(),
             ctx,
         )?;
+        parts.compress(upstream_id).await?;
 
         let started = Instant::now();
         let deadline = ctx.deadline;
@@ -1801,7 +1808,7 @@ impl BedrockBridge {
         // `chat_stream` diverts the tool route before it gets here,
         // because a tool call cannot be streamed before it is complete.
         let tool_config = build_tool_config(&req, None, publisher, upstream_id)?;
-        let parts = ConverseParts::build(
+        let mut parts = ConverseParts::build(
             &req,
             upstream_id,
             &fetched,
@@ -1809,6 +1816,7 @@ impl BedrockBridge {
             native.guardrail.is_some(),
             ctx,
         )?;
+        parts.compress(upstream_id).await?;
 
         let started = Instant::now();
         let deadline = ctx.deadline;
@@ -1907,6 +1915,72 @@ struct ConverseParts {
 }
 
 impl ConverseParts {
+    async fn compress(&mut self, model: &str) -> Result<(), BridgeError> {
+        use aisix_gateway::headroom;
+        use serde_json::{json, Value};
+        if !headroom::is_active() {
+            return Ok(());
+        }
+        // Project just the textual slots and tool/cache structure. The SDK
+        // serializes and signs the original typed request with these slots
+        // updated, keeping media and other blocks in their original forms.
+        let messages = self
+            .messages
+            .iter()
+            .map(|row| {
+                let content = row
+                    .content()
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text(text) => json!({"text": text}),
+                        ContentBlock::ToolUse(tool) => json!({"toolUse": {
+                            "toolUseId": tool.tool_use_id(), "name": tool.name(),
+                        }}),
+                        ContentBlock::ToolResult(tool) => json!({"toolResult": {
+                            "toolUseId": tool.tool_use_id(),
+                            "content": tool.content().iter().map(|part| match part {
+                                ToolResultContentBlock::Text(text) => json!({"text": text}),
+                                _ => json!({}),
+                            }).collect::<Vec<_>>(),
+                        }}),
+                        ContentBlock::CachePoint(_) => json!({"cachePoint": {}}),
+                        _ => json!({}),
+                    })
+                    .collect::<Vec<_>>();
+                json!({"role": row.role().as_str(), "content": content})
+            })
+            .collect::<Vec<_>>();
+        let projected = json!({"messages": messages});
+        let body = aisix_gateway::json_body(&projected)
+            .map_err(|_| BridgeError::Config("could not encode Converse context".into()))?;
+        let body = headroom::marker_free_body(headroom::Wire::Converse, model, body).await?;
+        let compressed: Value = serde_json::from_slice(&body)
+            .map_err(|_| BridgeError::Config("could not decode Converse context".into()))?;
+        for (i, message) in self.messages.iter_mut().enumerate() {
+            for (j, block) in message.content.iter_mut().enumerate() {
+                let from = &compressed["messages"][i]["content"][j];
+                match block {
+                    ContentBlock::Text(text) => {
+                        if let Some(value) = from["text"].as_str() {
+                            *text = value.to_owned();
+                        }
+                    }
+                    ContentBlock::ToolResult(tool) => {
+                        for (k, part) in tool.content.iter_mut().enumerate() {
+                            if let (ToolResultContentBlock::Text(text), Some(value)) =
+                                (part, from["toolResult"]["content"][k]["text"].as_str())
+                            {
+                                *text = value.to_owned();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         req: &ChatFormat,
         upstream_id: &str,

@@ -639,6 +639,9 @@ async fn dispatch(
     // response body (which outlives this handler) for end-of-stream output
     // guardrails (#825), mirroring /v1/messages.
     let resolved_chain = Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
+    let headroom = (body["background"] != true)
+        .then(|| crate::headroom::policy(&resolved_chain, client))
+        .flatten();
     *audit_out = resolved_chain.audit_log();
     if !resolved_chain.is_empty() {
         let chat = responses_input_to_chat(&model_name, body);
@@ -872,57 +875,73 @@ async fn dispatch(
                 target.model.provider_key_id.as_deref(),
                 is_routing_request,
             );
-            let result = if crate::dispatch::responses_served_natively(
+            let compression = crate::headroom::Attempt {
+                state,
                 snapshot,
-                &target.model,
-                declares_additional_tools,
-            ) {
-                responses_to_target(
-                    state,
+                client,
+                auth,
+                target_gate: &target_gate,
+                model: &target.model,
+                model_id: &target.id,
+                provider_key_id: &pk_id,
+                reservations: [reservation.as_ref(), member_reservation.as_ref()],
+                streaming: body["stream"] == true,
+            }
+            .bind(headroom.as_ref());
+            let result = crate::headroom::scope(compression, async {
+                if crate::dispatch::responses_served_natively(
                     snapshot,
-                    attempt_body,
-                    mark,
                     &target.model,
-                    &target.id,
-                    timeouts,
-                    request_id,
-                    resolved_chain.clone(),
-                    started,
-                    attempt_started,
-                    &model_name,
-                    &auth.entry.id,
-                    client,
-                    attempt,
-                    &mut reservation,
-                    &mut member_reservation,
-                    redactions_out.clone(),
-                    monitor_hits_out.clone(),
-                )
-                .await
-            } else {
-                responses_cross_provider_to_target(
-                    state,
-                    snapshot,
-                    attempt_body,
-                    mark,
-                    &target.model,
-                    &target.id,
-                    timeouts,
-                    request_id,
-                    resolved_chain.clone(),
-                    started,
-                    attempt_started,
-                    &model_name,
-                    &auth.entry.id,
-                    client,
-                    attempt,
-                    &mut reservation,
-                    &mut member_reservation,
-                    redactions_out.clone(),
-                    monitor_hits_out.clone(),
-                )
-                .await
-            };
+                    declares_additional_tools,
+                ) {
+                    responses_to_target(
+                        state,
+                        snapshot,
+                        attempt_body,
+                        mark,
+                        &target.model,
+                        &target.id,
+                        timeouts,
+                        request_id,
+                        resolved_chain.clone(),
+                        started,
+                        attempt_started,
+                        &model_name,
+                        &auth.entry.id,
+                        client,
+                        attempt,
+                        &mut reservation,
+                        &mut member_reservation,
+                        redactions_out.clone(),
+                        monitor_hits_out.clone(),
+                    )
+                    .await
+                } else {
+                    responses_cross_provider_to_target(
+                        state,
+                        snapshot,
+                        attempt_body,
+                        mark,
+                        &target.model,
+                        &target.id,
+                        timeouts,
+                        request_id,
+                        resolved_chain.clone(),
+                        started,
+                        attempt_started,
+                        &model_name,
+                        &auth.entry.id,
+                        client,
+                        attempt,
+                        &mut reservation,
+                        &mut member_reservation,
+                        redactions_out.clone(),
+                        monitor_hits_out.clone(),
+                    )
+                    .await
+                }
+            })
+            .await;
             match result {
                 Ok(mut success) => {
                     let latency_ms = ms_since(attempt_started);
@@ -1421,8 +1440,14 @@ async fn responses_to_target(
     // request-level timeout can't be used — it would cap the whole stream);
     // non-streaming relies on the request-level timeout set above.
     let connect_deadline = if is_stream { timeouts.stream } else { None };
+    let outbound = aisix_gateway::headroom::prepare(
+        req,
+        aisix_gateway::headroom::Wire::Responses,
+        &upstream_model,
+    )
+    .await?;
     let upstream_resp =
-        crate::stream_timeout::send_with_deadline(req, connect_deadline, send_started)
+        crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
             .await
             .map_err(|be| {
                 crate::cooldown::note_failure(
@@ -1756,9 +1781,9 @@ async fn responses_to_target(
             if usage.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2056,7 +2081,9 @@ async fn responses_to_target(
         // reports usage.
         let estimator_c = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+            }),
         );
         let parsed_stream = build_responses_passthrough_stream(
             body_stream,
@@ -2222,9 +2249,9 @@ async fn responses_to_target(
             if u.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2355,6 +2382,7 @@ async fn responses_to_target(
             _ => None,
         };
 
+        crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
         // Last, after every telemetry read of the body.
         mark.apply_to_body(&mut json_body);
         Ok(ResponseDispatchSuccess {
@@ -2619,7 +2647,9 @@ async fn responses_cross_provider_to_target(
         // Drop. Tokenized only if the bridged upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             model.upstream_model().unwrap_or("unknown"),
-            crate::token_estimate::PromptInput::Responses(body.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Responses(body.clone())
+            }),
         );
         let sse_body = crate::responses_bridge::build_responses_bridge_stream(
             upstream,
@@ -2835,7 +2865,9 @@ async fn responses_cross_provider_to_target(
         if u.has_missing_count() {
             let est = crate::token_estimate::Estimator::new(
                 model.upstream_model().unwrap_or("unknown"),
-                crate::token_estimate::PromptInput::Responses(body.clone()),
+                crate::headroom::final_prompt(|| {
+                    crate::token_estimate::PromptInput::Responses(body.clone())
+                }),
             );
             let filled = crate::token_estimate::fill_missing_recorded(
                 est,
@@ -2944,6 +2976,11 @@ async fn responses_cross_provider_to_target(
     let mut output_redactions = crate::redact::redact_chat_response(chain.as_ref(), &mut resp);
     crate::redact::merge_counts(&mut output_redactions, output_seg_counts);
 
+    if aisix_gateway::headroom::is_active() {
+        if let Some(prior) = crate::attribution::headroom_usage() {
+            resp.usage = crate::headroom::combine_client_usage(&resp.usage, &prior);
+        }
+    }
     let created_at = chrono::Utc::now().timestamp();
     let mut json_body = crate::responses_bridge::chat_response_to_responses_json(
         &resp,
@@ -3209,9 +3246,13 @@ fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge 
 /// ([`extract_response_usage`]), shared with passthrough routes relaying the
 /// same envelope.
 pub(crate) fn response_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    extract_response_usage(body)
-        .filter(|u| u.usage_reported.prompt)
-        .map(|u| u.usage_stats())
+    response_usage_with_partial_counts(body).filter(|u| u.reported.prompt)
+}
+
+pub(crate) fn response_usage_with_partial_counts(
+    body: &Value,
+) -> Option<aisix_gateway::UsageStats> {
+    extract_response_usage(body).map(|u| u.usage_stats())
 }
 
 /// This endpoint's reading of one streamed Responses event's usage

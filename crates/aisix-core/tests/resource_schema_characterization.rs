@@ -9,8 +9,8 @@
 
 use aisix_core::models::schema::{
     resource_root_schema, unknown_field_paths, validate_apikey, validate_cache_policy,
-    validate_guardrail, validate_guardrail_attachment, validate_observability_exporter,
-    validate_provider_key, validate_rate_limit_policy, RESOURCES,
+    validate_guardrail, validate_guardrail_attachment, validate_guardrail_lenient,
+    validate_observability_exporter, validate_provider_key, validate_rate_limit_policy, RESOURCES,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -615,6 +615,38 @@ fn observability_exporter_corpus() {
 }
 
 #[test]
+fn headroom_endpoint_is_required_only_on_writes() {
+    use aisix_core::models::guardrail::{Guardrail, GuardrailKind};
+
+    let stored = json!({"name": "headroom", "kind": "headroom", "hook_point": "input"});
+    validate_guardrail(&stored).expect_err("writes must supply the base URL");
+    validate_guardrail_lenient(&stored).expect("the stored guardrail must still enforce");
+    let guardrail: Guardrail = serde_json::from_value(stored).expect("the loader can read the row");
+    let GuardrailKind::Headroom(config) = &guardrail.config else {
+        panic!("expected a Headroom guardrail")
+    };
+    assert!(config.api_base.is_empty());
+    assert!(serde_json::to_value(&guardrail)
+        .unwrap()
+        .get("api_base")
+        .is_none());
+}
+
+#[test]
+fn projected_headroom_carrier_is_a_known_lenient_guardrail_property() {
+    let projected = json!({
+        "name": "headroom",
+        "kind": "pii",
+        "enabled": false,
+        "hook_point": "input",
+        "headroom": { "api_base": "http://headroom.internal", "ccr_retrieval": false }
+    });
+    validate_guardrail(&projected).expect_err("the compatibility row is only projected");
+    validate_guardrail_lenient(&projected).expect("the projected row must load");
+    assert!(aisix_core::models::unknown_field_paths("guardrail", &projected).is_empty());
+}
+
+#[test]
 fn guardrail_corpus() {
     check(
         "guardrail",
@@ -702,6 +734,26 @@ fn guardrail_corpus() {
                 "bad hook_point",
                 false,
                 json!({"name": "k", "kind": "keyword", "patterns": [], "hook_point": "sideways"}),
+            ),
+            (
+                "headroom registered input configuration",
+                true,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://login:password@headroom.internal/compress", "hook_point": "input"}),
+            ),
+            (
+                "headroom cannot run on output",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://headroom.internal", "hook_point": "output"}),
+            ),
+            (
+                "headroom cannot use non-HTTP endpoints",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "ftp://headroom.internal", "hook_point": "input"}),
+            ),
+            (
+                "headroom does not accept monitor mode",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "https://headroom.internal", "hook_point": "input", "enforcement_mode": "monitor"}),
             ),
             // bedrock
             (
@@ -1115,6 +1167,8 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/10/properties/allow_threshold/default",
             "/oneOf/10/properties/deny_threshold/default",
             "/oneOf/11/properties/script/default",
+            "/oneOf/12/required",
+            "/oneOf/6/properties/headroom",
         ],
     ),
     (
