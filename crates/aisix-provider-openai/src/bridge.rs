@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use crate::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames, apply_stream_done_marker_policy, extract_reasoning_field,
+    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
     StreamDoneOutcome,
 };
 use crate::reasoning::{is_reasoning_model, ReasoningFamily};
@@ -397,34 +397,35 @@ where
 /// (response side flag, but it transforms the *request* body before
 /// send when the upstream only accepts string content per the common
 /// gateway convention). Anything not configured is a no-op.
-fn prepare_outbound_body<T: serde::Serialize>(
+fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
     reasoning_model: bool,
-    request: Option<&RequestOverrides>,
+    request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
-) -> Result<Value, BridgeError> {
+) -> Result<(Value, Option<&'a str>), BridgeError> {
     let mut body = serde_json::to_value(typed)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
-    apply_outbound_overrides(&mut body, reasoning_model, request, response);
-    Ok(body)
+    let messages_field = apply_outbound_overrides(&mut body, reasoning_model, request, response);
+    Ok((body, messages_field))
 }
 
 /// The override pipeline [`prepare_outbound_body`] runs, on a body the
 /// caller already owns as a `Value`.
-fn apply_outbound_overrides(
+fn apply_outbound_overrides<'a>(
     body: &mut Value,
     reasoning_model: bool,
-    request: Option<&RequestOverrides>,
+    request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
-) {
+) -> Option<&'a str> {
     // Before `param_renames`, so an operator's explicit rename wins.
     if reasoning_model {
         crate::reasoning::apply_reasoning_token_cap(body);
     }
+    let mut messages_field = Some("messages");
     if let Some(r) = request {
-        apply_param_renames(body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
@@ -440,6 +441,7 @@ fn apply_outbound_overrides(
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(body);
     }
+    messages_field
 }
 
 /// The wire bytes of an outbound body. Called where the `Value` is a
@@ -573,7 +575,7 @@ impl Bridge for OpenAiBridge {
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 renames_token_cap(ctx, upstream),
@@ -583,7 +585,7 @@ impl Bridge for OpenAiBridge {
             ctx.note_chat_audio_format(&outbound);
             (
                 outbound_bytes(&outbound)?,
-                translated_chat_has_mid_instruction(&req, &outbound),
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
             )
         };
         // The owned request is not needed past its wire bytes.
@@ -645,13 +647,16 @@ impl Bridge for OpenAiBridge {
         // default_body_fields / default_headers) just like `chat()` — operators
         // expect them on every endpoint that key serves, not chat only (#867
         // consistency follow-up). No-op when the PK carries no overrides.
-        let body = outbound_bytes(&prepare_outbound_body(
-            &request,
-            false,
-            false,
-            ctx.provider_key.request.as_ref(),
-            ctx.provider_key.response.as_ref(),
-        )?)?;
+        let body = outbound_bytes(
+            &prepare_outbound_body(
+                &request,
+                false,
+                false,
+                ctx.provider_key.request.as_ref(),
+                ctx.provider_key.response.as_ref(),
+            )?
+            .0,
+        )?;
         let headers = build_request_headers(key, &ctx.request_id, false, &ctx.header_ctx())?;
         let url = cached_endpoint_url(
             &ctx.provider_key_id,
@@ -837,7 +842,7 @@ impl Bridge for OpenAiBridge {
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 renames_token_cap(ctx, upstream),
@@ -847,7 +852,7 @@ impl Bridge for OpenAiBridge {
             ctx.note_chat_audio_format(&outbound);
             (
                 outbound_bytes(&outbound)?,
-                translated_chat_has_mid_instruction(&req, &outbound),
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
             )
         };
         // The owned request is not needed past its wire bytes.
@@ -1062,7 +1067,7 @@ mod tests {
         req.extra = extra;
         let messages = messages_from(&req, DeveloperRoleMode::Preserve);
         let typed = build_request(&req, "gpt-4o", &messages, false);
-        let body = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
+        let (body, _) = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
 
         assert_eq!(
             body["response_format"],
@@ -1112,7 +1117,7 @@ mod tests {
         );
         let messages = messages_from(&req, DeveloperRoleMode::Preserve);
         let typed = build_request(&req, "gpt-4o", &messages, false);
-        let body = prepare_outbound_body(&typed, false, false, None, None).unwrap();
+        let (body, _) = prepare_outbound_body(&typed, false, false, None, None).unwrap();
         // Not strict: the caller's `required` is theirs, and OpenAI does
         // not demand the closing.
         assert_eq!(body["response_format"]["json_schema"]["schema"], schema);

@@ -101,7 +101,7 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, ServiceTier, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames,
+    apply_param_renames_tracking,
 };
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
@@ -2281,10 +2281,10 @@ fn openai_chat_body(
     let typed = build_openai_request(req, upstream_id, &messages, stream);
     let mut body = serde_json::to_value(&typed)
         .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
-    apply_body_overrides(&mut body, ctx);
+    let messages_field = apply_body_overrides(&mut body, ctx);
     Ok((
         outbound_bytes(&body)?,
-        translated_chat_has_mid_instruction(req, &body),
+        translated_chat_has_mid_instruction(req, &body, messages_field),
     ))
 }
 
@@ -2307,9 +2307,13 @@ fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError>
 /// shaping (e.g. the Anthropic `model`/`stream` strip), so the rail-invariant
 /// shaping always has the final say and the override block can never
 /// reintroduce a URL-borne `model` into a `:rawPredict` body.
-fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+fn apply_body_overrides<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+) -> Option<&'a str> {
+    let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
-        apply_param_renames(body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
@@ -2323,6 +2327,7 @@ fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
     {
         apply_content_list_to_string(body);
     }
+    messages_field
 }
 
 // ─── Gemini wire shapes ────────────────────────────────────────────────

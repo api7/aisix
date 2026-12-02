@@ -41,6 +41,7 @@ const CHAT_STREAM_REPLY = [
 ].map((chunk) => `data: ${JSON.stringify({ id: CHAT_REPLY.id, ...chunk })}\n\n`).join("")
   + "data: [DONE]\n\n";
 const PLACEMENT_ERROR = "Chat template error: System message must be at the beginning.";
+const FIRST_ROLE_ERROR = "The system role is only allowed in the first message.";
 const UNRELATED_ERROR = "The requested maximum token count is out of range.";
 const MESSAGES_HISTORY = [
   { role: "user", content: "Question" },
@@ -127,12 +128,14 @@ async function startJsonUpstream(reply: unknown): Promise<RecordingUpstream> {
       const request = JSON.parse(raw);
       const chat = path.endsWith("/chat/completions") || path.includes("/publishers/mistralai/");
       if (chat) {
-        const midSystem = request.messages?.slice(1).some(
+        const history = request.model === "renamed-history-error" ? request.history : request.messages;
+        const systemAfterFirst = history?.slice(1).some(
           (m: { role: string }) => m.role === "system",
         );
         const error = request.model === "unrelated-error" ? UNRELATED_ERROR
-          : (request.model === "strict-system-placement" && midSystem) ||
-            request.model === "renamed-history-error" ? PLACEMENT_ERROR : undefined;
+          : systemAfterFirst && request.model === "strict-system-role" ? FIRST_ROLE_ERROR
+          : systemAfterFirst && ["strict-system-placement", "renamed-history-error"].includes(request.model)
+            ? PLACEMENT_ERROR : undefined;
         if (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: { type: "invalid_request_error", message: error } }));
@@ -351,6 +354,7 @@ describe("system and developer instruction placement across protocols", () => {
       ["dev-compat-as-user", "compatible-model", "as_user"],
       ["dev-strict", "strict-system-placement"],
       ["dev-strict-as-user", "strict-system-placement", "as_user"],
+      ["dev-strict-role", "strict-system-role"],
       ["dev-unrelated", "unrelated-error"],
     ]) {
       await seed.createModel({
@@ -375,7 +379,13 @@ describe("system and developer instruction placement across protocols", () => {
       api_key: "sk-compat-mock",
       api_base: compat.baseUrl,
       apis: {},
-      request: { param_renames: { messages: "history" } },
+      request: {
+        param_renames: { messages: "history" },
+        default_body_fields: {
+          messages: [{ role: "user", content: "A separate provider field" }],
+          examples: MESSAGES_HISTORY,
+        },
+      },
     });
     await seed.createModel({
       display_name: "dev-renamed-history",
@@ -394,7 +404,7 @@ describe("system and developer instruction placement across protocols", () => {
         "dev-vertex-shim", "dev-vertex-partner", "dev-azure", "dev-bedrock-gpt",
         "dev-compat-as-user", "dev-vertex-shim-as-user", "dev-vertex-partner-as-user",
         "dev-azure-as-user", "dev-bedrock-gpt-as-user", "dev-strict",
-        "dev-failover", "dev-unrelated", "dev-renamed-history",
+        "dev-failover", "dev-unrelated", "dev-renamed-history", "dev-strict-role",
       ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -804,18 +814,46 @@ describe("system and developer instruction placement across protocols", () => {
   });
 
   test.for([
-    ["dev-unrelated", UNRELATED_ERROR, "messages"],
     ["dev-renamed-history", PLACEMENT_ERROR, "history"],
-  ] as const)("HTTP 400 omits the placement hint for %s", async ([model, error, history], ctx) => {
+    ["dev-strict-role", FIRST_ROLE_ERROR, "messages"],
+  ] as const)("HTTP 400 adds the placement hint for %s", async ([model, error, history], ctx) => {
     if (!etcdReachable) return ctx.skip();
+    const before = compat!.received.length;
     const res = await post({
       model, input: [MESSAGES_HISTORY[0], { role: "system", content: "Reminder" }],
     }, "/v1/responses");
     expect(res.status).toBe(400);
     expect((await res.json()).error.message).toBe(error);
+    expect(compat!.received.length - before).toBe(1);
     const outbound = JSON.parse(compat!.received.at(-1)!.body);
     expect(outbound[history][1].role).toBe("system");
-    if (history === "history") expect(outbound.messages).toBeUndefined();
+    if (history === "history") {
+      expect(outbound.messages).toEqual([{ role: "user", content: "A separate provider field" }]);
+    }
+    const events = await usageFor(res);
+    expect(events).toMatchObject([{
+      status_code: 400, error_class: "upstream_status", is_final_attempt: true,
+      error_message: expect.stringContaining(error),
+    }]);
+    expect(events[0]!.error_message).toContain("mid_conversation_system to as_user");
+  });
+
+  test.for([
+    ["dev-unrelated", UNRELATED_ERROR, "messages"],
+    ["dev-renamed-history", PLACEMENT_ERROR, "history"],
+  ] as const)("HTTP 400 omits the placement hint for %s", async ([model, error, history], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const instruction = { role: "system", content: "Reminder" };
+    const input = history === "history"
+      ? [{ role: "system", content: "First instruction" }, instruction, MESSAGES_HISTORY[0]]
+      : [MESSAGES_HISTORY[0], instruction];
+    const res = await post({
+      model, input,
+    }, "/v1/responses");
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toBe(error);
+    const outbound = JSON.parse(compat!.received.at(-1)!.body);
+    expect(outbound[history]).toEqual(input);
     expect(await usageFor(res)).toMatchObject([{
       status_code: 400, error_class: "upstream_status", is_final_attempt: true,
       error_message: `upstream returned HTTP 400: ${error}`,

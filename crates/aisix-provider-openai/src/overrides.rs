@@ -66,9 +66,17 @@ pub enum StreamDoneOutcome {
 /// Non-object bodies are no-ops by construction; the function does
 /// not panic on `null` / array / scalar inputs.
 pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
+    apply_param_renames_tracking(body, renames, None);
+}
+
+/// Track the original value of a field through renames and collisions.
+pub fn apply_param_renames_tracking<'a>(
+    body: &mut Value,
+    renames: &'a HashMap<String, String>,
+    field: Option<&'a str>,
+) -> Option<&'a str> {
+    let obj = body.as_object_mut()?;
+    let mut field = field.filter(|key| obj.contains_key(*key));
     for (from, to) in renames {
         if from == to {
             continue;
@@ -76,9 +84,15 @@ pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) 
         let Some(value) = obj.remove(from) else {
             continue;
         };
+        if field == Some(from.as_str()) {
+            field = Some(to);
+        } else if field == Some(to.as_str()) {
+            field = None;
+        }
         // Source wins: overwrite any pre-existing target value.
         obj.insert(to.clone(), value);
     }
+    field
 }
 
 /// Apply `request.param_constraints` to a JSON request body.
@@ -372,6 +386,25 @@ mod tests {
         )]);
         apply_param_renames(&mut body, &renames);
         assert_eq!(body, json!({ "max_tokens": 100 }));
+    }
+
+    #[test]
+    fn tracked_field_follows_the_applied_renames_and_detects_replacement() {
+        let history = json!([{ "role": "system", "content": "Hello" }]);
+        let mut body = json!({ "messages": history });
+        let renames = HashMap::from([
+            ("messages".to_string(), "history".to_string()),
+            ("history".to_string(), "turns".to_string()),
+        ]);
+        let tracked = apply_param_renames_tracking(&mut body, &renames, Some("messages")).unwrap();
+        assert_eq!(body.get(tracked), Some(&history));
+
+        body["unrelated"] = json!([{ "role": "user", "content": "Example" }]);
+        let replace = HashMap::from([("unrelated".to_string(), tracked.to_string())]);
+        assert_eq!(
+            apply_param_renames_tracking(&mut body, &replace, Some(tracked)),
+            None
+        );
     }
 
     #[test]

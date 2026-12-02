@@ -403,7 +403,10 @@ async fn send(
             serde_json::to_vec(&body)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
         );
-        (bytes, translated_chat_has_mid_instruction(&req, &body))
+        (
+            bytes,
+            translated_chat_has_mid_instruction(&req, &body, Some("messages")),
+        )
     };
     drop(req);
     let body = aisix_gateway::headroom::marker_free_body(

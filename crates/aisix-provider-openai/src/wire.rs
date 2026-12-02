@@ -262,16 +262,23 @@ fn encode_messages(
 
 /// Inspect the body after request overrides. Chat compression preserves roles
 /// and positions, and a retrieval continuation appends only calls and results.
-pub fn translated_chat_has_mid_instruction(req: &ChatFormat, body: &Value) -> bool {
+pub fn translated_chat_has_mid_instruction(
+    req: &ChatFormat,
+    body: &Value,
+    messages_field: Option<&str>,
+) -> bool {
     let is_instruction =
         |message: &Value| matches!(message["role"].as_str(), Some("system" | "developer"));
     req.translated_from_other_api
-        && body["messages"].as_array().is_some_and(|messages| {
-            messages
-                .iter()
-                .skip_while(|message| is_instruction(message))
-                .any(is_instruction)
-        })
+        && messages_field
+            .and_then(|key| body.get(key))
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .skip_while(|message| is_instruction(message))
+                    .any(is_instruction)
+            })
 }
 
 /// The hint is operator-facing. Keep the upstream message and envelope for the caller.
@@ -302,6 +309,11 @@ pub fn with_system_placement_hint(
 
 fn is_system_placement_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
+    if message.contains("system role is only allowed in the first message")
+        || message.contains("developer role is only allowed in the first message")
+    {
+        return true;
+    }
     ["system message", "developer message"]
         .into_iter()
         .any(|role| {
