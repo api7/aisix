@@ -729,6 +729,11 @@ mod tests {
             BridgeError::upstream_status(502, "bad gateway"),
             BridgeError::UpstreamDecode("unparseable body".into()),
             BridgeError::UpstreamDecodeWithPublicMessage("missing response field".into()),
+            BridgeError::UpstreamBodyUnread {
+                status: None,
+                decode_error: "error decoding response body".into(),
+                reason: "upstream closed the response body early".into(),
+            },
             BridgeError::Headroom {
                 phase: "compression",
                 diagnostic: "Headroom call timed out".into(),
@@ -802,8 +807,10 @@ mod tests {
             ("upstream_status", "upstream_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
+            ("upstream_decode", "upstream_decode_error"),
             ("headroom_error", "headroom_error"),
             ("headroom_error", "headroom_error"),
+            ("rate_limit_exceeded", "rate_limit_exceeded"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_status", "upstream_error"),
             ("config", "config_error"),
