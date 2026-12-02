@@ -85,6 +85,12 @@ pub(crate) struct AttemptObserver {
 
 #[async_trait::async_trait]
 impl Observer for AttemptObserver {
+    fn compression_started(&self) {
+        if let Some(attribution) = &self.attribution {
+            attribution.note_headroom_compression();
+        }
+    }
+
     fn compressed(&self, elapsed: Duration, stats: Option<Compression>) {
         self.state
             .metrics
@@ -369,6 +375,7 @@ pub(crate) fn add_wire_usage(wire: Wire, body: &mut Value) {
             if total.reasoning_tokens != 0 {
                 usage["output_tokens_details"]["reasoning_tokens"] = json!(total.reasoning_tokens);
             }
+            crate::responses_bridge::add_cache_write_details(usage, &total);
         }
         _ => {}
     }

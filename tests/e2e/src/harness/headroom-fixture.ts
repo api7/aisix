@@ -30,6 +30,10 @@ export const DUPLICATE_RESULT = "fixture-duplicate-result";
 export const RATE_LIMITED = "fixture-provider-throttled";
 export const TRUNCATED_BODY = "fixture-provider-truncated";
 export const LARGE_BODY = "fixture-provider-oversized";
+export const MIXED_TOOLS = "fixture-mixed-tool-calls";
+export const RESPONSES_BRIDGED_MODEL = "fixture-bridged-responses";
+export const DEFERRED_APPLICATION_CALL = "call_app_before_retrieval";
+export const FINAL_APPLICATION_CALL = "call_app_after_retrieval";
 export const TOKENS = { before: 1900, after: 120, saved: 1780 };
 export const RESPONSES_REASONING = {
   type: "reasoning", id: "rs_fixture", encrypted_content: "provider-opaque-state", summary: [],
@@ -142,25 +146,42 @@ function modelReply(wire: Wire, body: JsonObject, retrieve: boolean): JsonObject
   }
   if (wire === "responses" && JSON.stringify(body.tools ?? []).includes(RETRIEVE)) {
     reported.total_tokens = retrieve ? 24 : 50;
+    reported.input_tokens_details = {
+      cache_write_tokens: retrieve ? 12 : 8,
+      cache_write_tokens_details: { ttl_30m_tokens: retrieve ? 12 : 8, ttl_12h_tokens: 0 },
+    };
+  }
+  if (wire === "chat" && model === RESPONSES_BRIDGED_MODEL) {
+    reported.prompt_tokens_details = {
+      cache_write_tokens: retrieve ? 6 : 7,
+      cache_write_tokens_details: { ttl_12h_tokens: retrieve ? 6 : 7 },
+    };
   }
   if (retrieve && model === PARTIAL_USAGE) reported = { completion_tokens: 0 };
   const missing = retrieve && (model === MISSING_USAGE || model === FAILED_RELAY);
   const common = { model, usage: missing ? undefined : reported };
+  const calls = retrieve ? [call] : [];
+  if (model === MIXED_TOOLS) {
+    calls.push({
+      ...toolCall(wire, READ_LOGS),
+      id: retrieve ? DEFERRED_APPLICATION_CALL : FINAL_APPLICATION_CALL,
+    });
+  }
   switch (wire) {
     case "chat": {
-      const message = retrieve
-        ? { role: "assistant", content: null, tool_calls: [call] }
+      const message = calls.length
+        ? { role: "assistant", content: null, tool_calls: calls }
         : { role: "assistant", content: FINAL };
       return {
         ...common, id: "chatcmpl-headroom", object: "chat.completion", created: 1_700_000_000,
-        choices: [{ index: 0, message, finish_reason: retrieve ? "tool_calls" : "stop" }],
+        choices: [{ index: 0, message, finish_reason: calls.length ? "tool_calls" : "stop" }],
       };
     }
     case "messages":
       return {
         ...common, id: "msg_headroom", type: "message", role: "assistant",
-        content: retrieve ? [call] : [{ type: "text", text: FINAL }],
-        stop_reason: retrieve ? "tool_use" : "end_turn", stop_sequence: null,
+        content: calls.length ? calls : [{ type: "text", text: FINAL }],
+        stop_reason: calls.length ? "tool_use" : "end_turn", stop_sequence: null,
       };
     case "responses":
       return {

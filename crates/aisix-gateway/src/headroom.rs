@@ -145,6 +145,7 @@ pub struct IntermediateRound<'a> {
 
 #[async_trait::async_trait]
 pub trait Observer: Send + Sync {
+    fn compression_started(&self);
     fn compressed(&self, elapsed: Duration, stats: Option<Compression>);
     async fn intermediate(&self, round: IntermediateRound<'_>);
     fn intermediate_on_drop(&self, round: IntermediateRound<'_>);
@@ -311,6 +312,7 @@ async fn compress(
         wire
     };
     let payload = transcript.payload(model, relay_wire, redrive);
+    context.observer.compression_started();
     let result = async {
         let mut answer: CompressAnswer = call(&context.policy, Phase::Compress, &payload).await?;
         if answer.compression_skipped {

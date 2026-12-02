@@ -1357,6 +1357,12 @@ pub(crate) fn emit_usage(
         event.client_type = crate::attribution::client_type();
     }
     event.is_final_attempt = terminal;
+    if terminal && crate::attribution::headroom_compression_started() {
+        event.applied_guardrails.push(aisix_core::AppliedGuardrail {
+            kind: "headroom".to_owned(),
+            hook: "input".to_owned(),
+        });
+    }
     event.drop_total_beside_estimate();
     stamp_requested_model_id(&mut event);
     if event.route_target_model_id.is_empty() {

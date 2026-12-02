@@ -809,6 +809,16 @@ impl CacheCreationTtl {
         .collect()
     }
 
+    pub fn openai_cache_write_details(self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("ttl_30m_tokens", self.cache_write_30m_tokens),
+            ("ttl_12h_tokens", self.cache_write_12h_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| count.map(|n| (key.to_owned(), n.into())))
+        .collect()
+    }
+
     /// Bedrock Converse `cacheDetails[]`, given as `(ttl, inputTokens)`
     /// pairs. Taken only when the recognised lifetimes account for the
     /// whole `cacheWriteInputTokens`: a partial breakdown, or one with a

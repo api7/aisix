@@ -447,6 +447,7 @@ struct Cell {
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
     headroom_usage: Option<aisix_gateway::UsageStats>,
+    headroom_compression_started: bool,
     headroom_compression_failed: bool,
     cancel: CancelContext,
     /// See [`PendingAccessLog`]. `Some` only between a streaming handler
@@ -818,6 +819,10 @@ impl RequestAttribution {
 
     pub(crate) fn used_caller_credential(&self) -> bool {
         self.response_tap.has_caller_credential()
+    }
+
+    pub(crate) fn note_headroom_compression(&self) {
+        self.lock().headroom_compression_started = true;
     }
 
     pub(crate) fn headroom_compression_failed(&self) {
@@ -1237,6 +1242,12 @@ pub(crate) fn headroom_usage() -> Option<aisix_gateway::UsageStats> {
 pub(crate) fn headroom_compression_failed() -> bool {
     CURRENT
         .try_with(|a| a.lock().headroom_compression_failed)
+        .unwrap_or(false)
+}
+
+pub(crate) fn headroom_compression_started() -> bool {
+    CURRENT
+        .try_with(|a| a.lock().headroom_compression_started)
         .unwrap_or(false)
 }
 
