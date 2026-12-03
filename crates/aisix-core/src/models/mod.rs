@@ -80,7 +80,7 @@ pub use model::{
 pub use model_ref::resolve_model_ref;
 pub use observability_exporter::{
     AliyunSlsConfig, DatadogConfig, ExporterKind, ObjectStoreCompression, ObjectStoreConfig,
-    ObjectStoreProvider, ObservabilityExporter, OtlpHttpConfig, SlsContentMode,
+    ObjectStoreProvider, ObservabilityExporter, OtlpHttpConfig, SlsContentMode, SseDebug, SseTail,
 };
 pub use oidc_provider::{
     BoundClaimExpect, HmacSecret, OidcClientSecret, OidcLogin, OidcProvider, HMAC_SECRET_MIN_BYTES,

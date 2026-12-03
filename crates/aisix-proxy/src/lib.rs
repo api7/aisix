@@ -96,6 +96,7 @@ mod semantic;
 mod session_affinity;
 mod session_id;
 mod span_facts;
+mod sse_diagnostics;
 pub mod sse_keepalive;
 mod state;
 mod stream_timeout;
@@ -683,16 +684,39 @@ async fn record_request_telemetry(
         request.headers(),
         &state.client_classifier,
     ));
-    let attribution = std::sync::Arc::new(attribution::RequestAttribution::new(
-        user_agent,
-        client_ip::exported_header_names(&snapshot, true),
-        usage_attr::content_cap(&snapshot),
-        request
-            .extensions()
-            .get::<request_id::RequestId>()
-            .map(|r| r.0.clone())
-            .unwrap_or_default(),
-    ));
+    let request_id = request
+        .extensions()
+        .get::<request_id::RequestId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
+    let surface = if request
+        .extensions()
+        .get::<passthrough_route::PassthroughDispatch>()
+        .is_some()
+    {
+        Some(operation::PASSTHROUGH)
+    } else {
+        operation::surface_for_endpoint(endpoint)
+    };
+    let sse = sse_diagnostics::SseRequest::new(
+        &state,
+        &snapshot,
+        surface,
+        &request_id,
+        request.headers(),
+        request.uri(),
+        started,
+    );
+    let attribution = std::sync::Arc::new(
+        attribution::RequestAttribution::new(
+            user_agent,
+            client_ip::exported_header_names(&snapshot, true),
+            usage_attr::content_cap(&snapshot),
+            request_id.clone(),
+        )
+        .with_sse(sse),
+    );
     // The access-log line is held on the cell until the guard below finishes
     // the request, which is when both body sizes are known. Written in the
     // request span this middleware runs in, since the guard writes it from
@@ -711,11 +735,7 @@ async fn record_request_telemetry(
         endpoint,
         method: request.method().clone(),
         uri: request.uri().clone(),
-        request_id: request
-            .extensions()
-            .get::<request_id::RequestId>()
-            .map(|id| id.0.clone())
-            .unwrap_or_default(),
+        request_id,
         // Read here rather than off the `ClientContext`, which `/mcp` and
         // `/a2a` never build — a cancelled request on those routes would
         // otherwise be the only one of its family with no trace.
@@ -723,7 +743,7 @@ async fn record_request_telemetry(
             .extensions()
             .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
             .cloned(),
-        started: std::time::Instant::now(),
+        started,
     };
     let _in_flight = InFlightGuard::new(
         state.metrics.clone(),
@@ -761,6 +781,7 @@ async fn record_request_telemetry(
     // The head exists; from here the guard rides the body (see `GuardPhase`).
     guard.attribution.note_head_written();
     capture_streamed_output(&state, endpoint, &response, &guard.attribution);
+    guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
             && http_body::Body::size_hint(response.body())
@@ -864,6 +885,9 @@ impl Drop for TelemetryBody {
         if let Some(inner) = self.inner.take() {
             attribution::sync_scope(&self.guard.attribution, move || drop(inner));
         }
+        if let Some(sse) = &self.guard.attribution.sse {
+            sse.end(aisix_gateway::sse_observe::SseEnd::Dropped);
+        }
     }
 }
 
@@ -901,6 +925,22 @@ impl axum::body::HttpBody for TelemetryBody {
             if let Some(data) = frame.data_ref() {
                 cell.add_response_bytes(data.len() as u64);
                 cell.observe_response_output(data);
+                if let Some(sse) = &cell.sse {
+                    sse.response_bytes(data);
+                }
+            }
+        }
+        if let Some(sse) = &cell.sse {
+            use aisix_gateway::sse_observe::SseEnd;
+            match &polled {
+                std::task::Poll::Ready(Some(Err(_))) => sse.end(SseEnd::BodyError),
+                std::task::Poll::Ready(None) => sse.end(SseEnd::Eof),
+                std::task::Poll::Ready(Some(Ok(_)))
+                    if this.inner.as_ref().is_some_and(|b| b.is_end_stream()) =>
+                {
+                    sse.end(SseEnd::Eof);
+                }
+                _ => {}
             }
         }
         polled

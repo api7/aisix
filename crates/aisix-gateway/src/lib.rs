@@ -41,6 +41,7 @@ pub mod instructions;
 pub mod media_fetch;
 pub mod response_tap;
 pub mod sse;
+pub mod sse_observe;
 pub mod ssrf;
 pub mod structured_output;
 pub mod tool_calls;

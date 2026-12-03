@@ -30,7 +30,12 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use super::policy_conditions::{
+    eval_leaf_values, eval_nodes, validate_nodes, ConditionInput, ConditionNode, PolicyDimension,
+};
 
 use crate::resource::Resource;
 
@@ -253,6 +258,131 @@ pub enum ObjectStoreAuthMode {
     CloudIdentity,
 }
 
+/// Retain the most recent complete SSE frames on each observed side.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
+pub struct SseTail {
+    /// Maximum retained frames per side.
+    #[serde(default = "sse_tail_events")]
+    #[schemars(range(min = 1, max = 32))]
+    pub max_events: u32,
+    /// Maximum original SSE bytes retained per side.
+    #[serde(default = "sse_tail_bytes")]
+    #[schemars(range(min = 256, max = 65536))]
+    pub max_bytes: u32,
+}
+
+const fn sse_tail_events() -> u32 {
+    4
+}
+const fn sse_tail_bytes() -> u32 {
+    4096
+}
+const fn sse_debug_rate() -> f64 {
+    1.0
+}
+const fn sse_debug_requests() -> u32 {
+    50
+}
+const fn sse_debug_bytes() -> u32 {
+    65536
+}
+
+/// Request properties selectable for temporary SSE debug capture.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SseDebugDimension {
+    ApiKey,
+    Model,
+    ModelName,
+    Provider,
+    Operation,
+    RequestId,
+}
+
+impl SseDebugDimension {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::Model => "model",
+            Self::ModelName => "model_name",
+            Self::Provider => "provider",
+            Self::Operation => "operation",
+            Self::RequestId => "request_id",
+        }
+    }
+
+    fn policy_dimension(&self) -> Option<PolicyDimension> {
+        Some(match self {
+            Self::ApiKey => PolicyDimension::ApiKey,
+            Self::Model => PolicyDimension::Model,
+            Self::ModelName => PolicyDimension::ModelName,
+            Self::Provider => PolicyDimension::Provider,
+            Self::Operation | Self::RequestId => return None,
+        })
+    }
+}
+
+/// Temporarily retain SSE from the beginning of matching requests.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
+pub struct SseDebug {
+    /// RFC3339 timestamp at which temporary capture expires.
+    pub expires_at: DateTime<Utc>,
+    /// Non-empty condition tree. Top-level conditions are combined with AND.
+    #[schemars(length(min = 1, max = 16))]
+    pub conditions: Vec<ConditionNode<SseDebugDimension>>,
+    /// Fraction of matching requests selected for temporary capture.
+    #[serde(default = "sse_debug_rate")]
+    #[schemars(range(max = 1))]
+    pub sample_rate: f64,
+    /// Maximum matching requests with temporary capture per gateway.
+    #[serde(default = "sse_debug_requests")]
+    #[schemars(range(min = 1, max = 500))]
+    pub max_requests: u32,
+    /// Maximum original SSE bytes retained per side.
+    #[serde(default = "sse_debug_bytes")]
+    #[schemars(range(min = 256, max = 262144))]
+    pub max_bytes: u32,
+}
+
+impl SseDebug {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.conditions.is_empty() {
+            return Err("SSE debug conditions must contain a condition".into());
+        }
+        if !(self.sample_rate > 0.0 && self.sample_rate <= 1.0) {
+            return Err("SSE debug sample_rate must be greater than zero and at most one".into());
+        }
+        validate_nodes(
+            &self.conditions,
+            &|d| {
+                !matches!(
+                    d,
+                    SseDebugDimension::ModelName | SseDebugDimension::Provider
+                )
+            },
+            |d| d.name().into(),
+        )
+    }
+
+    pub fn matches(&self, input: &ConditionInput<'_>, operation: &str, request_id: &str) -> bool {
+        !self.conditions.is_empty()
+            && eval_nodes(&self.conditions, |leaf| {
+                let values = if let Some(dim) = leaf.dimension.policy_dimension() {
+                    let [parent, group] = input.routing_parents(&dim);
+                    [input.get(&dim), parent, group]
+                } else {
+                    let value = match leaf.dimension {
+                        SseDebugDimension::Operation => operation,
+                        SseDebugDimension::RequestId => request_id,
+                        _ => unreachable!(),
+                    };
+                    [(!value.is_empty()).then_some(value), None, None]
+                };
+                eval_leaf_values(leaf, values.into_iter().flatten())
+            })
+    }
+}
+
 /// Telemetry exporter configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct ObservabilityExporter {
@@ -277,6 +407,14 @@ pub struct ObservabilityExporter {
     /// Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstream_response_headers: Vec<String>,
+
+    /// Optional rolling capture of the SSE response frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_tail: Option<SseTail>,
+
+    /// Optional, time-limited SSE capture for matching requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_debug: Option<SseDebug>,
 
     /// etcd-key uuid. Filled by the loader and never included in the JSON payload.
     #[serde(skip)]
@@ -309,6 +447,56 @@ impl Resource for ObservabilityExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_debug_uses_the_condition_tree_and_keeps_its_dimensions_local() {
+        let mut row = serde_json::json!({
+            "name": "sse",
+            "kind": "object_store",
+            "provider": "s3",
+            "bucket": "sse-logs",
+            "prefix": "test",
+            "auth_mode": "cloud_identity",
+            "sse_tail": {},
+            "sse_debug": {
+                "expires_at": "2026-12-03T02:00:00Z",
+                "conditions": [
+                    {"dimension": "model", "operator": "==", "value": "intermediate"},
+                    {"dimension": "operation", "operator": "in", "value": ["responses", "chat"]},
+                    {"dimension": "request_id", "operator": "~=", "value": "excluded"}
+                ]
+            }
+        });
+        crate::models::validate_observability_exporter(&row).unwrap();
+        crate::models::validate_observability_exporter_lenient(&row).unwrap();
+        let exp: ObservabilityExporter = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(exp.sse_tail.unwrap().max_events, 4);
+        assert_eq!(exp.sse_tail.unwrap().max_bytes, 4096);
+        let debug = exp.sse_debug.unwrap();
+        assert_eq!(debug.sample_rate, 1.0);
+        assert_eq!(debug.max_requests, 50);
+        assert_eq!(debug.max_bytes, 65536);
+        let input = ConditionInput {
+            model: Some("target"),
+            routing_parent_model: Some("entry"),
+            routing_group_model: Some("intermediate"),
+            ..Default::default()
+        };
+        assert!(debug.matches(&input, "responses", "example"));
+        assert!(!debug.matches(&input, "embeddings", "example"));
+        assert!(!debug.matches(&input, "responses", ""));
+        assert!(!debug.matches(&input, "responses", "excluded"));
+        assert!(serde_json::from_value::<ConditionNode>(
+            serde_json::json!({"dimension": "operation", "operator": "==", "value": "responses"})
+        )
+        .is_err());
+
+        row["sse_debug"]["conditions"][2]["operator"] = serde_json::json!("~~");
+        assert!(crate::models::validate_observability_exporter(&row).is_err());
+        assert!(crate::models::validate_observability_exporter_lenient(&row).is_err());
+        row["sse_debug"]["conditions"] = serde_json::json!([]);
+        assert!(crate::models::validate_observability_exporter(&row).is_err());
+    }
 
     const VALID_OTLP: &str = r#"{
         "name": "honeycomb-prod",

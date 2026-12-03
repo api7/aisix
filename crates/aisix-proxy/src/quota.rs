@@ -144,6 +144,21 @@ fn condition_input<'a>(
     }
 }
 
+fn note_sse_condition_input(input: &ConditionInput<'_>) {
+    aisix_gateway::response_tap::note_sse_model_scope(|| {
+        aisix_gateway::response_tap::SseModelScope {
+            api_key: input.api_key.map(str::to_owned),
+            model: input.model.map(str::to_owned),
+            model_name: input.model_name.map(str::to_owned),
+            provider: input.provider.map(str::to_owned),
+            parent: input.routing_parent_model.map(str::to_owned),
+            parent_name: input.routing_parent_model_name.map(str::to_owned),
+            group: input.routing_group_model.map(str::to_owned),
+            group_name: input.routing_group_model_name.map(str::to_owned),
+        }
+    });
+}
+
 fn with_provider_key<'a>(
     mut input: ConditionInput<'a>,
     key: Option<&'a ResourceEntry<ProviderKey>>,
@@ -827,6 +842,7 @@ pub(crate) async fn enforce_single_attempt(
         budget.check_provider_key(id)?;
     }
     let input = with_provider_key(condition_input(auth, model_rl, None), provider_key);
+    note_sse_condition_input(&input);
     match reserve_target_layers(
         state,
         snapshot,
@@ -978,6 +994,7 @@ pub(crate) async fn reserve_ensemble(
         condition_input(auth, Some(model), routing_parent),
         provider_key,
     );
+    note_sse_condition_input(&input);
     let phase = match layer {
         EnsembleQuota::Subcall => PolicyPhase::ModelSubcall,
         EnsembleQuota::Attempt => PolicyPhase::EnsembleAttempt,
@@ -1360,15 +1377,29 @@ impl<'a> TargetGate<'a> {
                 return Err(error);
             }
         }
-        if direct && !has_resource_policy {
-            self.admitted = true;
-            return Ok(None);
-        }
         let name = if direct {
             self.requested_model
         } else {
             target_name
         };
+        if aisix_gateway::response_tap::observes_sse() {
+            let parent = self.parent;
+            note_sse_condition_input(&ConditionInput {
+                api_key: Some(&auth.entry.id),
+                model: Some(target_entry_id),
+                model_name: Some(name),
+                provider: target.provider.as_deref(),
+                routing_parent_model: parent.map(|p| p.entry_id),
+                routing_parent_model_name: parent.map(|p| p.name),
+                routing_group_model: parent.and_then(|p| p.group).map(|g| g.entry_id),
+                routing_group_model_name: parent.and_then(|p| p.group).map(|g| g.name),
+                ..Default::default()
+            });
+        }
+        if direct && !has_resource_policy {
+            self.admitted = true;
+            return Ok(None);
+        }
         let mrl = ModelRateLimit::from_model(name, target_entry_id, target);
         let input = with_provider_key(
             condition_input(auth, Some(&mrl), self.parent),

@@ -2268,6 +2268,14 @@ fn add_variant_titles(doc: &mut Value) {
                 "Semantic router",
             ],
         ),
+        (
+            "/components/schemas/ConditionNode/anyOf",
+            &["Condition", "Condition group"],
+        ),
+        (
+            "/components/schemas/ConditionValue/anyOf",
+            &["Single value", "List of values"],
+        ),
         ("/components/schemas/DistanceMetric/oneOf", &["Cosine"]),
         ("/components/schemas/Aggregation/oneOf", &["Max"]),
         (

@@ -434,15 +434,27 @@ impl HttpBridge {
     /// wire — the claimed set is read before anything fills a slot, so the
     /// suppression and the delivery cannot disagree.
     fn prepare(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        use aisix_gateway::response_tap::{
+            note_sse_credential, note_sse_credential_headers, SseCredential,
+        };
+
+        note_sse_credential(SseCredential::Url(&self.upstream.url));
         let forwarded = &self.forwarded_client_headers;
         let claims = |name: &str| forwarded.iter().any(|(n, _)| n.as_str() == name);
         let req = req.header(VERSION_HEADER, self.upstream.protocol_version.as_wire_str());
         let req = match &self.upstream.auth {
             A2aAuth::None => req,
-            A2aAuth::Bearer(token) if !claims("authorization") => req.bearer_auth(token),
-            A2aAuth::ApiKey(key) if !claims(API_KEY_HEADER) => req.header(API_KEY_HEADER, key),
+            A2aAuth::Bearer(token) if !claims("authorization") => {
+                note_sse_credential(SseCredential::Secret(token));
+                req.bearer_auth(token)
+            }
+            A2aAuth::ApiKey(key) if !claims(API_KEY_HEADER) => {
+                note_sse_credential(SseCredential::Secret(key));
+                req.header(API_KEY_HEADER, key)
+            }
             A2aAuth::Bearer(_) | A2aAuth::ApiKey(_) => req,
         };
+        note_sse_credential_headers(forwarded.iter().map(|(name, value)| (name, value)));
         forwarded.iter().fold(req, |req, (name, value)| {
             req.header(name.clone(), value.clone())
         })

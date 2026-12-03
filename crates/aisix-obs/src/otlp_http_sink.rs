@@ -27,9 +27,9 @@
 //! - **`sample_rate`** — fraction of requests exported, decided per REQUEST
 //!   from a deterministic FNV-1a hash of `request_id` (absent = 1.0). The
 //!   decision happens at fan-out time, before any pipeline work, so a
-//!   dropped request enqueues nothing for that exporter; and because every
-//!   attempt span of one request shares the `request_id`, a trace is
-//!   exported whole or not at all — consistently across retries/fallbacks.
+//!   ordinary sampling decision applies consistently across retries and
+//!   fallbacks. A matching temporary SSE capture exports its attempt even
+//!   when ordinary sampling would skip it.
 //! - **`content_mode` / `content_max_bytes`** — same opt-in content capture
 //!   the SLS / Datadog sinks use ([`content_record`]); under `full` a
 //!   complete message exchange is carried as the conventions' structured
@@ -45,7 +45,7 @@
 //!   actually asks for it; the JSON-over-HTTP form works against every
 //!   receiver in the wild and avoids pulling in tonic on the hot path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ use aisix_core::models::{
     ObservabilityExporter, OtlpHttpConfig, SlsContentMode,
 };
 use aisix_core::snapshot::SnapshotHandle;
+use aisix_core::ResourceEntry;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -66,6 +67,7 @@ use crate::sink::{
     SinkAck, SinkCapabilities, SinkContent, SinkError, SinkHealth, SinkRecord, SinkResult,
     SinkStatsSnapshot,
 };
+use crate::sse_diagnostics::SseExport;
 use crate::usage::UsageEvent;
 
 /// Wall-clock duration of an OTLP/HTTP POST before we abandon it.
@@ -113,6 +115,13 @@ struct FanOutInner {
     /// The resource `service.name` every OTLP export carries, once
     /// [`OtlpHttpFanOut::set_service_name`] hands it over.
     service_name: std::sync::OnceLock<String>,
+    sse_sessions: parking_lot::Mutex<HashMap<String, SseDebugSession>>,
+    sse_queue: Arc<tokio::sync::Semaphore>,
+}
+
+struct SseDebugSession {
+    exporter: Arc<ResourceEntry<ObservabilityExporter>>,
+    used: u32,
 }
 
 /// Delivery tuning for otlp exporter pipelines. A short flush keeps a
@@ -158,8 +167,46 @@ impl OtlpHttpFanOut {
                 client,
                 published: std::sync::OnceLock::new(),
                 service_name: std::sync::OnceLock::new(),
+                sse_sessions: Default::default(),
+                sse_queue: Arc::new(tokio::sync::Semaphore::new(32 * 1024 * 1024)),
             }),
         }
+    }
+
+    pub fn reserve_sse_debug(
+        &self,
+        exporter: &Arc<ResourceEntry<ObservabilityExporter>>,
+        request_id: &str,
+    ) -> bool {
+        let Some(debug) = exporter.value.sse_debug.as_ref() else {
+            return false;
+        };
+        if debug.expires_at <= chrono::Utc::now()
+            || !sse_debug_should_sample(debug.sample_rate, salted_request_hash(request_id))
+        {
+            return false;
+        }
+        let mut sessions = self.inner.sse_sessions.lock();
+        let session = sessions
+            .entry(exporter.id.clone())
+            .or_insert_with(|| SseDebugSession {
+                exporter: Arc::clone(exporter),
+                used: 0,
+            });
+        if session.exporter.revision > exporter.revision {
+            return false;
+        }
+        if session.exporter.revision != exporter.revision {
+            if session.exporter.value.sse_debug != exporter.value.sse_debug {
+                session.used = 0;
+            }
+            session.exporter = Arc::clone(exporter);
+        }
+        if session.used >= debug.max_requests {
+            return false;
+        }
+        session.used += 1;
+        true
     }
 
     /// Name the service OTLP exports report as `service.name` — the
@@ -225,6 +272,20 @@ impl OtlpHttpFanOut {
     ) where
         I: IntoIterator<Item = &'a ObservabilityExporter>,
     {
+        self.fan_out_with_sse(event, content, trace, facts, None, exporters);
+    }
+
+    pub fn fan_out_with_sse<'a, I>(
+        &self,
+        event: &UsageEvent,
+        content: Option<&CapturedContent>,
+        trace: Option<&crate::trace::TraceEmission>,
+        facts: Option<&Arc<crate::genai::SpanFacts>>,
+        sse: Option<&SseExport>,
+        exporters: I,
+    ) where
+        I: IntoIterator<Item = &'a ObservabilityExporter>,
+    {
         let settled;
         let event = match event.settled_cache_creation_ttl() {
             ttl if ttl == event.cache_creation_ttl => event,
@@ -239,10 +300,13 @@ impl OtlpHttpFanOut {
         // The shared metadata-only record, built once on first sighting and
         // reused by every exporter that does not capture content.
         let mut metadata_record: Option<Arc<SinkRecord>> = None;
+        let sse_summary = sse.map(SseExport::summary);
         for exp in exporters {
             if !exp.enabled {
                 continue;
             }
+
+            let capture = sse.and_then(|sse| sse.capture(exp));
 
             // Dispatch on kind: each arm fingerprints its delivery-relevant
             // config (so a dashboard edit rebuilds the pipeline) and lazily
@@ -259,7 +323,9 @@ impl OtlpHttpFanOut {
                     // still see the event). Deterministic on `request_id`, so
                     // every attempt span of one request drops or ships
                     // together.
-                    if !otlp_should_sample(cfg.sample_rate, &event.request_id) {
+                    if !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full())
+                        && !otlp_should_sample(cfg.sample_rate, &event.request_id)
+                    {
                         continue;
                     }
                     let fingerprint = fingerprint_otlp(cfg);
@@ -312,7 +378,8 @@ impl OtlpHttpFanOut {
                     )
                 }
                 ExporterKind::ObjectStore(cfg) => {
-                    let fingerprint = fingerprint_object_store(cfg);
+                    let sse_raw = exp.sse_tail.is_some() || exp.sse_debug.is_some();
+                    let fingerprint = fingerprint_object_store(cfg, sse_raw);
                     let name = exp.name.clone();
                     let cfg = cfg.clone();
                     self.inner.exporters.get_or_create_if(
@@ -325,7 +392,7 @@ impl OtlpHttpFanOut {
                             // an un-buildable backend yield a sink that reports
                             // the reason via delivery health (never a silent
                             // drop) — mirroring the SLS path.
-                            build_object_store_sink(name, &cfg)
+                            build_object_store_sink(name, &cfg, sse_raw)
                         },
                     )
                 }
@@ -370,7 +437,7 @@ impl OtlpHttpFanOut {
             // that selects any gets a record of its own.
             let selects_headers =
                 !exp.request_headers.is_empty() || !exp.upstream_response_headers.is_empty();
-            let record = content_record(&exp.kind, event, content, trace, facts)
+            let mut record = content_record(&exp.kind, event, content, trace, facts)
                 .map(|record| {
                     if selects_headers {
                         Arc::new(Arc::unwrap_or_clone(record).with_exporter_headers(
@@ -401,6 +468,32 @@ impl OtlpHttpFanOut {
                         )
                     }))
                 });
+            if let Some(summary) = &sse_summary {
+                let record = Arc::make_mut(&mut record);
+                record.sse_summary = Some(summary.clone());
+                if let (Some(sse), Some((binding, mode, tail))) = (sse, capture) {
+                    let mut capture = sse.encode(&binding, mode);
+                    let fallback = tail.map(|tail| sse.encode(&binding, tail));
+                    let bytes =
+                        capture.wire_bytes + fallback.as_ref().map_or(0, |tail| tail.wire_bytes);
+                    if bytes > 0 {
+                        let permit = self
+                            .inner
+                            .sse_queue
+                            .clone()
+                            .try_acquire_many_owned((2 * bytes) as u32);
+                        match permit {
+                            Ok(permit) => {
+                                record.sse_queue_permit = Some(Arc::new(permit));
+                                record.sse_binding = Some(binding);
+                                record.sse_tail_fallback = fallback.map(Arc::new);
+                            }
+                            Err(_) => capture = capture.omitted("queue_capacity"),
+                        }
+                    }
+                    record.sse_capture = Some(Arc::new(capture));
+                }
+            }
             handle.try_enqueue(record);
         }
     }
@@ -445,6 +538,10 @@ impl OtlpHttpFanOut {
                     .map(|e| e.value.name.clone())
                     .collect();
                 self.gc(&live);
+                self.inner
+                    .sse_sessions
+                    .lock()
+                    .retain(|id, _| snap.observability_exporters.get_by_id(id).is_some());
                 reaped = Some(generation);
             }
             tokio::select! {
@@ -544,10 +641,21 @@ fn otlp_should_sample(rate: Option<f64>, request_id: &str) -> bool {
         return false;
     }
     let threshold = (rate * SAMPLE_PRECISION as f64).round() as u64;
+    salted_request_hash(request_id) % SAMPLE_PRECISION < threshold
+}
+
+fn sse_debug_should_sample(rate: f64, hash: u64) -> bool {
+    // An integer hash strictly below rate × 2^64 is equivalent to
+    // comparing it with the ceiling of that product. Even a positive
+    // rate below one bucket can therefore select hash zero.
+    rate >= 1.0 || hash < (rate * (u64::MAX as f64)).ceil() as u64
+}
+
+fn salted_request_hash(request_id: &str) -> u64 {
     let mut salted = [0u8; 8].to_vec();
     salted.copy_from_slice(&sample_salt().to_le_bytes());
     salted.extend_from_slice(request_id.as_bytes());
-    fnv1a_64(&salted) % SAMPLE_PRECISION < threshold
+    fnv1a_64(&salted)
 }
 
 /// FNV-1a 64-bit — implemented inline (a fold over two constants) so the
@@ -647,7 +755,7 @@ pub fn content_capture_cap<'a>(
 /// compression / credential_ref), never the resolved cloud key — rotating the
 /// secret under the *same* reference therefore takes effect on the next DP
 /// restart, not live. Any field change rebuilds the pipeline.
-fn fingerprint_object_store(cfg: &ObjectStoreConfig) -> u64 {
+fn fingerprint_object_store(cfg: &ObjectStoreConfig, sse_raw: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     cfg.provider.hash(&mut hasher);
@@ -657,6 +765,8 @@ fn fingerprint_object_store(cfg: &ObjectStoreConfig) -> u64 {
     cfg.endpoint.hash(&mut hasher);
     cfg.compression.hash(&mut hasher);
     cfg.credential_ref.hash(&mut hasher);
+    cfg.auth_mode.hash(&mut hasher);
+    sse_raw.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1178,6 +1288,18 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     let operation = genai_operation_name(event);
 
     let mut attributes = joining_attributes(event, exporter_name);
+    if let Some(summary) = &record.sse_summary {
+        attributes.push(attr_string(
+            "sse_summary",
+            &serde_json::to_string(summary).unwrap_or_default(),
+        ));
+    }
+    if let Some(capture) = &record.sse_capture {
+        attributes.push(attr_string(
+            "sse_capture",
+            &serde_json::to_string(capture.as_ref()).unwrap_or_default(),
+        ));
+    }
     if let Some(operation) = operation {
         attributes.push(attr_string("gen_ai.operation.name", operation));
     }
@@ -1895,6 +2017,74 @@ mod tests {
         let mut event = sample_event();
         event.attempt_index = 1;
         SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true)))
+    }
+
+    #[tokio::test]
+    async fn disabled_exporter_does_not_create_an_sse_pipeline() {
+        let fan_out = OtlpHttpFanOut::new();
+        let snapshot = AisixSnapshot::new();
+        let exporter: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+            "name": "disabled",
+            "enabled": false,
+            "kind": "otlp_http",
+            "endpoint": "http://example.invalid/v1/traces",
+            "sse_tail": {},
+        }))
+        .unwrap();
+        snapshot.observability_exporters.insert(ResourceEntry::new(
+            "disabled",
+            exporter.clone(),
+            1,
+        ));
+        let observed = SseExport {
+            upstream: Some(
+                aisix_gateway::sse_observe::SseRecorder::new(
+                    std::time::Instant::now(),
+                    200,
+                    false,
+                    false,
+                    vec![aisix_gateway::sse_observe::SseTarget {
+                        id: "disabled".to_string(),
+                        revision: 1,
+                        expires_at: None,
+                        mode: aisix_gateway::sse_observe::SseMode::Tail {
+                            max_events: 4,
+                            max_bytes: 4096,
+                        },
+                    }],
+                )
+                .into_side(),
+            ),
+            downstream: None,
+            snapshot: SnapshotHandle::new(snapshot),
+            redactor: ErrorRedactor::default(),
+            blocked: false,
+            protected_upstream: false,
+        };
+        fan_out.fan_out_with_sse(
+            &UsageEvent::default(),
+            None,
+            None,
+            None,
+            Some(&observed),
+            [&exporter],
+        );
+        assert!(fan_out.exporter_stats().is_empty());
+    }
+
+    #[test]
+    fn debug_sampling_has_no_ordinary_sampling_floor() {
+        let rate = 0.00001;
+        assert!(!otlp_should_sample(
+            Some(rate),
+            "zero-rounded-ordinary-sample"
+        ));
+        assert!(sse_debug_should_sample(rate, 0));
+        assert!(sse_debug_should_sample(rate, u64::MAX / 110_000));
+        assert!(!sse_debug_should_sample(rate, u64::MAX / 90_000));
+        assert!(sse_debug_should_sample(f64::MIN_POSITIVE, 0));
+        assert!(!sse_debug_should_sample(0.0, 0));
+        assert!(sse_debug_should_sample(1.0, u64::MAX));
     }
 
     /// The hierarchy contract (AISIX-Cloud#1279): a terminal record with a

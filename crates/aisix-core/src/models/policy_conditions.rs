@@ -419,10 +419,10 @@ impl ConditionOperator {
     /// (UUID values) take equality/set operators only; string dimensions
     /// additionally take the regex pair. The remaining tokens are wire
     /// vocabulary reserved for future array/numeric/IP dimensions.
-    fn admitted_by(self, dimension: &PolicyDimension) -> bool {
+    fn admitted_by(self, identity: bool) -> bool {
         match self {
             Self::Eq | Self::Ne | Self::In => true,
-            Self::Regex | Self::RegexCi => !dimension.is_identity(),
+            Self::Regex | Self::RegexCi => !identity,
             Self::Has | Self::Gt | Self::Ge | Self::Lt | Self::Le | Self::IpMatch => false,
         }
     }
@@ -463,8 +463,9 @@ pub enum ConditionValue {
 /// One condition leaf: `dimension operator value`, with `negate` as the
 /// lua-resty-expr `!` prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PolicyCondition {
-    pub dimension: PolicyDimension,
+#[schemars(rename = "PolicyCondition")]
+pub struct PolicyCondition<D = PolicyDimension> {
+    pub dimension: D,
     pub operator: ConditionOperator,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negate: bool,
@@ -473,11 +474,12 @@ pub struct PolicyCondition {
 
 /// A group node combining child nodes under an explicit AND/OR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ConditionGroup {
+#[schemars(rename = "ConditionGroup")]
+pub struct ConditionGroup<D = PolicyDimension> {
     pub logic: ConditionLogic,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negate: bool,
-    pub children: Vec<ConditionNode>,
+    pub children: Vec<ConditionNode<D>>,
 }
 
 /// A slot in a condition list: leaf or nested group. Untagged — the
@@ -488,9 +490,10 @@ pub struct ConditionGroup {
 /// `OnEmbeddingFailure` in the model schema).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
-pub enum ConditionNode {
-    Leaf(PolicyCondition),
-    Group(ConditionGroup),
+#[schemars(rename = "ConditionNode")]
+pub enum ConditionNode<D = PolicyDimension> {
+    Leaf(PolicyCondition<D>),
+    Group(ConditionGroup<D>),
 }
 
 /// Validate a condition tree's structural caps and per-leaf shape:
@@ -505,9 +508,19 @@ pub enum ConditionNode {
 /// file source call it after parse and reject the whole row on error —
 /// a policy is enforced exactly as written or not at all.
 pub fn validate_condition_nodes(nodes: &[ConditionNode]) -> Result<(), String> {
+    validate_nodes(nodes, &PolicyDimension::is_identity, |d| {
+        d.name().into_owned()
+    })
+}
+
+pub(super) fn validate_nodes<D>(
+    nodes: &[ConditionNode<D>],
+    identity: &impl Fn(&D) -> bool,
+    name: impl Fn(&D) -> String,
+) -> Result<(), String> {
     let mut leaves = 0usize;
     for node in nodes {
-        validate_node(node, 1, &mut leaves)?;
+        validate_node(node, 1, &mut leaves, identity, &name)?;
     }
     if leaves > MAX_CONDITION_LEAVES {
         return Err(format!(
@@ -517,7 +530,13 @@ pub fn validate_condition_nodes(nodes: &[ConditionNode]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_node(node: &ConditionNode, depth: usize, leaves: &mut usize) -> Result<(), String> {
+fn validate_node<D>(
+    node: &ConditionNode<D>,
+    depth: usize,
+    leaves: &mut usize,
+    identity: &impl Fn(&D) -> bool,
+    name: &impl Fn(&D) -> String,
+) -> Result<(), String> {
     if depth > MAX_CONDITION_DEPTH {
         return Err(format!(
             "conditions nest deeper than {MAX_CONDITION_DEPTH} levels"
@@ -526,23 +545,27 @@ fn validate_node(node: &ConditionNode, depth: usize, leaves: &mut usize) -> Resu
     match node {
         ConditionNode::Leaf(leaf) => {
             *leaves += 1;
-            validate_leaf(leaf)
+            validate_leaf(leaf, identity(&leaf.dimension), name)
         }
         ConditionNode::Group(group) => {
             if group.children.is_empty() {
                 return Err("condition group has no children".into());
             }
             for child in &group.children {
-                validate_node(child, depth + 1, leaves)?;
+                validate_node(child, depth + 1, leaves, identity, name)?;
             }
             Ok(())
         }
     }
 }
 
-fn validate_leaf(leaf: &PolicyCondition) -> Result<(), String> {
-    let ctx = |msg: String| format!("condition on `{}`: {msg}", leaf.dimension);
-    if !leaf.operator.admitted_by(&leaf.dimension) {
+fn validate_leaf<D>(
+    leaf: &PolicyCondition<D>,
+    identity: bool,
+    name: &impl Fn(&D) -> String,
+) -> Result<(), String> {
+    let ctx = |msg: String| format!("condition on `{}`: {msg}", name(&leaf.dimension));
+    if !leaf.operator.admitted_by(identity) {
         return Err(ctx(format!(
             "operator `{}` is not supported on this dimension",
             leaf.operator
@@ -693,16 +716,23 @@ fn tag<'a>(tags: Option<&'a Tags>, key: &str) -> Option<&'a str> {
 /// Evaluate a condition list against the request (implicit AND across
 /// the slice; an empty list matches everything).
 pub fn eval_condition_nodes(nodes: &[ConditionNode], input: &ConditionInput<'_>) -> bool {
-    nodes.iter().all(|n| eval_node(n, input))
+    eval_nodes(nodes, |leaf| eval_leaf(leaf, input))
 }
 
-fn eval_node(node: &ConditionNode, input: &ConditionInput<'_>) -> bool {
+pub(super) fn eval_nodes<D>(
+    nodes: &[ConditionNode<D>],
+    matches: impl Fn(&PolicyCondition<D>) -> bool,
+) -> bool {
+    nodes.iter().all(|n| eval_node(n, &matches))
+}
+
+fn eval_node<D>(node: &ConditionNode<D>, matches: &impl Fn(&PolicyCondition<D>) -> bool) -> bool {
     match node {
-        ConditionNode::Leaf(leaf) => eval_leaf(leaf, input),
+        ConditionNode::Leaf(leaf) => matches(leaf),
         ConditionNode::Group(group) => {
             let raw = match group.logic {
-                ConditionLogic::And => group.children.iter().all(|c| eval_node(c, input)),
-                ConditionLogic::Or => group.children.iter().any(|c| eval_node(c, input)),
+                ConditionLogic::And => group.children.iter().all(|c| eval_node(c, matches)),
+                ConditionLogic::Or => group.children.iter().any(|c| eval_node(c, matches)),
             };
             raw != group.negate
         }
@@ -717,6 +747,13 @@ fn eval_leaf(leaf: &PolicyCondition, input: &ConditionInput<'_>) -> bool {
         .get(&leaf.dimension)
         .into_iter()
         .chain(input.routing_parents(&leaf.dimension).into_iter().flatten());
+    eval_leaf_values(leaf, values)
+}
+
+pub(super) fn eval_leaf_values<'a, D>(
+    leaf: &PolicyCondition<D>,
+    values: impl Iterator<Item = &'a str>,
+) -> bool {
     // Model dimensions carry a {dispatched target, requested parent}
     // pair on a routing dispatch (plus the group between them under a
     // semantic router) — the request's model-identity SET.
@@ -867,7 +904,7 @@ fn eval_partial_leaf(
     raw.map(|r| r != leaf.negate)
 }
 
-fn eval_operator(leaf: &PolicyCondition, var: &str) -> bool {
+fn eval_operator<D>(leaf: &PolicyCondition<D>, var: &str) -> bool {
     match (leaf.operator, &leaf.value) {
         (ConditionOperator::Eq, ConditionValue::One(v)) => var == v,
         (ConditionOperator::Ne, ConditionValue::One(v)) => var != v,

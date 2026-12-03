@@ -13,11 +13,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use aisix_core::{snapshot::SnapshotHandle, AisixSnapshot};
 
 use bytes::{Buf, Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use http::header;
+
+use crate::sse_observe::{SseEnd, SseRecorder, SseSide};
+use aisix_core::models::ConditionInput;
 
 /// The longest value recorded per header, in characters.
 const MAX_VALUE_CHARS: usize = 256;
@@ -96,6 +102,7 @@ pub struct UpstreamResponseCapture {
     /// See [`provider_request_id`].
     pub request_id: String,
     body: Option<Arc<UpstreamBodyTap>>,
+    pub sse: Option<Arc<SseHttpTap>>,
 }
 
 impl UpstreamResponseCapture {
@@ -105,6 +112,7 @@ impl UpstreamResponseCapture {
             && self.headers.is_empty()
             && self.request_id.is_empty()
             && self.body.is_none()
+            && self.sse.is_none()
     }
 
     pub fn take_body(&mut self) -> Option<CapturedUpstreamBody> {
@@ -243,7 +251,7 @@ impl UpstreamBodyTap {
 
 /// One request's response-header capture: the names its exporters asked
 /// for, and what the latest upstream response carried.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ResponseHeaderTap {
     names: Vec<String>,
     /// Whether an exporter of this request runs at `content_mode: full`.
@@ -252,6 +260,9 @@ pub struct ResponseHeaderTap {
     protects_output: AtomicBool,
     request_id: String,
     latest: Mutex<UpstreamResponseCapture>,
+    sse: Option<SseObserver>,
+    sse_credential: Option<SseCredentialObserver>,
+    sse_model: Mutex<SseModelScope>,
 }
 
 impl ResponseHeaderTap {
@@ -262,6 +273,19 @@ impl ResponseHeaderTap {
             request_id,
             ..Self::default()
         }
+    }
+
+    pub fn set_sse_observer(
+        &mut self,
+        observer: SseObserver,
+        credential: Option<SseCredentialObserver>,
+    ) {
+        self.sse = Some(observer);
+        self.sse_credential = credential;
+    }
+
+    pub fn sse_model_scope(&self) -> SseModelScope {
+        self.sse_model.lock().unwrap().clone()
     }
 
     pub fn protects_output(&self) -> bool {
@@ -275,6 +299,9 @@ impl ResponseHeaderTap {
             body_cap: self.body_cap,
             protects_output: AtomicBool::new(self.protects_output()),
             request_id: self.request_id.clone(),
+            sse: self.sse.clone(),
+            sse_credential: self.sse_credential.clone(),
+            sse_model: Mutex::new(self.sse_model.lock().unwrap().clone()),
             ..Self::default()
         })
     }
@@ -310,6 +337,7 @@ impl ResponseHeaderTap {
             headers: capture_header_values(headers, &self.names),
             request_id: provider_request_id(headers),
             body,
+            sse: None,
         };
     }
 
@@ -385,6 +413,7 @@ pub fn clear_upstream_body() {
     let _ = TAP.try_with(|tap| {
         let mut capture = tap.lock();
         capture.body = None;
+        capture.sse = None;
         capture.received = false;
         capture.caller_credential = false;
     });
@@ -466,10 +495,10 @@ fn tap_http_response(
     if let Some(capture) = capture {
         response.extensions_mut().insert(capture);
     }
-    response
+    tap_sse(response, false)
 }
 
-fn has_content_encoding(headers: &http::HeaderMap) -> bool {
+pub fn has_content_encoding(headers: &http::HeaderMap) -> bool {
     headers
         .get_all(header::CONTENT_ENCODING)
         .iter()
@@ -520,6 +549,280 @@ fn text_content_type(headers: &http::HeaderMap) -> Option<UpstreamBodyFormat> {
     }
 }
 
+/// Called when an HTTP response enters an SSE reader, before it consumes bytes.
+pub type SseObserver =
+    Arc<dyn Fn(u16, bool, bool, &SseModelScope) -> Arc<SseHttpTap> + Send + Sync>;
+
+pub enum SseCredential<'a> {
+    Header(&'a str),
+    Secret(&'a str),
+    Url(&'a str),
+}
+
+pub type SseCredentialObserver = Arc<dyn Fn(SseCredential<'_>) + Send + Sync>;
+
+pub fn note_sse_credential(credential: SseCredential<'_>) {
+    let _ = TAP.try_with(|tap| {
+        if let Some(observe) = &tap.sse_credential {
+            observe(credential);
+        }
+    });
+}
+
+pub fn note_sse_credential_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a http::HeaderName, &'a http::HeaderValue)>,
+) {
+    let _ = TAP.try_with(|tap| {
+        let Some(observe) = &tap.sse_credential else {
+            return;
+        };
+        for (name, value) in headers {
+            if value.is_sensitive()
+                || aisix_core::forwarded_headers::CREDENTIAL_SLOT_HEADERS.contains(&name.as_str())
+            {
+                if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
+                    observe(SseCredential::Header(value));
+                    if name == header::COOKIE {
+                        for (_, token) in value.split(';').filter_map(|pair| pair.split_once('=')) {
+                            observe(SseCredential::Secret(token.trim()));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[derive(Clone, Default)]
+pub struct SseModelScope {
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub model_name: Option<String>,
+    pub provider: Option<String>,
+    pub parent: Option<String>,
+    pub parent_name: Option<String>,
+    pub group: Option<String>,
+    pub group_name: Option<String>,
+}
+
+impl SseModelScope {
+    pub fn condition_input(&self) -> ConditionInput<'_> {
+        ConditionInput {
+            api_key: self.api_key.as_deref(),
+            model: self.model.as_deref(),
+            model_name: self.model_name.as_deref(),
+            provider: self.provider.as_deref(),
+            routing_parent_model: self.parent.as_deref(),
+            routing_parent_model_name: self.parent_name.as_deref(),
+            routing_group_model: self.group.as_deref(),
+            routing_group_model_name: self.group_name.as_deref(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Set the same model scope that the target policy gate evaluated for this attempt.
+pub fn note_sse_model_scope(input: impl FnOnce() -> SseModelScope) {
+    let _ = TAP.try_with(|tap| {
+        if tap.sse.is_some() {
+            *tap.sse_model.lock().unwrap() = input();
+        }
+    });
+}
+
+pub fn note_sse_provider(provider: &str) {
+    let _ = TAP.try_with(|tap| {
+        if tap.sse.is_some() && !provider.is_empty() {
+            let mut scope = tap.sse_model.lock().unwrap();
+            if scope.provider.is_none() {
+                scope.provider = Some(provider.to_owned());
+            }
+        }
+    });
+}
+
+pub fn observes_sse() -> bool {
+    TAP.try_with(|tap| tap.sse.is_some()).unwrap_or(false)
+}
+
+#[derive(Debug)]
+pub struct SseHttpTap {
+    observed: Mutex<SseObservation>,
+    stop_watch: OnceLock<tokio::task::AbortHandle>,
+}
+
+#[derive(Debug)]
+struct SseObservation {
+    recorder: Option<SseRecorder>,
+    live: Option<LiveCapture>,
+}
+
+struct LiveCapture {
+    snapshot: SnapshotHandle<AisixSnapshot>,
+    version: Option<u64>,
+    deadline: Option<SystemTime>,
+}
+
+impl std::fmt::Debug for LiveCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveCapture")
+            .field("version", &self.version)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SseObservation {
+    fn refresh(&mut self) -> Option<Option<SystemTime>> {
+        let live = self.live.as_mut()?;
+        let recorder = self.recorder.as_mut()?;
+        let version = live.snapshot.version();
+        let now = SystemTime::now();
+        if live.version != Some(version) || live.deadline.is_some_and(|at| at <= now) {
+            recorder.prune_capture(&live.snapshot.load(), now);
+            if !recorder.retains_raw() {
+                self.live = None;
+                return None;
+            }
+            live.version = Some(version);
+            live.deadline = recorder.capture_deadline();
+        }
+        Some(live.deadline)
+    }
+}
+
+impl SseHttpTap {
+    pub fn new(recorder: SseRecorder, snapshot: SnapshotHandle<AisixSnapshot>) -> Arc<Self> {
+        let watch = recorder.retains_raw();
+        let live = watch.then(|| LiveCapture {
+            snapshot: snapshot.clone(),
+            version: None,
+            deadline: recorder.capture_deadline(),
+        });
+        let tap = Arc::new(Self {
+            observed: Mutex::new(SseObservation {
+                recorder: Some(recorder),
+                live,
+            }),
+            stop_watch: OnceLock::new(),
+        });
+        if watch {
+            let weak = Arc::downgrade(&tap);
+            let mut changes = snapshot.subscribe();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Some(deadline) = weak
+                        .upgrade()
+                        .and_then(|tap| tap.observed.lock().unwrap().refresh())
+                    else {
+                        return;
+                    };
+                    if let Some(deadline) = deadline {
+                        // Recheck wall time even if it changes while this stream is idle.
+                        let wait = deadline
+                            .duration_since(SystemTime::now())
+                            .unwrap_or_default()
+                            .min(Duration::from_secs(1));
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {},
+                            change = changes.changed() => if change.is_err() { return },
+                        }
+                    } else if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let _ = tap.stop_watch.set(task.abort_handle());
+        }
+        tap
+    }
+
+    pub fn take(&self) -> Option<SseSide> {
+        let mut observation = self.observed.lock().unwrap();
+        observation.refresh();
+        let side = observation.recorder.take().map(SseRecorder::into_side);
+        if let Some(watch) = self.stop_watch.get() {
+            watch.abort();
+        }
+        side
+    }
+
+    pub fn feed(&self, bytes: &[u8]) {
+        self.observe(|recorder| recorder.feed(bytes));
+    }
+
+    pub fn finish(&self, end: SseEnd) {
+        self.observe(|recorder| recorder.finish(end));
+    }
+
+    fn observe(&self, f: impl FnOnce(&mut SseRecorder)) {
+        let mut observation = self.observed.lock().unwrap();
+        observation.refresh();
+        if let Some(recorder) = observation.recorder.as_mut() {
+            f(recorder);
+        }
+    }
+}
+
+impl Drop for SseHttpTap {
+    fn drop(&mut self) {
+        if let Some(watch) = self.stop_watch.get() {
+            watch.abort();
+        }
+    }
+}
+
+impl std::fmt::Debug for ResponseHeaderTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseHeaderTap").finish_non_exhaustive()
+    }
+}
+
+pub fn is_sse(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn tap_sse(mut response: reqwest::Response, inferred: bool) -> reqwest::Response {
+    let _ = TAP.try_with(|tap| {
+        let existing = response.extensions().get::<Arc<SseHttpTap>>().cloned();
+        if let Some(existing) = existing {
+            tap.lock().sse = Some(existing);
+        } else if let Some(observe) = &tap.sse {
+            if inferred || is_sse(response.headers()) {
+                let observed = observe(
+                    response.status().as_u16(),
+                    has_content_encoding(response.headers()),
+                    tap.protects_output(),
+                    &tap.sse_model.lock().unwrap(),
+                );
+                tap.lock().sse = Some(observed.clone());
+                response.extensions_mut().insert(observed);
+            }
+        }
+    });
+    response
+}
+
+struct SseRead(Option<Arc<SseHttpTap>>);
+
+impl SseRead {
+    fn observe(&self, f: impl FnOnce(&mut SseRecorder)) {
+        if let Some(tap) = &self.0 {
+            tap.observe(f);
+        }
+    }
+}
+
+impl Drop for SseRead {
+    fn drop(&mut self) {
+        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+    }
+}
+
 /// Read a response that the caller has selected for its SSE parser. Some
 /// providers deliver valid frames without a matching text content type.
 /// Construct this while the response still belongs to the current attempt.
@@ -536,7 +839,8 @@ pub fn upstream_sse_stream(
     {
         response = tap_http_response(response, |_| Some(UpstreamBodyFormat::Sse));
     }
-    upstream_body_stream(response)
+    let inferred = !has_content_encoding(response.headers()) && !crate::response_is_json(&response);
+    upstream_body_stream(tap_sse(response, inferred))
 }
 
 /// Read the response stream and keep the prefix actually consumed by this
@@ -546,10 +850,25 @@ pub fn upstream_body_stream(
     response: reqwest::Response,
 ) -> impl Stream<Item = reqwest::Result<Bytes>> {
     let capture = response.extensions().get::<Arc<UpstreamBodyTap>>().cloned();
-    response.bytes_stream().inspect(move |item| {
-        if let (Some(capture), Ok(bytes)) = (&capture, item) {
-            capture.push(bytes);
+    let read = SseRead(response.extensions().get::<Arc<SseHttpTap>>().cloned());
+    let mut stream = response.bytes_stream();
+    futures::stream::poll_fn(move |cx| {
+        use std::task::Poll;
+        let polled = stream.poll_next_unpin(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if let Some(capture) = &capture {
+                    capture.push(bytes);
+                }
+                read.observe(|recorder| recorder.feed(bytes));
+            }
+            Poll::Ready(Some(Err(_))) => {
+                read.observe(|recorder| recorder.finish(SseEnd::BodyError))
+            }
+            Poll::Ready(None) => read.observe(|recorder| recorder.finish(SseEnd::Eof)),
+            Poll::Pending => {}
         }
+        polled
     })
 }
 
@@ -558,6 +877,7 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
         .extensions()
         .get::<Arc<UpstreamBodyTap>>()
         .is_none()
+        && response.extensions().get::<Arc<SseHttpTap>>().is_none()
     {
         return response.bytes().await;
     }
@@ -612,6 +932,100 @@ pub fn wants_upstream_error_body() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_paused_sse_observer_releases_expired_and_revoked_frames() {
+        use crate::sse_observe::{SseMode, SseTarget};
+        use aisix_core::{ObservabilityExporter, ResourceEntry};
+        use std::time::Instant;
+
+        let snapshot = AisixSnapshot::new();
+        let exporter: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+            "name": "test", "kind": "otlp_http", "endpoint": "http://example.invalid/v1/traces",
+        }))
+        .unwrap();
+        snapshot
+            .observability_exporters
+            .insert(ResourceEntry::new("id", exporter, 1));
+        let live = SnapshotHandle::new(snapshot);
+        let full = SseMode::Full { max_bytes: 65_536 };
+        let tail = SseMode::Tail {
+            max_events: 1,
+            max_bytes: 256,
+        };
+        let expires = SystemTime::now() + Duration::from_millis(80);
+        let tap = SseHttpTap::new(
+            SseRecorder::new(
+                Instant::now(),
+                200,
+                false,
+                false,
+                vec![
+                    SseTarget {
+                        id: "id".into(),
+                        revision: 1,
+                        mode: full,
+                        expires_at: Some(expires),
+                    },
+                    SseTarget {
+                        id: "id".into(),
+                        revision: 1,
+                        mode: tail,
+                        expires_at: None,
+                    },
+                ],
+            ),
+            live.clone(),
+        );
+        tap.feed(b"data: one\n\n");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // Read the watcher's state without polling or pruning the recorder.
+                if tap
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .live
+                    .as_ref()
+                    .is_some_and(|state| state.deadline.is_none())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle observer discarded its expired full capture");
+        assert!(tap
+            .observed
+            .lock()
+            .unwrap()
+            .recorder
+            .as_ref()
+            .unwrap()
+            .retains_raw());
+
+        live.store(AisixSnapshot::new());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tap.observed.lock().unwrap().live.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle observer discarded the revoked tail");
+        assert!(!tap
+            .observed
+            .lock()
+            .unwrap()
+            .recorder
+            .as_ref()
+            .unwrap()
+            .retains_raw());
+        assert!(tap.take().unwrap().frames.is_empty());
+    }
 
     /// The value rules the e2e cannot drive through a real HTTP client:
     /// non-UTF-8 bytes, a value that sanitises to nothing, and the cap.

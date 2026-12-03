@@ -1,7 +1,7 @@
 //! Object-storage sink — ONE implementation covering S3 / GCS / Azure Blob
 //! (and S3-compatible MinIO / Cloudflare R2) behind the `object_store`
 //! crate's single `ObjectStore` trait. The sink is written **once**: only
-//! [`build_object_store`] is provider-specific (it picks the right builder,
+//! [`build_object_store_sink`] is provider-specific (it picks the right builder,
 //! which owns SigV4 / GCS OAuth / Azure shared-key signing). Everything
 //! else — NDJSON encoding, gzip, the partitioned object key, error
 //! classification — is shared across all three backends.
@@ -45,8 +45,9 @@ const DETAIL_MAX_CHARS: usize = 500;
 /// A delivery target for one object-storage bucket (any provider).
 pub struct ObjectStoreSink {
     name: String,
-    /// Provider-agnostic backend handle, built by [`build_object_store`].
+    /// Provider-agnostic backend handle, built by [`build_object_store_sink`].
     store: Arc<dyn ObjectStore>,
+    sse_store: Option<Arc<dyn ObjectStore>>,
     /// Key prefix the partition path is appended to.
     prefix: String,
     compression: ObjectStoreCompression,
@@ -55,7 +56,7 @@ pub struct ObjectStoreSink {
 
 impl ObjectStoreSink {
     /// Build a sink over an already-constructed backend. Production goes
-    /// through [`build_object_store`] to make the `store`; tests pass an
+    /// through [`build_object_store_sink`] to make the `store`; tests pass an
     /// `InMemory` / `LocalFileSystem` store directly.
     pub fn new(
         name: impl Into<String>,
@@ -66,6 +67,7 @@ impl ObjectStoreSink {
         Self {
             name: name.into(),
             store,
+            sse_store: None,
             prefix: prefix.into(),
             compression,
             redactor: ErrorRedactor::default(),
@@ -160,7 +162,16 @@ impl ObservabilitySink for ObjectStoreSink {
         let path = ObjectPath::parse(&key)
             .map_err(|e| SinkError::Permanent(format!("object_store: bad key {key}: {e}")))?;
 
-        match self.store.put(&path, PutPayload::from(body)).await {
+        let store = if batch
+            .records
+            .iter()
+            .any(|record| record.sse_wire_bytes() > 0)
+        {
+            self.sse_store.as_ref().unwrap_or(&self.store)
+        } else {
+            &self.store
+        };
+        match store.put(&path, PutPayload::from(body)).await {
             Ok(_) => Ok(SinkAck {
                 accepted: batch.len(),
                 ..SinkAck::default()
@@ -302,12 +313,31 @@ fn client_options_for(
 /// matching `object_store` builder, which owns that cloud's signing. An
 /// `endpoint` (S3-compatible MinIO / R2, or an emulator) is honored and HTTP
 /// is allowed only for explicit `http://` endpoints.
-pub fn build_object_store(
+#[cfg(test)]
+fn build_object_store(
     provider: ObjectStoreProvider,
     bucket: &str,
     region: Option<&str>,
     endpoint: Option<&str>,
     creds: ObjectStoreCredentials,
+) -> Result<Arc<dyn ObjectStore>, SinkError> {
+    build_object_store_with_retry(
+        provider,
+        bucket,
+        region,
+        endpoint,
+        &creds,
+        export_retry_config(),
+    )
+}
+
+fn build_object_store_with_retry(
+    provider: ObjectStoreProvider,
+    bucket: &str,
+    region: Option<&str>,
+    endpoint: Option<&str>,
+    creds: &ObjectStoreCredentials,
+    retry: object_store::RetryConfig,
 ) -> Result<Arc<dyn ObjectStore>, SinkError> {
     match (provider, creds) {
         (
@@ -320,7 +350,7 @@ pub fn build_object_store(
         ) => {
             let mut b = object_store::aws::AmazonS3Builder::new()
                 .with_client_options(upstream_client_options())
-                .with_retry(export_retry_config())
+                .with_retry(retry)
                 .with_bucket_name(bucket)
                 .with_access_key_id(access_key_id)
                 .with_secret_access_key(secret_access_key);
@@ -352,7 +382,7 @@ pub fn build_object_store(
         ) => {
             let mut b = object_store::gcp::GoogleCloudStorageBuilder::new()
                 .with_client_options(upstream_client_options())
-                .with_retry(export_retry_config())
+                .with_retry(retry)
                 .with_bucket_name(bucket)
                 .with_service_account_key(service_account_key);
             // `endpoint` is the XML API base URL (a private endpoint) and
@@ -386,7 +416,7 @@ pub fn build_object_store(
         ) => {
             let mut b = object_store::azure::MicrosoftAzureBuilder::new()
                 .with_client_options(upstream_client_options())
-                .with_retry(export_retry_config())
+                .with_retry(retry)
                 .with_container_name(bucket)
                 .with_account(account)
                 .with_access_key(access_key);
@@ -420,11 +450,22 @@ pub fn build_object_store(
 /// supported here — its managed identity still needs a non-secret account name
 /// the keyless config does not carry; cp-api rejects that combination at create
 /// time, and this arm returns a clear permanent error as a backstop.
-pub fn build_object_store_ambient(
+#[cfg(test)]
+fn build_object_store_ambient(
     provider: ObjectStoreProvider,
     bucket: &str,
     region: Option<&str>,
     endpoint: Option<&str>,
+) -> Result<Arc<dyn ObjectStore>, SinkError> {
+    build_object_store_ambient_with_retry(provider, bucket, region, endpoint, export_retry_config())
+}
+
+fn build_object_store_ambient_with_retry(
+    provider: ObjectStoreProvider,
+    bucket: &str,
+    region: Option<&str>,
+    endpoint: Option<&str>,
+    retry: object_store::RetryConfig,
 ) -> Result<Arc<dyn ObjectStore>, SinkError> {
     match provider {
         ObjectStoreProvider::S3 => {
@@ -444,7 +485,7 @@ pub fn build_object_store_ambient(
             }
             let mut b = object_store::aws::AmazonS3Builder::from_env()
                 .with_client_options(upstream_client_options())
-                .with_retry(export_retry_config())
+                .with_retry(retry)
                 .with_bucket_name(bucket);
             if let Some(r) = region {
                 b = b.with_region(r);
@@ -469,7 +510,7 @@ pub fn build_object_store_ambient(
             // Default Credentials (GKE Workload Identity / GCE metadata).
             let store = object_store::gcp::GoogleCloudStorageBuilder::new()
                 .with_client_options(upstream_client_options())
-                .with_retry(export_retry_config())
+                .with_retry(retry)
                 .with_bucket_name(bucket)
                 .build()
                 .map_err(|e| {
@@ -496,18 +537,20 @@ pub fn build_object_store_ambient(
 pub fn build_object_store_sink(
     name: String,
     cfg: &ObjectStoreConfig,
+    sse_raw: bool,
 ) -> Arc<dyn ObservabilitySink> {
-    build_object_store_sink_with(name, cfg, |k| std::env::var(k).ok())
+    build_object_store_sink_with(name, cfg, sse_raw, |k| std::env::var(k).ok())
 }
 
 /// [`build_object_store_sink`], parameterized over the credential source.
 fn build_object_store_sink_with(
     name: String,
     cfg: &ObjectStoreConfig,
+    sse_raw: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Arc<dyn ObservabilitySink> {
     let mut redactor = ErrorRedactor::default();
-    let store = match cfg.auth_mode {
+    let creds = match cfg.auth_mode {
         ObjectStoreAuthMode::CredentialRef => {
             let Some(creds) =
                 resolve_object_store_credential_with(cfg.provider, &cfg.credential_ref, lookup)
@@ -534,26 +577,47 @@ fn build_object_store_sink_with(
                 } => redactor.secret(service_account_key),
                 ObjectStoreCredentials::Azure { access_key, .. } => redactor.secret(access_key),
             };
-            build_object_store(
-                cfg.provider,
-                &cfg.bucket,
-                cfg.region.as_deref(),
-                cfg.endpoint.as_deref(),
-                creds,
-            )
+            Some(creds)
         }
-        ObjectStoreAuthMode::CloudIdentity => build_object_store_ambient(
+        ObjectStoreAuthMode::CloudIdentity => None,
+    };
+    let build = |retry| match &creds {
+        Some(creds) => build_object_store_with_retry(
             cfg.provider,
             &cfg.bucket,
             cfg.region.as_deref(),
             cfg.endpoint.as_deref(),
+            creds,
+            retry,
+        ),
+        None => build_object_store_ambient_with_retry(
+            cfg.provider,
+            &cfg.bucket,
+            cfg.region.as_deref(),
+            cfg.endpoint.as_deref(),
+            retry,
         ),
     };
-    match store {
-        Ok(store) => Arc::new(
-            ObjectStoreSink::new(name, store, cfg.prefix.clone(), cfg.compression)
-                .with_error_redactor(redactor),
-        ),
+    let stores = build(export_retry_config()).and_then(|ordinary| {
+        // Every retry of an SSE payload must pass the pipeline's live
+        // exporter and expiry check before it encodes the next PUT.
+        let sse = sse_raw
+            .then(|| {
+                build(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..export_retry_config()
+                })
+            })
+            .transpose()?;
+        Ok((ordinary, sse))
+    });
+    match stores {
+        Ok((store, sse_store)) => {
+            let mut sink = ObjectStoreSink::new(name, store, cfg.prefix.clone(), cfg.compression)
+                .with_error_redactor(redactor);
+            sink.sse_store = sse_store;
+            Arc::new(sink)
+        }
         Err(e) => Arc::new(BrokenSink::new(name, e.to_string(), redactor)),
     }
 }
@@ -943,14 +1007,12 @@ mod tests {
         // ladder underneath the pipeline's, and one pipeline attempt can
         // outlast most of the pipeline's whole budget.
         assert_eq!(
-            production
-                .matches("with_retry(export_retry_config())")
-                .count(),
+            production.matches(".with_retry(retry)").count(),
             chains,
-            "every builder chain must bound its own retry to `export_retry_config()`",
+            "every builder chain must use the supplied export retry policy",
         );
         assert_eq!(
-            production.matches("with_retry(").count(),
+            production.matches(".with_retry(").count(),
             chains,
             "no builder chain may set a retry policy from anywhere else",
         );
@@ -1367,11 +1429,12 @@ mod tests {
             auth_mode: ObjectStoreAuthMode::CredentialRef,
             credential_ref: "acme".into(),
         };
-        let sink = build_object_store_sink_with("obj-redact".into(), &cfg, |key| match key {
-            "OBJSTORE_CRED_ACME_AWS_ACCESS_KEY_ID" => Some("akid".into()),
-            "OBJSTORE_CRED_ACME_AWS_SECRET_ACCESS_KEY" => Some("objstore-secret-key".into()),
-            _ => None,
-        });
+        let sink =
+            build_object_store_sink_with("obj-redact".into(), &cfg, false, |key| match key {
+                "OBJSTORE_CRED_ACME_AWS_ACCESS_KEY_ID" => Some("akid".into()),
+                "OBJSTORE_CRED_ACME_AWS_SECRET_ACCESS_KEY" => Some("objstore-secret-key".into()),
+                _ => None,
+            });
         let (handle, worker) = crate::sink::SinkPipeline::new(
             sink,
             crate::sink::PipelineConfig {
@@ -1536,7 +1599,7 @@ mod tests {
             auth_mode: ObjectStoreAuthMode::CredentialRef,
             credential_ref: "aisix_objstore_edge_unset_ref".into(),
         };
-        let s = build_object_store_sink("missing-cred".into(), &cfg);
+        let s = build_object_store_sink("missing-cred".into(), &cfg, false);
         assert!(
             s.append_batch(
                 &batch_of(vec![SinkRecord::metadata_only(event("x"))]),
@@ -1567,7 +1630,7 @@ mod tests {
             auth_mode: ObjectStoreAuthMode::CloudIdentity,
             credential_ref: String::new(),
         };
-        let s = build_object_store_sink("ci".into(), &cfg);
+        let s = build_object_store_sink("ci".into(), &cfg, false);
         assert!(
             s.healthcheck().await.healthy,
             "cloud_identity S3 builds a healthy sink offline"
@@ -1588,7 +1651,7 @@ mod tests {
             auth_mode: ObjectStoreAuthMode::CloudIdentity,
             credential_ref: String::new(),
         };
-        let s = build_object_store_sink("ci-az".into(), &cfg);
+        let s = build_object_store_sink("ci-az".into(), &cfg, false);
         assert!(
             !s.healthcheck().await.healthy,
             "azure_blob + cloud_identity → broken sink"

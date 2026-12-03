@@ -313,7 +313,7 @@ impl SinkPipeline {
             tokio::select! {
                 maybe = self.rx.recv() => match maybe {
                     Some(record) => {
-                        buffer.push(record);
+                        self.push(&mut buffer, record, None, &mut shutdown).await;
                         if buffer.len() >= self.cfg.max_batch {
                             self.flush(&mut buffer, None, &mut shutdown).await;
                         }
@@ -361,29 +361,57 @@ impl SinkPipeline {
         // for minutes.
         let deadline = Instant::now() + DRAIN_RETRY_BUDGET;
         loop {
-            while buffer.len() < self.cfg.max_batch {
+            while buffer.len() < self.cfg.max_batch && Instant::now() < deadline {
                 match self.rx.try_recv() {
-                    Ok(record) => buffer.push(record),
+                    Ok(record) => self.push(buffer, record, Some(deadline), shutdown).await,
                     Err(_) => break,
                 }
-            }
-            if buffer.is_empty() {
-                return;
             }
             if Instant::now() >= deadline {
                 // Attempting costs a request timeout apiece and the
                 // deadline is already spent. Account what is left rather
                 // than let it vanish unaccounted.
+                self.rx.close();
                 let mut lost = buffer.len();
                 buffer.clear();
-                while self.rx.try_recv().is_ok() {
+                while self.rx.recv().await.is_some() {
                     lost += 1;
                 }
-                self.record_drop(lost, "shutdown drain deadline reached", "worker_stopped");
+                if lost > 0 {
+                    self.record_drop(lost, "shutdown drain deadline reached", "worker_stopped");
+                }
+                return;
+            }
+            if buffer.is_empty() {
                 return;
             }
             self.flush(buffer, Some(deadline), shutdown).await;
         }
+    }
+
+    async fn push(
+        &self,
+        buffer: &mut Vec<Arc<SinkRecord>>,
+        record: Arc<SinkRecord>,
+        deadline: Option<Instant>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        if !buffer.is_empty()
+            && (record.sse_wire_bytes() > 0 || buffer.iter().any(|r| r.sse_wire_bytes() > 0))
+        {
+            let cost = |r: &SinkRecord| {
+                let content = r
+                    .content
+                    .as_ref()
+                    .map_or(0, |c| c.prompt.len() + c.response.len());
+                8 * 1024 + 2 * r.sse_wire_bytes() + 6 * content
+            };
+            let bytes = cost(&record) + buffer.iter().map(|r| cost(r)).sum::<usize>();
+            if bytes >= 4 * 1024 * 1024 && deadline.is_none_or(|limit| Instant::now() < limit) {
+                self.flush(buffer, deadline, shutdown).await;
+            }
+        }
+        buffer.push(record);
     }
 
     /// Take the buffer and deliver it as one batch (with retry). No-op when
@@ -427,6 +455,28 @@ impl SinkPipeline {
         let started = Instant::now();
         let mut attempt: u32 = 0;
         loop {
+            let authorized;
+            let batch = if batch.records.iter().any(|record| {
+                record
+                    .sse_binding
+                    .as_ref()
+                    .is_some_and(|b| b.omission().is_some())
+            }) {
+                authorized = EventBatch::new(
+                    batch
+                        .records
+                        .iter()
+                        .map(|record| {
+                            record
+                                .sse_for_delivery()
+                                .map_or_else(|| Arc::clone(record), Arc::new)
+                        })
+                        .collect(),
+                );
+                &authorized
+            } else {
+                batch
+            };
             match self.sink.append_batch(batch, &marker).await {
                 Ok(ack) => {
                     self.stats.add_sent(ack.accepted as u64);
@@ -1223,6 +1273,43 @@ mod tests {
         // And nothing vanishes unaccounted: what the deadline cut short
         // is counted as lost, not silently forgotten.
         assert_eq!(handle.stats().dropped, QUEUED as u64);
+    }
+
+    #[tokio::test]
+    async fn an_expired_drain_does_not_flush_a_byte_limited_batch() {
+        use crate::sse_diagnostics::{SseCapture, SseCaptureSide};
+
+        tokio::time::pause();
+        let sink = FakeSink::new(Mode::Ok);
+        let (_handle, worker) = SinkPipeline::new(sink.clone(), PipelineConfig::default());
+        let side = || SseCaptureSide {
+            max_bytes: 256 * 1024,
+            max_events: 4096,
+            frames: Vec::new(),
+            dropped_frames: 0,
+            oversized_frames: 0,
+            invalid_utf8_frames: 0,
+            redacted_frames: 0,
+            truncated: false,
+            omission: None,
+        };
+        let record = Arc::new(SinkRecord {
+            sse_capture: Some(Arc::new(SseCapture {
+                mode: "full",
+                upstream: side(),
+                downstream: side(),
+                wire_bytes: 700 * 1024,
+            })),
+            ..SinkRecord::metadata_only(UsageEvent::default())
+        });
+        let mut buffer = vec![record.clone(), record.clone()];
+        let (_stop, mut shutdown) = watch::channel(true);
+        let deadline = tokio::time::Instant::now();
+        worker
+            .push(&mut buffer, record, Some(deadline), &mut shutdown)
+            .await;
+        assert_eq!(sink.attempts(), 0);
+        assert_eq!(buffer.len(), 3);
     }
 
     /// The budget is minutes now, so a shutdown that waited on it would

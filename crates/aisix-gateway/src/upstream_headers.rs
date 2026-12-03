@@ -187,6 +187,7 @@ pub fn resolve_extra_headers(ctx: &UpstreamHeaderContext<'_>) -> Vec<(HeaderName
             .into_iter()
             .filter(|(name, _)| !taken.contains(name)),
     );
+    crate::response_tap::note_sse_credential_headers(out.iter().map(|(n, v)| (n, v)));
     out
 }
 
@@ -347,6 +348,7 @@ pub fn apply_request_headers(
     // credential one.
     let forwarded = ForwardedClientHeaders::resolve(ctx);
     forwarded.apply(headers);
+    crate::response_tap::note_sse_credential_headers(headers.iter());
     forwarded
 }
 

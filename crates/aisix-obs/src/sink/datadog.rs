@@ -287,6 +287,22 @@ impl DatadogSink {
             }
         }
 
+        if let Some(summary) = &record.sse_summary {
+            obj.insert("sse_summary".into(), json!(summary));
+        }
+        if let Some(capture) = &record.sse_capture {
+            let summary_bytes = serde_json::to_vec(&obj).map_or(usize::MAX, |v| v.len());
+            let attempted_bytes = summary_bytes
+                .saturating_add(capture.wire_bytes)
+                .saturating_add(2048);
+            let content = if attempted_bytes <= 950 * 1024 {
+                json!(capture.as_ref())
+            } else {
+                json!(capture.omitted("delivery_size"))
+            };
+            obj.insert("sse_capture".into(), content);
+        }
+
         Value::Object(obj)
     }
 }
