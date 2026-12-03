@@ -39,12 +39,14 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use aisix_obs::{Metrics, UsageEvent, UsageEventLabels, UsageSink};
+use aisix_obs::{Metrics, UsageAdmission, UsageEvent, UsageEventLabels, UsageSink};
 
 use crate::heartbeat::MtlsBundle;
 
 mod admission;
 mod clip;
+
+const TELEMETRY_LOG_TARGET: &str = module_path!();
 
 /// Maximum number of events accumulated per outbound POST. Pinned in
 /// code rather than config — at >100 events/batch the request body
@@ -286,6 +288,7 @@ async fn run(
             // doesn't starve cp-api on a 5s cadence.
             maybe_event = rx.recv() => {
                 match maybe_event {
+                    Some(event) if drop_if_suppressed(&metrics, &event) => {}
                     Some(event) => {
                         metrics.usage_delivery().note_waiting();
                         buffer.push(event);
@@ -309,11 +312,6 @@ async fn run(
                 }
             }
             changed = cancel.changed(), if cancel_open => cancel_open = changed.is_ok(),
-        }
-        // A POST that reached the control plane cleared the waiting mark;
-        // whatever is still queued behind it waits from now.
-        if !buffer.is_empty() || !rx.is_empty() {
-            metrics.usage_delivery().note_waiting();
         }
         // Checked here rather than inside the `cancel` branch because a
         // flush above may have consumed the change notification while it
@@ -438,6 +436,9 @@ async fn flush(
     let mut kept = Vec::with_capacity(events.len());
     let mut wire = Vec::with_capacity(events.len());
     for event in &events {
+        if drop_if_suppressed(metrics, event) {
+            continue;
+        }
         match wire_event(event, false) {
             Ok(bytes) => {
                 kept.push(event);
@@ -477,7 +478,8 @@ async fn flush(
     if eligible.is_empty() {
         return;
     }
-    let Ok(admission) = admission::check(
+    metrics.usage_delivery().note_waiting();
+    let Ok(fresh_admission) = admission::check(
         client,
         cfg,
         metrics,
@@ -494,37 +496,31 @@ async fn flush(
     let mut suppressed = 0;
     for part in parts {
         let events = &kept[part.clone()];
-        let mut admitted_events = Vec::new();
-        let mut admitted_wire = Vec::new();
-        let (events, wire) = if let admission::Decision::Limited(admitted) = &admission {
-            for event in events {
-                if event
-                    .usage_request
-                    .as_ref()
-                    .is_some_and(|request| admitted.contains(&request.id))
-                {
-                    match wire_event(event, true) {
-                        Ok(bytes) => {
-                            admitted_events.push(*event);
-                            admitted_wire.push(bytes);
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "telemetry: admitted usage event does not serialize")
-                        }
-                    }
-                } else {
-                    note_event_drop(metrics, DROP_QUOTA_SUPPRESSED, event);
-                    suppressed += 1;
-                }
+        let mut outbound_events = Vec::with_capacity(events.len());
+        let mut outbound_wire = Vec::with_capacity(events.len());
+        for (&event, legacy_wire) in events.iter().zip(&mut wire[part]) {
+            if drop_if_suppressed(metrics, event) {
+                suppressed += 1;
+                continue;
             }
-            (&admitted_events[..], &admitted_wire[..])
-        } else {
-            (events, &wire[part])
-        };
+            let bytes = if event_admission(event) == Some(UsageAdmission::Granted) {
+                match wire_event(event, true) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::error!(%error, "telemetry: admitted usage event does not serialize");
+                        continue;
+                    }
+                }
+            } else {
+                std::mem::take(legacy_wire)
+            };
+            outbound_events.push(event);
+            outbound_wire.push(bytes);
+        }
 
         // Adding admission IDs can push a part over the body limit. Each
         // resulting POST keeps its own id and bytes across any re-sends.
-        for part in split_by_body_size(wire, cfg.max_body_bytes) {
+        for part in split_by_body_size(&outbound_wire, cfg.max_body_bytes) {
             // A shutdown seen while an earlier part waited to re-send was
             // consumed there; the parts after it get one attempt each.
             let retry = if *cancel.borrow() {
@@ -536,16 +532,31 @@ async fn flush(
             // events are still waiting.
             metrics.usage_delivery().note_waiting();
             let batch = Batch {
-                body: telemetry_body(&wire[part.clone()]),
-                events: &events[part],
+                body: telemetry_body(&outbound_wire[part.clone()]),
+                events: &outbound_events[part],
             };
             deliver(client, cfg, metrics, state, &batch, retry, cancel).await;
         }
     }
-    if suppressed == eligible.len() {
+    if fresh_admission && suppressed == eligible.len() {
         // There is no raw delivery waiting for a response.
         metrics.usage_delivery().note_reached();
     }
+}
+
+fn event_admission(event: &UsageEvent) -> Option<UsageAdmission> {
+    event
+        .usage_request
+        .as_ref()
+        .and_then(|request| request.admission())
+}
+
+fn drop_if_suppressed(metrics: &Metrics, event: &UsageEvent) -> bool {
+    if event_admission(event) == Some(UsageAdmission::Suppressed) {
+        note_event_drop(metrics, DROP_QUOTA_SUPPRESSED, event);
+        return true;
+    }
+    false
 }
 
 /// One event as the control plane receives it, with what the caller or the
@@ -1585,7 +1596,7 @@ mod tests {
             .filter(|request| request.url.path() == TELEMETRY_PATH);
         assert_eq!(raw.next().unwrap().body, raw.next().unwrap().body);
 
-        // A later flush carrying a correlated event still presents the first timestamp.
+        // A later flush keeps the previous grant and the new event's own timestamp.
         let mut later = queue_usage([second]);
         flush(
             &client,
@@ -1597,9 +1608,10 @@ mod tests {
             &mut cancel_rx,
         )
         .await;
-        let admission_calls = admission_calls.lock().unwrap();
-        assert_eq!(admission_calls.len(), 2);
-        assert_eq!(admission_calls[0], admission_calls[1]);
+        assert_eq!(admission_calls.lock().unwrap().len(), 1);
+        let raw_posts = raw_posts.lock().unwrap();
+        assert_eq!(raw_posts.len(), 4);
+        assert_eq!(raw_posts[2].1, raw_posts[3].1);
     }
 
     #[tokio::test]
@@ -1649,6 +1661,200 @@ mod tests {
             .iter()
             .all(|(_, body)| body["events"][0].get("usage_request_id").is_none()));
         assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
+    }
+
+    #[tokio::test]
+    async fn each_request_keeps_its_admission_across_mixed_replicas() {
+        let (server, raw_posts) = scripted_server(vec![dedups(200)]).await;
+        let group = |id| UsageEvent {
+            usage_request: Some(Arc::new(aisix_obs::UsageRequest::default())),
+            ..sample_event(id)
+        };
+        let granted = group("granted");
+        let denied = group("denied");
+        let legacy = group("legacy");
+        let fresh = group("fresh");
+        let id_of = |event: &UsageEvent| event.usage_request.as_ref().unwrap().id;
+        let granted_id = id_of(&granted);
+        let fresh_id = id_of(&fresh);
+        let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::clone(&checks);
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |request: &wiremock::Request| {
+                let mut checks = received.lock().unwrap();
+                checks.push(request.body_json::<serde_json::Value>().unwrap());
+                let id = match checks.len() {
+                    1 => granted_id,
+                    2 => return ResponseTemplate::new(404),
+                    _ => fresh_id,
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"limited": true, "admitted": [id]}))
+            })
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let client = plain_client();
+        let metrics = Metrics::new(false);
+        let mut state = SenderState::default();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut denied_child = denied.clone();
+        denied_child.internal_call_purpose =
+            Some(aisix_obs::InternalCallPurpose::SemanticCacheEmbedding);
+        for (index, events) in [
+            vec![granted.clone(), denied.clone()],
+            vec![granted.clone(), denied_child.clone(), legacy.clone()],
+            vec![legacy.clone(), denied_child, fresh.clone()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 2 {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::time::resume();
+            }
+            let mut buffer = queue_usage(events);
+            flush(
+                &client,
+                &cfg,
+                &metrics,
+                &mut state,
+                &mut buffer,
+                Retry::Allowed,
+                &mut cancel_rx,
+            )
+            .await;
+        }
+
+        let raw_posts = raw_posts.lock().unwrap();
+        let deliveries = raw_posts
+            .iter()
+            .map(|(_, body)| {
+                body["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        (
+                            row["request_id"].as_str().unwrap(),
+                            row.get("usage_request_id")
+                                .and_then(|id| id.as_str())
+                                .map(|id| Uuid::parse_str(id).unwrap()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            deliveries,
+            [
+                vec![("granted", Some(granted_id))],
+                vec![("granted", Some(granted_id)), ("legacy", None)],
+                vec![("legacy", None), ("fresh", Some(fresh_id))],
+            ]
+        );
+        let checks = checks.lock().unwrap();
+        let checked_ids = checks
+            .iter()
+            .map(|check| {
+                check["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|request| {
+                        Uuid::parse_str(request["usage_request_id"].as_str().unwrap()).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checked_ids,
+            [
+                vec![granted_id, id_of(&denied)],
+                vec![id_of(&legacy)],
+                vec![fresh_id]
+            ]
+        );
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 3);
+    }
+
+    #[tokio::test]
+    async fn previously_suppressed_rows_leave_delivery_health_alone() {
+        let (server, raw_posts) = scripted_server(vec![no_dedup(503)]).await;
+        let usage_request = Arc::new(aisix_obs::UsageRequest::default());
+        let denied_id = usage_request.id;
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |request: &wiremock::Request| {
+                let request = request.body_json::<serde_json::Value>().unwrap();
+                let ids = request["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|group| {
+                        Uuid::parse_str(group["usage_request_id"].as_str().unwrap()).unwrap()
+                    })
+                    .filter(|id| *id != denied_id)
+                    .collect::<Vec<_>>();
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"limited": true, "admitted": ids}))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut denied = sample_event("denied");
+        denied.usage_request = Some(usage_request);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let client = plain_client();
+        let metrics = Metrics::new(false);
+        let mut state = SenderState::default();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut first = queue_usage([denied.clone()]);
+        flush(
+            &client,
+            &cfg,
+            &metrics,
+            &mut state,
+            &mut first,
+            Retry::Disabled,
+            &mut cancel_rx,
+        )
+        .await;
+        assert!(!metrics.usage_delivery().is_waiting());
+
+        for (index, failed) in [false, true].into_iter().enumerate() {
+            if failed {
+                let mut other = queue_usage([sample_event("real-delivery-failure")]);
+                flush(
+                    &client,
+                    &cfg,
+                    &metrics,
+                    &mut state,
+                    &mut other,
+                    Retry::Disabled,
+                    &mut cancel_rx,
+                )
+                .await;
+                assert!(metrics.usage_delivery().is_waiting());
+                assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 1);
+            }
+            let (sink, worker) = spawn(cfg.clone(), metrics.clone(), cancel_rx.clone());
+            sink.try_emit("test", denied.clone(), UsageEventLabels::default());
+            drop(sink);
+            worker.await.unwrap();
+            assert_eq!(metrics.usage_delivery().is_waiting(), failed);
+            assert_eq!(
+                drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED),
+                index as u64 + 2
+            );
+        }
+        assert_eq!(raw_posts.lock().unwrap().len(), 1);
     }
 
     /// Sum of `aisix_usage_event_drops_total` samples carrying `reason`.

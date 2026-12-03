@@ -11,6 +11,7 @@ import {
   startOpenAiUpstream,
   sumMetric,
   waitConfigPropagation,
+  waitForLogLine,
   waitForSlsLog,
   type MockControlPlane,
   type MockSls,
@@ -172,7 +173,12 @@ describe("control-plane usage admission", () => {
     const external = await waitForSlsLog(exported, LOGSTORE, (row) =>
       row.get("request_id") === sameCallerId && row.get("operation") === "messages", "suppressed message usage");
     expect(external.has("usage_request_id")).toBe(false);
-    await waitConfigPropagation(async () => admissions.length > afterFirst && (await unhealthy()) === 0);
+    await waitConfigPropagation(async () => {
+      const samples = await metrics();
+      return admissions.length > afterFirst
+        && sumMetric(samples, "aisix_usage_event_drops_total", { reason: "quota_suppressed" }) === 1
+        && sumMetric(samples, "aisix_usage_delivery_unhealthy_seconds") === 0;
+    });
     expect(admissions).toHaveLength(afterFirst + 1);
     expect(admissions[afterFirst]!.requests).toHaveLength(1);
     expect(admissions[afterFirst]!.requests[0]!.usage_request_id).toMatch(/^[0-9a-f-]{36}$/);
@@ -185,6 +191,7 @@ describe("control-plane usage admission", () => {
     const outageId = "request-before-admission-outage";
     expect((await proxyRequest("/v1/chat/completions", "admission-secondary", outageId)).status).toBe(200);
     await waitConfigPropagation(async () => admissions.length > outageStart && (await unhealthy()) >= GRACE_SECONDS);
+    await waitForLogLine(gateway, (line) => /\bWARN\b.+aisix::telemetry: telemetry batch failed; re-sending admission request/.test(line), "telemetry retry warning");
     const refused = await proxyRequest("/v1/chat/completions", "admission-secondary", "strict-budget-check");
     expect(refused.status).toBe(503);
     expect(JSON.parse(refused.text).error.code).toBe("budget_unverified");

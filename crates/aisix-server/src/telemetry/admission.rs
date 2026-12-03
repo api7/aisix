@@ -8,8 +8,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use aisix_obs::UsageAdmission;
+
 use super::{
     drop_batch, is_retryable, Metrics, RetrySchedule, SendFailure, TelemetryConfig, UsageEvent,
+    TELEMETRY_LOG_TARGET,
 };
 
 const LEGACY_ADMISSION_TTL: Duration = Duration::from_secs(60);
@@ -19,11 +22,6 @@ pub(super) struct ClientState {
     // Older servers return 404 for this route. Probe again after the TTL
     // so a rolling upgrade does not leave the sender on the legacy wire.
     legacy_until: Option<Instant>,
-}
-
-pub(super) enum Decision {
-    Unrestricted,
-    Limited(HashSet<Uuid>),
 }
 
 #[derive(Serialize)]
@@ -44,6 +42,8 @@ struct AdmissionAnswer {
     admitted: HashSet<Uuid>,
 }
 
+/// Set the first decision for each pending request. Returns whether a new
+/// admission answer reached the sender.
 pub(super) async fn check(
     client: &reqwest::Client,
     cfg: &TelemetryConfig,
@@ -52,61 +52,80 @@ pub(super) async fn check(
     events: &[&UsageEvent],
     mut schedule: RetrySchedule,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<Decision, ()> {
-    if state
-        .legacy_until
-        .is_some_and(|until| Instant::now() < until)
-    {
-        return Ok(Decision::Unrestricted);
-    }
+) -> Result<bool, ()> {
     let mut seen = HashSet::with_capacity(events.len());
-    let requests = events
+    let pending = events
         .iter()
         .filter_map(|event| {
             let request = event.usage_request.as_ref()?;
             let occurred_at = request.occurred_at()?;
-            seen.insert(request.id).then_some(LogicalRequest {
-                usage_request_id: request.id,
-                occurred_at,
-            })
+            (request.admission().is_none() && seen.insert(request.id))
+                .then_some((request, occurred_at))
         })
         .collect::<Vec<_>>();
-    if requests.is_empty() {
-        return Ok(Decision::Unrestricted);
+    if pending.is_empty() {
+        return Ok(false);
     }
-    let request = AdmissionRequest { requests };
-    let url = format!("{}/admission", cfg.url);
-    let batch_id = Uuid::new_v4();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let failure = match post(client, &url, &request).await {
-            Ok(Some(answer)) if answer.limited => return Ok(Decision::Limited(answer.admitted)),
-            Ok(Some(_)) => return Ok(Decision::Unrestricted),
-            Ok(None) => {
-                state.legacy_until = Some(Instant::now() + LEGACY_ADMISSION_TTL);
-                return Ok(Decision::Unrestricted);
+
+    let answer = if state
+        .legacy_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        None
+    } else {
+        let request = AdmissionRequest {
+            requests: pending
+                .iter()
+                .map(|(usage, occurred_at)| LogicalRequest {
+                    usage_request_id: usage.id,
+                    occurred_at,
+                })
+                .collect(),
+        };
+        let url = format!("{}/admission", cfg.url);
+        let batch_id = Uuid::new_v4();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let failure = match post(client, &url, &request).await {
+                Ok(answer) => {
+                    if answer.is_none() {
+                        state.legacy_until = Some(Instant::now() + LEGACY_ADMISSION_TTL);
+                    }
+                    break answer;
+                }
+                Err(failure) => failure,
+            };
+            // Admission itself is idempotent by logical request UUID. The raw
+            // delivery capability remains governed by /dp/telemetry responses.
+            let may_resend = match &failure {
+                SendFailure::Response { retryable, .. } => *retryable,
+                SendFailure::NoResponse { .. } => true,
+            };
+            let wait = match schedule.next_delay(&failure, may_resend) {
+                Ok(wait) => wait,
+                Err(reason) => {
+                    drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
+                    return Err(());
+                }
+            };
+            if attempts == 1 {
+                tracing::warn!(target: TELEMETRY_LOG_TARGET, %batch_id, count = events.len(), error = %failure, "telemetry batch failed; re-sending admission request");
             }
-            Err(failure) => failure,
-        };
-        // Admission itself is idempotent by logical request UUID. The raw
-        // delivery capability remains governed by /dp/telemetry responses.
-        let may_resend = match &failure {
-            SendFailure::Response { retryable, .. } => *retryable,
-            SendFailure::NoResponse { .. } => true,
-        };
-        let wait = match schedule.next_delay(&failure, may_resend) {
-            Ok(wait) => wait,
-            Err(reason) => {
-                drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
-                return Err(());
-            }
-        };
-        if attempts == 1 {
-            tracing::warn!(%batch_id, count = events.len(), error = %failure, "telemetry batch failed; re-sending admission request");
+            schedule.wait(wait, cancel).await;
         }
-        schedule.wait(wait, cancel).await;
+    };
+
+    let limited = answer.as_ref().filter(|answer| answer.limited);
+    for (request, _) in pending {
+        let decision = match limited {
+            Some(answer) if answer.admitted.contains(&request.id) => UsageAdmission::Granted,
+            Some(_) => UsageAdmission::Suppressed,
+            None => UsageAdmission::Legacy,
+        };
+        request.note_admission(decision);
     }
+    Ok(answer.is_some())
 }
 
 /// `None` is the 404 returned by a server without the admission route.

@@ -37,11 +37,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageAdmission {
+    /// Send the original telemetry format without an admission UUID.
+    Legacy,
+    Granted,
+    Suppressed,
+}
+
 /// The identity and first recorded time of a logical request for control-plane usage admission.
 #[derive(Debug)]
 pub struct UsageRequest {
     pub id: Uuid,
     occurred_at: OnceLock<String>,
+    // Keep related rows on the same delivery path across rolling upgrades.
+    admission: OnceLock<UsageAdmission>,
 }
 
 impl Default for UsageRequest {
@@ -49,6 +59,7 @@ impl Default for UsageRequest {
         Self {
             id: Uuid::new_v4(),
             occurred_at: OnceLock::new(),
+            admission: OnceLock::new(),
         }
     }
 }
@@ -56,6 +67,14 @@ impl Default for UsageRequest {
 impl UsageRequest {
     pub fn occurred_at(&self) -> Option<&str> {
         self.occurred_at.get().map(String::as_str)
+    }
+
+    pub fn admission(&self) -> Option<UsageAdmission> {
+        self.admission.get().copied()
+    }
+
+    pub fn note_admission(&self, decision: UsageAdmission) {
+        self.admission.get_or_init(|| decision);
     }
 }
 
