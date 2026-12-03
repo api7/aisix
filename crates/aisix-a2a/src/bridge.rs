@@ -434,7 +434,9 @@ impl HttpBridge {
     /// wire — the claimed set is read before anything fills a slot, so the
     /// suppression and the delivery cannot disagree.
     fn prepare(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        use aisix_gateway::response_tap::{note_sse_credential, SseCredential};
+        use aisix_gateway::response_tap::{
+            note_sse_credential, note_sse_credential_headers, SseCredential,
+        };
 
         note_sse_credential(SseCredential::Url(&self.upstream.url));
         let forwarded = &self.forwarded_client_headers;
@@ -452,6 +454,7 @@ impl HttpBridge {
             }
             A2aAuth::Bearer(_) | A2aAuth::ApiKey(_) => req,
         };
+        note_sse_credential_headers(forwarded.iter().map(|(name, value)| (name, value)));
         forwarded.iter().fold(req, |req, (name, value)| {
             req.header(name.clone(), value.clone())
         })

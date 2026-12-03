@@ -1,13 +1,14 @@
 //! Export-only SSE diagnostics. Raw frames are projected for one exporter
 //! and rechecked against its live resource before each delivery attempt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aisix_core::{
     error_redaction::ErrorRedactor, snapshot::SnapshotHandle, AisixSnapshot, ObservabilityExporter,
 };
 use aisix_gateway::sse_observe::{SseMode, SseSide, SseSummary};
-use serde::Serialize;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserializer, Serialize};
 
 const MAX_CAPTURE_JSON_BYTES: usize = 768 * 1024;
 const MAX_CREDENTIAL_SCAN_FIELDS: usize = 1024;
@@ -173,28 +174,92 @@ fn secure_frame(frame: &str, redactor: &ErrorRedactor) -> Option<(String, bool)>
     }
     if !redactor.is_empty() && frame.as_bytes().contains(&b'\\') {
         let original = aisix_gateway::sse::parse_frame(frame.as_bytes());
-        if original
-            .data
-            .is_some_and(|data| serde_json::from_slice::<serde_json::Value>(&data).is_err())
-        {
+        if original.data.is_some_and(|data| {
+            data.contains(&b'\\') && serde_json::from_slice::<serde_json::Value>(&data).is_err()
+        }) {
             return None;
         }
     }
     let media_safe = crate::sink::omit_base64_media_in_sse(frame);
     let stored = redactor.redact(&media_safe);
-    // A provider can echo a credential via JSON escaping. Test decoded
-    // strings as well and omit the frame when the raw substitution did
-    // not remove them.
+    // Check decoded strings and duplicate members before exporting raw JSON.
     let fields = aisix_gateway::sse::parse_frame(stored.as_bytes());
     if let Some(data) = fields.data.as_deref() {
-        match serde_json::from_slice(data) {
-            Ok(value) if json_contains_redacted_string(&value, redactor) => return None,
-            Err(_) if !redactor.is_empty() && data.contains(&b'\\') => return None,
-            _ => {}
+        let mut json = serde_json::Deserializer::from_slice(data);
+        if let Err(err) = JsonCredentialScan(redactor)
+            .deserialize(&mut json)
+            .and_then(|()| json.end())
+        {
+            if err.is_data() || (!redactor.is_empty() && data.contains(&b'\\')) {
+                return None;
+            }
         }
     }
     let redacted = stored != frame;
     Some((stored, redacted))
+}
+
+#[derive(Clone, Copy)]
+struct JsonCredentialScan<'a>(&'a ErrorRedactor);
+
+impl<'de> DeserializeSeed<'de> for JsonCredentialScan<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonCredentialScan<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if self.0.contains_secret(value) {
+            return Err(E::custom("JSON string contains a registered credential"));
+        }
+        Ok(())
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.visit_str(&key)?;
+            if !keys.insert(key) {
+                return Err(de::Error::custom("duplicate JSON member"));
+            }
+            map.next_value_seed(self)?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
 }
 
 // SSE clients concatenate successive deltas in the same output field. Test
@@ -216,7 +281,26 @@ fn credential_split_omission(
                 Err(_) if data == b"[DONE]" => continue,
                 Err(_) => serde_json::Value::String(std::str::from_utf8(data).ok()?.to_owned()),
             };
-            if !append_string_fields(&value, &mut String::new(), &mut fields) {
+            let kind = value["type"]
+                .as_str()
+                .or_else(|| {
+                    parsed
+                        .event
+                        .and_then(|event| std::str::from_utf8(event).ok())
+                })
+                .or_else(|| value["result"]["kind"].as_str());
+            let identity = (
+                kind,
+                value["id"].as_str(),
+                value["item_id"].as_str(),
+                value["output_index"].as_u64(),
+                value["content_index"].as_u64(),
+                value["summary_index"].as_u64(),
+                value["index"].as_u64(),
+                value["result"]["artifact"]["artifactId"].as_str(),
+            );
+            let mut path = serde_json::to_string(&identity).expect("SSE identity is scalar");
+            if !append_string_fields(&value, &mut path, &mut fields) {
                 return Some("credential_scan_capacity");
             }
         }
@@ -270,19 +354,6 @@ fn append_string_fields(
             kept
         }),
         _ => true,
-    }
-}
-
-fn json_contains_redacted_string(value: &serde_json::Value, redactor: &ErrorRedactor) -> bool {
-    match value {
-        serde_json::Value::String(s) => redactor.contains_secret(s),
-        serde_json::Value::Array(list) => list
-            .iter()
-            .any(|v| json_contains_redacted_string(v, redactor)),
-        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
-            redactor.contains_secret(k) || json_contains_redacted_string(v, redactor)
-        }),
-        _ => false,
     }
 }
 
@@ -414,5 +485,77 @@ mod tests {
         assert!(secure_frame(malformed, &redactor).is_none());
         assert!(secure_frame("data: [DONE]\n\n", &redactor).is_some());
         assert!(secure_frame("data: plain opaque event\n\n", &redactor).is_some());
+    }
+
+    #[test]
+    fn escaped_comment_does_not_hide_the_done_frame() {
+        let redactor = ErrorRedactor::default().secret("mock-private-value");
+        let raw = ": provider \\path mock-private-value\ndata: [DONE]\n\n";
+        let expected = ": provider \\path ***\ndata: [DONE]\n\n";
+        assert_eq!(secure_frame(raw, &redactor), Some((expected.into(), true)));
+    }
+
+    #[test]
+    fn raw_json_rejects_duplicate_members_and_checks_decoded_strings() {
+        let redactor = ErrorRedactor::default().secret("mock-private-value");
+        let ambiguous = concat!(
+            r#"data: {"nested":[{"echo":"\u006dock-private-value","\u0065cho":"ordinary"}]}"#,
+            "\n\n"
+        );
+        assert!(secure_frame(ambiguous, &redactor).is_none());
+        let duplicate = concat!(r#"data: {"echo":"left","echo":"right"}"#, "\n\n");
+        assert!(secure_frame(duplicate, &redactor).is_none());
+        let encoded = concat!(r#"data: {"echo":"\u006dock-private-value"}"#, "\n\n");
+        assert!(secure_frame(encoded, &redactor).is_none());
+        let normal = concat!(r#"data: {"echo":"café","other":[1,true,null]}"#, "\n\n");
+        assert_eq!(
+            secure_frame(normal, &redactor),
+            Some((normal.into(), false))
+        );
+    }
+
+    #[test]
+    fn joins_only_deltas_of_the_same_logical_part() {
+        let redactor = ErrorRedactor::default().secret("mock-private-value");
+        let frame = |bytes| ExportedSseFrame {
+            seq: 0,
+            at_ms: 0,
+            redacted: false,
+            bytes,
+        };
+        let delta = |kind, item, output, content, text| {
+            frame(format!(
+                "data: {{\"type\":\"{kind}\",\"item_id\":\"{item}\",\"output_index\":{output},\"content_index\":{content},\"delta\":\"{text}\"}}\n\n"
+            ))
+        };
+        let text_delta = "response.output_text.delta";
+        for second in [
+            delta(text_delta, "msg-1", 0, 1, "private-value"),
+            delta(text_delta, "msg-2", 0, 0, "private-value"),
+            delta(text_delta, "msg-1", 1, 0, "private-value"),
+            delta("response.refusal.delta", "msg-1", 0, 0, "private-value"),
+        ] {
+            let first = delta(text_delta, "msg-1", 0, 0, "mock-");
+            assert_eq!(credential_split_omission(&[first, second], &redactor), None);
+        }
+        let same_part = [
+            delta(text_delta, "msg-1", 0, 0, "mock-"),
+            delta(text_delta, "msg-1", 0, 0, "private-value"),
+        ];
+        assert_eq!(
+            credential_split_omission(&same_part, &redactor),
+            Some("credential_redaction")
+        );
+
+        let block_delta = |index, text| {
+            frame(format!(
+                "data: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n"
+            ))
+        };
+        let different_blocks = [block_delta(0, "mock-"), block_delta(1, "private-value")];
+        assert_eq!(
+            credential_split_omission(&different_blocks, &redactor),
+            None
+        );
     }
 }

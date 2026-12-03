@@ -334,6 +334,9 @@ impl SseRecorder {
         self.side
             .frames
             .retain(|mode, _| self.side.targets.iter().any(|target| target.mode == *mode));
+        if self.finished {
+            return;
+        }
         let cap = capture_buffer_cap(&self.side.frames, self.summary_permit.is_some());
         if cap < SUMMARY_FRAME_BYTES {
             self.side.summary.classification_omission = Some("summary_capacity");
@@ -729,6 +732,28 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         assert_eq!(summary.bytes, raw.len() as u64);
         assert_eq!(summary.has_text, None);
         assert_eq!(summary.classification_omission, Some("summary_capacity"));
+    }
+
+    #[test]
+    fn pruning_finished_capture_preserves_completed_classification() {
+        let mut capture = recorder(&[SseMode::Tail {
+            max_events: 2,
+            max_bytes: 256,
+        }]);
+        capture.feed(
+            concat!(
+                r#"data: {"choices":[{"delta":{"content":"answer"}}]}"#,
+                "\n\ndata: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        capture.finish(SseEnd::Eof);
+        capture.prune_capture(&aisix_core::AisixSnapshot::new(), SystemTime::now());
+        let side = capture.into_side();
+        assert!(side.frames.is_empty());
+        assert_eq!(side.summary.has_text, Some(true));
+        assert_eq!(side.summary.has_reasoning, Some(false));
+        assert_eq!(side.summary.classification_omission, None);
     }
 
     #[test]

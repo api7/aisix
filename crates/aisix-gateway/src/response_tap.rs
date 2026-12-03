@@ -569,7 +569,7 @@ pub fn note_sse_credential(credential: SseCredential<'_>) {
     });
 }
 
-pub(crate) fn note_sse_credential_headers<'a>(
+pub fn note_sse_credential_headers<'a>(
     headers: impl IntoIterator<Item = (&'a http::HeaderName, &'a http::HeaderValue)>,
 ) {
     let _ = TAP.try_with(|tap| {
@@ -577,8 +577,10 @@ pub(crate) fn note_sse_credential_headers<'a>(
             return;
         };
         for (name, value) in headers {
-            if aisix_core::forwarded_headers::CREDENTIAL_SLOT_HEADERS.contains(&name.as_str()) {
-                if let Ok(value) = value.to_str() {
+            if value.is_sensitive()
+                || aisix_core::forwarded_headers::CREDENTIAL_SLOT_HEADERS.contains(&name.as_str())
+            {
+                if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
                     observe(SseCredential::Header(value));
                     if name == header::COOKIE {
                         for (_, token) in value.split(';').filter_map(|pair| pair.split_once('=')) {
