@@ -367,19 +367,22 @@ impl SinkPipeline {
                     Err(_) => break,
                 }
             }
-            if buffer.is_empty() {
-                return;
-            }
             if Instant::now() >= deadline {
                 // Attempting costs a request timeout apiece and the
                 // deadline is already spent. Account what is left rather
                 // than let it vanish unaccounted.
+                self.rx.close();
                 let mut lost = buffer.len();
                 buffer.clear();
-                while self.rx.try_recv().is_ok() {
+                while self.rx.recv().await.is_some() {
                     lost += 1;
                 }
-                self.record_drop(lost, "shutdown drain deadline reached", "worker_stopped");
+                if lost > 0 {
+                    self.record_drop(lost, "shutdown drain deadline reached", "worker_stopped");
+                }
+                return;
+            }
+            if buffer.is_empty() {
                 return;
             }
             self.flush(buffer, Some(deadline), shutdown).await;
