@@ -34,6 +34,49 @@ use crate::metrics::UsageEventLabels;
 use aisix_core::{AppliedGuardrail, GuardrailEnforcedHit, GuardrailMonitorHit, GuardrailScore};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageAdmission {
+    /// Send the original telemetry format without an admission UUID.
+    Legacy,
+    Granted,
+    Suppressed,
+}
+
+/// The identity and first recorded time of a logical request for control-plane usage admission.
+#[derive(Debug)]
+pub struct UsageRequest {
+    pub id: Uuid,
+    occurred_at: OnceLock<String>,
+    // Keep related rows on the same delivery path across rolling upgrades.
+    admission: OnceLock<UsageAdmission>,
+}
+
+impl Default for UsageRequest {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            occurred_at: OnceLock::new(),
+            admission: OnceLock::new(),
+        }
+    }
+}
+
+impl UsageRequest {
+    pub fn occurred_at(&self) -> Option<&str> {
+        self.occurred_at.get().map(String::as_str)
+    }
+
+    pub fn admission(&self) -> Option<UsageAdmission> {
+        self.admission.get().copied()
+    }
+
+    pub fn note_admission(&self, decision: UsageAdmission) {
+        self.admission.get_or_init(|| decision);
+    }
+}
 
 /// Which gateway subsystem made an internal model call while serving a
 /// caller's request. An event carrying one is a CHILD event: the call the
@@ -81,9 +124,12 @@ impl InternalCallPurpose {
 /// the cp-api parser expects.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageEvent {
-    /// DP-supplied request id (idempotency key). Use the same id the
-    /// `x-aisix-call-id` response header carries so logs join.
+    /// Request correlation ID, which the caller may supply in an inbound header.
     pub request_id: String,
+
+    // Only the control-plane sender puts this identity on its wire.
+    #[serde(skip)]
+    pub usage_request: Option<Arc<UsageRequest>>,
 
     /// The W3C trace id every OTLP span of this request shares, as 32
     /// lowercase-hex chars (AISIX-Cloud#1279). The public correlation key
@@ -1205,10 +1251,9 @@ fn is_zero_f64(n: &f64) -> bool {
 /// - dropped (reason=sink_closed): worker shut down
 /// - dropped (reason=sink_disabled): no sink wired (legacy / dev mode)
 ///
-/// The sender worker adds two more reasons to the SAME counter for events
-/// it accepted here and then could not deliver to the control plane —
-/// `send_failed` and `retry_budget_exhausted` (see aisix-server's
-/// `telemetry` module). They carry only the member pair off the event, so
+/// The sender reports `send_failed`, `retry_budget_exhausted` and intentional
+/// `quota_suppressed` events on the same counter. These reasons carry only
+/// the member pair off the event, so
 /// "delivered" reads as "reached the control plane" in aggregate, and the
 /// per-model slice of the invariant covers the queue side only.
 #[derive(Debug, Clone)]
@@ -1326,6 +1371,10 @@ fn log_provider_call(handler: &'static str, event: &UsageEvent) {
 }
 
 impl UsageSink {
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     /// Events waiting in the queue to the control plane, not counting a
     /// batch the reporter has already taken off it.
     pub fn queued(&self) -> u64 {
@@ -1454,6 +1503,11 @@ impl UsageSink {
             return;
         };
 
+        event
+            .usage_request
+            .get_or_insert_with(Default::default)
+            .occurred_at
+            .get_or_init(|| event.occurred_at.clone());
         if let Err(err) = tx.try_send(event) {
             // `Full` = worker is overloaded; `Closed` = worker shut
             // down cleanly. Either way the event is gone — record the

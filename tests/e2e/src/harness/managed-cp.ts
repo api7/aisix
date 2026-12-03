@@ -22,9 +22,8 @@ import { etcdEndpoint } from "./etcd.js";
  * control plane's issuer mints). Spread `managed` into `spawnApp`'s `extra`;
  * the gateway then reads its configuration under `<etcdPrefix>/<envId>/`.
  *
- * `telemetryStatus` decides how every `/dp/telemetry` POST is answered, so a
- * spec can take usage delivery down and bring it back. Every other path is
- * recorded in `calls` and answered `404`.
+ * Specs can override usage delivery with `telemetryStatus` and opt into
+ * the admission endpoint with `telemetryAdmission`.
  */
 export interface MockControlPlane {
   envId: string;
@@ -48,6 +47,7 @@ export interface MockControlPlane {
   telemetryBatchIds: string[];
   /** While set, `/dp/telemetry` POSTs are recorded on arrival and answered once it resolves. */
   telemetryHold: Promise<void> | undefined;
+  telemetryAdmission?: (body: TelemetryAdmissionRequest) => { status: number; body: unknown };
   /**
    * How the etcd endpoint treats NEW TCP connections from now on: `pass`
    * serves them; `reset` answers each with an RST; `blackhole` accepts it,
@@ -80,6 +80,10 @@ export interface MockControlPlane {
   /** Every `/dp/heartbeat` body, in arrival order. */
   heartbeatBodies: string[];
   close(): Promise<void>;
+}
+
+export interface TelemetryAdmissionRequest {
+  requests: Array<{ usage_request_id: string; occurred_at: string }>;
 }
 
 export interface StoreRecord {
@@ -155,7 +159,7 @@ function issue(dir: string, name: string, subject: string, extensions: string): 
   );
 }
 
-export async function startMockControlPlane(): Promise<MockControlPlane> {
+export async function startMockControlPlane({ requireClientCert = false } = {}): Promise<MockControlPlane> {
   const envId = randomUUID();
   const dpId = randomUUID();
   const dir = mkdtempSync(join(tmpdir(), "aisix-e2e-cp-"));
@@ -208,7 +212,11 @@ export async function startMockControlPlane(): Promise<MockControlPlane> {
     close: async () => {},
   };
 
-  const rest: HttpsServer = createHttpsServer(tlsMaterial, (req, res) => {
+  const rest: HttpsServer = createHttpsServer({
+    ...tlsMaterial,
+    requestCert: requireClientCert,
+    ca: readFileSync(join(dir, "ca.crt")),
+  }, (req, res) => {
     const path = (req.url ?? "").split("?")[0];
     cp.calls.push(path);
     const chunks: Buffer[] = [];
@@ -220,6 +228,10 @@ export async function startMockControlPlane(): Promise<MockControlPlane> {
         cp.heartbeatBodies.push(Buffer.concat(chunks).toString("utf8"));
         res.writeHead(200, { "content-type": "application/json" });
         res.end("{}");
+      } else if (req.method === "POST" && path === "/dp/telemetry/admission" && cp.telemetryAdmission) {
+        const answer = cp.telemetryAdmission(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        res.writeHead(answer.status, { "content-type": "application/json" });
+        res.end(JSON.stringify(answer.body));
       } else if (req.method === "POST" && path === "/dp/telemetry") {
         cp.telemetryBodies.push(Buffer.concat(chunks).toString("utf8"));
         cp.telemetryBatchIds.push(String(req.headers["x-aisix-usage-batch-id"] ?? ""));
