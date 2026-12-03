@@ -887,6 +887,12 @@ async fn dispatch(
             && name != "content-length"
     };
 
+    if let Some(sse) = crate::attribution::sse_request() {
+        sse.note_route_credentials(&url, &incoming_headers, &route_slots);
+        if let Some(key) = &pk_entry {
+            sse.note_provider_key(&key.value);
+        }
+    }
     let mut builder = http_client.request(method.clone(), &url);
     // Which slots the caller's own headers are taking, so the injection
     // below leaves them alone. Resolved from what the caller ACTUALLY
@@ -1006,6 +1012,9 @@ async fn dispatch(
     // — that belongs to `downstream_latency_ms`, which runs from `started`.
     let attempt_started = Instant::now();
     crate::attribution::note_upstream_wait_begin();
+    if let Some(key) = &pk_entry {
+        aisix_gateway::response_tap::note_sse_provider(&key.value.provider);
+    }
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
     let pk_id = pk_entry
         .as_ref()

@@ -1402,6 +1402,15 @@ pub(crate) fn emit_usage(
     } else {
         Default::default()
     };
+    let sse_request = crate::attribution::sse_request();
+    let upstream_sse = response.sse.take().or_else(|| {
+        sse_request.as_ref()?;
+        if !dispatched && !keeps_failure_body {
+            crate::attribution::take_attempt_upstream_response(event.attempt_index).sse
+        } else {
+            crate::attribution::take_in_flight_sse(event.attempt_index)
+        }
+    });
     let upstream_body = if keeps_failure_body {
         response.take_body()
     } else {
@@ -1558,13 +1567,55 @@ pub(crate) fn emit_usage(
                 },
             })
         });
-    state.otlp_fan_out.fan_out(
-        &event,
-        content,
-        emission.as_ref(),
-        facts.as_ref(),
-        exporters.iter().map(|e| &e.value),
-    );
+    let protected = aisix_gateway::response_tap::upstream_output_is_protected();
+    if let Some(sse_request) = sse_request.filter(|_| terminal || upstream_sse.is_some()) {
+        if terminal {
+            let fan_out = state.otlp_fan_out.clone();
+            let live = state.snapshot.clone();
+            let exported = event.clone();
+            let exported_content = content.cloned();
+            sse_request.deliver_at_end(Box::new(move |request, downstream| {
+                let diagnostics = request.export(
+                    upstream_sse.as_deref(),
+                    downstream,
+                    exported.guardrail_blocked,
+                    protected,
+                );
+                let exporters = live.load().observability_exporters.entries();
+                fan_out.fan_out_with_sse(
+                    &exported,
+                    exported_content.as_ref(),
+                    emission.as_ref(),
+                    facts.as_ref(),
+                    diagnostics.as_ref(),
+                    exporters.iter().map(|e| &e.value),
+                );
+            }));
+        } else {
+            let diagnostics = sse_request.export(
+                upstream_sse.as_deref(),
+                None,
+                event.guardrail_blocked,
+                protected,
+            );
+            state.otlp_fan_out.fan_out_with_sse(
+                &event,
+                content,
+                emission.as_ref(),
+                facts.as_ref(),
+                diagnostics.as_ref(),
+                exporters.iter().map(|e| &e.value),
+            );
+        }
+    } else {
+        state.otlp_fan_out.fan_out(
+            &event,
+            content,
+            emission.as_ref(),
+            facts.as_ref(),
+            exporters.iter().map(|e| &e.value),
+        );
+    }
     // The gateway's own model calls for this request go out after its one
     // terminal event, once every attempt and the stream have settled, and
     // inherit that event's caller identity.

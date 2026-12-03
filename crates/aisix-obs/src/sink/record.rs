@@ -320,6 +320,17 @@ pub struct SinkRecord {
     /// Opt-in captured content; omitted entirely under `metadata_only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<SinkContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sse_summary: Option<crate::sse_diagnostics::SsePairSummary>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_shared_capture"
+    )]
+    pub sse_capture: Option<Arc<crate::sse_diagnostics::SseCapture>>,
+    #[serde(skip)]
+    pub(crate) sse_binding: Option<crate::sse_diagnostics::SseBinding>,
+    #[serde(skip)]
+    pub(crate) sse_queue_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The event's span snapshot (AISIX-Cloud#1279): ids + boundaries
     /// frozen at emission time, so the encoder — which runs inside the
     /// delivery retry loop — reproduces byte-identical ids on every retry.
@@ -347,12 +358,33 @@ pub struct SinkRecord {
 }
 
 impl SinkRecord {
+    pub(crate) fn sse_wire_bytes(&self) -> usize {
+        self.sse_capture
+            .as_ref()
+            .map_or(0, |capture| capture.wire_bytes)
+    }
+
+    pub(crate) fn sse_for_delivery(&self) -> Option<Self> {
+        let reason = self.sse_binding.as_ref()?.omission()?;
+        let capture = self.sse_capture.as_ref()?;
+        Some(Self {
+            sse_capture: Some(Arc::new(capture.omitted(reason))),
+            sse_binding: None,
+            sse_queue_permit: None,
+            ..self.clone()
+        })
+    }
+
     /// Build a metadata-only record (no content captured).
     pub fn metadata_only(usage: UsageEvent) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             usage,
             content: None,
+            sse_summary: None,
+            sse_capture: None,
+            sse_binding: None,
+            sse_queue_permit: None,
             trace: None,
             facts: None,
             request_headers: BTreeMap::new(),
@@ -392,6 +424,13 @@ impl SinkRecord {
         self.trace = trace;
         self
     }
+}
+
+fn serialize_shared_capture<S: serde::Serializer>(
+    capture: &Option<Arc<crate::sse_diagnostics::SseCapture>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    capture.as_deref().serialize(serializer)
 }
 
 /// A batch of records the pipeline hands to a sink in one delivery.

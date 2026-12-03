@@ -25,6 +25,7 @@ pub mod output;
 mod prometheus;
 mod scrape;
 pub mod sink;
+pub mod sse_diagnostics;
 pub mod trace;
 pub mod usage;
 pub mod usage_delivery;

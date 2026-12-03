@@ -19,6 +19,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use http::header;
 
+use crate::sse_observe::{SseEnd, SseRecorder, SseSide};
+use aisix_core::models::ConditionInput;
+
 /// The longest value recorded per header, in characters.
 const MAX_VALUE_CHARS: usize = 256;
 
@@ -96,6 +99,7 @@ pub struct UpstreamResponseCapture {
     /// See [`provider_request_id`].
     pub request_id: String,
     body: Option<Arc<UpstreamBodyTap>>,
+    pub sse: Option<Arc<SseHttpTap>>,
 }
 
 impl UpstreamResponseCapture {
@@ -105,6 +109,7 @@ impl UpstreamResponseCapture {
             && self.headers.is_empty()
             && self.request_id.is_empty()
             && self.body.is_none()
+            && self.sse.is_none()
     }
 
     pub fn take_body(&mut self) -> Option<CapturedUpstreamBody> {
@@ -243,7 +248,7 @@ impl UpstreamBodyTap {
 
 /// One request's response-header capture: the names its exporters asked
 /// for, and what the latest upstream response carried.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ResponseHeaderTap {
     names: Vec<String>,
     /// Whether an exporter of this request runs at `content_mode: full`.
@@ -252,6 +257,8 @@ pub struct ResponseHeaderTap {
     protects_output: AtomicBool,
     request_id: String,
     latest: Mutex<UpstreamResponseCapture>,
+    sse: Option<SseObserver>,
+    sse_model: Mutex<SseModelScope>,
 }
 
 impl ResponseHeaderTap {
@@ -262,6 +269,14 @@ impl ResponseHeaderTap {
             request_id,
             ..Self::default()
         }
+    }
+
+    pub fn set_sse_observer(&mut self, observer: SseObserver) {
+        self.sse = Some(observer);
+    }
+
+    pub fn sse_model_scope(&self) -> SseModelScope {
+        self.sse_model.lock().unwrap().clone()
     }
 
     pub fn protects_output(&self) -> bool {
@@ -275,6 +290,8 @@ impl ResponseHeaderTap {
             body_cap: self.body_cap,
             protects_output: AtomicBool::new(self.protects_output()),
             request_id: self.request_id.clone(),
+            sse: self.sse.clone(),
+            sse_model: Mutex::new(self.sse_model.lock().unwrap().clone()),
             ..Self::default()
         })
     }
@@ -310,6 +327,7 @@ impl ResponseHeaderTap {
             headers: capture_header_values(headers, &self.names),
             request_id: provider_request_id(headers),
             body,
+            sse: None,
         };
     }
 
@@ -385,6 +403,7 @@ pub fn clear_upstream_body() {
     let _ = TAP.try_with(|tap| {
         let mut capture = tap.lock();
         capture.body = None;
+        capture.sse = None;
         capture.received = false;
         capture.caller_credential = false;
     });
@@ -466,10 +485,10 @@ fn tap_http_response(
     if let Some(capture) = capture {
         response.extensions_mut().insert(capture);
     }
-    response
+    tap_sse(response, false)
 }
 
-fn has_content_encoding(headers: &http::HeaderMap) -> bool {
+pub fn has_content_encoding(headers: &http::HeaderMap) -> bool {
     headers
         .get_all(header::CONTENT_ENCODING)
         .iter()
@@ -520,6 +539,126 @@ fn text_content_type(headers: &http::HeaderMap) -> Option<UpstreamBodyFormat> {
     }
 }
 
+/// Called when an HTTP response enters an SSE reader, before it consumes bytes.
+pub type SseObserver =
+    Arc<dyn Fn(u16, bool, bool, &SseModelScope) -> Option<SseRecorder> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct SseModelScope {
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub model_name: Option<String>,
+    pub provider: Option<String>,
+    pub parent: Option<String>,
+    pub parent_name: Option<String>,
+    pub group: Option<String>,
+    pub group_name: Option<String>,
+}
+
+impl SseModelScope {
+    pub fn condition_input(&self) -> ConditionInput<'_> {
+        ConditionInput {
+            api_key: self.api_key.as_deref(),
+            model: self.model.as_deref(),
+            model_name: self.model_name.as_deref(),
+            provider: self.provider.as_deref(),
+            routing_parent_model: self.parent.as_deref(),
+            routing_parent_model_name: self.parent_name.as_deref(),
+            routing_group_model: self.group.as_deref(),
+            routing_group_model_name: self.group_name.as_deref(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Set the same model scope that the target policy gate evaluated for this attempt.
+pub fn note_sse_model_scope(input: impl FnOnce() -> SseModelScope) {
+    let _ = TAP.try_with(|tap| {
+        if tap.sse.is_some() {
+            *tap.sse_model.lock().unwrap() = input();
+        }
+    });
+}
+
+pub fn note_sse_provider(provider: &str) {
+    let _ = TAP.try_with(|tap| {
+        if tap.sse.is_some() && !provider.is_empty() {
+            let mut scope = tap.sse_model.lock().unwrap();
+            if scope.provider.is_none() {
+                scope.provider = Some(provider.to_owned());
+            }
+        }
+    });
+}
+
+pub fn observes_sse() -> bool {
+    TAP.try_with(|tap| tap.sse.is_some()).unwrap_or(false)
+}
+
+#[derive(Debug)]
+pub struct SseHttpTap(Mutex<Option<SseRecorder>>);
+
+impl SseHttpTap {
+    pub fn take(&self) -> Option<SseSide> {
+        self.0.lock().unwrap().take().map(SseRecorder::into_side)
+    }
+}
+
+impl std::fmt::Debug for ResponseHeaderTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseHeaderTap").finish_non_exhaustive()
+    }
+}
+
+pub fn is_sse(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn tap_sse(mut response: reqwest::Response, inferred: bool) -> reqwest::Response {
+    let _ = TAP.try_with(|tap| {
+        let existing = response.extensions().get::<Arc<SseHttpTap>>().cloned();
+        if let Some(existing) = existing {
+            tap.lock().sse = Some(existing);
+        } else if let Some(observe) = &tap.sse {
+            if inferred || is_sse(response.headers()) {
+                if let Some(recorder) = observe(
+                    response.status().as_u16(),
+                    has_content_encoding(response.headers()),
+                    tap.protects_output(),
+                    &tap.sse_model.lock().unwrap(),
+                ) {
+                    let observed = Arc::new(SseHttpTap(Mutex::new(Some(recorder))));
+                    tap.lock().sse = Some(observed.clone());
+                    response.extensions_mut().insert(observed);
+                }
+            }
+        }
+    });
+    response
+}
+
+struct SseRead(Option<Arc<SseHttpTap>>);
+
+impl SseRead {
+    fn observe(&self, f: impl FnOnce(&mut SseRecorder)) {
+        if let Some(tap) = &self.0 {
+            if let Some(recorder) = tap.0.lock().unwrap().as_mut() {
+                f(recorder);
+            }
+        }
+    }
+}
+
+impl Drop for SseRead {
+    fn drop(&mut self) {
+        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+    }
+}
+
 /// Read a response that the caller has selected for its SSE parser. Some
 /// providers deliver valid frames without a matching text content type.
 /// Construct this while the response still belongs to the current attempt.
@@ -536,7 +675,8 @@ pub fn upstream_sse_stream(
     {
         response = tap_http_response(response, |_| Some(UpstreamBodyFormat::Sse));
     }
-    upstream_body_stream(response)
+    let inferred = !has_content_encoding(response.headers()) && !crate::response_is_json(&response);
+    upstream_body_stream(tap_sse(response, inferred))
 }
 
 /// Read the response stream and keep the prefix actually consumed by this
@@ -546,10 +686,25 @@ pub fn upstream_body_stream(
     response: reqwest::Response,
 ) -> impl Stream<Item = reqwest::Result<Bytes>> {
     let capture = response.extensions().get::<Arc<UpstreamBodyTap>>().cloned();
-    response.bytes_stream().inspect(move |item| {
-        if let (Some(capture), Ok(bytes)) = (&capture, item) {
-            capture.push(bytes);
+    let read = SseRead(response.extensions().get::<Arc<SseHttpTap>>().cloned());
+    let mut stream = response.bytes_stream();
+    futures::stream::poll_fn(move |cx| {
+        use std::task::Poll;
+        let polled = stream.poll_next_unpin(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if let Some(capture) = &capture {
+                    capture.push(bytes);
+                }
+                read.observe(|recorder| recorder.feed(bytes));
+            }
+            Poll::Ready(Some(Err(_))) => {
+                read.observe(|recorder| recorder.finish(SseEnd::BodyError))
+            }
+            Poll::Ready(None) => read.observe(|recorder| recorder.finish(SseEnd::Eof)),
+            Poll::Pending => {}
         }
+        polled
     })
 }
 
@@ -558,6 +713,7 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
         .extensions()
         .get::<Arc<UpstreamBodyTap>>()
         .is_none()
+        && response.extensions().get::<Arc<SseHttpTap>>().is_none()
     {
         return response.bytes().await;
     }

@@ -304,6 +304,19 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
         }
     }
 
+    if let Some(summary) = &record.sse_summary {
+        log.add_content_kv(
+            "sse_summary",
+            serde_json::to_string(summary).unwrap_or_default(),
+        );
+    }
+    if let Some(capture) = &record.sse_capture {
+        log.add_content_kv(
+            "sse_capture",
+            serde_json::to_string(capture.as_ref()).unwrap_or_default(),
+        );
+    }
+
     Ok(log)
 }
 

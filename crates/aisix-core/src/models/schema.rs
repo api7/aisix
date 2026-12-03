@@ -642,7 +642,7 @@ pub fn validate_pricing(value: &Value) -> Result<(), SchemaError> {
 
 pub fn validate_observability_exporter(value: &Value) -> Result<(), SchemaError> {
     match validate(&SCHEMAS.observability_exporter, value) {
-        Ok(()) => Ok(()),
+        Ok(()) => validate_exporter_sse_debug(value),
         Err(err) => Err(name_unknown_fields(
             "observability_exporter",
             &SCHEMAS.observability_exporter,
@@ -826,7 +826,21 @@ pub fn validate_usage_accounting_lenient(value: &Value) -> Result<(), SchemaErro
 }
 
 pub fn validate_observability_exporter_lenient(value: &Value) -> Result<(), SchemaError> {
-    validate(&LENIENT_SCHEMAS.observability_exporter, value)
+    validate(&LENIENT_SCHEMAS.observability_exporter, value)?;
+    validate_exporter_sse_debug(value)
+}
+
+fn validate_exporter_sse_debug(value: &Value) -> Result<(), SchemaError> {
+    let Some(block) = value.get("sse_debug").filter(|block| !block.is_null()) else {
+        return Ok(());
+    };
+    let err = |message: String| SchemaError {
+        path: "/sse_debug".to_string(),
+        message,
+    };
+    let debug: super::SseDebug = serde_json::from_value(block.clone())
+        .map_err(|_| err("invalid SSE debug configuration".to_string()))?;
+    debug.validate().map_err(err)
 }
 
 pub fn validate_rate_limit_policy_lenient(value: &Value) -> Result<(), SchemaError> {
@@ -2508,6 +2522,8 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
                     "enabled",
                     "request_headers",
                     "upstream_response_headers",
+                    "sse_tail",
+                    "sse_debug",
                 ] {
                     if let Some(v) = top_props.get(key) {
                         props_obj
@@ -2532,6 +2548,12 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
             }
 
             branch_obj.insert("additionalProperties".to_string(), json!(false));
+        }
+    }
+    schema["definitions"]["SseDebug"]["properties"]["sample_rate"]["exclusiveMinimum"] = json!(0);
+    for name in ["SseTail", "SseDebug", "PolicyCondition", "ConditionGroup"] {
+        if let Some(def) = schema["definitions"][name].as_object_mut() {
+            def.insert("additionalProperties".to_owned(), json!(false));
         }
     }
     schema

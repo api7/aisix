@@ -1,6 +1,78 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "ConditionGroup": {
+      "description": "A group node combining child nodes under an explicit AND/OR.",
+      "properties": {
+        "children": {
+          "items": {
+            "$ref": "#/definitions/ConditionNode"
+          },
+          "type": "array"
+        },
+        "logic": {
+          "$ref": "#/definitions/ConditionLogic"
+        },
+        "negate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "children",
+        "logic"
+      ],
+      "type": "object"
+    },
+    "ConditionLogic": {
+      "description": "Group combinator — lua-resty-expr `AND`/`OR` (with `negate` for `!AND`/`!OR`).",
+      "enum": [
+        "and",
+        "or"
+      ],
+      "type": "string"
+    },
+    "ConditionNode": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PolicyCondition"
+        },
+        {
+          "$ref": "#/definitions/ConditionGroup"
+        }
+      ],
+      "description": "A slot in a condition list: leaf or nested group. Untagged — the shapes are disjoint (a leaf requires `dimension`/`operator`/`value`, a group `logic`/`children`), and the write contract rejects unknown fields inside either variant, because an unknown field placed there is otherwise ignored without being reported (same reasoning as `OnEmbeddingFailure` in the model schema)."
+    },
+    "ConditionOperator": {
+      "description": "Condition leaf operator — lua-resty-expr tokens, verbatim.",
+      "enum": [
+        "==",
+        "~=",
+        "~~",
+        "~*",
+        "in",
+        "has",
+        ">",
+        ">=",
+        "<",
+        "<=",
+        "ipmatch"
+      ],
+      "type": "string"
+    },
+    "ConditionValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A leaf's comparison value: `in` (and the reserved list operators) carry a string list, every scalar operator a single string."
+    },
     "ObjectStoreAuthMode": {
       "description": "How the gateway obtains credentials for the object-storage bucket.",
       "oneOf": [
@@ -48,6 +120,29 @@
       ],
       "type": "string"
     },
+    "PolicyCondition": {
+      "description": "One condition leaf: `dimension operator value`, with `negate` as the lua-resty-expr `!` prefix.",
+      "properties": {
+        "dimension": {
+          "$ref": "#/definitions/SseDebugDimension"
+        },
+        "negate": {
+          "type": "boolean"
+        },
+        "operator": {
+          "$ref": "#/definitions/ConditionOperator"
+        },
+        "value": {
+          "$ref": "#/definitions/ConditionValue"
+        }
+      },
+      "required": [
+        "dimension",
+        "operator",
+        "value"
+      ],
+      "type": "object"
+    },
     "SlsContentMode": {
       "description": "Content-capture mode for an observability exporter.",
       "oneOf": [
@@ -66,6 +161,88 @@
           "type": "string"
         }
       ]
+    },
+    "SseDebug": {
+      "description": "Temporarily retain SSE from the beginning of matching requests.",
+      "properties": {
+        "conditions": {
+          "description": "Non-empty condition tree. Top-level conditions are combined with AND.",
+          "items": {
+            "$ref": "#/definitions/ConditionNode"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "RFC3339 timestamp at which temporary capture expires.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "max_bytes": {
+          "default": 65536,
+          "description": "Maximum original SSE bytes retained per side.",
+          "format": "uint32",
+          "maximum": 262144.0,
+          "minimum": 256.0,
+          "type": "integer"
+        },
+        "max_requests": {
+          "default": 50,
+          "description": "Maximum matching requests with temporary capture per gateway.",
+          "format": "uint32",
+          "maximum": 500.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "sample_rate": {
+          "default": 1.0,
+          "description": "Fraction of matching requests selected for temporary capture.",
+          "exclusiveMinimum": 0,
+          "format": "double",
+          "maximum": 1.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "conditions",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "SseDebugDimension": {
+      "description": "Request properties selectable for temporary SSE debug capture.",
+      "enum": [
+        "api_key",
+        "model",
+        "model_name",
+        "provider",
+        "operation",
+        "request_id"
+      ],
+      "type": "string"
+    },
+    "SseTail": {
+      "description": "Retain the most recent complete SSE frames on each observed side.",
+      "properties": {
+        "max_bytes": {
+          "default": 4096,
+          "description": "Maximum original SSE bytes retained per side.",
+          "format": "uint32",
+          "maximum": 65536.0,
+          "minimum": 256.0,
+          "type": "integer"
+        },
+        "max_events": {
+          "default": 4,
+          "description": "Maximum retained frames per side.",
+          "format": "uint32",
+          "maximum": 32.0,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     }
   },
   "description": "Telemetry exporter configuration.",
@@ -132,6 +309,22 @@
           "maximum": 1.0,
           "minimum": 0.0,
           "type": "number"
+        },
+        "sse_debug": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseDebug"
+            }
+          ],
+          "description": "Optional, time-limited SSE capture for matching requests."
+        },
+        "sse_tail": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseTail"
+            }
+          ],
+          "description": "Optional rolling capture of the SSE response frames."
         },
         "upstream_response_headers": {
           "description": "Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.",
@@ -210,6 +403,22 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "sse_debug": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseDebug"
+            }
+          ],
+          "description": "Optional, time-limited SSE capture for matching requests."
+        },
+        "sse_tail": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseTail"
+            }
+          ],
+          "description": "Optional rolling capture of the SSE response frames."
         },
         "upstream_response_headers": {
           "description": "Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.",
@@ -335,6 +544,22 @@
           },
           "type": "array"
         },
+        "sse_debug": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseDebug"
+            }
+          ],
+          "description": "Optional, time-limited SSE capture for matching requests."
+        },
+        "sse_tail": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseTail"
+            }
+          ],
+          "description": "Optional rolling capture of the SSE response frames."
+        },
         "upstream_response_headers": {
           "description": "Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.",
           "items": {
@@ -416,6 +641,22 @@
           "pattern": "^(datadoghq\\.com|us3\\.datadoghq\\.com|us5\\.datadoghq\\.com|datadoghq\\.eu|ap1\\.datadoghq\\.com|ap2\\.datadoghq\\.com|ddog-gov\\.com)$|^(mock-datadog|127\\.0\\.0\\.1|localhost)(:[0-9]+)?$",
           "type": "string"
         },
+        "sse_debug": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseDebug"
+            }
+          ],
+          "description": "Optional, time-limited SSE capture for matching requests."
+        },
+        "sse_tail": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SseTail"
+            }
+          ],
+          "description": "Optional rolling capture of the SSE response frames."
+        },
         "tags": {
           "default": [],
           "description": "Operator-defined tags rendered into Datadog's comma-joined `ddtags` reserved attribute. For example, `[\"team:platform\", \"tier:prod\"]` becomes `team:platform,tier:prod`. Leave empty when no tags should be sent.",
@@ -459,6 +700,22 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "sse_debug": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SseDebug"
+        }
+      ],
+      "description": "Optional, time-limited SSE capture for matching requests."
+    },
+    "sse_tail": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SseTail"
+        }
+      ],
+      "description": "Optional rolling capture of the SSE response frames."
     },
     "upstream_response_headers": {
       "description": "Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.",

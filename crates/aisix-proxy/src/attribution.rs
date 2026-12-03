@@ -804,6 +804,7 @@ pub(crate) struct RequestAttribution {
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
+    pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
 }
 
 impl RequestAttribution {
@@ -843,6 +844,7 @@ impl RequestAttribution {
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
             response_tap: Arc::default(),
+            sse: None,
         }
     }
 
@@ -860,6 +862,35 @@ impl RequestAttribution {
                 request_id,
             )),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_sse(mut self, sse: Option<Arc<crate::sse_diagnostics::SseRequest>>) -> Self {
+        if let Some(request) = sse.as_ref() {
+            let request = Arc::clone(request);
+            let tap =
+                Arc::get_mut(&mut self.response_tap).expect("unshared request attribution tap");
+            tap.set_sse_observer(Arc::new(move |status, encoded, protected, scope| {
+                Some(request.start(status, encoded, protected, scope))
+            }));
+        }
+        self.sse = sse;
+        self
+    }
+
+    pub(crate) fn sse_response_head(&self, response: &axum::response::Response) {
+        if let Some(sse) = &self.sse {
+            let mut scope = self.response_tap.sse_model_scope();
+            let cell = self.lock();
+            if scope.api_key.is_none() && !cell.cancel.api_key_id.is_empty() {
+                scope.api_key = Some(cell.cancel.api_key_id.clone());
+            }
+            if scope.model.is_none() && !cell.resolved.requested_model_id.is_empty() {
+                scope.model = Some(cell.resolved.requested_model_id.clone());
+                scope.model_name = Some(cell.resolved.requested_model.clone());
+            }
+            drop(cell);
+            sse.response_head(response, &scope);
         }
     }
 
@@ -981,6 +1012,9 @@ impl RequestAttribution {
     /// held line with its final body sizes. Called once, by the telemetry
     /// middleware's guard.
     pub(crate) fn finish(&self) {
+        if let Some(sse) = &self.sse {
+            sse.end(aisix_gateway::sse_observe::SseEnd::Dropped);
+        }
         let mut cell = self.lock();
         cell.finished = true;
         let mut line = cell.ready_line.take();
@@ -1233,6 +1267,10 @@ pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
 }
 
+pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
+    CURRENT.try_with(|a| a.sse.clone()).ok().flatten()
+}
+
 pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {
     CURRENT.try_with(Arc::clone).ok()
 }
@@ -1435,6 +1473,12 @@ pub(crate) fn note_request_headers(headers: &std::collections::BTreeMap<String, 
 /// unconditionally, so the later writer wins — which changes nothing,
 /// because both read the id off the same `api_key` row extension.
 pub(crate) fn note_authenticated(auth: &crate::auth::AuthenticatedKey) {
+    aisix_gateway::response_tap::note_sse_model_scope(|| {
+        aisix_gateway::response_tap::SseModelScope {
+            api_key: Some(auth.entry.id.clone()),
+            ..Default::default()
+        }
+    });
     with_cancel(|c| {
         c.api_key_id = auth.entry.id.clone();
         c.auth = Some(auth.clone());
@@ -1912,6 +1956,23 @@ pub(crate) fn take_attempt_upstream_response(
             response
         })
         .unwrap_or_default()
+}
+
+pub(crate) fn take_in_flight_sse(
+    attempt_index: u32,
+) -> Option<Arc<aisix_gateway::response_tap::SseHttpTap>> {
+    CURRENT
+        .try_with(|a| {
+            let matches = a
+                .lock()
+                .cancel
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| active.index == attempt_index);
+            matches.then(|| a.response_tap.take().sse).flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 /// See [`CancelContext::failure_request`].

@@ -416,7 +416,8 @@ impl ProxyState {
     ) -> aisix_guardrails::GuardrailChain {
         use aisix_guardrails::Guardrail;
         let chain = self.guardrail_index.resolve(context);
-        if aisix_gateway::wants_upstream_error_body()
+        if (aisix_gateway::wants_upstream_error_body()
+            || aisix_gateway::response_tap::observes_sse())
             && (chain.redacts_output() || chain.stream_output_policy().holds_back())
         {
             aisix_gateway::protect_upstream_output();

@@ -94,6 +94,9 @@ pub(crate) fn resolve_provider_key(
     // attribution is recorded at the last point that has it
     // (AISIX-Cloud#1325).
     crate::attribution::note_target(model, &entry.id);
+    if let Some(sse) = crate::attribution::sse_request() {
+        sse.note_provider_key(&entry.value);
+    }
     Ok(entry)
 }
 

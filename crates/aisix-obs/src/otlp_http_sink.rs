@@ -27,9 +27,9 @@
 //! - **`sample_rate`** — fraction of requests exported, decided per REQUEST
 //!   from a deterministic FNV-1a hash of `request_id` (absent = 1.0). The
 //!   decision happens at fan-out time, before any pipeline work, so a
-//!   dropped request enqueues nothing for that exporter; and because every
-//!   attempt span of one request shares the `request_id`, a trace is
-//!   exported whole or not at all — consistently across retries/fallbacks.
+//!   ordinary sampling decision applies consistently across retries and
+//!   fallbacks. A matching temporary SSE capture exports its attempt even
+//!   when ordinary sampling would skip it.
 //! - **`content_mode` / `content_max_bytes`** — same opt-in content capture
 //!   the SLS / Datadog sinks use ([`content_record`]); under `full` a
 //!   complete message exchange is carried as the conventions' structured
@@ -45,7 +45,7 @@
 //!   actually asks for it; the JSON-over-HTTP form works against every
 //!   receiver in the wild and avoids pulling in tonic on the hot path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ use aisix_core::models::{
     ObservabilityExporter, OtlpHttpConfig, SlsContentMode,
 };
 use aisix_core::snapshot::SnapshotHandle;
+use aisix_core::ResourceEntry;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -66,6 +67,7 @@ use crate::sink::{
     SinkAck, SinkCapabilities, SinkContent, SinkError, SinkHealth, SinkRecord, SinkResult,
     SinkStatsSnapshot,
 };
+use crate::sse_diagnostics::SseExport;
 use crate::usage::UsageEvent;
 
 /// Wall-clock duration of an OTLP/HTTP POST before we abandon it.
@@ -113,6 +115,13 @@ struct FanOutInner {
     /// The resource `service.name` every OTLP export carries, once
     /// [`OtlpHttpFanOut::set_service_name`] hands it over.
     service_name: std::sync::OnceLock<String>,
+    sse_sessions: parking_lot::Mutex<HashMap<String, SseDebugSession>>,
+    sse_queue: Arc<tokio::sync::Semaphore>,
+}
+
+struct SseDebugSession {
+    exporter: Arc<ResourceEntry<ObservabilityExporter>>,
+    used: u32,
 }
 
 /// Delivery tuning for otlp exporter pipelines. A short flush keeps a
@@ -158,8 +167,46 @@ impl OtlpHttpFanOut {
                 client,
                 published: std::sync::OnceLock::new(),
                 service_name: std::sync::OnceLock::new(),
+                sse_sessions: Default::default(),
+                sse_queue: Arc::new(tokio::sync::Semaphore::new(32 * 1024 * 1024)),
             }),
         }
+    }
+
+    pub fn reserve_sse_debug(
+        &self,
+        exporter: &Arc<ResourceEntry<ObservabilityExporter>>,
+        request_id: &str,
+    ) -> bool {
+        let Some(debug) = exporter.value.sse_debug.as_ref() else {
+            return false;
+        };
+        if debug.expires_at <= chrono::Utc::now()
+            || !otlp_should_sample(Some(debug.sample_rate), request_id)
+        {
+            return false;
+        }
+        let mut sessions = self.inner.sse_sessions.lock();
+        let session = sessions
+            .entry(exporter.id.clone())
+            .or_insert_with(|| SseDebugSession {
+                exporter: Arc::clone(exporter),
+                used: 0,
+            });
+        if session.exporter.revision > exporter.revision {
+            return false;
+        }
+        if session.exporter.revision != exporter.revision {
+            if session.exporter.value.sse_debug != exporter.value.sse_debug {
+                session.used = 0;
+            }
+            session.exporter = Arc::clone(exporter);
+        }
+        if session.used >= debug.max_requests {
+            return false;
+        }
+        session.used += 1;
+        true
     }
 
     /// Name the service OTLP exports report as `service.name` — the
@@ -225,6 +272,20 @@ impl OtlpHttpFanOut {
     ) where
         I: IntoIterator<Item = &'a ObservabilityExporter>,
     {
+        self.fan_out_with_sse(event, content, trace, facts, None, exporters);
+    }
+
+    pub fn fan_out_with_sse<'a, I>(
+        &self,
+        event: &UsageEvent,
+        content: Option<&CapturedContent>,
+        trace: Option<&crate::trace::TraceEmission>,
+        facts: Option<&Arc<crate::genai::SpanFacts>>,
+        sse: Option<&SseExport>,
+        exporters: I,
+    ) where
+        I: IntoIterator<Item = &'a ObservabilityExporter>,
+    {
         let settled;
         let event = match event.settled_cache_creation_ttl() {
             ttl if ttl == event.cache_creation_ttl => event,
@@ -239,10 +300,13 @@ impl OtlpHttpFanOut {
         // The shared metadata-only record, built once on first sighting and
         // reused by every exporter that does not capture content.
         let mut metadata_record: Option<Arc<SinkRecord>> = None;
+        let sse_summary = sse.map(SseExport::summary);
         for exp in exporters {
             if !exp.enabled {
                 continue;
             }
+
+            let capture = sse.and_then(|sse| sse.capture(exp));
 
             // Dispatch on kind: each arm fingerprints its delivery-relevant
             // config (so a dashboard edit rebuilds the pipeline) and lazily
@@ -259,7 +323,9 @@ impl OtlpHttpFanOut {
                     // still see the event). Deterministic on `request_id`, so
                     // every attempt span of one request drops or ships
                     // together.
-                    if !otlp_should_sample(cfg.sample_rate, &event.request_id) {
+                    if !capture.as_ref().is_some_and(|(_, mode)| mode.is_full())
+                        && !otlp_should_sample(cfg.sample_rate, &event.request_id)
+                    {
                         continue;
                     }
                     let fingerprint = fingerprint_otlp(cfg);
@@ -370,7 +436,7 @@ impl OtlpHttpFanOut {
             // that selects any gets a record of its own.
             let selects_headers =
                 !exp.request_headers.is_empty() || !exp.upstream_response_headers.is_empty();
-            let record = content_record(&exp.kind, event, content, trace, facts)
+            let mut record = content_record(&exp.kind, event, content, trace, facts)
                 .map(|record| {
                     if selects_headers {
                         Arc::new(Arc::unwrap_or_clone(record).with_exporter_headers(
@@ -401,6 +467,28 @@ impl OtlpHttpFanOut {
                         )
                     }))
                 });
+            if let Some(summary) = &sse_summary {
+                let record = Arc::make_mut(&mut record);
+                record.sse_summary = Some(summary.clone());
+                if let (Some(sse), Some((binding, mode))) = (sse, capture) {
+                    let mut capture = sse.encode(&binding, mode);
+                    if capture.wire_bytes > 0 {
+                        let permit = self
+                            .inner
+                            .sse_queue
+                            .clone()
+                            .try_acquire_many_owned((2 * capture.wire_bytes) as u32);
+                        match permit {
+                            Ok(permit) => {
+                                record.sse_queue_permit = Some(Arc::new(permit));
+                                record.sse_binding = Some(binding);
+                            }
+                            Err(_) => capture = capture.omitted("queue_capacity"),
+                        }
+                    }
+                    record.sse_capture = Some(Arc::new(capture));
+                }
+            }
             handle.try_enqueue(record);
         }
     }
@@ -445,6 +533,10 @@ impl OtlpHttpFanOut {
                     .map(|e| e.value.name.clone())
                     .collect();
                 self.gc(&live);
+                self.inner
+                    .sse_sessions
+                    .lock()
+                    .retain(|id, _| snap.observability_exporters.get_by_id(id).is_some());
                 reaped = Some(generation);
             }
             tokio::select! {
@@ -1178,6 +1270,18 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     let operation = genai_operation_name(event);
 
     let mut attributes = joining_attributes(event, exporter_name);
+    if let Some(summary) = &record.sse_summary {
+        attributes.push(attr_string(
+            "sse_summary",
+            &serde_json::to_string(summary).unwrap_or_default(),
+        ));
+    }
+    if let Some(capture) = &record.sse_capture {
+        attributes.push(attr_string(
+            "sse_capture",
+            &serde_json::to_string(capture.as_ref()).unwrap_or_default(),
+        ));
+    }
     if let Some(operation) = operation {
         attributes.push(attr_string("gen_ai.operation.name", operation));
     }
