@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +12,7 @@ use crate::sse::{lines, parse_field, parse_frame, FrameBoundary};
 
 const SUMMARY_FRAME_BYTES: usize = 64 * 1024;
 const FULL_FRAME_LIMIT: usize = 4096;
+static SUMMARY_BYTES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16 * 1024 * 1024));
 static OBSERVATION_BYTES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(64 * 1024 * 1024));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +45,7 @@ pub struct SseTarget {
     pub id: String,
     pub revision: i64,
     pub mode: SseMode,
+    pub expires_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -68,6 +70,8 @@ pub struct SseSummary {
     pub first_ms: Option<u64>,
     pub last_ms: Option<u64>,
     pub partial_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification_omission: Option<&'static str>,
     pub has_text: Option<bool>,
     pub has_reasoning: Option<bool>,
     pub has_tool_call: Option<bool>,
@@ -88,6 +92,7 @@ impl Default for SseSummary {
             first_ms: None,
             last_ms: None,
             partial_bytes: 0,
+            classification_omission: None,
             has_text: None,
             has_reasoning: None,
             has_tool_call: None,
@@ -189,6 +194,20 @@ pub struct SseSide {
     pub frames: HashMap<SseMode, SseFrames>,
 }
 
+fn capture_buffer_cap(frames: &HashMap<SseMode, SseFrames>, summary_budget: bool) -> usize {
+    frames
+        .iter()
+        .filter(|(_, frames)| frames.omission.is_none())
+        .map(|(mode, _)| mode.max_bytes() as usize)
+        .max()
+        .unwrap_or_default()
+        .max(if summary_budget {
+            SUMMARY_FRAME_BYTES
+        } else {
+            0
+        })
+}
+
 pub struct SseRecorder {
     started: Instant,
     side: SseSide,
@@ -198,6 +217,7 @@ pub struct SseRecorder {
     last_byte_ms: u64,
     last_data_ms: Option<u64>,
     buffer_cap: usize,
+    summary_permit: Option<SemaphorePermit<'static>>,
     finished: bool,
     classifiable: bool,
     unknown: bool,
@@ -218,6 +238,17 @@ impl SseRecorder {
         protected: bool,
         targets: Vec<SseTarget>,
     ) -> Self {
+        Self::with_summary_budget(started, status, encoded, protected, targets, &SUMMARY_BYTES)
+    }
+
+    fn with_summary_budget(
+        started: Instant,
+        status: u16,
+        encoded: bool,
+        protected: bool,
+        targets: Vec<SseTarget>,
+        summary_bytes: &'static Semaphore,
+    ) -> Self {
         let omitted = if encoded {
             Some("unsupported_encoding")
         } else if protected {
@@ -231,18 +262,22 @@ impl SseRecorder {
                 .entry(target.mode)
                 .or_insert_with(|| SseFrames::new(target.mode, omitted));
         }
-        let buffer_cap = frames
-            .iter()
-            .filter(|(_, frames)| frames.omission.is_none())
-            .map(|(mode, _)| mode.max_bytes() as usize)
-            .max()
-            .unwrap_or_default()
-            .max(SUMMARY_FRAME_BYTES);
+        let summary_permit = (!encoded)
+            .then(|| {
+                summary_bytes
+                    .try_acquire_many(SUMMARY_FRAME_BYTES as u32)
+                    .ok()
+            })
+            .flatten();
+        let buffer_cap = capture_buffer_cap(&frames, summary_permit.is_some());
+        let classification_omission =
+            (!encoded && buffer_cap < SUMMARY_FRAME_BYTES).then_some("summary_capacity");
         Self {
             started,
             side: SseSide {
                 summary: SseSummary {
                     status: Some(status),
+                    classification_omission,
                     end: if encoded {
                         SseEnd::UnsupportedEncoding
                     } else {
@@ -259,10 +294,54 @@ impl SseRecorder {
             last_byte_ms: 0,
             last_data_ms: None,
             buffer_cap,
+            summary_permit,
             finished: false,
             classifiable: false,
             unknown: false,
             facts: Facts::default(),
+        }
+    }
+
+    pub(crate) fn retains_raw(&self) -> bool {
+        self.side
+            .frames
+            .values()
+            .any(|frames| frames.omission.is_none())
+    }
+
+    pub(crate) fn capture_deadline(&self) -> Option<SystemTime> {
+        self.side
+            .targets
+            .iter()
+            .filter(|target| {
+                self.side
+                    .frames
+                    .get(&target.mode)
+                    .is_some_and(|frames| frames.omission.is_none())
+            })
+            .filter_map(|target| target.expires_at)
+            .min()
+    }
+
+    pub(crate) fn prune_capture(&mut self, snapshot: &aisix_core::AisixSnapshot, now: SystemTime) {
+        self.side.targets.retain(|target| {
+            target.expires_at.is_none_or(|expires_at| expires_at > now)
+                && snapshot
+                    .observability_exporters
+                    .get_by_id(&target.id)
+                    .is_some_and(|row| row.value.enabled && row.revision == target.revision)
+        });
+        self.side
+            .frames
+            .retain(|mode, _| self.side.targets.iter().any(|target| target.mode == *mode));
+        let cap = capture_buffer_cap(&self.side.frames, self.summary_permit.is_some());
+        if cap < SUMMARY_FRAME_BYTES {
+            self.side.summary.classification_omission = Some("summary_capacity");
+        }
+        if cap < self.buffer_cap {
+            self.buffer_cap = cap;
+            self.pending.truncate(cap);
+            self.pending.shrink_to(cap);
         }
     }
 
@@ -319,6 +398,8 @@ impl SseRecorder {
         s.has_text = flag(self.facts.text);
         s.has_reasoning = flag(self.facts.reasoning);
         s.has_tool_call = flag(self.facts.tool);
+        self.pending = Vec::new();
+        self.summary_permit = None;
     }
 
     pub fn into_side(mut self) -> SseSide {
@@ -494,7 +575,11 @@ impl Facts {
                 for item in items(&value["message"]["content"]) {
                     self.part(item);
                 }
-                finish_reason(summary, string(&value["delta"]["stop_reason"]));
+                if let Some(reason) =
+                    normalize_finish_reason(string(&value["delta"]["stop_reason"]))
+                {
+                    summary.finish_reason = Some(reason);
+                }
                 if kind == "message_stop" {
                     summary.terminal.get_or_insert("success");
                 }
@@ -532,17 +617,22 @@ impl Facts {
 }
 
 fn finish_reason(summary: &mut SseSummary, reason: &str) {
-    let reason = match reason {
-        "" => return,
+    if let Some(reason) = normalize_finish_reason(reason) {
+        summary.finish_reason = Some(reason);
+        summary.terminal.get_or_insert("success");
+    }
+}
+
+fn normalize_finish_reason(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "" => return None,
         "stop" | "STOP" | "end_turn" => "stop",
         "length" | "max_tokens" | "MAX_TOKENS" | "max_output_tokens" => "length",
         "tool_calls" | "tool_use" | "function_call" => "tool_calls",
         "stop_sequence" => "stop_sequence",
         "content_filter" | "SAFETY" => "content_filter",
         _ => "other",
-    };
-    summary.finish_reason = Some(reason);
-    summary.terminal.get_or_insert("success");
+    })
 }
 
 #[cfg(test)]
@@ -556,6 +646,7 @@ mod tests {
                 id: "exporter".to_owned(),
                 revision: 1,
                 mode: *mode,
+                expires_at: None,
             })
             .collect();
         SseRecorder::new(Instant::now(), 200, false, false, targets)
@@ -612,6 +703,49 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         assert_eq!(summary.has_reasoning, Some(true));
         assert_eq!(summary.has_tool_call, Some(true));
         assert_eq!(summary.finish_reason, Some("tool_calls"));
+    }
+
+    #[test]
+    fn summary_capacity_exhaustion_keeps_transport_counts_without_negative_classification() {
+        static NO_CAPACITY: Semaphore = Semaphore::const_new(0);
+        let mut capture = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &NO_CAPACITY,
+        );
+        let raw = concat!(
+            r#"data: {"choices":[{"delta":{"content":"answer"}}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        )
+        .as_bytes();
+        capture.feed(raw);
+        assert!(capture.pending.capacity() == 0);
+        capture.finish(SseEnd::Eof);
+        let summary = capture.into_side().summary;
+        assert_eq!(summary.frames, 2);
+        assert_eq!(summary.bytes, raw.len() as u64);
+        assert_eq!(summary.has_text, None);
+        assert_eq!(summary.classification_omission, Some("summary_capacity"));
+    }
+
+    #[test]
+    fn anthropic_finish_reason_does_not_claim_a_terminal_event_early() {
+        let mut capture = recorder(&[]);
+        capture.feed(
+            concat!(
+                "event: message_delta\n",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "\n\n"
+            )
+            .as_bytes(),
+        );
+        let summary = capture.into_side().summary;
+        assert_eq!(summary.finish_reason, Some("stop"));
+        assert_eq!(summary.terminal, None);
+        assert_eq!(summary.end, SseEnd::Dropped);
     }
 
     #[test]

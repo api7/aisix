@@ -5,15 +5,18 @@
       "description": "A group node combining child nodes under an explicit AND/OR.",
       "properties": {
         "children": {
+          "description": "Conditions and nested groups to combine.",
           "items": {
             "$ref": "#/definitions/ConditionNode"
           },
           "type": "array"
         },
         "logic": {
-          "$ref": "#/definitions/ConditionLogic"
+          "$ref": "#/definitions/ConditionLogic",
+          "description": "How to combine the child conditions."
         },
         "negate": {
+          "description": "Whether to invert the combined result.",
           "type": "boolean"
         }
       },
@@ -49,13 +52,7 @@
         "~=",
         "~~",
         "~*",
-        "in",
-        "has",
-        ">",
-        ">=",
-        "<",
-        "<=",
-        "ipmatch"
+        "in"
       ],
       "type": "string"
     },
@@ -124,16 +121,20 @@
       "description": "One condition leaf: `dimension operator value`, with `negate` as the lua-resty-expr `!` prefix.",
       "properties": {
         "dimension": {
-          "$ref": "#/definitions/SseDebugDimension"
+          "$ref": "#/definitions/SseDebugDimension",
+          "description": "Request property compared by this condition."
         },
         "negate": {
+          "description": "Whether to invert the comparison.",
           "type": "boolean"
         },
         "operator": {
-          "$ref": "#/definitions/ConditionOperator"
+          "$ref": "#/definitions/ConditionOperator",
+          "description": "Comparison applied to the request property."
         },
         "value": {
-          "$ref": "#/definitions/ConditionValue"
+          "$ref": "#/definitions/ConditionValue",
+          "description": "Comparison value. Use a list for the set-membership operator."
         }
       },
       "required": [

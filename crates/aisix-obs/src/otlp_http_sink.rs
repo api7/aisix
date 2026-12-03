@@ -182,7 +182,7 @@ impl OtlpHttpFanOut {
             return false;
         };
         if debug.expires_at <= chrono::Utc::now()
-            || !otlp_should_sample(Some(debug.sample_rate), request_id)
+            || !sse_debug_should_sample(debug.sample_rate, salted_request_hash(request_id))
         {
             return false;
         }
@@ -323,7 +323,7 @@ impl OtlpHttpFanOut {
                     // still see the event). Deterministic on `request_id`, so
                     // every attempt span of one request drops or ships
                     // together.
-                    if !capture.as_ref().is_some_and(|(_, mode)| mode.is_full())
+                    if !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full())
                         && !otlp_should_sample(cfg.sample_rate, &event.request_id)
                     {
                         continue;
@@ -378,7 +378,8 @@ impl OtlpHttpFanOut {
                     )
                 }
                 ExporterKind::ObjectStore(cfg) => {
-                    let fingerprint = fingerprint_object_store(cfg);
+                    let sse_raw = exp.sse_tail.is_some() || exp.sse_debug.is_some();
+                    let fingerprint = fingerprint_object_store(cfg, sse_raw);
                     let name = exp.name.clone();
                     let cfg = cfg.clone();
                     self.inner.exporters.get_or_create_if(
@@ -391,7 +392,7 @@ impl OtlpHttpFanOut {
                             // an un-buildable backend yield a sink that reports
                             // the reason via delivery health (never a silent
                             // drop) — mirroring the SLS path.
-                            build_object_store_sink(name, &cfg)
+                            build_object_store_sink(name, &cfg, sse_raw)
                         },
                     )
                 }
@@ -470,18 +471,22 @@ impl OtlpHttpFanOut {
             if let Some(summary) = &sse_summary {
                 let record = Arc::make_mut(&mut record);
                 record.sse_summary = Some(summary.clone());
-                if let (Some(sse), Some((binding, mode))) = (sse, capture) {
+                if let (Some(sse), Some((binding, mode, tail))) = (sse, capture) {
                     let mut capture = sse.encode(&binding, mode);
-                    if capture.wire_bytes > 0 {
+                    let fallback = tail.map(|tail| sse.encode(&binding, tail));
+                    let bytes =
+                        capture.wire_bytes + fallback.as_ref().map_or(0, |tail| tail.wire_bytes);
+                    if bytes > 0 {
                         let permit = self
                             .inner
                             .sse_queue
                             .clone()
-                            .try_acquire_many_owned((2 * capture.wire_bytes) as u32);
+                            .try_acquire_many_owned((2 * bytes) as u32);
                         match permit {
                             Ok(permit) => {
                                 record.sse_queue_permit = Some(Arc::new(permit));
                                 record.sse_binding = Some(binding);
+                                record.sse_tail_fallback = fallback.map(Arc::new);
                             }
                             Err(_) => capture = capture.omitted("queue_capacity"),
                         }
@@ -636,10 +641,21 @@ fn otlp_should_sample(rate: Option<f64>, request_id: &str) -> bool {
         return false;
     }
     let threshold = (rate * SAMPLE_PRECISION as f64).round() as u64;
+    salted_request_hash(request_id) % SAMPLE_PRECISION < threshold
+}
+
+fn sse_debug_should_sample(rate: f64, hash: u64) -> bool {
+    // An integer hash strictly below rate × 2^64 is equivalent to
+    // comparing it with the ceiling of that product. Even a positive
+    // rate below one bucket can therefore select hash zero.
+    rate >= 1.0 || hash < (rate * (u64::MAX as f64)).ceil() as u64
+}
+
+fn salted_request_hash(request_id: &str) -> u64 {
     let mut salted = [0u8; 8].to_vec();
     salted.copy_from_slice(&sample_salt().to_le_bytes());
     salted.extend_from_slice(request_id.as_bytes());
-    fnv1a_64(&salted) % SAMPLE_PRECISION < threshold
+    fnv1a_64(&salted)
 }
 
 /// FNV-1a 64-bit — implemented inline (a fold over two constants) so the
@@ -739,7 +755,7 @@ pub fn content_capture_cap<'a>(
 /// compression / credential_ref), never the resolved cloud key — rotating the
 /// secret under the *same* reference therefore takes effect on the next DP
 /// restart, not live. Any field change rebuilds the pipeline.
-fn fingerprint_object_store(cfg: &ObjectStoreConfig) -> u64 {
+fn fingerprint_object_store(cfg: &ObjectStoreConfig, sse_raw: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     cfg.provider.hash(&mut hasher);
@@ -749,6 +765,8 @@ fn fingerprint_object_store(cfg: &ObjectStoreConfig) -> u64 {
     cfg.endpoint.hash(&mut hasher);
     cfg.compression.hash(&mut hasher);
     cfg.credential_ref.hash(&mut hasher);
+    cfg.auth_mode.hash(&mut hasher);
+    sse_raw.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1999,6 +2017,74 @@ mod tests {
         let mut event = sample_event();
         event.attempt_index = 1;
         SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true)))
+    }
+
+    #[tokio::test]
+    async fn disabled_exporter_does_not_create_an_sse_pipeline() {
+        let fan_out = OtlpHttpFanOut::new();
+        let snapshot = AisixSnapshot::new();
+        let exporter: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+            "name": "disabled",
+            "enabled": false,
+            "kind": "otlp_http",
+            "endpoint": "http://example.invalid/v1/traces",
+            "sse_tail": {},
+        }))
+        .unwrap();
+        snapshot.observability_exporters.insert(ResourceEntry::new(
+            "disabled",
+            exporter.clone(),
+            1,
+        ));
+        let observed = SseExport {
+            upstream: Some(
+                aisix_gateway::sse_observe::SseRecorder::new(
+                    std::time::Instant::now(),
+                    200,
+                    false,
+                    false,
+                    vec![aisix_gateway::sse_observe::SseTarget {
+                        id: "disabled".to_string(),
+                        revision: 1,
+                        expires_at: None,
+                        mode: aisix_gateway::sse_observe::SseMode::Tail {
+                            max_events: 4,
+                            max_bytes: 4096,
+                        },
+                    }],
+                )
+                .into_side(),
+            ),
+            downstream: None,
+            snapshot: SnapshotHandle::new(snapshot),
+            redactor: ErrorRedactor::default(),
+            blocked: false,
+            protected_upstream: false,
+        };
+        fan_out.fan_out_with_sse(
+            &UsageEvent::default(),
+            None,
+            None,
+            None,
+            Some(&observed),
+            [&exporter],
+        );
+        assert!(fan_out.exporter_stats().is_empty());
+    }
+
+    #[test]
+    fn debug_sampling_has_no_ordinary_sampling_floor() {
+        let rate = 0.00001;
+        assert!(!otlp_should_sample(
+            Some(rate),
+            "zero-rounded-ordinary-sample"
+        ));
+        assert!(sse_debug_should_sample(rate, 0));
+        assert!(sse_debug_should_sample(rate, u64::MAX / 110_000));
+        assert!(!sse_debug_should_sample(rate, u64::MAX / 90_000));
+        assert!(sse_debug_should_sample(f64::MIN_POSITIVE, 0));
+        assert!(!sse_debug_should_sample(0.0, 0));
+        assert!(sse_debug_should_sample(1.0, u64::MAX));
     }
 
     /// The hierarchy contract (AISIX-Cloud#1279): a terminal record with a

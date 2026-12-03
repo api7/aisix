@@ -116,6 +116,15 @@ impl ErrorRedactor {
         self.rules.insert(at, (needle, replacement));
     }
 
+    /// Whether any registered literal would need redaction in the text.
+    pub fn contains_secret(&self, text: &str) -> bool {
+        self.rules.iter().any(|(secret, _)| text.contains(secret))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     /// `text` with every configured secret replaced.
     ///
     /// A caller that caps detail before redaction can leave a prefix of a

@@ -1509,7 +1509,7 @@ pub(crate) fn emit_usage(
     let exporters = live_exporters(state, snap);
     if exporters.is_empty() {
         if terminal {
-            emit_internal_calls(state, snap, surface, &event, trace);
+            emit_internal_calls(state, snap, surface, &event, trace, false);
         }
         return;
     }
@@ -1570,6 +1570,7 @@ pub(crate) fn emit_usage(
     let protected = aisix_gateway::response_tap::upstream_output_is_protected();
     if let Some(sse_request) = sse_request.filter(|_| terminal || upstream_sse.is_some()) {
         if terminal {
+            let children = emit_internal_calls(state, snap, surface, &event, trace, true);
             let fan_out = state.otlp_fan_out.clone();
             let live = state.snapshot.clone();
             let exported = event.clone();
@@ -1590,7 +1591,11 @@ pub(crate) fn emit_usage(
                     diagnostics.as_ref(),
                     exporters.iter().map(|e| &e.value),
                 );
+                for child in children {
+                    child.deliver(&fan_out, &exporters);
+                }
             }));
+            return;
         } else {
             let diagnostics = sse_request.export(
                 upstream_sse.as_deref(),
@@ -1620,7 +1625,7 @@ pub(crate) fn emit_usage(
     // terminal event, once every attempt and the stream have settled, and
     // inherit that event's caller identity.
     if terminal {
-        emit_internal_calls(state, snap, surface, &event, trace);
+        emit_internal_calls(state, snap, surface, &event, trace, false);
     }
 }
 
@@ -1661,6 +1666,28 @@ pub(crate) fn stamp_client_disconnect(status: u16, class: &mut String, message: 
     }
 }
 
+struct InternalCallExport {
+    event: UsageEvent,
+    emission: Option<aisix_obs::trace::TraceEmission>,
+    facts: Option<Arc<aisix_obs::SpanFacts>>,
+}
+
+impl InternalCallExport {
+    fn deliver(
+        self,
+        fan_out: &aisix_obs::OtlpHttpFanOut,
+        exporters: &[Arc<ResourceEntry<aisix_core::ObservabilityExporter>>],
+    ) {
+        fan_out.fan_out(
+            &self.event,
+            None,
+            self.emission.as_ref(),
+            self.facts.as_ref(),
+            exporters.iter().map(|e| &e.value),
+        );
+    }
+}
+
 /// Emit the child usage events of the internal calls this request made
 /// ([`crate::attribution::InternalCall`]), each carrying `parent`'s request
 /// id, trace id and caller identity.
@@ -1676,10 +1703,12 @@ fn emit_internal_calls(
     surface: Surface,
     parent: &UsageEvent,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
-) {
+    defer_export: bool,
+) -> Vec<InternalCallExport> {
     let calls = crate::attribution::take_internal_calls();
+    let mut deferred = Vec::new();
     if calls.is_empty() {
-        return;
+        return deferred;
     }
     let exporters = live_exporters(state, snap);
     for mut call in calls {
@@ -1729,14 +1758,18 @@ fn emit_internal_calls(
                     ..Default::default()
                 })
             });
-        state.otlp_fan_out.fan_out(
-            &event,
-            None,
-            emission.as_ref(),
-            facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
-        );
+        let export = InternalCallExport {
+            event,
+            emission,
+            facts,
+        };
+        if defer_export {
+            deferred.push(export);
+        } else {
+            export.deliver(&state.otlp_fan_out, &exporters);
+        }
     }
+    deferred
 }
 
 /// The child event of `call`: the call's own model, tokens and outcome,

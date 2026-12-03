@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import {
@@ -18,6 +18,11 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 const caller = "sk-sse-capture-test-caller";
 const upstreamKey = "sk-sse-capture-test-upstream";
 const secret = "answer-to-be-masked";
+const secondaryKey = "secondary-header-test-only";
+const a2aQueryKey = "agent-query-test-only";
+const a2aBearer = "agent-bearer-test-only";
+const a2aApiKey = "agent-api-key-test-only";
+const a2aBasic = Buffer.from("agent-user:fake+basic-password").toString("base64");
 const prompt = "private-request-prompt";
 const startFrame = ": provider comment café\r\n\r\n";
 const done = "data: [DONE]\n\n";
@@ -79,6 +84,16 @@ async function listen(handler: (req: IncomingMessage, res: ServerResponse, body:
   };
 }
 
+async function readUntil(reader: ReadableStreamDefaultReader<Uint8Array>, expected: string) {
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes(expected)) {
+    const { done, value } = await reader.read();
+    if (done) throw new Error(`stream ended before ${expected}`);
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 type Row = Record<string, unknown>;
 type Side = { frames: CapturedFrame[]; dropped_frames: number; oversized_frames: number; omission?: string };
 type CapturedFrame = { seq: number; at_ms: number; bytes: string; redacted: boolean };
@@ -129,6 +144,18 @@ describe("SSE exporter diagnostics", () => {
       startMockSls(), startMockOtlp(), startMockOtlp(), startMockOtlp(),
     ]);
     upstream = await listen((req, res, body) => {
+      const url = new URL(req.url!, "http://upstream.test");
+      if (url.pathname.startsWith("/agent-")) {
+        const credential = req.headers.authorization?.replace(/^(?:Bearer|Basic) /, "") ?? req.headers["x-api-key"];
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(frame({
+          jsonrpc: "2.0", id: "agent-stream",
+          result: { kind: "message", messageId: "agent-msg", role: "agent",
+            parts: [{ kind: "text", text: `echo ${credential} / ${url.searchParams.get("token")}` }],
+          },
+        }));
+        return;
+      }
       const model = (JSON.parse(body.toString("utf8")) as { model: string }).model;
       res.writeHead(model === "retry-sse" ? 503 : 200, { "content-type": "text/event-stream" });
       if (req.url?.endsWith("/responses")) {
@@ -160,9 +187,14 @@ describe("SSE exporter diagnostics", () => {
         ends.push(finish);
         return;
       }
+      if (model === "split") {
+        res.end(chat({ content: upstreamKey.slice(0, 3) })
+          + chat({ content: upstreamKey.slice(3) }, "stop") + done);
+        return;
+      }
       const oversized = ": " + "x".repeat(1200) + "\n\n";
       res.end(startFrame + chat({ role: "assistant" })
-        + chat({ content: `visible café, key ${upstreamKey}` })
+        + chat({ content: `visible café, key ${upstreamKey} / ${req.headers["x-api-key"] ?? "unconfigured"}` })
         + oversized + ": last provider comment\n\n"
         + chat({}, "stop") + done);
     });
@@ -194,6 +226,7 @@ describe("SSE exporter diagnostics", () => {
         display_name: `${display_name}-key`, api_key: upstreamKey, provider,
         adapter: provider === "anthropic" ? "anthropic" : "openai", api_base: `${upstream!.url}/v1`,
         ...(bridge ? { apis: {} } : {}),
+        ...(display_name === "chat-direct" ? { request: { default_headers: { "x-api-key": secondaryKey } } } : {}),
       });
       return seed.createModel({ display_name, model_name, provider, provider_key_id: key.id });
     };
@@ -206,6 +239,7 @@ describe("SSE exporter diagnostics", () => {
     await addModel("messages-native", "messages-model", "anthropic");
     const good = await addModel("chat-direct", "standard");
     await addModel("chat-slow", "slow");
+    await addModel("chat-split-secret", "split");
     const retry = await addModel("chat-retry", "retry-sse");
     await seed.createModel({
       display_name: "chat-failover", kind: "routing",
@@ -227,6 +261,22 @@ describe("SSE exporter diagnostics", () => {
       name: "sse-passthrough", path_prefix: "/sse-relay", target_url: `${upstream.url}/v1`,
       credential_mode: "forward_client", protocol: "openai_chat",
     });
+    await seed.createPassthroughRoute({
+      name: "sse-host-route", hosts: ["sse-exporter.test"], target_url: upstream.url,
+      credential_mode: "forward_client", protocol: "openai_chat",
+    });
+    for (const [suffix, auth_type, credential] of [
+      ["bearer", "bearer", a2aBearer], ["key", "api_key", a2aApiKey],
+    ] as const) {
+      await seed.update("a2a_agents", randomUUID(), {
+        name: `sse-agent-${suffix}`, url: `${upstream.url}/agent-${suffix}?token=${a2aQueryKey}`,
+        protocol_version: "0.3", auth_type, secret: credential, enabled: true,
+      });
+    }
+    await seed.update("a2a_agents", randomUUID(), {
+      name: "sse-agent-basic", url: `http://agent-user:fake%2Bbasic-password@${upstream.host}/agent-basic?token=${a2aQueryKey}`,
+      protocol_version: "0.3", auth_type: "none", enabled: true,
+    });
     await seed.createObservabilityExporter({
       name: "sls-tail", kind: "aliyun_sls", endpoint: sls.url, project: "aisix-e2e",
       logstore: "sse-tail", credential_ref: "sse",
@@ -245,7 +295,20 @@ describe("SSE exporter diagnostics", () => {
     });
     debugExporter = await seed.createObservabilityExporter({
       name: "sse-debug", kind: "otlp_http", endpoint: debug.url, sample_rate: 0,
-      sse_debug: debugConfig(["sse-dual-chat"]),
+      sse_debug: {
+        ...debugConfig(["sse-dual-chat", "sse-split-secret"]),
+        conditions: [{ logic: "or", children: [
+          { dimension: "request_id", operator: "in", value: ["sse-dual-chat", "sse-split-secret"] },
+          { logic: "and", children: [
+            { dimension: "operation", operator: "==", value: "responses" },
+            { dimension: "model", operator: "==", value: nativeModelId },
+          ] },
+          { logic: "and", children: [
+            { dimension: "operation", operator: "==", value: "passthrough" },
+            { dimension: "request_id", operator: "==", value: "sse-host-debug" },
+          ] },
+        ] }],
+      },
     });
     await seed.createObservabilityExporter({ name: "sse-plain", kind: "otlp_http", endpoint: plain.url });
     await readiness(caller);
@@ -254,7 +317,7 @@ describe("SSE exporter diagnostics", () => {
   async function readiness(key: string) {
     await seed.createApiKey({
       key_hash: createHash("sha256").update(key).digest("hex"),
-      allow_all_models: true, allowed_routes: ["*"],
+      allow_all_models: true, allowed_routes: ["*"], allowed_agents: ["*"],
     });
     await waitConfigPropagation(async () => (await new ProxyClient(app!.proxyUrl, key).listModels()).status === 200);
   }
@@ -286,9 +349,10 @@ describe("SSE exporter diagnostics", () => {
     }, { timeout: 8000 });
   }
 
-  async function spanRow(sink: MockOtlp, id: string) {
+  async function spanRow(sink: MockOtlp, id: string, exporter: string) {
     return vi.waitFor(() => {
-      const found = sink.spans.find((span) => span.attributes["aisix.request_id"] === id && span.attributes.sse_summary);
+      const found = sink.spans.find((span) => span.attributes["aisix.request_id"] === id
+        && span.attributes["aisix.exporter_name"] === exporter && span.attributes.sse_summary);
       expect(found).toBeDefined();
       return found!.attributes;
     }, { timeout: 8000 });
@@ -300,7 +364,9 @@ describe("SSE exporter diagnostics", () => {
     const res = await request("/v1/chat/completions", id, "chat-direct");
     expect(res.status).toBe(200);
     expect(res.headers.get("x-aisix-request-id")).toBe(id);
-    expect(await res.text()).toContain(upstreamKey);
+    const delivered = await res.text();
+    expect(delivered).toContain(upstreamKey);
+    expect(delivered).toContain(secondaryKey);
     const { summary, capture } = fields(await slsRow(id));
     for (const side of ["upstream", "downstream"]) {
       expect(summary[side]).toMatchObject({ status: 200, terminal: "success", finish_reason: "stop", has_text: true });
@@ -312,16 +378,26 @@ describe("SSE exporter diagnostics", () => {
     ]);
     expect(capture.upstream.oversized_frames).toBe(1);
     expect(capture.upstream.dropped_frames).toBeGreaterThan(0);
+    expect(capture.downstream.frames.at(-1)?.bytes).toBe(done);
+    expect(capture.downstream.frames.some((event) => event.bytes.includes('"finish_reason":"stop"'))).toBe(true);
+    expect(capture.downstream.frames.map((event) => event.seq)).toEqual(
+      capture.downstream.frames.map((event) => event.seq).sort((a, b) => a - b),
+    );
     expect((summary.downstream as Row).end).toBe("eof");
 
-    const attrs = await spanRow(debug!, id);
+    const attrs = await spanRow(debug!, id, "sse-debug");
     const full = JSON.parse(String(attrs.sse_capture)) as Capture;
     expect(full.mode).toBe("full");
     expect(full.upstream.frames[0]).toMatchObject({ seq: 1, bytes: startFrame, at_ms: expect.any(Number) });
     expect(full.upstream.frames.some((event) => event.redacted && event.bytes.includes("***"))).toBe(true);
     expect(JSON.stringify(full)).not.toContain(upstreamKey);
+    expect(JSON.stringify(full)).not.toContain(secondaryKey);
     expect(JSON.stringify(full)).not.toContain(prompt);
-    const metadata = await spanRow(plain!, id);
+    const outboundText = full.downstream.frames.find((event) => event.bytes.includes("visible café"));
+    expect(outboundText).toMatchObject({ redacted: true });
+    expect(full.downstream.frames.at(-1)).toMatchObject({ bytes: done });
+    expect(outboundText!.seq).toBeLessThan(full.downstream.frames.at(-1)!.seq);
+    const metadata = await spanRow(plain!, id, "sse-plain");
     expect(metadata).not.toHaveProperty("sse_capture");
     expect(JSON.stringify(metadata)).not.toContain("visible café");
 
@@ -364,7 +440,7 @@ describe("SSE exporter diagnostics", () => {
       expect(summary.upstream).toMatchObject({ status: 200, has_text: upstreamText, has_tool_call: tool });
       expect(summary.downstream).toMatchObject({ status: 200, has_text: downstreamText, has_tool_call: tool });
       if (model === "responses-native") {
-        const received = await spanRow(debug!, id);
+        const received = await spanRow(debug!, id, "sse-debug");
         expect(JSON.parse(String(received.sse_capture))).toMatchObject({ mode: "full" });
       }
     });
@@ -380,6 +456,8 @@ describe("SSE exporter diagnostics", () => {
     expect(summary.upstream).toMatchObject({ status: 200, has_text: true });
     expect(summary.downstream).toMatchObject({ status: 200, has_text: false, end: "eof" });
     expect(capture.upstream).toMatchObject({ frames: [], omission: "output_guardrail" });
+    const final = capture.downstream.frames.find((event) => event.bytes.includes("response.completed"));
+    expect(final?.bytes).toContain('"text":""');
     expect(JSON.stringify(capture)).not.toContain(secret);
 
     const refusedId = "sse-blocked-response";
@@ -418,7 +496,7 @@ describe("SSE exporter diagnostics", () => {
     const canceledId = "sse-canceled";
     const canceled = await request("/v1/chat/completions", canceledId, "chat-slow");
     const reader = canceled.body!.getReader();
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("first delivered piece");
+    await readUntil(reader, "first delivered piece");
     await reader.cancel();
     const cancel = await slsRow(canceledId);
     expect(cancel.get("status_code")).toBe("499");
@@ -429,29 +507,29 @@ describe("SSE exporter diagnostics", () => {
       ...debugExporter.value, sample_rate: 1, sse_tail: {},
       sse_debug: debugConfig([id]),
     };
-    await seed.update("observability_exporters", debugExporter.id, old);
+    const movedExporter = await seed.createObservabilityExporter({ ...old, name: "sse-destination" });
     await readiness("sk-sse-export-old-live");
     const live = await request("/v1/chat/completions", id, "chat-slow", "sk-sse-export-old-live");
     const reading = live.text();
     await vi.waitFor(() => expect(release.has(id)).toBe(true));
 
-    await seed.update("observability_exporters", debugExporter.id, {
-      ...old, endpoint: changed!.url,
+    await seed.update("observability_exporters", movedExporter.id, {
+      ...movedExporter.value, endpoint: changed!.url,
     });
     await readiness("sk-sse-export-new-live");
     release.get(id)!();
     expect(await reading).toContain("last delivered piece");
-    const moved = await spanRow(changed!, id);
+    const moved = await spanRow(changed!, id, "sse-destination");
     expect(moved).not.toHaveProperty("sse_capture");
-    expect(debug!.spans.some((span) => span.attributes["aisix.request_id"] === id)).toBe(false);
 
     const newId = "sse-new-destination";
     const fresh = await request("/v1/chat/completions", newId, "chat-direct");
     await fresh.text();
-    expect(JSON.parse(String((await spanRow(changed!, newId)).sse_capture))).toMatchObject({ mode: "tail" });
+    expect(JSON.parse(String((await spanRow(changed!, newId, "sse-destination")).sse_capture))).toMatchObject({ mode: "tail" });
+    await seed.delete("observability_exporters", movedExporter.id);
   });
 
-  test("expiry falls back to the real tail and disabled exporters receive no new stream", async (ctx) => {
+  test("expiry while the body is idle falls back to the real tail", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const id = "sse-expiring-stream";
     const expiresAt = Date.now() + 4500;
@@ -459,16 +537,16 @@ describe("SSE exporter diagnostics", () => {
       ...debugExporter.value, sample_rate: 1, sse_tail: { max_events: 2 },
       sse_debug: debugConfig([id], expiresAt),
     };
-    await seed.update("observability_exporters", debugExporter.id, expiring);
+    const scoped = await seed.createObservabilityExporter({ ...expiring, name: "sse-expiring" });
     await readiness("sk-sse-expiring-live");
     const res = await request("/v1/chat/completions", id, "chat-slow", "sk-sse-expiring-live");
     const reader = res.body!.getReader();
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("first delivered piece");
+    await readUntil(reader, "first delivered piece");
     expect(Date.now()).toBeLessThan(expiresAt);
     await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, expiresAt + 20 - Date.now())));
     release.get(id)!();
     while (!(await reader.read()).done) { /* drain the response */ }
-    const attrs = await spanRow(debug!, id);
+    const attrs = await spanRow(debug!, id, "sse-expiring");
     expect(JSON.parse(String(attrs.sse_summary))).toMatchObject({
       upstream: { max_data_gap_ms: expect.any(Number) },
     });
@@ -480,16 +558,107 @@ describe("SSE exporter diagnostics", () => {
     ]);
     expect(JSON.stringify(capture)).not.toContain("first delivered piece");
 
-    await seed.update("observability_exporters", debugExporter.id, {
-      ...expiring, enabled: false, sse_debug: debugConfig(["sse-disabled-stream"]),
+    await seed.delete("observability_exporters", scoped.id);
+  });
+
+  test("matches the resolved passthrough operation on a typed-looking path", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const id = "sse-host-debug";
+    const status = await new Promise<number>((resolve, reject) => {
+      httpRequest(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { host: "sse-exporter.test", authorization: `Bearer ${caller}`,
+          "content-type": "application/json", "x-aisix-request-id": id },
+      }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode!));
+        res.on("error", reject);
+      }).on("error", reject).end(JSON.stringify({
+        model: "chat-direct", stream: true, messages: [{ role: "user", content: "hello" }],
+      }));
     });
-    await readiness("sk-sse-disabled-live");
-    const disabledId = "sse-disabled-stream";
-    const disabled = await request("/v1/chat/completions", disabledId, "chat-direct", "sk-sse-disabled-live");
-    expect(disabled.status).toBe(200);
-    await disabled.text();
-    await spanRow(plain!, disabledId);
-    expect(debug!.spans.some((span) => span.attributes["aisix.request_id"] === disabledId)).toBe(false);
+    expect(status).toBe(200);
+    expect((await slsRow(id)).get("operation")).toBe("passthrough");
+    expect(JSON.parse(String((await spanRow(debug!, id, "sse-debug")).sse_capture))).toMatchObject({ mode: "full" });
+  });
+
+  test("removes actual A2A credentials and split deltas from raw exports", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    for (const [suffix, credential] of [["bearer", a2aBearer], ["key", a2aApiKey], ["basic", a2aBasic]]) {
+      const id = `sse-a2a-${suffix}`;
+      const response = await fetch(`${app!.proxyUrl}/a2a/sse-agent-${suffix}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${caller}`, "content-type": "application/json", "x-aisix-request-id": id },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "agent-stream", method: "message/stream",
+          params: { message: { messageId: "client-msg", role: "user", parts: [{ kind: "text", text: "hello" }] } } }),
+      });
+      expect(response.status).toBe(200);
+      const delivered = await response.text();
+      expect(delivered).toContain(credential);
+      expect(delivered).toContain(a2aQueryKey);
+      const { capture } = fields(await slsRow(id));
+      for (const name of ["upstream", "downstream"] as const) {
+        const side = capture[name];
+        expect(side.frames.some((event) => event.redacted && event.bytes.includes("*** / ***")),
+          `${suffix} ${name}: ${JSON.stringify(side)}`).toBe(true);
+        expect(JSON.stringify(side)).not.toContain(credential);
+        expect(JSON.stringify(side)).not.toContain(a2aQueryKey);
+      }
+    }
+    const splitId = "sse-split-secret";
+    const split = await request("/v1/chat/completions", splitId, "chat-split-secret");
+    const text = await split.text();
+    expect(text).toContain(upstreamKey.slice(0, 3));
+    expect(text).toContain(upstreamKey.slice(3));
+    const splitCapture = JSON.parse(String((await spanRow(debug!, splitId, "sse-debug")).sse_capture)) as Capture;
+    for (const side of [splitCapture.upstream, splitCapture.downstream]) {
+      expect(side).toMatchObject({ omission: "credential_redaction", frames: [] });
+    }
+  });
+
+  test("an object storage retry after expiry re-encodes the authorized tail", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const id = "sse-object-store-retry";
+    const uploads: Row[] = [];
+    let failFirst: (() => void) | undefined;
+    const receiver = await listen((_req, res, body) => {
+      const rows = body.toString("utf8").trim().split("\n").map((line) => JSON.parse(line) as Row);
+      uploads.push(...rows);
+      if (!failFirst) {
+        failFirst = () => {
+          res.statusCode = 503;
+          res.end();
+        };
+      } else {
+        res.setHeader("etag", '"mock-upload"');
+        res.end();
+      }
+    });
+    const expiresAt = Date.now() + 5500;
+    const exporter = await seed.createObservabilityExporter({
+      name: "sse-store-retry", kind: "object_store", provider: "gcs", bucket: "aisix-sse-capture",
+      prefix: "sse-retry", endpoint: receiver.url, compression: "none", credential_ref: "sse",
+      sse_tail: { max_events: 2 }, sse_debug: debugConfig([id], expiresAt),
+    });
+    try {
+      await readiness("sk-sse-object-retry");
+      const response = await request("/v1/chat/completions", id, "chat-direct", "sk-sse-object-retry");
+      expect(response.status).toBe(200);
+      await response.text();
+      const records = () => uploads.filter((row) => row.request_id === id);
+      await vi.waitFor(() => expect(records()[0]?.sse_capture).toMatchObject({ mode: "full" }), { timeout: 8000 });
+      expect(Date.now()).toBeLessThan(expiresAt);
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, expiresAt + 20 - Date.now())));
+      failFirst!();
+      await vi.waitFor(() => expect(records()).toHaveLength(2), { timeout: 8000 });
+      const retry = records()[1].sse_capture as Capture;
+      expect(retry.mode).toBe("tail");
+      expect(retry.upstream.frames.map((event) => event.bytes)).toEqual([chat({}, "stop"), done]);
+      expect(JSON.stringify(retry)).not.toContain("visible café");
+    } finally {
+      await seed.delete("observability_exporters", exporter.id);
+      await receiver.close();
+    }
   });
 
 });

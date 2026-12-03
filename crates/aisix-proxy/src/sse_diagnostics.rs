@@ -5,19 +5,45 @@ use std::time::Instant;
 use aisix_core::error_redaction::ErrorRedactor;
 use aisix_core::forwarded_headers::{CREDENTIAL_SLOT_HEADERS, GATEWAY_CREDENTIAL_HEADER};
 use aisix_core::{AisixSnapshot, ObservabilityExporter, ProviderKey, ResourceEntry};
-use aisix_gateway::response_tap::{has_content_encoding, is_sse, SseHttpTap, SseModelScope};
+use aisix_gateway::response_tap::{
+    has_content_encoding, is_sse, SseCredential, SseHttpTap, SseModelScope,
+};
 use aisix_gateway::sse_observe::{SseEnd, SseMode, SseRecorder, SseSide, SseTarget};
 use aisix_obs::sse_diagnostics::SseExport;
 use axum::http::HeaderMap;
 use axum::response::Response;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use percent_encoding::percent_decode_str;
 
 use crate::ProxyState;
 
 type Deliver = Box<dyn FnOnce(&SseRequest, Option<SseSide>) + Send>;
 
+fn redact_upstream_url(redactor: ErrorRedactor, url: &str) -> ErrorRedactor {
+    let redactor = redactor.url_query(url);
+    let Ok(url) = url::Url::parse(url) else {
+        return redactor;
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return redactor;
+    }
+    let Ok(user) = percent_decode_str(url.username()).decode_utf8() else {
+        return redactor;
+    };
+    let encoded_password = url.password().unwrap_or_default();
+    let password = percent_decode_str(encoded_password)
+        .decode_utf8()
+        .unwrap_or_default();
+    let basic = STANDARD.encode(format!("{user}:{password}"));
+    redactor
+        .secret(encoded_password)
+        .secret(&password)
+        .secret(&basic)
+}
+
 #[derive(Default)]
 struct Output {
-    recorder: Option<SseRecorder>,
+    recorder: Option<Arc<SseHttpTap>>,
     ended: bool,
     delivery: Option<Deliver>,
 }
@@ -39,13 +65,13 @@ impl SseRequest {
     pub(crate) fn new(
         state: &ProxyState,
         snapshot: &AisixSnapshot,
-        endpoint: &str,
+        surface: Option<crate::operation::Surface>,
         request_id: &str,
         headers: &HeaderMap,
         uri: &axum::http::Uri,
         started: Instant,
     ) -> Option<Arc<Self>> {
-        let surface = crate::operation::surface_for_endpoint(endpoint)?;
+        let surface = surface?;
         let exporters = snapshot
             .observability_exporters
             .matching_entries(|e| e.value.enabled);
@@ -91,6 +117,20 @@ impl SseRequest {
         }))
     }
 
+    pub(crate) fn observes_credentials(&self) -> bool {
+        self.raw_enabled
+    }
+
+    pub(crate) fn note_credential(&self, credential: SseCredential<'_>) {
+        let mut redactor = self.redactor.lock().unwrap();
+        let updated = std::mem::take(&mut *redactor);
+        *redactor = match credential {
+            SseCredential::Header(value) => updated.header_value(value),
+            SseCredential::Secret(value) => updated.secret(value),
+            SseCredential::Url(url) => redact_upstream_url(updated, url),
+        };
+    }
+
     pub(crate) fn note_provider_key(&self, key: &ProviderKey) {
         if !self.raw_enabled {
             return;
@@ -107,7 +147,7 @@ impl SseRequest {
             }
         }
         if let Some(base) = &key.api_base {
-            updated = updated.url_query(base);
+            updated = redact_upstream_url(updated, base);
         }
         if let Some(apis) = &key.apis {
             for surface in [&apis.responses, &apis.messages, &apis.gemini]
@@ -115,7 +155,7 @@ impl SseRequest {
                 .flatten()
             {
                 if let Some(base) = &surface.base {
-                    updated = updated.url_query(base);
+                    updated = redact_upstream_url(updated, base);
                 }
             }
         }
@@ -127,7 +167,7 @@ impl SseRequest {
             return;
         }
         let mut redactor = self.redactor.lock().unwrap();
-        let mut updated = std::mem::take(&mut *redactor).url_query(url);
+        let mut updated = redact_upstream_url(std::mem::take(&mut *redactor), url);
         for slot in slots {
             for value in headers.get_all(*slot) {
                 if let Ok(value) = value.to_str() {
@@ -144,7 +184,7 @@ impl SseRequest {
         encoded: bool,
         protected: bool,
         scope: &SseModelScope,
-    ) -> SseRecorder {
+    ) -> Arc<SseHttpTap> {
         let mut targets = Vec::new();
         if self.raw_enabled {
             let now = chrono::Utc::now();
@@ -160,18 +200,22 @@ impl SseRequest {
                 {
                     continue;
                 }
-                let mut add = |mode| {
+                let mut add = |mode, expires_at| {
                     targets.push(SseTarget {
                         id: exporter.id.clone(),
                         revision: exporter.revision,
                         mode,
+                        expires_at,
                     })
                 };
                 if let Some(tail) = exporter.sse_tail {
-                    add(SseMode::Tail {
-                        max_events: tail.max_events,
-                        max_bytes: tail.max_bytes,
-                    });
+                    add(
+                        SseMode::Tail {
+                            max_events: tail.max_events,
+                            max_bytes: tail.max_bytes,
+                        },
+                        None,
+                    );
                 }
                 if let Some(debug) = exporter.sse_debug.as_ref() {
                     if debug.expires_at > now
@@ -186,15 +230,21 @@ impl SseRequest {
                                 self.fan_out.reserve_sse_debug(exporter, &self.request_id)
                             });
                         if admitted {
-                            add(SseMode::Full {
-                                max_bytes: debug.max_bytes,
-                            });
+                            add(
+                                SseMode::Full {
+                                    max_bytes: debug.max_bytes,
+                                },
+                                Some(debug.expires_at.into()),
+                            );
                         }
                     }
                 }
             }
         }
-        SseRecorder::new(self.started, status, encoded, protected, targets)
+        SseHttpTap::new(
+            SseRecorder::new(self.started, status, encoded, protected, targets),
+            self.snapshot.clone(),
+        )
     }
 
     pub(crate) fn response_head(&self, response: &Response, scope: &SseModelScope) {
@@ -233,7 +283,7 @@ impl SseRequest {
                 .map(|deliver| (deliver, output.recorder.take()))
         };
         if let Some((deliver, recorder)) = ready {
-            deliver(self, recorder.map(SseRecorder::into_side));
+            deliver(self, recorder.and_then(|tap| tap.take()));
         }
     }
 
@@ -246,7 +296,7 @@ impl SseRequest {
             }
             output.recorder.take()
         };
-        deliver(self, recorder.map(SseRecorder::into_side));
+        deliver(self, recorder.and_then(|tap| tap.take()));
     }
 
     pub(crate) fn export(

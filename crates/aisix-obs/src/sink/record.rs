@@ -330,6 +330,8 @@ pub struct SinkRecord {
     #[serde(skip)]
     pub(crate) sse_binding: Option<crate::sse_diagnostics::SseBinding>,
     #[serde(skip)]
+    pub(crate) sse_tail_fallback: Option<Arc<crate::sse_diagnostics::SseCapture>>,
+    #[serde(skip)]
     pub(crate) sse_queue_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The event's span snapshot (AISIX-Cloud#1279): ids + boundaries
     /// frozen at emission time, so the encoder — which runs inside the
@@ -362,14 +364,27 @@ impl SinkRecord {
         self.sse_capture
             .as_ref()
             .map_or(0, |capture| capture.wire_bytes)
+            .max(
+                self.sse_tail_fallback
+                    .as_ref()
+                    .map_or(0, |tail| tail.wire_bytes),
+            )
     }
 
     pub(crate) fn sse_for_delivery(&self) -> Option<Self> {
         let reason = self.sse_binding.as_ref()?.omission()?;
         let capture = self.sse_capture.as_ref()?;
+        let fallback = self
+            .sse_tail_fallback
+            .as_ref()
+            .filter(|_| reason == "expired");
+        let capture = fallback
+            .cloned()
+            .unwrap_or_else(|| Arc::new(capture.omitted(reason)));
         Some(Self {
-            sse_capture: Some(Arc::new(capture.omitted(reason))),
+            sse_capture: Some(capture),
             sse_binding: None,
+            sse_tail_fallback: None,
             sse_queue_permit: None,
             ..self.clone()
         })
@@ -384,6 +399,7 @@ impl SinkRecord {
             sse_summary: None,
             sse_capture: None,
             sse_binding: None,
+            sse_tail_fallback: None,
             sse_queue_permit: None,
             trace: None,
             facts: None,

@@ -870,9 +870,20 @@ impl RequestAttribution {
             let request = Arc::clone(request);
             let tap =
                 Arc::get_mut(&mut self.response_tap).expect("unshared request attribution tap");
-            tap.set_sse_observer(Arc::new(move |status, encoded, protected, scope| {
-                Some(request.start(status, encoded, protected, scope))
-            }));
+            let credentials = request.observes_credentials().then(|| {
+                let request = Arc::clone(&request);
+                Arc::new(
+                    move |credential: aisix_gateway::response_tap::SseCredential<'_>| {
+                        request.note_credential(credential);
+                    },
+                ) as aisix_gateway::response_tap::SseCredentialObserver
+            });
+            tap.set_sse_observer(
+                Arc::new(move |status, encoded, protected, scope| {
+                    request.start(status, encoded, protected, scope)
+                }),
+                credentials,
+            );
         }
         self.sse = sse;
         self

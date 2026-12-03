@@ -165,6 +165,9 @@ fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> b
         .any(|e| e.value.enabled && e.value.matches_host(host))
 }
 
+#[derive(Clone)]
+pub(crate) struct PassthroughDispatch;
+
 /// Pre-routing middleware: dispatch foreign-host traffic to the entry
 /// stack before the typed router can match on the path. See the module
 /// doc. The dispatch target is a layered router carrying the same shared
@@ -173,7 +176,7 @@ fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> b
 /// would silently exempt foreign-host traffic from all of them.
 pub async fn host_dispatch(
     State((state, entry_stack)): State<(ProxyState, axum::Router)>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let snapshot = state.snapshot.load();
@@ -185,6 +188,7 @@ pub async fn host_dispatch(
     drop(snapshot);
     if matched {
         use tower::ServiceExt;
+        req.extensions_mut().insert(PassthroughDispatch);
         return match entry_stack.oneshot(req).await {
             Ok(resp) => resp,
             // `Router`'s service error is `Infallible`.

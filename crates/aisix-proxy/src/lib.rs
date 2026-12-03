@@ -690,10 +690,19 @@ async fn record_request_telemetry(
         .map(|r| r.0.clone())
         .unwrap_or_default();
     let started = std::time::Instant::now();
+    let surface = if request
+        .extensions()
+        .get::<passthrough_route::PassthroughDispatch>()
+        .is_some()
+    {
+        Some(operation::PASSTHROUGH)
+    } else {
+        operation::surface_for_endpoint(endpoint)
+    };
     let sse = sse_diagnostics::SseRequest::new(
         &state,
         &snapshot,
-        endpoint,
+        surface,
         &request_id,
         request.headers(),
         request.uri(),
