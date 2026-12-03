@@ -22,6 +22,7 @@ pub(super) struct ClientState {
     // Older servers return 404 for this route. Probe again after the TTL
     // so a rolling upgrade does not leave the sender on the legacy wire.
     legacy_until: Option<Instant>,
+    pub(super) failed: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +90,7 @@ pub(super) async fn check(
             attempts += 1;
             let failure = match post(client, &url, &request).await {
                 Ok(answer) => {
+                    state.failed = false;
                     if answer.is_none() {
                         state.legacy_until = Some(Instant::now() + LEGACY_ADMISSION_TTL);
                     }
@@ -105,6 +107,7 @@ pub(super) async fn check(
             let wait = match schedule.next_delay(&failure, may_resend) {
                 Ok(wait) => wait,
                 Err(reason) => {
+                    state.failed = true;
                     drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
                     return Err(());
                 }

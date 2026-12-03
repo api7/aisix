@@ -371,6 +371,13 @@ struct SenderState {
 }
 
 impl SenderState {
+    fn note_raw_reached(&self, metrics: &Metrics) {
+        // Admission failures remain active until the admission endpoint responds.
+        if !self.admission.failed {
+            metrics.usage_delivery().note_reached();
+        }
+    }
+
     /// Decide whether the batch that just produced `failure` may be re-sent,
     /// and record what the exchange said about the control plane.
     ///
@@ -433,9 +440,37 @@ async fn flush(
     let events: Vec<UsageEvent> = std::mem::take(buffer);
     buffer.reserve(MAX_BATCH);
 
+    // Deliver decided rows before waiting on admission for other requests.
+    let (pending, decided): (Vec<_>, Vec<_>) =
+        events.iter().partition(|event| needs_admission(event));
+    let ready = flush_group(client, cfg, metrics, state, &decided, retry, cancel).await;
+    let admitted = flush_group(client, cfg, metrics, state, &pending, retry, cancel).await;
+    // A quota refusal settles pending rows in this flush. Keep any raw delivery failure.
+    if admitted == FlushOutcome::Suppressed && ready != FlushOutcome::RawFailed {
+        metrics.usage_delivery().note_reached();
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum FlushOutcome {
+    NoDelivery,
+    RawReached,
+    RawFailed,
+    Suppressed,
+}
+
+async fn flush_group(
+    client: &reqwest::Client,
+    cfg: &TelemetryConfig,
+    metrics: &Metrics,
+    state: &mut SenderState,
+    events: &[&UsageEvent],
+    retry: Retry,
+    cancel: &mut watch::Receiver<bool>,
+) -> FlushOutcome {
     let mut kept = Vec::with_capacity(events.len());
     let mut wire = Vec::with_capacity(events.len());
-    for event in &events {
+    for &event in events {
         if drop_if_suppressed(metrics, event) {
             continue;
         }
@@ -476,8 +511,13 @@ async fn flush(
         }
     });
     if eligible.is_empty() {
-        return;
+        return FlushOutcome::NoDelivery;
     }
+    let retry = if *cancel.borrow() {
+        Retry::Disabled
+    } else {
+        retry
+    };
     metrics.usage_delivery().note_waiting();
     let Ok(fresh_admission) = admission::check(
         client,
@@ -490,10 +530,11 @@ async fn flush(
     )
     .await
     else {
-        return;
+        return FlushOutcome::NoDelivery;
     };
 
     let mut suppressed = 0;
+    let mut outcome = FlushOutcome::NoDelivery;
     for part in parts {
         let events = &kept[part.clone()];
         let mut outbound_events = Vec::with_capacity(events.len());
@@ -501,6 +542,10 @@ async fn flush(
         for (&event, legacy_wire) in events.iter().zip(&mut wire[part]) {
             if drop_if_suppressed(metrics, event) {
                 suppressed += 1;
+                continue;
+            }
+            if needs_admission(event) {
+                note_event_drop(metrics, DROP_SEND_FAILED, event);
                 continue;
             }
             let bytes = if event_admission(event) == Some(UsageAdmission::Granted) {
@@ -535,13 +580,22 @@ async fn flush(
                 body: telemetry_body(&outbound_wire[part.clone()]),
                 events: &outbound_events[part],
             };
-            deliver(client, cfg, metrics, state, &batch, retry, cancel).await;
+            outcome = if deliver(client, cfg, metrics, state, &batch, retry, cancel).await {
+                FlushOutcome::RawReached
+            } else {
+                FlushOutcome::RawFailed
+            };
         }
     }
     if fresh_admission && suppressed == eligible.len() {
-        // There is no raw delivery waiting for a response.
-        metrics.usage_delivery().note_reached();
+        FlushOutcome::Suppressed
+    } else {
+        outcome
     }
+}
+
+fn needs_admission(event: &UsageEvent) -> bool {
+    event.usage_request.is_some() && event_admission(event).is_none()
 }
 
 fn event_admission(event: &UsageEvent) -> Option<UsageAdmission> {
@@ -674,7 +728,7 @@ async fn deliver(
     batch: &Batch<'_>,
     retry: Retry,
     cancel: &mut watch::Receiver<bool>,
-) {
+) -> bool {
     let events = batch.events;
     let batch_id = Uuid::new_v4();
     let count = events.len();
@@ -691,7 +745,7 @@ async fn deliver(
             0,
             None,
         );
-        return;
+        return false;
     }
     let mut schedule = RetrySchedule::new(budget, retry);
     let mut attempts = 0usize;
@@ -701,7 +755,7 @@ async fn deliver(
         attempts += 1;
         let failure = match send(client, cfg, batch_id, &batch.body).await {
             Attempt::Delivered { dedup, rejected } => {
-                metrics.usage_delivery().note_reached();
+                state.note_raw_reached(metrics);
                 state.dedup_seen = dedup;
                 // Delivered and final: the control plane judged these events
                 // and would refuse them again, so there is nothing to re-send.
@@ -726,24 +780,24 @@ async fn deliver(
                 } else {
                     tracing::debug!(count, "telemetry batch flushed");
                 }
-                return;
+                return true;
             }
             Attempt::Failed(failure) => failure,
         };
 
-        if let SendFailure::Response { status, .. } = &failure {
-            // A content rejection is the control plane judging the batch:
-            // delivery works, these events just will not be counted.
-            if *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-                metrics.usage_delivery().note_reached();
-            }
+        // A content rejection is the control plane judging the batch:
+        // delivery works, these events just will not be counted.
+        let reached = matches!(&failure, SendFailure::Response { status, .. }
+            if *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        if reached {
+            state.note_raw_reached(metrics);
         }
         let may_resend = state.may_resend(&failure);
         let wait = match schedule.next_delay(&failure, may_resend) {
             Ok(wait) => wait,
             Err(reason) => {
                 drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
-                return;
+                return reached;
             }
         };
         if !resending {
@@ -1733,28 +1787,25 @@ mod tests {
         let raw_posts = raw_posts.lock().unwrap();
         let deliveries = raw_posts
             .iter()
-            .map(|(_, body)| {
-                body["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| {
-                        (
-                            row["request_id"].as_str().unwrap(),
-                            row.get("usage_request_id")
-                                .and_then(|id| id.as_str())
-                                .map(|id| Uuid::parse_str(id).unwrap()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+            .flat_map(|(_, body)| {
+                body["events"].as_array().unwrap().iter().map(|row| {
+                    (
+                        row["request_id"].as_str().unwrap(),
+                        row.get("usage_request_id")
+                            .and_then(|id| id.as_str())
+                            .map(|id| Uuid::parse_str(id).unwrap()),
+                    )
+                })
             })
             .collect::<Vec<_>>();
         assert_eq!(
             deliveries,
             [
-                vec![("granted", Some(granted_id))],
-                vec![("granted", Some(granted_id)), ("legacy", None)],
-                vec![("legacy", None), ("fresh", Some(fresh_id))],
+                ("granted", Some(granted_id)),
+                ("granted", Some(granted_id)),
+                ("legacy", None),
+                ("legacy", None),
+                ("fresh", Some(fresh_id)),
             ]
         );
         let checks = checks.lock().unwrap();
@@ -1855,6 +1906,165 @@ mod tests {
             );
         }
         assert_eq!(raw_posts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn decided_requests_deliver_while_pending_admission_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (server, posts) = scripted_server(vec![dedups(200), dedups(200), no_dedup(503)]).await;
+        let admission_available = Arc::new(AtomicBool::new(false));
+        let available = Arc::clone(&admission_available);
+        let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_checks = Arc::clone(&checks);
+        let observed_posts = Arc::clone(&posts);
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |request: &wiremock::Request| {
+                let raw_count = observed_posts.lock().unwrap().len();
+                observed_checks
+                    .lock()
+                    .unwrap()
+                    .push((raw_count, request.body_json::<serde_json::Value>().unwrap()));
+                if available.load(Ordering::Relaxed) {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"limited": true, "admitted": []}))
+                } else {
+                    ResponseTemplate::new(503)
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let decided = |id, admission| {
+            let usage_request = Arc::new(aisix_obs::UsageRequest::default());
+            usage_request.note_admission(admission);
+            UsageEvent {
+                usage_request: Some(usage_request),
+                ..sample_event(id)
+            }
+        };
+        let granted = decided("granted", UsageAdmission::Granted);
+        let legacy = decided("legacy", UsageAdmission::Legacy);
+        let denied = decided("denied", UsageAdmission::Suppressed);
+        let mut buffer = queue_usage([
+            granted.clone(),
+            sample_event("pending"),
+            legacy.clone(),
+            denied,
+        ]);
+        let pending_id = buffer[1].usage_request.as_ref().unwrap().id;
+        let granted_id = granted.usage_request.as_ref().unwrap().id;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let client = plain_client();
+        let metrics = Metrics::new(false);
+        let mut state = SenderState::default();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        tokio::time::pause();
+        let mut mixed = Box::pin(flush(
+            &client,
+            &cfg,
+            &metrics,
+            &mut state,
+            &mut buffer,
+            Retry::Allowed,
+            &mut cancel_rx,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while poll_sender(mixed.as_mut()).await.is_pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "admission retries did not finish"
+            );
+            tokio::time::advance(STEP_WHILE_SERVING).await;
+            tokio::task::yield_now().await;
+        }
+        drop(mixed);
+        tokio::time::resume();
+
+        {
+            let posts = posts.lock().unwrap();
+            assert_eq!(
+                posts.len(),
+                1,
+                "decided rows must land even when admission gives up"
+            );
+            let events = posts[0].1["events"].as_array().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["request_id"], "granted");
+            assert_eq!(events[0]["usage_request_id"], granted_id.to_string());
+            assert_eq!(events[1]["request_id"], "legacy");
+            assert!(events[1].get("usage_request_id").is_none());
+        }
+        {
+            let checks = checks.lock().unwrap();
+            assert_eq!(checks.len(), MAX_ANSWERED_FAILURES);
+            assert!(checks
+                .iter()
+                .all(|(raw_count, body)| *raw_count == 1 && body == &checks[0].1));
+            assert_eq!(
+                checks[0].1["requests"],
+                serde_json::json!([{
+                    "usage_request_id": pending_id,
+                    "occurred_at": now_rfc3339(),
+                }])
+            );
+        }
+        assert_eq!(drops_with_reason(&metrics, DROP_RETRY_BUDGET_EXHAUSTED), 1);
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
+        assert!(metrics.usage_delivery().is_waiting());
+
+        let mut late = queue_usage([granted.clone(), legacy]);
+        flush(
+            &client,
+            &cfg,
+            &metrics,
+            &mut state,
+            &mut late,
+            Retry::Allowed,
+            &mut cancel_rx,
+        )
+        .await;
+        assert_eq!(posts.lock().unwrap().len(), 2);
+        assert!(
+            metrics.usage_delivery().is_waiting(),
+            "raw delivery cannot clear an admission failure"
+        );
+
+        admission_available.store(true, Ordering::Relaxed);
+        let mut mixed_recovery = queue_usage([granted, sample_event("denied-after-recovery")]);
+        flush(
+            &client,
+            &cfg,
+            &metrics,
+            &mut state,
+            &mut mixed_recovery,
+            Retry::Allowed,
+            &mut cancel_rx,
+        )
+        .await;
+        assert_eq!(posts.lock().unwrap().len(), 3);
+        assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 1);
+        assert!(
+            metrics.usage_delivery().is_waiting(),
+            "an admission response cannot clear a raw failure from the same flush"
+        );
+
+        let mut recovered = queue_usage([sample_event("denied-after-recovery")]);
+        flush(
+            &client,
+            &cfg,
+            &metrics,
+            &mut state,
+            &mut recovered,
+            Retry::Allowed,
+            &mut cancel_rx,
+        )
+        .await;
+        assert_eq!(posts.lock().unwrap().len(), 3);
+        assert!(!metrics.usage_delivery().is_waiting());
     }
 
     /// Sum of `aisix_usage_event_drops_total` samples carrying `reason`.
