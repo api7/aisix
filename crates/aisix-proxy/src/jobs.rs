@@ -2123,6 +2123,10 @@ fn maybe_attribute_batch(
     let pk_entry = target.pk_entry.clone();
     let pk_conn = target.pk_entry.value.upstream_connection();
     let raw_batch_id = raw_batch_id.to_string();
+    let usage_request = state
+        .usage_sink
+        .is_enabled()
+        .then(crate::attribution::usage_request);
 
     tokio::spawn(async move {
         if let Err(e) = attribute_batch_usage(
@@ -2142,6 +2146,7 @@ fn maybe_attribute_batch(
             pk_conn.as_ref(),
             &raw_batch_id,
             &output_file_id,
+            usage_request.as_ref(),
         )
         .await
         {
@@ -2177,6 +2182,7 @@ async fn attribute_batch_usage(
     conn: Option<&aisix_core::models::provider_key::UpstreamConnection>,
     raw_batch_id: &str,
     output_file_id: &str,
+    usage_request: Option<&Arc<aisix_obs::UsageRequest>>,
 ) -> Result<(), String> {
     let url = match adapter {
         Adapter::AzureOpenai => {
@@ -2288,6 +2294,7 @@ async fn attribute_batch_usage(
             // The download key can differ from the submission key. The
             // routed batch ID records only the model.
             request_id,
+            usage_request: usage_request.cloned(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
             model_id: model_id.to_string(),
             api_key_id: api_key_id.to_string(),

@@ -1503,6 +1503,9 @@ pub(crate) fn emit_usage(
     crate::attribution::note_usage_emitted(terminal, event.attempt_index);
     let labels = attribution.labels;
     let provider_key_id = labels.provider_key_id;
+    if state.usage_sink.is_enabled() {
+        event.usage_request = Some(crate::attribution::usage_request());
+    }
     state
         .usage_sink
         .try_emit(surface.handler, event.clone(), labels);
@@ -1807,6 +1810,7 @@ fn internal_call_event(
         internal_call_purpose: call.purpose,
         operation: call.operation.to_string(),
         request_id: parent.request_id.clone(),
+        usage_request: parent.usage_request.clone(),
         trace_id: parent.trace_id.clone(),
         requested_model_id: call.model_id.clone(),
         model_id: call.model_id,

@@ -799,6 +799,7 @@ impl Drop for InternalCallGuard {
 pub(crate) struct RequestAttribution {
     cell: Mutex<Cell>,
     bodies: BodyCounters,
+    usage_request: std::sync::OnceLock<Arc<aisix_obs::UsageRequest>>,
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
     /// The upstream response data the exporters asked for.
@@ -841,6 +842,7 @@ impl RequestAttribution {
         Self {
             cell: Mutex::new(Cell::default()),
             bodies: BodyCounters::default(),
+            usage_request: std::sync::OnceLock::new(),
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
             response_tap: Arc::default(),
@@ -1284,6 +1286,17 @@ pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
 
 pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {
     CURRENT.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn usage_request() -> Arc<aisix_obs::UsageRequest> {
+    CURRENT
+        .try_with(|attribution| {
+            attribution
+                .usage_request
+                .get_or_init(Default::default)
+                .clone()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn headroom_usage() -> Option<aisix_gateway::UsageStats> {
