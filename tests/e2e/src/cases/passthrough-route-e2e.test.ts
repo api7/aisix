@@ -67,7 +67,7 @@ const STREAM_RAW_CHUNK_KEY_HASH = createHash("sha256")
  * Send an HTTP/1.1 request line without a URL client parsing or normalizing
  * its path. This pins the route boundary against the bytes a proxy receives.
  */
-function rawHttpStatus(proxyUrl: string, path: string): Promise<number> {
+function rawHttpStatus(proxyUrl: string, path: string, host?: string): Promise<number> {
   const target = new URL(proxyUrl);
   const port = Number(target.port || "80");
 
@@ -93,7 +93,7 @@ function rawHttpStatus(proxyUrl: string, path: string): Promise<number> {
       socket.write(
         [
           `GET ${path} HTTP/1.1`,
-          `Host: ${target.host}`,
+          `Host: ${host ?? target.host}`,
           `Authorization: Bearer ${CALLER_PLAINTEXT}`,
           "Connection: close",
           "",
@@ -1276,5 +1276,77 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     const rpcSpan = await spanFor("ptr-auto-rpc");
     expect(rpcSpan.attributes["gen_ai.usage.input_tokens"] ?? 0).toBe(0);
     expect(rpcSpan.attributes["gen_ai.usage.output_tokens"] ?? 0).toBe(0);
+  });
+
+  test("preserve_host routes match only well-formed inbound hosts", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    // Authentication runs after host matching and before the upstream is
+    // dialed, so a request without the route's key header answers 401 when
+    // the host matched the route and 404 when it did not — neither outcome
+    // contacts `https://<inbound host>`.
+    const route = {
+      preserve_host: true,
+      auth_mode: "header_key",
+      auth_header_name: "x-aisix-api-key",
+      credential_mode: "forward_client",
+    };
+    await seed.createPassthroughRoute({
+      ...route,
+      name: "ptr-preserve-wildcard",
+      hosts: ["*.ptr-host.example.com"],
+    });
+    // Valid by the hosts schema, but URL parsing reads it as an IPv4 address.
+    await seed.createPassthroughRoute({
+      ...route,
+      name: "ptr-preserve-numeric",
+      hosts: ["2130706433"],
+    });
+
+    const proxyUrl = app.proxyUrl;
+    const port = new URL(proxyUrl).port;
+    await waitConfigPropagation(async () => {
+      try {
+        return (await rawHttpStatus(proxyUrl, "/host-check", "ok.ptr-host.example.com")) === 401;
+      } catch {
+        return false;
+      }
+    });
+
+    expect(await rawHttpStatus(proxyUrl, "/host-check", "ok.ptr-host.example.com")).toBe(401);
+    expect(await rawHttpStatus(proxyUrl, "/host-check", "OK.ptr-host.example.com:443")).toBe(401);
+
+    for (const host of [
+      `localhost:${port}\\.ptr-host.example.com`,
+      `localhost:${port}/.ptr-host.example.com`,
+      `localhost:${port}?.ptr-host.example.com`,
+      `localhost:${port}#.ptr-host.example.com`,
+      "user@ok.ptr-host.example.com",
+      "127%2e0%2e0%2e1.ptr-host.example.com",
+      "a_b.ptr-host.example.com",
+    ]) {
+      expect(await rawHttpStatus(proxyUrl, "/host-check", host), host).toBe(404);
+    }
+
+    const numeric = async () =>
+      harnessRequest(`${proxyUrl}/host-check`, {
+        method: "GET",
+        headers: { host: "2130706433", "x-aisix-api-key": CALLER_PLAINTEXT },
+      });
+    await waitConfigPropagation(async () => {
+      try {
+        const r = await numeric();
+        await r.body.text();
+        return r.statusCode !== 404;
+      } catch {
+        return false;
+      }
+    });
+    const res = await numeric();
+    expect(res.statusCode).toBe(400);
+    await res.body.text();
   });
 });
