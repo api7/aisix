@@ -558,6 +558,24 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_label_accepts_only_lowercase_alphanumerics_and_hyphen() {
+        let r: PassthroughRoute = serde_json::from_str(
+            r#"{"name":"w","hosts":["*.example.com"],"preserve_host":true,
+                "credential_mode":"forward_client"}"#,
+        )
+        .unwrap();
+        assert!(r.matches_host("proxy.example.com"));
+        assert!(r.matches_host("a-1.example.com"));
+        for label in [
+            "a%2e", "a/b", "a\\b", "a?b", "a#b", "a@b", "a:1", "a b", "a\tb", "a\u{0}b", "a_b",
+            "A", "é",
+        ] {
+            let host = format!("{label}.example.com");
+            assert!(!r.matches_host(&host), "{host:?} must not match");
+        }
+    }
+
+    #[test]
     fn host_matching_is_case_insensitive_on_pattern() {
         let r: PassthroughRoute = serde_json::from_str(
             r#"{"name":"x","hosts":["API.Example.COM"],"preserve_host":true,
