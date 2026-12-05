@@ -79,37 +79,56 @@ pub(crate) fn record_rejection(
     started: Instant,
     err: &ProxyError,
 ) {
+    record_rejection_with_tls(
+        state, method, path, request_id, api_key_id, started, err, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_rejection_with_tls(
+    state: &ProxyState,
+    method: &str,
+    path: &str,
+    request_id: &str,
+    api_key_id: Option<&str>,
+    started: Instant,
+    err: &ProxyError,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+) {
     let status = err.status().as_u16();
     let elapsed = started.elapsed();
     let (error_kind, error) = crate::attempt::access_log_error(err);
-    crate::attribution::emit_access_log(AccessLog {
-        method,
-        path,
-        status,
-        latency: elapsed,
-        duration: elapsed,
-        // Nothing is resolved this early: no upstream was picked, and the
-        // body naming the model is exactly what we refused to read.
-        provider: None,
-        model: None,
-        upstream_model: None,
-        provider_key_id: None,
-        api_key_id,
-        prompt_tokens: None,
-        completion_tokens: None,
-        total_tokens: None,
-        request_id,
-        provider_request_id: None,
-        served_by_model: None,
-        routing_attempt_count: None,
-        routing_fallback_count: None,
-        error_kind: Some(error_kind),
-        error: Some(&error),
-        mcp: None,
-        cache: None,
-        request_body_bytes: None,
-        response_body_bytes: None,
-    });
+    crate::attribution::emit_access_log_with_tls(
+        AccessLog {
+            method,
+            path,
+            status,
+            latency: elapsed,
+            duration: elapsed,
+            // Nothing is resolved this early: no upstream was picked, and the
+            // body naming the model is exactly what we refused to read.
+            provider: None,
+            model: None,
+            upstream_model: None,
+            provider_key_id: None,
+            api_key_id,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            request_id,
+            provider_request_id: None,
+            served_by_model: None,
+            routing_attempt_count: None,
+            routing_fallback_count: None,
+            error_kind: Some(error_kind),
+            error: Some(&error),
+            mcp: None,
+            cache: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+        },
+        downstream_tls,
+    );
     // `path` must be normalized, not passed through: `AisixPath` below hands
     // this the RAW `parts.uri.path()` so the access log can name the
     // malformed segment, and that string is caller-controlled (#451).

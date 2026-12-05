@@ -132,7 +132,7 @@ async fn serve(
         let started = Instant::now();
         let reject = |err: &ProxyError| {
             span.in_scope(|| {
-                crate::reject::record_rejection(
+                crate::reject::record_rejection_with_tls(
                     state,
                     "GET",
                     PATH,
@@ -140,6 +140,7 @@ async fn serve(
                     Some(&auth.entry.id),
                     started,
                     err,
+                    downstream_tls,
                 )
             });
         };

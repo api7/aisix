@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use aisix_core::config::OutboundTlsConfig;
 use aisix_core::models::provider_key::{ProviderKeyTls, UpstreamConnection};
 use aisix_gateway::upstream_tls::{
-    build_provider_key_client_with_tls, build_rustls_client_config_for, TlsSettings,
+    build_provider_key_client_with_tls, build_rustls_client_config_for,
+    client_builder_with_mtls_override_for, ClientIdentityPem, TlsSettings,
 };
 use rustls::NamedGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -294,5 +295,234 @@ async fn outbound_tls_handshake_respects_global_and_per_provider_key_pqc_setting
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
         let groups = std::mem::take(&mut *recorded.lock().unwrap());
         assert_eq!(groups, vec![expected_group], "raw rustls pq={pq}");
+    }
+}
+
+/// Real TLS 1.3 handshake tests covering mTLS client-certificate presentation,
+/// caller-chosen-peer isolation (must NOT send mTLS client identity),
+/// `client_builder_with_mtls_override_for` (used by heartbeat/telemetry), and
+/// `verify=true` vs `verify=false` under `post_quantum_key_exchange = false`.
+#[tokio::test]
+async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
+    ensure_aws_lc_default_provider();
+    let pki = generate_test_pki();
+
+    // Generate a client CA + client certificate for mTLS tests.
+    let mut client_ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    client_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let client_ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client_ca_cert = client_ca_params.self_signed(&client_ca_kp).unwrap();
+
+    let client_leaf_params = rcgen::CertificateParams::new(vec!["dp-client".to_string()]).unwrap();
+    let client_leaf_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client_leaf_cert = client_leaf_params
+        .signed_by(&client_leaf_kp, &client_ca_cert, &client_ca_kp)
+        .unwrap();
+
+    let client_cert_pem = client_leaf_cert.pem().into_bytes();
+    let client_key_pem = client_leaf_kp.serialize_pem().into_bytes();
+
+    // Server accepting optional client certs signed by `client_ca_cert`,
+    // recording `(negotiated_group, peer_cert_count)` per connection.
+    let mut client_roots = rustls::RootCertStore::empty();
+    client_roots
+        .add(rustls::pki_types::CertificateDer::from(
+            client_ca_cert.der().to_vec(),
+        ))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider.clone(),
+    )
+    .allow_unauthenticated()
+    .build()
+    .unwrap();
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(
+            vec![pki.server_cert_der.clone()],
+            pki.server_key_der.clone_key(),
+        )
+        .unwrap();
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    type HandshakeRecord = (Option<NamedGroup>, usize);
+    let recorded: Arc<Mutex<Vec<HandshakeRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = recorded.clone();
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let recorded = recorded_bg.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let conn = tls.get_ref().1;
+                let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+                let peer_certs = conn.peer_certificates().map_or(0, |c| c.len());
+                recorded.lock().unwrap().push((group, peer_certs));
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf).await;
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let url = format!("https://localhost:{}/mtls", addr.port());
+    let settings_with_mtls = TlsSettings {
+        extra_ca_pem: Some(Arc::new(pki.ca_pem.as_bytes().to_vec())),
+        client_identity: Some(Arc::new(ClientIdentityPem {
+            key: client_key_pem.clone(),
+            cert: client_cert_pem.clone(),
+        })),
+        verify: true,
+        post_quantum_key_exchange: false,
+    };
+
+    // 1. include_client_identity = true -> negotiates X25519 AND presents client cert.
+    {
+        let cfg = build_rustls_client_config_for(
+            &settings_with_mtls,
+            None,
+            true,
+            false,
+            true,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(cfg)
+            .build()
+            .unwrap();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, Some(NamedGroup::X25519));
+        assert!(
+            events[0].1 >= 1,
+            "mTLS upstream must receive client cert, got {}",
+            events[0].1
+        );
+    }
+
+    // 2. include_client_identity = false (caller-chosen peer path) -> negotiates
+    //    X25519 AND sends ZERO client certificates.
+    {
+        let cfg = build_rustls_client_config_for(
+            &settings_with_mtls,
+            None,
+            true,
+            false,
+            false,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(cfg)
+            .build()
+            .unwrap();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events, vec![(Some(NamedGroup::X25519), 0)]);
+    }
+
+    // 3. client_builder_with_mtls_override_for (heartbeat / telemetry path) under
+    //    post_quantum_key_exchange = false -> negotiates X25519, trusts ca_pems,
+    //    and presents the mTLS client certificate.
+    {
+        let global_classical = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: None,
+            verify: true,
+            post_quantum_key_exchange: false,
+        };
+        let client = client_builder_with_mtls_override_for(
+            &global_classical,
+            &[pki.ca_pem.as_bytes()],
+            &client_cert_pem,
+            &client_key_pem,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap()
+        .http1_only()
+        .build()
+        .unwrap();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, Some(NamedGroup::X25519));
+        assert!(
+            events[0].1 >= 1,
+            "client_builder_with_mtls_override_for must present client cert, got {}",
+            events[0].1
+        );
+    }
+
+    // 4. Untrusted server under post_quantum_key_exchange = false:
+    //    verify = true rejects it; verify = false accepts it with X25519.
+    {
+        let no_ca_verify_true = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: None,
+            verify: true,
+            post_quantum_key_exchange: false,
+        };
+        let reject_cfg = build_rustls_client_config_for(
+            &no_ca_verify_true,
+            None,
+            true,
+            false,
+            false,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let reject_client = reqwest::Client::builder()
+            .use_preconfigured_tls(reject_cfg)
+            .build()
+            .unwrap();
+        assert!(
+            reject_client.get(&url).send().await.is_err(),
+            "verify=true must reject untrusted server under post_quantum_key_exchange=false"
+        );
+        let _ = std::mem::take(&mut *recorded.lock().unwrap());
+
+        let no_ca_verify_false = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: None,
+            verify: false,
+            post_quantum_key_exchange: false,
+        };
+        let accept_cfg = build_rustls_client_config_for(
+            &no_ca_verify_false,
+            None,
+            false,
+            false,
+            false,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let accept_client = reqwest::Client::builder()
+            .use_preconfigured_tls(accept_cfg)
+            .build()
+            .unwrap();
+        let resp = accept_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events, vec![(Some(NamedGroup::X25519), 0)]);
     }
 }

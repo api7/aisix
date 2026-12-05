@@ -320,6 +320,11 @@ pub struct ProviderKeyTls {
     /// classical-only key exchange for an endpoint behind a middlebox that
     /// drops large PQ ClientHellos; set `true` to force hybrid PQC enabled even
     /// when `upstream.tls.post_quantum_key_exchange` is `false`.
+    ///
+    /// `/v1/realtime` uses deployment-wide `upstream.tls` rather than per-key
+    /// TLS overrides; DashScope Fun-ASR (`/api-ws/v1/inference`) rejects a
+    /// task before connecting upstream if its provider key sets any explicit
+    /// per-key TLS override (including `post_quantum_key_exchange`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
 }

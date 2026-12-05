@@ -5414,16 +5414,19 @@ managed:
                 }
 
                 // Wait briefly for the server-side connection task to drop its
-                // response body and flush the access-log line.
+                // response body and flush the access-log line. Accumulate chunks
+                // so earlier non-matching log lines never cause a later line to
+                // be discarded, and give slow CI runners a generous 5s deadline.
                 async fn wait_for_access_log(writer: &BufWriter) -> String {
-                    for _ in 0..50 {
-                        let out = writer.take();
-                        if out.contains("proxy request completed") {
-                            return out;
+                    let mut acc = String::new();
+                    for _ in 0..500 {
+                        acc.push_str(&writer.take());
+                        if acc.contains("proxy request completed") {
+                            return acc;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    panic!("timed out waiting for access log line");
+                    panic!("timed out waiting for access log line; saw: {acc}");
                 }
 
                 // Case 1 & 2: Default proxy.tls (`post_quantum_key_exchange = true`)
