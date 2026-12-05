@@ -586,49 +586,37 @@ pub(crate) fn build_client(mtls: &MtlsBundle) -> anyhow::Result<reqwest::Client>
     let key_pem = std::fs::read(&mtls.client_key_path)
         .with_context(|| format!("read {}", mtls.client_key_path.display()))?;
 
-    // reqwest::Identity::from_pem expects a single PEM blob containing
-    // BOTH the private key and the cert chain. Concatenate in that
-    // order — rustls is order-tolerant but it's the convention.
-    // Ensure a newline separates the two blocks; PEM files from env
-    // vars (dashboard deploy scripts) may lack a trailing newline.
-    let mut identity_pem = Vec::with_capacity(cert_pem.len() + key_pem.len() + 1);
-    identity_pem.extend_from_slice(&key_pem);
-    if !key_pem.ends_with(b"\n") {
-        identity_pem.push(b'\n');
-    }
-    identity_pem.extend_from_slice(&cert_pem);
-    let identity = reqwest::Identity::from_pem(&identity_pem)
-        .context("build mTLS Identity from client cert + key")?;
-
-    let ca = reqwest::Certificate::from_pem(&ca_pem).context("parse CA certificate")?;
-
-    let mut builder = aisix_gateway::client_builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
-        .identity(identity)
-        .add_root_certificate(ca)
-        // Pin HTTP/1.1 for the dp-manager REST calls. dp-manager
-        // multiplexes gRPC (kine/etcd, HTTP/2) and the REST surface
-        // (/dp/*) on one TLS port via cmux, which routes by the
-        // negotiated ALPN protocol. When the observability cloud-sink
-        // crates pulled reqwest's `http2` feature into the workspace
-        // (Cargo feature unification), this client began advertising `h2`
-        // in ALPN, so cmux handed these REST requests to the gRPC handler
-        // and every POST failed with "error sending request". Forcing
-        // http/1.1 keeps ALPN at `http/1.1` so cmux routes to the REST
-        // mux. The etcd/gRPC client is a separate tonic h2 connection and
-        // is unaffected.
-        .http1_only()
-        .use_rustls_tls();
+    let mut ca_pems: Vec<&[u8]> = vec![ca_pem.as_slice()];
     // Operator-supplied extra root (e2e / on-prem). Covers the dp-
     // manager server cert when it's signed by a CA distinct from the
     // cert-manager-issued client-cert CA.
     if let Some(extra) = mtls.extra_ca_pem.as_ref() {
-        let extra_ca = reqwest::Certificate::from_pem(extra)
-            .context("parse managed.cp_ca_cert_file as PEM certificate")?;
-        builder = builder.add_root_certificate(extra_ca);
+        ca_pems.push(extra.as_slice());
     }
-    builder.build().context("build reqwest client with mTLS")
+
+    // Pin HTTP/1.1 for the dp-manager REST calls. dp-manager
+    // multiplexes gRPC (kine/etcd, HTTP/2) and the REST surface
+    // (/dp/*) on one TLS port via cmux, which routes by the
+    // negotiated ALPN protocol. When the observability cloud-sink
+    // crates pulled reqwest's `http2` feature into the workspace
+    // (Cargo feature unification), this client began advertising `h2`
+    // in ALPN, so cmux handed these REST requests to the gRPC handler
+    // and every POST failed with "error sending request". Forcing
+    // http/1.1 keeps ALPN at `http/1.1` so cmux routes to the REST
+    // mux. The etcd/gRPC client is a separate tonic h2 connection and
+    // is unaffected.
+    aisix_gateway::upstream_tls::client_builder_with_mtls_override(
+        &ca_pems,
+        &cert_pem,
+        &key_pem,
+        vec![b"http/1.1".to_vec()],
+    )
+    .map_err(|e| anyhow::anyhow!(e))?
+    .timeout(Duration::from_secs(10))
+    .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
+    .http1_only()
+    .build()
+    .context("build reqwest client with mTLS")
 }
 
 #[cfg(test)]

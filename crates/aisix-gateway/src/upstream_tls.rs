@@ -49,6 +49,11 @@ pub struct TlsSettings {
     /// roots only; [`aws_http_client`] logs that rather than letting the
     /// setting look applied.
     pub verify: bool,
+    /// Whether hybrid post-quantum key exchange (`X25519MLKEM768`) is enabled
+    /// on outbound TLS 1.3 handshakes. `true` by default; `false` restricts
+    /// key exchange to classical ECDHE groups (`X25519`, `secp256r1`,
+    /// `secp384r1`).
+    pub post_quantum_key_exchange: bool,
 }
 
 impl Default for TlsSettings {
@@ -57,6 +62,7 @@ impl Default for TlsSettings {
             extra_ca_pem: None,
             client_identity: None,
             verify: true,
+            post_quantum_key_exchange: true,
         }
     }
 }
@@ -65,7 +71,10 @@ impl TlsSettings {
     /// Whether this leaves every client exactly as it was built before
     /// the `upstream.tls` block existed.
     pub fn is_default(&self) -> bool {
-        self.extra_ca_pem.is_none() && self.client_identity.is_none() && self.verify
+        self.extra_ca_pem.is_none()
+            && self.client_identity.is_none()
+            && self.verify
+            && self.post_quantum_key_exchange
     }
 
     /// Read the configured PEM files off disk and validate them.
@@ -115,6 +124,7 @@ impl TlsSettings {
             extra_ca_pem,
             client_identity,
             verify: cfg.verify,
+            post_quantum_key_exchange: cfg.post_quantum_key_exchange,
         })
     }
 }
@@ -186,6 +196,20 @@ pub(crate) fn init_reqwest_material(settings: &TlsSettings) -> Result<(), String
         })?),
         None => None,
     };
+    if !settings.post_quantum_key_exchange || settings.client_identity.is_some() {
+        // Validate BEFORE publishing `REQWEST_TLS` so a broken client
+        // certificate/key pair or classical rustls configuration fails boot
+        // cleanly (rather than panicking later on `/v1/realtime` or mutating
+        // global state on a failed boot).
+        build_rustls_client_config_for(
+            settings,
+            None,
+            settings.verify,
+            settings.post_quantum_key_exchange,
+            true,
+            vec![b"http/1.1".to_vec()],
+        )?;
+    }
     let _ = REQWEST_TLS.set(ReqwestTlsMaterial { roots, identity });
     Ok(())
 }
@@ -288,17 +312,24 @@ fn worker_client() -> Option<reqwest::Client> {
 /// Build a client that relays response bytes exactly as received. In
 /// particular, reqwest otherwise transparently decodes `gzip`, `br`,
 /// `deflate`, and `zstd`, while removing the matching response headers.
-fn raw_client_builder() -> reqwest::ClientBuilder {
+fn raw_base_client_builder() -> reqwest::ClientBuilder {
     // This workspace enables only reqwest's `gzip` decoder (see the
     // workspace dependency declaration). The remaining decoder features are
     // not compiled in, so disabling gzip is sufficient to preserve every
     // representation this binary could otherwise transform.
-    crate::upstream_http::client_builder()
+    crate::upstream_http::base_client_builder()
         .no_gzip()
         // The passthrough target is validated before dispatch. Following an
         // upstream Location would make a second, unchecked request and could
         // carry the injected provider credential beyond that boundary.
         .redirect(reqwest::redirect::Policy::none())
+}
+
+fn raw_client_builder() -> reqwest::ClientBuilder {
+    crate::upstream_http::apply_tls(
+        raw_base_client_builder(),
+        &crate::upstream_http::config().tls,
+    )
 }
 
 fn raw_client() -> &'static reqwest::Client {
@@ -426,23 +457,90 @@ fn client_for_provider_key_override(
 }
 
 fn build_provider_key_client(conn: &UpstreamConnection) -> Result<reqwest::Client, String> {
-    build_provider_key_client_with(conn, crate::upstream_http::client_builder())
+    build_provider_key_client_with_settings(
+        conn,
+        crate::upstream_http::base_client_builder(),
+        &crate::upstream_http::config().tls,
+    )
 }
 
 fn build_raw_provider_key_client(conn: &UpstreamConnection) -> Result<reqwest::Client, String> {
-    build_provider_key_client_with(conn, raw_client_builder())
+    build_provider_key_client_with_settings(
+        conn,
+        raw_base_client_builder(),
+        &crate::upstream_http::config().tls,
+    )
 }
 
-fn build_provider_key_client_with(
+/// Build a `reqwest::Client` applying deployment `settings` together with a
+/// Provider Key's `conn` overrides onto a clean base builder.
+///
+/// Starting from a clean base builder (rather than `client_builder()`) is
+/// required because `reqwest::ClientBuilder::use_preconfigured_tls` bypasses
+/// every other TLS builder option (`add_root_certificate`, `identity`,
+/// `danger_accept_invalid_certs`). Computing the effective PQC toggle first
+/// ensures both directions of per-key override work:
+/// - `upstream.tls.post_quantum_key_exchange = false` + `provider_key.tls.ca_cert`
+///   stays classical-only AND trusts both the deployment CA and `ca_cert`;
+/// - `upstream.tls.post_quantum_key_exchange = false` + `provider_key.tls.post_quantum_key_exchange = true`
+///   re-enables hybrid PQC for this provider key.
+pub fn build_provider_key_client_with_tls(
+    conn: &UpstreamConnection,
+    settings: &TlsSettings,
+) -> Result<reqwest::Client, String> {
+    build_provider_key_client_with_settings(
+        conn,
+        crate::upstream_http::base_client_builder(),
+        settings,
+    )
+}
+
+fn build_provider_key_client_with_settings(
     conn: &UpstreamConnection,
     mut builder: reqwest::ClientBuilder,
+    settings: &TlsSettings,
 ) -> Result<reqwest::Client, String> {
-    // Layer the key's override ON TOP of the deployment settings rather
-    // than replacing them: a deployment CA and a per-key CA are both
-    // trust roots, and a client presenting the deployment's mTLS
-    // identity must keep presenting it.
-    if let Some(tls) = conn.tls.as_ref() {
-        if let Some(pem) = tls.ca_cert.as_ref().filter(|p| !p.trim().is_empty()) {
+    let pk_tls = conn.tls.as_ref();
+    let pk_ca_pem = pk_tls
+        .and_then(|t| t.ca_cert.as_deref())
+        .filter(|p| !p.trim().is_empty());
+    let effective_verify = settings.verify && pk_tls.is_none_or(|t| t.verify);
+    let effective_pq = pk_tls
+        .and_then(|t| t.post_quantum_key_exchange)
+        .unwrap_or(settings.post_quantum_key_exchange);
+
+    if effective_pq {
+        // Layer the key's override ON TOP of the deployment settings rather
+        // than replacing them: a deployment CA and a per-key CA are both
+        // trust roots, and a client presenting the deployment's mTLS
+        // identity must keep presenting it.
+        if std::ptr::eq(settings, &crate::upstream_http::config().tls) {
+            let material = reqwest_material();
+            for root in &material.roots {
+                builder = builder.add_root_certificate(root.clone());
+            }
+            if let Some(identity) = &material.identity {
+                builder = builder.identity(identity.clone());
+            }
+        } else {
+            if let Some(pem) = &settings.extra_ca_pem {
+                let roots = reqwest::Certificate::from_pem_bundle(pem)
+                    .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+                for root in roots {
+                    builder = builder.add_root_certificate(root);
+                }
+            }
+            if let Some(id) = &settings.client_identity {
+                let identity = reqwest::Identity::from_pem(&id.joined()).map_err(|e| {
+                    format!(
+                        "upstream.tls.client_cert_file/client_key_file: {}",
+                        error_with_causes(&e)
+                    )
+                })?;
+                builder = builder.identity(identity);
+            }
+        }
+        if let Some(pem) = pk_ca_pem {
             let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
                 .map_err(|e| format!("provider_key.tls.ca_cert: {}", error_with_causes(&e)))?;
             if roots.is_empty() {
@@ -452,9 +550,19 @@ fn build_provider_key_client_with(
                 builder = builder.add_root_certificate(root);
             }
         }
-        if !tls.verify {
+        if !effective_verify {
             builder = builder.danger_accept_invalid_certs(true);
         }
+    } else {
+        let rustls_cfg = build_rustls_client_config_for(
+            settings,
+            pk_ca_pem.map(str::as_bytes),
+            effective_verify,
+            false,
+            true,
+            vec![b"http/1.1".to_vec()],
+        )?;
+        builder = builder.use_preconfigured_tls(rustls_cfg);
     }
     for (host, addrs) in &conn.resolve {
         // Port 0: reqwest keeps the port from the request URL and takes
@@ -475,7 +583,247 @@ fn build_provider_key_client_with(
     builder.build().map_err(|e| error_with_causes(&e))
 }
 
-// ─── raw rustls (Realtime WebSocket) ─────────────────────────────────
+/// Build a `reqwest::ClientBuilder` carrying the deployment's connection
+/// settings and `upstream.tls` policy together with caller-supplied mTLS
+/// identity and extra CA bundles (used by managed-mode heartbeat and telemetry
+/// clients talking to `dp-manager`).
+///
+/// Callers must NOT chain `.use_rustls_tls()` after this helper: doing so
+/// resets reqwest's TLS backend and discards `use_preconfigured_tls` when
+/// `upstream.tls.post_quantum_key_exchange` is `false`.
+pub fn client_builder_with_mtls_override(
+    ca_pems: &[&[u8]],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_mtls_override_for(
+        &crate::upstream_http::config().tls,
+        ca_pems,
+        client_cert_pem,
+        client_key_pem,
+        alpn_protocols,
+    )
+}
+
+/// Testable core of [`client_builder_with_mtls_override`] accepting explicit
+/// deployment `settings`.
+///
+/// `alpn_protocols` is applied to the preconfigured `rustls::ClientConfig`
+/// when `settings.post_quantum_key_exchange` is `false`. Callers should also
+/// configure the matching HTTP version (for example `.http1_only()`) on the
+/// returned `reqwest::ClientBuilder` so the default `post_quantum_key_exchange = true`
+/// path advertises the same ALPN.
+pub fn client_builder_with_mtls_override_for(
+    settings: &TlsSettings,
+    ca_pems: &[&[u8]],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<reqwest::ClientBuilder, String> {
+    let mut b = crate::upstream_http::base_client_builder();
+    let client_id = ClientIdentityPem {
+        key: client_key_pem.to_vec(),
+        cert: client_cert_pem.to_vec(),
+    };
+
+    if !settings.post_quantum_key_exchange {
+        let mut combined_ca = Vec::new();
+        for pem in ca_pems {
+            let certs = rustls_pemfile::certs(&mut &**pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("parse CA certificate: {e}"))?;
+            if certs.is_empty() {
+                return Err("parse CA certificate: PEM contains no certificate".into());
+            }
+            let mut probe = rustls::RootCertStore::empty();
+            let (added, ignored) = probe.add_parsable_certificates(certs);
+            if added == 0 || ignored > 0 {
+                return Err("parse CA certificate: PEM contains an unusable certificate".into());
+            }
+            if !combined_ca.is_empty() && !combined_ca.ends_with(b"\n") {
+                combined_ca.push(b'\n');
+            }
+            combined_ca.extend_from_slice(pem);
+        }
+        let override_settings = TlsSettings {
+            extra_ca_pem: settings.extra_ca_pem.clone(),
+            client_identity: Some(Arc::new(client_id)),
+            verify: settings.verify,
+            post_quantum_key_exchange: false,
+        };
+        let extra_ca = (!combined_ca.is_empty()).then_some(combined_ca.as_slice());
+        let rustls_cfg = build_rustls_client_config_for(
+            &override_settings,
+            extra_ca,
+            settings.verify,
+            false,
+            true,
+            alpn_protocols,
+        )?;
+        return Ok(b.use_preconfigured_tls(rustls_cfg));
+    }
+
+    // Preserve reqwest's native rustls builder path when PQC is enabled.
+    if std::ptr::eq(settings, &crate::upstream_http::config().tls) {
+        for root in &reqwest_material().roots {
+            b = b.add_root_certificate(root.clone());
+        }
+    } else if let Some(pem) = &settings.extra_ca_pem {
+        let roots = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+        for root in roots {
+            b = b.add_root_certificate(root);
+        }
+    }
+    for pem in ca_pems {
+        let roots = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| format!("parse CA certificate: {}", error_with_causes(&e)))?;
+        if roots.is_empty() {
+            return Err("parse CA certificate: PEM contains no certificate".into());
+        }
+        for root in roots {
+            b = b.add_root_certificate(root);
+        }
+    }
+    let identity = reqwest::Identity::from_pem(&client_id.joined()).map_err(|e| {
+        format!(
+            "build mTLS Identity from client cert + key: {}",
+            error_with_causes(&e)
+        )
+    })?;
+    b = b.identity(identity);
+    if !settings.verify {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    Ok(b.use_rustls_tls())
+}
+
+// ─── crypto providers & raw rustls ───────────────────────────────────
+
+/// Active default `CryptoProvider` (`aws-lc-rs`, which prioritizes hybrid
+/// post-quantum `X25519MLKEM768` for TLS 1.3 key exchange).
+pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+/// `aws-lc-rs` `CryptoProvider` restricted to classical ECDHE key-exchange
+/// groups (`X25519`, `secp256r1`, `secp384r1`, `secp521r1`), excluding hybrid
+/// and pure post-quantum ML-KEM groups.
+pub fn classical_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static CLASSICAL: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    CLASSICAL
+        .get_or_init(|| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups.retain(|g| {
+                matches!(
+                    g.name(),
+                    rustls::NamedGroup::X25519
+                        | rustls::NamedGroup::secp256r1
+                        | rustls::NamedGroup::secp384r1
+                        | rustls::NamedGroup::secp521r1
+                )
+            });
+            assert!(
+                !provider.kx_groups.is_empty(),
+                "aws-lc-rs default provider must include at least one classical key-exchange group"
+            );
+            Arc::new(provider)
+        })
+        .clone()
+}
+
+/// Build a `rustls::ClientConfig` with explicit key-exchange policy, trust
+/// roots, optional per-ProviderKey CA bundle, optional mTLS client identity,
+/// and ALPN protocols.
+///
+/// Shared across every outbound stack that constructs a `rustls::ClientConfig`
+/// directly (workspace reqwest 0.12 when `post_quantum_key_exchange == false`,
+/// `rmcp-reqwest` 0.13 in `aisix-mcp`, and the raw rustls dialer for Realtime
+/// WebSockets).
+pub fn build_rustls_client_config_for(
+    tls: &TlsSettings,
+    provider_key_ca_pem: Option<&[u8]>,
+    effective_verify: bool,
+    effective_post_quantum_key_exchange: bool,
+    include_client_identity: bool,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<rustls::ClientConfig, String> {
+    // Validate per-ProviderKey CA PEM upfront even when `effective_verify` is
+    // false so a malformed `ca_cert` still fails closed rather than silently
+    // succeeding.
+    let pk_certs = match provider_key_ca_pem {
+        Some(pem) => {
+            let certs = rustls_pemfile::certs(&mut &*pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("provider_key.tls.ca_cert: {e}"))?;
+            if certs.is_empty() {
+                return Err("provider_key.tls.ca_cert contains no certificate".into());
+            }
+            Some(certs)
+        }
+        None => None,
+    };
+
+    let provider = if effective_post_quantum_key_exchange {
+        default_crypto_provider()
+    } else {
+        classical_crypto_provider()
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?;
+
+    let wants_client_auth = if effective_verify {
+        let mut roots = root_store(tls);
+        if let Some(certs) = pk_certs {
+            let (added, _ignored) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err("provider_key.tls.ca_cert contains no usable certificate".into());
+            }
+        }
+        builder.with_root_certificates(roots)
+    } else {
+        if let Some(certs) = pk_certs {
+            let mut probe = rustls::RootCertStore::empty();
+            let (added, _ignored) = probe.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err("provider_key.tls.ca_cert contains no usable certificate".into());
+            }
+        }
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(danger::AcceptAnyServerCert(provider)))
+    };
+
+    let mut config = if include_client_identity {
+        if let Some(id) = &tls.client_identity {
+            let certs = rustls_pemfile::certs(&mut id.cert.as_slice())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("upstream.tls.client_cert_file: {e}"))?;
+            if certs.is_empty() {
+                return Err("upstream.tls.client_cert_file contains no certificate".into());
+            }
+            let key = rustls_pemfile::private_key(&mut id.key.as_slice())
+                .map_err(|e| format!("upstream.tls.client_key_file: {e}"))?
+                .ok_or_else(|| {
+                    "upstream.tls.client_key_file contains no private key".to_string()
+                })?;
+            wants_client_auth
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("upstream.tls client identity: {e}"))?
+        } else {
+            wants_client_auth.with_no_client_auth()
+        }
+    } else {
+        wants_client_auth.with_no_client_auth()
+    };
+
+    config.alpn_protocols = alpn_protocols;
+    Ok(config)
+}
 
 /// A `rustls::ClientConfig` carrying the same trust decision the reqwest
 /// clients get, for the outbound paths that speak rustls directly.
@@ -494,45 +842,40 @@ pub fn rustls_client_config() -> Arc<rustls::ClientConfig> {
 }
 
 fn build_rustls_client_config(tls: &TlsSettings) -> rustls::ClientConfig {
-    // `ClientConfig::builder()` picks the crypto provider implicitly and
-    // **panics** when it cannot: more than one provider is compiled into
-    // the workspace (redis-rs's rustls feature pulls in ring alongside
-    // the aws-lc-rs everything else uses). `main` installs a default
-    // before anything touches TLS, but this module must not depend on
-    // having been reached after that — a panic here would take down a
-    // request path over a configuration detail.
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("the crypto provider supports the default protocol versions");
-    let mut config = if tls.verify {
-        builder
-            .with_root_certificates(root_store(tls))
-            .with_no_client_auth()
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(danger::AcceptAnyServerCert(provider)))
-            .with_no_client_auth()
-    };
     // The WebSocket upstream is HTTP/1.1; advertising anything else
     // would let a peer negotiate a protocol the transport can't speak.
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config
+    build_rustls_client_config_for(
+        tls,
+        None,
+        tls.verify,
+        tls.post_quantum_key_exchange,
+        true,
+        vec![b"http/1.1".to_vec()],
+    )
+    .expect("the crypto provider and validated upstream.tls material build a rustls ClientConfig")
+}
+
+/// Cached platform + Mozilla root store, loaded once per process so building
+/// per-ProviderKey or preconfigured classical `rustls::ClientConfig` instances
+/// does not re-scan the OS certificate store on every call.
+fn system_root_store() -> &'static rustls::RootCertStore {
+    static SYSTEM_ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    SYSTEM_ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native = rustls_native_certs::load_native_certs();
+        if !native.errors.is_empty() {
+            tracing::warn!(errors = ?native.errors, "some native root certificates failed to load");
+        }
+        let (_added, _ignored) = roots.add_parsable_certificates(native.certs);
+        roots
+    })
 }
 
 /// Built-in roots (platform store + the compiled-in Mozilla set, which
 /// is what reqwest trusts) plus whatever `ca_file` added.
 fn root_store(tls: &TlsSettings) -> rustls::RootCertStore {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    if !native.errors.is_empty() {
-        tracing::warn!(errors = ?native.errors, "some native root certificates failed to load");
-    }
-    let (_added, _ignored) = roots.add_parsable_certificates(native.certs);
+    let mut roots = system_root_store().clone();
     if let Some(pem) = &tls.extra_ca_pem {
         // Validated in `TlsSettings::load`, so a parse failure here is
         // not reachable from a booted process.
@@ -871,6 +1214,13 @@ fn warn_unsupported_for_aws(tls: &TlsSettings) {
             "upstream.tls client certificate does not apply to Bedrock: the AWS SDK's HTTP \
              stack has no way to present one, so Bedrock connections are not mutually \
              authenticated."
+        );
+    }
+    if !tls.post_quantum_key_exchange {
+        tracing::warn!(
+            "upstream.tls.post_quantum_key_exchange=false does not apply to Bedrock: the AWS \
+             SDK's HTTP stack does not expose custom rustls key-exchange group configuration, \
+             so Bedrock connections keep the default aws-lc-rs key-exchange groups."
         );
     }
 }
@@ -1217,11 +1567,25 @@ mod tests {
         assert!(ProviderKeyTls {
             ca_cert: Some("   ".into()),
             verify: true,
+            post_quantum_key_exchange: None,
         }
         .is_noop());
         assert!(!ProviderKeyTls {
             ca_cert: None,
             verify: false,
+            post_quantum_key_exchange: None,
+        }
+        .is_noop());
+        assert!(!ProviderKeyTls {
+            ca_cert: None,
+            verify: true,
+            post_quantum_key_exchange: Some(false),
+        }
+        .is_noop());
+        assert!(!ProviderKeyTls {
+            ca_cert: None,
+            verify: true,
+            post_quantum_key_exchange: Some(true),
         }
         .is_noop());
     }
@@ -1307,6 +1671,7 @@ mod tests {
         let tls = ProviderKeyTls {
             ca_cert: Some(String::from_utf8(ca_pem()).unwrap()),
             verify: true,
+            post_quantum_key_exchange: None,
         };
         assert!(!cached(&tls_conn(tls.clone())));
         let _ = client_for_provider_key(&shared_client(), Some(&tls_conn(tls.clone())));
@@ -1337,6 +1702,7 @@ mod tests {
         let tls = ProviderKeyTls {
             ca_cert: Some("-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n".into()),
             verify: true,
+            post_quantum_key_exchange: None,
         };
         let _ = client_for_provider_key(&shared_client(), Some(&tls_conn(tls.clone())));
         assert!(!cached(&tls_conn(tls)));
@@ -1353,6 +1719,7 @@ mod tests {
         let tls = ProviderKeyTls {
             ca_cert: Some("-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----\n".into()),
             verify: true,
+            post_quantum_key_exchange: None,
         };
         let addresses = resolve_conn("vendor-failclosed.invalid", &["192.0.2.31"]);
         let conn = UpstreamConnection {
@@ -1374,8 +1741,29 @@ mod tests {
         let tls = ProviderKeyTls {
             ca_cert: None,
             verify: false,
+            post_quantum_key_exchange: None,
         };
         let _ = client_for_provider_key(&shared_client(), Some(&tls_conn(tls.clone())));
         assert!(cached(&tls_conn(tls)));
+    }
+
+    #[test]
+    fn classical_provider_excludes_post_quantum_groups_and_keeps_classical_ecdhe() {
+        let provider = classical_crypto_provider();
+        assert!(!provider.kx_groups.is_empty());
+        let names: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert!(names.contains(&rustls::NamedGroup::X25519), "{names:?}");
+        assert!(names.contains(&rustls::NamedGroup::secp256r1), "{names:?}");
+        assert!(names.contains(&rustls::NamedGroup::secp384r1), "{names:?}");
+        assert!(
+            !names.contains(&rustls::NamedGroup::X25519MLKEM768),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&rustls::NamedGroup::secp256r1MLKEM768),
+            "{names:?}"
+        );
+        assert!(!names.contains(&rustls::NamedGroup::MLKEM768), "{names:?}");
+        assert!(!names.contains(&rustls::NamedGroup::MLKEM1024), "{names:?}");
     }
 }

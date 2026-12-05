@@ -802,6 +802,7 @@ pub(crate) struct RequestAttribution {
     usage_request: std::sync::OnceLock<Arc<aisix_obs::UsageRequest>>,
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
@@ -845,6 +846,7 @@ impl RequestAttribution {
             usage_request: std::sync::OnceLock::new(),
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
+            downstream_tls: self.downstream_tls,
             response_tap: Arc::default(),
             sse: None,
         }
@@ -888,6 +890,14 @@ impl RequestAttribution {
             );
         }
         self.sse = sse;
+        self
+    }
+
+    pub(crate) fn with_downstream_tls(
+        mut self,
+        downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+    ) -> Self {
+        self.downstream_tls = downstream_tls;
         self
     }
 
@@ -993,6 +1003,10 @@ impl RequestAttribution {
         let mut cell = self.lock();
         let mut record = line.to_record();
         record.semantic = cell.semantic.clone();
+        if let Some(tls) = self.downstream_tls {
+            record.tls_protocol = Some(tls.protocol);
+            record.tls_group = tls.group;
+        }
         cell.complete_from_terminal_event(&mut record);
         let ready = ReadyLine {
             record,
@@ -1139,6 +1153,10 @@ pub(crate) fn resource_tags() -> Option<Arc<crate::usage_attr::ResourceTagSnapsh
 
 pub(crate) fn user_agent() -> Option<Arc<crate::client_ip::InboundUserAgent>> {
     CURRENT.try_with(|a| a.user_agent.clone()).ok().flatten()
+}
+
+pub(crate) fn downstream_tls() -> Option<aisix_obs::DownstreamTlsInfo> {
+    CURRENT.try_with(|a| a.downstream_tls).ok().flatten()
 }
 
 pub(crate) fn client_type() -> String {
@@ -1660,7 +1678,16 @@ pub(crate) fn stream_owns_access_log() -> bool {
 /// held until the response body is done with, so it can carry both body
 /// sizes; outside one it is written at once.
 pub(crate) fn emit_access_log(line: aisix_obs::AccessLog<'_>) {
-    park(line, None);
+    park(line, None, None);
+}
+
+/// [`emit_access_log`] for detached tasks (such as `/v1/realtime` after upgrade)
+/// that run outside [`CURRENT`] and carry their own captured [`DownstreamTlsInfo`].
+pub(crate) fn emit_access_log_with_tls(
+    line: aisix_obs::AccessLog<'_>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+) {
+    park(line, None, downstream_tls);
 }
 
 /// [`emit_access_log`] for a line built at the response head of a route
@@ -1668,15 +1695,19 @@ pub(crate) fn emit_access_log(line: aisix_obs::AccessLog<'_>) {
 /// `duration` is measured from `started` to the end of that relay, as it is
 /// on every surface whose line is completed at the request's end.
 pub(crate) fn emit_access_log_spanning_body(line: aisix_obs::AccessLog<'_>, started: Instant) {
-    park(line, Some(started));
+    park(line, Some(started), None);
 }
 
-fn park(line: aisix_obs::AccessLog<'_>, duration_from: Option<Instant>) {
+fn park(
+    line: aisix_obs::AccessLog<'_>,
+    duration_from: Option<Instant>,
+    fallback_tls: Option<aisix_obs::DownstreamTlsInfo>,
+) {
     if CURRENT
         .try_with(|a| a.park_access_log(&line, duration_from))
         .is_err()
     {
-        line.emit();
+        line.emit_with_tls(fallback_tls);
     }
 }
 

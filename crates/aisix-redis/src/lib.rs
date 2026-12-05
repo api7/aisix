@@ -1632,6 +1632,14 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
 /// `None` when the operator configured no custom trust material (the
 /// built-in root set, plus `SSL_CERT_FILE`, then applies).
 fn load_tls(cfg: &RedisConnConfig) -> RedisResult<Option<redis::TlsCertificates>> {
+    if !cfg.tls.post_quantum_key_exchange {
+        tracing::warn!(
+            target: "aisix::redis",
+            "redis.tls.post_quantum_key_exchange=false does not apply to Redis: the client \
+             library (redis-rs) does not expose custom rustls key-exchange group configuration, \
+             so Redis TLS connections keep the default key-exchange groups."
+        );
+    }
     let read = |path: &str, field: &str| -> RedisResult<Vec<u8>> {
         std::fs::read(path).map_err(|e| {
             redis::RedisError::from((
