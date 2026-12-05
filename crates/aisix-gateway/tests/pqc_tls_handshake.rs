@@ -471,6 +471,67 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             "client_builder_with_mtls_override_for must present client cert, got {}",
             events[0].1
         );
+
+        // Under post_quantum_key_exchange = true, it negotiates X25519MLKEM768 and presents client cert.
+        let global_pqc = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: None,
+            verify: true,
+            post_quantum_key_exchange: true,
+        };
+        let pqc_client = client_builder_with_mtls_override_for(
+            &global_pqc,
+            &[pki.ca_pem.as_bytes()],
+            &client_cert_pem,
+            &client_key_pem,
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap()
+        .http1_only()
+        .build()
+        .unwrap();
+        let resp = pqc_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let events = std::mem::take(&mut *recorded.lock().unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, Some(NamedGroup::X25519MLKEM768));
+        assert!(
+            events[0].1 >= 1,
+            "client_builder_with_mtls_override_for (PQC) must present client cert, got {}",
+            events[0].1
+        );
+
+        // Empty or malformed ca_pems entries must fail closed on BOTH PQC=false and PQC=true.
+        for pq in [false, true] {
+            let s = TlsSettings {
+                extra_ca_pem: None,
+                client_identity: None,
+                verify: true,
+                post_quantum_key_exchange: pq,
+            };
+            assert!(
+                client_builder_with_mtls_override_for(
+                    &s,
+                    &[b""],
+                    &client_cert_pem,
+                    &client_key_pem,
+                    vec![b"http/1.1".to_vec()],
+                )
+                .is_err(),
+                "empty ca_pems entry must be rejected when post_quantum_key_exchange={pq}"
+            );
+            assert!(
+                client_builder_with_mtls_override_for(
+                    &s,
+                    &[pki.ca_pem.as_bytes(), b"not a pem"],
+                    &client_cert_pem,
+                    &client_key_pem,
+                    vec![b"http/1.1".to_vec()],
+                )
+                .is_err(),
+                "malformed second ca_pems entry must be rejected when post_quantum_key_exchange={pq}"
+            );
+        }
     }
 
     // 4. Untrusted server under post_quantum_key_exchange = false:

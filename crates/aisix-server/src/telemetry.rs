@@ -1081,7 +1081,6 @@ fn build_client(mtls: &MtlsBundle) -> anyhow::Result<reqwest::Client> {
     let key_pem = std::fs::read(&mtls.client_key_path)
         .with_context(|| format!("read {}", mtls.client_key_path.display()))?;
 
-    // Ensure a newline separates the two PEM blocks (see heartbeat.rs).
     let mut ca_pems: Vec<&[u8]> = vec![ca_pem.as_slice()];
     // Mirror heartbeat::build_client — pick up the operator-supplied
     // extra trust root (managed.cp_ca_cert_file) when set.

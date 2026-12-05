@@ -608,6 +608,12 @@ pub fn client_builder_with_mtls_override(
 
 /// Testable core of [`client_builder_with_mtls_override`] accepting explicit
 /// deployment `settings`.
+///
+/// `alpn_protocols` is applied to the preconfigured `rustls::ClientConfig`
+/// when `settings.post_quantum_key_exchange` is `false`. Callers should also
+/// configure the matching HTTP version (for example `.http1_only()`) on the
+/// returned `reqwest::ClientBuilder` so the default `post_quantum_key_exchange = true`
+/// path advertises the same ALPN.
 pub fn client_builder_with_mtls_override_for(
     settings: &TlsSettings,
     ca_pems: &[&[u8]],
@@ -624,8 +630,16 @@ pub fn client_builder_with_mtls_override_for(
     if !settings.post_quantum_key_exchange {
         let mut combined_ca = Vec::new();
         for pem in ca_pems {
-            if pem.is_empty() {
-                continue;
+            let certs = rustls_pemfile::certs(&mut &**pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("parse CA certificate: {e}"))?;
+            if certs.is_empty() {
+                return Err("parse CA certificate: PEM contains no certificate".into());
+            }
+            let mut probe = rustls::RootCertStore::empty();
+            let (added, ignored) = probe.add_parsable_certificates(certs);
+            if added == 0 || ignored > 0 {
+                return Err("parse CA certificate: PEM contains an unusable certificate".into());
             }
             if !combined_ca.is_empty() && !combined_ca.ends_with(b"\n") {
                 combined_ca.push(b'\n');
