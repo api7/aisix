@@ -605,12 +605,21 @@ pub(crate) async fn realtime(
             // UsageEvent, so the usage sender cannot stop between the two.
             let in_flight = crate::DrainGuard::new(state.livez.clone());
             let resource_tags = state.resource_tags.for_snapshot(&snapshot);
+            let downstream_tls = crate::attribution::downstream_tls();
             ws.protocols(["realtime"]).on_upgrade(move |socket| {
                 use tracing::Instrument as _;
                 async move {
                     crate::usage_attr::with_detached_resource_tags(
                         resource_tags,
-                        run_session(state2, prep, socket, client2, request_id, started),
+                        run_session(
+                            state2,
+                            prep,
+                            socket,
+                            client2,
+                            request_id,
+                            started,
+                            downstream_tls,
+                        ),
                     )
                     .await;
                     drop(in_flight);
@@ -639,6 +648,7 @@ pub(crate) async fn realtime(
                     (if known { provider } else { "" }, model)
                 }),
                 Some(&err),
+                None,
                 None,
                 None,
             );
@@ -1110,6 +1120,7 @@ async fn run_session(
     client: ClientContext,
     request_id: String,
     started: Instant,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let Prepared {
         auth,
@@ -1221,6 +1232,7 @@ async fn run_session(
                 Some(&provider_request_id)
                     .filter(|id| !id.is_empty())
                     .map(String::as_str),
+                downstream_tls,
             );
             // One load shared by the ProviderKey resolution below and the
             // usage event, like the session's own terminal path (#941) —
@@ -1597,6 +1609,7 @@ async fn run_session(
         session_error.as_ref(),
         Some((usage.input_tokens, usage.output_tokens)),
         Some(provider_request_id.as_str()).filter(|id| !id.is_empty()),
+        downstream_tls,
     );
     // A realtime session can run for minutes, so its terminal emits read a
     // FRESH snapshot rather than the one `prepare` resolved against (#941) —
@@ -2072,6 +2085,7 @@ fn emit_access_log(
     // event records. `None` before a session ran.
     tokens: Option<(u64, u64)>,
     provider_request_id: Option<&str>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     // A session that counted nothing carries no token columns, as on every
     // other line.
@@ -2084,34 +2098,37 @@ fn emit_access_log(
         None => (None, None),
     };
     let log_target = crate::attribution::AccessLogTarget::current();
-    crate::attribution::emit_access_log(AccessLog {
-        method: method.as_str(),
-        path,
-        status,
-        latency: elapsed,
-        duration: elapsed,
-        provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
-        model: target.map(|(_, m)| m),
-        upstream_model: log_target.upstream_model(),
-        provider_key_id: log_target.provider_key_id(),
-        api_key_id,
-        prompt_tokens: tokens.map(|(input, _)| input),
-        completion_tokens: tokens.map(|(_, output)| output),
-        // OpenAI's realtime usage reports a cache hit as a subset of
-        // `input_tokens`, so the cache-inclusive total is the plain sum.
-        total_tokens: tokens.map(|(input, output)| input + output),
-        request_id,
-        provider_request_id,
-        served_by_model: None,
-        routing_attempt_count: None,
-        routing_fallback_count: None,
-        error_kind,
-        error: error.as_deref(),
-        mcp: None,
-        cache: None,
-        request_body_bytes: None,
-        response_body_bytes: None,
-    });
+    crate::attribution::emit_access_log_with_tls(
+        AccessLog {
+            method: method.as_str(),
+            path,
+            status,
+            latency: elapsed,
+            duration: elapsed,
+            provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
+            model: target.map(|(_, m)| m),
+            upstream_model: log_target.upstream_model(),
+            provider_key_id: log_target.provider_key_id(),
+            api_key_id,
+            prompt_tokens: tokens.map(|(input, _)| input),
+            completion_tokens: tokens.map(|(_, output)| output),
+            // OpenAI's realtime usage reports a cache hit as a subset of
+            // `input_tokens`, so the cache-inclusive total is the plain sum.
+            total_tokens: tokens.map(|(input, output)| input + output),
+            request_id,
+            provider_request_id,
+            served_by_model: None,
+            routing_attempt_count: None,
+            routing_fallback_count: None,
+            error_kind,
+            error: error.as_deref(),
+            mcp: None,
+            cache: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+        },
+        downstream_tls,
+    );
 }
 
 #[cfg(test)]

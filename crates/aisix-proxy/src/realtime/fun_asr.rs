@@ -53,9 +53,10 @@ pub(crate) async fn inference(
     };
     let drain = crate::DrainGuard::new(state.livez.clone());
     let span = tracing::Span::current();
+    let downstream_tls = crate::attribution::downstream_tls();
     ws.on_upgrade(move |mut ws| {
         async move {
-            serve(&state, auth, client, &mut ws).await;
+            serve(&state, auth, client, &mut ws, downstream_tls).await;
             drop(drain);
         }
         .instrument(span)
@@ -106,6 +107,7 @@ async fn serve(
     mut auth: AuthenticatedKey,
     mut client: ClientContext,
     ws: &mut WebSocket,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let mut handshake_span = Some(tracing::Span::current());
     loop {
@@ -180,12 +182,15 @@ async fn serve(
         let snap = state.snapshot.load();
         client.request_headers = crate::client_ip::capture_request_headers(&client.headers, &snap);
         let cap = crate::usage_attr::content_cap(&snap);
-        let attribution = Arc::new(crate::attribution::RequestAttribution::new(
-            client.user_agent.clone(),
-            crate::client_ip::exported_header_names(&snap, true),
-            cap,
-            client.request_id.clone(),
-        ));
+        let attribution = Arc::new(
+            crate::attribution::RequestAttribution::new(
+                client.user_agent.clone(),
+                crate::client_ip::exported_header_names(&snap, true),
+                cap,
+                client.request_id.clone(),
+            )
+            .with_downstream_tls(downstream_tls),
+        );
         drop(snap);
         let mut task = Task {
             id,
@@ -745,6 +750,7 @@ impl Task {
             error,
             None,
             (!upstream_id.is_empty()).then_some(upstream_id.as_str()),
+            crate::attribution::downstream_tls(),
         );
     }
 }

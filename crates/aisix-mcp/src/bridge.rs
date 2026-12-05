@@ -96,34 +96,58 @@ fn shared_http_client() -> rmcp_reqwest::Client {
             if let Some(n) = cfg.pool_max_idle_per_host {
                 b = b.pool_max_idle_per_host(n);
             }
-            if let Some(pem) = &cfg.tls.extra_ca_pem {
-                // Already validated at boot by `TlsSettings::load`; a
-                // failure here would mean rmcp's reqwest disagrees with
-                // ours about the same bytes, which is worth a loud line
-                // rather than a silently untrusting client.
-                match rmcp_reqwest::Certificate::from_pem_bundle(pem) {
-                    Ok(roots) => {
-                        for root in roots {
-                            b = b.add_root_certificate(root);
-                        }
+            if !cfg.tls.post_quantum_key_exchange {
+                // `tls_backend_preconfigured` bypasses `add_root_certificate`,
+                // `identity`, and `danger_accept_invalid_certs`, so all trust
+                // roots, optional mTLS identity, verification policy, and ALPN
+                // are assembled inside the preconfigured `rustls::ClientConfig`.
+                match aisix_gateway::upstream_tls::build_rustls_client_config_for(
+                    &cfg.tls,
+                    None,
+                    cfg.tls.verify,
+                    false,
+                    true,
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                ) {
+                    Ok(rustls_cfg) => {
+                        b = b.tls_backend_preconfigured(rustls_cfg);
                     }
                     Err(e) => tracing::error!(
-                        error = %aisix_gateway::error_with_causes(&e),
-                        "upstream.tls.ca_file not applied to MCP upstream connections"
+                        error = %e,
+                        "upstream.tls.post_quantum_key_exchange=false not applied to MCP \
+                         upstream connections"
                     ),
                 }
-            }
-            if let Some(configured) = &cfg.tls.client_identity {
-                match rmcp_reqwest::Identity::from_pem(&configured.joined()) {
-                    Ok(identity) => b = b.identity(identity),
-                    Err(e) => tracing::error!(
-                        error = %aisix_gateway::error_with_causes(&e),
-                        "upstream.tls client identity not applied to MCP upstream connections"
-                    ),
+            } else {
+                if let Some(pem) = &cfg.tls.extra_ca_pem {
+                    // Already validated at boot by `TlsSettings::load`; a
+                    // failure here would mean rmcp's reqwest disagrees with
+                    // ours about the same bytes, which is worth a loud line
+                    // rather than a silently untrusting client.
+                    match rmcp_reqwest::Certificate::from_pem_bundle(pem) {
+                        Ok(roots) => {
+                            for root in roots {
+                                b = b.add_root_certificate(root);
+                            }
+                        }
+                        Err(e) => tracing::error!(
+                            error = %aisix_gateway::error_with_causes(&e),
+                            "upstream.tls.ca_file not applied to MCP upstream connections"
+                        ),
+                    }
                 }
-            }
-            if !cfg.tls.verify {
-                b = b.danger_accept_invalid_certs(true);
+                if let Some(configured) = &cfg.tls.client_identity {
+                    match rmcp_reqwest::Identity::from_pem(&configured.joined()) {
+                        Ok(identity) => b = b.identity(identity),
+                        Err(e) => tracing::error!(
+                            error = %aisix_gateway::error_with_causes(&e),
+                            "upstream.tls client identity not applied to MCP upstream connections"
+                        ),
+                    }
+                }
+                if !cfg.tls.verify {
+                    b = b.danger_accept_invalid_certs(true);
+                }
             }
             b.build().unwrap_or_else(|_| rmcp_reqwest::Client::new())
         })
@@ -1836,6 +1860,31 @@ mod tests {
                 .to_string()
                 .contains("client: [ProtocolVersion(\"2026-07-28\")]"),
             "{failure}"
+        );
+    }
+
+    #[test]
+    fn rmcp_reqwest_accepts_preconfigured_classical_rustls_client_config() {
+        let tls = aisix_gateway::TlsSettings {
+            post_quantum_key_exchange: false,
+            ..Default::default()
+        };
+        let rustls_cfg = aisix_gateway::upstream_tls::build_rustls_client_config_for(
+            &tls,
+            None,
+            true,
+            false,
+            true,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .expect("classical rustls ClientConfig builds");
+        let client = rmcp_reqwest::Client::builder()
+            .tls_backend_preconfigured(rustls_cfg)
+            .build();
+        assert!(
+            client.is_ok(),
+            "rmcp-reqwest 0.13 must accept workspace rustls::ClientConfig: {:?}",
+            client.err()
         );
     }
 }

@@ -114,6 +114,7 @@ pub use usage_attr::UNRESOLVED_MODEL_LABEL;
 mod util;
 mod videos;
 
+pub use aisix_obs::DownstreamTlsInfo;
 pub use auth::AuthenticatedKey;
 pub use error::{ErrorEnvelope, ProxyError};
 pub use health::{
@@ -708,6 +709,10 @@ async fn record_request_telemetry(
         request.uri(),
         started,
     );
+    let downstream_tls = request
+        .extensions()
+        .get::<aisix_obs::DownstreamTlsInfo>()
+        .copied();
     let attribution = std::sync::Arc::new(
         attribution::RequestAttribution::new(
             user_agent,
@@ -715,7 +720,8 @@ async fn record_request_telemetry(
             usage_attr::content_cap(&snapshot),
             request_id.clone(),
         )
-        .with_sse(sse),
+        .with_sse(sse)
+        .with_downstream_tls(downstream_tls),
     );
     // The access-log line is held on the cell until the guard below finishes
     // the request, which is when both body sizes are known. Written in the

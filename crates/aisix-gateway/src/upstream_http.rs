@@ -113,16 +113,37 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 /// client identity, which only upstreams may be shown.
 pub fn caller_chosen_peer_client_builder() -> reqwest::ClientBuilder {
     let mut b = base_client_builder();
+    let tls = &config().tls;
+    if !tls.post_quantum_key_exchange {
+        // Never send the upstream mTLS client identity to a caller-chosen peer.
+        match crate::upstream_tls::build_rustls_client_config_for(
+            tls,
+            None,
+            tls.verify,
+            false,
+            false,
+            vec![b"http/1.1".to_vec()],
+        ) {
+            Ok(cfg) => return b.use_preconfigured_tls(cfg),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "failed to build classical rustls ClientConfig for caller-chosen peer; \
+                     falling back to standard reqwest TLS configuration"
+                );
+            }
+        }
+    }
     for root in &crate::upstream_tls::reqwest_material().roots {
         b = b.add_root_certificate(root.clone());
     }
-    if !config().tls.verify {
+    if !tls.verify {
         b = b.danger_accept_invalid_certs(true);
     }
     b
 }
 
-fn base_client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
     let cfg = config();
     let mut b = reqwest::Client::builder()
         .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
@@ -157,6 +178,25 @@ pub(crate) fn apply_tls(
     mut b: reqwest::ClientBuilder,
     tls: &TlsSettings,
 ) -> reqwest::ClientBuilder {
+    if !tls.post_quantum_key_exchange {
+        match crate::upstream_tls::build_rustls_client_config_for(
+            tls,
+            None,
+            tls.verify,
+            false,
+            true,
+            vec![b"http/1.1".to_vec()],
+        ) {
+            Ok(cfg) => return b.use_preconfigured_tls(cfg),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "failed to build classical rustls ClientConfig; falling back to standard \
+                     reqwest TLS configuration"
+                );
+            }
+        }
+    }
     let material = crate::upstream_tls::reqwest_material();
     for root in &material.roots {
         b = b.add_root_certificate(root.clone());

@@ -133,6 +133,7 @@
         "ca_file": null,
         "client_cert_file": null,
         "client_key_file": null,
+        "post_quantum_key_exchange": true,
         "verify": true
       }
     }
@@ -140,7 +141,8 @@
   "optional_blocks": {
     "admin.tls": {
       "cert_file": null,
-      "key_file": null
+      "key_file": null,
+      "post_quantum_key_exchange": true
     },
     "cache.redis": {
       "database": null,
@@ -154,6 +156,7 @@
         "ca_file": null,
         "client_cert_file": null,
         "client_key_file": null,
+        "post_quantum_key_exchange": true,
         "verify": true
       },
       "url": null,
@@ -173,12 +176,14 @@
       "addr": null,
       "tls": {
         "cert_file": null,
-        "key_file": null
+        "key_file": null,
+        "post_quantum_key_exchange": true
       }
     },
     "proxy.tls": {
       "cert_file": null,
-      "key_file": null
+      "key_file": null,
+      "post_quantum_key_exchange": true
     },
     "proxy.url_rewrites[]": {
       "hosts": null,
@@ -198,6 +203,7 @@
         "ca_file": null,
         "client_cert_file": null,
         "client_key_file": null,
+        "post_quantum_key_exchange": true,
         "verify": true
       },
       "url": null,

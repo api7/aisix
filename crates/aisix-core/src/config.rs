@@ -1245,11 +1245,25 @@ impl Default for AdminConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct TlsConfig {
     pub cert_file: String,
     pub key_file: String,
+    /// Enable hybrid post-quantum key exchange (`X25519MLKEM768`) on TLS 1.3
+    /// handshakes accepted by this listener.
+    ///
+    /// On by default: modern clients negotiate `X25519MLKEM768` automatically
+    /// and older clients fall back to classical ECDHE. Set `false` to restrict
+    /// the listener to classical key exchange groups (`X25519`, `secp256r1`,
+    /// `secp384r1`) when a middlebox or legacy client mishandles large hybrid
+    /// key shares.
+    #[serde(default = "default_true")]
+    pub post_quantum_key_exchange: bool,
 }
 
 /// One entry of [`ProxyConfig::listeners`].
@@ -2021,6 +2035,14 @@ pub struct OutboundTlsConfig {
     /// Intended for a test environment where the alternative is not
     /// running at all; prefer `ca_file` everywhere else.
     pub verify: bool,
+    /// Enable hybrid post-quantum key exchange (`X25519MLKEM768`) on outbound
+    /// TLS 1.3 handshakes.
+    ///
+    /// On by default. Set `false` to restrict outbound TLS handshakes to
+    /// classical key exchange groups (`X25519`, `secp256r1`, `secp384r1`) when
+    /// an upstream endpoint, corporate firewall, or TLS middlebox drops or
+    /// stalls on large post-quantum ClientHello messages.
+    pub post_quantum_key_exchange: bool,
 }
 
 impl Default for OutboundTlsConfig {
@@ -2030,6 +2052,7 @@ impl Default for OutboundTlsConfig {
             client_cert_file: None,
             client_key_file: None,
             verify: true,
+            post_quantum_key_exchange: true,
         }
     }
 }
@@ -5578,7 +5601,52 @@ admin:
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
         assert!(cfg.upstream.tls.verify);
+        assert!(cfg.upstream.tls.post_quantum_key_exchange);
         assert!(cfg.upstream.tls.is_default());
+    }
+
+    #[test]
+    fn post_quantum_key_exchange_defaults_true_and_can_be_disabled() {
+        let f = write_yaml(
+            r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+  tls:
+    cert_file: "/c.pem"
+    key_file: "/k.pem"
+    post_quantum_key_exchange: false
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+  tls:
+    cert_file: "/a.pem"
+    key_file: "/ak.pem"
+upstream:
+  tls:
+    post_quantum_key_exchange: false
+cache:
+  backend: redis
+  redis:
+    url: "rediss://127.0.0.1:6379"
+    tls:
+      post_quantum_key_exchange: false
+"#,
+        );
+        let cfg = Config::load_from_path(Some(f.path())).unwrap();
+        assert!(!cfg.proxy.tls.as_ref().unwrap().post_quantum_key_exchange);
+        assert!(cfg.admin.tls.as_ref().unwrap().post_quantum_key_exchange);
+        assert!(!cfg.upstream.tls.post_quantum_key_exchange);
+        assert!(!cfg.upstream.tls.is_default());
+        assert!(
+            !cfg.cache
+                .redis
+                .as_ref()
+                .unwrap()
+                .tls
+                .post_quantum_key_exchange
+        );
     }
 
     /// Half an identity is silently dropped by every TLS stack and then

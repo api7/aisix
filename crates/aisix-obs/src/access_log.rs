@@ -315,6 +315,20 @@ pub struct McpAccessLog<'a> {
     pub tools_returned: Option<u32>,
 }
 
+/// Negotiated TLS parameters of the downstream connection a request arrived on.
+///
+/// Attached per-connection as a request extension on HTTPS listeners and
+/// omitted on plaintext HTTP listeners. All fields are `&'static str` so the
+/// struct is `Copy` and costs zero heap allocations per request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownstreamTlsInfo {
+    /// Canonical TLS protocol version string (e.g. `"TLSv1.3"`, `"TLSv1.2"`).
+    pub protocol: &'static str,
+    /// Canonical negotiated key-exchange group (e.g. `"X25519MLKEM768"`,
+    /// `"X25519"`, `"secp256r1"`, `"secp384r1"`), when available.
+    pub group: Option<&'static str>,
+}
+
 /// What a failure says when nothing more specific reached the record: the
 /// usage event's `error_message` and the access log's `error`, so the two read
 /// the same.
@@ -327,10 +341,21 @@ impl AccessLog<'_> {
     /// `observability.access_log` is off. When on, the line is written
     /// whatever the log level (see `build_filter`).
     pub fn emit(&self) {
-        self.emit_with(None);
+        self.emit_with(None, None, None);
     }
 
-    fn emit_with(&self, semantic: Option<&SemanticAccessLog>) {
+    /// Emit a single `tracing::info!` event with optional downstream TLS
+    /// connection metadata (`tls_protocol` / `tls_group`).
+    pub fn emit_with_tls(&self, tls: Option<DownstreamTlsInfo>) {
+        self.emit_with(None, tls.map(|t| t.protocol), tls.and_then(|t| t.group));
+    }
+
+    fn emit_with(
+        &self,
+        semantic: Option<&SemanticAccessLog>,
+        tls_protocol: Option<&'static str>,
+        tls_group: Option<&'static str>,
+    ) {
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
@@ -371,6 +396,8 @@ impl AccessLog<'_> {
             semantic_score = semantic.and_then(|s| s.score),
             semantic_fallback = semantic.and_then(|s| s.fallback.map(SemanticFallback::as_str)),
             semantic_pinned = semantic.and_then(|s| s.pinned.then_some(true)),
+            tls_protocol = tls_protocol,
+            tls_group = tls_group,
             "proxy request completed",
         );
     }
@@ -415,6 +442,8 @@ impl AccessLog<'_> {
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: self.response_body_bytes,
             semantic: None,
+            tls_protocol: None,
+            tls_group: None,
         }
     }
 }
@@ -451,6 +480,12 @@ pub struct AccessLogRecord {
     /// Completed by the writer from what the request published, never by
     /// the code that built the line — see [`SemanticAccessLog`].
     pub semantic: Option<SemanticAccessLog>,
+    /// Negotiated TLS protocol version on the downstream connection, when
+    /// served over HTTPS (omitted on plaintext HTTP).
+    pub tls_protocol: Option<&'static str>,
+    /// Negotiated TLS key-exchange group on the downstream connection, when
+    /// served over HTTPS (omitted on plaintext HTTP).
+    pub tls_group: Option<&'static str>,
 }
 
 impl AccessLogRecord {
@@ -546,7 +581,7 @@ impl AccessLogRecord {
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: self.response_body_bytes,
         }
-        .emit_with(self.semantic.as_ref());
+        .emit_with(self.semantic.as_ref(), self.tls_protocol, self.tls_group);
     }
 }
 
@@ -1047,5 +1082,80 @@ mod tests {
         assert!(lines[2].contains("semantic_pinned=true"), "{out}");
         assert!(!lines[2].contains("semantic_score"), "{out}");
         assert!(!lines[3].contains("semantic_"), "{out}");
+    }
+
+    #[test]
+    fn emit_writes_tls_protocol_and_group_only_when_present() {
+        let writer = VecWriter::default();
+        let subscriber = fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_env_filter(EnvFilter::new("info"))
+            .finish();
+
+        let line = AccessLog {
+            method: "POST",
+            path: "/v1/chat/completions",
+            status: 200,
+            latency: Duration::from_millis(1),
+            duration: Duration::from_millis(1),
+            provider: Some("openai"),
+            model: Some("gpt-4o"),
+            upstream_model: None,
+            provider_key_id: None,
+            api_key_id: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            request_id: "req-tls",
+            provider_request_id: None,
+            served_by_model: None,
+            routing_attempt_count: None,
+            routing_fallback_count: None,
+            error_kind: None,
+            error: None,
+            mcp: None,
+            cache: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+        };
+        with_default(subscriber, || {
+            let mut pq = line.to_record();
+            pq.tls_protocol = Some("TLSv1.3");
+            pq.tls_group = Some("X25519MLKEM768");
+            pq.emit();
+
+            line.emit_with_tls(Some(DownstreamTlsInfo {
+                protocol: "TLSv1.3",
+                group: Some("X25519"),
+            }));
+
+            line.to_record().emit();
+        });
+        let out = writer.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(
+            lines[0].contains("tls_protocol=\"TLSv1.3\"")
+                || lines[0].contains("tls_protocol=TLSv1.3"),
+            "{out}"
+        );
+        assert!(
+            lines[0].contains("tls_group=\"X25519MLKEM768\"")
+                || lines[0].contains("tls_group=X25519MLKEM768"),
+            "{out}"
+        );
+        assert!(
+            lines[1].contains("tls_protocol=\"TLSv1.3\"")
+                || lines[1].contains("tls_protocol=TLSv1.3"),
+            "{out}"
+        );
+        assert!(
+            lines[1].contains("tls_group=\"X25519\"") || lines[1].contains("tls_group=X25519"),
+            "{out}"
+        );
+        assert!(!lines[2].contains("tls_protocol"), "{out}");
+        assert!(!lines[2].contains("tls_group"), "{out}");
     }
 }

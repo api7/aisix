@@ -2882,12 +2882,75 @@ async fn downstream_tls_acceptor(
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| failed("no private key in key_file".to_string()))?;
 
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = if tls.post_quantum_key_exchange {
+        rustls::ServerConfig::builder_with_provider(
+            aisix_gateway::upstream_tls::default_crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| failed(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?;
+        .map_err(|e| failed(e.to_string()))?
+    } else {
+        rustls::ServerConfig::builder_with_provider(
+            aisix_gateway::upstream_tls::classical_crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| failed(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| failed(e.to_string()))?
+    };
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
+}
+
+/// Canonical TLS protocol version string for access logging (`#1496`).
+fn tls_protocol_label(version: rustls::ProtocolVersion) -> &'static str {
+    match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        rustls::ProtocolVersion::TLSv1_1 => "TLSv1.1",
+        rustls::ProtocolVersion::TLSv1_0 => "TLSv1.0",
+        rustls::ProtocolVersion::SSLv3 => "SSLv3",
+        rustls::ProtocolVersion::SSLv2 => "SSLv2",
+        rustls::ProtocolVersion::DTLSv1_0 => "DTLSv1.0",
+        rustls::ProtocolVersion::DTLSv1_2 => "DTLSv1.2",
+        rustls::ProtocolVersion::DTLSv1_3 => "DTLSv1.3",
+        _ => "unknown",
+    }
+}
+
+/// Canonical IANA/rustls key-exchange group string for access logging (`#1496`).
+fn tls_group_label(group: rustls::NamedGroup) -> Option<&'static str> {
+    match group {
+        rustls::NamedGroup::X25519MLKEM768 => Some("X25519MLKEM768"),
+        rustls::NamedGroup::secp256r1MLKEM768 => Some("secp256r1MLKEM768"),
+        rustls::NamedGroup::MLKEM512 => Some("MLKEM512"),
+        rustls::NamedGroup::MLKEM768 => Some("MLKEM768"),
+        rustls::NamedGroup::MLKEM1024 => Some("MLKEM1024"),
+        rustls::NamedGroup::X25519 => Some("X25519"),
+        rustls::NamedGroup::X448 => Some("X448"),
+        rustls::NamedGroup::secp256r1 => Some("secp256r1"),
+        rustls::NamedGroup::secp384r1 => Some("secp384r1"),
+        rustls::NamedGroup::secp521r1 => Some("secp521r1"),
+        rustls::NamedGroup::FFDHE2048 => Some("FFDHE2048"),
+        rustls::NamedGroup::FFDHE3072 => Some("FFDHE3072"),
+        rustls::NamedGroup::FFDHE4096 => Some("FFDHE4096"),
+        rustls::NamedGroup::FFDHE6144 => Some("FFDHE6144"),
+        rustls::NamedGroup::FFDHE8192 => Some("FFDHE8192"),
+        _ => None,
+    }
+}
+
+/// Extract negotiated TLS protocol version and key-exchange group from an
+/// accepted downstream TLS connection.
+fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::DownstreamTlsInfo> {
+    let protocol = tls_protocol_label(conn.protocol_version()?);
+    let group = conn
+        .negotiated_key_exchange_group()
+        .and_then(|g| tls_group_label(g.name()));
+    Some(aisix_proxy::DownstreamTlsInfo { protocol, group })
 }
 
 /// Accept and serve on `listener` until the drain ends, then wait for
@@ -3062,12 +3125,16 @@ async fn accept_loop(
             match tls {
                 Some(tls) => match tls.accept(stream).await {
                     Ok(stream) => {
-                        let version = match stream.get_ref().1.alpn_protocol() {
+                        let conn = stream.get_ref().1;
+                        let version = match conn.alpn_protocol() {
                             Some(proto) if proto == b"h2" => Downstream::Http2,
                             _ => Downstream::Http1,
                         };
-                        serve_connection(stream, version, service, &http1, &http2, shutdown, label)
-                            .await;
+                        let tls_info = downstream_tls_info(conn);
+                        serve_connection(
+                            stream, version, service, tls_info, &http1, &http2, shutdown, label,
+                        )
+                        .await;
                     }
                     Err(e) => tracing::debug!(label, error = %e, "TLS handshake failed"),
                 },
@@ -3079,8 +3146,10 @@ async fn accept_loop(
                 .await
                 {
                     Ok((version, stream)) => {
-                        serve_connection(stream, version, service, &http1, &http2, shutdown, label)
-                            .await;
+                        serve_connection(
+                            stream, version, service, None, &http1, &http2, shutdown, label,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         tracing::debug!(label, error = %e, "reading the request preface failed")
@@ -3142,10 +3211,12 @@ async fn accept_loop(
 ///   that same instant loses the request. AISIX-Cloud#1394 ruled that
 ///   out: a long connection is the client's to close, and the server's
 ///   job is only to say so.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection<I, S>(
     io: I,
     version: Downstream,
     service: S,
+    tls_info: Option<aisix_proxy::DownstreamTlsInfo>,
     http1: &hyper::server::conn::http1::Builder,
     http2: &hyper::server::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
     mut shutdown: ShutdownWatch,
@@ -3163,6 +3234,13 @@ async fn serve_connection<I, S>(
 {
     let io = hyper_util::rt::TokioIo::new(io);
     let service = hyper_util::service::TowerToHyperService::new(service);
+    let service =
+        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+            if let Some(info) = tls_info {
+                req.extensions_mut().insert(info);
+            }
+            hyper::service::Service::call(&service, req)
+        });
 
     let served = match version {
         Downstream::Http1 => {
@@ -5173,5 +5251,328 @@ managed:
 
         cancel.send(true).expect("cancel");
         let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    }
+
+    /// Real end-to-end inbound TLS 1.3 handshake + access-log verification
+    /// (`api7/aisix#1495` + `#1496`):
+    /// 1. Default `proxy.tls` (`post_quantum_key_exchange = true`) + PQ client
+    ///    -> negotiates `X25519MLKEM768` and emits `tls_protocol=TLSv1.3` +
+    ///    `tls_group=X25519MLKEM768` in the `"proxy request completed"` line.
+    /// 2. Default `proxy.tls` + classical-only client -> negotiates `X25519`
+    ///    and logs `tls_group=X25519`.
+    /// 3. `proxy.tls.post_quantum_key_exchange = false` + PQ-capable client ->
+    ///    negotiates `X25519` and logs `tls_group=X25519`.
+    /// 4. Plaintext HTTP listener -> omits `tls_protocol` and `tls_group`.
+    #[test]
+    fn inbound_tls_pqc_toggle_and_access_log_tls_group() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing_subscriber::fmt::MakeWriter;
+        use tracing_subscriber::{fmt, EnvFilter};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl BufWriter {
+            fn take(&self) -> String {
+                let mut guard = self.0.lock().unwrap();
+                let s = String::from_utf8_lossy(&guard).into_owned();
+                guard.clear();
+                s
+            }
+        }
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Generate a real CA + localhost server cert on disk for `downstream_tls_acceptor`.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let leaf_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_kp).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("server.pem");
+        let key_path = dir.path().join("server.key");
+        std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
+        std::fs::write(&key_path, leaf_kp.serialize_pem()).unwrap();
+
+        let mut ca_roots = rustls::RootCertStore::empty();
+        let certs = rustls_pemfile::certs(&mut ca_cert.pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        ca_roots.add_parsable_certificates(certs);
+
+        let pq_client_cfg = {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(ca_roots.clone())
+            .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+        let classical_client_cfg = {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(
+                aisix_gateway::upstream_tls::classical_crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(ca_roots)
+            .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+
+        let writer = BufWriter::default();
+        let subscriber = fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_env_filter(EnvFilter::new("info"))
+            .finish();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let make_proxy_router = || {
+                    let proxy_cfg = aisix_core::ProxyConfig {
+                        addr: "127.0.0.1:0".into(),
+                        request_body_limit_bytes: 0,
+                        tls: None,
+                        listeners: Vec::new(),
+                        real_ip: Default::default(),
+                        request_id: Default::default(),
+                        thread_per_core: None,
+                        workers: None,
+                        url_rewrites: Vec::new(),
+                        expose_debug_headers: false,
+                    };
+                    let state = aisix_proxy::ProxyState::new(
+                        aisix_core::SnapshotHandle::new(aisix_core::AisixSnapshot::default()),
+                        Arc::new(aisix_gateway::Hub::new()),
+                        &proxy_cfg,
+                    );
+                    aisix_proxy::build_router(state)
+                };
+
+                async fn send_https_request(
+                    addr: std::net::SocketAddr,
+                    client_cfg: Arc<rustls::ClientConfig>,
+                ) -> Option<rustls::NamedGroup> {
+                    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    let mut tls = connector.connect(name, tcp).await.unwrap();
+                    let group = tls
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(|g| g.name());
+                    // Unauthenticated request to /v1/chat/completions triggers an
+                    // auth-denial access log line through the real proxy stack.
+                    tls.write_all(
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                    let mut resp = Vec::new();
+                    let _ = tls.read_to_end(&mut resp).await;
+                    assert!(
+                        String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 401"),
+                        "expected 401 from proxy auth, got: {}",
+                        String::from_utf8_lossy(&resp)
+                    );
+                    group
+                }
+
+                // Wait briefly for the server-side connection task to drop its
+                // response body and flush the access-log line.
+                async fn wait_for_access_log(writer: &BufWriter) -> String {
+                    for _ in 0..50 {
+                        let out = writer.take();
+                        if out.contains("proxy request completed") {
+                            return out;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    panic!("timed out waiting for access log line");
+                }
+
+                // Case 1 & 2: Default proxy.tls (`post_quantum_key_exchange = true`)
+                {
+                    let tls_cfg = aisix_core::TlsConfig {
+                        cert_file: cert_path.to_string_lossy().into_owned(),
+                        key_file: key_path.to_string_lossy().into_owned(),
+                        post_quantum_key_exchange: true,
+                    };
+                    let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        Some(acceptor),
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-tls-pq",
+                        None,
+                        None,
+                    ));
+
+                    // 1a. PQ client -> X25519MLKEM768
+                    let _ = writer.take();
+                    let group = send_https_request(addr, pq_client_cfg.clone()).await;
+                    assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+                    let log = wait_for_access_log(&writer).await;
+                    assert!(
+                        log.contains("tls_protocol=\"TLSv1.3\"")
+                            || log.contains("tls_protocol=TLSv1.3"),
+                        "{log}"
+                    );
+                    assert!(
+                        log.contains("tls_group=\"X25519MLKEM768\"")
+                            || log.contains("tls_group=X25519MLKEM768"),
+                        "{log}"
+                    );
+
+                    // 1b. Classical-only client -> X25519
+                    let group = send_https_request(addr, classical_client_cfg.clone()).await;
+                    assert_eq!(group, Some(rustls::NamedGroup::X25519));
+                    let log = wait_for_access_log(&writer).await;
+                    assert!(
+                        log.contains("tls_protocol=\"TLSv1.3\"")
+                            || log.contains("tls_protocol=TLSv1.3"),
+                        "{log}"
+                    );
+                    assert!(
+                        log.contains("tls_group=\"X25519\"") || log.contains("tls_group=X25519"),
+                        "{log}"
+                    );
+
+                    cancel.send(true).unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                }
+
+                // Case 3: proxy.tls.post_quantum_key_exchange = false + PQ-capable client
+                {
+                    let tls_cfg = aisix_core::TlsConfig {
+                        cert_file: cert_path.to_string_lossy().into_owned(),
+                        key_file: key_path.to_string_lossy().into_owned(),
+                        post_quantum_key_exchange: false,
+                    };
+                    let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        Some(acceptor),
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-tls-classical",
+                        None,
+                        None,
+                    ));
+
+                    let _ = writer.take();
+                    let group = send_https_request(addr, pq_client_cfg.clone()).await;
+                    assert_eq!(
+                        group,
+                        Some(rustls::NamedGroup::X25519),
+                        "server with post_quantum_key_exchange=false must negotiate classical X25519"
+                    );
+                    let log = wait_for_access_log(&writer).await;
+                    assert!(
+                        log.contains("tls_protocol=\"TLSv1.3\"")
+                            || log.contains("tls_protocol=TLSv1.3"),
+                        "{log}"
+                    );
+                    assert!(
+                        log.contains("tls_group=\"X25519\"") || log.contains("tls_group=X25519"),
+                        "{log}"
+                    );
+                    assert!(!log.contains("X25519MLKEM768"), "{log}");
+
+                    cancel.send(true).unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                }
+
+                // Case 4: Plaintext HTTP listener omits tls_protocol and tls_group
+                {
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        None,
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-http",
+                        None,
+                        None,
+                    ));
+
+                    let _ = writer.take();
+                    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    tcp.write_all(
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                    let mut resp = Vec::new();
+                    let _ = tcp.read_to_end(&mut resp).await;
+                    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 401"));
+                    let log = wait_for_access_log(&writer).await;
+                    assert!(!log.contains("tls_protocol"), "{log}");
+                    assert!(!log.contains("tls_group"), "{log}");
+
+                    cancel.send(true).unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                }
+            });
+        });
     }
 }
