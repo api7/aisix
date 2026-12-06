@@ -174,6 +174,15 @@ pub fn extra_ca_pem() -> Option<Arc<Vec<u8>>> {
 pub struct ReqwestTlsMaterial {
     pub roots: Vec<reqwest::Certificate>,
     pub identity: Option<reqwest::Identity>,
+    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = true`,
+    /// ALPN `["http/1.1"]`) cached at boot when `upstream.tls.post_quantum_key_exchange = false`.
+    pub classical_client_config: Option<rustls::ClientConfig>,
+    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = false`,
+    /// ALPN `["http/1.1"]`) for caller-chosen peers.
+    pub classical_caller_chosen_client_config: Option<rustls::ClientConfig>,
+    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = true`,
+    /// ALPN `["h2", "http/1.1"]`) for `aisix-mcp`'s `rmcp-reqwest` client.
+    pub classical_mcp_client_config: Option<rustls::ClientConfig>,
 }
 
 static REQWEST_TLS: OnceLock<ReqwestTlsMaterial> = OnceLock::new();
@@ -196,21 +205,64 @@ pub(crate) fn init_reqwest_material(settings: &TlsSettings) -> Result<(), String
         })?),
         None => None,
     };
-    if !settings.post_quantum_key_exchange || settings.client_identity.is_some() {
-        // Validate BEFORE publishing `REQWEST_TLS` so a broken client
-        // certificate/key pair or classical rustls configuration fails boot
-        // cleanly (rather than panicking later on `/v1/realtime` or mutating
-        // global state on a failed boot).
-        build_rustls_client_config_for(
+    let (
+        classical_client_config,
+        classical_caller_chosen_client_config,
+        classical_mcp_client_config,
+    ) = if !settings.post_quantum_key_exchange {
+        // Build and validate all three classical configs BEFORE publishing
+        // `REQWEST_TLS` so a broken CA bundle or client certificate/key
+        // pair fails boot cleanly rather than panicking or falling back at
+        // request time.
+        let client_cfg = build_rustls_client_config_for(
             settings,
             None,
             settings.verify,
-            settings.post_quantum_key_exchange,
+            false,
             true,
             vec![b"http/1.1".to_vec()],
         )?;
-    }
-    let _ = REQWEST_TLS.set(ReqwestTlsMaterial { roots, identity });
+        let caller_chosen_cfg = build_rustls_client_config_for(
+            settings,
+            None,
+            settings.verify,
+            false,
+            false,
+            vec![b"http/1.1".to_vec()],
+        )?;
+        let mcp_cfg = build_rustls_client_config_for(
+            settings,
+            None,
+            settings.verify,
+            false,
+            true,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )?;
+        (Some(client_cfg), Some(caller_chosen_cfg), Some(mcp_cfg))
+    } else {
+        if settings.client_identity.is_some() {
+            // Validate BEFORE publishing `REQWEST_TLS` so a broken client
+            // certificate/key pair fails boot cleanly (rather than
+            // panicking later on `/v1/realtime` or mutating global state on
+            // a failed boot).
+            build_rustls_client_config_for(
+                settings,
+                None,
+                settings.verify,
+                true,
+                true,
+                vec![b"http/1.1".to_vec()],
+            )?;
+        }
+        (None, None, None)
+    };
+    let _ = REQWEST_TLS.set(ReqwestTlsMaterial {
+        roots,
+        identity,
+        classical_client_config,
+        classical_caller_chosen_client_config,
+        classical_mcp_client_config,
+    });
     Ok(())
 }
 
@@ -416,42 +468,79 @@ fn client_for_provider_key_override(
     }
     match build(conn) {
         Ok(client) => cache.entry(conn.clone()).or_insert(client).clone(),
-        Err(e) if conn.resolve.is_empty() => {
-            tracing::error!(
-                error = %e,
-                "provider_key.tls could not be applied; falling back to the \
-                 deployment's trust settings"
-            );
-            shared.clone()
-        }
         Err(e) => {
-            // With an address override configured, the shared client is
-            // NOT a safe fallback: it resolves the hostname through DNS,
-            // so a key whose trust material failed to load would carry
-            // its credential to whatever public DNS answers instead of to
-            // the private endpoint the operator named — reaching a
-            // different server, and succeeding while doing it.
-            //
-            // Keep the resolution and drop only the part that failed. The
-            // request then reaches the configured address and fails its
-            // certificate check there, which is the same visible outcome
-            // as not having configured any trust material.
-            tracing::error!(
-                error = %e,
-                "provider_key.tls could not be applied; dispatching to \
-                 resolve_addresses on the deployment's trust settings, \
-                 where this endpoint is expected to fail verification"
-            );
-            let resolution_only = UpstreamConnection {
-                tls: None,
+            // Drop only the broken per-key trust material (`ca_cert`), while
+            // preserving `post_quantum_key_exchange` and `resolve_addresses`.
+            // Force `verify: true` so a malformed `ca_cert` never weakens
+            // certificate verification.
+            let fallback_tls = conn
+                .tls
+                .as_ref()
+                .and_then(|t| t.post_quantum_key_exchange)
+                .map(|pq| aisix_core::models::provider_key::ProviderKeyTls {
+                    ca_cert: None,
+                    verify: true,
+                    post_quantum_key_exchange: Some(pq),
+                });
+            let fallback_conn = UpstreamConnection {
+                tls: fallback_tls,
                 resolve: conn.resolve.clone(),
             };
-            // `resolve_to_addrs` cannot fail, so the only way this second
-            // build fails is a TLS backend that would not initialise —
-            // which `shared` could not have been built over either.
-            build(&resolution_only)
-                .map(|client| cache.entry(resolution_only).or_insert(client).clone())
-                .unwrap_or_else(|_| shared.clone())
+            if fallback_conn.is_noop() {
+                tracing::error!(
+                    error = %e,
+                    "provider_key.tls could not be applied; falling back to the \
+                     deployment's trust settings"
+                );
+                return shared.clone();
+            }
+            // With `resolve_addresses` or `post_quantum_key_exchange`
+            // configured, the shared client is NOT a safe fallback: it would
+            // resolve through public DNS or drop the key's PQC policy.
+            //
+            // Keep the resolution and key-exchange preference, drop only the
+            // broken CA material, and enforce verification. The request then
+            // reaches the configured address with the configured key-exchange
+            // policy and fails certificate verification if the server's CA is
+            // not in the deployment trust store.
+            tracing::error!(
+                error = %e,
+                has_resolve = !fallback_conn.resolve.is_empty(),
+                post_quantum_key_exchange = ?fallback_conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
+                "provider_key.tls trust material could not be applied; falling back \
+                 to the deployment's trust settings while preserving \
+                 post_quantum_key_exchange and resolve_addresses"
+            );
+            if let Some(existing) = cache.get(&fallback_conn) {
+                return existing.clone();
+            }
+            match build(&fallback_conn) {
+                Ok(client) => cache.entry(fallback_conn).or_insert(client).clone(),
+                Err(fallback_err) => {
+                    if fallback_conn
+                        .tls
+                        .as_ref()
+                        .and_then(|t| t.post_quantum_key_exchange)
+                        == Some(false)
+                    {
+                        tracing::error!(
+                            error = %fallback_err,
+                            "classical fallback client for provider_key.tls could not be built; \
+                             refusing to fall back to a PQC-enabled shared client"
+                        );
+                        panic!(
+                            "validated deployment settings failed to build classical fallback \
+                             provider-key client: {fallback_err}"
+                        );
+                    }
+                    tracing::error!(
+                        error = %fallback_err,
+                        "provider_key fallback client could not be built; falling back to \
+                         the shared client"
+                    );
+                    shared.clone()
+                }
+            }
         }
     }
 }
@@ -609,6 +698,10 @@ pub fn client_builder_with_mtls_override(
 /// Testable core of [`client_builder_with_mtls_override`] accepting explicit
 /// deployment `settings`.
 ///
+/// Server certificate verification is ALWAYS enforced regardless of
+/// `settings.verify`: managed-mode DP->CP clients must never skip verifying
+/// `dp-manager`'s server certificate.
+///
 /// `alpn_protocols` is applied to the preconfigured `rustls::ClientConfig`
 /// when `settings.post_quantum_key_exchange` is `false`. Callers should also
 /// configure the matching HTTP version (for example `.http1_only()`) on the
@@ -649,14 +742,15 @@ pub fn client_builder_with_mtls_override_for(
         let override_settings = TlsSettings {
             extra_ca_pem: settings.extra_ca_pem.clone(),
             client_identity: Some(Arc::new(client_id)),
-            verify: settings.verify,
+            // Managed DP->CP clients always verify the server certificate.
+            verify: true,
             post_quantum_key_exchange: false,
         };
         let extra_ca = (!combined_ca.is_empty()).then_some(combined_ca.as_slice());
         let rustls_cfg = build_rustls_client_config_for(
             &override_settings,
             extra_ca,
-            settings.verify,
+            true,
             false,
             true,
             alpn_protocols,
@@ -693,9 +787,7 @@ pub fn client_builder_with_mtls_override_for(
         )
     })?;
     b = b.identity(identity);
-    if !settings.verify {
-        b = b.danger_accept_invalid_certs(true);
-    }
+    // Managed DP->CP clients never honor `settings.verify == false`.
     Ok(b.use_rustls_tls())
 }
 
@@ -767,6 +859,38 @@ pub fn build_rustls_client_config_for(
         None => None,
     };
 
+    // When classical-only TLS is selected, validate global `upstream.tls.ca_file`
+    // upfront (even when `effective_verify` is false) so a file with zero usable
+    // trust anchors fails closed at boot rather than silently trusting only
+    // built-in roots.
+    let extra_ca_certs = if !effective_post_quantum_key_exchange {
+        match &tls.extra_ca_pem {
+            Some(pem) => {
+                let certs = rustls_pemfile::certs(&mut pem.as_slice())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("upstream.tls.ca_file: {e}"))?;
+                if certs.is_empty() {
+                    return Err("upstream.tls.ca_file contains no usable certificate".into());
+                }
+                let mut probe = rustls::RootCertStore::empty();
+                let (added, ignored) = probe.add_parsable_certificates(certs.clone());
+                if added == 0 {
+                    return Err("upstream.tls.ca_file contains no usable certificate".into());
+                }
+                if ignored > 0 {
+                    tracing::warn!(
+                        ignored,
+                        "upstream.tls.ca_file: some certificates were not usable as trust anchors"
+                    );
+                }
+                Some(certs)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let provider = if effective_post_quantum_key_exchange {
         default_crypto_provider()
     } else {
@@ -777,7 +901,16 @@ pub fn build_rustls_client_config_for(
         .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?;
 
     let wants_client_auth = if effective_verify {
-        let mut roots = root_store(tls);
+        let mut roots = if let Some(certs) = extra_ca_certs {
+            let mut roots = system_root_store().clone();
+            let (added, _ignored) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err("upstream.tls.ca_file contains no usable certificate".into());
+            }
+            roots
+        } else {
+            root_store(tls)
+        };
         if let Some(certs) = pk_certs {
             let (added, _ignored) = roots.add_parsable_certificates(certs);
             if added == 0 {
@@ -1765,5 +1898,98 @@ mod tests {
         );
         assert!(!names.contains(&rustls::NamedGroup::MLKEM768), "{names:?}");
         assert!(!names.contains(&rustls::NamedGroup::MLKEM1024), "{names:?}");
+    }
+
+    #[test]
+    fn malformed_ca_cert_with_pqc_false_preserves_pqc_and_forces_verify() {
+        // Without resolve_addresses: broken ca_cert must NOT discard
+        // post_quantum_key_exchange=false and MUST force verify=true.
+        let broken_no_resolve = UpstreamConnection {
+            tls: Some(ProviderKeyTls {
+                ca_cert: Some("not a cert".into()),
+                verify: false,
+                post_quantum_key_exchange: Some(false),
+            }),
+            resolve: Vec::new(),
+        };
+        let expected_fallback_no_resolve = UpstreamConnection {
+            tls: Some(ProviderKeyTls {
+                ca_cert: None,
+                verify: true,
+                post_quantum_key_exchange: Some(false),
+            }),
+            resolve: Vec::new(),
+        };
+        let _ = client_for_provider_key(&shared_client(), Some(&broken_no_resolve));
+        assert!(
+            !cached(&broken_no_resolve),
+            "unbuildable provider_key.tls must not be cached"
+        );
+        assert!(
+            cached(&expected_fallback_no_resolve),
+            "fallback must cache sanitized post_quantum_key_exchange=false with verify=true"
+        );
+
+        // With resolve_addresses: broken ca_cert preserves BOTH resolve_addresses
+        // and post_quantum_key_exchange=false while forcing verify=true.
+        let addresses = resolve_conn("vendor-pqc-fallback.invalid", &["192.0.2.42"]);
+        let broken_with_resolve = UpstreamConnection {
+            tls: Some(ProviderKeyTls {
+                ca_cert: Some("not a cert".into()),
+                verify: false,
+                post_quantum_key_exchange: Some(false),
+            }),
+            resolve: addresses.resolve.clone(),
+        };
+        let expected_fallback_with_resolve = UpstreamConnection {
+            tls: Some(ProviderKeyTls {
+                ca_cert: None,
+                verify: true,
+                post_quantum_key_exchange: Some(false),
+            }),
+            resolve: addresses.resolve,
+        };
+        let _ = client_for_provider_key(&shared_client(), Some(&broken_with_resolve));
+        assert!(
+            !cached(&broken_with_resolve),
+            "unbuildable provider_key.tls with resolve_addresses must not be cached"
+        );
+        assert!(
+            cached(&expected_fallback_with_resolve),
+            "fallback must preserve both resolve_addresses and post_quantum_key_exchange=false with verify=true"
+        );
+    }
+
+    #[test]
+    fn unusable_global_ca_file_rejected_when_pqc_disabled() {
+        let bogus_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec();
+        for verify in [true, false] {
+            let settings = TlsSettings {
+                extra_ca_pem: Some(Arc::new(bogus_pem.clone())),
+                client_identity: None,
+                verify,
+                post_quantum_key_exchange: false,
+            };
+            let err = build_rustls_client_config_for(
+                &settings,
+                None,
+                verify,
+                false,
+                true,
+                vec![b"http/1.1".to_vec()],
+            )
+            .expect_err("unusable global ca_file must be rejected when PQC is disabled");
+            assert!(
+                err.contains("upstream.tls.ca_file contains no usable certificate"),
+                "{err}"
+            );
+
+            let boot_err = init_reqwest_material(&settings)
+                .expect_err("init_reqwest_material must reject unusable ca_file before boot");
+            assert!(
+                boot_err.contains("upstream.tls.ca_file contains no usable certificate"),
+                "{boot_err}"
+            );
+        }
     }
 }

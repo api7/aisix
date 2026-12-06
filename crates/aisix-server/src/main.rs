@@ -5429,6 +5429,16 @@ managed:
                     panic!("timed out waiting for access log line; saw: {acc}");
                 }
 
+                fn assert_log_field(log: &str, key: &str, val: &str) {
+                    let bare = format!("{key}={val}");
+                    let quoted = format!("{key}=\"{val}\"");
+                    assert!(
+                        log.split_whitespace()
+                            .any(|token| token == bare || token == quoted),
+                        "expected exact field {key}={val} in log: {log}"
+                    );
+                }
+
                 // Case 1 & 2: Default proxy.tls (`post_quantum_key_exchange = true`)
                 {
                     let tls_cfg = aisix_core::TlsConfig {
@@ -5460,33 +5470,22 @@ managed:
                     let group = send_https_request(addr, pq_client_cfg.clone()).await;
                     assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
                     let log = wait_for_access_log(&writer).await;
-                    assert!(
-                        log.contains("tls_protocol=\"TLSv1.3\"")
-                            || log.contains("tls_protocol=TLSv1.3"),
-                        "{log}"
-                    );
-                    assert!(
-                        log.contains("tls_group=\"X25519MLKEM768\"")
-                            || log.contains("tls_group=X25519MLKEM768"),
-                        "{log}"
-                    );
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519MLKEM768");
 
                     // 1b. Classical-only client -> X25519
                     let group = send_https_request(addr, classical_client_cfg.clone()).await;
                     assert_eq!(group, Some(rustls::NamedGroup::X25519));
                     let log = wait_for_access_log(&writer).await;
-                    assert!(
-                        log.contains("tls_protocol=\"TLSv1.3\"")
-                            || log.contains("tls_protocol=TLSv1.3"),
-                        "{log}"
-                    );
-                    assert!(
-                        log.contains("tls_group=\"X25519\"") || log.contains("tls_group=X25519"),
-                        "{log}"
-                    );
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519");
 
                     cancel.send(true).unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
                 }
 
                 // Case 3: proxy.tls.post_quantum_key_exchange = false + PQ-capable client
@@ -5523,19 +5522,16 @@ managed:
                         "server with post_quantum_key_exchange=false must negotiate classical X25519"
                     );
                     let log = wait_for_access_log(&writer).await;
-                    assert!(
-                        log.contains("tls_protocol=\"TLSv1.3\"")
-                            || log.contains("tls_protocol=TLSv1.3"),
-                        "{log}"
-                    );
-                    assert!(
-                        log.contains("tls_group=\"X25519\"") || log.contains("tls_group=X25519"),
-                        "{log}"
-                    );
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519");
                     assert!(!log.contains("X25519MLKEM768"), "{log}");
 
                     cancel.send(true).unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
                 }
 
                 // Case 4: Plaintext HTTP listener omits tls_protocol and tls_group
@@ -5573,7 +5569,11 @@ managed:
                     assert!(!log.contains("tls_group"), "{log}");
 
                     cancel.send(true).unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
                 }
             });
         });

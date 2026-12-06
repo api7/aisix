@@ -102,7 +102,21 @@ async fn spawn_tls_recording_server(pki: &TestPki) -> (SocketAddr, Arc<Mutex<Vec
 }
 
 fn ensure_aws_lc_default_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Ensure ambient proxy variables never intercept loopback test handshakes.
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            std::env::remove_var(key);
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
 }
 
 fn write_temp_ca(ca_pem: &str) -> (tempfile::TempDir, String) {
@@ -403,6 +417,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
         )
         .unwrap();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .use_preconfigured_tls(cfg)
             .build()
             .unwrap();
@@ -431,6 +446,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
         )
         .unwrap();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .use_preconfigured_tls(cfg)
             .build()
             .unwrap();
@@ -458,6 +474,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             vec![b"http/1.1".to_vec()],
         )
         .unwrap()
+        .no_proxy()
         .http1_only()
         .build()
         .unwrap();
@@ -487,6 +504,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             vec![b"http/1.1".to_vec()],
         )
         .unwrap()
+        .no_proxy()
         .http1_only()
         .build()
         .unwrap();
@@ -532,6 +550,35 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
                 "malformed second ca_pems entry must be rejected when post_quantum_key_exchange={pq}"
             );
         }
+
+        // Regression test: managed DP->CP clients (heartbeat / telemetry) MUST
+        // always verify the server certificate even when `settings.verify = false`,
+        // under BOTH `post_quantum_key_exchange = false` and `true`.
+        for pq in [false, true] {
+            let verify_false_settings = TlsSettings {
+                extra_ca_pem: None,
+                client_identity: None,
+                verify: false,
+                post_quantum_key_exchange: pq,
+            };
+            let client = client_builder_with_mtls_override_for(
+                &verify_false_settings,
+                &[],
+                &client_cert_pem,
+                &client_key_pem,
+                vec![b"http/1.1".to_vec()],
+            )
+            .unwrap()
+            .no_proxy()
+            .http1_only()
+            .build()
+            .unwrap();
+            assert!(
+                client.get(&url).send().await.is_err(),
+                "client_builder_with_mtls_override_for must always verify server cert even when settings.verify=false (pq={pq})"
+            );
+            let _ = std::mem::take(&mut *recorded.lock().unwrap());
+        }
     }
 
     // 4. Untrusted server under post_quantum_key_exchange = false:
@@ -553,6 +600,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
         )
         .unwrap();
         let reject_client = reqwest::Client::builder()
+            .no_proxy()
             .use_preconfigured_tls(reject_cfg)
             .build()
             .unwrap();
@@ -578,6 +626,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
         )
         .unwrap();
         let accept_client = reqwest::Client::builder()
+            .no_proxy()
             .use_preconfigured_tls(accept_cfg)
             .build()
             .unwrap();

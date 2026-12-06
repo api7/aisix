@@ -1133,28 +1133,22 @@ mod tests {
 
             line.to_record().emit();
         });
+        fn assert_log_field(log: &str, key: &str, val: &str) {
+            let bare = format!("{key}={val}");
+            let quoted = format!("{key}=\"{val}\"");
+            assert!(
+                log.split_whitespace()
+                    .any(|token| token == bare || token == quoted),
+                "expected exact field {key}={val} in log: {log}"
+            );
+        }
         let out = writer.contents();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
-        assert!(
-            lines[0].contains("tls_protocol=\"TLSv1.3\"")
-                || lines[0].contains("tls_protocol=TLSv1.3"),
-            "{out}"
-        );
-        assert!(
-            lines[0].contains("tls_group=\"X25519MLKEM768\"")
-                || lines[0].contains("tls_group=X25519MLKEM768"),
-            "{out}"
-        );
-        assert!(
-            lines[1].contains("tls_protocol=\"TLSv1.3\"")
-                || lines[1].contains("tls_protocol=TLSv1.3"),
-            "{out}"
-        );
-        assert!(
-            lines[1].contains("tls_group=\"X25519\"") || lines[1].contains("tls_group=X25519"),
-            "{out}"
-        );
+        assert_log_field(lines[0], "tls_protocol", "TLSv1.3");
+        assert_log_field(lines[0], "tls_group", "X25519MLKEM768");
+        assert_log_field(lines[1], "tls_protocol", "TLSv1.3");
+        assert_log_field(lines[1], "tls_group", "X25519");
         assert!(!lines[2].contains("tls_protocol"), "{out}");
         assert!(!lines[2].contains("tls_group"), "{out}");
     }

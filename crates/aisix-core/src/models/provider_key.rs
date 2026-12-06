@@ -325,6 +325,10 @@ pub struct ProviderKeyTls {
     /// TLS overrides; DashScope Fun-ASR (`/api-ws/v1/inference`) rejects a
     /// task before connecting upstream if its provider key sets any explicit
     /// per-key TLS override (including `post_quantum_key_exchange`).
+    ///
+    /// Bedrock requests sent through the AWS SDK ignore this setting and always
+    /// use the SDK's default key-exchange groups. Other Bedrock requests honor
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
 }

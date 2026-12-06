@@ -112,35 +112,61 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 /// (`upstream.tls.ca_file` and `verify`), but never the upstream mTLS
 /// client identity, which only upstreams may be shown.
 pub fn caller_chosen_peer_client_builder() -> reqwest::ClientBuilder {
+    caller_chosen_peer_client_builder_for(&config().tls)
+        .expect("validated upstream.tls builds classical caller-chosen TLS client")
+}
+
+/// Fallible core of [`caller_chosen_peer_client_builder`] accepting explicit
+/// `TlsSettings`. Never falls back to PQC-enabled default TLS when
+/// `tls.post_quantum_key_exchange` is `false`.
+pub fn caller_chosen_peer_client_builder_for(
+    tls: &TlsSettings,
+) -> Result<reqwest::ClientBuilder, String> {
     let mut b = base_client_builder();
-    let tls = &config().tls;
     if !tls.post_quantum_key_exchange {
         // Never send the upstream mTLS client identity to a caller-chosen peer.
-        match crate::upstream_tls::build_rustls_client_config_for(
-            tls,
-            None,
-            tls.verify,
-            false,
-            false,
-            vec![b"http/1.1".to_vec()],
-        ) {
-            Ok(cfg) => return b.use_preconfigured_tls(cfg),
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "failed to build classical rustls ClientConfig for caller-chosen peer; \
-                     falling back to standard reqwest TLS configuration"
-                );
+        let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
+            if let Some(cfg) =
+                &crate::upstream_tls::reqwest_material().classical_caller_chosen_client_config
+            {
+                cfg.clone()
+            } else {
+                crate::upstream_tls::build_rustls_client_config_for(
+                    tls,
+                    None,
+                    tls.verify,
+                    false,
+                    false,
+                    vec![b"http/1.1".to_vec()],
+                )?
             }
-        }
+        } else {
+            crate::upstream_tls::build_rustls_client_config_for(
+                tls,
+                None,
+                tls.verify,
+                false,
+                false,
+                vec![b"http/1.1".to_vec()],
+            )?
+        };
+        return Ok(b.use_preconfigured_tls(rustls_cfg));
     }
-    for root in &crate::upstream_tls::reqwest_material().roots {
-        b = b.add_root_certificate(root.clone());
+    if std::ptr::eq(tls, &config().tls) {
+        for root in &crate::upstream_tls::reqwest_material().roots {
+            b = b.add_root_certificate(root.clone());
+        }
+    } else if let Some(pem) = &tls.extra_ca_pem {
+        let roots = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+        for root in roots {
+            b = b.add_root_certificate(root);
+        }
     }
     if !tls.verify {
         b = b.danger_accept_invalid_certs(true);
     }
-    b
+    Ok(b)
 }
 
 pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
@@ -174,40 +200,72 @@ pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
 /// Layer the outbound trust decision onto a builder. Split out so the
 /// per-ProviderKey clients get byte-for-byte the same treatment as the
 /// shared one.
-pub(crate) fn apply_tls(
+pub(crate) fn apply_tls(b: reqwest::ClientBuilder, tls: &TlsSettings) -> reqwest::ClientBuilder {
+    apply_tls_checked(b, tls).expect("validated upstream.tls builds classical TLS client")
+}
+
+/// Fallible core of [`apply_tls`]. Never falls back to PQC-enabled default TLS
+/// when `tls.post_quantum_key_exchange` is `false`.
+pub fn apply_tls_checked(
     mut b: reqwest::ClientBuilder,
     tls: &TlsSettings,
-) -> reqwest::ClientBuilder {
+) -> Result<reqwest::ClientBuilder, String> {
     if !tls.post_quantum_key_exchange {
-        match crate::upstream_tls::build_rustls_client_config_for(
-            tls,
-            None,
-            tls.verify,
-            false,
-            true,
-            vec![b"http/1.1".to_vec()],
-        ) {
-            Ok(cfg) => return b.use_preconfigured_tls(cfg),
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "failed to build classical rustls ClientConfig; falling back to standard \
-                     reqwest TLS configuration"
-                );
+        let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
+            if let Some(cfg) = &crate::upstream_tls::reqwest_material().classical_client_config {
+                cfg.clone()
+            } else {
+                crate::upstream_tls::build_rustls_client_config_for(
+                    tls,
+                    None,
+                    tls.verify,
+                    false,
+                    true,
+                    vec![b"http/1.1".to_vec()],
+                )?
+            }
+        } else {
+            crate::upstream_tls::build_rustls_client_config_for(
+                tls,
+                None,
+                tls.verify,
+                false,
+                true,
+                vec![b"http/1.1".to_vec()],
+            )?
+        };
+        return Ok(b.use_preconfigured_tls(rustls_cfg));
+    }
+    if std::ptr::eq(tls, &config().tls) {
+        let material = crate::upstream_tls::reqwest_material();
+        for root in &material.roots {
+            b = b.add_root_certificate(root.clone());
+        }
+        if let Some(identity) = &material.identity {
+            b = b.identity(identity.clone());
+        }
+    } else {
+        if let Some(pem) = &tls.extra_ca_pem {
+            let roots = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+            for root in roots {
+                b = b.add_root_certificate(root);
             }
         }
-    }
-    let material = crate::upstream_tls::reqwest_material();
-    for root in &material.roots {
-        b = b.add_root_certificate(root.clone());
-    }
-    if let Some(identity) = &material.identity {
-        b = b.identity(identity.clone());
+        if let Some(id) = &tls.client_identity {
+            let identity = reqwest::Identity::from_pem(&id.joined()).map_err(|e| {
+                format!(
+                    "upstream.tls.client_cert_file/client_key_file: {}",
+                    error_with_causes(&e)
+                )
+            })?;
+            b = b.identity(identity);
+        }
     }
     if !tls.verify {
         b = b.danger_accept_invalid_certs(true);
     }
-    b
+    Ok(b)
 }
 
 /// Render a `reqwest::Error` as a single diagnostic line: the top-level
@@ -1297,5 +1355,40 @@ mod tests {
             .expect_err("the body is not JSON");
         let (_, logged) = capture_logs(async { log_body_read_causes(&parse_err) }).await;
         assert!(logged.is_empty(), "{logged}");
+    }
+
+    #[test]
+    fn classical_apply_tls_and_caller_chosen_fail_closed_on_malformed_material() {
+        use std::sync::Arc;
+
+        let bad_ca = TlsSettings {
+            extra_ca_pem: Some(Arc::new(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
+            )),
+            client_identity: None,
+            verify: true,
+            post_quantum_key_exchange: false,
+        };
+        let err = apply_tls_checked(base_client_builder(), &bad_ca)
+            .expect_err("malformed ca_file with PQC disabled must fail closed");
+        assert!(err.contains("upstream.tls.ca_file"), "{err}");
+
+        let err = caller_chosen_peer_client_builder_for(&bad_ca).expect_err(
+            "caller-chosen builder with malformed ca_file and PQC disabled must fail closed",
+        );
+        assert!(err.contains("upstream.tls.ca_file"), "{err}");
+
+        let bad_identity = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: Some(Arc::new(crate::upstream_tls::ClientIdentityPem {
+                key: b"not a key".to_vec(),
+                cert: b"not a cert".to_vec(),
+            })),
+            verify: true,
+            post_quantum_key_exchange: false,
+        };
+        let err = apply_tls_checked(base_client_builder(), &bad_identity)
+            .expect_err("malformed client_identity with PQC disabled must fail closed");
+        assert!(err.contains("upstream.tls.client_cert_file"), "{err}");
     }
 }

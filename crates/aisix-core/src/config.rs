@@ -2038,10 +2038,16 @@ pub struct OutboundTlsConfig {
     /// Enable hybrid post-quantum key exchange (`X25519MLKEM768`) on outbound
     /// TLS 1.3 handshakes.
     ///
-    /// On by default. Set `false` to restrict outbound TLS handshakes to
-    /// classical key exchange groups (`X25519`, `secp256r1`, `secp384r1`) when
-    /// an upstream endpoint, corporate firewall, or TLS middlebox drops or
-    /// stalls on large post-quantum ClientHello messages.
+    /// On by default. Set `false` to restrict outbound TLS handshakes on
+    /// supported HTTP, WebSocket, and MCP upstreams to classical key exchange
+    /// groups (`X25519`, `secp256r1`, `secp384r1`) when an upstream endpoint,
+    /// corporate firewall, or TLS middlebox drops or stalls on large
+    /// post-quantum ClientHello messages.
+    ///
+    /// Exceptions: `cache.redis.tls`, `ratelimit.redis.tls`, and AWS SDK paths
+    /// (Bedrock and S3) do not support restricting TLS key-exchange groups;
+    /// setting `false` logs a warning and keeps the default key-exchange
+    /// groups.
     pub post_quantum_key_exchange: bool,
 }
 
