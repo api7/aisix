@@ -2044,10 +2044,10 @@ pub struct OutboundTlsConfig {
     /// corporate firewall, or TLS middlebox drops or stalls on large
     /// post-quantum ClientHello messages.
     ///
-    /// Exceptions: `cache.redis.tls`, `ratelimit.redis.tls`, and AWS SDK paths
-    /// (Bedrock and S3) do not support restricting TLS key-exchange groups;
-    /// setting `false` logs a warning and keeps the default key-exchange
-    /// groups.
+    /// Exceptions: `cache.redis.tls`, `ratelimit.redis.tls`, AWS SDK paths
+    /// (Bedrock), and object-store exports (S3, GCS, Azure) do not support
+    /// restricting TLS key-exchange groups; setting `false` logs a warning and
+    /// keeps the default key-exchange groups.
     pub post_quantum_key_exchange: bool,
 }
 

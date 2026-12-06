@@ -315,7 +315,7 @@ pub struct ProviderKeyTls {
     /// Whether to offer hybrid post-quantum key exchange (`X25519MLKEM768`) on
     /// TLS 1.3 handshakes to this endpoint.
     ///
-    /// When omitted (`None`), inherits the gateway's deployment-wide
+    /// When omitted or `null`, inherits the gateway's deployment-wide
     /// `upstream.tls.post_quantum_key_exchange` setting. Set `false` to force
     /// classical-only key exchange for an endpoint behind a middlebox that
     /// drops large PQ ClientHellos; set `true` to force hybrid PQC enabled even

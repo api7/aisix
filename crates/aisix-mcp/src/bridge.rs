@@ -1955,6 +1955,7 @@ mod tests {
         )
         .expect("classical rustls ClientConfig builds");
         let client = rmcp_reqwest::Client::builder()
+            .no_proxy()
             .tls_backend_preconfigured(rustls_cfg)
             .build()
             .expect("rmcp-reqwest 0.13 accepts workspace rustls::ClientConfig");
@@ -1965,7 +1966,9 @@ mod tests {
             .await
             .expect("classical rmcp-reqwest handshake succeeds");
         assert_eq!(resp.status(), 200);
-        let _ = server_task.await;
+        server_task
+            .await
+            .expect("TLS test server task must not panic");
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![rustls::NamedGroup::X25519],

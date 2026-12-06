@@ -92,16 +92,22 @@ impl TlsSettings {
             Some(path) => {
                 let pem = std::fs::read(path)
                     .map_err(|e| format!("{block}.ca_file: read {path}: {e}"))?;
-                let count = rustls_pemfile::certs(&mut pem.as_slice())
+                let certs = rustls_pemfile::certs(&mut pem.as_slice())
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("{block}.ca_file: parse {path}: {e}"))?
-                    .len();
+                    .map_err(|e| format!("{block}.ca_file: parse {path}: {e}"))?;
                 // An empty-but-readable file is the shape a bad
                 // ConfigMap key or a failed `kubectl cp` leaves behind,
                 // and it would otherwise look like a configured CA.
-                if count == 0 {
+                if certs.is_empty() {
                     return Err(format!(
                         "{block}.ca_file: {path} contains no CERTIFICATE block"
+                    ));
+                }
+                let mut probe = rustls::RootCertStore::empty();
+                let (added, _ignored) = probe.add_parsable_certificates(certs);
+                if added == 0 {
+                    return Err(format!(
+                        "{block}.ca_file: {path} contains no usable certificate"
                     ));
                 }
                 Some(Arc::new(pem))
@@ -192,8 +198,15 @@ static REQWEST_TLS: OnceLock<ReqwestTlsMaterial> = OnceLock::new();
 /// what turns a malformed bundle into a failed boot.
 pub(crate) fn init_reqwest_material(settings: &TlsSettings) -> Result<(), String> {
     let roots = match &settings.extra_ca_pem {
-        Some(pem) => reqwest::Certificate::from_pem_bundle(pem)
-            .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?,
+        Some(pem) => {
+            // Verify at least one X.509 certificate is usable as a rustls trust
+            // anchor regardless of `post_quantum_key_exchange`, so a corrupt DER
+            // payload inside a PEM frame fails boot cleanly rather than panicking
+            // later when a per-ProviderKey classical client builds.
+            parse_usable_ca_certs(pem, "upstream.tls.ca_file", false)?;
+            reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?
+        }
         None => Vec::new(),
     };
     let identity = match &settings.client_identity {
@@ -598,6 +611,13 @@ fn build_provider_key_client_with_settings(
         .and_then(|t| t.post_quantum_key_exchange)
         .unwrap_or(settings.post_quantum_key_exchange);
 
+    // Validate per-ProviderKey CA PEM upfront for BOTH PQC-enabled and
+    // classical paths (even when `effective_verify` is false) so corrupt DER
+    // inside a PEM frame fails closed symmetrically.
+    if let Some(pem) = pk_ca_pem {
+        parse_usable_ca_certs(pem.as_bytes(), "provider_key.tls.ca_cert", false)?;
+    }
+
     if effective_pq {
         // Layer the key's override ON TOP of the deployment settings rather
         // than replacing them: a deployment CA and a per-key CA are both
@@ -720,25 +740,29 @@ pub fn client_builder_with_mtls_override_for(
         cert: client_cert_pem.to_vec(),
     };
 
-    if !settings.post_quantum_key_exchange {
-        let mut combined_ca = Vec::new();
-        for pem in ca_pems {
-            let certs = rustls_pemfile::certs(&mut &**pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("parse CA certificate: {e}"))?;
-            if certs.is_empty() {
-                return Err("parse CA certificate: PEM contains no certificate".into());
-            }
-            let mut probe = rustls::RootCertStore::empty();
-            let (added, ignored) = probe.add_parsable_certificates(certs);
-            if added == 0 || ignored > 0 {
-                return Err("parse CA certificate: PEM contains an unusable certificate".into());
-            }
-            if !combined_ca.is_empty() && !combined_ca.ends_with(b"\n") {
-                combined_ca.push(b'\n');
-            }
-            combined_ca.extend_from_slice(pem);
+    // Validate every caller CA bundle strictly for usable X.509 certificates
+    // on BOTH PQC-enabled and classical paths so empty/corrupt entries fail
+    // closed symmetrically.
+    let mut combined_ca = Vec::new();
+    for pem in ca_pems {
+        let certs = rustls_pemfile::certs(&mut &**pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse CA certificate: {e}"))?;
+        if certs.is_empty() {
+            return Err("parse CA certificate: PEM contains no certificate".into());
         }
+        let mut probe = rustls::RootCertStore::empty();
+        let (added, ignored) = probe.add_parsable_certificates(certs);
+        if added == 0 || ignored > 0 {
+            return Err("parse CA certificate: PEM contains an unusable certificate".into());
+        }
+        if !combined_ca.is_empty() && !combined_ca.ends_with(b"\n") {
+            combined_ca.push(b'\n');
+        }
+        combined_ca.extend_from_slice(pem);
+    }
+
+    if !settings.post_quantum_key_exchange {
         let override_settings = TlsSettings {
             extra_ca_pem: settings.extra_ca_pem.clone(),
             client_identity: Some(Arc::new(client_id)),
@@ -792,6 +816,33 @@ pub fn client_builder_with_mtls_override_for(
 }
 
 // ─── crypto providers & raw rustls ───────────────────────────────────
+
+/// Parse PEM-encoded certificates and confirm at least one is a usable X.509
+/// trust anchor (optionally rejecting bundles with any unusable entry).
+fn parse_usable_ca_certs(
+    pem: &[u8],
+    label: &str,
+    reject_any_ignored: bool,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    let certs = rustls_pemfile::certs(&mut &*pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{label}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("{label} contains no certificate"));
+    }
+    let mut probe = rustls::RootCertStore::empty();
+    let (added, ignored) = probe.add_parsable_certificates(certs.clone());
+    if added == 0 || (reject_any_ignored && ignored > 0) {
+        return Err(format!("{label} contains no usable certificate"));
+    }
+    if ignored > 0 {
+        tracing::warn!(
+            ignored,
+            "{label}: some certificates were not usable as trust anchors"
+        );
+    }
+    Ok(certs)
+}
 
 /// Active default `CryptoProvider` (`aws-lc-rs`, which prioritizes hybrid
 /// post-quantum `X25519MLKEM768` for TLS 1.3 key exchange).
@@ -859,36 +910,12 @@ pub fn build_rustls_client_config_for(
         None => None,
     };
 
-    // When classical-only TLS is selected, validate global `upstream.tls.ca_file`
-    // upfront (even when `effective_verify` is false) so a file with zero usable
-    // trust anchors fails closed at boot rather than silently trusting only
-    // built-in roots.
-    let extra_ca_certs = if !effective_post_quantum_key_exchange {
-        match &tls.extra_ca_pem {
-            Some(pem) => {
-                let certs = rustls_pemfile::certs(&mut pem.as_slice())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("upstream.tls.ca_file: {e}"))?;
-                if certs.is_empty() {
-                    return Err("upstream.tls.ca_file contains no usable certificate".into());
-                }
-                let mut probe = rustls::RootCertStore::empty();
-                let (added, ignored) = probe.add_parsable_certificates(certs.clone());
-                if added == 0 {
-                    return Err("upstream.tls.ca_file contains no usable certificate".into());
-                }
-                if ignored > 0 {
-                    tracing::warn!(
-                        ignored,
-                        "upstream.tls.ca_file: some certificates were not usable as trust anchors"
-                    );
-                }
-                Some(certs)
-            }
-            None => None,
-        }
-    } else {
-        None
+    // Validate global `upstream.tls.ca_file` unconditionally (regardless of
+    // `effective_post_quantum_key_exchange` or `effective_verify`) so a file
+    // with zero usable trust anchors fails closed at boot and runtime.
+    let extra_ca_certs = match &tls.extra_ca_pem {
+        Some(pem) => Some(parse_usable_ca_certs(pem, "upstream.tls.ca_file", false)?),
+        None => None,
     };
 
     let provider = if effective_post_quantum_key_exchange {
@@ -1961,35 +1988,54 @@ mod tests {
     }
 
     #[test]
-    fn unusable_global_ca_file_rejected_when_pqc_disabled() {
+    fn unusable_ca_pem_rejected_regardless_of_pqc_mode() {
         let bogus_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec();
-        for verify in [true, false] {
-            let settings = TlsSettings {
-                extra_ca_pem: Some(Arc::new(bogus_pem.clone())),
-                client_identity: None,
-                verify,
-                post_quantum_key_exchange: false,
-            };
-            let err = build_rustls_client_config_for(
-                &settings,
-                None,
-                verify,
-                false,
-                true,
-                vec![b"http/1.1".to_vec()],
-            )
-            .expect_err("unusable global ca_file must be rejected when PQC is disabled");
-            assert!(
-                err.contains("upstream.tls.ca_file contains no usable certificate"),
-                "{err}"
-            );
+        for pq in [false, true] {
+            for verify in [true, false] {
+                let settings = TlsSettings {
+                    extra_ca_pem: Some(Arc::new(bogus_pem.clone())),
+                    client_identity: None,
+                    verify,
+                    post_quantum_key_exchange: pq,
+                };
+                let err = build_rustls_client_config_for(
+                    &settings,
+                    None,
+                    verify,
+                    pq,
+                    true,
+                    vec![b"http/1.1".to_vec()],
+                )
+                .expect_err("unusable global ca_file must be rejected");
+                assert!(
+                    err.contains("upstream.tls.ca_file contains no usable certificate"),
+                    "pq={pq} verify={verify}: {err}"
+                );
 
-            let boot_err = init_reqwest_material(&settings)
-                .expect_err("init_reqwest_material must reject unusable ca_file before boot");
-            assert!(
-                boot_err.contains("upstream.tls.ca_file contains no usable certificate"),
-                "{boot_err}"
-            );
+                let boot_err = init_reqwest_material(&settings)
+                    .expect_err("init_reqwest_material must reject unusable ca_file before boot");
+                assert!(
+                    boot_err.contains("upstream.tls.ca_file contains no usable certificate"),
+                    "pq={pq} verify={verify}: {boot_err}"
+                );
+
+                // Per-ProviderKey corrupt DER ca_cert must also fail closed even when
+                // verify=false and effective_pq=true.
+                let pk_conn = UpstreamConnection {
+                    tls: Some(ProviderKeyTls {
+                        ca_cert: Some(String::from_utf8(bogus_pem.clone()).unwrap()),
+                        verify,
+                        post_quantum_key_exchange: Some(pq),
+                    }),
+                    resolve: Vec::new(),
+                };
+                let pk_err = build_provider_key_client_with_tls(&pk_conn, &TlsSettings::default())
+                    .expect_err("corrupt provider_key.tls.ca_cert DER must fail closed");
+                assert!(
+                    pk_err.contains("provider_key.tls.ca_cert contains no usable certificate"),
+                    "pq={pq} verify={verify}: {pk_err}"
+                );
+            }
         }
     }
 }

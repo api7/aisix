@@ -549,6 +549,20 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
                 .is_err(),
                 "malformed second ca_pems entry must be rejected when post_quantum_key_exchange={pq}"
             );
+            assert!(
+                client_builder_with_mtls_override_for(
+                    &s,
+                    &[
+                        pki.ca_pem.as_bytes(),
+                        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                    ],
+                    &client_cert_pem,
+                    &client_key_pem,
+                    vec![b"http/1.1".to_vec()],
+                )
+                .is_err(),
+                "unusable DER second ca_pems entry must be rejected when post_quantum_key_exchange={pq}"
+            );
         }
 
         // Regression test: managed DP->CP clients (heartbeat / telemetry) MUST
