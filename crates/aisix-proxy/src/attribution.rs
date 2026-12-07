@@ -89,6 +89,7 @@ pub(crate) struct Resolved {
     /// it at read time, so the pair is byte-identical to the one the
     /// success path emits.
     pub provider_key_id: String,
+    pub upstream_protocol: Option<&'static str>,
     /// Which cache layer answered this request, once one has — `Some`
     /// exactly when the response came out of the cache.
     ///
@@ -446,6 +447,8 @@ impl LineTokens {
 struct Cell {
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
+    /// Overrides recorded by dispatch, keyed by both the target model and key.
+    egress_protocols: Vec<(String, String, &'static str)>,
     headroom_usage: Option<aisix_gateway::UsageStats>,
     headroom_prompt: Option<crate::token_estimate::PromptInput>,
     headroom_compression_started: bool,
@@ -1269,7 +1272,41 @@ pub(crate) fn note_target(model: &Model, provider_key_id: &str) {
         r.provider = model.provider.clone().unwrap_or_default();
         r.upstream_model = model.upstream_model().unwrap_or_default().to_string();
         r.provider_key_id = provider_key_id.to_string();
+        r.upstream_protocol = None;
     });
+}
+
+/// Record the wire chosen by an attempt that overrides the key's adapter default.
+pub(crate) fn note_egress_protocol(model_id: &str, key_id: &str, protocol: &'static str) {
+    let _ = CURRENT.try_with(|attribution| {
+        let mut cell = attribution.lock();
+        if cell.resolved.provider_key_id == key_id {
+            cell.resolved.upstream_protocol = Some(protocol);
+        }
+        let protocols = &mut cell.egress_protocols;
+        if !protocols
+            .iter()
+            .any(|(model, key, wire)| model == model_id && key == key_id && *wire == protocol)
+        {
+            protocols.push((model_id.to_owned(), key_id.to_owned(), protocol));
+        }
+    });
+}
+
+pub(crate) fn egress_protocol(model_id: &str, key_id: &str) -> Option<&'static str> {
+    CURRENT
+        .try_with(|attribution| {
+            attribution
+                .lock()
+                .egress_protocols
+                .iter()
+                .rev()
+                .find_map(|(model, key, protocol)| {
+                    (model == model_id && key == key_id).then_some(*protocol)
+                })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Overwrite the target half with what a CACHE HIT may honestly claim.

@@ -188,7 +188,11 @@ pub async fn messages(
             let status = response.status().as_u16();
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
-            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &provider_key_id);
+            let target_id = routing
+                .winner()
+                .map_or("", |winner| winner.target_model_id.as_str());
+            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &provider_key_id)
+                .for_attempt(target_id);
             let request_upstream = crate::request_metrics::Upstream {
                 provider: &provider_label,
                 model: &model_name,
@@ -483,7 +487,8 @@ fn emit_failed_attempts_anthropic(
         .enumerate()
         .filter(|(_, a)| !a.success)
     {
-        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id);
+        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
+            .for_attempt(&rec.target_model_id);
         emit_anthropic_usage_event(
             state,
             snap,
@@ -741,7 +746,7 @@ async fn dispatch(
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: None,
-            gemini_target: None,
+            target_filter: Some(crate::routing::TargetFilter::Messages),
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -2660,7 +2665,8 @@ async fn cross_provider_dispatch(
                 );
                 let snap_telem = state_for_telem.snapshot.load();
                 let pk_telem =
-                    crate::usage_attr::ResolvedPk::resolve(&snap_telem, &provider_key_id_for_telem);
+                    crate::usage_attr::ResolvedPk::resolve(&snap_telem, &provider_key_id_for_telem)
+                        .for_attempt(&model_id_for_telem);
                 // Fresh snapshot at stream end — see the passthrough path.
                 emit_anthropic_usage_event(
                     &state_for_telem,
@@ -2738,7 +2744,7 @@ async fn cross_provider_dispatch(
         return Ok(DispatchOutcome {
             response,
             provider_label,
-            upstream_protocol: aisix_gateway::upstream_protocol(provider_key),
+            upstream_protocol: bridge.wire_protocol(),
             provider_key_id: provider_key_id.to_string(),
             upstream_model,
             metrics: AnthropicUsageMetrics::default(),
@@ -2903,7 +2909,7 @@ async fn cross_provider_dispatch(
     Ok(DispatchOutcome {
         response: Json(json).into_response(),
         provider_label,
-        upstream_protocol: aisix_gateway::upstream_protocol(provider_key),
+        upstream_protocol: bridge.wire_protocol(),
         provider_key_id: provider_key_id.to_string(),
         upstream_model,
         metrics,

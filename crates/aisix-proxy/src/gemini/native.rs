@@ -9,11 +9,12 @@ use aisix_gateway::{
     gemini::{
         chat as gemini_chat, finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata,
     },
+    headroom::{self, Wire},
     media_fetch::{fetch_media_urls, Encoding},
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
-    Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
-    ChatMessage, ChatResponse, FinishReason, ServiceTier, SseDecoder, SseEvent, UpstreamErrorView,
-    UpstreamHeaderContext, UpstreamWire, UsageStats,
+    Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
+    ChatFormat, ChatMessage, ChatResponse, FinishReason, ServiceTier, SseDecoder, SseEvent,
+    UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
     apply_default_body_fields, apply_param_renames, apply_temperature_constraint,
@@ -26,6 +27,7 @@ use url::Url;
 
 const FRAME: &str = "_aisix_gemini_frame";
 const CANDIDATE: &str = "_aisix_gemini_candidate";
+const WIRE_PROTOCOL: &str = "gemini";
 
 fn base_url(pk: &ProviderKey) -> Result<Url, BridgeError> {
     let base = crate::dispatch::resolve_base_url_for(pk, ApiSurface::Gemini)
@@ -34,9 +36,8 @@ fn base_url(pk: &ProviderKey) -> Result<Url, BridgeError> {
         .map_err(|e| BridgeError::InvalidUpstreamConfig(format!("invalid Gemini base URL: {e}")))
 }
 
-fn endpoint(ctx: &BridgeContext, streaming: bool) -> Result<Url, BridgeError> {
-    let mut url = base_url(&ctx.provider_key)?;
-    let model = upstream_model(ctx)?;
+fn endpoint(pk: &ProviderKey, model: &str, streaming: bool) -> Result<Url, BridgeError> {
+    let mut url = base_url(pk)?;
     let method = if streaming {
         "streamGenerateContent"
     } else {
@@ -144,8 +145,9 @@ async fn send(
     let bytes =
         aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
     drop(body);
+    let model = upstream_model(ctx)?;
     let mut request = client
-        .post(endpoint(ctx, streaming)?)
+        .post(endpoint(pk, model, streaming)?)
         .headers(headers)
         .body(bytes);
     if !streaming {
@@ -153,8 +155,9 @@ async fn send(
             request = request.timeout(deadline);
         }
     }
+    let prepared = headroom::prepare(request, Wire::Gemini, model).await?;
     let connect = if streaming { ctx.deadline } else { None };
-    let resp = crate::stream_timeout::send_with_deadline(request, connect, Instant::now()).await?;
+    let resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
     if resp.status().is_success() {
         return Ok(resp);
     }
@@ -169,11 +172,11 @@ pub(crate) struct ChatBridge;
 #[async_trait]
 impl Bridge for ChatBridge {
     fn name(&self) -> &'static str {
-        "gemini"
+        WIRE_PROTOCOL
     }
 
     fn wire_protocol(&self) -> &'static str {
-        "gemini"
+        WIRE_PROTOCOL
     }
 
     async fn chat(
@@ -222,6 +225,22 @@ async fn send_chat(
     upstream_model: &str,
     streaming: bool,
 ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
+    if req
+        .extra
+        .get("modalities")
+        .and_then(Value::as_array)
+        .is_some_and(|modalities| {
+            modalities.iter().any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("audio"))
+            })
+        })
+    {
+        return Err(BridgeError::UnsupportedCapability(
+            BridgeCapability::ChatAudioOutput,
+        ));
+    }
     let (req, legacy) = legacy_functions_as_tools(req)?;
     let fetched =
         fetch_media_urls(&req, ctx, Encoding::Base64, gemini_chat::needs_media_fetch).await?;
@@ -229,6 +248,7 @@ async fn send_chat(
     let body = gemini_chat::build_request(&req, upstream_model, &fetched)?;
     drop(fetched);
     drop(req);
+    crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);
     let response = send(&charged, Cow::Owned(body), streaming).await?;
     Ok((response, legacy))
 }

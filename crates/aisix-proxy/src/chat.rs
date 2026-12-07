@@ -252,7 +252,14 @@ pub(crate) async fn serve(
             let elapsed = started.elapsed();
             // One ProviderKey lookup for both terminal metric emits and the
             // winner's usage event below (#941).
-            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &success.provider_key_id);
+            let target_id = success
+                .routing
+                .winner()
+                .map_or(success.model_id.as_str(), |winner| {
+                    winner.target_model_id.as_str()
+                });
+            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &success.provider_key_id)
+                .for_attempt(target_id);
             // `telemetry_handled_by_stream` alone is NOT "the response is a
             // stream": the BUFFERED ensemble path sets it too, to mean "the
             // sub-call emits already covered this request". That one has no
@@ -1819,7 +1826,11 @@ async fn dispatch(
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: None,
-            gemini_target: native_body.is_some().then_some(&gemini_target),
+            target_filter: Some(if native_body.is_some() {
+                crate::routing::TargetFilter::Gemini(&gemini_target)
+            } else {
+                crate::routing::TargetFilter::Chat
+            }),
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -2418,7 +2429,8 @@ async fn dispatch(
                 // and the TTFT labels below, which each used to do their
                 // own.
                 let snap = state_for_telem.snapshot.load();
-                let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &provider_key_id_for_telem);
+                let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &provider_key_id_for_telem)
+                    .for_attempt(&model_id_for_telem);
                 // A stream the consumer abandoned mid-flight is reported as
                 // 499, one an upstream error ended as that error's status —
                 // on the usage event and on every latency histogram below.
@@ -4380,7 +4392,8 @@ async fn dispatch_ensemble(
                 );
                 panel_charge.settle_stream(&judge_post_stream_keys, &comp);
                 let judge_pk =
-                    crate::usage_attr::ResolvedPk::resolve(&snap, &judge_provider_key_id);
+                    crate::usage_attr::ResolvedPk::resolve(&snap, &judge_provider_key_id)
+                        .for_attempt(&judge_model_id);
                 let stream_error = crate::attempt::stream_error_fields(
                     comp.refusal.as_ref(),
                     comp.failure.as_ref(),
@@ -4618,7 +4631,8 @@ async fn dispatch_ensemble(
         emit_panel_rows(&outcome.panel, &outcome.failed, None, blocked, bypass);
         let judge_model_id = subcall_model_id(snapshot, &outcome.judge_model);
         let judge_pk =
-            crate::usage_attr::ResolvedPk::resolve(snapshot, &outcome.judge_provider_key_id);
+            crate::usage_attr::ResolvedPk::resolve(snapshot, &outcome.judge_provider_key_id)
+                .for_attempt(&judge_model_id);
         emit_usage_event(
             state,
             snapshot,
@@ -5273,6 +5287,7 @@ fn emit_failed_attempts(
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
         // Each failed attempt hit its own target, hence its own key.
         let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
+            .for_attempt(&rec.target_model_id)
             .with_usage_key_if(usage_key_known);
         emit_usage_event(
             state,
@@ -5744,7 +5759,8 @@ impl EnsembleSubcall {
         extras: UsageExtras,
         blocked: bool,
     ) {
-        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &self.provider_key_id);
+        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &self.provider_key_id)
+            .for_attempt(&self.model_id);
         emit_usage_event(
             state,
             snap,

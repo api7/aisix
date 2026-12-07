@@ -308,7 +308,8 @@ pub async fn responses(
             );
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
-            let pk = ResolvedPk::resolve(&snapshot, &success.provider_key_id);
+            let pk = ResolvedPk::resolve(&snapshot, &success.provider_key_id)
+                .for_attempt(&success.model_id);
             let request_upstream = crate::request_metrics::Upstream {
                 provider: &success.provider,
                 model: &model_name,
@@ -740,7 +741,9 @@ async fn dispatch(
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: affinity.origin(),
-            gemini_target: None,
+            target_filter: Some(crate::routing::TargetFilter::Responses {
+                additional_tools: declares_additional_tools,
+            }),
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -2734,7 +2737,8 @@ async fn responses_cross_provider_to_target(
                 };
                 let attempt_elapsed = attempt_started.elapsed();
                 let snap_c = state_c.snapshot.load();
-                let pk_c = ResolvedPk::resolve(&snap_c, &provider_key_id_c);
+                let pk_c =
+                    ResolvedPk::resolve(&snap_c, &provider_key_id_c).for_attempt(&model_id_c);
                 // A stream can outlive several config generations, so the
                 // end-of-stream emit reads a FRESH snapshot rather than the
                 // one the request started on (#941).
@@ -4470,7 +4474,7 @@ fn emit_zero_token_event(
     // The request's enforced-guardrail audit handle (AISIX-Cloud#1330).
     audit: &crate::usage_attr::GuardrailAudit,
 ) {
-    let pk = ResolvedPk::resolve(snap, provider_key_id);
+    let pk = ResolvedPk::resolve(snap, provider_key_id).for_attempt(model_id);
     let tags = pk.telemetry_tags();
     let mut event = UsageEvent {
         request_id: request_id.to_string(),

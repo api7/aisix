@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  EtcdClient, ProxyClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp,
+  EtcdClient, ProxyClient, SeedClient, metricDelta, scrapeMetrics, spawnApp, waitConfigPropagation, type SpawnedApp,
 } from "../harness/index.js";
 
 const CALLER = "chat-surfaces-caller";
@@ -14,6 +14,7 @@ const DEFAULT_CHAT = "/shared/v1/chat/completions";
 const CUSTOM_CHAT = "/chat/v2/chat/completions";
 const NATIVE_MESSAGES = "/native-messages/v1/messages";
 const NATIVE_RESPONSES = "/native-responses/v1/responses";
+const HEADROOM = "/headroom/v1/compress";
 const CHAT = "/v1/chat/completions";
 const MESSAGES = "/v1/messages";
 const RESPONSES = "/v1/responses";
@@ -51,6 +52,8 @@ describe("the Provider Key Chat Completions surface", () => {
       const geminiText = { content: { role: "model", parts: [{ text: GEMINI_ANSWER }] }, index: 0 };
       const geminiStop = { finishReason: "STOP", index: 0 };
       switch (url) {
+        case HEADROOM:
+          return json(503, { error: { message: "Compression service unavailable." } });
         case GEMINI + ":generateContent":
           if (body.contents?.[0]?.parts?.[0]?.text === "trigger failover") {
             return json(503, { error: { code: 503, status: "UNAVAILABLE", message: "Try again." } });
@@ -58,6 +61,7 @@ describe("the Provider Key Chat Completions surface", () => {
           return json(200, { responseId: "gemini-1", candidates: [{ ...geminiText, ...geminiStop }],
             usageMetadata: GEMINI_USAGE });
         case GEMINI + ":streamGenerateContent?alt=sse":
+          await new Promise((resolve) => setTimeout(resolve, 10));
           return sse([
             {},
             { responseId: "gemini-1", candidates: [geminiText] },
@@ -104,7 +108,7 @@ describe("the Provider Key Chat Completions surface", () => {
       const key = await seed.createProviderKey({
         display_name: name, provider, api_key: UPSTREAM_KEY, api_base: `${origin}/shared/v1`, apis,
       });
-      await seed.createModel({
+      return seed.createModel({
         display_name: name, provider, model_name: UPSTREAM_MODEL, provider_key_id: key.id,
         cooldown: { enabled: false },
       });
@@ -117,20 +121,35 @@ describe("the Provider Key Chat Completions surface", () => {
     await addModel("gemini-only", { chat_completions: disabled, gemini });
     await addModel("no-chat", { chat_completions: disabled });
     await addModel("all-native-except-chat", {
-      chat_completions: disabled, gemini, messages: { base: `${origin}/native-messages` },
+      chat_completions: disabled, messages: { base: `${origin}/native-messages` },
       responses: { base: `${origin}/native-responses/v1` },
-    });
+    }, "deepseek");
     await seed.createModel({
       display_name: "chat-group",
       routing: { strategy: "failover", targets: [{ model: "gemini-only" }, { model: "custom-chat-base" }],
         retries: 0, max_fallbacks: 1 },
     });
 
+    await seed.createModel({
+      display_name: "compatible-only",
+      routing: { strategy: "failover", max_fallbacks: 0,
+        targets: [{ model: "no-chat" }, { model: "all-native-except-chat" }, { model: "gemini-only" }] },
+    });
+    for (const [name, fail_open] of [["closed", false], ["open", true]] as const) {
+      const model = await addModel(`headroom-${name}`, { chat_completions: disabled, gemini });
+      const rule = await seed.createGuardrail({
+        name: `headroom-${name}`, kind: "headroom", enabled: true, hook_point: "input",
+        api_base: `${origin}/headroom`, fail_open, timeout_ms: 2000,
+      }, { attach: false });
+      await seed.attachGuardrailToModel(rule.id, model.id);
+    }
+
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
       allowed_models: [
         "legacy", "gemini-declared", "empty-chat-base", "default-enabled-chat-base", "custom-chat-base",
         "gemini-only", "no-chat", "all-native-except-chat", "chat-group",
+        "compatible-only", "headroom-closed", "headroom-open",
       ],
     });
     const client = new ProxyClient(app.proxyUrl, CALLER);
@@ -282,4 +301,97 @@ describe("the Provider Key Chat Completions surface", () => {
       { url: CUSTOM_CHAT, auth: `Bearer ${UPSTREAM_KEY}`, geminiKey: undefined },
     ]);
   });
+  for (const [path, content, expectedUrl] of [
+    [CHAT, { messages: [ASK] }, GEMINI + ":generateContent"],
+    [MESSAGES, { messages: [ASK], max_tokens: 32 }, NATIVE_MESSAGES],
+    [RESPONSES, { input: ASK.content }, NATIVE_RESPONSES],
+  ] as const) {
+    test(`keeps eligible ${path} targets in a group with zero fallbacks`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const offset = seen.length;
+      const response = await post(path, { model: "compatible-only", ...content });
+      expect(response.status).toBe(200);
+      await response.text();
+      expect(seen.slice(offset).map(({ url }) => url)).toEqual([expectedUrl]);
+    });
+  }
+
+  test("skips native Responses when the target cannot read additional tools or use the Chat fallback", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(RESPONSES, { model: "compatible-only", input: [
+      { type: "additional_tools", role: "developer", tools: [
+        { type: "function", name: "get_weather", parameters: { type: "object", properties: {} } },
+      ] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: ASK.content }] },
+    ] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ output: [{ content: [{ text: GEMINI_ANSWER }] }] });
+    expect(seen.slice(offset).map(({ url }) => url)).toEqual([GEMINI + ":generateContent"]);
+  });
+
+  for (const stream of [false, true]) {
+    test(`enforces a fail-closed compression policy for Gemini Chat with stream=${stream}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const offset = seen.length;
+      const response = await post(CHAT, { model: "headroom-closed", stream,
+        messages: [{ role: "user", content: "Old conversation." }, { role: "assistant", content: "OK." }, ASK] });
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ error: { type: "headroom_error" } });
+      expect(seen.slice(offset)).toMatchObject([{
+        url: HEADROOM, body: { model: UPSTREAM_MODEL, contents: [
+          { role: "user", parts: [{ text: "Old conversation." }] },
+          { role: "model", parts: [{ text: "OK." }] },
+          ...userParts,
+        ] },
+      }]);
+    });
+  }
+
+  test("allows Gemini Chat through a fail-open compression policy", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "headroom-open",
+      messages: [{ role: "user", content: "Old conversation." }, { role: "assistant", content: "OK." }, ASK] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ choices: [{ message: { content: GEMINI_ANSWER } }] });
+    expect(seen.slice(offset).map(({ url }) => url)).toEqual([HEADROOM, GEMINI + ":generateContent"]);
+  });
+
+  test("rejects a request for audio output before Gemini dispatch", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK], modalities: ["text", "audio"],
+      audio: { format: "wav", voice: "alloy" } });
+    expect(response.status).toBe(501);
+    expect(await response.json()).toMatchObject({ error: { type: "not_implemented" } });
+    expect(seen.slice(offset)).toEqual([]);
+  });
+
+  for (const [path, inbound, params] of [
+    [CHAT, "openai", { messages: [ASK] }],
+    [MESSAGES, "anthropic", { messages: [ASK], max_tokens: 32 }],
+    [RESPONSES, "openai", { input: ASK.content }],
+  ] as const) {
+    test(`labels ${path} requests, first-token latency and tokens with the dispatched protocol`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const labels = { endpoint: path, model: "gemini-only", inbound_protocol: inbound };
+      const actual = { ...labels, upstream_protocol: "gemini" };
+      const before = await scrapeMetrics(app.metricsUrl);
+      const response = await post(path, { model: "gemini-only", ...params, stream: true });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(GEMINI_ANSWER);
+      let after = before;
+      await waitConfigPropagation(async () => {
+        after = await scrapeMetrics(app!.metricsUrl);
+        return metricDelta(before, after, "aisix_llm_requests_total", labels) === 1;
+      });
+      expect(metricDelta(before, after, "aisix_llm_requests_total", actual)).toBe(1);
+      expect(metricDelta(before, after, "aisix_llm_time_to_first_token_seconds_count",
+        { ...actual, side: "upstream" })).toBe(1);
+      expect(metricDelta(before, after, "aisix_llm_input_tokens_total", actual)).toBe(GEMINI_USAGE.promptTokenCount);
+      expect(metricDelta(before, after, "aisix_llm_output_tokens_total", actual)).toBe(GEMINI_USAGE.candidatesTokenCount);
+      expect(metricDelta(before, after, "aisix_llm_requests_total", { ...labels, upstream_protocol: "openai" })).toBe(0);
+    });
+  }
 });

@@ -526,7 +526,7 @@ async fn dispatch(
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: None,
-            gemini_target: None,
+            target_filter: None,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),

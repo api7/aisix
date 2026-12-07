@@ -119,6 +119,10 @@ async fn check_direct_model(
         dispatch::require_provider(model).map_err(|e| BridgeError::Config(e.to_string()))?;
     let pk_entry = dispatch::resolve_provider_key(snapshot, model)
         .map_err(|e| BridgeError::Config(e.to_string()))?;
+    // A Chat probe cannot determine the health of a key serving only other APIs.
+    if dispatch::chat_upstream(&pk_entry.value) == dispatch::ChatUpstream::Unavailable {
+        return Ok(());
+    }
     let bridge = dispatch::resolve_chat_bridge(hub, &pk_entry.value).ok_or_else(|| {
         BridgeError::Config(format!(
             "no bridge registered for provider_key provider={:?} adapter={:?}",
@@ -143,7 +147,6 @@ async fn check_direct_model(
     .with_deadline(timeout(cfg));
 
     let _ = bridge.chat(&req, &ctx).await?;
-    let _ = model_id;
     Ok(())
 }
 
@@ -264,6 +267,55 @@ mod tests {
 
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Unhealthy);
+        assert_eq!(status.last_check_status, Some(503));
+    }
+
+    #[tokio::test]
+    async fn a_native_only_key_clears_stale_chat_probe_health() {
+        let upstream = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(openai_test_bridge()));
+        let snapshot = Arc::new(AisixSnapshot::new());
+        let key = provider_key_entry("pk-1", &upstream.uri());
+        snapshot.provider_keys.insert(key.clone());
+        snapshot
+            .models
+            .insert(direct_model_entry("m-1", "bg-model", "pk-1", true, &[]));
+        let tracker = Arc::new(ModelRuntimeStatusTracker::new());
+        run_background_model_check_once(
+            snapshot.clone(),
+            hub.clone(),
+            tracker.clone(),
+            "bg-check-1",
+        )
+        .await;
+        assert_eq!(
+            tracker.status("m-1").status,
+            crate::RuntimeStatus::Unhealthy
+        );
+
+        let mut value = key.value.clone();
+        value.apis = Some(
+            serde_json::from_value(serde_json::json!({
+                "chat_completions": {"enabled": false},
+                "messages": {},
+            }))
+            .unwrap(),
+        );
+        snapshot
+            .provider_keys
+            .insert(ResourceEntry::new("pk-1", value, 2));
+        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-2").await;
+
+        let status = tracker.status("m-1");
+        assert_eq!(status.status, crate::RuntimeStatus::Healthy);
         assert_eq!(status.last_check_status, Some(503));
     }
 

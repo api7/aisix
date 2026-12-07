@@ -207,12 +207,8 @@ pub(crate) struct ResolvedPk<'a> {
     /// or names a row with a blank display name. Borrowed in the
     /// fallback case so the common pre-dispatch failure allocates nothing.
     name: Cow<'a, str>,
-    /// The upstream wire protocol this key dispatches through
-    /// (AISIX-Cloud#1403) — [`aisix_gateway::upstream_protocol`] of the
-    /// resolved row, [`aisix_gateway::UPSTREAM_PROTOCOL_UNKNOWN`] when
-    /// there is no row. Computed HERE rather than at the emit so it
-    /// rides along with the id and name the same row produced, on the
-    /// one snapshot read this type exists to make.
+    /// The wire protocol recorded for the upstream attempt, or the
+    /// resolved key's default bridge protocol.
     protocol: &'static str,
     entry: Option<Arc<ResourceEntry<ProviderKey>>>,
 }
@@ -250,6 +246,18 @@ impl<'a> ResolvedPk<'a> {
             protocol,
             entry,
         }
+    }
+
+    pub(crate) fn with_egress_protocol(mut self, protocol: Option<&'static str>) -> Self {
+        if let Some(protocol) = protocol {
+            self.protocol = protocol;
+        }
+        self
+    }
+
+    pub(crate) fn for_attempt(self, model_id: &str) -> Self {
+        let protocol = crate::attribution::egress_protocol(model_id, self.id);
+        self.with_egress_protocol(protocol)
     }
 
     /// A completion that never reached a ProviderKey — the pre-dispatch
@@ -293,8 +301,7 @@ impl<'a> ResolvedPk<'a> {
 }
 
 /// The ProviderKey dimensions of a metric label set: the id, the
-/// readable name, and the upstream wire protocol — all three functions
-/// of one ProviderKey row, so the trio adds no series beyond the id.
+/// readable name, and the upstream wire protocol for the selected target.
 ///
 /// The fields are private on purpose. [`ResolvedPk::labels`] and
 /// [`PkLabels::default`] are the only ways to build one, so a name or a
@@ -824,7 +831,8 @@ pub(crate) fn emit_error_usage_event(
     // the request counters agree on which key a failure belongs to
     // (AISIX-Cloud#1317 / #1325).
     let attributed = crate::attribution::current().unwrap_or_default();
-    let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id);
+    let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id)
+        .with_egress_protocol(attributed.upstream_protocol);
     let model = usage_event_model_label(snap, requested_model);
     emit_prepared_usage_event(
         state,
@@ -974,7 +982,7 @@ pub(crate) fn emit_failed_attempts_as(
             error_message: rec.error_message.clone(),
             ..Default::default()
         };
-        let pk = ResolvedPk::resolve(snap, &rec.provider_key_id);
+        let pk = ResolvedPk::resolve(snap, &rec.provider_key_id).for_attempt(&rec.target_model_id);
         apply_pk_telemetry(&mut event, &pk);
         apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
         emit_usage(
