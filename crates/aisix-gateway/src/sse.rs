@@ -177,8 +177,8 @@ pub struct SseFrameSplitter {
     buf: Vec<u8>,
     /// Bytes of `buf` already scanned without finding a frame end.
     scanned: usize,
-    /// The last frame ended on a `\r` that was the last buffered byte, so a
-    /// `\n` arriving next is the rest of that `\r\n`, not a blank line.
+    /// The last frame ended on a `\r` at the end of a chunk. Stays set
+    /// while its optional `\n` is the first buffered byte of the next frame.
     after_cr: bool,
     max_frame_bytes: usize,
 }
@@ -202,11 +202,9 @@ impl SseFrameSplitter {
     /// once the incomplete frame has outgrown the bound. The bytes stay
     /// buffered either way — [`Self::take_rest`] hands them over.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, SseFrameTooLarge> {
-        if self.after_cr && !self.buf.is_empty() {
-            self.after_cr = false;
-            if self.buf[0] == b'\n' && self.scanned == 0 {
-                self.scanned = 1;
-            }
+        if self.after_cr && self.scanned == 0 && !self.buf.is_empty() {
+            self.after_cr = self.buf[0] == b'\n';
+            self.scanned = usize::from(self.after_cr);
         }
         match scan(&self.buf, self.scanned) {
             Some((_, end)) => {
@@ -227,7 +225,11 @@ impl SseFrameSplitter {
         }
     }
 
-    /// The buffered bytes of the incomplete frame.
+    fn at_frame_boundary(&self) -> bool {
+        self.buf.is_empty() || (self.after_cr && self.buf.as_slice() == b"\n")
+    }
+
+    /// Raw buffered bytes, including any retained LF from the previous delimiter.
     pub fn buffered(&self) -> &[u8] {
         &self.buf
     }
@@ -405,6 +407,10 @@ impl SseDecoder {
         }
     }
 
+    pub(crate) fn at_frame_boundary(&self) -> bool {
+        self.overflow.is_none() && self.frames.at_frame_boundary()
+    }
+
     /// Feed a chunk of bytes. Returns every event this feed completed, or
     /// the error that ends the stream: a frame outgrew the bound. Events
     /// completed ahead of the oversized frame are returned first, and the
@@ -528,6 +534,24 @@ mod tests {
                 SseEvent::Data(r#"{"y":2}"#.into()),
             ],
         );
+    }
+
+    #[test]
+    fn retained_delimiter_lf_leaves_the_decoder_at_a_frame_boundary() {
+        let mut decoder = SseDecoder::new();
+        assert_eq!(
+            decoder.feed(b"data: complete\r\n\r".as_slice()).unwrap(),
+            vec![SseEvent::Data("complete".into())]
+        );
+        assert!(decoder.at_frame_boundary());
+        assert!(decoder.feed(b"\n".as_slice()).unwrap().is_empty());
+        assert_eq!(decoder.frames.buffered(), b"\n");
+        assert!(decoder.at_frame_boundary());
+        assert!(decoder
+            .feed(b"data: partial".as_slice())
+            .unwrap()
+            .is_empty());
+        assert!(!decoder.at_frame_boundary());
     }
 
     #[test]
