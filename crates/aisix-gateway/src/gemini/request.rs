@@ -364,14 +364,29 @@ fn encode_openapi_type(
     let Some(ty) = obj.remove("type") else {
         return Ok(());
     };
+    let null_only = || {
+        BridgeError::InvalidRequest(
+            "response_format.json_schema cannot represent a null-only type on this Gemini deployment".into(),
+        )
+    };
     match ty {
+        Value::String(ty) if ty.eq_ignore_ascii_case("null") => return Err(null_only()),
         Value::String(ty) => {
             obj.insert("type".into(), ty.to_ascii_uppercase().into());
         }
-        Value::Array(types) => {
+        Value::Array(mut types) => {
+            let type_count = types.len();
+            types.retain(|ty| {
+                !ty.as_str()
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case("null"))
+            });
+            let nullable = types.len() != type_count;
+            if nullable && types.is_empty() {
+                return Err(null_only());
+            }
             if let Some(ty) = single_type(&types) {
                 obj.insert("type".into(), ty.to_ascii_uppercase().into());
-                if types.iter().any(|ty| ty == "null") {
+                if nullable {
                     obj.insert("nullable".into(), true.into());
                 }
             } else {
@@ -380,13 +395,17 @@ fn encode_openapi_type(
                         "response_format.json_schema cannot combine a type union with anyOf on this Gemini deployment".into(),
                     ));
                 }
-                let alternatives = types
+                let mut alternatives: Vec<_> = types
                     .into_iter()
                     .map(|ty| match ty {
                         Value::String(ty) => json!({"type": ty.to_ascii_uppercase()}),
                         ty => json!({"type": ty}),
                     })
                     .collect();
+                if nullable {
+                    // Vertex has no NULL type. One nullable branch admits null to the union.
+                    alternatives[0]["nullable"] = true.into();
+                }
                 obj.insert("anyOf".into(), Value::Array(alternatives));
             }
         }
@@ -1125,12 +1144,16 @@ mod tests {
 
     #[test]
     fn gemini_2_and_later_carry_the_schema_in_response_json_schema() {
-        let req = gemini_request_with_response_format(json_schema_format(person_schema()));
+        let mut schema = person_schema();
+        schema["properties"]["nullable_value"] =
+            serde_json::json!({"type": ["string", "null", "integer"]});
+        schema["properties"]["null_only"] = serde_json::json!({"type": "null"});
+        let req = gemini_request_with_response_format(json_schema_format(schema.clone()));
         let body = build_gemini_request(&req, "gemini-2.5-flash").unwrap();
         let gc = body.generation_config.as_ref().unwrap();
         assert_eq!(gc.response_mime_type, Some("application/json"));
         // Standard JSON Schema, forwarded as the caller wrote it.
-        assert_eq!(gc.response_json_schema.as_ref(), Some(&person_schema()));
+        assert_eq!(gc.response_json_schema.as_ref(), Some(&schema));
         assert!(gc.response_schema.is_none());
     }
 
