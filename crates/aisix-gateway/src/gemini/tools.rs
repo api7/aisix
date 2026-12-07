@@ -24,12 +24,12 @@
 //! (`<id>__thought__<signature>`, URL-safe base64 without padding so the
 //! id stays `[A-Za-z0-9_-]`), and is split back out here when the history
 //! returns. Every other bridge strips it
-//! ([`aisix_gateway::tool_calls`]). A Gemini 3 history with no signature
+//! ([`crate::tool_calls`]). A Gemini 3 history with no signature
 //! on a turn's first call (one written by another model) gets Google's
 //! documented placeholder instead.
 //! <https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures>
 
-use aisix_gateway::{
+use crate::{
     structured_output::{apply_schema_limits, SchemaLimits},
     tool_calls::{split_thought_signature, strip_thought_signature, THOUGHT_SIGNATURE_SEPARATOR},
     BridgeError, ChatMessage,
@@ -109,20 +109,12 @@ const UNTYPED_KEYWORDS: &[&str] = &[
 /// thought signature on every replayed function call, and so get the
 /// placeholder when the history has none.
 ///
-/// Only names recognisably older are excluded, so an alias such as
-/// `gemini-flash-latest` that tracks the newest generation counts as
-/// new.
-pub(crate) fn gemini_3_or_newer(model: &str) -> bool {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) || name.starts_with("gemma-") {
-        return false;
-    }
+/// A Gemini alias such as `gemini-flash-latest` tracks the newest generation.
+/// Deployment IDs outside the Gemini naming scheme carry no generation information.
+pub(super) fn gemini_3_or_newer(model: &str) -> bool {
+    let name = gemini_model_name(model);
     let Some(rest) = name.strip_prefix("gemini-") else {
-        return true;
+        return false;
     };
     // A name segment ends at `-` or at the end of the name.
     let ends_segment = |s: &str| s.is_empty() || s.starts_with('-');
@@ -161,7 +153,7 @@ pub(crate) fn gemini_3_or_newer(model: &str) -> bool {
 /// that take it ([`takes_parameters_json_schema`]); older ones get the typed
 /// `parameters` schema where it can express them
 /// ([`gemini_function_parameters`]).
-pub(crate) fn gemini_tools(
+pub(super) fn gemini_tools(
     tools: &Value,
     upstream_model: &str,
 ) -> Result<Option<Vec<Value>>, BridgeError> {
@@ -231,19 +223,19 @@ pub(crate) fn gemini_tools(
 /// `parametersJsonSchema`: Gemini 2.5 and later, which is where it was
 /// verified live (2.5 Flash / Flash-Lite / Pro, 3 Flash, 3.1 Pro). Older
 /// families get the typed `parameters` form.
-pub(crate) fn takes_parameters_json_schema(model: &str) -> bool {
+pub(super) fn takes_parameters_json_schema(model: &str) -> bool {
     gemini_3_or_newer(model) || gemini_2_5(model)
 }
 
 /// The bare, lower-cased model id (`models/` and other path prefixes
 /// dropped).
-pub(crate) fn gemini_model_name(model: &str) -> String {
+pub(super) fn gemini_model_name(model: &str) -> String {
     let lowered = model.trim().to_ascii_lowercase();
     lowered.rsplit('/').next().unwrap_or(&lowered).to_string()
 }
 
 /// A Gemini 2.5 model (`gemini-2.5-flash`, `gemini-2.5-pro-preview-…`).
-pub(crate) fn gemini_2_5(model: &str) -> bool {
+pub(super) fn gemini_2_5(model: &str) -> bool {
     gemini_model_name(model)
         .strip_prefix("gemini-2.5")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
@@ -256,7 +248,7 @@ pub(crate) fn gemini_2_5(model: &str) -> bool {
 /// `null`, an `allowed_tools` subset in `auto` mode (Gemini restricts
 /// names only when a call is forced) and a `custom` tool set no choice.
 /// Any other shape is not a valid OpenAI `tool_choice` and is refused.
-pub(crate) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, BridgeError> {
+pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, BridgeError> {
     let invalid = || {
         BridgeError::InvalidRequest(
             "tool_choice must be \"none\", \"auto\", \"required\" or a \
@@ -372,7 +364,7 @@ fn tool_call_thought_signature(call: &Value) -> Option<String> {
 
 /// An assistant turn's `tool_calls` → `functionCall` parts, each with its
 /// call id and the thought signature it was returned with.
-pub(crate) fn function_call_parts(
+pub(super) fn function_call_parts(
     tool_calls: &[Value],
     upstream_model: &str,
 ) -> Result<Vec<Value>, BridgeError> {
@@ -433,7 +425,7 @@ pub(crate) fn function_call_parts(
 /// assistant call with the same base id, else from the message's own
 /// `name`. A JSON-object result is passed as the response itself;
 /// anything else is wrapped as `{"content": <text>}`.
-pub(crate) fn function_response_part(
+pub(super) fn function_response_part(
     message: &ChatMessage,
     prior_tool_calls: &[&Value],
 ) -> Result<Value, BridgeError> {
@@ -497,7 +489,7 @@ fn portable_id(id: &str) -> bool {
 /// when it sent a portable one, else a minted `call_…`; a thought
 /// signature on the part is appended to it so the client hands it back
 /// with the history.
-pub(crate) fn tool_call_from_function_call(
+pub(super) fn tool_call_from_function_call(
     function_call: &GeminiFunctionCall,
     thought_signature: Option<&str>,
 ) -> Value {
@@ -524,17 +516,17 @@ pub(crate) fn tool_call_from_function_call(
 
 /// A `functionCall` part as Gemini returns it.
 #[derive(Debug, serde::Deserialize)]
-pub(crate) struct GeminiFunctionCall {
+pub(super) struct GeminiFunctionCall {
     #[serde(default)]
-    pub(crate) id: Option<String>,
-    pub(crate) name: String,
+    pub(super) id: Option<String>,
+    pub(super) name: String,
     #[serde(default)]
-    pub(crate) args: Option<Value>,
+    pub(super) args: Option<Value>,
 }
 
 /// Which declaration field a function's parameters go in.
 #[derive(Debug, PartialEq)]
-pub(crate) enum GeminiParameters {
+pub(super) enum GeminiParameters {
     /// `parameters`: Gemini's typed OpenAPI `Schema`.
     Typed(Value),
     /// `parametersJsonSchema`: the caller's JSON Schema as written.
@@ -561,7 +553,7 @@ pub(crate) enum GeminiParameters {
 /// `enum` on anything but a string, a tuple `items`, a recursive `$ref` —
 /// goes verbatim as `parametersJsonSchema` instead, so no constraint is
 /// silently lost.
-pub(crate) fn gemini_function_parameters(schema: &Value) -> GeminiParameters {
+pub(super) fn gemini_function_parameters(schema: &Value) -> GeminiParameters {
     let mut typed = schema.clone();
     apply_schema_limits(&mut typed, &INLINE_REFS_ONLY);
     if !fits_typed_schema(&typed) {
@@ -800,6 +792,7 @@ mod tests {
             "publishers/google/models/gemini-2.5-pro",
             "gemma-3-27b",
             "1234567890",
+            "ge-4-ca-c",
         ] {
             assert!(!gemini_3_or_newer(older), "{older}");
         }

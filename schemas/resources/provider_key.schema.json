@@ -27,6 +27,25 @@
       },
       "type": "object"
     },
+    "ChatCompletionsEndpoint": {
+      "additionalProperties": false,
+      "description": "The OpenAI Chat Completions surface on an OpenAI-compatible key.",
+      "properties": {
+        "base": {
+          "description": "Base URL for OpenAI Chat Completions requests. If omitted or empty, the gateway uses the key's usual base URL for Chat Completions.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the gateway can send OpenAI Chat Completions requests to this key. Set to `false` to translate them to Gemini when `gemini` is declared. Without a Gemini entry, this key cannot serve requests that require the Chat Completions surface.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ParamConstraints": {
       "additionalProperties": false,
       "description": "Numeric range clamps applied to chat-completion request bodies.",
@@ -52,8 +71,19 @@
     },
     "ProviderApis": {
       "additionalProperties": false,
-      "description": "Per-surface native entry points on one upstream.\n\nEach protocol can use a separate base URL:\n\n- `messages` is **additive**. An `adapter: anthropic` key (or the `anthropic` vendor) speaks that wire by declaration and keeps serving `/v1/messages` natively whatever this map says; listing it here adds the route to a key whose adapter is something else. That is the DeepSeek/Zhipu shape — an OpenAI-compatible key whose vendor also fronts an Anthropic-compatible path. An entry's own `base` always decides WHERE the Anthropic wire lives, for the verbatim passthrough and for the bridge that translates into it alike; without one it is `api_base`. - `responses` is **authoritative**. Once this map exists, `/v1/responses` is served natively only if it is listed. The Responses API is a strict superset of chat completions rather than a rename, so an OpenAI-compatible endpoint serving one does not necessarily serve the other, and `adapter: openai` is not evidence either way. Leaving it out is how an operator says \"this endpoint has no `/v1/responses`\" and gets the request translated to chat completions instead of 404'd upstream.\n\n- `gemini` enables native Google Gemini generation for Gemini requests. Without this entry, the gateway translates those requests to chat.\n\nWith no map at all, the gateway infers `/v1/messages` from the vendor id or the `anthropic` adapter, `/v1/responses` from the vendor id alone.",
+      "description": "Per-surface native entry points on one upstream.\n\nEach protocol can use a separate base URL:\n\n- `messages` is **additive**. An `adapter: anthropic` key (or the `anthropic` vendor) speaks that wire by declaration and keeps serving `/v1/messages` natively whatever this map says; listing it here adds the route to a key whose adapter is something else. That is the DeepSeek/Zhipu shape — an OpenAI-compatible key whose vendor also fronts an Anthropic-compatible path. An entry's own `base` always decides WHERE the Anthropic wire lives, for the verbatim passthrough and for the bridge that translates into it alike; without one it is `api_base`. - `responses` is **authoritative**. Once this map exists, `/v1/responses` is served natively only if it is listed. The Responses API is a strict superset of chat completions rather than a rename, so an OpenAI-compatible endpoint serving one does not necessarily serve the other, and `adapter: openai` is not evidence either way. Leaving it out is how an operator says \"this endpoint has no `/v1/responses`\" and gets the request translated to chat completions instead of 404'd upstream.\n\n- `chat_completions` can override the OpenAI Chat Completions base URL or disable that surface for a key using the OpenAI protocol family. - `gemini` enables native Google Gemini generation for Gemini requests. Without this entry, the gateway translates those requests to chat.\n\nWith no map at all, the gateway infers `/v1/messages` from the vendor id or the `anthropic` adapter, `/v1/responses` from the vendor id alone.",
       "properties": {
+        "chat_completions": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatCompletionsEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "OpenAI Chat Completions settings for an OpenAI-compatible key."
+        },
         "gemini": {
           "anyOf": [
             {
@@ -317,7 +347,7 @@
           "type": "null"
         }
       ],
-      "description": "API surfaces this upstream serves natively, beyond the one its `adapter` already implies, and the base URL each one lives at.\n\nOne upstream account often exposes more than one protocol, on different paths of the same host — an OpenAI-compatible `/v1/chat/completions` under `…/v1` and an Anthropic-compatible `/v1/messages` under `…/anthropic`, both authenticated by the same credential. `api_base` can only name one of them, so without this field every request the declared path cannot serve gets translated instead — losing whatever the target protocol carries that the canonical chat shape does not (prompt-cache breakpoints, thinking blocks). Declaring the second entry here lets each inbound protocol reach its own native path under the one credential.\n\nEach surface resolves on its own terms; see [`ProviderApis`]. Surfaces this map has no key for — embeddings, audio, images, videos, files/batches/fine-tuning, rerank — always use `api_base`, exactly as before."
+      "description": "Native API surfaces and their base URLs for this upstream.\n\nOne upstream account often exposes more than one protocol, on different paths of the same host — an OpenAI-compatible `/v1/chat/completions` under `…/v1` and an Anthropic-compatible `/v1/messages` under `…/anthropic`, both authenticated by the same credential. `api_base` can only name one of them, so without this field every request the declared path cannot serve gets translated instead — losing whatever the target protocol carries that the canonical chat shape does not (prompt-cache breakpoints, thinking blocks). Declaring the second entry here lets each inbound protocol reach its own native path under the one credential.\n\nEach surface resolves on its own terms; see [`ProviderApis`]. Surfaces this map has no key for — embeddings, audio, images, videos, files/batches/fine-tuning, rerank — always use `api_base`, exactly as before."
     },
     "azure_cohere": {
       "default": false,

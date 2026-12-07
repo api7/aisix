@@ -2391,7 +2391,7 @@ async fn cross_provider_dispatch(
             ProxyError::InvalidRequest(format!("model `{model_name}` has no provider prefix"))
         })?
         .to_string();
-    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_bridge(&state.hub, provider_key)
+    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_chat_bridge(&state.hub, provider_key)
         .ok_or(ProxyError::ProviderUnavailable)?;
 
     let is_stream = body.get("stream").and_then(Value::as_bool) == Some(true);

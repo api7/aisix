@@ -103,7 +103,7 @@ impl<'a> ChatTarget<'a> {
         }) {
             return Some(Self::Gemini(raw));
         }
-        let bridge = crate::dispatch::resolve_bridge(&state.hub, key)?;
+        let bridge = crate::dispatch::resolve_chat_bridge(&state.hub, key)?;
         if gemini_body.is_some() && !matches!(bridge.wire_protocol(), "openai" | "azure-openai") {
             return None;
         }
@@ -1787,7 +1787,7 @@ async fn dispatch(
     let credential_surface = if native_body.is_some() {
         crate::dispatch::CredentialSurface::Gemini
     } else {
-        crate::dispatch::CredentialSurface::Bridge
+        crate::dispatch::CredentialSurface::Chat
     };
     let budget_gate =
         crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
@@ -4121,7 +4121,7 @@ async fn dispatch_ensemble(
             snapshot,
             judge_model,
             Some(client),
-            crate::dispatch::CredentialSurface::Bridge,
+            crate::dispatch::CredentialSurface::Chat,
         );
         let scoped = crate::budget::gate(state, snapshot).check_scoped_model(
             judge_model,
@@ -4153,7 +4153,7 @@ async fn dispatch_ensemble(
             reservation.commit_tokens(panel_spent).await;
             return Err(failure);
         }
-        let Some(judge_bridge) = crate::dispatch::resolve_bridge(&state.hub, &judge_pk.value)
+        let Some(judge_bridge) = crate::dispatch::resolve_chat_bridge(&state.hub, &judge_pk.value)
         else {
             crate::attribution::settle_ensemble();
             let err = BridgeError::Config("ensemble judge has no registered bridge".into());

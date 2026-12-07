@@ -2467,7 +2467,7 @@ async fn responses_cross_provider_to_target(
     // Resolved PK id for per-PK telemetry attribution on the emitted
     // UsageEvent (AISIX-Cloud#867).
     let provider_key_id = pk_entry.id.clone();
-    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_bridge(&state.hub, &pk_entry.value)
+    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_chat_bridge(&state.hub, &pk_entry.value)
         .ok_or(ProxyError::ProviderUnavailable)?;
 
     // Faithful Responses → ChatFormat transform; `chat.model` stays the

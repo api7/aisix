@@ -6,14 +6,19 @@ use std::{borrow::Cow, collections::HashMap, time::Instant};
 use aisix_core::{ApiSurface, ProviderKey};
 use aisix_gateway::{
     chat::{gemini_header_service_tier, ChatChoice},
-    gemini::{finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata},
-    BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatMessage, ChatResponse,
-    FinishReason, ServiceTier, SseDecoder, SseEvent, UpstreamErrorView, UpstreamHeaderContext,
-    UpstreamWire, UsageStats,
+    gemini::{
+        chat as gemini_chat, finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata,
+    },
+    media_fetch::{fetch_media_urls, Encoding},
+    tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
+    Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, FinishReason, ServiceTier, SseDecoder, SseEvent, UpstreamErrorView,
+    UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
     apply_default_body_fields, apply_param_renames, apply_temperature_constraint,
 };
+use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderValue};
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -31,9 +36,7 @@ fn base_url(pk: &ProviderKey) -> Result<Url, BridgeError> {
 
 fn endpoint(ctx: &BridgeContext, streaming: bool) -> Result<Url, BridgeError> {
     let mut url = base_url(&ctx.provider_key)?;
-    let model = ctx.model.upstream_model().ok_or_else(|| {
-        BridgeError::InvalidUpstreamConfig("Gemini requires an upstream model name".into())
-    })?;
+    let model = upstream_model(ctx)?;
     let method = if streaming {
         "streamGenerateContent"
     } else {
@@ -48,6 +51,12 @@ fn endpoint(ctx: &BridgeContext, streaming: bool) -> Result<Url, BridgeError> {
         url.query_pairs_mut().append_pair("alt", "sse");
     }
     Ok(url)
+}
+
+fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
+    ctx.model.upstream_model().ok_or_else(|| {
+        BridgeError::InvalidUpstreamConfig("Gemini requires an upstream model name".into())
+    })
 }
 
 /// <https://aistudio.google.com/docs/decisions-api#request>
@@ -107,7 +116,7 @@ pub(crate) fn request_headers(
 
 async fn send(
     ctx: &BridgeContext,
-    body: &Value,
+    mut body: Cow<'_, Value>,
     streaming: bool,
 ) -> Result<reqwest::Response, BridgeError> {
     let pk = &ctx.provider_key;
@@ -115,7 +124,6 @@ async fn send(
         .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
     let headers = request_headers(key, &ctx.request_id, &ctx.header_ctx())?;
     let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
-    let mut body = Cow::Borrowed(body);
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
         apply_param_renames(body, &overrides.param_renames);
@@ -135,6 +143,7 @@ async fn send(
     }
     let bytes =
         aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
+    drop(body);
     let mut request = client
         .post(endpoint(ctx, streaming)?)
         .headers(headers)
@@ -153,6 +162,75 @@ async fn send(
         aisix_gateway::upstream_status_parsed_from_response(resp, UpstreamWire::Vertex, error_view)
     })
     .await)
+}
+
+pub(crate) struct ChatBridge;
+
+#[async_trait]
+impl Bridge for ChatBridge {
+    fn name(&self) -> &'static str {
+        "gemini"
+    }
+
+    fn wire_protocol(&self) -> &'static str {
+        "gemini"
+    }
+
+    async fn chat(
+        &self,
+        req: &ChatFormat,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError> {
+        self.chat_cow(Cow::Borrowed(req), ctx).await
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatFormat,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError> {
+        self.chat_stream_cow(Cow::Borrowed(req), ctx).await
+    }
+
+    async fn chat_cow(
+        &self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError> {
+        let model = upstream_model(ctx)?;
+        let (response, legacy) = send_chat(req, ctx, model, false).await?;
+        let response = gemini_chat::read_response(response, model).await?;
+        Ok(legacy.reply(response))
+    }
+
+    async fn chat_stream_cow(
+        &self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError> {
+        let model = upstream_model(ctx)?;
+        let (response, legacy) = send_chat(req, ctx, model, true).await?;
+        let stream =
+            gemini_chat::stream_response(response, model, "Gemini SSE data", "Gemini SSE tail");
+        Ok(legacy.reply_stream(stream))
+    }
+}
+
+async fn send_chat(
+    req: Cow<'_, ChatFormat>,
+    ctx: &BridgeContext,
+    upstream_model: &str,
+    streaming: bool,
+) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
+    let (req, legacy) = legacy_functions_as_tools(req)?;
+    let fetched =
+        fetch_media_urls(&req, ctx, Encoding::Base64, gemini_chat::needs_media_fetch).await?;
+    let charged = fetched.charge(ctx);
+    let body = gemini_chat::build_request(&req, upstream_model, &fetched)?;
+    drop(fetched);
+    drop(req);
+    let response = send(&charged, Cow::Owned(body), streaming).await?;
+    Ok((response, legacy))
 }
 
 fn in_band_error(raw: &mut Value) -> Option<BridgeError> {
@@ -307,7 +385,7 @@ fn finish(candidate: &Value, has_calls: bool) -> FinishReason {
 }
 
 pub(crate) async fn chat(ctx: &BridgeContext, body: &Value) -> Result<ChatResponse, BridgeError> {
-    let resp = send(ctx, body, false).await?;
+    let resp = send(ctx, Cow::Borrowed(body), false).await?;
     let header_tier = gemini_header_service_tier(resp.headers());
     let raw: Value = aisix_gateway::upstream_json(resp).await?;
     response(raw).map(|r| r.with_fallback_service_tier(header_tier))
@@ -389,7 +467,7 @@ pub(crate) async fn chat_stream(
     ctx: &BridgeContext,
     body: &Value,
 ) -> Result<ChatChunkStream, BridgeError> {
-    let resp = send(ctx, body, true).await?;
+    let resp = send(ctx, Cow::Borrowed(body), true).await?;
     let tier = gemini_header_service_tier(resp.headers());
     let mut bytes = aisix_gateway::upstream_sse_stream(resp);
     let stream = async_stream::try_stream! {

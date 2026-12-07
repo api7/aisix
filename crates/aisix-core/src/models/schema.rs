@@ -5625,6 +5625,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provider_key_accepts_chat_completions_settings() {
+        for entry in [
+            json!({}),
+            json!({"enabled": true, "base": ""}),
+            json!({"enabled": false, "base": "https://chat.example/v2"}),
+        ] {
+            let row =
+                json!({"display_name":"dual", "api_key":"k", "apis":{"chat_completions":entry}});
+            validate_provider_key(&row).unwrap();
+            validate_provider_key_lenient(&row).unwrap();
+        }
+    }
+
     /// The surface key set is closed on the write path, so a typo (or a
     /// surface this release does not serve) fails loudly rather than
     /// sitting in the document doing nothing.

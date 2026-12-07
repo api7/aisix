@@ -198,6 +198,29 @@ impl OpenAiBridge {
         }
         Ok(normalize_api_base(&raw))
     }
+
+    fn chat_url(&self, ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
+        let chat_base = ctx
+            .provider_key
+            .openai_chat_endpoint()
+            .and_then(|endpoint| endpoint.enabled_base());
+        cached_endpoint_url(
+            &ctx.provider_key_id,
+            "openai/chat",
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &ctx.provider_key.provider,
+                chat_base.unwrap_or(""),
+            ],
+            || {
+                let base = match chat_base {
+                    Some(base) => normalize_api_base(base),
+                    None => self.resolve_base(ctx)?,
+                };
+                Ok(format!("{base}/chat/completions"))
+            },
+        )
+    }
 }
 
 fn chat_messages<'a>(
@@ -563,15 +586,7 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
+        let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
@@ -830,15 +845,7 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
+        let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);

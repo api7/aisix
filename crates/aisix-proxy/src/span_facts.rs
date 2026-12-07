@@ -173,6 +173,20 @@ fn upstream_base(
         }),
         _ => None,
     };
+    if native.is_none() && matches!(operation, "chat" | "messages" | "responses") {
+        use crate::dispatch::ChatUpstream;
+        match crate::dispatch::chat_upstream(pk) {
+            ChatUpstream::Gemini => {
+                return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Gemini));
+            }
+            ChatUpstream::Unavailable => return None,
+            ChatUpstream::DefaultBridge => {
+                if let Some(base) = pk.openai_chat_endpoint().and_then(|api| api.enabled_base()) {
+                    return Some(base.to_owned());
+                }
+            }
+        }
+    }
     crate::dispatch::configured_base_url(pk, native)
 }
 

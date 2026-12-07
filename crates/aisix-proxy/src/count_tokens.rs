@@ -511,7 +511,7 @@ async fn dispatch(
     // its decision call included, so a count matches the model the
     // request it sizes would be sent to.
     let budget_gate = crate::budget::gate(state, snapshot)
-        .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
+        .with_credential_surface(crate::dispatch::CredentialSurface::CountTokens);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -554,7 +554,7 @@ async fn dispatch(
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&model_entry),
         &model_name,
-        crate::dispatch::CredentialSurface::Messages,
+        crate::dispatch::CredentialSurface::CountTokens,
     );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         // count_tokens has no upstream equivalent outside the Anthropic

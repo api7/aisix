@@ -198,7 +198,7 @@ impl ModelCaller for ProxyModelCaller<'_> {
             self.snapshot,
             model,
             Some(self.client),
-            crate::dispatch::CredentialSurface::Bridge,
+            crate::dispatch::CredentialSurface::Chat,
         );
         let check_live_budget = || {
             crate::budget::current_resource_gate(self.state).map_or(Ok(()), |budget| {
@@ -232,8 +232,8 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 err.to_string(),
             )));
         }
-        let bridge =
-            crate::dispatch::resolve_bridge(&self.state.hub, &pk_entry.value).ok_or_else(|| {
+        let bridge = crate::dispatch::resolve_chat_bridge(&self.state.hub, &pk_entry.value)
+            .ok_or_else(|| {
                 tracing::warn!(member = %target, "ensemble member has no registered bridge");
                 BridgeError::Config("ensemble member has no registered bridge".to_string())
             })?;
