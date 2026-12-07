@@ -67,9 +67,16 @@ const STREAM_RAW_CHUNK_KEY_HASH = createHash("sha256")
  * Send an HTTP/1.1 request line without a URL client parsing or normalizing
  * its path. This pins the route boundary against the bytes a proxy receives.
  */
-function rawHttpStatus(proxyUrl: string, path: string, host?: string): Promise<number> {
+function rawHttpStatus(
+  proxyUrl: string,
+  path: string,
+  host?: string | string[],
+): Promise<number> {
   const target = new URL(proxyUrl);
   const port = Number(target.port || "80");
+  const hostLines = Array.isArray(host)
+    ? host.map((h) => `Host: ${h}`)
+    : [`Host: ${host ?? target.host}`];
 
   return new Promise<number>((resolve, reject) => {
     const socket = connect({ host: target.hostname, port });
@@ -93,7 +100,7 @@ function rawHttpStatus(proxyUrl: string, path: string, host?: string): Promise<n
       socket.write(
         [
           `GET ${path} HTTP/1.1`,
-          `Host: ${host ?? target.host}`,
+          ...hostLines,
           `Authorization: Bearer ${CALLER_PLAINTEXT}`,
           "Connection: close",
           "",
@@ -1315,20 +1322,12 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
 
     const proxyUrl = app.proxyUrl;
     const port = new URL(proxyUrl).port;
-    await waitConfigPropagation(async () => {
-      try {
-        const r = await fetch(`${proxyUrl}/v1/models`, {
-          headers: { authorization: `Bearer ${gateKey}` },
-        });
-        await r.text();
-        return r.status === 200;
-      } catch {
-        return false;
-      }
-    });
+    const gate = new ProxyClient(proxyUrl, gateKey);
+    await waitConfigPropagation(async () => (await gate.listModels()).status === 200);
 
     expect(await rawHttpStatus(proxyUrl, "/host-check", "ok.ptr-host.example.com")).toBe(401);
     expect(await rawHttpStatus(proxyUrl, "/host-check", "OK.ptr-host.example.com:443")).toBe(401);
+    expect(await rawHttpStatus(proxyUrl, "/host-check", "ok.ptr-host.example.com.")).toBe(401);
 
     for (const host of [
       `localhost:${port}\\.ptr-host.example.com`,
@@ -1338,15 +1337,28 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
       "user@ok.ptr-host.example.com",
       "127%2e0%2e0%2e1.ptr-host.example.com",
       "a_b.ptr-host.example.com",
+      "ok.ptr-host.example.com..",
+      "ok.ptr-host.example.com:",
+      "ok.ptr-host.example.com:65536",
     ]) {
       expect(await rawHttpStatus(proxyUrl, "/host-check", host), host).toBe(404);
     }
+    expect(
+      await rawHttpStatus(proxyUrl, "/host-check", [
+        "ok.ptr-host.example.com",
+        "other.example.com",
+      ]),
+    ).toBe(404);
 
     const res = await harnessRequest(`${proxyUrl}/host-check`, {
       method: "GET",
       headers: { host: "2130706433", "x-aisix-api-key": CALLER_PLAINTEXT },
     });
     expect(res.statusCode).toBe(400);
-    await res.body.text();
+    expect(res.headers["x-aisix-request-id"]).toBeTruthy();
+    const errBody = (await res.body.json()) as {
+      error?: { type?: unknown; message?: unknown };
+    };
+    expect(errBody.error?.type).toBe("invalid_request_error");
   });
 });
