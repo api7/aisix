@@ -29,6 +29,7 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
   let upstream: Server | undefined;
   let app: SpawnedApp | undefined;
   let encoding: string | string[] | undefined;
+  let finishSplitFrame: (() => void) | undefined;
   const seen: Array<{ path: string; method?: string; key?: string | string[]; candidates?: number }> = [];
 
   beforeAll(async () => {
@@ -91,6 +92,11 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
       res.useChunkedEncodingByDefault = false;
       res.writeHead(200, headers);
       // Close TCP after flushing the data without sending TLS close_notify.
+      if (prompt === "split final delimiter") {
+        finishSplitFrame = () => res.write("\n", () => req.socket.destroy());
+        res.write(stream.slice(0, -2) + "\r\n\r");
+        return;
+      }
       res.write(bytes, () => req.socket.destroy());
     });
     upstream = server;
@@ -124,7 +130,7 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  async function chat(prompt: string, model = MODEL, n?: number): Promise<string> {
+  async function startChat(prompt: string, model = MODEL, n?: number): Promise<Response> {
     const response = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
@@ -134,7 +140,11 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
       }),
     });
     expect(response.status).toBe(200);
-    return response.text();
+    return response;
+  }
+
+  async function chat(prompt: string, model = MODEL, n?: number): Promise<string> {
+    return (await startChat(prompt, model, n)).text();
   }
 
   test("finishes after a complete candidate and usage frame", async (ctx) => {
@@ -148,6 +158,31 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     expect(body).toContain("data: [DONE]");
     expect(body).not.toContain("event: error");
     expect(encoding).toBe("identity");
+  });
+
+  test("finishes after the last CRLF delimiter is split across reads", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await startChat("split final delimiter");
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let body = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        body += value;
+        // The upstream sends the LF only after AISIX decoded the frame at the CR.
+        if (finishSplitFrame && body.includes('"finish_reason":"stop"')) {
+          finishSplitFrame();
+          finishSplitFrame = undefined;
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+    expect(body).toContain(TEXT);
+    expect(body).toContain('"total_tokens":5');
+    expect(body).toContain("data: [DONE]");
+    expect(body).not.toContain("event: error");
   });
 
   test("follows a same-origin 307 with the Gemini request and streams the result", async (ctx) => {
