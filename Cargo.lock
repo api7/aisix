@@ -362,6 +362,7 @@ dependencies = [
  "aws-sdk-bedrockruntime",
  "aws-sigv4",
  "aws-smithy-async",
+ "aws-smithy-json",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",

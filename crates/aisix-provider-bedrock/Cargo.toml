@@ -29,7 +29,7 @@ bytes.workspace = true
 base64.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 http.workspace = true
@@ -42,6 +42,7 @@ aws-sigv4.workspace = true
 reqwest.workspace = true
 futures.workspace = true
 aws-smithy-async.workspace = true
+aws-smithy-json.workspace = true
 aws-smithy-runtime-api.workspace = true
 aws-smithy-types.workspace = true
 

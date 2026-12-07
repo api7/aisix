@@ -52,6 +52,7 @@ const INVOKE_REPLY = {
 const SYSTEM = "You are a coding assistant.";
 const QUESTION = "Find TODO in src.";
 const TOOL_OUTPUT = "src/main.rs:3: // TODO";
+const SCHEMA_PROPERTY = "$serde_json::private::RawValue";
 const PARAMETERS = {
   type: "object",
   properties: {
@@ -81,7 +82,18 @@ function requestBody(endpoint: Endpoint, model: string, stream: boolean): unknow
       return {
         model,
         stream,
-        tools: [{ type: "function", function: { name: "grep", description: "Search file contents", parameters: PARAMETERS } }],
+        temperature: 0.7,
+        tools: [{
+          type: "function",
+          function: {
+            name: "grep",
+            description: "Search file contents",
+            parameters: {
+              ...PARAMETERS,
+              properties: { ...PARAMETERS.properties, [SCHEMA_PROPERTY]: { type: "string" } },
+            },
+          },
+        }],
         messages: [
           { role: "system", content: SYSTEM },
           { role: "user", content: QUESTION },
@@ -227,7 +239,11 @@ describe("Bedrock Converse: identical requests send identical bodies", () => {
     for (const s of sent) {
       expect(s.path.endsWith(upstreamPath), s.path).toBe(true);
       expect(Number(s.contentLength)).toBe(Buffer.byteLength(s.raw));
-      expect(() => JSON.parse(s.raw)).not.toThrow();
+      const body = JSON.parse(s.raw);
+      if (endpoint === "/v1/chat/completions") {
+        expect(body.inferenceConfig.temperature).toBe(0.7);
+        expect(body.toolConfig.tools[0].toolSpec.inputSchema.json.properties[SCHEMA_PROPERTY]).toEqual({ type: "string" });
+      }
     }
     // The schema and the replayed arguments both reached Bedrock.
     expect(sent[0].raw).toContain("max_results");
