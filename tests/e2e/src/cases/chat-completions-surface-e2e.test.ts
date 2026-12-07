@@ -49,19 +49,35 @@ describe("the Provider Key Chat Completions surface", () => {
         for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`);
         res.end(done ? "data: [DONE]\n\n" : "");
       };
+      const prompt = body.contents?.[0]?.parts?.[0]?.text;
       const geminiText = { content: { role: "model", parts: [{ text: GEMINI_ANSWER }] }, index: 0 };
       const geminiStop = { finishReason: "STOP", index: 0 };
       switch (url) {
         case HEADROOM:
+          if (prompt === "Compress this old context.") {
+            const contents = structuredClone(body.contents);
+            contents[0].parts[0].text = "Compressed context.";
+            return json(200, { body: { contents }, wire_shape: "gemini", turn_id: "gemini-compression",
+              obligations: [], tokens_before: 40, tokens_after: 18 });
+          }
           return json(503, { error: { message: "Compression service unavailable." } });
         case GEMINI + ":generateContent":
-          if (body.contents?.[0]?.parts?.[0]?.text === "trigger failover") {
+          if (prompt === "trigger failover") {
             return json(503, { error: { code: 503, status: "UNAVAILABLE", message: "Try again." } });
+          }
+          if (prompt === "upstream quota exceeded") {
+            return json(200, { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Upstream quota exceeded." } });
+          }
+          if (prompt === "filtered prompt") {
+            return json(200, { promptFeedback: { blockReason: "SAFETY" }, usageMetadata: { promptTokenCount: 12 } });
           }
           return json(200, { responseId: "gemini-1", candidates: [{ ...geminiText, ...geminiStop }],
             usageMetadata: GEMINI_USAGE });
         case GEMINI + ":streamGenerateContent?alt=sse":
           await new Promise((resolve) => setTimeout(resolve, 10));
+          if (prompt === "truncate generation") {
+            return sse([{ candidates: [geminiText] }, { usageMetadata: GEMINI_USAGE }]);
+          }
           return sse([
             {},
             { responseId: "gemini-1", candidates: [geminiText] },
@@ -104,9 +120,9 @@ describe("the Provider Key Chat Completions surface", () => {
 
     const gemini = { base: `${origin}/v1` };
     const disabled = { enabled: false, base: `${origin}/unused/v1` };
-    const addModel = async (name: string, apis?: object, provider = "byo") => {
+    const addModel = async (name: string, apis?: object, provider = "byo", adapter = "openai") => {
       const key = await seed.createProviderKey({
-        display_name: name, provider, api_key: UPSTREAM_KEY, api_base: `${origin}/shared/v1`, apis,
+        display_name: name, provider, adapter, api_key: UPSTREAM_KEY, api_base: `${origin}/shared/v1`, apis,
       });
       return seed.createModel({
         display_name: name, provider, model_name: UPSTREAM_MODEL, provider_key_id: key.id,
@@ -118,6 +134,7 @@ describe("the Provider Key Chat Completions surface", () => {
     await addModel("empty-chat-base", { chat_completions: { base: "" }, gemini });
     await addModel("default-enabled-chat-base", { chat_completions: { base: `${origin}/chat/v2` } });
     await addModel("custom-chat-base", { chat_completions: { enabled: true, base: `${origin}/chat/v2` }, gemini }, "openai");
+    await addModel("specialized-chat-base", { chat_completions: { base: `${origin}/chat/v2` } }, "openai", "vertex");
     await addModel("gemini-only", { chat_completions: disabled, gemini });
     await addModel("no-chat", { chat_completions: disabled });
     await addModel("all-native-except-chat", {
@@ -149,7 +166,7 @@ describe("the Provider Key Chat Completions surface", () => {
       allowed_models: [
         "legacy", "gemini-declared", "empty-chat-base", "default-enabled-chat-base", "custom-chat-base",
         "gemini-only", "no-chat", "all-native-except-chat", "chat-group",
-        "compatible-only", "headroom-closed", "headroom-open",
+        "compatible-only", "headroom-closed", "headroom-open", "specialized-chat-base",
       ],
     });
     const client = new ProxyClient(app.proxyUrl, CALLER);
@@ -213,6 +230,7 @@ describe("the Provider Key Chat Completions surface", () => {
   for (const [model, url] of [
     ["legacy", DEFAULT_CHAT], ["gemini-declared", DEFAULT_CHAT], ["empty-chat-base", DEFAULT_CHAT],
     ["default-enabled-chat-base", CUSTOM_CHAT], ["custom-chat-base", CUSTOM_CHAT],
+    ["specialized-chat-base", CUSTOM_CHAT],
   ]) {
     test(`dispatches ${model} to ${url}`, async (ctx) => {
       if (!app) return ctx.skip();
@@ -358,6 +376,24 @@ describe("the Provider Key Chat Completions surface", () => {
     expect(seen.slice(offset).map(({ url }) => url)).toEqual([HEADROOM, GEMINI + ":generateContent"]);
   });
 
+  test("passes compressed Gemini history to the selected generation endpoint", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "headroom-open",
+      messages: [{ role: "user", content: "Compress this old context." }, { role: "assistant", content: "OK." }, ASK] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ choices: [{ message: { content: GEMINI_ANSWER } }] });
+    expect(seen.slice(offset)).toMatchObject([{
+      url: HEADROOM, body: { model: UPSTREAM_MODEL },
+    }, {
+      url: GEMINI + ":generateContent", body: { contents: [
+        { role: "user", parts: [{ text: "Compressed context." }] },
+        { role: "model", parts: [{ text: "OK." }] },
+        ...userParts,
+      ] },
+    }]);
+  });
+
   test("rejects a request for audio output before Gemini dispatch", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
@@ -394,4 +430,75 @@ describe("the Provider Key Chat Completions surface", () => {
       expect(metricDelta(before, after, "aisix_llm_requests_total", { ...labels, upstream_protocol: "openai" })).toBe(0);
     });
   }
+
+  test("surfaces a Gemini error envelope inside HTTP 200 and preserves prompt filtering", async (ctx) => {
+    if (!app) return ctx.skip();
+    const request = (content: string) => post(CHAT, { model: "gemini-only", messages: [{ role: "user", content }] });
+    const quota = await request("upstream quota exceeded");
+    expect(quota.status).toBe(429);
+    expect(await quota.json()).toMatchObject({ error: { message: "Upstream quota exceeded." } });
+
+    const filtered = await request("filtered prompt");
+    expect(filtered.status).toBe(200);
+    expect(await filtered.json()).toMatchObject({ choices: [{ finish_reason: "content_filter" }] });
+  });
+
+  test("reports a Gemini stream whose last choice never finished as aborted", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await post(CHAT, { model: "gemini-only", stream: true,
+      messages: [{ role: "user", content: "truncate generation" }], stream_options: { include_usage: true } });
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain(GEMINI_ANSWER);
+    expect(body).toContain("event: error");
+    expect(body).toContain('"type":"stream_aborted"');
+    expect(body).not.toContain("data: [DONE]");
+  });
+
+  test("requests JSON output when the response format descriptor omits its schema", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK],
+      response_format: { type: "json_schema", json_schema: { name: "answer" } } });
+    expect(response.status).toBe(200);
+    expect(seen.slice(offset)).toMatchObject([{
+      url: GEMINI + ":generateContent", body: { generationConfig: { responseMimeType: "application/json" } },
+    }]);
+  });
+
+  test("encodes structured-output unions for a deployment with an arbitrary upstream name", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK], response_format: { type: "json_schema",
+      json_schema: { name: "answer", schema: { type: "object", properties: {
+        optional_text: { type: ["string", "null"] }, value: { type: ["string", "integer"] },
+      } } },
+    } });
+    expect(response.status).toBe(200);
+    expect(seen.slice(offset)).toMatchObject([{
+      url: GEMINI + ":generateContent", body: { generationConfig: { responseMimeType: "application/json",
+        responseSchema: { type: "OBJECT", properties: {
+          optional_text: { type: "STRING", nullable: true },
+          value: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
+        } },
+      } },
+    }]);
+  });
+
+  test("keeps optional tool calls restricted to the allowed function subset", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK],
+      tools: [{ type: "function", function: { name: "weather" } },
+        { type: "function", function: { name: "calendar" } }],
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto", tools: [
+        { type: "function", function: { name: "weather" } },
+      ] } },
+    });
+    expect(response.status).toBe(200);
+    expect(seen.slice(offset)).toEqual([{
+      url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY,
+      body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
+    }]);
+  });
 });

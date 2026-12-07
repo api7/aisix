@@ -202,7 +202,9 @@ impl Bridge for ChatBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let model = upstream_model(ctx)?;
         let (response, legacy) = send_chat(req, ctx, model, false).await?;
-        let response = gemini_chat::read_response(response, model).await?;
+        let response =
+            gemini_chat::read_response(response, model, gemini_chat::ResponseSource::GeminiApi)
+                .await?;
         Ok(legacy.reply(response))
     }
 
@@ -214,7 +216,7 @@ impl Bridge for ChatBridge {
         let model = upstream_model(ctx)?;
         let (response, legacy) = send_chat(req, ctx, model, true).await?;
         let stream =
-            gemini_chat::stream_response(response, model, "Gemini SSE data", "Gemini SSE tail");
+            gemini_chat::stream_response(response, model, gemini_chat::ResponseSource::GeminiApi);
         Ok(legacy.reply_stream(stream))
     }
 }

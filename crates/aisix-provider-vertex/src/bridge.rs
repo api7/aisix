@@ -1045,7 +1045,7 @@ impl VertexBridge {
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
             }
-            gemini_chat::read_response(resp, upstream_id).await
+            gemini_chat::read_response(resp, upstream_id, gemini_chat::ResponseSource::Vertex).await
         })
         .await
     }
@@ -1871,8 +1871,7 @@ impl VertexBridge {
         Ok(gemini_chat::stream_response(
             resp,
             upstream_id,
-            "vertex stream chunk parse",
-            "vertex stream tail parse",
+            gemini_chat::ResponseSource::Vertex,
         ))
     }
 }

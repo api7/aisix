@@ -14,7 +14,7 @@ use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
     function_call_parts, function_response_part, gemini_2_5, gemini_3_or_newer, gemini_model_name,
-    gemini_tool_config, gemini_tools,
+    gemini_tool_config, gemini_tools, restrict_optional_function_calls, single_type,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
@@ -182,13 +182,13 @@ fn gemini_json_output(
         }
     }
     let Some(schema) = json_schema_from_response_format(response_format) else {
-        return Ok(GeminiJsonOutput::None);
+        return Ok(GeminiJsonOutput::MimeOnly);
     };
     Ok(
         if gemini_major_version(upstream_model).is_some_and(|major| major >= 2) {
             GeminiJsonOutput::JsonSchema(schema)
         } else {
-            GeminiJsonOutput::OpenApiSchema(gemini_openapi_schema(&schema))
+            GeminiJsonOutput::OpenApiSchema(gemini_openapi_schema(&schema)?)
         },
     )
 }
@@ -306,34 +306,20 @@ fn gemini_major_version(model: &str) -> Option<u32> {
 ///
 /// The ordering emitted is the order the properties appear in the schema
 /// as this gateway serialises it, so the request is self-consistent.
-fn gemini_openapi_schema(schema: &serde_json::Value) -> serde_json::Value {
+fn gemini_openapi_schema(schema: &serde_json::Value) -> Result<serde_json::Value, BridgeError> {
     let mut out = schema.clone();
     // First narrow the schema to the dialect's vocabulary — this is
     // also what inlines `$ref`, which the dialect has no spelling for —
     // then rewrite what survives into the dialect's own shape.
     apply_schema_limits(&mut out, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-    rewrite_gemini_openapi_schema(&mut out);
-    out
+    rewrite_gemini_openapi_schema(&mut out)?;
+    Ok(out)
 }
 
-fn rewrite_gemini_openapi_schema(schema: &mut serde_json::Value) {
+fn rewrite_gemini_openapi_schema(schema: &mut serde_json::Value) -> Result<(), BridgeError> {
     let Some(obj) = schema.as_object_mut() else {
-        return;
+        return Ok(());
     };
-    match obj.get_mut("type") {
-        Some(serde_json::Value::String(ty)) => *ty = ty.to_ascii_uppercase(),
-        // A union type (`["string","null"]`, how strict mode spells an
-        // optional field) would otherwise reach the wire with lower-case
-        // names Vertex does not recognise.
-        Some(serde_json::Value::Array(types)) => {
-            for ty in types.iter_mut() {
-                if let serde_json::Value::String(ty) = ty {
-                    *ty = ty.to_ascii_uppercase();
-                }
-            }
-        }
-        _ => {}
-    }
     if let Some(properties) = obj.get("properties").and_then(|p| p.as_object()) {
         let ordering: Vec<serde_json::Value> =
             properties.keys().map(|k| k.as_str().into()).collect();
@@ -343,7 +329,7 @@ fn rewrite_gemini_openapi_schema(schema: &mut serde_json::Value) {
     }
     if let Some(properties) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
         for property in properties.values_mut() {
-            rewrite_gemini_openapi_schema(property);
+            rewrite_gemini_openapi_schema(property)?;
         }
     }
     // `items` also has the draft-07 tuple form. Gemini's `Schema.items`
@@ -355,19 +341,60 @@ fn rewrite_gemini_openapi_schema(schema: &mut serde_json::Value) {
     match obj.get_mut("items") {
         Some(serde_json::Value::Array(items)) => {
             for item in items {
-                rewrite_gemini_openapi_schema(item);
+                rewrite_gemini_openapi_schema(item)?;
             }
         }
-        Some(items) => rewrite_gemini_openapi_schema(items),
+        Some(items) => rewrite_gemini_openapi_schema(items)?,
         None => {}
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(branches) = obj.get_mut(key).and_then(|b| b.as_array_mut()) {
             for branch in branches {
-                rewrite_gemini_openapi_schema(branch);
+                rewrite_gemini_openapi_schema(branch)?;
             }
         }
     }
+    encode_openapi_type(obj)
+}
+
+fn encode_openapi_type(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), BridgeError> {
+    use serde_json::{json, Value};
+    let Some(ty) = obj.remove("type") else {
+        return Ok(());
+    };
+    match ty {
+        Value::String(ty) => {
+            obj.insert("type".into(), ty.to_ascii_uppercase().into());
+        }
+        Value::Array(types) => {
+            if let Some(ty) = single_type(&types) {
+                obj.insert("type".into(), ty.to_ascii_uppercase().into());
+                if types.iter().any(|ty| ty == "null") {
+                    obj.insert("nullable".into(), true.into());
+                }
+            } else {
+                if obj.contains_key("anyOf") {
+                    return Err(BridgeError::InvalidRequest(
+                        "response_format.json_schema cannot combine a type union with anyOf on this Gemini deployment".into(),
+                    ));
+                }
+                let alternatives = types
+                    .into_iter()
+                    .map(|ty| match ty {
+                        Value::String(ty) => json!({"type": ty.to_ascii_uppercase()}),
+                        ty => json!({"type": ty}),
+                    })
+                    .collect();
+                obj.insert("anyOf".into(), Value::Array(alternatives));
+            }
+        }
+        ty => {
+            obj.insert("type".into(), ty);
+        }
+    }
+    Ok(())
 }
 
 /// A user turn's `parts[]`, in the caller's order: text, then media as
@@ -658,7 +685,7 @@ fn build_gemini_request_with(
                 .collect()
         },
     });
-    let tools = match req.extra.get("tools") {
+    let mut tools = match req.extra.get("tools") {
         Some(tools) => gemini_tools(tools, upstream_model)?,
         None => None,
     };
@@ -666,7 +693,10 @@ fn build_gemini_request_with(
     // the same way on every request. A calling mode with nothing to call
     // is meaningless; the choice is dropped with the (absent) tools.
     let tool_config = match req.extra.get("tool_choice") {
-        Some(choice) => gemini_tool_config(choice)?,
+        Some(choice) => {
+            restrict_optional_function_calls(choice, &mut tools)?;
+            gemini_tool_config(choice)?
+        }
         None => None,
     }
     .filter(|_| tools.is_some());
@@ -1187,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_openapi_dialect_inlines_definitions_and_uppercases_union_types() {
+    fn gemini_openapi_dialect_inlines_definitions_and_represents_type_unions() {
         // The dialect is an OpenAPI `Schema` object: it rejects members
         // by name, so `$defs` cannot ride along and `$ref` has no
         // spelling. The definitions are inlined and the blocks removed
@@ -1220,9 +1250,27 @@ mod tests {
         assert_eq!(pet["properties"]["kind"]["type"], "STRING");
         assert!(pet.get("additionalProperties").is_none());
         assert_eq!(
-            schema["properties"]["nickname"]["type"],
-            serde_json::json!(["STRING", "NULL"])
+            schema["properties"]["nickname"],
+            serde_json::json!({"type": "STRING", "nullable": true})
         );
+    }
+
+    #[test]
+    fn legacy_schema_refuses_an_intersection_of_two_alternatives() {
+        let schema = serde_json::json!({"type": ["string", "integer"], "anyOf": [
+            {"type": "string", "minLength": 2},
+            {"type": "integer", "minimum": 5},
+        ]});
+        let req = gemini_request_with_response_format(json_schema_format(schema.clone()));
+        let error = build_gemini_request(&req, "gemini-1.5-pro").unwrap_err();
+        assert!(
+            matches!(error, BridgeError::InvalidRequest(message) if message.contains("response_format.json_schema"))
+        );
+        let config = build_gemini_request(&req, "gemini-2.5-flash")
+            .unwrap()
+            .generation_config
+            .unwrap();
+        assert_eq!(config.response_json_schema, Some(schema));
     }
 
     #[test]

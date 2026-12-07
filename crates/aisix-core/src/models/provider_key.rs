@@ -423,12 +423,10 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
-    /// The Chat Completions override follows the provider key selected for
-    /// the upstream attempt. Platform adapters use their own endpoints.
+    /// The OpenAI Chat configuration follows the Hub's provider and adapter precedence.
     pub fn openai_chat_endpoint(&self) -> Option<&ChatCompletionsEndpoint> {
         match (self.provider.as_str(), self.adapter) {
-            (_, Some(Adapter::Vertex | Adapter::Bedrock | Adapter::AzureOpenai))
-            | ("anthropic", _) => None,
+            ("anthropic", _) => None,
             ("openai", _) | (_, Some(Adapter::Openai)) => {
                 self.apis.as_ref()?.chat_completions.as_ref()
             }

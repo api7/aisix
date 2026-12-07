@@ -13,12 +13,24 @@ use crate::{
 use super::tools::{tool_call_from_function_call, GeminiFunctionCall};
 use super::{finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata};
 
+#[derive(Clone, Copy)]
+pub enum ResponseSource {
+    GeminiApi,
+    Vertex,
+}
+
 pub async fn read_response(
     response: reqwest::Response,
     upstream_model: &str,
+    source: ResponseSource,
 ) -> Result<ChatResponse, BridgeError> {
     let header_tier = gemini_header_service_tier(response.headers());
-    let parsed = crate::upstream_json(response).await?;
+    let parsed = match source {
+        ResponseSource::GeminiApi => {
+            crate::decode_success_body(response, UpstreamWire::Vertex).await?
+        }
+        ResponseSource::Vertex => crate::upstream_json(response).await?,
+    };
     Ok(gemini_response_into_chat_response(parsed, upstream_model)
         .with_fallback_service_tier(header_tier))
 }
@@ -26,9 +38,12 @@ pub async fn read_response(
 pub fn stream_response(
     response: reqwest::Response,
     upstream_model: &str,
-    chunk_context: &'static str,
-    tail_context: &'static str,
+    source: ResponseSource,
 ) -> ChatChunkStream {
+    let (chunk_context, tail_context) = match source {
+        ResponseSource::GeminiApi => ("Gemini SSE data", "Gemini SSE tail"),
+        ResponseSource::Vertex => ("vertex stream chunk parse", "vertex stream tail parse"),
+    };
     let upstream_model = upstream_model.to_owned();
     let header_tier = gemini_header_service_tier(response.headers());
     let mut byte_stream = Box::pin(crate::upstream_sse_stream(response));
@@ -62,6 +77,11 @@ pub fn stream_response(
             if eof {
                 break;
             }
+        }
+        if matches!(source, ResponseSource::GeminiApi)
+            && state.choices.values().any(|choice| !choice.finished)
+        {
+            Err(BridgeError::StreamAborted)?;
         }
     })
 }
@@ -102,6 +122,7 @@ struct GeminiStreamState {
 #[derive(Default)]
 struct GeminiStreamChoice {
     emitted_role: bool,
+    finished: bool,
     tool_calls: usize,
     images: usize,
 }
@@ -182,6 +203,7 @@ fn gemini_chunk_into_chat_chunks(
                 choice.emitted_role = true;
                 terminal.delta = role();
             }
+            choice.finished = true;
             terminal.finish_reason = Some(FinishReason::ContentFilter);
         }
         terminal.usage = usage.take();
@@ -213,6 +235,7 @@ fn gemini_chunk_into_chat_chunks(
                 map_gemini_finish_reason(Some(s))
             }
         });
+        choice.finished |= finish_reason.is_some();
         let emit_role = !choice.emitted_role
             && (!text.is_empty()
                 || !reasoning.is_empty()

@@ -311,6 +311,57 @@ pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, Bridge
     Ok(Some(json!({ "functionCallingConfig": config })))
 }
 
+/// Restrict declarations when the caller allows a subset of optional tool calls.
+pub(super) fn restrict_optional_function_calls(
+    choice: &Value,
+    tools: &mut Option<Vec<Value>>,
+) -> Result<(), BridgeError> {
+    if choice["type"] != "allowed_tools" || choice["allowed_tools"]["mode"] != "auto" {
+        return Ok(());
+    }
+    let invalid = || {
+        BridgeError::InvalidRequest(
+            "tool_choice.allowed_tools.tools must name declared function tools".into(),
+        )
+    };
+    let allowed = choice["allowed_tools"]["tools"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    let names = allowed
+        .iter()
+        .map(|tool| {
+            if !matches!(tool["type"].as_str(), None | Some("function")) {
+                return None;
+            }
+            tool.pointer("/function/name")
+                .or_else(|| tool.get("name"))
+                .and_then(Value::as_str)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    if names.is_empty() {
+        *tools = None;
+        return Ok(());
+    }
+    let declarations = tools
+        .as_mut()
+        .and_then(|tools| tools.first_mut())
+        .and_then(|tool| tool["functionDeclarations"].as_array_mut())
+        .ok_or_else(invalid)?;
+    if names
+        .iter()
+        .any(|name| !declarations.iter().any(|tool| tool["name"] == *name))
+    {
+        return Err(invalid());
+    }
+    declarations.retain(|tool| {
+        tool["name"]
+            .as_str()
+            .is_some_and(|name| names.contains(&name))
+    });
+    Ok(())
+}
+
 /// Gemini's signature (standard base64) → the URL-safe, unpadded form
 /// carried in an id.
 fn encode_signature(signature: &str) -> String {
@@ -567,7 +618,7 @@ pub(super) fn gemini_function_parameters(schema: &Value) -> GeminiParameters {
 }
 
 /// The non-null member of a `[X]` or `[X, "null"]` type list.
-fn single_type(types: &[Value]) -> Option<&str> {
+pub(super) fn single_type(types: &[Value]) -> Option<&str> {
     let mut named = types
         .iter()
         .filter_map(Value::as_str)
