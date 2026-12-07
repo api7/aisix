@@ -298,14 +298,7 @@ fn timeout_cause_suffix(cause: &str) -> String {
     }
 }
 
-/// A non-chat operation a Bridge may or may not implement.
-///
-/// The value domain is closed on purpose: it names exactly the three
-/// [`Bridge`] methods that ship a default implementation, and it is what
-/// [`BridgeError::UnsupportedCapability`] carries. Before it existed the
-/// proxy decided the 501 by searching the error's message text for a
-/// phrase, so rewording the sentence below would have silently turned a
-/// 501 into a 500 with nothing to catch it.
+/// An operation or output a bridge may be unable to provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeCapability {
     /// [`Bridge::embed`] — `/v1/embeddings`.
@@ -319,6 +312,8 @@ pub enum BridgeCapability {
     /// [`Bridge::anthropic_messages`] and [`Bridge::anthropic_count_tokens`]
     /// — `/v1/messages` served on the platform's own Claude routes.
     AnthropicMessages,
+    /// Audio output from Chat Completions.
+    ChatAudioOutput,
 }
 
 impl BridgeCapability {
@@ -330,6 +325,7 @@ impl BridgeCapability {
             Self::TextCompletions => "text completions",
             Self::ImageGeneration => "image generation",
             Self::AnthropicMessages => "Anthropic messages",
+            Self::ChatAudioOutput => "Chat Completions audio output",
         }
     }
 }
@@ -1281,6 +1277,7 @@ impl BridgeError {
     pub fn http_status(&self) -> u16 {
         match self {
             BridgeError::RedriveRateLimited { .. } => 429,
+            BridgeError::UnsupportedCapability(BridgeCapability::ChatAudioOutput) => 501,
             BridgeError::Timeout { .. } => 504,
             BridgeError::UpstreamStatus {
                 status,
@@ -1388,6 +1385,9 @@ impl BridgeError {
     pub fn error_type(&self) -> &'static str {
         match self {
             BridgeError::Headroom { .. } => "headroom_error",
+            BridgeError::UnsupportedCapability(BridgeCapability::ChatAudioOutput) => {
+                "not_implemented"
+            }
             BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
             BridgeError::Timeout { .. } => "timeout",
             BridgeError::UpstreamStatus { .. }

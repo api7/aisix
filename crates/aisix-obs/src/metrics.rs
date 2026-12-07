@@ -3363,14 +3363,13 @@ fn valid_client_label(label: &str) -> bool {
 pub struct RequestLabels<'a> {
     pub endpoint: &'a str,
     pub inbound_protocol: &'a str,
-    /// The upstream API protocol the selected target actually speaks —
-    /// the ProviderKey adapter's wire value, as resolved by the SAME
-    /// two-tier rule dispatch uses (AISIX-Cloud#1403).
+    /// Upstream wire protocol for the selected target. A protocol selected
+    /// during dispatch overrides the ProviderKey's default bridge protocol.
     ///
     /// A bounded set: `openai` / `anthropic` / `bedrock` / `vertex` /
-    /// `azure-openai`, plus `unknown` for a request that never selected
-    /// an upstream (a pre-dispatch rejection, or a non-inference route
-    /// like `/mcp`). Distinct from `inbound_protocol`, which is the
+    /// `azure-openai` / `gemini`, plus `unknown` for a request that never
+    /// selected an upstream (a pre-dispatch rejection, or a non-inference
+    /// route like `/mcp`). Distinct from `inbound_protocol`, which is the
     /// protocol the CALLER spoke: a request arriving on `/v1/messages`
     /// and served by an OpenAI-shape upstream carries
     /// `inbound_protocol="anthropic", upstream_protocol="openai"`.
@@ -3495,14 +3494,13 @@ impl RequestLabels<'_> {
 pub struct UsageLabels<'a> {
     pub endpoint: &'a str,
     pub inbound_protocol: &'a str,
-    /// The upstream API protocol the selected target actually speaks —
-    /// the ProviderKey adapter's wire value, as resolved by the SAME
-    /// two-tier rule dispatch uses (AISIX-Cloud#1403).
+    /// Upstream wire protocol for the selected target. A protocol selected
+    /// during dispatch overrides the ProviderKey's default bridge protocol.
     ///
     /// A bounded set: `openai` / `anthropic` / `bedrock` / `vertex` /
-    /// `azure-openai`, plus `unknown` for a request that never selected
-    /// an upstream (a pre-dispatch rejection, or a non-inference route
-    /// like `/mcp`). Distinct from `inbound_protocol`, which is the
+    /// `azure-openai` / `gemini`, plus `unknown` for a request that never
+    /// selected an upstream (a pre-dispatch rejection, or a non-inference
+    /// route like `/mcp`). Distinct from `inbound_protocol`, which is the
     /// protocol the CALLER spoke: a request arriving on `/v1/messages`
     /// and served by an OpenAI-shape upstream carries
     /// `inbound_protocol="anthropic", upstream_protocol="openai"`.
@@ -3640,12 +3638,9 @@ pub struct UsageEventLabels<'a> {
     /// the request and usage families carry, so an operator can align
     /// this counter with them under `sum by (upstream_protocol)`.
     ///
-    /// Must be read off the SAME ProviderKey row as the id and name
-    /// beside it (`usage_attr::ResolvedPk`), never looked up separately:
-    /// three dimensions describing three different keys is exactly the
-    /// drift `PkLabels` exists to prevent. `unknown` when nothing was
-    /// resolved — the pre-dispatch failures, and the tunnels that have
-    /// no LLM upstream at all (`/mcp`, `/a2a`).
+    /// Uses the default protocol of the same key as the id and name beside
+    /// it, or a protocol explicitly chosen for this dispatch. Pre-dispatch
+    /// failures and routes without an LLM upstream use `unknown`.
     pub upstream_protocol: &'a str,
 }
 

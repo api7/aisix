@@ -17,7 +17,7 @@
 //! Returns typed [`ProxyError`] variants so the caller's `?`
 //! plumbing flows naturally.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aisix_core::resource::ResourceEntry;
@@ -68,6 +68,34 @@ pub(crate) fn resolve_bridge(hub: &Hub, provider_key: &ProviderKey) -> Option<Ar
     hub.dispatch_two_tier(provider_key)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatUpstream {
+    DefaultBridge,
+    Gemini,
+    Unavailable,
+}
+
+/// Decide from the key of the concrete target, including every fallback attempt.
+pub(crate) fn chat_upstream(key: &ProviderKey) -> ChatUpstream {
+    if key.openai_chat_endpoint().is_none_or(|api| api.enabled) {
+        ChatUpstream::DefaultBridge
+    } else if key.apis.as_ref().is_some_and(|apis| apis.gemini.is_some()) {
+        ChatUpstream::Gemini
+    } else {
+        ChatUpstream::Unavailable
+    }
+}
+
+pub(crate) fn resolve_chat_bridge(hub: &Hub, key: &ProviderKey) -> Option<Arc<dyn Bridge>> {
+    static GEMINI: LazyLock<Arc<dyn Bridge>> =
+        LazyLock::new(|| Arc::new(crate::gemini::native::ChatBridge));
+    match chat_upstream(key) {
+        ChatUpstream::DefaultBridge => resolve_bridge(hub, key),
+        ChatUpstream::Gemini => Some(Arc::clone(&GEMINI)),
+        ChatUpstream::Unavailable => None,
+    }
+}
+
 /// Look up the `ProviderKey` a given `Model` references. Returns a
 /// 400 if the Model is a virtual router (those don't dispatch
 /// directly — caller should walk `routing.targets` first), or if the
@@ -105,12 +133,14 @@ pub(crate) fn resolve_provider_key(
 pub(crate) enum CredentialSurface {
     #[default]
     Bridge,
+    Chat,
     Embeddings,
     OpenAiOperation,
     Bearer,
     Rerank,
     Decisions,
     Messages,
+    CountTokens,
     Responses {
         additional_tools: bool,
     },
@@ -127,7 +157,9 @@ impl CredentialSurface {
             }
         };
         match self {
-            Self::Messages if serves_natively_with(model, Some(key), ApiSurface::Messages) => {
+            Self::Messages | Self::CountTokens
+                if serves_natively_with(model, Some(key), ApiSurface::Messages) =>
+            {
                 Some("x-api-key")
             }
             Self::Responses { additional_tools }
@@ -136,6 +168,11 @@ impl CredentialSurface {
                 Some("authorization")
             }
             Self::Gemini if serves_natively_with(model, Some(key), ApiSurface::Gemini) => {
+                Some("x-goog-api-key")
+            }
+            Self::Chat | Self::Gemini | Self::Messages | Self::Responses { .. }
+                if chat_upstream(key) == ChatUpstream::Gemini =>
+            {
                 Some("x-goog-api-key")
             }
             Self::OpenAiOperation if is_azure_key(key) => Some(azure_slot()),

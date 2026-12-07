@@ -1,5 +1,15 @@
 //! Google Gemini response fields shared by Vertex AI and the Gemini API.
 
+mod request;
+mod response;
+mod tools;
+
+/// Translation between Chat and Gemini GenerateContent.
+pub mod chat {
+    pub use super::request::{build_request, needs_media_fetch};
+    pub use super::response::{read_response, stream_response, ResponseSource};
+}
+
 use serde::Deserialize;
 
 use crate::{FinishReason, ServiceTier, UsageStats};

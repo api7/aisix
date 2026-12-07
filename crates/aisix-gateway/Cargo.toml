@@ -13,10 +13,12 @@ aisix-core = { path = "../aisix-core" }
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+async-stream = "0.3"
 reqwest.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 http.workspace = true

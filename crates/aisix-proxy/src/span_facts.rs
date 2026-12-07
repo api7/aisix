@@ -173,6 +173,20 @@ fn upstream_base(
         }),
         _ => None,
     };
+    if native.is_none() && matches!(operation, "chat" | "messages" | "responses") {
+        use crate::dispatch::ChatUpstream;
+        match crate::dispatch::chat_upstream(pk) {
+            ChatUpstream::Gemini => {
+                return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Gemini));
+            }
+            ChatUpstream::Unavailable => return None,
+            ChatUpstream::DefaultBridge => {
+                if let Some(base) = pk.openai_chat_endpoint().and_then(|api| api.enabled_base()) {
+                    return Some(base.to_owned());
+                }
+            }
+        }
+    }
     crate::dispatch::configured_base_url(pk, native)
 }
 
@@ -232,6 +246,42 @@ pub(crate) fn chat_params(req: &aisix_gateway::ChatFormat) -> aisix_obs::GenAiRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_the_selected_chat_surface_address() {
+        let mut pk: ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "k", "api_key": "k", "provider": "byo", "adapter": "openai",
+            "api_base": "https://shared.example/v1", "apis": {
+                "chat_completions": {"base": "https://chat.example/v2", "enabled": false},
+                "gemini": {"base": "https://gemini.example/v1"},
+                "messages": {"base": "https://messages.example"},
+            }
+        }))
+        .unwrap();
+        let model: Model = serde_json::from_str(
+            r#"{"display_name":"m","provider":"byo","model_name":"x","provider_key_id":"pk"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
+            Some("https://gemini.example/v1")
+        );
+        assert_eq!(
+            upstream_base(&model, &pk, "messages", "anthropic", false).as_deref(),
+            Some("https://messages.example")
+        );
+        pk.apis
+            .as_mut()
+            .unwrap()
+            .chat_completions
+            .as_mut()
+            .unwrap()
+            .enabled = true;
+        assert_eq!(
+            upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
+            Some("https://chat.example/v2")
+        );
+    }
 
     /// A Responses attempt rerouted to the bridge because the request
     /// declares `additional_tools` reports the address the bridge dialled,

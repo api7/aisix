@@ -635,7 +635,7 @@ where
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: None,
-            gemini_target: None,
+            target_filter: None,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -1443,6 +1443,50 @@ pub(crate) fn filter_attempt_models(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TargetFilter<'a> {
+    Chat,
+    Messages,
+    Responses { additional_tools: bool },
+    Gemini(&'a (dyn Fn(&Model) -> bool + Sync)),
+}
+
+impl TargetFilter<'_> {
+    pub(crate) fn admits(self, snapshot: &AisixSnapshot, model: &Model) -> bool {
+        use crate::dispatch::{self, ChatUpstream};
+        if let Self::Gemini(admits) = self {
+            return admits(model);
+        }
+        let key = model
+            .provider_key_id
+            .as_deref()
+            .and_then(|id| snapshot.provider_keys.get_by_id(id));
+        let Some(key) =
+            key.filter(|key| dispatch::chat_upstream(&key.value) == ChatUpstream::Unavailable)
+        else {
+            return true;
+        };
+        match self {
+            Self::Messages => dispatch::serves_natively_with(
+                model,
+                Some(&key.value),
+                aisix_core::ApiSurface::Messages,
+            ),
+            Self::Responses { additional_tools } => {
+                dispatch::responses_served_natively_with(model, Some(&key.value), additional_tools)
+            }
+            Self::Chat | Self::Gemini(_) => false,
+        }
+    }
+
+    pub(crate) fn unavailable(self) -> ProxyError {
+        match self {
+            Self::Gemini(_) => crate::gemini::unsupported_target(),
+            _ => ProxyError::ProviderUnavailable,
+        }
+    }
+}
+
 /// Per-request routing inputs threaded into [`resolve_attempt_models`]: the
 /// tags that gate tag/metadata routing, the raw material for the
 /// `consistent_hash` hash key (the inbound headers plus the caller's API key
@@ -1465,9 +1509,8 @@ pub(crate) struct RoutingRequest<'a> {
     /// can read that context are attempted first, ahead of the strategy's
     /// order. `None` everywhere else.
     pub context_origin: Option<&'a crate::responses_affinity::Origin>,
-    /// On Gemini requests, only targets that can serve the generation
-    /// protocol participate in balancing and consume a fallback slot.
-    pub gemini_target: Option<&'a (dyn Fn(&Model) -> bool + Sync)>,
+    /// Only compatible targets participate in balancing and consume fallback slots.
+    pub target_filter: Option<TargetFilter<'a>>,
     /// The request's budget gate. A target whose provider key's budget is
     /// exhausted is not a candidate, and a direct model on one is refused.
     /// `None` only in tests that exercise no budget.
@@ -1567,11 +1610,11 @@ pub(crate) fn resolve_attempt_models(
     req: RoutingRequest<'_>,
 ) -> Result<Vec<AttemptModel>, ProxyError> {
     let Some(routing) = virtual_model.routing.as_ref() else {
-        if req
-            .gemini_target
-            .is_some_and(|admits| !admits(virtual_model))
+        if let Some(filter) = req
+            .target_filter
+            .filter(|f| !f.admits(snapshot, virtual_model))
         {
-            return Err(crate::gemini::unsupported_target());
+            return Err(filter.unavailable());
         }
         if let Some(gate) = req.budget {
             gate.check_model(
@@ -1665,15 +1708,15 @@ pub(crate) fn resolve_attempt_models(
         }
         None => eligible,
     };
-    if let Some(admits) = req.gemini_target {
+    if let Some(filter) = req.target_filter {
         eligible.retain(|t| {
             snapshot
                 .models
                 .get_by_name(&t.model)
-                .is_none_or(|e| admits(&e.value))
+                .is_none_or(|e| filter.admits(snapshot, &e.value))
         });
         if eligible.is_empty() {
-            return Err(crate::gemini::unsupported_target());
+            return Err(filter.unavailable());
         }
     }
     let filtered_routing = Routing {

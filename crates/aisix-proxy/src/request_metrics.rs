@@ -293,8 +293,10 @@ impl<'a> LastTarget<'a> {
             // `ResolvedPk::resolve(snap, "")` — that one reports the id
             // verbatim, and an empty `provider_key_id` label would be a
             // third value alongside `unknown` and the real ids.
-            pk: (!resolved.provider_key_id.is_empty())
-                .then(|| crate::usage_attr::ResolvedPk::resolve(snap, &resolved.provider_key_id)),
+            pk: (!resolved.provider_key_id.is_empty()).then(|| {
+                crate::usage_attr::ResolvedPk::resolve(snap, &resolved.provider_key_id)
+                    .with_egress_protocol(resolved.upstream_protocol)
+            }),
         }
     }
 

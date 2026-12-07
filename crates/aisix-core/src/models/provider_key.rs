@@ -100,8 +100,7 @@ pub struct ProviderKey {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub azure_cohere: bool,
 
-    /// API surfaces this upstream serves natively, beyond the one its
-    /// `adapter` already implies, and the base URL each one lives at.
+    /// Native API surfaces and their base URLs for this upstream.
     ///
     /// One upstream account often exposes more than one protocol, on
     /// different paths of the same host — an OpenAI-compatible
@@ -192,11 +191,7 @@ pub struct ProviderKey {
 
 /// The API surfaces a Provider Key can declare in [`ProviderKey::apis`].
 ///
-/// Only surfaces whose native path the gateway can choose *instead of*
-/// translating belong here — declaring one is a statement about which of
-/// the two it takes. `/v1/chat/completions` is deliberately absent: every
-/// path reaches it through a provider bridge at `api_base`, so there is
-/// no choice to declare.
+/// These are the protocols that declare a native passthrough path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiSurface {
     /// OpenAI-wire `/v1/responses`.
@@ -229,6 +224,8 @@ pub enum ApiSurface {
 ///   gets the request translated to chat completions instead of 404'd
 ///   upstream.
 ///
+/// - `chat_completions` can override the OpenAI Chat Completions base URL
+///   or disable that surface for a key using the OpenAI protocol family.
 /// - `gemini` enables native Google Gemini generation for Gemini requests.
 ///   Without this entry, the gateway translates those requests to chat.
 ///
@@ -243,6 +240,10 @@ pub struct ProviderApis {
     /// Anthropic-wire `/v1/messages` (and `/v1/messages/count_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<ApiEndpoint>,
+
+    /// OpenAI Chat Completions settings for an OpenAI-compatible key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_completions: Option<ChatCompletionsEndpoint>,
 
     /// Google Gemini generateContent and streamGenerateContent. Set `base`
     /// to the versioned Gemini API root. When omitted, the gateway uses
@@ -279,6 +280,35 @@ pub struct ApiEndpoint {
     /// value is treated as "no override" at resolution time instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+}
+
+/// The OpenAI Chat Completions surface on an OpenAI-compatible key.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct ChatCompletionsEndpoint {
+    /// Whether the gateway can send OpenAI Chat Completions requests to
+    /// this key. Set to `false` to translate them to Gemini when `gemini`
+    /// is declared. Without a Gemini entry, this key cannot serve requests
+    /// that require the Chat Completions surface.
+    #[serde(default = "default_chat_completions_enabled")]
+    pub enabled: bool,
+
+    /// Base URL for OpenAI Chat Completions requests. If omitted or empty,
+    /// the gateway uses the key's usual base URL for Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+fn default_chat_completions_enabled() -> bool {
+    true
+}
+
+impl ChatCompletionsEndpoint {
+    pub fn enabled_base(&self) -> Option<&str> {
+        self.base
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| self.enabled && !base.is_empty())
+    }
 }
 
 /// TLS settings for connections to one Provider Key's `api_base`.
@@ -393,6 +423,17 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
+    /// The OpenAI Chat configuration follows the Hub's provider and adapter precedence.
+    pub fn openai_chat_endpoint(&self) -> Option<&ChatCompletionsEndpoint> {
+        match (self.provider.as_str(), self.adapter) {
+            ("anthropic", _) => None,
+            ("openai", _) | (_, Some(Adapter::Openai)) => {
+                self.apis.as_ref()?.chat_completions.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// Whether embeddings and reranking use the native Cohere API in Foundry.
     pub fn uses_azure_cohere(&self) -> bool {
         self.azure_cohere && self.adapter == Some(Adapter::AzureOpenai)
