@@ -115,16 +115,21 @@ pub(crate) fn request_headers(
     Ok(headers)
 }
 
+enum Generation {
+    Once,
+    NativeStream,
+    ChatStream,
+}
+
 async fn send(
     ctx: &BridgeContext,
     mut body: Cow<'_, Value>,
-    streaming: bool,
+    generation: Generation,
 ) -> Result<reqwest::Response, BridgeError> {
     let pk = &ctx.provider_key;
     let key = crate::dispatch::require_api_key(pk, &ctx.model)
         .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
-    let headers = request_headers(key, &ctx.request_id, &ctx.header_ctx())?;
-    let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
+    let mut headers = request_headers(key, &ctx.request_id, &ctx.header_ctx())?;
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
         apply_param_renames(body, &overrides.param_renames);
@@ -146,10 +151,27 @@ async fn send(
         aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
     drop(body);
     let model = upstream_model(ctx)?;
-    let mut request = client
-        .post(endpoint(pk, model, streaming)?)
-        .headers(headers)
-        .body(bytes);
+    let streaming = !matches!(generation, Generation::Once);
+    let url = endpoint(pk, model, streaming)?;
+    let preserve_framing = matches!(generation, Generation::ChatStream)
+        && url.scheme() == "https"
+        && headers.get(header::ACCEPT_ENCODING).is_none_or(|value| {
+            value
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"identity")
+        });
+    let conn = pk.upstream_connection();
+    let client = if preserve_framing {
+        // Automatic decompression removes the original Content-Length.
+        headers
+            .entry(header::ACCEPT_ENCODING)
+            .or_insert(HeaderValue::from_static("identity"));
+        crate::http_client::raw_relay_client_for(conn.as_ref())
+    } else {
+        crate::http_client::client_for(conn.as_ref())
+    };
+    let mut request = client.post(url).headers(headers).body(bytes);
     if !streaming {
         if let Some(deadline) = ctx.deadline {
             request = request.timeout(deadline);
@@ -157,8 +179,12 @@ async fn send(
     }
     let prepared = headroom::prepare(request, Wire::Gemini, model).await?;
     let connect = if streaming { ctx.deadline } else { None };
-    let resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
+    let mut resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
     if resp.status().is_success() {
+        if preserve_framing {
+            resp.extensions_mut()
+                .insert(gemini_chat::PreservedHttpFraming);
+        }
         return Ok(resp);
     }
     Err(aisix_gateway::upstream_error_within(connect, resp, |resp| {
@@ -251,7 +277,12 @@ async fn send_chat(
     drop(fetched);
     drop(req);
     crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);
-    let response = send(&charged, Cow::Owned(body), streaming).await?;
+    let generation = if streaming {
+        Generation::ChatStream
+    } else {
+        Generation::Once
+    };
+    let response = send(&charged, Cow::Owned(body), generation).await?;
     Ok((response, legacy))
 }
 
@@ -407,7 +438,7 @@ fn finish(candidate: &Value, has_calls: bool) -> FinishReason {
 }
 
 pub(crate) async fn chat(ctx: &BridgeContext, body: &Value) -> Result<ChatResponse, BridgeError> {
-    let resp = send(ctx, Cow::Borrowed(body), false).await?;
+    let resp = send(ctx, Cow::Borrowed(body), Generation::Once).await?;
     let header_tier = gemini_header_service_tier(resp.headers());
     let raw: Value = aisix_gateway::upstream_json(resp).await?;
     response(raw).map(|r| r.with_fallback_service_tier(header_tier))
@@ -489,7 +520,7 @@ pub(crate) async fn chat_stream(
     ctx: &BridgeContext,
     body: &Value,
 ) -> Result<ChatChunkStream, BridgeError> {
-    let resp = send(ctx, Cow::Borrowed(body), true).await?;
+    let resp = send(ctx, Cow::Borrowed(body), Generation::NativeStream).await?;
     let tier = gemini_header_service_tier(resp.headers());
     let mut bytes = aisix_gateway::upstream_sse_stream(resp);
     let stream = async_stream::try_stream! {

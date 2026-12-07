@@ -292,9 +292,7 @@ pub fn transport_error_message(err: &reqwest::Error) -> String {
 pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     use std::io::ErrorKind;
 
-    let mut source = Some(err);
-    while let Some(cause) = source {
-        source = cause.source();
+    for cause in transport_causes(err) {
         if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
             return Some(match tls {
                 rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
@@ -318,11 +316,32 @@ pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&
             if reason.is_some() {
                 return reason;
             }
-            // io::Error::source() skips the wrapped error itself.
-            source = io.get_ref().map(|inner| inner as _).or(source);
         }
     }
     None
+}
+
+pub(crate) fn transport_has_io_kind(
+    err: &(dyn std::error::Error + 'static),
+    kind: std::io::ErrorKind,
+) -> bool {
+    transport_causes(err).any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == kind)
+    })
+}
+
+fn transport_causes<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(err), |cause| {
+        // io::Error::source() skips the wrapped error itself.
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref().map(|inner| inner as _))
+            .or_else(|| cause.source())
+    })
 }
 
 /// Classify a response read failure and carry its safe transport cause.
@@ -469,6 +488,16 @@ pub fn redact_url(url: &reqwest::Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_for_the_typed_io_cause_inside_wrapped_errors() {
+        use std::io::{Error, ErrorKind};
+
+        let eof = Error::other(Error::from(ErrorKind::UnexpectedEof));
+        let reset = Error::other(Error::from(ErrorKind::ConnectionReset));
+        assert!(transport_has_io_kind(&eof, ErrorKind::UnexpectedEof));
+        assert!(!transport_has_io_kind(&reset, ErrorKind::UnexpectedEof));
+    }
 
     #[test]
     fn json_body_is_the_serialization_in_a_buffer_of_exactly_its_length() {

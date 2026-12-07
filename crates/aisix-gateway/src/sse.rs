@@ -405,6 +405,10 @@ impl SseDecoder {
         }
     }
 
+    pub(crate) fn at_frame_boundary(&self) -> bool {
+        self.overflow.is_none() && self.frames.buffered().is_empty()
+    }
+
     /// Feed a chunk of bytes. Returns every event this feed completed, or
     /// the error that ends the stream: a frame outgrew the bound. Events
     /// completed ahead of the oversized frame are returned first, and the
