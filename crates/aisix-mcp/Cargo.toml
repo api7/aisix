@@ -36,7 +36,7 @@ url.workspace = true
 # TLS comes in through rmcp's own `reqwest?/rustls` feature unification. The
 # 401-invalidation integration test fails loudly if the versions ever stop
 # unifying.
-rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false }
+rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["http2"] }
 # Token-cache keying: the client secret is folded into the cache key as a
 # SHA-256 digest so a rotated secret never reuses the previous secret's token.
 sha2.workspace = true
@@ -85,3 +85,7 @@ tracing-subscriber.workspace = true
 # Raw-HTTP wire-shape assertions in tests/protocol_generations.rs: real
 # clients hide the headers and envelope details those tests pin.
 reqwest.workspace = true
+# Real TLS 1.3 handshake verification for classical-only preconfigured rustls.
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

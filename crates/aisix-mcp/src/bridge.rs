@@ -71,61 +71,106 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 /// One client for all MCP upstreams = one shared pool, matching how the
 /// provider bridges share theirs (auth is injected per-request by the
 /// transport, never client-wide).
+pub(crate) fn build_http_client_for(
+    cfg: &aisix_gateway::upstream_http::UpstreamHttpConfig,
+) -> Result<rmcp_reqwest::Client, String> {
+    let mut b = rmcp_reqwest::Client::builder()
+        // rmcp pins its own reqwest major, so this client cannot
+        // be built from `client_builder()` — but it resolves
+        // through the same process-wide cache, via that crate
+        // version's own resolver trait.
+        .dns_resolver(std::sync::Arc::new(CachedResolver))
+        .pool_idle_timeout(cfg.pool_idle_timeout)
+        .tcp_keepalive(cfg.tcp_keepalive);
+    if let Some(d) = cfg.connect_timeout {
+        b = b.connect_timeout(d);
+    }
+    if let Some(d) = cfg.tcp_keepalive_interval {
+        b = b.tcp_keepalive_interval(d);
+    }
+    if let Some(n) = cfg.tcp_keepalive_retries {
+        b = b.tcp_keepalive_retries(n);
+    }
+    if let Some(n) = cfg.pool_max_idle_per_host {
+        b = b.pool_max_idle_per_host(n);
+    }
+    if !cfg.tls.post_quantum_key_exchange {
+        // `tls_backend_preconfigured` bypasses `add_root_certificate`,
+        // `identity`, and `danger_accept_invalid_certs`, so all trust
+        // roots, optional mTLS identity, verification policy, and ALPN
+        // are assembled inside the preconfigured `rustls::ClientConfig`.
+        // Never fall back to PQC-enabled default TLS or `Client::new()`.
+        let rustls_cfg = if std::ptr::eq(&cfg.tls, &aisix_gateway::upstream_http::config().tls) {
+            if let Some(cached) =
+                &aisix_gateway::upstream_tls::reqwest_material().classical_mcp_client_config
+            {
+                cached.clone()
+            } else {
+                aisix_gateway::upstream_tls::build_rustls_client_config_for(
+                    &cfg.tls,
+                    None,
+                    cfg.tls.verify,
+                    false,
+                    true,
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                )?
+            }
+        } else {
+            aisix_gateway::upstream_tls::build_rustls_client_config_for(
+                &cfg.tls,
+                None,
+                cfg.tls.verify,
+                false,
+                true,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            )?
+        };
+        b = b.tls_backend_preconfigured(rustls_cfg);
+        return b.build().map_err(|e| aisix_gateway::error_with_causes(&e));
+    }
+
+    if let Some(pem) = &cfg.tls.extra_ca_pem {
+        // Already validated at boot by `TlsSettings::load`; a
+        // failure here would mean rmcp's reqwest disagrees with
+        // ours about the same bytes, which is worth a loud line
+        // rather than a silently untrusting client.
+        match rmcp_reqwest::Certificate::from_pem_bundle(pem) {
+            Ok(roots) => {
+                for root in roots {
+                    b = b.add_root_certificate(root);
+                }
+            }
+            Err(e) => tracing::error!(
+                error = %aisix_gateway::error_with_causes(&e),
+                "upstream.tls.ca_file not applied to MCP upstream connections"
+            ),
+        }
+    }
+    if let Some(configured) = &cfg.tls.client_identity {
+        match rmcp_reqwest::Identity::from_pem(&configured.joined()) {
+            Ok(identity) => b = b.identity(identity),
+            Err(e) => tracing::error!(
+                error = %aisix_gateway::error_with_causes(&e),
+                "upstream.tls client identity not applied to MCP upstream connections"
+            ),
+        }
+    }
+    if !cfg.tls.verify {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    b.build().map_err(|e| aisix_gateway::error_with_causes(&e))
+}
+
 fn shared_http_client() -> rmcp_reqwest::Client {
     static CLIENT: std::sync::OnceLock<rmcp_reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
             let cfg = aisix_gateway::upstream_http::config();
-            let mut b = rmcp_reqwest::Client::builder()
-                // rmcp pins its own reqwest major, so this client cannot
-                // be built from `client_builder()` — but it resolves
-                // through the same process-wide cache, via that crate
-                // version's own resolver trait.
-                .dns_resolver(std::sync::Arc::new(CachedResolver))
-                .pool_idle_timeout(cfg.pool_idle_timeout)
-                .tcp_keepalive(cfg.tcp_keepalive);
-            if let Some(d) = cfg.connect_timeout {
-                b = b.connect_timeout(d);
+            if !cfg.tls.post_quantum_key_exchange {
+                build_http_client_for(cfg).expect("configured MCP HTTP client builds")
+            } else {
+                build_http_client_for(cfg).unwrap_or_else(|_| rmcp_reqwest::Client::new())
             }
-            if let Some(d) = cfg.tcp_keepalive_interval {
-                b = b.tcp_keepalive_interval(d);
-            }
-            if let Some(n) = cfg.tcp_keepalive_retries {
-                b = b.tcp_keepalive_retries(n);
-            }
-            if let Some(n) = cfg.pool_max_idle_per_host {
-                b = b.pool_max_idle_per_host(n);
-            }
-            if let Some(pem) = &cfg.tls.extra_ca_pem {
-                // Already validated at boot by `TlsSettings::load`; a
-                // failure here would mean rmcp's reqwest disagrees with
-                // ours about the same bytes, which is worth a loud line
-                // rather than a silently untrusting client.
-                match rmcp_reqwest::Certificate::from_pem_bundle(pem) {
-                    Ok(roots) => {
-                        for root in roots {
-                            b = b.add_root_certificate(root);
-                        }
-                    }
-                    Err(e) => tracing::error!(
-                        error = %aisix_gateway::error_with_causes(&e),
-                        "upstream.tls.ca_file not applied to MCP upstream connections"
-                    ),
-                }
-            }
-            if let Some(configured) = &cfg.tls.client_identity {
-                match rmcp_reqwest::Identity::from_pem(&configured.joined()) {
-                    Ok(identity) => b = b.identity(identity),
-                    Err(e) => tracing::error!(
-                        error = %aisix_gateway::error_with_causes(&e),
-                        "upstream.tls client identity not applied to MCP upstream connections"
-                    ),
-                }
-            }
-            if !cfg.tls.verify {
-                b = b.danger_accept_invalid_certs(true);
-            }
-            b.build().unwrap_or_else(|_| rmcp_reqwest::Client::new())
         })
         .clone()
 }
@@ -1837,5 +1882,132 @@ mod tests {
                 .contains("client: [ProtocolVersion(\"2026-07-28\")]"),
             "{failure}"
         );
+    }
+
+    #[tokio::test]
+    async fn rmcp_reqwest_preconfigured_classical_tls_negotiates_x25519() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let leaf_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_kp).unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(
+                    leaf_cert.der().to_vec(),
+                )],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_kp.serialize_der()),
+                ),
+            )
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = recorded.clone();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            if let Some(group) = tls.get_ref().1.negotiated_key_exchange_group() {
+                recorded_bg.lock().unwrap().push(group.name());
+            }
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = tls.shutdown().await;
+        });
+
+        let tls = aisix_gateway::TlsSettings {
+            extra_ca_pem: Some(Arc::new(ca_cert.pem().into_bytes())),
+            post_quantum_key_exchange: false,
+            ..Default::default()
+        };
+        let rustls_cfg = aisix_gateway::upstream_tls::build_rustls_client_config_for(
+            &tls,
+            None,
+            true,
+            false,
+            true,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .expect("classical rustls ClientConfig builds");
+        let client = rmcp_reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(rustls_cfg)
+            .build()
+            .expect("rmcp-reqwest 0.13 accepts workspace rustls::ClientConfig");
+
+        let resp = client
+            .get(format!("https://localhost:{}/mcp", addr.port()))
+            .send()
+            .await
+            .expect("classical rmcp-reqwest handshake succeeds");
+        assert_eq!(resp.status(), 200);
+        server_task
+            .await
+            .expect("TLS test server task must not panic");
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![rustls::NamedGroup::X25519],
+            "rmcp-reqwest with post_quantum_key_exchange=false must negotiate classical X25519"
+        );
+    }
+
+    #[test]
+    fn build_http_client_for_fails_closed_when_classical_tls_material_is_malformed() {
+        let bad_ca_cfg = aisix_gateway::upstream_http::UpstreamHttpConfig {
+            tls: aisix_gateway::TlsSettings {
+                extra_ca_pem: Some(Arc::new(
+                    b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
+                )),
+                client_identity: None,
+                verify: true,
+                post_quantum_key_exchange: false,
+            },
+            ..Default::default()
+        };
+        let err = build_http_client_for(&bad_ca_cfg).expect_err(
+            "malformed ca_file with PQC disabled must fail closed instead of building a PQC client",
+        );
+        assert!(err.contains("upstream.tls.ca_file"), "{err}");
+
+        let bad_identity_cfg = aisix_gateway::upstream_http::UpstreamHttpConfig {
+            tls: aisix_gateway::TlsSettings {
+                extra_ca_pem: None,
+                client_identity: Some(Arc::new(aisix_gateway::upstream_tls::ClientIdentityPem {
+                    key: b"not a key".to_vec(),
+                    cert: b"not a cert".to_vec(),
+                })),
+                verify: true,
+                post_quantum_key_exchange: false,
+            },
+            ..Default::default()
+        };
+        let err = build_http_client_for(&bad_identity_cfg)
+            .expect_err("malformed client_identity with PQC disabled must fail closed");
+        assert!(err.contains("upstream.tls.client_cert_file"), "{err}");
     }
 }

@@ -305,6 +305,13 @@ fn client_options_for(
     if !tls.verify {
         options = options.with_allow_invalid_certificates(true);
     }
+    if !tls.post_quantum_key_exchange {
+        tracing::warn!(
+            "upstream.tls.post_quantum_key_exchange=false does not apply to object-store \
+             exports: object_store::ClientOptions does not expose custom rustls key-exchange \
+             group configuration, so object-store connections keep the default key-exchange groups."
+        );
+    }
     options
 }
 

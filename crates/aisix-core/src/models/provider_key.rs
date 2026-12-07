@@ -311,6 +311,26 @@ pub struct ProviderKeyTls {
     /// party, and is intended only for test environments.
     #[serde(default = "default_verify")]
     pub verify: bool,
+
+    /// Whether to offer hybrid post-quantum key exchange (`X25519MLKEM768`) on
+    /// TLS 1.3 handshakes to this endpoint.
+    ///
+    /// When omitted or `null`, inherits the gateway's deployment-wide
+    /// `upstream.tls.post_quantum_key_exchange` setting. Set `false` to force
+    /// classical-only key exchange for an endpoint behind a middlebox that
+    /// drops large PQ ClientHellos; set `true` to force hybrid PQC enabled even
+    /// when `upstream.tls.post_quantum_key_exchange` is `false`.
+    ///
+    /// `/v1/realtime` uses deployment-wide `upstream.tls` rather than per-key
+    /// TLS overrides; DashScope Fun-ASR (`/api-ws/v1/inference`) rejects a
+    /// task before connecting upstream if its provider key sets any explicit
+    /// per-key TLS override (including `post_quantum_key_exchange`).
+    ///
+    /// Bedrock requests sent through the AWS SDK ignore this setting and always
+    /// use the SDK's default key-exchange groups. Other Bedrock requests honor
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_quantum_key_exchange: Option<bool>,
 }
 
 fn default_verify() -> bool {
@@ -322,6 +342,7 @@ impl Default for ProviderKeyTls {
         Self {
             ca_cert: None,
             verify: true,
+            post_quantum_key_exchange: None,
         }
     }
 }
@@ -330,7 +351,9 @@ impl ProviderKeyTls {
     /// Whether this leaves the connection exactly as the deployment-wide
     /// settings would build it, so the shared client can be reused.
     pub fn is_noop(&self) -> bool {
-        self.ca_cert.as_ref().is_none_or(|p| p.trim().is_empty()) && self.verify
+        self.ca_cert.as_ref().is_none_or(|p| p.trim().is_empty())
+            && self.verify
+            && self.post_quantum_key_exchange.is_none()
     }
 }
 
@@ -1278,5 +1301,41 @@ mod tests {
         // so the dashboard reads sanely.
         let pk = pk_with_strip(r#"["Cookie", "x-trace", "cookie", "X-Trace"]"#);
         assert_eq!(pk.strip_headers, vec!["cookie", "x-trace"]);
+    }
+
+    #[test]
+    fn provider_key_tls_post_quantum_key_exchange_override_semantics() {
+        // Omitted -> None -> noop
+        let default_tls: ProviderKeyTls = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(default_tls.post_quantum_key_exchange, None);
+        assert!(default_tls.is_noop());
+        let serialized = serde_json::to_string(&default_tls).unwrap();
+        assert!(!serialized.contains("post_quantum_key_exchange"));
+
+        // Explicit false -> not noop
+        let disabled: ProviderKeyTls =
+            serde_json::from_str(r#"{"post_quantum_key_exchange":false}"#).unwrap();
+        assert_eq!(disabled.post_quantum_key_exchange, Some(false));
+        assert!(!disabled.is_noop());
+
+        // Explicit true -> NOT noop (can override gateway-wide upstream.tls.post_quantum_key_exchange=false)
+        let enabled: ProviderKeyTls =
+            serde_json::from_str(r#"{"post_quantum_key_exchange":true}"#).unwrap();
+        assert_eq!(enabled.post_quantum_key_exchange, Some(true));
+        assert!(!enabled.is_noop());
+
+        let key = pk(serde_json::json!({
+            "display_name": "pqc-override",
+            "api_key": "sk-x",
+            "api_base": "https://api.example.com/v1",
+            "tls": {"post_quantum_key_exchange": true},
+        }));
+        let conn = key
+            .upstream_connection()
+            .expect("explicit true must produce a dedicated UpstreamConnection");
+        assert_eq!(
+            conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
+            Some(true)
+        );
     }
 }

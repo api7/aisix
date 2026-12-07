@@ -1707,6 +1707,18 @@ impl BedrockBridge {
         &self,
         ctx: &BridgeContext,
     ) -> Result<BedrockClient, BridgeError> {
+        if ctx
+            .provider_key
+            .tls
+            .as_ref()
+            .and_then(|t| t.post_quantum_key_exchange)
+            == Some(false)
+        {
+            tracing::warn!(
+                provider_key_id = %ctx.provider_key_id,
+                "provider_key.tls.post_quantum_key_exchange=false is not applied to native AWS Bedrock SDK requests; the process-wide SDK TLS client is used"
+            );
+        }
         // Parse credentials per-request to keep the bridge stateless —
         // credential rotation lands as soon as the PK snapshot
         // refreshes, no client cache invalidation needed.
