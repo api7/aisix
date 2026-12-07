@@ -1306,11 +1306,22 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
       hosts: ["2130706433"],
     });
 
+    const gateKey = "sk-ptr-preserve-host-gate";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(gateKey).digest("hex"),
+      allowed_models: ["*"],
+      allowed_routes: ["*"],
+    });
+
     const proxyUrl = app.proxyUrl;
     const port = new URL(proxyUrl).port;
     await waitConfigPropagation(async () => {
       try {
-        return (await rawHttpStatus(proxyUrl, "/host-check", "ok.ptr-host.example.com")) === 401;
+        const r = await fetch(`${proxyUrl}/v1/models`, {
+          headers: { authorization: `Bearer ${gateKey}` },
+        });
+        await r.text();
+        return r.status === 200;
       } catch {
         return false;
       }
@@ -1331,21 +1342,10 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
       expect(await rawHttpStatus(proxyUrl, "/host-check", host), host).toBe(404);
     }
 
-    const numeric = async () =>
-      harnessRequest(`${proxyUrl}/host-check`, {
-        method: "GET",
-        headers: { host: "2130706433", "x-aisix-api-key": CALLER_PLAINTEXT },
-      });
-    await waitConfigPropagation(async () => {
-      try {
-        const r = await numeric();
-        await r.body.text();
-        return r.statusCode !== 404;
-      } catch {
-        return false;
-      }
+    const res = await harnessRequest(`${proxyUrl}/host-check`, {
+      method: "GET",
+      headers: { host: "2130706433", "x-aisix-api-key": CALLER_PLAINTEXT },
     });
-    const res = await numeric();
     expect(res.statusCode).toBe(400);
     await res.body.text();
   });
