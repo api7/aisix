@@ -47,6 +47,9 @@ use aws_sdk_bedrockruntime::types::{
     ToolResultContentBlock, ToolSpecification, ToolUseBlock, VideoBlock, VideoFormat, VideoSource,
 };
 use aws_sdk_bedrockruntime::Client as BedrockClient;
+use aws_smithy_json::deserialize::{
+    json_token_iter, token::expect_number_as_string_or_null, JsonTokenIterator, Token,
+};
 use base64::Engine as _;
 use reqwest::Client as HttpClient;
 
@@ -55,7 +58,8 @@ use aisix_gateway::media_fetch::{
     fetch_media_urls, fetch_media_urls_including_tool_results, Encoding, FetchedMedia,
 };
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use aisix_provider_anthropic::wire::{
@@ -956,10 +960,75 @@ fn stable_json(body: &[u8]) -> Option<Vec<u8>> {
 /// [`stable_json`], with `inferenceConfig.temperature` / `topP` written
 /// from `sampling` where it holds a value.
 fn stable_json_with(body: &[u8], sampling: &ExactSampling) -> Option<Vec<u8>> {
-    let root: &RawValue = serde_json::from_slice(body).ok()?;
+    // Leave room for the SDK envelope around nested caller JSON.
+    const MAX_NESTING: usize = 256;
+    let mut tokens = json_token_iter(body);
+    let root = JsonValue::read(tokens.next()?.ok()?, &mut tokens, body, MAX_NESTING)?;
+    if tokens.next().is_some() {
+        return None;
+    }
     let mut out = Vec::with_capacity(body.len());
     write_sorted(root, &mut out, Slot::Root(sampling)).ok()?;
     Some(out)
+}
+
+enum JsonValue<'a> {
+    Object(BTreeMap<Cow<'a, str>, JsonValue<'a>>),
+    Array(Vec<JsonValue<'a>>),
+    Scalar(&'a [u8]),
+}
+
+impl<'a> JsonValue<'a> {
+    fn read(
+        token: Token<'a>,
+        tokens: &mut JsonTokenIterator<'a>,
+        body: &'a [u8],
+        remaining_nesting: usize,
+    ) -> Option<Self> {
+        Some(match token {
+            Token::StartObject { .. } => {
+                let remaining_nesting = remaining_nesting.checked_sub(1)?;
+                let mut members = BTreeMap::new();
+                loop {
+                    match tokens.next()?.ok()? {
+                        Token::EndObject { .. } => break,
+                        Token::ObjectKey { key, .. } => {
+                            let value =
+                                Self::read(tokens.next()?.ok()?, tokens, body, remaining_nesting)?;
+                            members.insert(key.to_unescaped().ok()?, value);
+                        }
+                        _ => return None,
+                    }
+                }
+                Self::Object(members)
+            }
+            Token::StartArray { .. } => {
+                let remaining_nesting = remaining_nesting.checked_sub(1)?;
+                let mut items = Vec::new();
+                loop {
+                    let token = tokens.next()?.ok()?;
+                    if matches!(token, Token::EndArray { .. }) {
+                        break;
+                    }
+                    items.push(Self::read(token, tokens, body, remaining_nesting)?);
+                }
+                Self::Array(items)
+            }
+            Token::ValueString { offset, value } => {
+                let end = offset.0 + value.as_escaped_str().len() + 2;
+                Self::Scalar(body.get(offset.0..end)?)
+            }
+            number @ Token::ValueNumber { .. } => Self::Scalar(
+                expect_number_as_string_or_null(Some(Ok(number)), body)
+                    .ok()??
+                    .as_bytes(),
+            ),
+            Token::ValueBool { value: true, .. } => Self::Scalar(b"true"),
+            Token::ValueBool { value: false, .. } => Self::Scalar(b"false"),
+            Token::ValueNull { .. } => Self::Scalar(b"null"),
+            _ => return None,
+        })
+    }
 }
 
 /// Where in the body [`write_sorted`] is, as far as the exact sampling
@@ -971,19 +1040,18 @@ enum Slot<'a> {
     Other,
 }
 
-fn write_sorted(value: &RawValue, out: &mut Vec<u8>, slot: Slot<'_>) -> serde_json::Result<()> {
-    let raw = value.get();
-    match raw.as_bytes().first() {
-        Some(b'{') => {
-            let map: std::collections::BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+fn write_sorted(value: JsonValue<'_>, out: &mut Vec<u8>, slot: Slot<'_>) -> serde_json::Result<()> {
+    match value {
+        JsonValue::Object(map) => {
             out.push(b'{');
             for (i, (k, v)) in map.into_iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }
-                serde_json::to_writer(&mut *out, &k)?;
+                let k = k.as_ref();
+                serde_json::to_writer(&mut *out, k)?;
                 out.push(b':');
-                let exact = match (slot, k.as_str()) {
+                let exact = match (slot, k) {
                     (Slot::InferenceConfig(s), "temperature") => s.temperature,
                     (Slot::InferenceConfig(s), "topP") => s.top_p,
                     _ => None,
@@ -992,7 +1060,7 @@ fn write_sorted(value: &RawValue, out: &mut Vec<u8>, slot: Slot<'_>) -> serde_js
                     serde_json::to_writer(&mut *out, &exact)?;
                     continue;
                 }
-                let inner = match (slot, k.as_str()) {
+                let inner = match (slot, k) {
                     (Slot::Root(s), "inferenceConfig") => Slot::InferenceConfig(s),
                     _ => Slot::Other,
                 };
@@ -1000,8 +1068,7 @@ fn write_sorted(value: &RawValue, out: &mut Vec<u8>, slot: Slot<'_>) -> serde_js
             }
             out.push(b'}');
         }
-        Some(b'[') => {
-            let items: Vec<&RawValue> = serde_json::from_str(raw)?;
+        JsonValue::Array(items) => {
             out.push(b'[');
             for (i, v) in items.into_iter().enumerate() {
                 if i > 0 {
@@ -1011,7 +1078,7 @@ fn write_sorted(value: &RawValue, out: &mut Vec<u8>, slot: Slot<'_>) -> serde_js
             }
             out.push(b']');
         }
-        _ => out.extend_from_slice(raw.as_bytes()),
+        JsonValue::Scalar(raw) => out.extend_from_slice(raw),
     }
     Ok(())
 }
@@ -3732,6 +3799,29 @@ mod tests {
             r#"{"a":[{"a":2,"b":1},3],"z":{"e":1.603964615428183e143,"n":-5,"s":"q\"\u00e9\/","t":null,"x":380693.66128071636}}"#
         );
         assert_eq!(stable_json(b"not json"), None);
+    }
+
+    #[test]
+    fn stable_json_keeps_tool_schema_properties_and_exact_sampling() {
+        let body = br#"{
+            "toolConfig": {"tools": [{"toolSpec": {"inputSchema": {"json": {
+                "type": "object",
+                "properties": {"$serde_json::private::RawValue": {"type": "string"}}
+            }}}}]},
+            "inferenceConfig": {"topP": 0.8999999761581421, "temperature": 0.699999988079071}
+        }"#;
+        let sampling = ExactSampling {
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+        };
+        let expected = concat!(
+            r#"{"inferenceConfig":{"temperature":0.7,"topP":0.9},"toolConfig":{"tools":[{"toolSpec":{"inputSchema":{"json":{"#,
+            r#""properties":{"$serde_json::private::RawValue":{"type":"string"}},"type":"object"}}}}]}}"#,
+        );
+        assert_eq!(
+            stable_json_with(body, &sampling).as_deref(),
+            Some(expected.as_bytes())
+        );
     }
 
     async fn consume_invalid_mock_stream(result: Result<ChatChunkStream, BridgeError>) {

@@ -222,6 +222,7 @@ aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio"]
 # OpenAI-compatible Chat Completions endpoint).
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
 aws-smithy-async = { version = "1", features = ["rt-tokio"] }
+aws-smithy-json = "0.62.7"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 # Lets the Bedrock clients be built on an HTTP stack that carries
