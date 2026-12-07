@@ -583,7 +583,7 @@ async fn dispatch(
                 &auth,
             )
         })?;
-        format!("https://{host}")
+        preserved_host_base(route, host).map_err(|e| RouteError::of(e, &auth))?
     } else {
         route
             .target_url
@@ -4053,6 +4053,32 @@ fn strip_redundant_version_segment<'a>(base: &str, rest: &'a str) -> &'a str {
         }
     }
     rest
+}
+
+/// The `https://<host>` base of a `preserve_host` route. The parsed URL must
+/// name exactly the matched host on the default port, with no userinfo,
+/// path, query or fragment; URL parsing normalises some host spellings
+/// (e.g. numeric IPv4 forms) into a different host.
+fn preserved_host_base(route: &PassthroughRoute, host: &str) -> Result<String, ProxyError> {
+    let base = format!("https://{host}");
+    let parsed = Url::parse(&base).ok();
+    let intact = parsed.as_ref().is_some_and(|url| {
+        url.host_str() == Some(host)
+            && route.matches_host(host)
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if !intact {
+        return Err(ProxyError::InvalidRequest(format!(
+            "passthrough route {:?} cannot use the request host as its upstream",
+            route.name
+        )));
+    }
+    Ok(base)
 }
 
 /// Join a caller-controlled route remainder below the operator-configured
@@ -8159,6 +8185,105 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(inbound_host(&req).as_deref(), Some("api.example.com"));
+    }
+
+    fn preserve_host_route(hosts: serde_json::Value) -> ResourceEntry<PassthroughRoute> {
+        route_entry(
+            "route-preserve",
+            serde_json::json!({
+                "name": "preserve",
+                "hosts": hosts,
+                "preserve_host": true,
+                "auth_mode": "header_key",
+                "auth_header_name": "x-aisix-api-key",
+                "credential_mode": "forward_client"
+            }),
+        )
+    }
+
+    #[test]
+    fn preserved_host_base_requires_the_url_to_keep_the_matched_host() {
+        let entry = preserve_host_route(serde_json::json!([
+            "*.example.com",
+            "2130706433",
+            "0x7f000001",
+            "127.1"
+        ]));
+        let route = &entry.value;
+        assert_eq!(
+            preserved_host_base(route, "proxy.example.com").unwrap(),
+            "https://proxy.example.com"
+        );
+        for host in [
+            // URL parsing turns these numeric forms into 127.0.0.1.
+            "2130706433",
+            "0x7f000001",
+            "127.1",
+            // Never produced by `inbound_host`, but must not slip through.
+            "localhost:1\\.example.com",
+            "other.test#.example.com",
+            "other.test@proxy.example.com",
+            "proxy.example.com:8443",
+            "other.test",
+        ] {
+            let err = preserved_host_base(route, host).unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_host_rejects_a_host_the_url_parser_rewrites() {
+        let snap = AisixSnapshot::new();
+        snap.apikeys.insert(apikey_entry("sk-caller", Some(&["*"])));
+        snap.passthrough_routes
+            .insert(preserve_host_route(serde_json::json!(["2130706433"])));
+        let app = build_app(snap);
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header("host", "2130706433")
+            .header("x-aisix-api-key", "sk-caller")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("cannot use the request host as its upstream"),
+            "{body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_preserve_host_ignores_hosts_outside_the_name_charset() {
+        for host in [
+            "localhost:1\\.example.com",
+            "localhost:1/.example.com",
+            "localhost:1?.example.com",
+            "localhost:1#.example.com",
+            "user@x.example.com",
+            "127%2e0%2e0%2e1.example.com",
+            "a b.example.com",
+        ] {
+            let snap = AisixSnapshot::new();
+            snap.apikeys.insert(apikey_entry("sk-caller", Some(&["*"])));
+            snap.passthrough_routes
+                .insert(preserve_host_route(serde_json::json!(["*.example.com"])));
+            let app = build_app(snap);
+
+            let req = Request::builder()
+                .method("GET")
+                .uri("/host-check")
+                .header("host", host)
+                .header("x-aisix-api-key", "sk-caller")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{host:?}");
+        }
     }
 
     #[test]
