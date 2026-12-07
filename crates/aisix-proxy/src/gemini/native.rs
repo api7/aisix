@@ -12,6 +12,7 @@ use aisix_gateway::{
     headroom::{self, Wire},
     media_fetch::{fetch_media_urls, Encoding},
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
+    url_cache::EndpointUrl,
     Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
     ChatFormat, ChatMessage, ChatResponse, FinishReason, ServiceTier, SseDecoder, SseEvent,
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
@@ -147,9 +148,6 @@ async fn send(
         }
         apply_default_body_fields(body, &overrides.default_body_fields);
     }
-    let bytes =
-        aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
-    drop(body);
     let model = upstream_model(ctx)?;
     let streaming = !matches!(generation, Generation::Once);
     let url = endpoint(pk, model, streaming)?;
@@ -161,17 +159,29 @@ async fn send(
                 .trim_ascii()
                 .eq_ignore_ascii_case(b"identity")
         });
+    let expected_candidates = if preserve_framing {
+        // Provider Key overrides have run. Headroom only changes transcript slots.
+        super::request::expected_candidates(body.as_ref())
+    } else {
+        None
+    };
+    let bytes =
+        aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
+    drop(body);
     let conn = pk.upstream_connection();
     let client = if preserve_framing {
         // Automatic decompression removes the original Content-Length.
         headers
             .entry(header::ACCEPT_ENCODING)
             .or_insert(HeaderValue::from_static("identity"));
-        crate::http_client::raw_relay_client_for(conn.as_ref())
+        aisix_gateway::upstream_tls::uncompressed_stream_client_for_provider_key(conn.as_ref())
     } else {
         crate::http_client::client_for(conn.as_ref())
     };
-    let mut request = client.post(url).headers(headers).body(bytes);
+    let mut request = EndpointUrl::Parsed(url)
+        .post_on(&client)
+        .headers(headers)
+        .body(bytes);
     if !streaming {
         if let Some(deadline) = ctx.deadline {
             request = request.timeout(deadline);
@@ -181,9 +191,11 @@ async fn send(
     let connect = if streaming { ctx.deadline } else { None };
     let mut resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
     if resp.status().is_success() {
-        if preserve_framing {
+        if let Some(expected_candidates) = expected_candidates {
             resp.extensions_mut()
-                .insert(gemini_chat::PreservedHttpFraming);
+                .insert(gemini_chat::PreservedHttpFraming {
+                    expected_candidates,
+                });
         }
         return Ok(resp);
     }

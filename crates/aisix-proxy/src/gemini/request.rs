@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
 
 use aisix_gateway::ChatFormat;
 use serde_json::{json, Map, Value};
@@ -16,6 +17,33 @@ fn field<'a>(object: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
 
 pub(super) fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+pub(super) fn expected_candidates(body: &Value) -> Option<NonZeroU32> {
+    if body.get("generationConfig").is_some() && body.get("generation_config").is_some() {
+        return None;
+    }
+    let Some(config) =
+        field(body, "generationConfig", "generation_config").filter(|config| !config.is_null())
+    else {
+        return Some(NonZeroU32::MIN);
+    };
+    if !config.is_object()
+        || (config.get("candidateCount").is_some() && config.get("candidate_count").is_some())
+    {
+        return None;
+    }
+    let Some(count) = field(config, "candidateCount", "candidate_count").filter(|n| !n.is_null())
+    else {
+        return Some(NonZeroU32::MIN);
+    };
+    let count = number(count)?;
+    let integer = count as u32;
+    if count == f64::from(integer) {
+        NonZeroU32::new(integer)
+    } else {
+        None
+    }
 }
 
 fn array(value: &Value) -> Result<&[Value], ProxyError> {

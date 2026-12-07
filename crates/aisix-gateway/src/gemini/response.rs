@@ -1,5 +1,7 @@
 //! Gemini GenerateContent JSON and SSE translation into Chat.
 
+use std::num::NonZeroU32;
+
 use futures::StreamExt;
 use http::{header, Version};
 use serde::Deserialize;
@@ -19,9 +21,11 @@ pub enum ResponseSource {
     Vertex,
 }
 
-/// The request used a client that retains the upstream HTTP framing headers.
+/// The client retained the upstream HTTP framing headers for this request.
 #[derive(Clone, Copy)]
-pub struct PreservedHttpFraming;
+pub struct PreservedHttpFraming {
+    pub expected_candidates: NonZeroU32,
+}
 
 pub async fn read_response(
     response: reqwest::Response,
@@ -50,13 +54,15 @@ pub fn stream_response(
     };
     let upstream_model = upstream_model.to_owned();
     let header_tier = gemini_header_service_tier(response.headers());
-    let accept_unclean_close = matches!(source, ResponseSource::GeminiApi)
-        && response.url().scheme() == "https"
-        && response
-            .extensions()
-            .get::<PreservedHttpFraming>()
-            .is_some()
-        && is_close_delimited(response.version(), response.headers());
+    let expected_candidates = response
+        .extensions()
+        .get::<PreservedHttpFraming>()
+        .filter(|_| {
+            matches!(source, ResponseSource::GeminiApi)
+                && response.url().scheme() == "https"
+                && is_close_delimited(response.version(), response.headers())
+        })
+        .map(|framing| framing.expected_candidates);
     let mut byte_stream = Box::pin(crate::upstream_sse_stream(response));
     Box::pin(async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
@@ -65,6 +71,8 @@ pub fn stream_response(
             ..Default::default()
         };
         let mut complete_generation = false;
+        let mut saw_candidate = false;
+        let mut saw_prompt_block = false;
         loop {
             let item = byte_stream.next().await;
             let eof = item.is_none();
@@ -72,8 +80,7 @@ pub fn stream_response(
                 Some(Ok(bytes)) => decoder.feed(bytes.as_ref()),
                 Some(Err(err)) => {
                     // Some close-delimited HTTPS peers close TCP without TLS close_notify.
-                    if accept_unclean_close
-                        && complete_generation
+                    if complete_generation
                         && decoder.at_frame_boundary()
                         && crate::upstream_http::transport_has_io_kind(
                             &err, std::io::ErrorKind::UnexpectedEof,
@@ -91,18 +98,25 @@ pub fn stream_response(
                 // Gemini closes the stream after its last data frame.
                 if let SseEvent::Data(data) = event {
                     let frame = parse_stream_payload(&data, context)?;
-                    let reports_full_usage = accept_unclean_close
+                    let reports_full_usage = expected_candidates.is_some()
                         && frame.usage_metadata.as_ref().is_some_and(|usage| {
                             usage.prompt_token_count.is_some()
                                 && usage.candidates_token_count.is_some()
                                 && usage.total_token_count > 0
                         });
+                    saw_candidate |= !frame.candidates.is_empty();
+                    saw_prompt_block |= frame.prompt_blocked();
                     for chunk in gemini_chunk_into_chat_chunks(frame, &upstream_model, &mut state) {
                         yield chunk;
                     }
                     complete_generation = reports_full_usage
-                        && !state.choices.is_empty()
-                        && state.choices.values().all(|choice| choice.finished);
+                        && expected_candidates.is_some_and(|count| {
+                            if saw_prompt_block {
+                                !saw_candidate
+                            } else {
+                                state.finished_candidates(count)
+                            }
+                        });
                 }
             }
             if eof {
@@ -173,6 +187,16 @@ struct GeminiStreamChoice {
 }
 
 impl GeminiStreamState {
+    fn finished_candidates(&self, expected: NonZeroU32) -> bool {
+        let count = expected.get();
+        self.choices.len() == count as usize
+            && self
+                .choices
+                .last_key_value()
+                .is_some_and(|(&index, _)| index == count - 1)
+            && self.choices.values().all(|choice| choice.finished)
+    }
+
     fn choice(&mut self, index: u32) -> &mut GeminiStreamChoice {
         self.choices.entry(index).or_default()
     }

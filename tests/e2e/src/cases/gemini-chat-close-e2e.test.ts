@@ -15,6 +15,9 @@ const CALLER = "gemini-chat-close-caller";
 const MODEL = "gemini-chat-close";
 const COMPRESSED_MODEL = "gemini-chat-close-gzip";
 const UPSTREAM_MODEL = "upstream-model";
+const GENERATE = `/v1/models/${UPSTREAM_MODEL}:streamGenerateContent?alt=sse`;
+const REDIRECTED = `/redirected${GENERATE}`;
+const UPSTREAM_KEY = "gemini-fixture-key";
 const TEXT = "Hello from Gemini.";
 const USAGE = { promptTokenCount: 4, candidatesTokenCount: 1, totalTokenCount: 5 };
 const CANDIDATE = { content: { role: "model", parts: [{ text: TEXT }] }, index: 0 };
@@ -25,7 +28,8 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
   let dir: string | undefined;
   let upstream: Server | undefined;
   let app: SpawnedApp | undefined;
-  let encoding: string | undefined;
+  let encoding: string | string[] | undefined;
+  const seen: Array<{ path: string; method?: string; key?: string | string[]; candidates?: number }> = [];
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -41,20 +45,38 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     ], { stdio: "pipe" });
     const cert = readFileSync(certFile, "utf8");
     const server = createServer({ key: readFileSync(keyFile), cert }, async (req, res) => {
-      if (req.url !== `/v1/models/${UPSTREAM_MODEL}:streamGenerateContent?alt=sse`) {
+      const path = req.url ?? "";
+      if (path !== GENERATE && path !== REDIRECTED) {
         res.writeHead(404).end();
         return;
       }
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
-      const prompt = JSON.parse(Buffer.concat(chunks).toString("utf8")).contents[0].parts[0].text;
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const prompt = body.contents[0].parts[0].text;
+      seen.push({
+        path, method: req.method, key: req.headers["x-goog-api-key"],
+        candidates: body.generationConfig?.candidateCount,
+      });
+      if (path === GENERATE && prompt === "same-origin redirect") {
+        res.writeHead(307, { location: REDIRECTED }).end();
+        return;
+      }
       encoding = req.headers["accept-encoding"];
+      const finished = [STOP];
+      if (prompt === "both candidates") finished.push({ ...STOP, index: 1 });
+      if (prompt === "wrong candidate index") finished.push({ ...STOP, index: 2 });
       const tail = {
-        candidates: prompt === "missing finish" ? undefined : [STOP],
+        candidates: prompt === "missing finish" ? undefined : finished,
         usageMetadata: prompt === "missing usage" ? undefined : USAGE,
       };
-      const stream = frame({}) + frame({ candidates: [CANDIDATE] }) + frame(tail)
-        + (prompt === "partial next frame" ? 'data: {"candidates":' : "");
+      const stream = prompt === "blocked prompt"
+        ? frame({
+          promptFeedback: { blockReason: "SAFETY" },
+          usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 0, totalTokenCount: 4 },
+        })
+        : frame({}) + frame({ candidates: [CANDIDATE] }) + frame(tail)
+          + (prompt === "partial next frame" ? 'data: {"candidates":' : "");
       const bytes = prompt === "gzip length" ? gzipSync(stream) : Buffer.from(stream);
       const headers: Record<string, string | number> = {
         connection: "close",
@@ -79,7 +101,7 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     const seed = new SeedClient(etcd, app.etcdPrefix);
     for (const model of [MODEL, COMPRESSED_MODEL]) {
       const pk = await seed.createProviderKey({
-        display_name: model, provider: "openai", adapter: "openai", api_key: "gemini-fixture-key",
+        display_name: model, provider: "openai", adapter: "openai", api_key: UPSTREAM_KEY,
         api_base: origin, tls: { ca_cert: cert },
         apis: { chat_completions: { enabled: false }, gemini: { base: `${origin}/v1` } },
         ...(model === COMPRESSED_MODEL ? { request: { default_headers: { "accept-encoding": "gzip" } } } : {}),
@@ -102,12 +124,12 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  async function chat(prompt: string, model = MODEL): Promise<string> {
+  async function chat(prompt: string, model = MODEL, n?: number): Promise<string> {
     const response = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
       body: JSON.stringify({
-        model, stream: true, stream_options: { include_usage: true },
+        model, n, stream: true, stream_options: { include_usage: true },
         messages: [{ role: "user", content: prompt }],
       }),
     });
@@ -127,6 +149,45 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     expect(body).not.toContain("event: error");
     expect(encoding).toBe("identity");
   });
+
+  test("follows a same-origin 307 with the Gemini request and streams the result", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const body = await chat("same-origin redirect");
+    expect(seen.slice(offset)).toMatchObject([
+      { path: GENERATE, method: "POST", key: UPSTREAM_KEY },
+      { path: REDIRECTED, method: "POST", key: UPSTREAM_KEY },
+    ]);
+    expect(body).toContain(TEXT);
+    expect(body).toContain("data: [DONE]");
+  });
+
+  test("finishes a multi-candidate request after every requested index finishes", async (ctx) => {
+    if (!app) return ctx.skip();
+    const body = await chat("both candidates", MODEL, 2);
+    expect(seen.at(-1)?.candidates).toBe(2);
+    expect(body).toContain('"index":1,"delta":{},"finish_reason":"stop"');
+    expect(body).toContain("data: [DONE]");
+  });
+
+  test("completes a prompt block without requiring candidates", async (ctx) => {
+    if (!app) return ctx.skip();
+    const body = await chat("blocked prompt", MODEL, 2);
+    expect(seen.at(-1)?.candidates).toBe(2);
+    expect(body).toContain('"finish_reason":"content_filter"');
+    expect(body).toContain("data: [DONE]");
+  });
+
+  for (const prompt of ["missing candidate", "wrong candidate index"]) {
+    test(`keeps a transport error for ${prompt} in a two-candidate request`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const body = await chat(prompt, MODEL, 2);
+      expect(seen.at(-1)?.candidates).toBe(2);
+      expect(body).toContain('"finish_reason":"stop"');
+      expect(body).toContain('"type":"transport_error"');
+      expect(body).not.toContain("data: [DONE]");
+    });
+  }
 
   for (const prompt of ["missing finish", "missing usage", "partial next frame", "wrong length", "missing final chunk", "gzip length"]) {
     test(`keeps a transport error for ${prompt}`, async (ctx) => {

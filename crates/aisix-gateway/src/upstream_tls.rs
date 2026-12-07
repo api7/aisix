@@ -469,6 +469,48 @@ pub fn raw_client_for_provider_key(conn: Option<&UpstreamConnection>) -> reqwest
     client_for_provider_key_override(shared, conn, &RAW_PK_CLIENTS, build_raw_provider_key_client)
 }
 
+/// A typed upstream stream that needs the original HTTP framing headers.
+/// Uses the normal redirect and TLS policy, with automatic decoding disabled.
+pub fn uncompressed_stream_client_for_provider_key(
+    conn: Option<&UpstreamConnection>,
+) -> reqwest::Client {
+    static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
+    static KEYS: OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client>> = OnceLock::new();
+    thread_local! {
+        static WORKER: std::cell::OnceCell<Option<reqwest::Client>> =
+            const { std::cell::OnceCell::new() };
+    }
+    let build = || crate::upstream_http::client_builder().no_gzip().build();
+    let shared = SHARED.get_or_init(|| build().expect("configured upstream stream client builds"));
+    if let Some(conn) = conn.filter(|c| !c.is_noop()) {
+        return client_for_provider_key_override(shared, conn, &KEYS, |conn| {
+            build_provider_key_client_with_settings(
+                conn,
+                crate::upstream_http::base_client_builder().no_gzip(),
+                &crate::upstream_http::config().tls,
+            )
+        });
+    }
+    if IS_WORKER_THREAD.get() {
+        return WORKER.with(|cell| {
+            cell.get_or_init(|| match build() {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    tracing::error!(
+                        error = %error_with_causes(&err),
+                        "per-worker upstream stream pool could not be built; using the shared pool"
+                    );
+                    None
+                }
+            })
+            .as_ref()
+            .unwrap_or(shared)
+            .clone()
+        });
+    }
+    shared.clone()
+}
+
 fn client_for_provider_key_override(
     shared: &reqwest::Client,
     conn: &UpstreamConnection,
