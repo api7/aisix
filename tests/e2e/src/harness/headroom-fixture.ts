@@ -84,7 +84,7 @@ function toolCall(wire: Wire, name: string): JsonObject {
   }
 }
 
-function exchange(wire: Wire, name: string, result: string): Exchange {
+export function exchange(wire: Wire, name: string, result: string): Exchange {
   const call = toolCall(wire, name);
   switch (wire) {
     case "chat":
@@ -265,12 +265,17 @@ export function startHeadroomFixture() {
       const wire = Array.isArray(request.input) ? "responses" : "system" in request ? "messages" : "chat";
       const historyKey = wire === "responses" ? "input" : "messages";
       const turnId = randomUUID().replaceAll("-", "");
-      const ccr = (config as JsonObject | undefined)?.mode === "ccr"
+      // Like the real service, compress every copy of the log it is sent and
+      // report savings and retrieval markers only when it compressed one.
+      const sent = JSON.stringify(request[historyKey]);
+      const compressible = sent.includes(JSON.stringify(LOGS));
+      const ccr = compressible
+        && (config as JsonObject | undefined)?.mode === "ccr"
         && (gateway as JsonObject | undefined)?.can_redrive === true
         && body.model !== NO_MARKERS;
       const summary = ccr ? `${SUMMARY} [180 lines compressed; hash=${HASH}]` : SUMMARY;
-      const history = JSON.parse(JSON.stringify(request[historyKey])
-        .replace(JSON.stringify(LOGS), JSON.stringify(summary))
+      const history = JSON.parse(sent
+        .replaceAll(JSON.stringify(LOGS), JSON.stringify(summary))
         .replace(SYSTEM, "rewritten system prompt")
         .replace(ASSISTANT_HISTORY, "rewritten assistant history")
         .replace(MASKED_PROMPT, "rewritten current user prompt")
@@ -294,7 +299,9 @@ export function startHeadroomFixture() {
       return json(res, 200, {
         body: compressed, wire_shape: wire === "responses" ? "openai_responses" : "messages",
         turn_id: turnId, obligations: ccr ? ["redrive"] : [],
-        tokens_before: TOKENS.before, tokens_after: TOKENS.after, tokens_saved: TOKENS.saved,
+        ...(compressible
+          ? { tokens_before: TOKENS.before, tokens_after: TOKENS.after, tokens_saved: TOKENS.saved }
+          : { tokens_before: 40, tokens_after: 40, tokens_saved: 0 }),
         ccr_hashes: ccr ? [HASH] : [],
       });
     }

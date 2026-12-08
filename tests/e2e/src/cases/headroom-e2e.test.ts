@@ -7,7 +7,7 @@ import {
   RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, RETRIEVED_EXCERPT,
   SLOW_PROVIDER, SLOW_PROVIDER_BODY, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
   TOKENS, TRUNCATED_BODY, TRUNCATED_TEXT, TRUNCATED_TOOL, UNAVAILABLE,
-  generationRequest, startHeadroomFixture, startHeadroomModelFixture, usage, type Surface,
+  exchange, generationRequest, startHeadroomFixture, startHeadroomModelFixture, usage, type Surface,
 } from "../harness/headroom-fixture.js";
 import {
   EtcdClient, ProxyClient, SeedClient, metricDelta, scrapeMetrics, slsLogsFor, spawnApp, startMockSls,
@@ -254,7 +254,7 @@ describe("Headroom compression and remote CCR", () => {
 
   function generate(surface: Surface, entry: string = surface.entry, options: {
     key?: string; bypass?: boolean; stream?: boolean; blocked?: boolean; signal?: AbortSignal;
-    parallelTools?: boolean | null; noHistory?: boolean;
+    parallelTools?: boolean | null; noHistory?: boolean; history?: (rows: unknown[]) => unknown[];
   } = {}) {
     const key = options.key ?? CALLER_KEY;
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -266,6 +266,10 @@ describe("Headroom compression and remote CCR", () => {
     else if (options.parallelTools !== undefined) body.parallel_tool_calls = options.parallelTools;
     if (options.noHistory) body.messages = [{ role: "user", content: "Check the latest log." }];
     if (options.blocked) body.messages = [...body.messages as unknown[], { role: "user", content: BLOCKED }];
+    if (options.history) {
+      const key = surface.wire === "responses" ? "input" : "messages";
+      body[key] = options.history(body[key] as unknown[]);
+    }
     return fetch(`${app!.proxyUrl}${surface.path}`, {
       method: "POST", headers, body: JSON.stringify(body), signal: options.signal,
     });
@@ -274,6 +278,14 @@ describe("Headroom compression and remote CCR", () => {
   function expectMasked(body: unknown) {
     const text = JSON.stringify(body);
     expect(text).toContain(MASKED_PROMPT);
+    expect(text).not.toContain(EMAIL);
+  }
+
+  // The current prompt is protected from compression, so Headroom never
+  // receives it, masked or not.
+  function expectPromptWithheld(body: unknown) {
+    const text = JSON.stringify(body);
+    expect(text).not.toContain(MASKED_PROMPT);
     expect(text).not.toContain(EMAIL);
   }
 
@@ -365,7 +377,7 @@ describe("Headroom compression and remote CCR", () => {
         { role: "tool", tool_call_id: "call_read_logs", content: LOGS },
       ]));
     }
-    expectMasked(compress.body);
+    expectPromptWithheld(compress.body);
     expect(JSON.stringify(compress.body)).toContain(DIAGNOSTIC);
     expect(first.body).toMatchObject({ status: 200, round: 0, usage: usage(wire, 17, 3, wire === "responses" ? 24 : 20) });
     expect(second.body).toMatchObject({ status: 200, round: 1, usage: usage(wire, 37, 7, wire === "responses" ? 50 : 44) });
@@ -644,7 +656,7 @@ describe("Headroom compression and remote CCR", () => {
     const enabled = await generate(CHAT, CARRIER_ON);
     expect(enabled.status, await enabled.text()).toBe(200);
     expect(headroom.calls).toHaveLength(3);
-    expectMasked(headroom.calls[0].body);
+    expectPromptWithheld(headroom.calls[0].body);
     expect(JSON.stringify(upstream.calls[1].body)).toContain(SUMMARY);
     await expectBilledRounds(enabled.headers.get("x-aisix-request-id"));
   });
@@ -837,6 +849,98 @@ describe("Headroom compression and remote CCR", () => {
     expect(Number(row.get("completion_tokens") ?? "0")).toBe(0);
   });
 
+  // The most common agent turn ends with the tool result that answers the
+  // latest assistant call, followed by the user's next prompt. The opening
+  // prompt carries no cache breakpoint, so it stays compressible.
+  const latestToolResult = (rows: unknown[]) => rows
+    .filter((row) => (row as { content?: unknown }).content !== ASSISTANT_HISTORY)
+    .map((row, i) => i === 0 ? { role: "user", content: PREFIX } : row);
+  const occurrences = (body: unknown, text: string) => JSON.stringify(body).split(text).length - 1;
+  // The result row answering the named fixture tool call, as the provider received it.
+  function toolResult(wire: Surface["wire"], body: Record<string, unknown>, name: string): unknown {
+    type Row = { tool_call_id?: string; call_id?: string; content?: unknown; output?: unknown };
+    if (wire === "responses") {
+      return (body.input as Row[]).find((row) => row.call_id === `call_${name}` && "output" in row)?.output;
+    }
+    if (wire === "messages") {
+      const parts = (body.messages as Row[]).flatMap((row) => Array.isArray(row.content) ? row.content : []);
+      return parts.find((part: { tool_use_id?: string }) => part.tool_use_id === `toolu_${name}`)?.content;
+    }
+    return (body.messages as Row[]).find((row) => row.tool_call_id === `call_${name}`)?.content;
+  }
+
+  test.for(SURFACES)("$wire keeps the latest tool result out of compression, retrieval and savings", async (surface, ctx) => {
+    if (!app) return ctx.skip();
+    const metricsBefore = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(surface, surface.entry, {
+      key: surface.wire === "responses" ? RESPONSES_KEY : CALLER_KEY, history: latestToolResult,
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    for (const call of headroom.calls) {
+      expect(call.path).toBe("/v1/compress");
+      expect(JSON.stringify(call.body)).not.toContain(DIAGNOSTIC);
+    }
+    expect(upstream.calls).toHaveLength(1);
+    expect(occurrences(upstream.calls[0].body, DIAGNOSTIC)).toBe(1);
+    expect(JSON.stringify(upstream.calls[0].body)).not.toContain(SUMMARY);
+    expect(JSON.stringify(upstream.calls[0].body.tools)).not.toContain(RETRIEVE);
+    const metricsAfter = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(0);
+  });
+
+  test.for([
+    { path: CHAT.path, entry: CHAT.entry, surface: CHAT },
+    { path: SURFACES[1].path, entry: CHAT.entry, surface: SURFACES[1] },
+    { path: SURFACES[2].path, entry: BRIDGED_RESPONSES, surface: SURFACES[2] },
+  ])("streaming $path keeps the latest tool result out of compression and savings", async ({ entry, surface }, ctx) => {
+    if (!app) return ctx.skip();
+    finishStream();
+    const metricsBefore = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(surface, entry, { stream: true, history: latestToolResult });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(STREAM_LAST);
+    for (const call of headroom.calls) {
+      expect(JSON.stringify(call.body)).not.toContain(DIAGNOSTIC);
+    }
+    expect(upstream.calls).toHaveLength(1);
+    expect(upstream.calls[0].body.stream).toBe(true);
+    expect(occurrences(upstream.calls[0].body, DIAGNOSTIC)).toBe(1);
+    expect(JSON.stringify(upstream.calls[0].body)).not.toContain(SUMMARY);
+    const metricsAfter = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(0);
+  });
+
+  test.for(SURFACES)("$wire still compresses an earlier tool result next to a protected latest one", async (surface, ctx) => {
+    if (!app) return ctx.skip();
+    const metricsBefore = await scrapeMetrics(app.metricsUrl);
+    const response = await generate(surface, surface.entry, {
+      key: surface.wire === "responses" ? RESPONSES_KEY : CALLER_KEY,
+      history: (rows) => [
+        ...rows.slice(0, -1),
+        { role: "user", content: `Read the latest logs and copy ${EMAIL}.` },
+        ...exchange(surface.wire, "read_latest_logs", LOGS),
+        ...rows.slice(-1),
+      ],
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    const [compress] = headroom.calls;
+    expect(compress.path).toBe("/v1/compress");
+    expect(occurrences(compress.body, DIAGNOSTIC)).toBe(1);
+    expect(JSON.stringify(compress.body)).toContain("Read the latest logs and copy [EMAIL_REDACTED].");
+    expect(JSON.stringify(compress.body)).not.toContain(EMAIL);
+    const [compressed] = upstream.calls;
+    expect(toolResult(surface.wire, compressed.body, "read_logs")).toContain(SUMMARY);
+    expect(toolResult(surface.wire, compressed.body, "read_latest_logs")).toBe(LOGS);
+    expect(JSON.stringify(compressed.body.tools)).toContain(RETRIEVE);
+    const metricsAfter = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(TOKENS.saved);
+  });
+
   test.for(failures)("$entry returns $status when compression fails", async ({ entry, model, label, status, failOpen }, ctx) => {
     if (!app) return ctx.skip();
     const response = await generate(CHAT, entry);
@@ -846,7 +950,7 @@ describe("Headroom compression and remote CCR", () => {
       expect(headroom.calls).toHaveLength(0);
     } else {
       expect(headroom.calls.map((c) => [c.path, c.body.model])).toEqual([["/v1/compress", model]]);
-      expectMasked(headroom.calls[0].body);
+      expectPromptWithheld(headroom.calls[0].body);
     }
     expect(upstream.calls).toHaveLength(failOpen ? 1 : 0);
     if (failOpen) {

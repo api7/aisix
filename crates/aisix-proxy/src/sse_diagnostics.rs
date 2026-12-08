@@ -41,6 +41,31 @@ fn redact_upstream_url(redactor: ErrorRedactor, url: &str) -> ErrorRedactor {
         .secret(&basic)
 }
 
+fn redact_provider_key(redactor: ErrorRedactor, key: &ProviderKey) -> ErrorRedactor {
+    let mut updated = redactor.secret(&key.api_key);
+    if let Ok(serde_json::Value::Object(credentials)) = serde_json::from_str(&key.api_key) {
+        for (name, value) in credentials {
+            if name.contains("secret") || name.contains("token") || name == "private_key" {
+                if let Some(secret) = value.as_str() {
+                    updated = updated.secret(secret);
+                }
+            }
+        }
+    }
+    let surface_bases = key.apis.iter().flat_map(|apis| {
+        [&apis.responses, &apis.messages, &apis.gemini]
+            .into_iter()
+            .flatten()
+            .map(|surface| &surface.base)
+            .chain(apis.chat_completions.iter().map(|surface| &surface.base))
+            .flatten()
+    });
+    for base in key.api_base.iter().chain(surface_bases) {
+        updated = redact_upstream_url(updated, base);
+    }
+    updated
+}
+
 #[derive(Default)]
 struct Output {
     recorder: Option<Arc<SseHttpTap>>,
@@ -136,30 +161,7 @@ impl SseRequest {
             return;
         }
         let mut redactor = self.redactor.lock().unwrap();
-        let mut updated = std::mem::take(&mut *redactor).secret(&key.api_key);
-        if let Ok(serde_json::Value::Object(credentials)) = serde_json::from_str(&key.api_key) {
-            for (name, value) in credentials {
-                if name.contains("secret") || name.contains("token") || name == "private_key" {
-                    if let Some(secret) = value.as_str() {
-                        updated = updated.secret(secret);
-                    }
-                }
-            }
-        }
-        if let Some(base) = &key.api_base {
-            updated = redact_upstream_url(updated, base);
-        }
-        if let Some(apis) = &key.apis {
-            for surface in [&apis.responses, &apis.messages, &apis.gemini]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(base) = &surface.base {
-                    updated = redact_upstream_url(updated, base);
-                }
-            }
-        }
-        *redactor = updated;
+        *redactor = redact_provider_key(std::mem::take(&mut *redactor), key);
     }
 
     pub(crate) fn note_route_credentials(&self, url: &str, headers: &HeaderMap, slots: &[&str]) {
@@ -318,5 +320,41 @@ impl SseRequest {
             blocked,
             protected_upstream,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_configured_upstream_base_query_is_redacted() {
+        let key: ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "pk",
+            "api_key": "sk-test",
+            "api_base": "https://default.example/v1?token=base-secret",
+            "provider": "openai",
+            "apis": {
+                "responses": { "base": "https://responses.example/v1?token=responses-secret" },
+                "messages": { "base": "https://messages.example?token=messages-secret" },
+                "chat_completions": { "base": "https://chat.example/v1?token=chat-secret" },
+                "gemini": { "base": "https://gemini.example/v1beta?key=gemini-secret" },
+            },
+        }))
+        .unwrap();
+        let redactor = redact_provider_key(ErrorRedactor::default(), &key);
+        for secret in [
+            "base-secret",
+            "responses-secret",
+            "messages-secret",
+            "chat-secret",
+            "gemini-secret",
+        ] {
+            let echoed = format!("upstream echoed {secret} back");
+            assert!(
+                !redactor.redact(&echoed).contains(secret),
+                "{secret} survived redaction"
+            );
+        }
     }
 }

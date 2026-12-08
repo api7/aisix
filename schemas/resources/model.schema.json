@@ -1713,7 +1713,7 @@
       "type": "object"
     },
     "timeout": {
-      "description": "End-to-end timeout in milliseconds for non-streaming upstream calls. Absent falls back to the group's `timeout`, then to the deployment-wide `upstream.timeout_ms` default. `0` disables the non-streaming timeout for this model.",
+      "description": "End-to-end timeout in milliseconds for non-streaming upstream calls. Absent falls back to the group's `timeout`, then to the deployment-wide `upstream.timeout_ms` default. `0` disables the non-streaming timeout for this model. This timeout does not include the time spent on a Headroom compression call, which is bounded by the Headroom guardrail's own `timeout_ms`.",
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"

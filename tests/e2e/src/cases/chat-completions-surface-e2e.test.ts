@@ -356,11 +356,12 @@ describe("the Provider Key Chat Completions surface", () => {
         messages: [{ role: "user", content: "Old conversation." }, { role: "assistant", content: "OK." }, ASK] });
       expect(response.status).toBe(502);
       expect(await response.json()).toMatchObject({ error: { type: "headroom_error" } });
+      // Only compressible history reaches Headroom; protected rows are stubs.
       expect(seen.slice(offset)).toMatchObject([{
         url: HEADROOM, body: { model: UPSTREAM_MODEL, contents: [
           { role: "user", parts: [{ text: "Old conversation." }] },
-          { role: "model", parts: [{ text: "OK." }] },
-          ...userParts,
+          { role: "model", parts: [{ text: "." }] },
+          { role: "user", parts: [{ text: "." }] },
         ] },
       }]);
     });
@@ -517,5 +518,57 @@ describe("the Provider Key Chat Completions surface", () => {
       url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY,
       body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
     }]);
+  });
+
+  test("drops a custom entry from an optional allowed tool subset", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const grammar = { type: "custom", custom: { name: "grammar" } };
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK],
+      tools: [{ type: "function", function: { name: "weather" } },
+        { type: "function", function: { name: "calendar" } }, grammar],
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto", tools: [
+        { type: "function", function: { name: "weather" } }, grammar,
+      ] } },
+    });
+    expect(response.status).toBe(200);
+    expect(seen.slice(offset)).toEqual([{
+      url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY,
+      body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
+    }]);
+  });
+
+  test("applies a forced allowed tool subset by the same rules as an optional one", async (ctx) => {
+    if (!app) return ctx.skip();
+    const grammar = { type: "custom", custom: { name: "grammar" } };
+    const tools = [{ type: "function", function: { name: "weather" } }, grammar];
+    const required = (subset: object[]) => post(CHAT, { model: "gemini-only", messages: [ASK], tools,
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "required", tools: subset } } });
+
+    let offset = seen.length;
+    expect((await required([grammar])).status).toBe(200);
+    expect(seen.slice(offset)).toEqual([{
+      url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY, body: { contents: userParts },
+    }]);
+
+    const subset = (mode: string, allowed: object) => post(CHAT, { model: "gemini-only", messages: [ASK], tools,
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode, ...allowed } } });
+    for (const mode of ["auto", "required"]) {
+      for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+        offset = seen.length;
+        const response = await subset(mode, { tools: [{ type: "function", function: { name: "weather" } }, malformed] });
+        expect(response.status, `${mode} ${JSON.stringify(malformed)}`).toBe(400);
+        expect(seen.slice(offset)).toEqual([]);
+      }
+      offset = seen.length;
+      expect((await subset(mode, {})).status, `${mode} without tools`).toBe(400);
+      expect(seen.slice(offset)).toEqual([]);
+
+      offset = seen.length;
+      expect((await subset(mode, { tools: [] })).status, `${mode} empty`).toBe(200);
+      expect(seen.slice(offset)).toEqual([{
+        url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY, body: { contents: userParts },
+      }]);
+    }
   });
 });
