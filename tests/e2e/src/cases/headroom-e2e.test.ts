@@ -856,6 +856,18 @@ describe("Headroom compression and remote CCR", () => {
     .filter((row) => (row as { content?: unknown }).content !== ASSISTANT_HISTORY)
     .map((row, i) => i === 0 ? { role: "user", content: PREFIX } : row);
   const occurrences = (body: unknown, text: string) => JSON.stringify(body).split(text).length - 1;
+  // The result row answering the named fixture tool call, as the provider received it.
+  function toolResult(wire: Surface["wire"], body: Record<string, unknown>, name: string): unknown {
+    type Row = { tool_call_id?: string; call_id?: string; content?: unknown; output?: unknown };
+    if (wire === "responses") {
+      return (body.input as Row[]).find((row) => row.call_id === `call_${name}` && "output" in row)?.output;
+    }
+    if (wire === "messages") {
+      const parts = (body.messages as Row[]).flatMap((row) => Array.isArray(row.content) ? row.content : []);
+      return parts.find((part: { tool_use_id?: string }) => part.tool_use_id === `toolu_${name}`)?.content;
+    }
+    return (body.messages as Row[]).find((row) => row.tool_call_id === `call_${name}`)?.content;
+  }
 
   test.for(SURFACES)("$wire keeps the latest tool result out of compression, retrieval and savings", async (surface, ctx) => {
     if (!app) return ctx.skip();
@@ -922,8 +934,8 @@ describe("Headroom compression and remote CCR", () => {
     expect(JSON.stringify(compress.body)).toContain("Read the latest logs and copy [EMAIL_REDACTED].");
     expect(JSON.stringify(compress.body)).not.toContain(EMAIL);
     const [compressed] = upstream.calls;
-    expect(JSON.stringify(compressed.body)).toContain(SUMMARY);
-    expect(occurrences(compressed.body, DIAGNOSTIC)).toBe(1);
+    expect(toolResult(surface.wire, compressed.body, "read_logs")).toContain(SUMMARY);
+    expect(toolResult(surface.wire, compressed.body, "read_latest_logs")).toBe(LOGS);
     expect(JSON.stringify(compressed.body.tools)).toContain(RETRIEVE);
     const metricsAfter = await scrapeMetrics(app.metricsUrl);
     expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(TOKENS.saved);
