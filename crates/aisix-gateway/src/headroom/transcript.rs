@@ -388,8 +388,9 @@ fn calls(row: &Value) -> Vec<(&str, &str)> {
         .as_str()
         .is_some_and(|kind| kind.ends_with("_call"))
     {
-        if let Some(pair) = id("call_id").zip(id("name")) {
-            calls.push(pair);
+        // Shell, patch and computer calls carry no tool name.
+        if let Some(call_id) = id("call_id") {
+            calls.push((call_id, id("name").unwrap_or_default()));
         }
     }
     if let Some(name) = row.pointer("/function_call/name").and_then(Value::as_str) {
@@ -497,17 +498,25 @@ fn native_slots(
     }
 }
 
+/// Stubs every string except the identity keys of the transcript structure.
+/// Tool inputs and outputs are payloads, so their keys are never identity.
 fn stub_strings(value: &mut Value) {
+    stub(value, true);
+}
+
+fn stub(value: &mut Value, structural: bool) {
     match value {
         Value::String(text) => ".".clone_into(text),
-        Value::Array(items) => items.iter_mut().for_each(stub_strings),
+        Value::Array(items) => items.iter_mut().for_each(|item| stub(item, structural)),
         Value::Object(fields) => {
             for (key, field) in fields {
                 match key.as_str() {
                     "role" | "type" | "id" | "call_id" | "tool_call_id" | "tool_use_id"
-                    | "toolUseId" | "name" => {}
+                    | "toolUseId" | "name"
+                        if structural => {}
                     "arguments" if field.is_string() => *field = json!("{}"),
-                    _ => stub_strings(field),
+                    "args" | "input" | "response" | "json" | "action" => stub(field, false),
+                    _ => stub(field, structural),
                 }
             }
         }
@@ -584,14 +593,15 @@ mod tests {
     use super::*;
 
     // The latest tool result, the current prompt and every other protected
-    // row reach Headroom only as stubs on the marker-free native wires too.
+    // row reach Headroom only as stubs, including tool payload keys and
+    // Responses calls that carry no tool name.
     #[test]
     fn native_wires_send_only_compressible_text() {
         let gemini = json!({"contents": [
             {"role": "user", "parts": [{"text": "older question"}]},
             {"role": "model", "parts": [{"functionCall": {"name": "old_read", "args": {}}}]},
             {"role": "user", "parts": [{"functionResponse": {"name": "old_read", "response": {"output": "older result"}}}]},
-            {"role": "model", "parts": [{"text": "assistant text"}, {"functionCall": {"name": "new_read", "args": {"path": "latest call"}}}]},
+            {"role": "model", "parts": [{"text": "assistant text"}, {"functionCall": {"name": "new_read", "args": {"name": "latest call"}}}]},
             {"role": "user", "parts": [{"functionResponse": {"name": "new_read", "response": {"output": "latest result"}}}]},
             {"role": "user", "parts": [{"text": "current prompt"}]}
         ]});
@@ -603,7 +613,20 @@ mod tests {
             {"role": "user", "content": [{"toolResult": {"toolUseId": "b", "content": [{"text": "latest result"}]}}]},
             {"role": "user", "content": [{"text": "current prompt"}]}
         ]});
-        for (wire, body) in [(Wire::Gemini, gemini), (Wire::Converse, converse)] {
+        let responses = json!({"input": [
+            {"role": "user", "content": "older question"},
+            {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": "older result"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "assistant text"}]},
+            {"type": "local_shell_call", "call_id": "b", "action": {"type": "exec", "command": ["latest call"]}},
+            {"type": "local_shell_call_output", "call_id": "b", "output": "latest result"},
+            {"role": "user", "content": "current prompt"}
+        ]});
+        for (wire, body) in [
+            (Wire::Gemini, gemini),
+            (Wire::Converse, converse),
+            (Wire::Responses, responses),
+        ] {
             let sent = Transcript::new(wire, body)
                 .unwrap()
                 .payload("model", wire, false)
