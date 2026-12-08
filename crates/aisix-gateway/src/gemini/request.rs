@@ -14,7 +14,7 @@ use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
     function_call_parts, function_response_part, gemini_2_5, gemini_3_or_newer, gemini_model_name,
-    gemini_tool_config, gemini_tools, restrict_optional_function_calls, single_type,
+    gemini_tool_config, gemini_tools, restrict_allowed_function_calls, single_type,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
@@ -713,7 +713,7 @@ fn build_gemini_request_with(
     // is meaningless; the choice is dropped with the (absent) tools.
     let tool_config = match req.extra.get("tool_choice") {
         Some(choice) => {
-            restrict_optional_function_calls(choice, &mut tools)?;
+            restrict_allowed_function_calls(choice, &mut tools)?;
             gemini_tool_config(choice)?
         }
         None => None,

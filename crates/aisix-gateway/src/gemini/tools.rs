@@ -247,7 +247,7 @@ pub(super) fn gemini_2_5(model: &str) -> bool {
 /// `required` mode becomes `ANY` restricted to the subset's functions.
 /// `null`, an `allowed_tools` subset in `auto` mode and a `custom` tool
 /// set no calling mode: Gemini restricts names only when a call is
-/// forced, so [`restrict_optional_function_calls`] narrows the sent
+/// forced, so [`restrict_allowed_function_calls`] narrows the sent
 /// declarations for the `auto` subset instead.
 /// Any other shape is not a valid OpenAI `tool_choice` and is refused.
 pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, BridgeError> {
@@ -287,19 +287,7 @@ pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, Bridge
                 if allowed.and_then(|a| a.get("mode")).and_then(Value::as_str) != Some("required") {
                     return Ok(None);
                 }
-                let names: Vec<&str> = allowed
-                    .and_then(|a| a.get("tools"))
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    // A `custom` tool is not declared to Gemini.
-                    .filter(|t| t.get("type").and_then(Value::as_str) != Some("custom"))
-                    .filter_map(|t| {
-                        t.pointer("/function/name")
-                            .or_else(|| t.get("name"))
-                            .and_then(Value::as_str)
-                    })
-                    .collect();
+                let names = allowed_function_names(&choice["allowed_tools"])?;
                 if names.is_empty() {
                     return Ok(None);
                 }
@@ -313,25 +301,19 @@ pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, Bridge
     Ok(Some(json!({ "functionCallingConfig": config })))
 }
 
-/// Restrict declarations when the caller allows a subset of optional tool calls.
-pub(super) fn restrict_optional_function_calls(
-    choice: &Value,
-    tools: &mut Option<Vec<Value>>,
-) -> Result<(), BridgeError> {
-    if choice["type"] != "allowed_tools" || choice["allowed_tools"]["mode"] != "auto" {
-        return Ok(());
-    }
+/// The function names an `allowed_tools` subset permits. A `custom` tool
+/// is not declared to Gemini and is dropped; any other entry must name a
+/// function tool.
+fn allowed_function_names(allowed: &Value) -> Result<Vec<&str>, BridgeError> {
     let invalid = || {
         BridgeError::InvalidRequest(
             "tool_choice.allowed_tools.tools must name declared function tools".into(),
         )
     };
-    let allowed = choice["allowed_tools"]["tools"]
+    allowed["tools"]
         .as_array()
-        .ok_or_else(invalid)?;
-    let names = allowed
+        .ok_or_else(invalid)?
         .iter()
-        // A `custom` tool is not declared to Gemini.
         .filter(|tool| tool["type"] != "custom")
         .map(|tool| {
             if !matches!(tool["type"].as_str(), None | Some("function")) {
@@ -342,11 +324,38 @@ pub(super) fn restrict_optional_function_calls(
                 .and_then(Value::as_str)
         })
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid)
+}
+
+/// Apply an `allowed_tools` subset to the sent declarations. A subset that
+/// permits no function sends no tools in either mode. In `auto` mode the
+/// declarations are narrowed to the subset, because Gemini restricts
+/// names only when a call is forced; `required` mode restricts through
+/// [`gemini_tool_config`] instead.
+pub(super) fn restrict_allowed_function_calls(
+    choice: &Value,
+    tools: &mut Option<Vec<Value>>,
+) -> Result<(), BridgeError> {
+    if choice["type"] != "allowed_tools" {
+        return Ok(());
+    }
+    let mode = &choice["allowed_tools"]["mode"];
+    if mode != "auto" && mode != "required" {
+        return Ok(());
+    }
+    let names = allowed_function_names(&choice["allowed_tools"])?;
     if names.is_empty() {
         *tools = None;
         return Ok(());
     }
+    if mode != "auto" {
+        return Ok(());
+    }
+    let invalid = || {
+        BridgeError::InvalidRequest(
+            "tool_choice.allowed_tools.tools must name declared function tools".into(),
+        )
+    };
     let declarations = tools
         .as_mut()
         .and_then(|tools| tools.first_mut())

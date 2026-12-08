@@ -1042,6 +1042,29 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     expect(undeclared.sent).toEqual([]);
   });
 
+  test("a required allowed_tools subset follows the same entry rules as auto", async (ctx) => {
+    if (skip(ctx)) return;
+    const grammar = { type: "custom", custom: { name: "grammar" } };
+    const required = (subset: object[]) =>
+      chat({
+        model: "pg-25-flash",
+        messages: HI,
+        tools: [WEATHER, NOW, grammar],
+        tool_choice: { type: "allowed_tools", allowed_tools: { mode: "required", tools: subset } },
+      });
+
+    const onlyCustom = await capture(() => required([grammar]));
+    expect(onlyCustom.result.status, onlyCustom.result.text).toBe(200);
+    expect(onlyCustom.sent[0].body.tools).toBeUndefined();
+    expect(onlyCustom.sent[0].body.toolConfig).toBeUndefined();
+
+    for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+      const { result, sent } = await capture(() => required([NOW, malformed]));
+      expect(result.status, `${JSON.stringify(malformed)}: ${result.text}`).toBe(400);
+      expect(sent).toEqual([]);
+    }
+  });
+
   test("function parameters go verbatim as parametersJsonSchema on 2.5 and later, typed before", async (ctx) => {
     if (skip(ctx)) return;
     for (const model of ["pg-25-flash", "pg-25-pro", "pg-3-flash"]) {

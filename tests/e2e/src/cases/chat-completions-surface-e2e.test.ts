@@ -536,4 +536,25 @@ describe("the Provider Key Chat Completions surface", () => {
       body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
     }]);
   });
+
+  test("applies a forced allowed tool subset by the same rules as an optional one", async (ctx) => {
+    if (!app) return ctx.skip();
+    const grammar = { type: "custom", custom: { name: "grammar" } };
+    const tools = [{ type: "function", function: { name: "weather" } }, grammar];
+    const required = (subset: object[]) => post(CHAT, { model: "gemini-only", messages: [ASK], tools,
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "required", tools: subset } } });
+
+    let offset = seen.length;
+    expect((await required([grammar])).status).toBe(200);
+    expect(seen.slice(offset)).toEqual([{
+      url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY, body: { contents: userParts },
+    }]);
+
+    for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+      offset = seen.length;
+      const response = await required([{ type: "function", function: { name: "weather" } }, malformed]);
+      expect(response.status, JSON.stringify(malformed)).toBe(400);
+      expect(seen.slice(offset)).toEqual([]);
+    }
+  });
 });
