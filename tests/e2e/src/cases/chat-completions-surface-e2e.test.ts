@@ -551,11 +551,24 @@ describe("the Provider Key Chat Completions surface", () => {
       url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY, body: { contents: userParts },
     }]);
 
-    for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+    const subset = (mode: string, allowed: object) => post(CHAT, { model: "gemini-only", messages: [ASK], tools,
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode, ...allowed } } });
+    for (const mode of ["auto", "required"]) {
+      for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+        offset = seen.length;
+        const response = await subset(mode, { tools: [{ type: "function", function: { name: "weather" } }, malformed] });
+        expect(response.status, `${mode} ${JSON.stringify(malformed)}`).toBe(400);
+        expect(seen.slice(offset)).toEqual([]);
+      }
       offset = seen.length;
-      const response = await required([{ type: "function", function: { name: "weather" } }, malformed]);
-      expect(response.status, JSON.stringify(malformed)).toBe(400);
+      expect((await subset(mode, {})).status, `${mode} without tools`).toBe(400);
       expect(seen.slice(offset)).toEqual([]);
+
+      offset = seen.length;
+      expect((await subset(mode, { tools: [] })).status, `${mode} empty`).toBe(200);
+      expect(seen.slice(offset)).toEqual([{
+        url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY, body: { contents: userParts },
+      }]);
     }
   });
 });

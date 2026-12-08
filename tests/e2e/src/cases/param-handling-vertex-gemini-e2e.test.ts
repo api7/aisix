@@ -1058,10 +1058,27 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     expect(onlyCustom.sent[0].body.tools).toBeUndefined();
     expect(onlyCustom.sent[0].body.toolConfig).toBeUndefined();
 
-    for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
-      const { result, sent } = await capture(() => required([NOW, malformed]));
-      expect(result.status, `${JSON.stringify(malformed)}: ${result.text}`).toBe(400);
-      expect(sent).toEqual([]);
+    const subset = (mode: string, allowed: object) =>
+      chat({
+        model: "pg-25-flash",
+        messages: HI,
+        tools: [WEATHER, NOW, grammar],
+        tool_choice: { type: "allowed_tools", allowed_tools: { mode, ...allowed } },
+      });
+    for (const mode of ["auto", "required"]) {
+      for (const malformed of [{ type: "web_search" }, { type: "function", function: {} }]) {
+        const { result, sent } = await capture(() => subset(mode, { tools: [NOW, malformed] }));
+        expect(result.status, `${mode} ${JSON.stringify(malformed)}: ${result.text}`).toBe(400);
+        expect(sent).toEqual([]);
+      }
+      const missing = await capture(() => subset(mode, {}));
+      expect(missing.result.status, `${mode} without tools: ${missing.result.text}`).toBe(400);
+      expect(missing.sent).toEqual([]);
+
+      const empty = await capture(() => subset(mode, { tools: [] }));
+      expect(empty.result.status, `${mode} empty: ${empty.result.text}`).toBe(200);
+      expect(empty.sent[0].body.tools).toBeUndefined();
+      expect(empty.sent[0].body.toolConfig).toBeUndefined();
     }
   });
 
