@@ -500,6 +500,8 @@ fn native_slots(
 
 /// Stubs every string except the identity keys of the transcript structure.
 /// Tool inputs and outputs are payloads, so their keys are never identity.
+/// Tool inputs become empty: Headroom pairs calls by argument values such as
+/// a file path, and identical stubs would make unrelated calls look related.
 fn stub_strings(value: &mut Value) {
     stub(value, true);
 }
@@ -515,6 +517,7 @@ fn stub(value: &mut Value, structural: bool) {
                     | "toolUseId" | "name"
                         if structural => {}
                     "arguments" if field.is_string() => *field = json!("{}"),
+                    "args" | "input" if field.is_object() => *field = json!({}),
                     "args" | "input" | "response" | "json" | "action" => stub(field, false),
                     _ => stub(field, structural),
                 }
@@ -643,6 +646,25 @@ mod tests {
                 assert!(!sent.contains(stubbed), "{sent}");
             }
         }
+    }
+
+    #[test]
+    fn tool_inputs_reach_headroom_empty() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "older question"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "/src/a.rs"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": "file a"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "/src/b.rs"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "edited"}]},
+            {"role": "user", "content": "current prompt"}
+        ]});
+        let sent =
+            Transcript::new(Wire::Messages, body)
+                .unwrap()
+                .payload("model", Wire::Messages, false);
+        assert_eq!(sent["messages"][1]["content"][0]["input"], json!({}));
+        assert_eq!(sent["messages"][3]["content"][0]["input"], json!({}));
+        assert_eq!(sent["messages"][2]["content"][0]["content"], "file a");
     }
 
     #[test]
