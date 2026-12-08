@@ -245,8 +245,10 @@ pub(super) fn gemini_2_5(model: &str) -> bool {
 /// `NONE` / `AUTO` / `ANY` calling modes, a named function becomes `ANY`
 /// restricted to that one name, and an `allowed_tools` subset in
 /// `required` mode becomes `ANY` restricted to the subset's functions.
-/// `null`, an `allowed_tools` subset in `auto` mode (Gemini restricts
-/// names only when a call is forced) and a `custom` tool set no choice.
+/// `null`, an `allowed_tools` subset in `auto` mode and a `custom` tool
+/// set no calling mode: Gemini restricts names only when a call is
+/// forced, so [`restrict_optional_function_calls`] narrows the sent
+/// declarations for the `auto` subset instead.
 /// Any other shape is not a valid OpenAI `tool_choice` and is refused.
 pub(super) fn gemini_tool_config(choice: &Value) -> Result<Option<Value>, BridgeError> {
     let invalid = || {
@@ -329,10 +331,10 @@ pub(super) fn restrict_optional_function_calls(
         .ok_or_else(invalid)?;
     let names = allowed
         .iter()
+        // Only function tools are declared to Gemini; a `custom` or other
+        // tool the request cannot carry is dropped, as in `required` mode.
+        .filter(|tool| matches!(tool["type"].as_str(), None | Some("function")))
         .map(|tool| {
-            if !matches!(tool["type"].as_str(), None | Some("function")) {
-                return None;
-            }
             tool.pointer("/function/name")
                 .or_else(|| tool.get("name"))
                 .and_then(Value::as_str)

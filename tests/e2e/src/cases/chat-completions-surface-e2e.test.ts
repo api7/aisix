@@ -518,4 +518,22 @@ describe("the Provider Key Chat Completions surface", () => {
       body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
     }]);
   });
+
+  test("drops a custom entry from an optional allowed tool subset", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const grammar = { type: "custom", custom: { name: "grammar" } };
+    const response = await post(CHAT, { model: "gemini-only", messages: [ASK],
+      tools: [{ type: "function", function: { name: "weather" } },
+        { type: "function", function: { name: "calendar" } }, grammar],
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto", tools: [
+        { type: "function", function: { name: "weather" } }, grammar,
+      ] } },
+    });
+    expect(response.status).toBe(200);
+    expect(seen.slice(offset)).toEqual([{
+      url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY,
+      body: { contents: userParts, tools: [{ functionDeclarations: [{ name: "weather" }] }] },
+    }]);
+  });
 });
