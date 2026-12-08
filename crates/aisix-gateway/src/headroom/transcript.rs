@@ -21,39 +21,38 @@ impl Transcript {
         }
         let key = history_key(wire);
         let rows = original.get(key)?.as_array()?;
-        let frozen = if matches!(wire, Wire::Messages | Wire::Converse) {
-            if original
+        let frozen = if matches!(wire, Wire::Messages | Wire::Converse)
+            && original
                 .get("cache_control")
                 .is_some_and(|value| !value.is_null())
-            {
-                rows.len()
-            } else {
-                rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
-            }
+        {
+            rows.len()
         } else {
-            0
+            rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
         };
         let latest_user = rows.iter().rposition(is_user);
         let latest_assistant = rows.iter().rposition(is_assistant);
+        // A tool exchange is protected as a whole: the results of a call made
+        // in the cached prefix, by the latest assistant turn, or alongside a
+        // retrieval call stay verbatim. The Responses API represents parallel
+        // function calls as adjacent items, so those form one exchange.
         let mut pinned = HashSet::new();
-        for (i, row) in rows.iter().enumerate() {
-            for (id, name) in calls(row) {
-                if i < frozen || Some(i) == latest_assistant || name == RETRIEVE {
-                    pinned.insert(id);
+        let mut start = 0;
+        while start < rows.len() {
+            let mut end = start + 1;
+            if wire == Wire::Responses && !calls(&rows[start]).is_empty() {
+                while end < rows.len() && !calls(&rows[end]).is_empty() {
+                    end += 1;
                 }
             }
-        }
-        // The Responses API represents parallel function calls as adjacent items.
-        if wire == Wire::Responses {
-            if let Some(latest) = latest_assistant.filter(|i| !calls(&rows[*i]).is_empty()) {
-                for row in rows[..latest]
-                    .iter()
-                    .rev()
-                    .take_while(|row| !calls(row).is_empty())
-                {
-                    pinned.extend(calls(row).into_iter().map(|(id, _)| id));
-                }
+            let exchange: Vec<_> = rows[start..end].iter().flat_map(calls).collect();
+            if start < frozen
+                || latest_assistant.is_some_and(|i| (start..end).contains(&i))
+                || exchange.iter().any(|(_, name)| *name == RETRIEVE)
+            {
+                pinned.extend(exchange.into_iter().map(|(id, _)| id));
             }
+            start = end;
         }
         let mut slots = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(frozen) {
@@ -130,10 +129,11 @@ impl Transcript {
             "config": {"frozen_message_count": self.frozen},
             "gateway": {"can_redrive": redrive, "can_relay_response": false, "session_affinity": true},
         });
+        let history = self.headroom_view();
         if relay_wire != self.wire {
-            payload["messages"] = responses_view::input_as_messages(&original[self.key]);
+            payload["messages"] = responses_view::input_as_messages(&history);
         } else {
-            payload[self.key] = original[self.key].clone();
+            payload[self.key] = history;
         }
         // Anthropic's body can be ambiguous when all messages are strings.
         // Keep the protocol discriminator without sending the system prompt.
@@ -147,6 +147,25 @@ impl Transcript {
             payload["config"]["mode"] = json!("ccr");
         }
         payload
+    }
+
+    /// Headroom sees only the slots that [`Self::compressed`] copies back.
+    /// Every other string becomes a stub that keeps the transcript's shape,
+    /// so its compression, retrieval markers and token counts cover exactly
+    /// the text that can reach the provider compressed.
+    fn headroom_view(&self) -> Value {
+        let mut history = self.original[self.key].clone();
+        stub_strings(&mut history);
+        let prefix = self.key.len() + 1;
+        for path in &self.slots {
+            if let (Some(slot), Some(text)) = (
+                history.pointer_mut(&path[prefix..]),
+                self.original.pointer(path),
+            ) {
+                slot.clone_from(text);
+            }
+        }
+        history
     }
 
     pub(super) fn compressed(
@@ -478,6 +497,24 @@ fn native_slots(
     }
 }
 
+fn stub_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => ".".clone_into(text),
+        Value::Array(items) => items.iter_mut().for_each(stub_strings),
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                match key.as_str() {
+                    "role" | "type" | "id" | "call_id" | "tool_call_id" | "tool_use_id"
+                    | "toolUseId" | "name" => {}
+                    "arguments" if field.is_string() => *field = json!("{}"),
+                    _ => stub_strings(field),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn text_slots(content: &Value, path: &str, slots: &mut Vec<String>) {
     if content.is_string() {
         slots.push(path.to_owned());
@@ -545,6 +582,45 @@ pub(super) fn calls_retrieve(wire: Wire, response: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The latest tool result, the current prompt and every other protected
+    // row reach Headroom only as stubs on the marker-free native wires too.
+    #[test]
+    fn native_wires_send_only_compressible_text() {
+        let gemini = json!({"contents": [
+            {"role": "user", "parts": [{"text": "older question"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "old_read", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "old_read", "response": {"output": "older result"}}}]},
+            {"role": "model", "parts": [{"text": "assistant text"}, {"functionCall": {"name": "new_read", "args": {"path": "latest call"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "new_read", "response": {"output": "latest result"}}}]},
+            {"role": "user", "parts": [{"text": "current prompt"}]}
+        ]});
+        let converse = json!({"messages": [
+            {"role": "user", "content": [{"text": "older question"}]},
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "a", "name": "read", "input": {}}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "a", "content": [{"text": "older result"}]}}]},
+            {"role": "assistant", "content": [{"text": "assistant text"}, {"toolUse": {"toolUseId": "b", "name": "read", "input": {"path": "latest call"}}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "b", "content": [{"text": "latest result"}]}}]},
+            {"role": "user", "content": [{"text": "current prompt"}]}
+        ]});
+        for (wire, body) in [(Wire::Gemini, gemini), (Wire::Converse, converse)] {
+            let sent = Transcript::new(wire, body)
+                .unwrap()
+                .payload("model", wire, false)
+                .to_string();
+            for kept in ["older question", "older result"] {
+                assert!(sent.contains(kept), "{sent}");
+            }
+            for stubbed in [
+                "assistant text",
+                "latest call",
+                "latest result",
+                "current prompt",
+            ] {
+                assert!(!sent.contains(stubbed), "{sent}");
+            }
+        }
+    }
 
     #[test]
     fn messages_redrive_keeps_distinct_results_and_rejects_a_repeated_part() {
