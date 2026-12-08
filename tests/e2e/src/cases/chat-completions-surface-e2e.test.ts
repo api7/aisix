@@ -356,11 +356,12 @@ describe("the Provider Key Chat Completions surface", () => {
         messages: [{ role: "user", content: "Old conversation." }, { role: "assistant", content: "OK." }, ASK] });
       expect(response.status).toBe(502);
       expect(await response.json()).toMatchObject({ error: { type: "headroom_error" } });
+      // Only compressible history reaches Headroom; protected rows are stubs.
       expect(seen.slice(offset)).toMatchObject([{
         url: HEADROOM, body: { model: UPSTREAM_MODEL, contents: [
           { role: "user", parts: [{ text: "Old conversation." }] },
-          { role: "model", parts: [{ text: "OK." }] },
-          ...userParts,
+          { role: "model", parts: [{ text: "." }] },
+          { role: "user", parts: [{ text: "." }] },
         ] },
       }]);
     });
