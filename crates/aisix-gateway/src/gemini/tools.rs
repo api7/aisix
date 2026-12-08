@@ -331,10 +331,12 @@ pub(super) fn restrict_optional_function_calls(
         .ok_or_else(invalid)?;
     let names = allowed
         .iter()
-        // Only function tools are declared to Gemini; a `custom` or other
-        // tool the request cannot carry is dropped, as in `required` mode.
-        .filter(|tool| matches!(tool["type"].as_str(), None | Some("function")))
+        // A `custom` tool is not declared to Gemini.
+        .filter(|tool| tool["type"] != "custom")
         .map(|tool| {
+            if !matches!(tool["type"].as_str(), None | Some("function")) {
+                return None;
+            }
             tool.pointer("/function/name")
                 .or_else(|| tool.get("name"))
                 .and_then(Value::as_str)

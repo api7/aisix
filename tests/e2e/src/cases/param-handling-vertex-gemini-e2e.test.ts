@@ -1015,6 +1015,31 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     expect(result.status, result.text).toBe(200);
     expect(sent[0].body.tools).toEqual([{ functionDeclarations: [{ name: "now" }] }]);
     expect(sent[0].body.toolConfig).toBeUndefined();
+
+    const onlyCustom = await capture(() =>
+      chat({
+        model: "pg-25-flash",
+        messages: HI,
+        tools: [WEATHER, NOW, grammar],
+        tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto", tools: [grammar] } },
+      }),
+    );
+    expect(onlyCustom.result.status, onlyCustom.result.text).toBe(200);
+    expect(onlyCustom.sent[0].body.tools).toBeUndefined();
+
+    const undeclared = await capture(() =>
+      chat({
+        model: "pg-25-flash",
+        messages: HI,
+        tools: [WEATHER, grammar],
+        tool_choice: {
+          type: "allowed_tools",
+          allowed_tools: { mode: "auto", tools: [{ type: "function", function: { name: "now" } }, grammar] },
+        },
+      }),
+    );
+    expect(undeclared.result.status, undeclared.result.text).toBe(400);
+    expect(undeclared.sent).toEqual([]);
   });
 
   test("function parameters go verbatim as parametersJsonSchema on 2.5 and later, typed before", async (ctx) => {
