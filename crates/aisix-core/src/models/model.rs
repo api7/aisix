@@ -278,7 +278,7 @@ pub struct Model {
     #[schemars(length(min = 1))]
     pub provider_key_id: Option<String>,
 
-    /// End-to-end timeout in milliseconds for non-streaming upstream calls. Absent falls back to the group's `timeout`, then to the deployment-wide `upstream.timeout_ms` default. `0` disables the non-streaming timeout for this model.
+    /// End-to-end timeout in milliseconds for non-streaming upstream calls. Absent falls back to the group's `timeout`, then to the deployment-wide `upstream.timeout_ms` default. `0` disables the non-streaming timeout for this model. This timeout does not include the time spent on a Headroom compression call, which is bounded by the Headroom guardrail's own `timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 
