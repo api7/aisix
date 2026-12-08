@@ -623,6 +623,42 @@ mod tests {
     }
 
     #[test]
+    fn chat_protects_a_retrieval_exchange_and_a_cached_prefix() {
+        let calls = json!([
+            {"id": "r", "type": "function", "function": {"name": RETRIEVE, "arguments": "{}"}},
+            {"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        ]);
+        let body = json!({"messages": [
+            {"role": "user", "content": "older question"},
+            {"role": "assistant", "content": null, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "r", "content": "retrieved original"},
+            {"role": "tool", "tool_call_id": "a", "content": "parallel result"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "current prompt"}
+        ]});
+        let sent =
+            Transcript::new(Wire::Chat, body.clone())
+                .unwrap()
+                .payload("model", Wire::Chat, false);
+        assert!(sent.to_string().contains("older question"), "{sent}");
+        for stubbed in ["retrieved original", "parallel result"] {
+            assert!(!sent.to_string().contains(stubbed), "{sent}");
+        }
+
+        let mut cached = body;
+        cached["messages"][3]["content"] = json!([{"type": "text", "text": "parallel result", "cache_control": {"type": "ephemeral"}}]);
+        cached["messages"][4]["content"] = json!("plain result");
+        cached["messages"][4]["role"] = json!("user");
+        cached["messages"][5]["content"] = json!("current prompt");
+        let sent = Transcript::new(Wire::Chat, cached)
+            .unwrap()
+            .payload("model", Wire::Chat, false);
+        assert_eq!(sent["config"]["frozen_message_count"], 4);
+        assert!(sent.to_string().contains("plain result"), "{sent}");
+        assert!(!sent.to_string().contains("older question"), "{sent}");
+    }
+
+    #[test]
     fn messages_redrive_keeps_distinct_results_and_rejects_a_repeated_part() {
         let upstream = json!({"content": [
             {"type": "tool_use", "id": "a", "name": RETRIEVE, "input": {"hash": "a"}},

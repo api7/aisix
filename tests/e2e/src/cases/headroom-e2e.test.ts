@@ -850,9 +850,11 @@ describe("Headroom compression and remote CCR", () => {
   });
 
   // The most common agent turn ends with the tool result that answers the
-  // latest assistant call, followed by the user's next prompt.
-  const latestToolResult = (rows: unknown[]) => rows.filter((row) =>
-    (row as { content?: unknown }).content !== ASSISTANT_HISTORY);
+  // latest assistant call, followed by the user's next prompt. The opening
+  // prompt carries no cache breakpoint, so it stays compressible.
+  const latestToolResult = (rows: unknown[]) => rows
+    .filter((row) => (row as { content?: unknown }).content !== ASSISTANT_HISTORY)
+    .map((row, i) => i === 0 ? { role: "user", content: PREFIX } : row);
   const occurrences = (body: unknown, text: string) => JSON.stringify(body).split(text).length - 1;
 
   test.for(SURFACES)("$wire keeps the latest tool result out of compression, retrieval and savings", async (surface, ctx) => {
