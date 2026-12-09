@@ -205,7 +205,7 @@ pub fn platform_beta(platform: Platform, beta: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == beta).map(|(_, v)| *v)
 }
 
-const EFFORT_BETA: &str = "effort-2025-11-24";
+pub const EFFORT_BETA: &str = "effort-2025-11-24";
 const COMPACT_BETA: &str = "compact-2026-01-12";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
@@ -585,7 +585,7 @@ fn uses_tool_search(obj: &Map<String, Value>) -> bool {
 /// `output_config.effort` takes a beta before the families that made it
 /// generally available (Claude 4.6). A model name the gateway cannot read
 /// is treated as needing it.
-fn effort_needs_beta(obj: &Map<String, Value>, upstream_id: &str) -> bool {
+pub fn effort_needs_beta(obj: &Map<String, Value>, upstream_id: &str) -> bool {
     let effort_set = obj
         .get("output_config")
         .and_then(|c| c.get("effort"))

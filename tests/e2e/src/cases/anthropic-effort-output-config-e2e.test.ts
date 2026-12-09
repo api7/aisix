@@ -298,6 +298,7 @@ describe("reasoning effort → output_config.effort on every Anthropic-body brid
       /\/invoke$/,
     );
     expect(body.output_config).toEqual({ effort: "low" });
+    expect(body.anthropic_beta).toEqual(["effort-2025-11-24"]);
     expect(body.thinking).toBeUndefined();
     expect(body.max_tokens).toBe(4096);
   });
@@ -312,7 +313,11 @@ describe("reasoning effort → output_config.effort on every Anthropic-body brid
       /\/converse-stream$/,
       false,
     );
-    expect(body.additionalModelRequestFields).toEqual({ output_config: { effort: "medium" } });
+    // Bedrock takes effort on Claude before 4.6 behind a beta, on Converse as on /invoke.
+    expect(body.additionalModelRequestFields).toEqual({
+      output_config: { effort: "medium" },
+      anthropic_beta: ["effort-2025-11-24"],
+    });
   });
 
   test("Vertex :rawPredict carries the effort", async (ctx) => {

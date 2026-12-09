@@ -498,7 +498,10 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(result.status, result.text).toBe(200);
     const body = sent[0].body;
     expect(body.inferenceConfig.maxTokens).toBe(3000);
-    expect(body.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
+    expect(body.additionalModelRequestFields).toEqual({
+      output_config: { effort: "high" },
+      anthropic_beta: ["effort-2025-11-24"],
+    });
   });
 
   test("a non-streamed Claude request with requestMetadata is served by Converse", async (ctx) => {
