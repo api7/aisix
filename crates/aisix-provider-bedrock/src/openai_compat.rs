@@ -177,7 +177,7 @@ fn authenticated_headers(
     mut headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Result<http::HeaderMap, BridgeError> {
-    let auth = auth_headers(auth, region, url, &headers, body)?;
+    let auth = auth_headers(auth, region, "POST", url, &headers, body)?;
     headers.extend(auth);
     let mut map = http::HeaderMap::new();
     for (name, value) in headers {
@@ -334,7 +334,7 @@ async fn send(
             messages_with_system_policy(&req, DeveloperRoleMode::Preserve, false, &ctx.model);
         let mut body = serde_json::to_value(build_request(
             &req,
-            capability_id(model_id),
+            &capability_id(model_id),
             &messages,
             stream,
         ))

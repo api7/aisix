@@ -284,6 +284,24 @@ pub(crate) fn speaks_anthropic(snapshot: &AisixSnapshot, model: &Model) -> bool 
     serves_natively(snapshot, model, ApiSurface::Messages)
 }
 
+/// Let the target's bridge learn what its upstream model id names before
+/// [`anthropic_platform_bridge`] and the bridge's other synchronous
+/// decisions read it ([`aisix_gateway::Bridge::prepare_model`]).
+pub(crate) async fn prepare_target_model(hub: &Hub, snapshot: &AisixSnapshot, model: &Model) {
+    let Some(pk) = model
+        .provider_key_id
+        .as_deref()
+        .and_then(|id| snapshot.provider_keys.get_by_id(id))
+    else {
+        return;
+    };
+    let (Some(bridge), Some(name)) = (resolve_bridge(hub, &pk.value), model.model_name.as_deref())
+    else {
+        return;
+    };
+    bridge.prepare_model(&pk.value, name).await;
+}
+
 /// The platform bridge that serves `/v1/messages` (and its
 /// `count_tokens` sub-route) for this target on the platform's own Claude
 /// Messages routes — Claude on Amazon Bedrock or on Vertex AI. The caller's

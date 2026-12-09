@@ -101,7 +101,7 @@ pub struct BedrockBridge {
     name: &'static str,
     /// HTTP client for the operation the SDK has no call for — the
     /// runtime's OpenAI-compatible Chat Completions endpoint.
-    http: HttpClient,
+    pub(crate) http: HttpClient,
     /// Test-only endpoint URL override. When set, the SDK config's
     /// `endpoint_url` is pinned to this value so wiremock can stand
     /// in for `bedrock-runtime.<region>.amazonaws.com`. Credentials,
@@ -236,7 +236,8 @@ impl BedrockPublisher {
     /// `global.`, `us-gov.`, `au.`, `ca.`, `jp.`, …) — see
     /// [`strip_region_prefix`] for the exact rule.
     pub fn from_model_id(model_id: &str) -> Option<Self> {
-        let stripped = strip_region_prefix(capability_id(model_id));
+        let capability = capability_id(model_id);
+        let stripped = strip_region_prefix(&capability);
         let (publisher_tag, _rest) = stripped.split_once('.')?;
         let tag_lower = publisher_tag.to_ascii_lowercase();
         let body_lower = stripped.to_ascii_lowercase();
@@ -276,16 +277,21 @@ impl BedrockPublisher {
     }
 }
 
-/// The model id a Bedrock ARN carries in its last path segment — an
-/// inference-profile ARN ends in the profile id (`us.anthropic.claude-…`).
-/// An application inference profile or provisioned throughput ARN ends in
-/// an opaque id, which names no publisher. A bare model id is unchanged.
-pub(crate) fn capability_id(model_id: &str) -> &str {
-    if is_arn(model_id) {
+/// The model id that decides what a Bedrock model id gets: an
+/// inference-profile ARN's last path segment (the profile id,
+/// `us.anthropic.claude-…`), the model an application inference profile
+/// routes to once [`crate::profile`] has resolved it, and a bare model id
+/// as it is. An unresolved application inference profile or a provisioned
+/// throughput ARN ends in an opaque id, which names no publisher.
+pub(crate) fn capability_id(model_id: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(resolved) = crate::profile::resolved(model_id) {
+        return std::borrow::Cow::Owned(resolved.to_string());
+    }
+    std::borrow::Cow::Borrowed(if is_arn(model_id) {
         model_id.rsplit('/').next().unwrap_or(model_id)
     } else {
         model_id
-    }
+    })
 }
 
 pub(crate) fn is_arn(model_id: &str) -> bool {
@@ -604,6 +610,7 @@ impl BedrockSecret {
 pub(crate) fn auth_headers(
     auth: &RequestAuth,
     region: &str,
+    method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
@@ -628,7 +635,7 @@ pub(crate) fn auth_headers(
         .map_err(|e| BridgeError::Config(format!("bedrock: build signing params: {e}")))?
         .into();
     let signable = aws_sigv4::http_request::SignableRequest::new(
-        "POST",
+        method,
         url,
         headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         aws_sigv4::http_request::SignableBody::Bytes(body),
@@ -1192,6 +1199,10 @@ impl Bridge for BedrockBridge {
         self.chat_cow(std::borrow::Cow::Borrowed(req), ctx).await
     }
 
+    async fn prepare_model(&self, provider_key: &aisix_core::ProviderKey, upstream_model: &str) {
+        crate::profile::resolve(&self.http, provider_key, upstream_model).await;
+    }
+
     fn serves_anthropic_messages(&self, upstream_model: &str) -> bool {
         crate::native::serves_anthropic_messages(upstream_model)
     }
@@ -1220,6 +1231,7 @@ impl Bridge for BedrockBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let publisher = resolve_publisher(upstream_id)?;
         if crate::openai_compat::serves(&req, upstream_id) {
             let endpoint = self.chat_completions_endpoint(ctx)?;
@@ -1268,6 +1280,7 @@ impl Bridge for BedrockBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         resolve_publisher(upstream_id)?;
         if crate::openai_compat::serves(&req, upstream_id) {
             let endpoint = self.chat_completions_endpoint(ctx)?;
@@ -1287,7 +1300,7 @@ impl Bridge for BedrockBridge {
     ) -> Result<bytes::Bytes, BridgeError> {
         let model_id = upstream_model(ctx)?;
         validate_model_id_chars(model_id)?;
-        if !strip_region_prefix(capability_id(model_id)).starts_with("cohere.rerank-") {
+        if !strip_region_prefix(&capability_id(model_id)).starts_with("cohere.rerank-") {
             return Err(BridgeError::InvalidRequest(
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
             ));

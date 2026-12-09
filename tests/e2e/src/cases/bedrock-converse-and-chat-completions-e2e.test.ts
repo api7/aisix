@@ -72,8 +72,32 @@ const CHAT_COMPLETION = {
   usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
 };
 
+/** The application inference profile this account may resolve, and the model it routes to. */
+const CLAUDE_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claudeprofile1";
+
 /** The default answer for each Bedrock operation the gateway calls. */
 const defaultReply: Responder = (r) => {
+  if (r.path === "/inference-profiles/claudeprofile1") {
+    return {
+      body: {
+        inferenceProfileArn: CLAUDE_PROFILE_ARN,
+        inferenceProfileId: "claudeprofile1",
+        type: "APPLICATION",
+        status: "ACTIVE",
+        models: [
+          { modelArn: "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0" },
+          { modelArn: "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0" },
+        ],
+      },
+    };
+  }
+  if (r.path.startsWith("/inference-profiles/")) {
+    return {
+      status: 403,
+      headers: { "x-amzn-errortype": "AccessDeniedException:http://internal.amazon.com/coral/com.amazon.coral.service/" },
+      body: { message: "User is not authorized to perform: bedrock:GetInferenceProfile" },
+    };
+  }
   if (r.path.endsWith("/openai/v1/chat/completions")) {
     if (r.body.stream) {
       const frames = [
@@ -201,6 +225,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       ["cc-nova2", "us.amazon.nova-2-lite-v1:0"],
       ["cc-claude", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"],
       ["cc-arn-app", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz"],
+      ["cc-arn-app-claude", CLAUDE_PROFILE_ARN],
       [
         "cc-arn-claude",
         "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -763,17 +788,55 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     }
   });
 
-  test("ARN model ids dispatch: an application inference profile through Converse, a Claude profile through InvokeModel", async (ctx) => {
+  test("ARN model ids dispatch: an application inference profile it cannot resolve through Converse, a Claude profile through InvokeModel", async (ctx) => {
     if (skip(ctx)) return;
     const app1 = await capture(() => chat({ model: "cc-arn-app", messages: [{ role: "user", content: "hi" }] }));
     expect(app1.result.status, app1.result.text).toBe(200);
-    expect(app1.sent[0].path).toBe(
+    expect(app1.sent.map((r) => r.path)).toContain(
       "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz/converse",
     );
     const claude = await capture(() => chat({ model: "cc-arn-claude", messages: [{ role: "user", content: "hi" }] }));
     expect(claude.result.status, claude.result.text).toBe(200);
     expect(claude.sent[0].path).toMatch(/inference-profile\/us\.anthropic\.claude-sonnet-4-5-20250929-v1:0\/invoke$/);
     expect(claude.result.text).toContain("invoke answer");
+  });
+
+  test("an application inference profile resolved to Claude is served as Claude, looked up once", async (ctx) => {
+    if (skip(ctx)) return;
+    const lookups = () => received.filter((r) => r.path === "/inference-profiles/claudeprofile1");
+    const invoke = await capture(() => chat({ model: "cc-arn-app-claude", messages: [{ role: "user", content: "hi" }] }));
+    expect(invoke.result.status, invoke.result.text).toBe(200);
+    expect(invoke.sent.at(-1)!.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/invoke`);
+    const lookup = received.find((r) => r.path === "/inference-profiles/claudeprofile1")!;
+    expect(lookup.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIA-cc-e2e\/\d{8}\/us-east-1\/bedrock\//);
+
+    // A streamed chat takes Converse, where Claude's cache points apply.
+    const stream = await capture(() =>
+      chat({
+        model: "cc-arn-app-claude",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }],
+      }),
+    );
+    expect(stream.result.status, stream.result.text).toBe(200);
+    const converse = stream.sent.at(-1)!;
+    expect(converse.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/converse-stream`);
+    expect(converse.body.messages[0].content).toEqual([{ text: "hi" }, { cachePoint: { type: "default" } }]);
+
+    // /v1/messages takes Bedrock's own Anthropic route.
+    const messages = await capture(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": CALLER, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify({ model: "cc-arn-app-claude", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      });
+      return { status: res.status, text: await res.text() };
+    });
+    expect(messages.result.status, messages.result.text).toBe(200);
+    expect(messages.sent.at(-1)!.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/invoke`);
+    expect(messages.sent.at(-1)!.body.anthropic_version).toBe("bedrock-2023-05-31");
+
+    expect(lookups()).toHaveLength(1);
   });
 
   // ── Errors and request ids ──────────────────────────────────────────

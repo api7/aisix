@@ -1062,6 +1062,7 @@ async fn dispatch_to_target(
     input_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Result<DispatchOutcome, ProxyError> {
     let model = &target.model;
+    crate::dispatch::prepare_target_model(&state.hub, snapshot, model).await;
     // Anthropic-native clients prepend a billing-attribution line to the
     // system prompt that only Anthropic's own API consumes. It varies per
     // request in some deployments and sits at the very front of the

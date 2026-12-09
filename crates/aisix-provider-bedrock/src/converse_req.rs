@@ -347,7 +347,7 @@ fn output_config(config: &Map<String, Value>) -> Result<Option<OutputConfig>, Br
 
 /// The model id without its cross-region prefix, read through an ARN.
 fn base_id(model_id: &str) -> String {
-    strip_region_prefix(capability_id(model_id)).to_ascii_lowercase()
+    strip_region_prefix(&capability_id(model_id)).to_ascii_lowercase()
 }
 
 fn is_nova_2(model_id: &str) -> bool {

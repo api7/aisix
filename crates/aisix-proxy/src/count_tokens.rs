@@ -556,6 +556,9 @@ async fn dispatch(
         &model_name,
         crate::dispatch::CredentialSurface::CountTokens,
     );
+    for target in attempt_models {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
+    }
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         // count_tokens has no upstream equivalent outside the Anthropic
         // protocol; skip foreign targets in a mixed group rather than
