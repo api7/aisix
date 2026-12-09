@@ -1629,9 +1629,7 @@ impl BedrockBridge {
         // `anthropic.claude-…` is not a name it can read. Hand it the
         // Claude name the Bedrock id carries; the `model` field it lands
         // in is stripped below, since /invoke keys the model off the URL.
-        // The Anthropic builder sizes a thinking budget against
-        // `max_tokens`, so the caller's cap has to be there under either
-        // name before it runs.
+        // The caller's cap goes in as `max_tokens` under either name.
         let mut req = req;
         if req.max_tokens.is_none() {
             if let Some(cap) = crate::converse_req::max_tokens(&req) {
@@ -3328,8 +3326,7 @@ fn pk_param_constraints(ctx: &BridgeContext) -> Option<&ParamConstraints> {
 /// today, so `max_tokens` / `top_p` are forwarded unclamped (no
 /// constraint field exists for them).
 /// `thinking_max_tokens` is the `max_tokens` a translated thinking budget
-/// needs when the caller sent none; see
-/// [`translate_reasoning_effort_to_anthropic`].
+/// needs when the caller sent none; see [`write_thinking_budget`].
 fn build_inference_config(
     req: &ChatFormat,
     upstream_id: &str,
