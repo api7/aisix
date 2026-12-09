@@ -1709,6 +1709,110 @@ mod tests {
         assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
     }
 
+    /// Flush one single-event batch per id, advancing virtual time by
+    /// `advance` before each id that has one.
+    async fn flush_each(
+        server: &MockServer,
+        ids: &[(&str, Option<Duration>)],
+    ) -> (Metrics, SenderState) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let client = plain_client();
+        let mut state = SenderState::default();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        for (id, advance) in ids {
+            if let Some(advance) = advance {
+                tokio::time::pause();
+                tokio::time::advance(*advance).await;
+                tokio::time::resume();
+            }
+            let mut buffer = queue_usage([sample_event(id)]);
+            flush(
+                &client,
+                &cfg,
+                &metrics,
+                &mut state,
+                &mut buffer,
+                Retry::Allowed,
+                &mut cancel_rx,
+            )
+            .await;
+        }
+        (metrics, state)
+    }
+
+    async fn mount_admission(
+        server: &MockServer,
+        answers: Vec<serde_json::Value>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |_: &wiremock::Request| {
+                let call = recorded_calls.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200)
+                    .set_body_json(answers[call.min(answers.len() - 1)].clone())
+            })
+            .mount(server)
+            .await;
+        calls
+    }
+
+    #[tokio::test]
+    async fn an_unlimited_admission_answer_is_reused_until_it_expires() {
+        let (server, raw_posts) = scripted_server(vec![no_dedup(200)]).await;
+        let calls = mount_admission(
+            &server,
+            vec![
+                serde_json::json!({"limited": false}),
+                serde_json::json!({"limited": true, "admitted": []}),
+            ],
+        )
+        .await;
+        let (metrics, _) = flush_each(
+            &server,
+            &[
+                ("unlimited-1", None),
+                ("unlimited-2", Some(Duration::from_secs(30))),
+                ("unlimited-3", Some(Duration::from_secs(29))),
+                ("limited-after-expiry", Some(Duration::from_secs(1))),
+            ],
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let raw_posts = raw_posts.lock().unwrap();
+        assert_eq!(raw_posts.len(), 3);
+        assert!(raw_posts
+            .iter()
+            .all(|(_, body)| body["events"][0].get("usage_request_id").is_none()));
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
+    }
+
+    #[tokio::test]
+    async fn a_limited_admission_answer_is_never_reused() {
+        let (server, raw_posts) = scripted_server(vec![no_dedup(200)]).await;
+        let calls = mount_admission(
+            &server,
+            vec![serde_json::json!({"limited": true, "admitted": []})],
+        )
+        .await;
+        let (metrics, _) = flush_each(
+            &server,
+            &[
+                ("limited-1", None),
+                ("limited-2", None),
+                ("limited-3", None),
+            ],
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert!(raw_posts.lock().unwrap().is_empty());
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 3);
+    }
+
     #[tokio::test]
     async fn each_request_keeps_its_admission_across_mixed_replicas() {
         let (server, raw_posts) = scripted_server(vec![dedups(200)]).await;

@@ -203,6 +203,15 @@ describe("control-plane usage admission", () => {
     const recovered = rawEvents().filter((event) => event.request_id === outageId);
     expect(recovered).toHaveLength(1);
     expect(recovered[0]).not.toHaveProperty("usage_request_id");
+
+    // An unlimited answer stands for a while: the next batch is delivered
+    // without asking again.
+    const unrestrictedAdmissions = admissions.length;
+    const unrestrictedId = "request-while-unrestricted";
+    expect((await proxyRequest("/v1/chat/completions", "admission-secondary", unrestrictedId)).status).toBe(200);
+    await waitConfigPropagation(async () => rawEvents().some((event) => event.request_id === unrestrictedId));
+    expect(admissions).toHaveLength(unrestrictedAdmissions);
+    expect(rawEvents().find((event) => event.request_id === unrestrictedId)).not.toHaveProperty("usage_request_id");
   });
 
   test("detached batch-completion rows share the triggering request's admission", async (ctx) => {
