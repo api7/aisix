@@ -163,6 +163,8 @@ const CHAT_CONTENT = [
 describe("tool-result media across protocol conversion", () => {
   let app: SpawnedApp | undefined;
   let upstream: RecordingUpstream | undefined;
+  let media: Server | undefined;
+  let mediaPort = 0;
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -170,7 +172,17 @@ describe("tool-result media across protocol conversion", () => {
     etcdReachable = await etcd.ping();
     if (!etcdReachable) return;
     upstream = await startUpstream();
-    app = await spawnApp();
+    // Serves the image a tool returned by URL, on loopback: allow-listed
+    // for the gateway's download.
+    media = createServer((_req, res) => {
+      res.setHeader("content-type", "image/png");
+      res.end(Buffer.from(PNG_B64, "base64"));
+    });
+    await new Promise<void>((resolve) => media!.listen(0, "127.0.0.1", resolve));
+    mediaPort = (media.address() as { port: number }).port;
+    app = await spawnApp({
+      extra: { outbound: { ssrf_protection: { allowed_hosts: [`localhost:${mediaPort}`] } } },
+    });
     const seed = new SeedClient(etcd, app.etcdPrefix);
 
     const vertexPk = await seed.createProviderKey({
@@ -235,6 +247,12 @@ describe("tool-result media across protocol conversion", () => {
       model_name: "amazon.nova-pro-v1:0",
       provider_key_id: bedrockPk.id,
     });
+    await seed.createModel({
+      display_name: "tm-bedrock-claude",
+      provider: "bedrock",
+      model_name: "anthropic.claude-3-5-haiku-20241022-v1:0",
+      provider_key_id: bedrockPk.id,
+    });
     const chatPk = await seed.createProviderKey({
       display_name: "tool-media-chat-pk",
       provider: "openai",
@@ -254,7 +272,14 @@ describe("tool-result media across protocol conversion", () => {
     // has reached the gateway's snapshot.
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["tm-vertex-gemini", "tm-studio-gemini", "tm-claude", "tm-nova", "tm-chat"],
+      allowed_models: [
+        "tm-vertex-gemini",
+        "tm-studio-gemini",
+        "tm-claude",
+        "tm-bedrock-claude",
+        "tm-nova",
+        "tm-chat",
+      ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -263,6 +288,7 @@ describe("tool-result media across protocol conversion", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await new Promise<void>((resolve) => (media ? media.close(() => resolve()) : resolve()));
   });
 
   const ready = (ctx: { skip: () => void }) => {
@@ -337,6 +363,25 @@ describe("tool-result media across protocol conversion", () => {
       });
     });
   }
+
+  // An upstream that cannot read the URL gets the image the gateway
+  // downloaded, as it would from a user turn.
+  test("a tool result's image URL is downloaded for Claude on Bedrock and for Gemini", async (ctx) => {
+    if (!ready(ctx)) return;
+    const output = [
+      { type: "input_text", text: "screenshot:" },
+      { type: "input_image", image_url: `http://localhost:${mediaPort}/shot.png` },
+    ];
+    const claude = await forwarded("/v1/responses", responsesLoop("tm-bedrock-claude", output));
+    expect(claude.messages.at(-1).content[0].content).toEqual([
+      { type: "text", text: "screenshot:" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_B64 } },
+    ]);
+    const gemini = await forwarded("/v1/responses", responsesLoop("tm-vertex-gemini", output));
+    expect(gemini.contents[2].parts[0].functionResponse.parts).toEqual([
+      { inlineData: { mimeType: "image/png", data: PNG_B64 } },
+    ]);
+  });
 
   const CONVERSE_CASES = [
     ["/v1/responses", () => responsesLoop("tm-nova", RESPONSES_OUTPUT)],
