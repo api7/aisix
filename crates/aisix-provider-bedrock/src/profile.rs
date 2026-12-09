@@ -78,12 +78,13 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
     if !is_application_profile(model_id) {
         return;
     }
-    if RESOLVED
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(model_id)
     {
-        return;
+        let resolved = RESOLVED.read().unwrap_or_else(PoisonError::into_inner);
+        // Full, a resolution could not be kept, so the lookup would repeat
+        // on every request.
+        if resolved.contains_key(model_id) || resolved.len() >= MAX_PROFILES {
+            return;
+        }
     }
     let failure_key = (model_id.to_string(), key_fingerprint(provider_key));
     let warned = {
@@ -223,6 +224,38 @@ fn control_plane_base(api_base: Option<&str>, region: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_cache_does_not_look_up_new_profiles() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"modelArn": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-x"}]
+            })))
+            .mount(&server)
+            .await;
+        {
+            let mut resolved = RESOLVED.write().unwrap_or_else(PoisonError::into_inner);
+            for i in resolved.len()..MAX_PROFILES {
+                resolved.insert(format!("full-cache-filler-{i}"), Arc::from("x"));
+            }
+        }
+        let key: ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "x",
+            "api_key": r#"{"access_key_id":"AKIA-test","secret_access_key":"sk-test","region":"us-east-1"}"#,
+            "api_base": server.uri(),
+        }))
+        .unwrap();
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/full-cache";
+        for _ in 0..2 {
+            resolve(&reqwest::Client::new(), &key, arn).await;
+        }
+        assert!(resolved(arn).is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
 
     #[test]
     fn only_application_profile_arns_are_looked_up() {
