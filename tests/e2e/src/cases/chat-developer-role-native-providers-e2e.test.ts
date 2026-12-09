@@ -287,15 +287,19 @@ describe("system and developer instruction placement across protocols", () => {
       model_name: "claude-opus-4-8",
       provider_key_id: vertexClaudePk.id,
     });
-    for (const policy of [undefined, "as_user"] as const) {
-      await seed.createModel({
-        display_name: policy ? "dev-vertex-haiku-as-user" : "dev-vertex-haiku",
-        provider: "google",
-        model_name: "claude-haiku-4-5@20251001",
-        provider_key_id: vertexClaudePk.id,
-        ...(policy ? { mid_conversation_system: policy } : {}),
-      });
-    }
+    await seed.createModel({
+      display_name: "dev-vertex-haiku",
+      provider: "google",
+      model_name: "claude-haiku-4-5@20251001",
+      provider_key_id: vertexClaudePk.id,
+    });
+    await seed.createModel({
+      display_name: "dev-vertex-opus-as-user",
+      provider: "google",
+      model_name: "claude-opus-4-8",
+      provider_key_id: vertexClaudePk.id,
+      mid_conversation_system: "as_user",
+    });
 
     const bedrockPk = await seed.createProviderKey({
       display_name: "dev-bedrock-pk",
@@ -322,15 +326,19 @@ describe("system and developer instruction placement across protocols", () => {
       model_name: "us.anthropic.claude-opus-4-8",
       provider_key_id: bedrockPk.id,
     });
-    for (const policy of [undefined, "as_user"] as const) {
-      await seed.createModel({
-        display_name: policy ? "dev-bedrock-haiku-as-user" : "dev-bedrock-haiku",
-        provider: "bedrock",
-        model_name: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        provider_key_id: bedrockPk.id,
-        ...(policy ? { mid_conversation_system: policy } : {}),
-      });
-    }
+    await seed.createModel({
+      display_name: "dev-bedrock-haiku",
+      provider: "bedrock",
+      model_name: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      provider_key_id: bedrockPk.id,
+    });
+    await seed.createModel({
+      display_name: "dev-bedrock-opus-as-user",
+      provider: "bedrock",
+      model_name: "us.anthropic.claude-opus-4-8",
+      provider_key_id: bedrockPk.id,
+      mid_conversation_system: "as_user",
+    });
 
     for (const policy of ["preserve", "as_user"] as const) {
       await seed.createModel({
@@ -423,7 +431,7 @@ describe("system and developer instruction placement across protocols", () => {
         "dev-compat-as-user", "dev-vertex-shim-as-user", "dev-vertex-partner-as-user",
         "dev-azure-as-user", "dev-bedrock-gpt-as-user", "dev-strict",
         "dev-failover", "dev-unrelated", "dev-renamed-history", "dev-strict-role",
-        "dev-vertex-haiku", "dev-vertex-haiku-as-user", "dev-bedrock-haiku", "dev-bedrock-haiku-as-user",
+        "dev-vertex-haiku", "dev-vertex-opus-as-user", "dev-bedrock-haiku", "dev-bedrock-opus-as-user",
       ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -595,8 +603,8 @@ describe("system and developer instruction placement across protocols", () => {
   test.for([
     "dev-claude",
     "dev-opus",
-    "dev-vertex-haiku-as-user",
-    "dev-bedrock-haiku-as-user",
+    "dev-vertex-opus-as-user",
+    "dev-bedrock-opus-as-user",
   ])("%s annotates reminders for a custom Messages endpoint or an as_user model", async (model, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const upstream = model.startsWith("dev-bedrock") ? bedrock! : anthropic!;
