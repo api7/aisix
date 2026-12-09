@@ -100,7 +100,7 @@ Output HIGH/MEDIUM/LOW per finding with **concrete suggested code**, not vague "
 
 ## PR Batching — One PR per Session by Default
 
-This repo is developed end-to-end by agents — no human reviewer needs small review units — and CodeRabbit bills and rate-limits **per PR**. Fanning one effort into many small PRs burns review quota and stalls the session on throttled bot reviews. Keep ONE open PR per session and push follow-up and related work to it as additional commits (rule and doc riders included) instead of opening another. Split only when a fix must merge independently ahead of the batch, or when the user asks for separate delivery.
+This repo is developed end-to-end by agents and no human reviewer needs small review units, so there is no reason to split an effort into several PRs. Keep ONE open PR per session and push follow-up and related work to it as additional commits (rule and doc riders included) instead of opening another. Split only when a fix must merge independently ahead of the batch, or when the user asks for separate delivery.
 
 ## The Advisories Gate Is Fixed Where It Goes Red
 
