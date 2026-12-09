@@ -14,15 +14,10 @@ import {
 // Structured outputs on Anthropic-protocol upstreams. A chat caller (or a
 // `/v1/responses` caller, whose `text.format` the bridge turns into
 // `response_format`) that asks for JSON used to get prose: the field was
-// consumed and dropped. It now becomes one of two request shapes, picked
-// by the target model's family:
-//
-//   * Claude 4.5 and later → `output_config.format`, the model's own
-//     structured-output control.
-//   * everything else (older Claude, and non-Claude models behind
-//     Anthropic-compatible endpoints) → a synthetic `json_tool_call` tool
-//     under a forced `tool_choice`, whose call the decoder translates back
-//     into plain JSON content.
+// consumed and dropped. It now becomes `output_config.format`, the
+// Messages API's structured-output control, for every model — older Claude
+// families and non-Claude models behind Anthropic-compatible endpoints
+// included; whether a model honours it is the upstream's answer.
 
 const CALLER_PLAINTEXT = "sk-anthropic-structured-output";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -54,24 +49,8 @@ const NATIVE_REPLY = {
   usage: { input_tokens: 14, output_tokens: 9 },
 };
 
-// What the tool path gets back: the model calls the synthetic tool, and
-// the call's input is the answer.
-const TOOL_REPLY = {
-  id: "msg_tool_json",
-  type: "message",
-  role: "assistant",
-  model: "claude-3-5-haiku-20241022",
-  content: [
-    {
-      type: "tool_use",
-      id: "toolu_json",
-      name: "json_tool_call",
-      input: { name: "Ada", age: 36 },
-    },
-  ],
-  stop_reason: "tool_use",
-  usage: { input_tokens: 21, output_tokens: 12 },
-};
+// The same reply from an older Claude family.
+const LEGACY_REPLY = { ...NATIVE_REPLY, id: "msg_legacy_json", model: "claude-3-5-haiku-20241022" };
 
 function lastBody(upstream: OpenAiUpstream): Record<string, unknown> {
   const last = upstream.receivedRequests.at(-1);
@@ -102,7 +81,7 @@ describe("chat response_format → Anthropic structured outputs", () => {
     if (!etcdReachable) return;
 
     nativeUpstream = await startOpenAiUpstream({ nonStreamBody: NATIVE_REPLY });
-    toolUpstream = await startOpenAiUpstream({ nonStreamBody: TOOL_REPLY });
+    toolUpstream = await startOpenAiUpstream({ nonStreamBody: LEGACY_REPLY });
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
 
@@ -135,11 +114,17 @@ describe("chat response_format → Anthropic structured outputs", () => {
       model_name: "claude-3-5-haiku-20241022",
       provider_key_id: toolPk.id,
     });
+    await seed.createModel({
+      display_name: "json-compatible",
+      provider: "anthropic",
+      model_name: "deepseek-chat",
+      provider_key_id: toolPk.id,
+    });
     // Seeded last, so this key authenticating implies the whole seed
     // set has reached the gateway's snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: ["json-native", "json-legacy"],
+      allowed_models: ["json-native", "json-legacy", "json-compatible"],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(
@@ -180,74 +165,46 @@ describe("chat response_format → Anthropic structured outputs", () => {
     expect(sent.tool_choice).toBeUndefined();
   });
 
-  test("older claude takes the tool path and the call comes back as JSON content", async (ctx) => {
-    if (!etcdReachable || !app || !toolUpstream) {
-      ctx.skip();
-      return;
-    }
-    const res = await chat(app, {
-      model: "json-legacy",
-      messages: [{ role: "user", content: "who is Ada" }],
-      response_format: RESPONSE_FORMAT,
-    });
-    expect(res.status).toBe(200);
+  test.for(["json-legacy", "json-compatible"])(
+    "%s takes output_config.format too, streamed or not",
+    async (model, ctx) => {
+      if (!etcdReachable || !app || !toolUpstream) {
+        ctx.skip();
+        return;
+      }
+      const res = await chat(app, {
+        model,
+        messages: [{ role: "user", content: "who is Ada" }],
+        response_format: RESPONSE_FORMAT,
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.choices[0].message.content).toBe('{"name":"Ada","age":36}');
+      expect(body.choices[0].finish_reason).toBe("stop");
 
-    const sent = lastBody(toolUpstream);
-    expect(sent.response_format).toBeUndefined();
-    expect(sent.output_config).toBeUndefined();
-    const tools = sent.tools as Array<Record<string, any>>;
-    expect(tools).toHaveLength(1);
-    expect(tools[0].name).toBe("json_tool_call");
-    expect(tools[0].input_schema.additionalProperties).toBe(false);
-    expect(sent.tool_choice).toEqual({ type: "tool", name: "json_tool_call" });
+      const sent = lastBody(toolUpstream);
+      const format = (sent.output_config as Record<string, any>)?.format;
+      expect(format?.type).toBe("json_schema");
+      expect(format?.schema?.additionalProperties).toBe(false);
+      expect(sent.response_format).toBeUndefined();
+      expect(sent.tools).toBeUndefined();
+      expect(sent.tool_choice).toBeUndefined();
 
-    // The caller never offered a tool, so it must not be told the model
-    // stopped to call one.
-    const body = await res.json();
-    const message = body.choices[0].message;
-    expect(JSON.parse(message.content)).toEqual({ name: "Ada", age: 36 });
-    expect(message.tool_calls).toBeUndefined();
-    expect(body.choices[0].finish_reason).toBe("stop");
-  });
-
-  test("streaming on the tool path fake-streams the JSON and still reports usage", async (ctx) => {
-    if (!etcdReachable || !app || !toolUpstream) {
-      ctx.skip();
-      return;
-    }
-    const res = await chat(app, {
-      model: "json-legacy",
-      messages: [{ role: "user", content: "who is Ada" }],
-      response_format: RESPONSE_FORMAT,
-      stream: true,
-      stream_options: { include_usage: true },
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/event-stream");
-    const raw = await res.text();
-
-    // The upstream leg ran non-streaming — the JSON only exists once the
-    // tool call is complete.
-    const sent = lastBody(toolUpstream);
-    expect(sent.stream).toBe(false);
-    expect(sent.tool_choice).toEqual({ type: "tool", name: "json_tool_call" });
-
-    const frames = raw
-      .split("\n")
-      .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
-      .map((l) => JSON.parse(l.slice(6)));
-    expect(frames[0].choices[0].delta.role).toBe("assistant");
-    const text = frames
-      .map((f) => f.choices?.[0]?.delta?.content ?? "")
-      .join("");
-    expect(JSON.parse(text)).toEqual({ name: "Ada", age: 36 });
-    expect(frames.some((f) => f.choices?.[0]?.finish_reason === "stop")).toBe(
-      true,
-    );
-    expect(
-      frames.some((f) => f.usage?.completion_tokens === 12),
-    ).toBe(true);
-  });
+      // A streaming request streams upstream with the same field.
+      await (
+        await chat(app, {
+          model,
+          messages: [{ role: "user", content: "who is Ada" }],
+          response_format: RESPONSE_FORMAT,
+          stream: true,
+        })
+      ).text();
+      const streamed = lastBody(toolUpstream);
+      expect(streamed.stream).toBe(true);
+      expect((streamed.output_config as Record<string, any>)?.format?.type).toBe("json_schema");
+      expect(streamed.tools).toBeUndefined();
+    },
+  );
 
   test("/v1/responses text.format reaches Anthropic as output_config.format", async (ctx) => {
     if (!etcdReachable || !app || !nativeUpstream) {

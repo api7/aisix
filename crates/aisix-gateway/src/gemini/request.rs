@@ -122,10 +122,9 @@ struct GeminiGenerationConfig {
 /// What a caller's OpenAI `response_format` becomes in Gemini's
 /// `generationConfig`.
 ///
-/// Gemini has no tool-call fallback here — the constrained decoding is
-/// native, so there is no synthetic tool to force — and no prompt
-/// injection: a model that cannot constrain its decoding is left to
-/// answer as it would have.
+/// The constrained decoding is native, and there is no prompt injection:
+/// a model that cannot constrain its decoding is left to answer as it
+/// would have.
 #[derive(Debug, PartialEq, Eq)]
 enum GeminiJsonOutput {
     /// No `response_format`, or `{"type":"text"}`: nothing to emit.

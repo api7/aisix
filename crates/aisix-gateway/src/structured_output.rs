@@ -1,33 +1,13 @@
 //! Structured outputs: the parts every provider bridge translating an
 //! OpenAI `response_format` needs to agree on.
 //!
-//! Providers reach JSON by two different routes and the gateway uses
-//! both. Where the upstream has a native schema control (Anthropic's
-//! `output_config.format`, Bedrock Converse's `outputConfig.textFormat`,
-//! Gemini's `responseJsonSchema`) the schema goes straight onto the
-//! wire. Where it does not, the schema rides a **synthetic tool** the
-//! model is asked to call — [`JSON_TOOL_NAME`] — whose input *is* the
-//! answer. The tool route needs the same two translations on the way
-//! back everywhere it is used, so they live here rather than in one
-//! provider crate: [`unwrap_json_tool_call`] turns the call back into
-//! content, and [`response_into_fake_stream_chunks`] renders the
-//! completed response as a stream, because a tool call cannot be
-//! streamed before it is complete.
+//! The schema goes onto each upstream's native schema control
+//! (Anthropic's `output_config.format`, Bedrock Converse's
+//! `outputConfig.textFormat`, Gemini's `responseJsonSchema`).
 //!
 //! [`seal_object_schemas`] and [`close_object_schemas`] are the two
 //! schema normalisations these paths need; they differ only in whether
 //! every declared property is forced into `required`.
-
-use crate::chat::{ChatChunk, ChatDelta, ChatResponse, FinishReason, Role};
-
-/// Name of the synthetic tool the tool route asks the model to call.
-/// The response decoder recognises it by this name to translate the
-/// call back into plain JSON content, so the two sides must agree.
-pub const JSON_TOOL_NAME: &str = "json_tool_call";
-
-/// Description carried on the synthetic tool.
-pub const JSON_TOOL_DESCRIPTION: &str =
-    "Respond by calling this tool with your answer as JSON matching its input schema.";
 
 /// Pull the JSON schema out of an OpenAI `response_format`, verbatim.
 ///
@@ -294,160 +274,6 @@ fn render_constraint(value: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-/// Undo the tool route: turn the model's call to the synthetic
-/// [`JSON_TOOL_NAME`] tool back into the plain JSON content the caller
-/// asked for. Only ever applied to a response whose request carried the
-/// synthetic tool, so a caller's own tool of that name is never touched.
-///
-/// The call's arguments are already the JSON-encoded tool input, which
-/// is exactly the document the schema describes.
-///
-/// When it is the only call the JSON **replaces** the content: the
-/// caller asked for a document they can parse, and a model that
-/// narrated before calling the tool ("Sure, here you go:") would
-/// otherwise leave them with a string that is not JSON. Any prose is
-/// dropped, `tool_calls` with it, and a tool-use finish reason is
-/// demoted to `stop` — what a client that never offered a tool must
-/// see. Prose is likeliest exactly where the tool could not be forced
-/// (a caller's own `tool_choice`, extended thinking, a Converse family
-/// with no `toolChoice`), so this is not a rare shape.
-///
-/// When the model called real tools alongside it, the caller *did* ask
-/// for tool calls and is parsing the response themselves, so those
-/// calls and their finish reason are left untouched and the JSON is
-/// appended to whatever text came with them.
-pub fn unwrap_json_tool_call(resp: &mut ChatResponse) {
-    let mut json_parts: Vec<String> = Vec::new();
-    let mut real_calls_remain = false;
-    if let Some(serde_json::Value::Array(calls)) = resp.message.extra.get_mut("tool_calls") {
-        calls.retain(|call| {
-            let name = call
-                .pointer("/function/name")
-                .and_then(|n| n.as_str())
-                .unwrap_or_default();
-            if name != JSON_TOOL_NAME {
-                return true;
-            }
-            if let Some(args) = call.pointer("/function/arguments").and_then(|a| a.as_str()) {
-                json_parts.push(args.to_string());
-            }
-            false
-        });
-        real_calls_remain = !calls.is_empty();
-    }
-    if json_parts.is_empty() {
-        return;
-    }
-    let json = json_parts.join("\n");
-    if !real_calls_remain {
-        resp.message.extra.remove("tool_calls");
-        resp.finish_reason = FinishReason::Stop;
-        resp.message.content = Some(json);
-        return;
-    }
-    resp.message.content = Some(match resp.message.content.take() {
-        Some(text) if !text.is_empty() => format!("{text}\n{json}"),
-        _ => json,
-    });
-}
-
-/// Render a complete response as the chunk sequence a streaming client
-/// expects: role, reasoning (when the response carries any), content,
-/// finish, usage.
-///
-/// The tool route cannot stream — the JSON only exists once the tool
-/// call is complete — so a bridge runs that request non-streaming and
-/// fake-streams the result through here. Keeping the usage on its own
-/// terminal chunk matches what a real upstream emits, so the proxy's
-/// accounting and every downstream encoder see an ordinary stream.
-pub fn response_into_fake_stream_chunks(resp: ChatResponse) -> Vec<ChatChunk> {
-    let ChatResponse {
-        id,
-        model,
-        message,
-        finish_reason,
-        logprobs,
-        // Only the bridges whose upstream answers with one choice fake a
-        // stream.
-        more_choices: _,
-        usage,
-        service_tier,
-    } = resp;
-    let chunk = |delta, finish_reason, usage| ChatChunk {
-        id: id.clone(),
-        model: model.clone(),
-        choice_index: 0,
-        delta,
-        finish_reason,
-        logprobs: None,
-        usage,
-        service_tier: service_tier.clone(),
-        accounting_usage: None,
-    };
-    // The non-streaming `tool_calls` shape carries no `index`, but the
-    // streaming one must: OpenAI SDKs accumulate by it, and this repo's
-    // Anthropic SSE re-encoder reads it to key each `content_block`,
-    // folding every index-less call onto block 0. Number them densely
-    // in arrival order, leaving any index a decoder already assigned.
-    let tool_calls = message
-        .extra
-        .get("tool_calls")
-        .and_then(|c| c.as_array())
-        .map(|calls| {
-            calls
-                .iter()
-                .enumerate()
-                .map(|(i, call)| {
-                    let mut call = call.clone();
-                    if let Some(obj) = call.as_object_mut() {
-                        obj.entry("index").or_insert(i.into());
-                    }
-                    call
-                })
-                .collect()
-        });
-    let reasoning = message
-        .extra
-        .get("reasoning_content")
-        .and_then(|r| r.as_str())
-        .filter(|r| !r.is_empty())
-        .map(|r| {
-            chunk(
-                ChatDelta {
-                    reasoning_content: Some(r.to_string()),
-                    ..ChatDelta::default()
-                },
-                None,
-                None,
-            )
-        });
-    let mut chunks = vec![chunk(
-        ChatDelta {
-            role: Some(Role::Assistant),
-            ..ChatDelta::default()
-        },
-        None,
-        None,
-    )];
-    chunks.extend(reasoning);
-    let mut content = chunk(
-        ChatDelta {
-            content: Some(message.content.unwrap_or_default()),
-            tool_calls,
-            ..ChatDelta::default()
-        },
-        None,
-        None,
-    );
-    content.logprobs = logprobs;
-    chunks.extend([
-        content,
-        chunk(ChatDelta::default(), Some(finish_reason), None),
-        chunk(ChatDelta::default(), None, Some(usage)),
-    ]);
-    chunks
 }
 
 #[cfg(test)]

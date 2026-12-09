@@ -666,19 +666,14 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     });
   });
 
-  test("gpt-oss gets reasoning_effort verbatim, a forced JSON tool for response_format, and model-specific fields", async (ctx) => {
+  test("gpt-oss gets reasoning_effort verbatim, outputConfig.textFormat for response_format, and model-specific fields", async (ctx) => {
     if (skip(ctx)) return;
     respond = (r) =>
       r.path.endsWith("/converse")
         ? {
             body: {
-              output: {
-                message: {
-                  role: "assistant",
-                  content: [{ toolUse: { toolUseId: "t1", name: "json_tool_call", input: { city: "Paris" } } }],
-                },
-              },
-              stopReason: "tool_use",
+              output: { message: { role: "assistant", content: [{ text: '{"city":"Paris"}' }] } },
+              stopReason: "end_turn",
               usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 },
               metrics: { latencyMs: 5 },
             },
@@ -706,8 +701,10 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       reasoning_effort: "high",
       seed: 7,
     });
-    expect(body.toolConfig.tools[0].toolSpec.name).toBe("json_tool_call");
-    expect(body.toolConfig.toolChoice).toEqual({ tool: { name: "json_tool_call" } });
+    expect(body.toolConfig).toBeUndefined();
+    const definition = body.outputConfig.textFormat.structure.jsonSchema;
+    expect(definition.name).toBe("place");
+    expect(JSON.parse(definition.schema)).toEqual({ type: "object", properties: { city: { type: "string" } } });
     const reply = JSON.parse(result.text);
     expect(JSON.parse(reply.choices[0].message.content)).toEqual({ city: "Paris" });
     expect(reply.choices[0].finish_reason).toBe("stop");

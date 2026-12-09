@@ -25,12 +25,10 @@ use reqwest::{header, Client, StatusCode};
 use std::time::{Duration, Instant};
 
 use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding};
-use aisix_gateway::structured_output::{response_into_fake_stream_chunks, unwrap_json_tool_call};
 
 use crate::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request, response_into_chat_response,
-    split_system_with, structured_output_for, AnthropicResponse, AnthropicStreamEvent, MediaUrls,
-    StreamState, StructuredOutput,
+    split_system_with, AnthropicResponse, AnthropicStreamEvent, MediaUrls, StreamState,
 };
 
 /// Matches the API header that Anthropic bakes backwards-compat into.
@@ -207,13 +205,15 @@ fn messages_url(ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
     )
 }
 
-fn mid_system_model<'a>(url: &EndpointUrl, model: &'a str) -> Option<&'a str> {
+/// Anthropic's own Messages API takes mid-conversation `system` turns; a
+/// compatible endpoint elsewhere gets them as annotated user turns.
+fn keeps_mid_system(url: &EndpointUrl, model: &aisix_core::Model) -> bool {
     matches!(url, EndpointUrl::Parsed(url)
         if url.scheme() == "https"
             && url.host_str() == Some("api.anthropic.com")
             && url.port().is_none()
             && url.path() == "/v1/messages")
-    .then_some(model)
+        && crate::wire::keeps_mid_system(model)
 }
 
 fn api_key(ctx: &BridgeContext) -> Result<&str, BridgeError> {
@@ -409,7 +409,7 @@ impl Bridge for AnthropicBridge {
         let body = {
             let (system, messages) = split_system_with(
                 &req,
-                mid_system_model(&url, upstream),
+                keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
@@ -418,10 +418,6 @@ impl Bridge for AnthropicBridge {
             apply_auto_prompt_caching(&mut body, &ctx.model);
             outbound_bytes(&body)?
         };
-        let synthetic_json_tool = matches!(
-            structured_output_for(&req, upstream),
-            StructuredOutput::Tool(_)
-        );
         // The owned request is not needed past its wire bytes.
         drop(req);
         let client = self.client_for(ctx);
@@ -448,11 +444,7 @@ impl Bridge for AnthropicBridge {
             }
 
             let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
-            let mut chat = response_into_chat_response(parsed);
-            if synthetic_json_tool {
-                unwrap_json_tool_call(&mut chat);
-            }
-            Ok(legacy.reply(chat))
+            Ok(legacy.reply(response_into_chat_response(parsed)))
         })
         .await
     }
@@ -476,26 +468,6 @@ impl Bridge for AnthropicBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        // The tool path's JSON only exists once the synthetic tool call
-        // has been assembled, so it cannot be streamed as it arrives.
-        // Run the request non-streaming and fake-stream the translated
-        // result: the client sees an ordinary chunk sequence, and usage
-        // rides its own terminal chunk exactly as on a real stream.
-        if matches!(
-            structured_output_for(&req, upstream),
-            StructuredOutput::Tool(_)
-        ) {
-            // The leg is not streaming, so it runs under the budget a
-            // non-streaming call would have got — the streaming budget
-            // this context carries bounds a chunk gap, not a completion.
-            let chunks = response_into_fake_stream_chunks(
-                self.chat_cow(req, &ctx.non_streaming_ctx()).await?,
-            );
-            return Ok(
-                legacy.reply_stream(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
-            );
-        }
-
         let url = messages_url(ctx)?;
         let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
@@ -506,7 +478,7 @@ impl Bridge for AnthropicBridge {
         let body = {
             let (system, messages) = split_system_with(
                 &req,
-                mid_system_model(&url, upstream),
+                keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
@@ -719,77 +691,6 @@ mod tests {
             })))
             .mount(server)
             .await;
-    }
-
-    #[tokio::test]
-    async fn a_small_stream_budget_does_not_cut_the_fake_stream_leg() {
-        // On a streaming dispatch the deadline is the streaming budget,
-        // which bounds a chunk gap rather than a whole completion. The
-        // tool route's upstream leg is not streaming, so it runs under
-        // the end-to-end budget carried beside it.
-        let server = MockServer::builder().start().await;
-        Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/messages"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(250))
-                    .set_body_json(serde_json::json!({
-                        "id": "msg_json",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-3-5-haiku-20241022",
-                        "content": [{
-                            "type": "tool_use",
-                            "id": "toolu_json",
-                            "name": "json_tool_call",
-                            "input": {"name": "Ada"},
-                        }],
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 9, "output_tokens": 4},
-                    })),
-            )
-            .mount(&server)
-            .await;
-
-        let model: Model = serde_json::from_value(serde_json::json!({
-            "display_name": "my-claude",
-            "provider": "anthropic",
-            // Older family: takes the tool route, which cannot stream.
-            "model_name": "claude-3-5-haiku-20241022",
-            "provider_key_id": "11111111-1111-1111-1111-111111111111",
-        }))
-        .unwrap();
-        let ctx = BridgeContext::new("req-1", Arc::new(model), sample_provider_key(&server.uri()))
-            .with_deadline(std::time::Duration::from_millis(50))
-            .with_non_streaming_deadline(Some(std::time::Duration::from_secs(30)));
-
-        let mut req = ChatFormat::new("my-claude", vec![ChatMessage::user("who is Ada")]);
-        req.stream = Some(true);
-        req.extra.insert(
-            "response_format".into(),
-            serde_json::json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "person",
-                    "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
-                    "strict": true,
-                },
-            }),
-        );
-
-        let stream = AnthropicBridge::new()
-            .chat_stream(&req, &ctx)
-            .await
-            .expect("the fake-stream leg must not be cut by the chunk-gap budget");
-        let chunks: Vec<ChatChunk> = futures::StreamExt::collect::<Vec<_>>(stream)
-            .await
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
     }
 
     #[tokio::test]
@@ -1314,7 +1215,7 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
     }
 
     #[test]
-    fn positional_system_requires_the_official_messages_endpoint_and_a_supported_model() {
+    fn positional_system_follows_the_endpoint_and_the_model_setting() {
         let req = ChatFormat::new(
             "alias",
             vec![
@@ -1323,26 +1224,21 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             ],
         );
         let fetched = aisix_gateway::media_fetch::FetchedMedia::default();
-        for (base, messages_base, model, role) in [
-            (None, None, "claude-opus-4-8", "system"),
-            (None, None, "claude-sonnet-5", "user"),
-            (None, None, "claude-sonnet-5-5", "system"),
-            (
-                Some("https://compatible.example"),
-                None,
-                "claude-opus-4-8",
-                "user",
-            ),
+        for (base, messages_base, setting, role) in [
+            (None, None, None, "system"),
+            (None, None, Some("preserve"), "system"),
+            (None, None, Some("as_user"), "user"),
+            (Some("https://compatible.example"), None, None, "user"),
             (
                 Some("https://api.anthropic.com"),
                 Some("https://compatible.example/v1"),
-                "claude-opus-4-8",
+                None,
                 "user",
             ),
             (
                 Some("https://compatible.example"),
                 Some("https://api.anthropic.com/v1/messages"),
-                "claude-opus-4-8",
+                None,
                 "system",
             ),
         ] {
@@ -1355,20 +1251,33 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             if let Some(base) = messages_base {
                 pk["apis"] = serde_json::json!({"messages": {"base": base}});
             }
+            let mut model = serde_json::json!({
+                "display_name": "my-claude",
+                "provider": "anthropic",
+                "model_name": "claude-haiku-4-5",
+                "provider_key_id": "11111111-1111-1111-1111-111111111111"
+            });
+            if let Some(setting) = setting {
+                model["mid_conversation_system"] = setting.into();
+            }
             let ctx = BridgeContext::new(
                 "rid",
-                sample_model(),
+                Arc::new(serde_json::from_value(model).unwrap()),
                 Arc::new(serde_json::from_value(pk).unwrap()),
             );
             let endpoint = messages_url(&ctx).unwrap();
             let (_, messages) = split_system_with(
                 &req,
-                mid_system_model(&endpoint, model),
+                keeps_mid_system(&endpoint, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
             .unwrap();
-            assert_eq!(messages.last().unwrap().role, role, "{endpoint:?}, {model}");
+            assert_eq!(
+                messages.last().unwrap().role,
+                role,
+                "{endpoint:?}, {setting:?}"
+            );
             assert_eq!(
                 messages.last().unwrap().content.last().unwrap()["text"],
                 "reminder"

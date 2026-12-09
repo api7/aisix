@@ -287,6 +287,15 @@ describe("system and developer instruction placement across protocols", () => {
       model_name: "claude-opus-4-8",
       provider_key_id: vertexClaudePk.id,
     });
+    for (const policy of [undefined, "as_user"] as const) {
+      await seed.createModel({
+        display_name: policy ? "dev-vertex-haiku-as-user" : "dev-vertex-haiku",
+        provider: "google",
+        model_name: "claude-haiku-4-5@20251001",
+        provider_key_id: vertexClaudePk.id,
+        ...(policy ? { mid_conversation_system: policy } : {}),
+      });
+    }
 
     const bedrockPk = await seed.createProviderKey({
       display_name: "dev-bedrock-pk",
@@ -313,6 +322,15 @@ describe("system and developer instruction placement across protocols", () => {
       model_name: "us.anthropic.claude-opus-4-8",
       provider_key_id: bedrockPk.id,
     });
+    for (const policy of [undefined, "as_user"] as const) {
+      await seed.createModel({
+        display_name: policy ? "dev-bedrock-haiku-as-user" : "dev-bedrock-haiku",
+        provider: "bedrock",
+        model_name: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        provider_key_id: bedrockPk.id,
+        ...(policy ? { mid_conversation_system: policy } : {}),
+      });
+    }
 
     for (const policy of ["preserve", "as_user"] as const) {
       await seed.createModel({
@@ -405,6 +423,7 @@ describe("system and developer instruction placement across protocols", () => {
         "dev-compat-as-user", "dev-vertex-shim-as-user", "dev-vertex-partner-as-user",
         "dev-azure-as-user", "dev-bedrock-gpt-as-user", "dev-strict",
         "dev-failover", "dev-unrelated", "dev-renamed-history", "dev-strict-role",
+        "dev-vertex-haiku", "dev-vertex-haiku-as-user", "dev-bedrock-haiku", "dev-bedrock-haiku-as-user",
       ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -523,9 +542,11 @@ describe("system and developer instruction placement across protocols", () => {
   test.for([
     ["dev-vertex-opus", ":rawPredict"],
     ["dev-bedrock-opus", "/invoke"],
+    ["dev-vertex-haiku", ":rawPredict"],
+    ["dev-bedrock-haiku", "/invoke"],
   ])("%s keeps a supported positional system turn after the full tool result group", async ([model, suffix], ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const upstream = model === "dev-bedrock-opus" ? bedrock! : anthropic!;
+    const upstream = model.startsWith("dev-bedrock") ? bedrock! : anthropic!;
     const { path, body: first } = await capture(upstream, { model, messages: opening });
     const { body: replay } = await capture(upstream, { model, messages: toolHistory, tools });
 
@@ -571,9 +592,15 @@ describe("system and developer instruction placement across protocols", () => {
     ]);
   });
 
-  test.for(["dev-claude", "dev-opus"])("%s annotates reminders for a custom Messages endpoint", async (model, ctx) => {
+  test.for([
+    "dev-claude",
+    "dev-opus",
+    "dev-vertex-haiku-as-user",
+    "dev-bedrock-haiku-as-user",
+  ])("%s annotates reminders for a custom Messages endpoint or an as_user model", async (model, ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const { body } = await capture(anthropic!, { model, messages: toolHistory, tools });
+    const upstream = model.startsWith("dev-bedrock") ? bedrock! : anthropic!;
+    const { body } = await capture(upstream, { model, messages: toolHistory, tools });
     expect(body.system).toEqual([
       { ...textBlock("stable context"), cache_control: marker }, textBlock("stable instruction"),
     ]);

@@ -1205,12 +1205,6 @@ async fn anthropic_passthrough_dispatch(
     // body the handler keeps for fail-over, so an owned `Value` copy alive
     // across the await would be a third copy of the whole request. Later
     // readers (content capture, token estimation) work from the bytes.
-    // A structured-output request to a Claude family without native
-    // structured output, on a platform's own route: the schema rides the
-    // synthetic JSON tool in the native body, and the answer is only
-    // complete once that call is, so the upstream leg does not stream. A
-    // format with no object schema injects nothing and goes out as sent.
-    let mut synthetic_json = false;
     let (body_bytes, is_stream, platform_body) = {
         let only_model_renamed = match &body {
             std::borrow::Cow::Borrowed(body) if platform.is_none() => {
@@ -1233,9 +1227,6 @@ async fn anthropic_passthrough_dispatch(
             )
         } else {
             let mut body = body.into_owned();
-            if platform.is_some() && needs_synthetic_structured_output(&body, model) {
-                synthetic_json = aisix_provider_anthropic::json_tool::inject(&mut body);
-            }
 
             // Rewrite the `model` field to the upstream value.
             if let Some(m) = body.get_mut("model") {
@@ -1275,16 +1266,13 @@ async fn anthropic_passthrough_dispatch(
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if synthetic_json && is_stream {
-                body["stream"] = Value::Bool(false);
-            }
             let bytes = crate::util::outbound_json(&body)?;
             // A platform bridge adapts the body itself, so it takes the value
             // rather than parsing the bytes back.
             (bytes, is_stream, platform.is_some().then_some(body))
         }
     };
-    let upstream_streams = is_stream && !synthetic_json;
+    let upstream_streams = is_stream;
 
     let wire_protocol = match &platform {
         Some(bridge) => bridge.wire_protocol(),
@@ -1452,20 +1440,7 @@ async fn anthropic_passthrough_dispatch(
                     )
                 })
                 .map_err(ProxyError::Bridge)?;
-            match native {
-                aisix_gateway::NativeMessages::Json(mut message) if synthetic_json => {
-                    aisix_provider_anthropic::json_tool::unwrap(&mut message);
-                    if is_stream {
-                        let frames = aisix_provider_anthropic::json_tool::into_sse_frames(&message);
-                        Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(
-                            futures::stream::iter(frames.into_iter().map(Ok)),
-                        )))
-                    } else {
-                        Upstream::Native(aisix_gateway::NativeMessages::Json(message))
-                    }
-                }
-                native => Upstream::Native(native),
-            }
+            Upstream::Native(native)
         }
     };
 
@@ -2037,19 +2012,6 @@ pub(crate) fn forward_client_anthropic_beta(
     for value in client.headers.get_all(ANTHROPIC_BETA) {
         headers.append(HeaderName::from_static(ANTHROPIC_BETA), value.clone());
     }
-}
-
-fn needs_synthetic_structured_output(body: &Value, model: &aisix_core::Model) -> bool {
-    let asks = body.get("output_format").is_some_and(|v| !v.is_null())
-        || body
-            .get("output_config")
-            .and_then(|c| c.get("format"))
-            .is_some_and(|v| !v.is_null());
-    asks && !model
-        .model_name
-        .as_deref()
-        .map(aisix_provider_anthropic::platform::claude_name)
-        .is_some_and(aisix_provider_anthropic::wire::supports_native_structured_output)
 }
 
 /// What the upstream of an Anthropic-wire `/v1/messages` passthrough

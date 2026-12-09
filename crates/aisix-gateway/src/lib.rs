@@ -13,9 +13,8 @@
 //! - [`sse`] — a provider-agnostic SSE line decoder. Bridges that stream
 //!   over SSE feed it raw bytes and pull typed events back out.
 //! - [`structured_output`] — the `response_format` translation pieces
-//!   every bridge shares: the synthetic JSON tool and its reverse
-//!   translation, the fake stream that carries it, and the two schema
-//!   normalisations.
+//!   every bridge shares: the schema extraction, the two schema
+//!   normalisations and the schema limits.
 //! - [`credential`] — cache keys for credential-derived upstream tokens.
 //! - [`upstream_http`] — connection-layer settings every provider client
 //!   shares (connect timeout, TCP keepalive, pool expiry) plus the
@@ -78,8 +77,7 @@ pub use response_tap::{
 pub use sse::{SseDecoder, SseEvent, SseFrameTooLarge};
 pub use structured_output::{
     apply_schema_limits, close_object_schemas, json_schema_from_response_format,
-    response_into_fake_stream_chunks, seal_object_schemas, unwrap_json_tool_call, SchemaLimits,
-    ANTHROPIC_SCHEMA_LIMITS, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
+    seal_object_schemas, SchemaLimits, ANTHROPIC_SCHEMA_LIMITS,
 };
 pub use upstream_headers::{
     apply_request_headers, client_header_forwardable, header_forward_blocked,

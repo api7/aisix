@@ -355,7 +355,7 @@
       "type": "object"
     },
     "MidConversationSystem": {
-      "description": "Handling of instructions after the opening messages when translating to Chat Completions.",
+      "description": "Handling of instructions after the opening messages when translating a request.",
       "oneOf": [
         {
           "description": "Keep system-level instructions at their position in the conversation.",
@@ -1510,7 +1510,7 @@
         }
       ],
       "default": "preserve",
-      "description": "How to send mid-conversation system and developer instructions when translating to OpenAI-compatible Chat Completions. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` only for upstreams that require system instructions at the start of the conversation."
+      "description": "How to send mid-conversation system and developer instructions when translating a request to OpenAI-compatible Chat Completions, or to the Anthropic Messages API of Anthropic, Amazon Bedrock (InvokeModel) or Vertex AI. `preserve` keeps each instruction at its position in the conversation; `as_user` sends it as an annotated user message. Amazon Bedrock Converse and other Anthropic-compatible endpoints always receive them as annotated user messages. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` for models that reject system instructions after the start of the conversation."
     },
     "model_name": {
       "description": "Upstream model identifier sent in provider requests. Routing and ensemble models leave this field unset.",

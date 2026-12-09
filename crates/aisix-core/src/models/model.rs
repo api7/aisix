@@ -41,7 +41,7 @@ pub enum Adapter {
     AzureOpenai,
 }
 
-/// Handling of instructions after the opening messages when translating to Chat Completions.
+/// Handling of instructions after the opening messages when translating a request.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -345,7 +345,7 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_prompt_caching: Option<AutoPromptCaching>,
 
-    /// How to send mid-conversation system and developer instructions when translating to OpenAI-compatible Chat Completions. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` only for upstreams that require system instructions at the start of the conversation.
+    /// How to send mid-conversation system and developer instructions when translating a request to OpenAI-compatible Chat Completions, or to the Anthropic Messages API of Anthropic, Amazon Bedrock (InvokeModel) or Vertex AI. `preserve` keeps each instruction at its position in the conversation; `as_user` sends it as an annotated user message. Amazon Bedrock Converse and other Anthropic-compatible endpoints always receive them as annotated user messages. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` for models that reject system instructions after the start of the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default = "MidConversationSystem::schema_default")]
     pub mid_conversation_system: Option<MidConversationSystem>,
