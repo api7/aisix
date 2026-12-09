@@ -561,7 +561,7 @@ describe("function calling on Vertex's native Gemini wire", () => {
     for (const call of calls) expect(call.id).toMatch(/^[A-Za-z0-9_-]+$/);
   });
 
-  test("chat: a schema the typed form cannot express goes as parametersJsonSchema", async (ctx) => {
+  test("chat: a oneOf schema goes verbatim as parametersJsonSchema", async (ctx) => {
     if (!etcdReachable || !app || !upstream) return ctx.skip();
     const parameters = {
       type: "object",

@@ -439,6 +439,8 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       ["pg-25-pro", "gemini-2.5-pro"],
       ["pg-3-flash", "gemini-3-flash-preview"],
       ["pg-20-flash", "gemini-2.0-flash-001"],
+      ["pg-latest", "gemini-flash-latest"],
+      ["pg-tuned", "support-tuned-flash"],
     ];
     for (const [alias, name] of models) {
       await seed.createModel({ display_name: alias, provider: "google", model_name: name, provider_key_id: pk.id });
@@ -1082,9 +1084,9 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     }
   });
 
-  test("function parameters go verbatim as parametersJsonSchema on 2.5 and later, typed before", async (ctx) => {
+  test("function parameters go verbatim as parametersJsonSchema whatever the model id", async (ctx) => {
     if (skip(ctx)) return;
-    for (const model of ["pg-25-flash", "pg-25-pro", "pg-3-flash"]) {
+    for (const model of ["pg-25-flash", "pg-25-pro", "pg-3-flash", "pg-20-flash", "pg-latest", "pg-tuned"]) {
       const { result, sent } = await capture(() => chat({ model, messages: HI, tools: [WEATHER] }));
       expect(result.status, `${model}: ${result.text}`).toBe(200);
       expect(sent[0].body.tools[0].functionDeclarations[0], model).toEqual({
@@ -1092,12 +1094,6 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
         parametersJsonSchema: WEATHER.function.parameters,
       });
     }
-    const { result, sent } = await capture(() => chat({ model: "pg-20-flash", messages: HI, tools: [WEATHER] }));
-    expect(result.status, result.text).toBe(200);
-    expect(sent[0].body.tools[0].functionDeclarations[0]).toEqual({
-      name: "get_weather",
-      parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
-    });
   });
 
   test("a custom tool is dropped, not refused", async (ctx) => {

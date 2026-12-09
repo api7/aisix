@@ -13,9 +13,8 @@ import {
 // own request shape rather than forwarding an OpenAI body. Both used to
 // drop a caller's `response_format` on the floor and answer in prose.
 //
-//   * Gemini takes `generationConfig.responseMimeType` plus the schema,
-//     in `responseJsonSchema` from Gemini 2 onwards and in the older
-//     OpenAPI-flavoured `responseSchema` before that.
+//   * Gemini takes `generationConfig.responseMimeType` plus the schema
+//     in `responseJsonSchema`, whatever the model id.
 //   * Bedrock picks by whether the model constrains its own decoding.
 //     A Claude 4.5 answers non-streaming over the Anthropic Messages
 //     `/invoke` wire, whose control is `output_config.format`. Every
@@ -35,6 +34,8 @@ const PERSON_SCHEMA = {
   },
   required: ["name"],
 };
+
+const GEMINI_OTHER_IDS = ["gemini-flash-latest", "support-tuned-flash"];
 
 const RESPONSE_FORMAT = {
   type: "json_schema",
@@ -229,12 +230,14 @@ describe("chat response_format → Gemini and Bedrock", () => {
       model_name: "gemini-2.5-flash",
       provider_key_id: vertexPk.id,
     });
-    await seed.createModel({
-      display_name: "json-gemini-legacy",
-      provider: "google",
-      model_name: "gemini-1.5-pro",
-      provider_key_id: vertexPk.id,
-    });
+    for (const model_name of GEMINI_OTHER_IDS) {
+      await seed.createModel({
+        display_name: `json-gemini-${model_name}`,
+        provider: "google",
+        model_name,
+        provider_key_id: vertexPk.id,
+      });
+    }
 
     const bedrockPk = await seed.createProviderKey({
       display_name: "structured-bedrock-pk",
@@ -371,27 +374,26 @@ describe("chat response_format → Gemini and Bedrock", () => {
     expect(sent.body.response_format).toBeUndefined();
   });
 
-  test("gemini 1.x gets the OpenAPI-flavoured responseSchema", async (ctx) => {
+  // An alias that tracks the newest generation and an id outside Google's
+  // naming carry no version to read; the schema goes the same way.
+  test.for(GEMINI_OTHER_IDS)("gemini %s gets responseJsonSchema too", async (modelName, ctx) => {
     if (!etcdReachable || !app || !gemini) {
       ctx.skip();
       return;
     }
     const res = await chat(app, {
-      model: "json-gemini-legacy",
+      model: `json-gemini-${modelName}`,
       messages: [{ role: "user", content: "who is Ada" }],
       response_format: RESPONSE_FORMAT,
     });
     expect(res.status).toBe(200);
 
     const sent = lastRequest(gemini);
-    expect(sent.path).toContain("gemini-1.5-pro:generateContent");
+    expect(sent.path).toContain(`${modelName}:generateContent`);
     const gc = sent.body.generationConfig;
     expect(gc.responseMimeType).toBe("application/json");
-    expect(gc.responseJsonSchema).toBeUndefined();
-    expect(gc.responseSchema.type).toBe("OBJECT");
-    expect(gc.responseSchema.properties.name.type).toBe("STRING");
-    expect(gc.responseSchema.propertyOrdering).toEqual(["name", "nickname"]);
-    expect(gc.responseSchema.required).toEqual(["name"]);
+    expect(gc.responseJsonSchema).toEqual(PERSON_SCHEMA);
+    expect(gc.responseSchema).toBeUndefined();
   });
 
   test("a bedrock claude 4.5 gets output_config.format on the messages wire", async (ctx) => {
