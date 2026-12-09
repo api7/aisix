@@ -181,6 +181,7 @@ dependencies = [
  "futures",
  "http 1.4.0",
  "hyper-util",
+ "memchr",
  "rcgen",
  "reqwest 0.12.28",
  "rustls",

@@ -20,7 +20,11 @@
 //! stays whatever `SSL_CERT_FILE` / `SSL_CERT_DIR` and the system bundle
 //! make it. Trusting a private CA never removes trust in a public one.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::LocalKey;
 
 use aisix_core::config::OutboundTlsConfig;
 use aisix_core::models::provider_key::UpstreamConnection;
@@ -310,9 +314,71 @@ static PK_CLIENTS: OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client
 static RAW_PK_CLIENTS: OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client>> =
     OnceLock::new();
 
-/// Clients built for Provider Key connection overrides so far.
+/// Clients the workers have built into their own `WORKER_PK_CLIENTS`.
+static WORKER_PK_CLIENT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Clients built for Provider Key connection overrides so far: one per
+/// distinct override in the shared cache, plus one per distinct override
+/// on each thread-per-core worker that has dispatched it.
 pub fn provider_key_client_count() -> u64 {
     PK_CLIENTS.get().map_or(0, |clients| clients.len() as u64)
+        + WORKER_PK_CLIENT_COUNT.load(Ordering::Relaxed)
+}
+
+type WorkerClients = RefCell<HashMap<UpstreamConnection, reqwest::Client>>;
+
+/// Where a Provider Key override client is cached: a thread-per-core worker
+/// keeps its own, for the reason its default pool exists (see
+/// [`client_for_provider_key`]); every other thread shares one per process.
+#[derive(Clone, Copy)]
+enum OverrideClients {
+    Shared(&'static OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client>>),
+    Worker(&'static LocalKey<WorkerClients>, Option<&'static AtomicU64>),
+}
+
+impl OverrideClients {
+    fn select(
+        shared: &'static OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client>>,
+        worker: &'static LocalKey<WorkerClients>,
+        worker_count: Option<&'static AtomicU64>,
+    ) -> Self {
+        if IS_WORKER_THREAD.get() {
+            Self::Worker(worker, worker_count)
+        } else {
+            Self::Shared(shared)
+        }
+    }
+
+    fn get(self, conn: &UpstreamConnection) -> Option<reqwest::Client> {
+        match self {
+            Self::Shared(cache) => cache
+                .get_or_init(dashmap::DashMap::new)
+                .get(conn)
+                .map(|client| client.clone()),
+            Self::Worker(cache, _) => cache.with_borrow(|cache| cache.get(conn).cloned()),
+        }
+    }
+
+    fn insert(self, conn: UpstreamConnection, client: reqwest::Client) -> reqwest::Client {
+        match self {
+            Self::Shared(cache) => cache
+                .get_or_init(dashmap::DashMap::new)
+                .entry(conn)
+                .or_insert(client)
+                .clone(),
+            Self::Worker(cache, count) => cache.with_borrow_mut(|cache| {
+                cache
+                    .entry(conn)
+                    .or_insert_with(|| {
+                        if let Some(count) = count {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        client
+                    })
+                    .clone()
+            }),
+        }
+    }
 }
 
 // ─── per-worker pools ────────────────────────────────────────────────
@@ -330,6 +396,10 @@ thread_local! {
     /// settings as `WORKER_CLIENT`, but no automatic content decoding.
     static RAW_WORKER_CLIENT: std::cell::OnceCell<Option<reqwest::Client>> =
         const { std::cell::OnceCell::new() };
+
+    /// This worker's counterparts to [`PK_CLIENTS`] and [`RAW_PK_CLIENTS`].
+    static WORKER_PK_CLIENTS: WorkerClients = RefCell::default();
+    static RAW_WORKER_PK_CLIENTS: WorkerClients = RefCell::default();
 }
 
 /// Declares the calling thread a proxy worker with its own runtime, so
@@ -453,7 +523,12 @@ pub fn client_for_provider_key(
         // the shared pool is used, as it always was.
         return worker_client().unwrap_or_else(|| shared.clone());
     };
-    client_for_provider_key_override(shared, conn, &PK_CLIENTS, build_provider_key_client)
+    let cache = OverrideClients::select(
+        &PK_CLIENTS,
+        &WORKER_PK_CLIENTS,
+        Some(&WORKER_PK_CLIENT_COUNT),
+    );
+    client_for_provider_key_override(shared, conn, cache, build_provider_key_client)
 }
 
 /// The byte-preserving client for a passthrough raw relay. It applies the
@@ -466,7 +541,8 @@ pub fn raw_client_for_provider_key(conn: Option<&UpstreamConnection>) -> reqwest
     let Some(conn) = conn.filter(|c| !c.is_noop()) else {
         return raw_worker_client().unwrap_or_else(|| shared.clone());
     };
-    client_for_provider_key_override(shared, conn, &RAW_PK_CLIENTS, build_raw_provider_key_client)
+    let cache = OverrideClients::select(&RAW_PK_CLIENTS, &RAW_WORKER_PK_CLIENTS, None);
+    client_for_provider_key_override(shared, conn, cache, build_raw_provider_key_client)
 }
 
 /// A typed upstream stream that needs the original HTTP framing headers.
@@ -479,11 +555,13 @@ pub fn uncompressed_stream_client_for_provider_key(
     thread_local! {
         static WORKER: std::cell::OnceCell<Option<reqwest::Client>> =
             const { std::cell::OnceCell::new() };
+        static WORKER_KEYS: WorkerClients = RefCell::default();
     }
     let build = || crate::upstream_http::client_builder().no_gzip().build();
     let shared = SHARED.get_or_init(|| build().expect("configured upstream stream client builds"));
     if let Some(conn) = conn.filter(|c| !c.is_noop()) {
-        return client_for_provider_key_override(shared, conn, &KEYS, |conn| {
+        let cache = OverrideClients::select(&KEYS, &WORKER_KEYS, None);
+        return client_for_provider_key_override(shared, conn, cache, |conn| {
             build_provider_key_client_with_settings(
                 conn,
                 crate::upstream_http::base_client_builder().no_gzip(),
@@ -514,15 +592,14 @@ pub fn uncompressed_stream_client_for_provider_key(
 fn client_for_provider_key_override(
     shared: &reqwest::Client,
     conn: &UpstreamConnection,
-    cache: &OnceLock<dashmap::DashMap<UpstreamConnection, reqwest::Client>>,
+    cache: OverrideClients,
     build: fn(&UpstreamConnection) -> Result<reqwest::Client, String>,
 ) -> reqwest::Client {
-    let cache = cache.get_or_init(dashmap::DashMap::new);
     if let Some(existing) = cache.get(conn) {
-        return existing.clone();
+        return existing;
     }
     match build(conn) {
-        Ok(client) => cache.entry(conn.clone()).or_insert(client).clone(),
+        Ok(client) => cache.insert(conn.clone(), client),
         Err(e) => {
             // Drop only the broken per-key trust material (`ca_cert`), while
             // preserving `post_quantum_key_exchange` and `resolve_addresses`.
@@ -567,10 +644,10 @@ fn client_for_provider_key_override(
                  post_quantum_key_exchange and resolve_addresses"
             );
             if let Some(existing) = cache.get(&fallback_conn) {
-                return existing.clone();
+                return existing;
             }
             match build(&fallback_conn) {
-                Ok(client) => cache.entry(fallback_conn).or_insert(client).clone(),
+                Ok(client) => cache.insert(fallback_conn, client),
                 Err(fallback_err) => {
                     if fallback_conn
                         .tls
@@ -1947,6 +2024,42 @@ mod tests {
         };
         let _ = client_for_provider_key(&shared_client(), Some(&tls_conn(tls.clone())));
         assert!(cached(&tls_conn(tls)));
+    }
+
+    /// On a thread-per-core worker an override key dispatches on a client
+    /// that worker owns, built once per worker, never on the process-wide one.
+    #[test]
+    fn an_override_on_a_worker_dispatches_on_that_workers_own_pool() {
+        let conn = UpstreamConnection {
+            tls: Some(ProviderKeyTls {
+                ca_cert: None,
+                verify: true,
+                post_quantum_key_exchange: Some(true),
+            }),
+            ..resolve_conn("worker-pool.test", &["127.0.0.41"])
+        };
+        let before = WORKER_PK_CLIENT_COUNT.load(Ordering::Relaxed);
+        let on_worker = |conn: UpstreamConnection| {
+            std::thread::spawn(move || {
+                mark_worker_thread();
+                let _ = client_for_provider_key(&shared_client(), Some(&conn));
+                let _ = client_for_provider_key(&shared_client(), Some(&conn));
+                let _ = raw_client_for_provider_key(Some(&conn));
+                let _ = uncompressed_stream_client_for_provider_key(Some(&conn));
+                WORKER_PK_CLIENTS.with_borrow(|clients| {
+                    assert_eq!(clients.len(), 1);
+                    assert!(clients.contains_key(&conn));
+                });
+                RAW_WORKER_PK_CLIENTS.with_borrow(|clients| assert!(clients.contains_key(&conn)));
+            })
+            .join()
+            .unwrap();
+        };
+        on_worker(conn.clone());
+        on_worker(conn.clone());
+        assert!(!cached(&conn));
+        assert!(!raw_cached(&conn));
+        assert_eq!(WORKER_PK_CLIENT_COUNT.load(Ordering::Relaxed) - before, 2);
     }
 
     #[test]

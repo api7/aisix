@@ -28,6 +28,9 @@ use aisix_core::models::ConditionInput;
 /// The longest value recorded per header, in characters.
 const MAX_VALUE_CHARS: usize = 256;
 
+/// The most of a 2xx SSE body kept for a failure row, as its latest frames.
+const SUCCESS_SSE_TAP_BYTES: usize = 64 * 1024;
+
 /// The values of `names` on `headers`, keyed by name: repeated occurrences
 /// joined with `", "` in arrival order, bytes decoded lossily as UTF-8,
 /// control characters stripped and the result capped at 256 characters. A
@@ -177,6 +180,8 @@ impl BodyPrefix {
 #[derive(Debug, Default)]
 struct SsePrefix {
     frame: BytesMut,
+    /// The largest single frame kept, which may exceed the frame ring's cap.
+    frame_cap: usize,
     oversized: bool,
     boundary: crate::sse::FrameBoundary,
 }
@@ -187,7 +192,7 @@ impl SsePrefix {
             let end = self.boundary.next_end(bytes);
             let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
             if !self.oversized {
-                if part.len() <= cap - self.frame.len() {
+                if part.len() <= self.frame_cap.max(cap) - self.frame.len() {
                     self.frame.extend_from_slice(part);
                 } else {
                     self.frame.clear();
@@ -210,17 +215,44 @@ impl SsePrefix {
                 .any(|b| b.is_ascii_control() && !b"\t\r\n".contains(b))
         {
             *truncated = true;
+        } else if self.frame.len() > cap {
+            // A frame larger than the ring replaces it whole, so a large
+            // terminal frame survives; the next frame drops it again.
+            *truncated |= !kept.is_empty();
+            *kept = std::mem::take(&mut self.frame);
         } else {
             // Keep the most recent complete frames when the total reaches
             // the cap, so a long stream can still retain its terminal error.
-            while self.frame.len() > cap - kept.len() {
+            if kept.len() > cap {
+                // Only a large frame kept alone exceeds the ring; drop its
+                // allocation with it rather than advancing past it.
+                *kept = BytesMut::new();
+                *truncated = true;
+            }
+            let mut dropped = false;
+            while kept.len() + self.frame.len() > cap {
                 let end = crate::sse::find_frame_end(kept).expect("captured complete SSE frame");
                 kept.advance(end);
                 *truncated = true;
+                dropped = true;
+            }
+            // The advanced-past front is not reused by a growing buffer, so
+            // move the kept frames to an allocation of twice the cap: that
+            // bounds the memory and copies each byte about once. A large
+            // frame that just left the ring gives its allocation back here.
+            if dropped
+                && (kept.capacity() - kept.len() < self.frame.len() || kept.capacity() > 2 * cap)
+            {
+                let mut moved = BytesMut::with_capacity(2 * cap);
+                moved.extend_from_slice(kept);
+                *kept = moved;
             }
             kept.extend_from_slice(&self.frame);
         }
         self.frame.clear();
+        if self.frame.capacity() > cap {
+            self.frame = BytesMut::new();
+        }
         self.oversized = false;
     }
 }
@@ -311,19 +343,25 @@ impl ResponseHeaderTap {
         if success && self.protects_output() {
             return None;
         }
-        // Keep the complete ordinary error body up to the parser's existing
-        // bound so an exporter with a lower cap can still shrink valid JSON.
-        let cap = if !success && format == UpstreamBodyFormat::Text {
-            cap.max(crate::MAX_UPSTREAM_ERROR_BODY_BYTES)
-        } else {
-            cap
+        let frame_cap = cap;
+        let cap = match (success, format) {
+            // Keep the complete ordinary error body up to the parser's existing
+            // bound so an exporter with a lower cap can still shrink valid JSON.
+            (false, UpstreamBodyFormat::Text) => cap.max(crate::MAX_UPSTREAM_ERROR_BODY_BYTES),
+            // A successful stream is read back only if it fails mid-way, and
+            // then its most recent frames are what the failure row needs.
+            (true, UpstreamBodyFormat::Sse) => cap.min(SUCCESS_SSE_TAP_BYTES),
+            _ => cap,
         };
         Some(Arc::new(UpstreamBodyTap {
             cap,
             success,
             format,
             prefix: Mutex::new(BodyPrefix {
-                sse: (format == UpstreamBodyFormat::Sse).then(SsePrefix::default),
+                sse: (format == UpstreamBodyFormat::Sse).then(|| SsePrefix {
+                    frame_cap,
+                    ..SsePrefix::default()
+                }),
                 ..BodyPrefix::default()
             }),
         }))
@@ -1101,5 +1139,99 @@ mod tests {
             "a blank value is skipped"
         );
         assert_eq!(provider_request_id(&http::HeaderMap::new()), "");
+    }
+
+    fn take_tapped(body: Arc<UpstreamBodyTap>) -> CapturedUpstreamBody {
+        let mut capture = UpstreamResponseCapture {
+            body: Some(body),
+            ..Default::default()
+        };
+        capture.take_body().expect("a captured body")
+    }
+
+    #[test]
+    fn a_successful_stream_keeps_only_its_latest_64_kib_of_frames() {
+        let tap = ResponseHeaderTap::new(Vec::new(), Some(1024 * 1024), String::new());
+        let body = tap.new_body(true, UpstreamBodyFormat::Sse).unwrap();
+        let delta = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+            "x".repeat(900)
+        );
+        for _ in 0..400 {
+            body.push(delta.as_bytes());
+            let prefix = body.prefix.lock().unwrap();
+            assert!(prefix.bytes.len() <= SUCCESS_SSE_TAP_BYTES);
+            assert!(prefix.bytes.capacity() <= 2 * SUCCESS_SSE_TAP_BYTES);
+        }
+        let error = "data: {\"error\":{\"message\":\"upstream failed mid-stream\"}}\n\n";
+        body.push(error.as_bytes());
+        let captured = take_tapped(body);
+        assert!(captured.truncated);
+        let deltas = (SUCCESS_SSE_TAP_BYTES - error.len()) / delta.len();
+        assert_eq!(captured.bytes, delta.repeat(deltas) + error);
+    }
+
+    #[test]
+    fn a_terminal_frame_larger_than_the_ring_is_kept_whole_up_to_the_exporter_cap() {
+        let cap = 1024 * 1024;
+        let tap = ResponseHeaderTap::new(Vec::new(), Some(cap as u32), String::new());
+        let body = tap.new_body(true, UpstreamBodyFormat::Sse).unwrap();
+        let frame = |text: &str| {
+            format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n")
+        };
+        let delta = frame(&"x".repeat(900));
+        let big = frame(&"y".repeat(200 * 1024));
+        for _ in 0..200 {
+            body.push(delta.as_bytes());
+        }
+        // A large frame that is not the last one leaves the ring again, with
+        // the allocation it grew while arriving in pieces.
+        let (first, rest) = big.as_bytes().split_at(60 * 1024);
+        let (second, third) = rest.split_at(55 * 1024);
+        for piece in [first, second, third] {
+            body.push(piece);
+        }
+        body.push(delta.as_bytes());
+        assert!(body.prefix.lock().unwrap().bytes.capacity() <= SUCCESS_SSE_TAP_BYTES);
+        for _ in 0..200 {
+            body.push(delta.as_bytes());
+            let prefix = body.prefix.lock().unwrap();
+            assert!(prefix.bytes.len() <= SUCCESS_SSE_TAP_BYTES);
+            assert!(prefix.bytes.capacity() <= 2 * SUCCESS_SSE_TAP_BYTES);
+            assert!(prefix.sse.as_ref().unwrap().frame.capacity() <= SUCCESS_SSE_TAP_BYTES);
+        }
+        let failed = format!(
+            "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"output\":\"{}\"}}}}\n\n",
+            "z".repeat(300 * 1024)
+        );
+        body.push(failed.as_bytes());
+        let captured = take_tapped(body);
+        assert!(captured.truncated);
+        assert_eq!(&captured.bytes[..], failed.as_bytes());
+
+        let over = tap.new_body(true, UpstreamBodyFormat::Sse).unwrap();
+        over.push(delta.as_bytes());
+        over.push(frame(&"w".repeat(cap)).as_bytes());
+        let captured = take_tapped(over);
+        assert!(captured.truncated);
+        assert_eq!(&captured.bytes[..], delta.as_bytes());
+    }
+
+    #[test]
+    fn other_bodies_keep_the_exporter_cap() {
+        let cap = 1024 * 1024;
+        let tap = ResponseHeaderTap::new(Vec::new(), Some(cap as u32), String::new());
+        let long = "x".repeat(200 * 1024);
+        for (success, format) in [
+            (true, UpstreamBodyFormat::Text),
+            (false, UpstreamBodyFormat::Sse),
+        ] {
+            let body = tap.new_body(success, format).unwrap();
+            assert_eq!(body.cap, cap);
+            if format == UpstreamBodyFormat::Text {
+                body.push(long.as_bytes());
+                assert_eq!(take_tapped(body).bytes.len(), long.len());
+            }
+        }
     }
 }

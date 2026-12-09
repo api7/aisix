@@ -19,8 +19,10 @@ const LEGACY_ADMISSION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 pub(super) struct ClientState {
-    // Older servers return 404 for this route. Probe again after the TTL
-    // so a rolling upgrade does not leave the sender on the legacy wire.
+    // Older servers return 404 for this route, and an organization without
+    // a usage limit answers `limited: false`; either way every request is
+    // Legacy. Ask again after the TTL so a rolling upgrade, or a limit that
+    // starts to apply, does not leave the sender on the legacy wire.
     legacy_until: Option<Instant>,
     pub(super) failed: bool,
 }
@@ -91,7 +93,7 @@ pub(super) async fn check(
             let failure = match post(client, &url, &request).await {
                 Ok(answer) => {
                     state.failed = false;
-                    if answer.is_none() {
+                    if answer.as_ref().is_none_or(|answer| !answer.limited) {
                         state.legacy_until = Some(Instant::now() + LEGACY_ADMISSION_TTL);
                     }
                     break answer;
