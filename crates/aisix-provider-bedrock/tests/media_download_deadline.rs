@@ -43,7 +43,7 @@ async fn slow_media_server() -> MockServer {
         allowed_hosts: Vec::new(),
     })
     .unwrap();
-    let media = MockServer::start().await;
+    let media = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path("/shot.png"))
         .respond_with(
@@ -72,7 +72,7 @@ async fn assert_upstream_gets_only_the_rest(
     reply: serde_json::Value,
 ) {
     let media = slow_media_server().await;
-    let upstream = MockServer::start().await;
+    let upstream = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(path_regex(route))
         .respond_with(
