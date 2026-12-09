@@ -957,7 +957,7 @@ mod tests {
             "gemini-2.5-flash",
             "gemini-flash-latest",
             "gemini-1.5-pro",
-            "team-tuned-model",
+            "gemini-support-tuned",
         ] {
             let body = serde_json::to_value(build_gemini_request(&req, model).unwrap()).unwrap();
             let gc = &body["generationConfig"];

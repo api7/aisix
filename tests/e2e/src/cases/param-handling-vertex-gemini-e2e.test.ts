@@ -440,7 +440,7 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       ["pg-3-flash", "gemini-3-flash-preview"],
       ["pg-20-flash", "gemini-2.0-flash-001"],
       ["pg-latest", "gemini-flash-latest"],
-      ["pg-tuned", "support-tuned-flash"],
+      ["pg-tuned", "gemini-support-tuned"],
     ];
     for (const [alias, name] of models) {
       await seed.createModel({ display_name: alias, provider: "google", model_name: name, provider_key_id: pk.id });

@@ -35,7 +35,7 @@ const PERSON_SCHEMA = {
   required: ["name"],
 };
 
-const GEMINI_OTHER_IDS = ["gemini-flash-latest", "support-tuned-flash"];
+const GEMINI_OTHER_IDS = ["gemini-flash-latest", "gemini-support-tuned"];
 
 const RESPONSE_FORMAT = {
   type: "json_schema",
@@ -374,8 +374,8 @@ describe("chat response_format → Gemini and Bedrock", () => {
     expect(sent.body.response_format).toBeUndefined();
   });
 
-  // An alias that tracks the newest generation and an id outside Google's
-  // naming carry no version to read; the schema goes the same way.
+  // An alias that tracks the newest generation and a tuned model's id carry
+  // no version to read; the schema goes the same way.
   test.for(GEMINI_OTHER_IDS)("gemini %s gets responseJsonSchema too", async (modelName, ctx) => {
     if (!etcdReachable || !app || !gemini) {
       ctx.skip();
