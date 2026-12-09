@@ -36,6 +36,7 @@ const CALLER = "sk-tool-result-media";
 const PNG_B64 = "iVBORw0KGgo=";
 const PNG_URL = `data:image/png;base64,${PNG_B64}`;
 const WAV_B64 = "UklGRiQAAABXQVZF";
+const PDF_B64 = "JVBERi0xLjQ=";
 /** The opening text part of the user message that carries tool media. */
 const BOUNDARY = { type: "text", text: expect.stringMatching(/tool output/i) };
 /** What a tool message left with no text says instead. */
@@ -454,6 +455,62 @@ describe("tool-result media across protocol conversion", () => {
           { type: "image_url", image_url: { url: PNG_URL } },
         ],
       },
+    ]);
+  });
+
+  test("a PDF a tool returned reaches each upstream in its document slot", async (ctx) => {
+    if (!ready(ctx)) return;
+    const output = [
+      { type: "input_text", text: "report:" },
+      { type: "input_file", filename: "r.pdf", file_data: `data:application/pdf;base64,${PDF_B64}` },
+    ];
+    const gemini = await forwarded("/v1/responses", responsesLoop("tm-vertex-gemini", output));
+    expect(gemini.contents[2].parts[0].functionResponse.parts).toEqual([
+      { inlineData: { mimeType: "application/pdf", data: PDF_B64 } },
+    ]);
+    const claude = await forwarded("/v1/responses", responsesLoop("tm-claude", output));
+    expect(claude.messages.at(-1).content[0].content).toEqual([
+      { type: "text", text: "report:" },
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: PDF_B64 } },
+    ]);
+    const converse = await forwarded("/v1/responses", responsesLoop("tm-nova", output));
+    const result = converse.messages.at(-1).content[0].toolResult.content;
+    expect(result[0]).toEqual({ text: "report:" });
+    expect(result[1].document).toMatchObject({ format: "pdf", source: { bytes: PDF_B64 } });
+  });
+
+  test("chat completions upstream: one media message follows a run of tool results, before the next user turn", async (ctx) => {
+    if (!ready(ctx)) return;
+    const sent = await forwarded("/v1/responses", {
+      model: "tm-chat",
+      input: [
+        { role: "user", content: [{ type: "input_text", text: "Compare the two." }] },
+        { type: "function_call", call_id: "call_1", name: "shot", arguments: "{}" },
+        { type: "function_call", call_id: "call_2", name: "shot", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: [{ type: "input_image", image_url: PNG_URL }] },
+        {
+          type: "function_call_output",
+          call_id: "call_2",
+          output: [
+            { type: "input_text", text: "second:" },
+            { type: "input_audio", input_audio: { data: WAV_B64, format: "wav" } },
+          ],
+        },
+        { role: "user", content: [{ type: "input_text", text: "Which is brighter?" }] },
+      ],
+    });
+    expect(sent.messages.slice(2)).toEqual([
+      { role: "tool", tool_call_id: "call_1", content: PLACEHOLDER },
+      { role: "tool", tool_call_id: "call_2", content: "second:" },
+      {
+        role: "user",
+        content: [
+          BOUNDARY,
+          { type: "image_url", image_url: { url: PNG_URL } },
+          { type: "input_audio", input_audio: { data: WAV_B64, format: "wav" } },
+        ],
+      },
+      { role: "user", content: "Which is brighter?" },
     ]);
   });
 
