@@ -736,35 +736,31 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(body.messages[2].content).toEqual([{ text: "[tool result for tooluse_9: sunny]" }]);
   });
 
-  test("an image in a tool result rides toolResult.content for Claude and beside it for GPT", async (ctx) => {
+  test("a tool result's image rides beside the toolResult for every model, after the turn's results", async (ctx) => {
     if (skip(ctx)) return;
+    const image = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` } };
     const messages = [
       { role: "user", content: "look" },
       {
         role: "assistant",
         content: null,
-        tool_calls: [{ id: "tooluse_img", type: "function", function: { name: "get_weather", arguments: "{}" } }],
-      },
-      {
-        role: "tool",
-        tool_call_id: "tooluse_img",
-        content: [
-          { type: "text", text: "chart" },
-          { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` } },
+        tool_calls: [
+          { id: "tooluse_a", type: "function", function: { name: "get_weather", arguments: "{}" } },
+          { id: "tooluse_b", type: "function", function: { name: "get_weather", arguments: "{}" } },
         ],
       },
+      { role: "tool", tool_call_id: "tooluse_a", content: [{ type: "text", text: "chart a" }, image] },
+      { role: "tool", tool_call_id: "tooluse_b", content: [{ type: "text", text: "chart b" }, image] },
     ];
-    const claude = await capture(() => chat({ model: "cc-claude", stream: true, tools: TOOLS, messages }));
-    expect(claude.result.status, claude.result.text).toBe(200);
-    const claudeResult = claude.sent[0].body.messages[2].content[0].toolResult;
-    expect(claudeResult.content[0]).toEqual({ text: "chart" });
-    expect(claudeResult.content[1].image.format).toBe("png");
-
-    const gpt = await capture(() => chat({ model: "cc-gpt-bare", tools: TOOLS, messages }));
-    expect(gpt.result.status, gpt.result.text).toBe(200);
-    const turn = gpt.sent[0].body.messages[2].content;
-    expect(turn[0].toolResult.content).toEqual([{ text: "chart" }]);
-    expect(turn[1].image.format).toBe("png");
+    for (const [model, stream] of [["cc-claude", true], ["cc-gpt-bare", false]] as const) {
+      const { result, sent } = await capture(() => chat({ model, stream, tools: TOOLS, messages }));
+      expect(result.status, result.text).toBe(200);
+      const turn = sent[0].body.messages[2].content;
+      expect(turn.map((b: any) => Object.keys(b)[0]), model).toEqual(["toolResult", "toolResult", "image", "image"]);
+      expect(turn[0].toolResult).toEqual({ toolUseId: "tooluse_a", content: [{ text: "chart a" }] });
+      expect(turn[1].toolResult).toEqual({ toolUseId: "tooluse_b", content: [{ text: "chart b" }] });
+      expect(turn[2].image.format).toBe("png");
+    }
   });
 
   test("ARN model ids dispatch: an application inference profile through Converse, a Claude profile through InvokeModel", async (ctx) => {

@@ -17,7 +17,9 @@ import {
 //     `functionResponse.parts`, with the result's text in `response`.
 //   - Anthropic: inside the `tool_result` content, as image / document
 //     blocks.
-//   - Bedrock Converse: inside the `toolResult` content.
+//   - Bedrock Converse: documents inside the `toolResult` content; images
+//     beside the `toolResult` in the same user message, for every model,
+//     since several models reject an image inside it.
 //   - A Chat Completions upstream reached from /v1/responses or
 //     /v1/messages: Chat's `tool` message carries text only, so the media
 //     follow the run of tool messages in one user message that opens with a
@@ -391,13 +393,11 @@ describe("tool-result media across protocol conversion", () => {
     ["/v1/messages", () => messagesLoop("tm-nova", MESSAGES_CONTENT)],
   ] as const;
   for (const [path, body] of CONVERSE_CASES) {
-    test(`bedrock converse, ${path}: the image rides inside the toolResult`, async (ctx) => {
+    test(`bedrock converse, ${path}: the image rides beside the toolResult`, async (ctx) => {
       if (!ready(ctx)) return;
       const sent = await forwarded(path, body());
-      const result = sent.messages.at(-1).content[0].toolResult;
-      expect(result.toolUseId).toBe("call_1");
-      expect(result.content).toEqual([
-        { text: "screenshot:" },
+      expect(sent.messages.at(-1).content).toEqual([
+        { toolResult: { toolUseId: "call_1", content: [{ text: "screenshot:" }] } },
         { image: { format: "png", source: { bytes: PNG_B64 } } },
       ]);
     });

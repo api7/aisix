@@ -2079,14 +2079,8 @@ impl ConverseParts {
             .then(|| crate::converse_req::neutralize_tool_history(req))
             .flatten();
         let history = neutralized.as_ref().unwrap_or(req);
-        let (systems, messages) = build_converse_inputs(
-            history,
-            publisher,
-            upstream_id,
-            fetched,
-            auto_cache_ttl,
-            guarded,
-        )?;
+        let (systems, messages) =
+            build_converse_inputs(history, publisher, fetched, auto_cache_ttl, guarded)?;
         let (additional, thinking_max_tokens) =
             build_converse_additional_model_request_fields(req, upstream_id, tool_config, ctx)?;
         let inference = build_inference_config(
@@ -2124,7 +2118,6 @@ impl ConverseParts {
 fn build_converse_inputs(
     req: &ChatFormat,
     publisher: Option<BedrockPublisher>,
-    upstream_id: &str,
     fetched: &FetchedMedia,
     auto_cache_ttl: Option<&str>,
     guarded: bool,
@@ -2156,8 +2149,10 @@ fn build_converse_inputs(
         }
     }
     let mut messages: Vec<BedrockMessage> = Vec::new();
-    // Parallel tool calls return in one Converse user message.
+    // Parallel tool calls return in one Converse user message, their
+    // results first and the results' images after them.
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
+    let mut pending_tool_images: Vec<ContentBlock> = Vec::new();
 
     // Converse has no slot for replayed reasoning, so skip reasoning-only
     // turns before grouping adjacent tool results.
@@ -2168,10 +2163,9 @@ fn build_converse_inputs(
     for (index, msg) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
-            messages.push(build_message(
-                ConversationRole::User,
-                std::mem::take(&mut pending_tool_results),
-            )?);
+            let mut blocks = std::mem::take(&mut pending_tool_results);
+            blocks.append(&mut pending_tool_images);
+            messages.push(build_message(ConversationRole::User, blocks)?);
         }
         match msg.role {
             Role::System | Role::Developer => {
@@ -2210,14 +2204,9 @@ fn build_converse_inputs(
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                pending_tool_results.extend(tool_result_blocks(
-                    msg,
-                    index,
-                    id,
-                    claude,
-                    fetched,
-                    tool_result_images_inline(upstream_id),
-                )?);
+                let (result, images) = tool_result_block(msg, index, id, claude, fetched)?;
+                pending_tool_results.push(result);
+                pending_tool_images.extend(images);
                 if let Some(point) = cache.point(tool_message_cache_control(msg)) {
                     pending_tool_results.push(ContentBlock::CachePoint(point));
                 }
@@ -2226,6 +2215,7 @@ fn build_converse_inputs(
     }
     // Flush any trailing tool results (a conversation ending on a result).
     if !pending_tool_results.is_empty() {
+        pending_tool_results.append(&mut pending_tool_images);
         messages.push(build_message(ConversationRole::User, pending_tool_results)?);
     }
     // Converse requires the roles to alternate, so consecutive turns of
@@ -2270,6 +2260,8 @@ enum CachePoints {
 
 impl CachePoints {
     fn for_publisher(publisher: Option<BedrockPublisher>) -> Self {
+        // Only Claude and Nova accept a `cachePoint`; other publishers'
+        // models reject one with a 403.
         match publisher {
             Some(BedrockPublisher::Anthropic) => Self::Claude,
             Some(BedrockPublisher::AmazonNova) => Self::Nova,
@@ -2596,29 +2588,22 @@ fn converse_media_block(
     Ok(ContentBlock::Document(block))
 }
 
-/// Whether this model takes an image inside `toolResult.content`. Claude
-/// does; OpenAI's GPT models on Bedrock reject it there, so their tool
-/// result's images travel beside it in the same turn.
-fn tool_result_images_inline(upstream_id: &str) -> bool {
-    !crate::openai_compat::is_openai_gpt(capability_id(upstream_id))
-}
-
 /// The text a tool result keeps when its only content was images moved
 /// beside it.
 const TOOL_RESULT_IMAGE_PLACEHOLDER: &str =
     "[Tool returned an image - see the following user message]";
 
 /// One `role:"tool"` message as a Converse `toolResult` block — its text,
-/// images and documents — followed by any images the model only takes
-/// beside the result.
-fn tool_result_blocks(
+/// documents and video — and its images, which go beside the result in the
+/// same user message for every model: several publishers' models reject an
+/// image inside `toolResult.content`, and every model takes one beside it.
+fn tool_result_block(
     msg: &ChatMessage,
     index: usize,
     id: String,
     claude: bool,
     fetched: &FetchedMedia,
-    images_inline: bool,
-) -> Result<Vec<ContentBlock>, BridgeError> {
+) -> Result<(ContentBlock, Vec<ContentBlock>), BridgeError> {
     let parts: Vec<ContentBlock> = match msg.content_blocks.as_deref() {
         None => vec![ContentBlock::Text(msg.content_str().to_string())],
         Some(blocks) => {
@@ -2646,9 +2631,6 @@ fn tool_result_blocks(
     for part in parts {
         match part {
             ContentBlock::Text(t) => content.push(ToolResultContentBlock::Text(t)),
-            ContentBlock::Image(img) if images_inline => {
-                content.push(ToolResultContentBlock::Image(img))
-            }
             ContentBlock::Image(img) => siblings.push(ContentBlock::Image(img)),
             ContentBlock::Document(doc) => content.push(ToolResultContentBlock::Document(doc)),
             ContentBlock::Video(video) => content.push(ToolResultContentBlock::Video(video)),
@@ -2672,9 +2654,7 @@ fn tool_result_blocks(
         .set_content(Some(content))
         .build()
         .map_err(|e| BridgeError::Config(format!("bedrock converse: build tool_result: {e}")))?;
-    let mut out = vec![ContentBlock::ToolResult(block)];
-    out.extend(siblings);
-    Ok(out)
+    Ok((ContentBlock::ToolResult(block), siblings))
 }
 
 /// Merge adjacent Converse messages of the same role, keeping their blocks
@@ -6203,15 +6183,8 @@ mod tests {
             ]
         }))
         .unwrap();
-        let (_systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (_systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         let roles: Vec<ConversationRole> = messages.iter().map(|m| m.role().clone()).collect();
         assert_eq!(
             roles,
@@ -6247,15 +6220,8 @@ mod tests {
                 ]
             }))
             .unwrap();
-            let (_systems, messages) = build_converse_inputs(
-                &req,
-                None,
-                "meta.llama3-3-70b-instruct-v1:0",
-                &FetchedMedia::default(),
-                None,
-                false,
-            )
-            .unwrap();
+            let (_systems, messages) =
+                build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
             let roles: Vec<ConversationRole> = messages.iter().map(|m| m.role().clone()).collect();
             assert_eq!(
                 roles,
@@ -6279,15 +6245,8 @@ mod tests {
             ],
         );
 
-        let (systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         assert_eq!(systems.len(), 1);
         assert_eq!(
             systems[0],
@@ -6318,15 +6277,8 @@ mod tests {
         }))
         .unwrap();
 
-        let (systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         assert!(systems.is_empty());
         // user → assistant(2× toolUse) → user(2× toolResult, coalesced)
         assert_eq!(
@@ -7642,15 +7594,8 @@ mod tests {
         ]);
         let req = ChatFormat::new("m", vec![user]);
         let claude = Some(BedrockPublisher::Anthropic);
-        let (_, messages) = build_converse_inputs(
-            &req,
-            claude,
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (_, messages) =
+            build_converse_inputs(&req, claude, &FetchedMedia::default(), None, false).unwrap();
         let points = messages[0]
             .content()
             .iter()
@@ -7665,15 +7610,9 @@ mod tests {
         first.content_blocks = Some(vec![serde_json::json!({"type": "text", "text": "",
             "cache_control": ec})]);
         let req = ChatFormat::new("m", vec![first, ChatMessage::user("q".to_string())]);
-        let (_, messages) = build_converse_inputs(
-            &req,
-            claude,
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            &FetchedMedia::default(),
-            Some("5m"),
-            false,
-        )
-        .unwrap();
+        let (_, messages) =
+            build_converse_inputs(&req, claude, &FetchedMedia::default(), Some("5m"), false)
+                .unwrap();
         assert!(matches!(
             messages.last().unwrap().content().last(),
             Some(ContentBlock::CachePoint(_))
@@ -7691,7 +7630,6 @@ mod tests {
         let (systems, messages) = build_converse_inputs(
             &req,
             Some(BedrockPublisher::Anthropic),
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
             &FetchedMedia::default(),
             None,
             false,
