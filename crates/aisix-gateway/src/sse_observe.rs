@@ -487,7 +487,7 @@ impl SseRecorder {
             } else {
                 self.unknown = true;
             }
-        } else if lines.data || !complete {
+        } else if lines.data {
             self.unknown = true;
         }
         if substantive {
@@ -942,6 +942,30 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         assert_eq!(summary.bytes, raw.len() as u64);
         assert_eq!(summary.has_text, None);
         assert_eq!(summary.classification_omission, Some("summary_capacity"));
+    }
+
+    #[test]
+    fn a_comment_the_summary_budget_cannot_hold_leaves_the_classification_known() {
+        static ONE_STEP: Semaphore = Semaphore::const_new(SUMMARY_RESERVE_STEP);
+        let mut capture = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &ONE_STEP,
+        );
+        capture.feed(br#"data: {"choices":[{"delta":{"content":"answer"}}]}"#);
+        capture.feed(b"\n\n");
+        capture.feed(format!(": {}\n\n", "x".repeat(2 * SUMMARY_RESERVE_STEP)).as_bytes());
+        capture.feed(b"data: [DONE]\n\n");
+        capture.finish(SseEnd::Eof);
+        let summary = capture.into_side().summary;
+        assert_eq!(summary.comment_frames, 1);
+        assert_eq!(summary.classification_omission, Some("summary_capacity"));
+        assert_eq!(summary.has_text, Some(true));
+        assert_eq!(summary.has_reasoning, Some(false));
+        assert_eq!(summary.has_tool_call, Some(false));
     }
 
     #[test]
