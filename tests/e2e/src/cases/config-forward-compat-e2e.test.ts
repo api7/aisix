@@ -467,3 +467,96 @@ describe("config forward-compat: a resource kind from a newer control plane", ()
     ).toBe(0);
   });
 });
+
+// A provider key document an older control plane projected stays in etcd
+// until something rewrites it, so this gateway must load and serve it. Its
+// `response` block carries two keys this build does not read; they are
+// reported through the partial-compat channel like any other unknown field
+// rather than taking the row (and every model on it) down.
+describe("config backward-compat: a provider key written by an older control plane", () => {
+  const CALLER = "sk-older-cp-provider-key";
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+  let etcdReachable = false;
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+
+    upstream = await startOpenAiUpstream();
+    app = await spawnApp({});
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "older-cp-pk",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+      response: {
+        stream_done_marker: "required",
+        content_list_to_string: false,
+        error_envelope: "openai",
+      },
+    });
+    await seed.createModel({
+      display_name: "older-cp-model",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    });
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(CALLER).digest("hex"),
+      allowed_models: ["older-cp-model"],
+    });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+  });
+
+  test("the row loads, serves chat and streaming chat, and reports the keys it does not read", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    const chat = await proxy.chat({
+      model: "older-cp-model",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(chat.status, JSON.stringify(chat.body)).toBe(200);
+
+    const streamed = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "older-cp-model",
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+    const sse = await streamed.text();
+    expect(streamed.status, sse).toBe(200);
+    expect(sse).toContain("data: [DONE]");
+
+    const cfg = await getStatusConfig(app);
+    expect(cfg.state).toBe("synced");
+    expect(cfg.rejected).toHaveLength(0);
+    expect(cfg.partially_compatible).toContainEqual({
+      resource_kind: "provider_keys",
+      field: "response.stream_done_marker",
+      count: 1,
+    });
+    expect(cfg.partially_compatible).toContainEqual({
+      resource_kind: "provider_keys",
+      field: "response.error_envelope",
+      count: 1,
+    });
+  });
+});

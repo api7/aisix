@@ -3,8 +3,8 @@
 //! Skeleton for [api7/AISIX-Cloud#302](https://github.com/api7/AISIX-Cloud/issues/302)
 //! Phase A. The issue's §5 RuntimeConfig adds a `request` block
 //! (`param_renames` / `param_constraints` / `default_headers` /
-//! `default_body_fields`) and a `response` block (`stream_done_marker` /
-//! `content_list_to_string` / `error_envelope` / `reasoning_field`) so
+//! `default_body_fields`) and a `response` block (`content_list_to_string` /
+//! `reasoning_field`) so
 //! cp-api can capture per-provider quirks without forking a Bridge.
 //!
 //! This module ships the primitive transforms. **Nothing in
@@ -15,12 +15,10 @@
 //! then the public API is exercised by unit tests against
 //! `serde_json::Value` / `http::HeaderMap` inputs.
 //!
-//! The closed schema types ([`ParamConstraints`], [`StreamDoneMarker`])
-//! live in `aisix-core` so cp-api can write them straight into etcd
-//! payloads; this module re-uses those types for its apply-function
-//! signatures so cp-api and the DP agree on a single wire shape.
-//! [`StreamDoneOutcome`] is purely a runtime evaluation result and
-//! stays here — it never serializes.
+//! The closed schema type [`ParamConstraints`] lives in `aisix-core` so
+//! cp-api can write it straight into etcd payloads; this module re-uses
+//! it for its apply-function signatures so cp-api and the DP agree on a
+//! single wire shape.
 //!
 //! Reference implementations consulted:
 //! - Established OpenAI-compatible gateways' content-block flattening
@@ -28,26 +26,11 @@
 //!   string-content config flag they expose.
 //! - DeepSeek reasoning shape (`delta.reasoning_content`) —
 //!   <https://api-docs.deepseek.com/guides/reasoning_model>
-//! - OpenAI SSE `data: [DONE]` terminator —
-//!   <https://platform.openai.com/docs/api-reference/chat/streaming>
 
 use std::collections::HashMap;
 
-use aisix_core::{ParamConstraints, StreamDoneMarker};
+use aisix_core::ParamConstraints;
 use serde_json::{Map, Value};
-
-/// Outcome of evaluating an SSE stream against a
-/// [`StreamDoneMarker`] policy. Runtime-only — never serialized to
-/// etcd, so it stays in the provider crate rather than `aisix-core`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamDoneOutcome {
-    /// Stream complied with the policy.
-    Ok,
-    /// Required terminator was missing.
-    MissingDoneMarker,
-    /// Terminator was forbidden but observed.
-    UnexpectedDoneMarker,
-}
 
 /// Apply `request.param_renames` to a JSON request body.
 ///
@@ -153,25 +136,6 @@ pub fn apply_default_body_fields(body: &mut Value, defaults: &Map<String, Value>
     };
     for (key, value) in defaults {
         obj.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-}
-
-/// Evaluate an SSE stream's terminator against a policy.
-///
-/// `done_marker_seen` reports whether the stream actually emitted
-/// `data: [DONE]`. Returns the resulting [`StreamDoneOutcome`] so
-/// the caller decides whether to emit a synthesized terminator,
-/// surface a wire-shape error, or accept silently.
-pub fn apply_stream_done_marker_policy(
-    policy: StreamDoneMarker,
-    done_marker_seen: bool,
-) -> StreamDoneOutcome {
-    match (policy, done_marker_seen) {
-        (StreamDoneMarker::Required, true) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::Required, false) => StreamDoneOutcome::MissingDoneMarker,
-        (StreamDoneMarker::Optional, _) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::None, false) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::None, true) => StreamDoneOutcome::UnexpectedDoneMarker,
     }
 }
 
@@ -517,52 +481,6 @@ mod tests {
             serde_json::from_value(json!({ "safe_prompt": true })).unwrap();
         apply_default_body_fields(&mut body, &defaults);
         assert_eq!(body, json!([1, 2, 3]));
-    }
-
-    // --- apply_stream_done_marker_policy --------------------------
-
-    #[test]
-    fn done_required_and_seen_is_ok() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Required, true),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_required_and_missing_is_error() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Required, false),
-            StreamDoneOutcome::MissingDoneMarker
-        );
-    }
-
-    #[test]
-    fn done_optional_accepts_either() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Optional, true),
-            StreamDoneOutcome::Ok
-        );
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Optional, false),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_none_accepts_absence() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::None, false),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_none_flags_unexpected_marker() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::None, true),
-            StreamDoneOutcome::UnexpectedDoneMarker
-        );
     }
 
     // --- apply_content_list_to_string -----------------------------
