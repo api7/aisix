@@ -3413,14 +3413,17 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
     if let (CacheMarkers::Keep, Some(marker)) = (markers, marker) {
         extra.insert("cache_control".into(), marker.clone());
     }
-    ChatMessage {
+    let mut message = ChatMessage {
         role: Role::Tool,
         content,
         content_blocks,
         name: None,
         tool_call_id: (!tool_use_id.is_empty()).then_some(tool_use_id),
         extra,
-    }
+    };
+    // The text is the text parts' own; hold it once.
+    message.drop_derived_content();
+    message
 }
 
 /// Expand one Anthropic user message's content blocks. `tool_result`
