@@ -693,43 +693,19 @@ pub struct ParamConstraints {
     pub temperature_min: Option<f64>,
 }
 
-/// Per-`ProviderKey` response-shape overrides. Use these fields to describe
-/// stream termination behavior, flatten list-style content when needed, select
-/// an error envelope strategy, or lift provider-specific reasoning content.
+/// Per-`ProviderKey` response-shape overrides. Use these fields to flatten
+/// list-style content when needed or lift provider-specific reasoning content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ResponseOverrides {
-    /// Stream `[DONE]` terminator expectation. If omitted, either presence
-    /// or absence of the terminator is accepted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_done_marker: Option<StreamDoneMarker>,
-
     /// When `true`, the request-body `messages[*].content` array of text blocks gets flattened to a single string before dispatch.
     #[serde(default)]
     pub content_list_to_string: bool,
-
-    /// Stored error-envelope preference for compatibility with control-plane
-    /// configuration. The proxy does not currently apply this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_envelope: Option<String>,
 
     /// Path used to extract reasoning content from the provider response.
     /// If omitted or empty, no reasoning field is lifted. Example:
     /// `"delta.reasoning_content"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_field: Option<String>,
-}
-
-/// Stream `[DONE]` terminator policy for an SSE response. Values are `"required"`, `"optional"`, or `"none"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum StreamDoneMarker {
-    /// Upstream is expected to emit `data: [DONE]`. Absence is logged as a diagnostic warning.
-    Required,
-    /// Either presence or absence is acceptable. Used when the
-    /// upstream is OpenAI-compatible but does not require the terminator.
-    Optional,
-    /// Upstream is expected to omit the marker and terminate on connection close.
-    None,
 }
 
 impl Resource for ProviderKey {
@@ -1188,9 +1164,7 @@ mod tests {
         let p: ProviderKey =
             serde_json::from_str(r#"{"display_name":"x","api_key":"k","response":{}}"#).unwrap();
         let resp = p.response.expect("response was Some");
-        assert!(resp.stream_done_marker.is_none());
         assert!(!resp.content_list_to_string);
-        assert!(resp.error_envelope.is_none());
         assert!(resp.reasoning_field.is_none());
     }
 
@@ -1202,18 +1176,14 @@ mod tests {
                 "display_name": "deepseek-prod",
                 "api_key": "sk-x",
                 "response": {
-                    "stream_done_marker":     "required",
                     "content_list_to_string": false,
-                    "error_envelope":         "openai",
                     "reasoning_field":        "delta.reasoning_content"
                 }
             }"#,
         )
         .unwrap();
         let resp = p.response.expect("response was Some");
-        assert_eq!(resp.stream_done_marker, Some(StreamDoneMarker::Required));
         assert!(!resp.content_list_to_string);
-        assert_eq!(resp.error_envelope.as_deref(), Some("openai"));
         assert_eq!(
             resp.reasoning_field.as_deref(),
             Some("delta.reasoning_content")
@@ -1229,39 +1199,12 @@ mod tests {
             r#"{
                 "display_name": "x",
                 "api_key": "k",
-                "response": { "reasoning_fields": "delta.foo", "error_envelope": "openai" }
+                "response": { "reasoning_fields": "delta.foo", "reasoning_field": "delta.bar" }
             }"#,
         )
         .unwrap();
         let resp = p.response.expect("response was Some");
-        assert_eq!(resp.error_envelope.as_deref(), Some("openai"));
-    }
-
-    #[test]
-    fn stream_done_marker_deserialises_all_three_variants() {
-        // The on-disk wire form is the lowercased variant — verify
-        // every literal the cp-api spec promises.
-        for (raw, expected) in [
-            ("required", StreamDoneMarker::Required),
-            ("optional", StreamDoneMarker::Optional),
-            ("none", StreamDoneMarker::None),
-        ] {
-            let resp: ResponseOverrides =
-                serde_json::from_str(&format!(r#"{{"stream_done_marker":"{raw}"}}"#)).unwrap();
-            assert_eq!(resp.stream_done_marker, Some(expected));
-        }
-    }
-
-    #[test]
-    fn stream_done_marker_rejects_unknown_variant() {
-        // Closed enum — uppercase or unknown variants must fail loudly.
-        let r: Result<ResponseOverrides, _> =
-            serde_json::from_str(r#"{"stream_done_marker":"Required"}"#);
-        assert!(r.is_err());
-
-        let r: Result<ResponseOverrides, _> =
-            serde_json::from_str(r#"{"stream_done_marker":"maybe"}"#);
-        assert!(r.is_err());
+        assert_eq!(resp.reasoning_field.as_deref(), Some("delta.bar"));
     }
 
     #[test]

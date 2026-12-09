@@ -271,7 +271,7 @@ async fn fetch_media_urls_in(
     // system turn that follows the conversation as a user turn.
     for (message, m) in req.messages.iter().enumerate() {
         let scanned = matches!(m.role, Role::User | Role::System | Role::Developer)
-            || (tool_results && m.role == Role::Tool);
+            || (tool_results && matches!(m.role, Role::Tool | Role::Function));
         if !scanned {
             continue;
         }

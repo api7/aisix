@@ -488,10 +488,12 @@ pub(super) fn function_call_parts(
 /// message does not carry: it is recovered from the latest earlier
 /// assistant call with the same base id, else from the message's own
 /// `name`. A JSON-object result is passed as the response itself;
-/// anything else is wrapped as `{"content": <text>}`.
+/// anything else is wrapped as `{"content": <text>}`. The result's media
+/// go in `functionResponse.parts`.
 pub(super) fn function_response_part(
     message: &ChatMessage,
     prior_tool_calls: &[&Value],
+    media: Vec<Value>,
 ) -> Result<Value, BridgeError> {
     let call_id = message.tool_call_id.as_deref();
     let base_id = call_id.map(strip_thought_signature);
@@ -534,6 +536,9 @@ pub(super) fn function_response_part(
     }
     function_response.insert("name".into(), name.into());
     function_response.insert("response".into(), response);
+    if !media.is_empty() {
+        function_response.insert("parts".into(), Value::Array(media));
+    }
     Ok(json!({ "functionResponse": function_response }))
 }
 
@@ -1158,8 +1163,12 @@ mod tests {
     fn tool_results_recover_the_function_name_and_carry_the_id() {
         let calls = [call("call_a__thought__SIG", "get_weather", "{}")];
         let prior: Vec<&Value> = calls.iter().collect();
-        let part =
-            function_response_part(&tool_message("call_a__thought__SIG", "sunny"), &prior).unwrap();
+        let part = function_response_part(
+            &tool_message("call_a__thought__SIG", "sunny"),
+            &prior,
+            vec![],
+        )
+        .unwrap();
         assert_eq!(
             part,
             json!({"functionResponse": {"id": "call_a", "name": "get_weather",
@@ -1168,10 +1177,11 @@ mod tests {
         let part = function_response_part(
             &tool_message("call_a__thought__SIG", r#" {"temp": 21}"#),
             &prior,
+            vec![],
         )
         .unwrap();
         assert_eq!(part["functionResponse"]["response"], json!({"temp": 21}));
-        let part = function_response_part(&tool_message("x", "[1,2]"), &[]);
+        let part = function_response_part(&tool_message("x", "[1,2]"), &[], vec![]);
         assert!(matches!(part, Err(BridgeError::InvalidRequest(_))));
     }
 
@@ -1213,7 +1223,8 @@ mod tests {
         let second = call("call_b", "get_time", "{}");
         let prior = [&first, &second];
         // The suffix was stripped on the way through another hop.
-        let part = function_response_part(&tool_message("call_a", "sunny"), &prior).unwrap();
+        let part =
+            function_response_part(&tool_message("call_a", "sunny"), &prior, vec![]).unwrap();
         assert_eq!(part["functionResponse"]["name"], "get_weather");
     }
 

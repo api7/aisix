@@ -57,6 +57,7 @@ impl Transcript {
         let mut slots = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(frozen) {
             if Some(i) == latest_user
+                || is_tool_media(row)
                 || is_assistant(row)
                 || matches!(row["role"].as_str(), Some("system" | "developer"))
                 || result_id(row).is_some_and(|id| pinned.contains(id))
@@ -359,8 +360,17 @@ fn has_breakpoint(value: &Value) -> bool {
     }
 }
 
-fn is_user(row: &Value) -> bool {
+/// The user message a Chat Completions conversion inserts to carry a run
+/// of tool results' media: part of that tool exchange, not a user turn.
+fn is_tool_media(row: &Value) -> bool {
     row["role"] == "user"
+        && row.pointer("/content/0/text").and_then(Value::as_str)
+            == Some(crate::tool_calls::TOOL_RESULT_MEDIA_BOUNDARY)
+}
+
+fn is_user(row: &Value) -> bool {
+    !is_tool_media(row)
+        && row["role"] == "user"
         && (row["content"].as_str().is_some()
             || row["content"].as_array().is_some_and(|parts| {
                 parts
@@ -646,6 +656,33 @@ mod tests {
                 assert!(!sent.contains(stubbed), "{sent}");
             }
         }
+    }
+
+    /// The user message carrying converted tool media neither takes the
+    /// current prompt's protection nor offers its boundary for compression.
+    #[test]
+    fn chat_tool_media_message_is_not_the_latest_user_turn() {
+        let boundary = crate::tool_calls::TOOL_RESULT_MEDIA_BOUNDARY;
+        let body = json!({"messages": [
+            {"role": "user", "content": "older question"},
+            {"role": "assistant", "content": "older answer"},
+            {"role": "user", "content": "current prompt"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "screenshot:"},
+            {"role": "user", "content": [
+                {"type": "text", "text": boundary},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}}
+            ]}
+        ]});
+        let sent = Transcript::new(Wire::Chat, body)
+            .unwrap()
+            .payload("model", Wire::Chat, false)
+            .to_string();
+        assert!(sent.contains("older question"), "{sent}");
+        assert!(!sent.contains("current prompt"), "{sent}");
+        assert!(!sent.contains(boundary), "{sent}");
     }
 
     #[test]

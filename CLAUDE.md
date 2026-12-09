@@ -146,6 +146,8 @@ A mock upstream that returns an unusual or malformed response proves a branch wo
 
 Per-model or per-family knowledge may decide **where** a value is written (slot, route, field name); it may never decide **whether** a value is dropped, refused or changed. Per-platform contract knowledge — which fields and betas a platform takes — is allowed.
 
+**Content placement on conversion keeps no per-model table either.** When the gateway converts protocols, content (text, an image, a tool result's media) goes in the slot the target protocol defines for it — a tool result's media in Gemini's `functionResponse.parts`, Anthropic's `tool_result` content, Converse's `toolResult` content. Where the target defines no slot, use one shape for every model on that protocol (a Chat Completions `tool` message is text only, so a converted tool result's media follow its run of tool messages in one user message — `aisix_provider_openai::wire`). Never branch on a model name or keep a capability list to choose the shape: whether a model understands the content is the upstream's answer. Without conversion, forward the content as the client sent it.
+
 Deliberate exceptions, each for its own reason:
 
 - The Claude Code billing-header line is stripped from `system`: it is client billing metadata no model reads, and left in it costs the upstream's prompt cache.

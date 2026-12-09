@@ -44,7 +44,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
+use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding};
 
 use crate::token_mint::{ServiceAccountKey, TokenMinter};
 use crate::wire;
@@ -1010,8 +1010,13 @@ impl VertexBridge {
             },
         )?;
 
-        let fetched =
-            fetch_media_urls(&req, ctx, Encoding::Base64, gemini_chat::needs_media_fetch).await?;
+        let fetched = fetch_media_urls_including_tool_results(
+            &req,
+            ctx,
+            Encoding::Base64,
+            gemini_chat::needs_media_fetch,
+        )
+        .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
@@ -1114,7 +1119,7 @@ impl VertexBridge {
             StructuredOutput::Tool(_)
         );
         let urls = MediaUrls::Refused("Claude on Vertex AI");
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;
@@ -1235,7 +1240,7 @@ impl VertexBridge {
         // in the body (only `model` is stripped into the URL). Add the
         // Vertex `anthropic_version`.
         let urls = MediaUrls::Refused("Claude on Vertex AI");
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;
@@ -1827,8 +1832,13 @@ impl VertexBridge {
             },
         )?;
 
-        let fetched =
-            fetch_media_urls(&req, ctx, Encoding::Base64, gemini_chat::needs_media_fetch).await?;
+        let fetched = fetch_media_urls_including_tool_results(
+            &req,
+            ctx,
+            Encoding::Base64,
+            gemini_chat::needs_media_fetch,
+        )
+        .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;

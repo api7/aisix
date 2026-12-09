@@ -54,9 +54,7 @@ use base64::Engine as _;
 use reqwest::Client as HttpClient;
 
 use aisix_gateway::content_part::{display_uri, translate_user_parts_with, Media, MediaSource};
-use aisix_gateway::media_fetch::{
-    fetch_media_urls, fetch_media_urls_including_tool_results, Encoding, FetchedMedia,
-};
+use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding, FetchedMedia};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -1626,8 +1624,6 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
-        let client = self.build_client_from_ctx(ctx).await?;
-
         // The Anthropic request builder reads the Claude family version
         // off the model name to pick a structured-output shape, and
         // `anthropic.claude-…` is not a name it can read. Hand it the
@@ -1650,12 +1646,13 @@ impl BedrockBridge {
         // Every intermediate stays inside this block, so only the wire
         // bytes are alive while the upstream is awaited.
         let urls = MediaUrls::Refused("Claude on Amazon Bedrock");
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let client = self.build_client_from_ctx(ctx).await?;
         let body_bytes = {
             let (system, messages) = split_system_with(&req, Some(anthropic_model), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
@@ -1832,11 +1829,11 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
-        let client = self.build_client_from_ctx(ctx).await?;
         let fetched =
             fetch_media_urls_including_tool_results(&req, ctx, Encoding::Bytes, |_| true).await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // A caller's `response_format` becomes one of two request shapes
@@ -1936,11 +1933,11 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let client = self.build_client_from_ctx(ctx).await?;
         let fetched =
             fetch_media_urls_including_tool_results(&req, ctx, Encoding::Bytes, |_| true).await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // Only the native structured-output shape reaches this path —
