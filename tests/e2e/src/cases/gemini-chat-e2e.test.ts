@@ -113,7 +113,7 @@ describe("Gemini generation through a Chat Completions provider", () => {
     expect(frames.at(-1)).toMatchObject({ candidates: [{ finishReason: "STOP" }], usageMetadata: {
       promptTokenCount: 11, candidatesTokenCount: 5, thoughtsTokenCount: 2, totalTokenCount: 18 } });
     expect(received.at(-1)).toMatchObject({ url: "/v1/chat/completions", auth: `Bearer ${providerKey}`, body: {
-      model: remoteModel, max_tokens: 4096, reasoning_effort: "high",
+      model: remoteModel, max_completion_tokens: 4096, reasoning_effort: "high",
       messages: [{ role: "system", content: "Use tools." }, { role: "user", content: "Read the file." }],
       tools: [{ type: "function", function: { name: "read_file", parameters: {
         type: "object", minProperties: 1, maxProperties: 2, properties: {
