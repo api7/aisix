@@ -1510,6 +1510,11 @@ describe("failure rows carry request and response bodies", () => {
     if (model !== "row-responses-rollover") {
       expect(response).toBe(RESPONSES_DELTA + RESPONSES_FAILED);
     } else {
+      // A stream that answered 200 keeps only its latest 64 KiB of frames
+      // for the failure row, below this exporter's own content cap.
+      expect(FULL_MAX_BYTES).toBeGreaterThan(64 * 1024);
+      expect(Buffer.byteLength(response)).toBeLessThanOrEqual(64 * 1024);
+      expect(Buffer.byteLength(response)).toBeGreaterThan(64 * 1024 - 2 * Buffer.byteLength(RESPONSES_DELTA));
       const capped = await waitForSlsLog(sls!, CAPPED, (l) => l.get("request_id") === row.get("request_id"), "the capped SSE rollover");
       const deltaCount = Math.floor((CAPPED_MAX_BYTES - Buffer.byteLength(RESPONSES_FAILED)) / Buffer.byteLength(RESPONSES_DELTA));
       expect(capped.get("response")).toBe(RESPONSES_DELTA.repeat(deltaCount) + RESPONSES_FAILED);
