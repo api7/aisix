@@ -13,8 +13,10 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::content_part::{parse_part, ContentPart, MediaSource};
-use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
+use aisix_gateway::content_part::{parse_part, ContentPart, Media, MediaSource};
+use aisix_gateway::media_fetch::{
+    fetch_media_urls, fetch_media_urls_including_tool_results, Encoding,
+};
 use aisix_gateway::{
     BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse, Role,
     SseDecoder, SseEvent,
@@ -155,7 +157,8 @@ fn shape_body(body: &mut Value) {
 }
 
 /// A user turn's remote image URLs, inlined as `data:` URLs from what the
-/// gateway downloaded for them.
+/// gateway downloaded for them — and a tool result's, on a translated
+/// request, whose media reach this endpoint in a user turn.
 ///
 /// The second value is the request's deadline less the time the downloads
 /// took, which is what the upstream call has left.
@@ -163,17 +166,23 @@ async fn inline_remote_images<'a>(
     req: Cow<'a, ChatFormat>,
     ctx: &BridgeContext,
 ) -> Result<(Cow<'a, ChatFormat>, Option<Duration>), BridgeError> {
-    let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
-        m.kind == aisix_gateway::content_part::MediaKind::Image
-    })
-    .await?;
+    let is_image = |m: &Media<'_>| m.kind == aisix_gateway::content_part::MediaKind::Image;
+    let tool_results = req.translated_from_other_api;
+    let fetched = if tool_results {
+        fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, is_image).await?
+    } else {
+        fetch_media_urls(&req, ctx, Encoding::Base64, is_image).await?
+    };
     let deadline = fetched.charge(ctx).deadline;
     let mut req = req;
     let rewrites: Vec<(usize, usize, String)> = req
         .messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| matches!(m.role, Role::User | Role::System | Role::Developer))
+        .filter(|(_, m)| {
+            matches!(m.role, Role::User | Role::System | Role::Developer)
+                || (tool_results && matches!(m.role, Role::Tool | Role::Function))
+        })
         .flat_map(|(mi, m)| {
             m.content_blocks
                 .iter()

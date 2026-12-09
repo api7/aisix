@@ -22,8 +22,7 @@ use std::borrow::Cow;
 
 use aisix_core::MappedEffort;
 use aisix_gateway::content_part::{
-    check_tool_result_parts, display_uri, parse_part, part_error, ContentPart, Media, MediaKind,
-    MediaSource,
+    display_uri, parse_part, part_error, ContentPart, Media, MediaKind, MediaSource,
 };
 use aisix_gateway::structured_output::{
     apply_schema_limits, json_schema_from_response_format, seal_object_schemas,
@@ -154,7 +153,7 @@ impl<'a> AnthropicMessage<'a> {
     /// caller's tool-result reply 400s at the Anthropic upstream.
     pub(crate) fn tool_result(
         tool_use_id: &str,
-        content: &str,
+        content: serde_json::Value,
         cache_control: Option<&serde_json::Value>,
     ) -> Self {
         let mut block = serde_json::json!({
@@ -530,10 +529,9 @@ pub fn split_system_with<'a>(
                     .tool_call_id
                     .as_deref()
                     .ok_or(TranslateError::MissingToolCallId)?;
-                check_tool_result_parts(m, index).map_err(TranslateError::InvalidContent)?;
                 messages.push(AnthropicMessage::tool_result(
                     tool_use_id,
-                    &m.content_str(),
+                    tool_result_content(m, index, urls, fetched)?,
                     tool_message_cache_control(m),
                 ));
             }
@@ -651,6 +649,29 @@ pub fn tool_message_cache_control(m: &ChatMessage) -> Option<&serde_json::Value>
             .iter()
             .find_map(|part| part.get("cache_control"))
     })
+}
+
+/// A `tool_result` block's `content`: the result's text, or — when it
+/// carries media — its parts translated the way a user turn's are, so an
+/// image or PDF reaches Claude inside the result. The result's marker is
+/// set on the `tool_result` block itself, not repeated on its parts.
+fn tool_result_content(
+    m: &ChatMessage,
+    index: usize,
+    urls: MediaUrls,
+    fetched: &FetchedMedia,
+) -> Result<serde_json::Value, TranslateError> {
+    let blocks = match m.content_blocks.as_deref() {
+        Some(blocks) if blocks.iter().any(|b| b["type"] != "text") => blocks,
+        _ => return Ok(serde_json::Value::String(m.content_str().into_owned())),
+    };
+    let mut parts = anthropic_user_blocks(blocks, index, urls, fetched)?;
+    for part in &mut parts {
+        if let Some(obj) = part.as_object_mut() {
+            obj.remove("cache_control");
+        }
+    }
+    Ok(serde_json::Value::Array(parts))
 }
 
 /// A user-role turn: the caller's typed content blocks translated by
@@ -3329,9 +3350,10 @@ fn tool_call_from_tool_use(
 }
 
 /// Translate one Anthropic `tool_result` block into the OpenAI
-/// `role:"tool"` message. Content forms (LiteLLM parity): absent → "",
-/// string → string, single-text array → collapsed string, multi-block
-/// array → combined text+image content parts on ONE tool message.
+/// `role:"tool"` message. Content forms: absent → "", string → string,
+/// text-only array → its concatenated text; an array carrying images or
+/// documents keeps them as content parts — mapped the way a user turn's
+/// are — beside its text parts, for each provider bridge to place.
 fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarkers) -> ChatMessage {
     use serde_json::Value;
     let tool_use_id = block
@@ -3344,11 +3366,25 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
         Some(Value::String(s)) => (Some(s.clone()), None),
         Some(Value::Array(items)) => {
             let mut text = String::new();
+            let mut parts: Vec<Value> = Vec::new();
+            let mut has_media = false;
             for item in items {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                        }
+                    }
+                    Some("image") | Some("document") => {
+                        if let Some(p) = openai_media_part_from_anthropic(item) {
+                            parts.push(p);
+                            has_media = true;
+                        } else {
+                            tracing::debug!(
+                                "dropping image/document block with unsupported source on \
+                                 cross-provider dispatch",
+                            );
                         }
                     }
                     other => {
@@ -3359,14 +3395,7 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
                     }
                 }
             }
-            // Text only, always. OpenAI rejects a `tool` message carrying
-            // an image part outright ("Image URLs are only allowed for
-            // messages with role 'user'"), and no bridge reads blocks off
-            // a tool message — an Anthropic target filters a tool result
-            // back down to its text blocks — so forwarding the image
-            // turned a tool result that used to answer into a 400 without
-            // any upstream gaining the image.
-            (Some(text), None)
+            (Some(text), has_media.then_some(parts))
         }
         _ => (Some(String::new()), None),
     };
@@ -5124,17 +5153,47 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_with_a_non_text_part_is_refused() {
+    fn tool_result_media_rides_inside_the_tool_result() {
         let mut tool = block_message(
             Role::Tool,
-            serde_json::json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,xyz"}}]),
+            serde_json::json!([
+                {"type": "text", "text": "shot:", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,xyz"}},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE"}},
+            ]),
+        );
+        tool.tool_call_id = Some("call_1".into());
+        let req = ChatFormat::new("claude", vec![ChatMessage::user("hi"), tool]);
+        let (_system, msgs) = split_system(&req).unwrap();
+        assert_eq!(
+            msgs[0].content[1],
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "shot:"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "xyz"}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}},
+                ],
+                "cache_control": {"type": "ephemeral"},
+            })
+        );
+    }
+
+    /// Media Claude cannot take is refused in a tool result exactly as it
+    /// is in a user turn.
+    #[test]
+    fn tool_result_audio_is_refused_as_in_a_user_turn() {
+        let mut tool = block_message(
+            Role::Tool,
+            serde_json::json!([{"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}}]),
         );
         tool.tool_call_id = Some("call_1".into());
         let req = ChatFormat::new("claude", vec![ChatMessage::user("hi"), tool]);
         let err = split_system(&req).unwrap_err().to_string();
-        assert!(
-            err.contains("messages[1].content[0]") && err.contains("tool result"),
-            "{err}"
+        assert_eq!(
+            err,
+            "messages[1].content[0]: Claude models do not accept audio input"
         );
     }
 
@@ -8849,7 +8908,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_tool_result_with_image_keeps_its_text_and_drops_the_image() {
+    fn inbound_tool_result_with_media_keeps_it_beside_its_text() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{"role": "user", "content": [
@@ -8858,19 +8917,27 @@ mod tests {
                     {"type": "image", "source": {
                         "type": "base64", "media_type": "image/png", "data": "aWc="
                     }},
+                    {"type": "document", "source": {
+                        "type": "url", "url": "https://example.com/a.pdf"
+                    }},
                 ]},
             ]}],
         });
         let chat = parse_inbound_request(&body).unwrap();
         let tool_msg = &chat.messages[0];
         assert_eq!(tool_msg.role, Role::Tool);
-        // OpenAI answers 400 "Image URLs are only allowed for messages
-        // with role 'user'" to a `tool` message carrying an image part,
-        // and an Anthropic target filters a tool result back down to its
-        // text blocks — so the image goes nowhere either way and must
-        // not cost the request.
         assert_eq!(tool_msg.content_str(), "screenshot:");
-        assert!(tool_msg.content_blocks.is_none());
+        assert_eq!(
+            tool_msg.content_blocks.as_deref(),
+            Some(
+                [
+                    serde_json::json!({"type": "text", "text": "screenshot:"}),
+                    serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aWc="}}),
+                    serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.pdf"}}),
+                ]
+                .as_slice()
+            )
+        );
     }
 
     #[test]

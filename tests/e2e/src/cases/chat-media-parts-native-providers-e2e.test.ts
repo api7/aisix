@@ -412,19 +412,6 @@ describe("chat media content parts → native provider media shapes", () => {
     // Bare base64 where a URL belongs is quoted back cut short, not whole.
     const echoed = await refused("media-gemini", user(image("A".repeat(100_000))));
     expect(echoed.length).toBeLessThan(400);
-    expect(
-      await refused("media-gemini", [
-        { role: "user", content: "look" },
-        {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            { id: "call_1", type: "function", function: { name: "snap", arguments: "{}" } },
-          ],
-        },
-        { role: "tool", tool_call_id: "call_1", content: [image(`data:image/png;base64,${PNG_B64}`)] },
-      ]),
-    ).toMatch(/^messages\[2\]\.content\[0\]: a tool result can carry only text/);
   });
 
   test("anthropic: images and PDFs become base64 or url sources", async (ctx) => {

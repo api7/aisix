@@ -54,9 +54,7 @@ use base64::Engine as _;
 use reqwest::Client as HttpClient;
 
 use aisix_gateway::content_part::{display_uri, translate_user_parts_with, Media, MediaSource};
-use aisix_gateway::media_fetch::{
-    fetch_media_urls, fetch_media_urls_including_tool_results, Encoding, FetchedMedia,
-};
+use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding, FetchedMedia};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -1650,7 +1648,7 @@ impl BedrockBridge {
         // Every intermediate stays inside this block, so only the wire
         // bytes are alive while the upstream is awaited.
         let urls = MediaUrls::Refused("Claude on Amazon Bedrock");
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;

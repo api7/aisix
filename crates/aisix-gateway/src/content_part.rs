@@ -14,8 +14,6 @@
 
 use serde_json::Value;
 
-use crate::chat::ChatMessage;
-
 /// One content part, as far as a translation needs to know.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ContentPart<'a> {
@@ -348,32 +346,6 @@ pub fn display_uri(uri: &str) -> String {
 /// the caller can send instead.
 pub fn part_error(message_index: usize, part_index: usize, reason: &str) -> String {
     format!("messages[{message_index}].content[{part_index}]: {reason}")
-}
-
-/// A tool result reaches every native upstream as text, so a non-text
-/// part in one is refused rather than dropped (an OpenAI-shape upstream
-/// refuses it too).
-pub fn check_tool_result_parts(message: &ChatMessage, message_index: usize) -> Result<(), String> {
-    for (part_index, block) in message.content_blocks.iter().flatten().enumerate() {
-        if let ContentPart::Text(_) =
-            parse_part(block).map_err(|r| part_error(message_index, part_index, &r))?
-        {
-            continue;
-        }
-        let ty = block
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("(missing type)");
-        return Err(part_error(
-            message_index,
-            part_index,
-            &format!(
-                "a tool result can carry only text parts, not {ty:?}; \
-                 send the media in a user message instead"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

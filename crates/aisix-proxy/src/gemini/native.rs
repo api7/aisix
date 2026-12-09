@@ -10,7 +10,7 @@ use aisix_gateway::{
         chat as gemini_chat, finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata,
     },
     headroom::{self, Wire},
-    media_fetch::{fetch_media_urls, Encoding},
+    media_fetch::{fetch_media_urls_including_tool_results, Encoding},
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
     url_cache::EndpointUrl,
     Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
@@ -282,8 +282,13 @@ async fn send_chat(
         ));
     }
     let (req, legacy) = legacy_functions_as_tools(req)?;
-    let fetched =
-        fetch_media_urls(&req, ctx, Encoding::Base64, gemini_chat::needs_media_fetch).await?;
+    let fetched = fetch_media_urls_including_tool_results(
+        &req,
+        ctx,
+        Encoding::Base64,
+        gemini_chat::needs_media_fetch,
+    )
+    .await?;
     let charged = fetched.charge(ctx);
     let body = gemini_chat::build_request(&req, upstream_model, &fetched)?;
     drop(fetched);
