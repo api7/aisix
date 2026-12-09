@@ -700,9 +700,21 @@ describe("chat media URLs with upstream.media_fetch.enabled: false", () => {
       model_name: "amazon.nova-pro-v1:0",
       provider_key_id: pk.id,
     });
+    const chatPk = await seed.createProviderKey({
+      display_name: "media-off-openai-pk",
+      provider: "openai",
+      api_key: "sk-media-off",
+      api_base: "http://127.0.0.1:9",
+    });
+    await seed.createModel({
+      display_name: "media-off-chat",
+      provider: "openai",
+      model_name: "gpt-4.1",
+      provider_key_id: chatPk.id,
+    });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["media-off-nova"],
+      allowed_models: ["media-off-nova", "media-off-chat"],
     });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -737,6 +749,33 @@ describe("chat media URLs with upstream.media_fetch.enabled: false", () => {
     expect(res.status, body).toBe(400);
     expect(JSON.parse(body).error.message).toContain("Amazon Bedrock does not read media from a URL");
     expect(media.hits.get("/cat.png") ?? 0).toBe(0);
+  });
+
+  test("a URL document converted for a Chat Completions upstream is refused, from a user turn and from a tool", async (ctx) => {
+    if (!etcdReachable || !app || !media) return ctx.skip();
+    const doc = { type: "document", source: { type: "url", url: `http://localhost:${media.port}/r.pdf` } };
+    const inUserTurn = [{ role: "user", content: [text("Summarise this."), doc] }];
+    const inToolResult = [
+      { role: "user", content: "Read the report." },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "fetch", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: [doc] }] },
+    ];
+    for (const messages of [inUserTurn, inToolResult]) {
+      const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": CALLER, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "media-off-chat",
+          max_tokens: 16,
+          tools: [{ name: "fetch", input_schema: { type: "object", properties: {} } }],
+          messages,
+        }),
+      });
+      const body = await res.text();
+      expect(res.status, body).toBe(400);
+      expect(JSON.parse(body).error.message).toContain("a Chat Completions file part cannot reference a URL");
+    }
+    expect(media.hits.get("/r.pdf") ?? 0).toBe(0);
   });
 });
 

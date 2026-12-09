@@ -5,12 +5,15 @@
 //! Anthropic `document` with a URL source arrives as a `file` part whose
 //! `file_id` is the URL), so the gateway downloads it under the media fetch
 //! rules and budget and sends the bytes, in a user turn and in a tool
-//! result alike. A request that was not translated is the caller's own
-//! Chat body and keeps its parts as sent.
+//! result alike; one it does not download is refused with a 400. A request
+//! that was not translated is the caller's own Chat body and keeps its parts
+//! as sent.
 
 use std::borrow::Cow;
 
-use aisix_gateway::content_part::{parse_part, ContentPart, Media, MediaKind, MediaSource};
+use aisix_gateway::content_part::{
+    display_uri, parse_part, ContentPart, Media, MediaKind, MediaSource,
+};
 use aisix_gateway::media_fetch::{
     fetch_media_urls, fetch_media_urls_including_tool_results, Encoding,
 };
@@ -48,7 +51,7 @@ pub async fn inline_remote_media<'a, 'c>(
     } else {
         fetched.charge(ctx)
     };
-    let rewrites: Vec<(usize, usize, String)> = req
+    let rewrites: Vec<(usize, usize, MediaKind, String)> = req
         .messages
         .iter()
         .enumerate()
@@ -64,15 +67,24 @@ pub async fn inline_remote_media<'a, 'c>(
                 .filter_map(move |(pi, block)| match parse_part(block) {
                     Ok(ContentPart::Media(Media {
                         source: MediaSource::Uri { uri, .. },
-                        ..
-                    })) => Some((mi, pi, uri.to_string())),
+                        kind,
+                    })) => Some((mi, pi, kind, uri.to_string())),
                     _ => None,
                 })
         })
         .collect();
     let mut req = req;
-    for (mi, pi, uri) in rewrites {
+    for (mi, pi, kind, uri) in rewrites {
         let Some(download) = fetched.take(&uri) else {
+            if translated && kind == MediaKind::File {
+                return Err(BridgeError::InvalidRequest(format!(
+                    "messages[{mi}].content[{pi}]: a Chat Completions file part cannot \
+                     reference a URL, and the gateway did not download {} \
+                     (upstream.media_fetch is off, or the URL is not http(s)); send the \
+                     document inline as base64",
+                    display_uri(&uri)
+                )));
+            }
             continue;
         };
         let Some(block) = req.to_mut().messages[mi]
