@@ -177,11 +177,13 @@ describe("tool-result media across protocol conversion", () => {
     etcdReachable = await etcd.ping();
     if (!etcdReachable) return;
     upstream = await startUpstream();
-    // Serves the image a tool returned by URL, on loopback: allow-listed
-    // for the gateway's download.
-    media = createServer((_req, res) => {
-      res.setHeader("content-type", "image/png");
-      res.end(Buffer.from(PNG_B64, "base64"));
+    // Serves the image or PDF a request names by URL, on loopback:
+    // allow-listed for the gateway's download. `/report` is a PDF whose
+    // URL names no extension.
+    media = createServer((req, res) => {
+      const pdf = req.url === "/r.pdf" || req.url === "/report";
+      res.setHeader("content-type", pdf ? "application/pdf" : "image/png");
+      res.end(Buffer.from(pdf ? PDF_B64 : PNG_B64, "base64"));
     });
     await new Promise<void>((resolve) => media!.listen(0, "127.0.0.1", resolve));
     mediaPort = (media.address() as { port: number }).port;
@@ -258,6 +260,14 @@ describe("tool-result media across protocol conversion", () => {
       model_name: "anthropic.claude-3-5-haiku-20241022-v1:0",
       provider_key_id: bedrockPk.id,
     });
+    // Served by bedrock-runtime's OpenAI-compatible Chat Completions; Grok
+    // there with tools too.
+    for (const [display_name, model_name] of [
+      ["tm-bedrock-gpt", "global.openai.gpt-6.1-sol"],
+      ["tm-bedrock-grok", "us.xai.grok-4.6"],
+    ]) {
+      await seed.createModel({ display_name, provider: "bedrock", model_name, provider_key_id: bedrockPk.id });
+    }
     const chatPk = await seed.createProviderKey({
       display_name: "tool-media-chat-pk",
       provider: "openai",
@@ -284,6 +294,8 @@ describe("tool-result media across protocol conversion", () => {
         "tm-bedrock-claude",
         "tm-nova",
         "tm-chat",
+        "tm-bedrock-gpt",
+        "tm-bedrock-grok",
       ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
@@ -477,6 +489,56 @@ describe("tool-result media across protocol conversion", () => {
     const result = converse.messages.at(-1).content[0].toolResult.content;
     expect(result[0]).toEqual({ text: "report:" });
     expect(result[1].document).toMatchObject({ format: "pdf", source: { bytes: PDF_B64 } });
+  });
+
+  test("chat completions upstream, /v1/messages: a URL PDF document is downloaded into a file part, from a user turn and from a tool", async (ctx) => {
+    if (!ready(ctx)) return;
+    const pdfFile = (filename: string) => ({
+      type: "file",
+      file: { file_data: `data:application/pdf;base64,${PDF_B64}`, filename },
+    });
+    for (const model of ["tm-chat", "tm-bedrock-grok"]) {
+      const body = messagesLoop(model, [
+        { type: "text", text: "report:" },
+        { type: "document", source: { type: "url", url: `http://localhost:${mediaPort}/report` } },
+      ]);
+      body.messages[0] = {
+        role: "user",
+        content: [
+          { type: "text", text: "Summarise this." },
+          { type: "document", title: "q3.pdf", source: { type: "url", url: `http://localhost:${mediaPort}/r.pdf` } },
+        ],
+      } as never;
+      const sent = await forwarded("/v1/messages", body);
+      expect(sent.messages[0], model).toEqual({
+        role: "user",
+        content: [{ type: "text", text: "Summarise this." }, pdfFile("q3.pdf")],
+      });
+      expect(sent.messages.slice(2), model).toEqual([
+        { role: "tool", tool_call_id: "call_1", content: "report:" },
+        { role: "user", content: [BOUNDARY, pdfFile("document.pdf")] },
+      ]);
+    }
+  });
+
+  test("bedrock chat completions: a PDF named by an image_url is downloaded into a file part", async (ctx) => {
+    if (!ready(ctx)) return;
+    const sent = await forwarded("/v1/chat/completions", {
+      model: "tm-bedrock-gpt",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Summarise this." },
+            { type: "image_url", image_url: { url: `http://localhost:${mediaPort}/r.pdf` } },
+          ],
+        },
+      ],
+    });
+    expect(sent.messages[0].content[1]).toEqual({
+      type: "file",
+      file: { file_data: `data:application/pdf;base64,${PDF_B64}`, filename: "r.pdf" },
+    });
   });
 
   test("chat completions upstream, /v1/messages: a PDF document arrives as a file part, from a user turn and from a tool", async (ctx) => {

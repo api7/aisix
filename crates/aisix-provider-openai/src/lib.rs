@@ -15,6 +15,7 @@ mod bridge;
 pub mod cohere;
 pub mod overrides;
 pub mod reasoning;
+pub mod remote_media;
 pub mod wire;
 
 pub use bridge::{

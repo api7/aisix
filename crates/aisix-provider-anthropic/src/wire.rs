@@ -3065,36 +3065,47 @@ fn concat_text_blocks(blocks: &[serde_json::Value]) -> String {
 }
 
 /// Translate one Anthropic `image` or `document` block into an OpenAI
-/// content part. A base64 document becomes a `file` part, the only Chat
-/// part that carries a PDF; a base64 image becomes a `data:` URL in an
-/// `image_url` part. A URL source of either passes through as `image_url`,
-/// since a `file` part cannot reference a URL.
+/// content part. A document becomes a `file` part, the only Chat part that
+/// carries a PDF: its bytes in `file_data`, or its URL in `file_id` for the
+/// bridge to resolve. An image becomes an `image_url` part.
 fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::Value;
     let source = block.get("source")?;
+    let document = block.get("type").and_then(Value::as_str) == Some("document");
+    let filename = || {
+        block
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("document.pdf")
+    };
     let url = match source.get("type").and_then(Value::as_str) {
         Some("base64") => {
             let data = source.get("data").and_then(Value::as_str)?;
             let media_type = source.get("media_type").and_then(Value::as_str);
-            if block.get("type").and_then(Value::as_str) == Some("document") {
-                let filename = block
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or("document.pdf");
+            if document {
                 let media_type = media_type.unwrap_or("application/pdf");
                 return Some(serde_json::json!({
                     "type": "file",
                     "file": {
                         "file_data": format!("data:{media_type};base64,{data}"),
-                        "filename": filename,
+                        "filename": filename(),
                     },
                 }));
             }
             let media_type = media_type.unwrap_or("application/octet-stream");
             format!("data:{media_type};base64,{data}")
         }
-        Some("url") => source.get("url").and_then(Value::as_str)?.to_string(),
+        Some("url") => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            if document {
+                return Some(serde_json::json!({
+                    "type": "file",
+                    "file": {"file_id": url, "filename": filename()},
+                }));
+            }
+            url.to_string()
+        }
         _ => return None,
     };
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
@@ -8384,7 +8395,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_image_url_becomes_image_part_and_base64_document_a_file_part() {
+    fn inbound_image_url_becomes_image_part_and_a_document_a_file_part() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{
@@ -8413,7 +8424,9 @@ mod tests {
         assert_eq!(blocks[2]["file"]["filename"], "q3.pdf");
         assert_eq!(
             blocks[3],
-            serde_json::json!({"type": "image_url", "image_url": {"url": "https://x.example/r.pdf"}})
+            serde_json::json!({"type": "file", "file": {
+                "file_id": "https://x.example/r.pdf", "filename": "document.pdf"
+            }})
         );
     }
 
@@ -8711,7 +8724,9 @@ mod tests {
                 [
                     serde_json::json!({"type": "text", "text": "screenshot:"}),
                     serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aWc="}}),
-                    serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.pdf"}}),
+                    serde_json::json!({"type": "file", "file": {
+                        "file_id": "https://example.com/a.pdf", "filename": "document.pdf"
+                    }}),
                 ]
                 .as_slice()
             )

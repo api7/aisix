@@ -1354,6 +1354,9 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         // Only project + region are URL-path tokens; the model id rides
         // in the body and may legitimately contain `/` (e.g.
@@ -1421,6 +1424,9 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -1557,6 +1563,9 @@ impl VertexBridge {
         upstream_id: &str,
         publisher: VertexPublisher,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -1642,6 +1651,9 @@ impl VertexBridge {
         upstream_id: &str,
         publisher: VertexPublisher,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;

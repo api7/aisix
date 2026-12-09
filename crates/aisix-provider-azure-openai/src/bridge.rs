@@ -744,6 +744,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;
@@ -966,6 +969,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatChunkStream, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;

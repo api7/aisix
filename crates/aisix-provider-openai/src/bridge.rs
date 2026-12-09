@@ -581,6 +581,8 @@ impl Bridge for OpenAiBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
+        let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
 
         let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
@@ -840,6 +842,8 @@ impl Bridge for OpenAiBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
+        let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
 
         let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
