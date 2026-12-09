@@ -8645,6 +8645,7 @@ mod tests {
                     {"type": "document", "title": "q3.pdf", "source": {
                         "type": "base64", "media_type": "application/pdf", "data": "cGRm"
                     }},
+                    {"type": "document", "source": {"type": "url", "url": "https://x.example/r.pdf"}},
                 ],
             }],
         });
@@ -8658,6 +8659,10 @@ mod tests {
             }})
         );
         assert_eq!(blocks[2]["file"]["filename"], "q3.pdf");
+        assert_eq!(
+            blocks[3],
+            serde_json::json!({"type": "image_url", "image_url": {"url": "https://x.example/r.pdf"}})
+        );
     }
 
     #[test]
