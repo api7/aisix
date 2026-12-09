@@ -10,17 +10,16 @@ use crate::structured_output::json_schema_from_response_format;
 use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
-    function_call_parts, function_response_part, gemini_2_5, gemini_3_or_newer, gemini_model_name,
-    gemini_tool_config, gemini_tools, restrict_allowed_function_calls,
+    function_call_parts, function_response_part, gemini_tool_config, gemini_tools,
+    restrict_allowed_function_calls,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
 pub fn build_request(
     req: &ChatFormat,
-    upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<serde_json::Value, BridgeError> {
-    let body = build_gemini_request_with(req, upstream_model, fetched)?;
+    let body = build_gemini_request_with(req, fetched)?;
     serde_json::to_value(body)
         .map_err(|e| BridgeError::Config(format!("serialize Gemini request body: {e}")))
 }
@@ -182,31 +181,19 @@ fn gemini_stop_sequences(req: &ChatFormat) -> Result<Option<serde_json::Value>, 
     }
 }
 
-/// `reasoning_effort` (and a `/v1/messages` caller's exact thinking
-/// budget) as Gemini's `thinkingConfig`.
-///
-/// Gemini 3 and later take a `thinkingLevel`; `minimal` / `low` / `medium` /
-/// `high` go there as sent, and a model that lacks the level answers for
-/// it. Gemini 2.5 takes a `thinkingBudget`: the caller's exact budget when
-/// there is one, else the tier through the table Google publishes for its
-/// OpenAI-compatible endpoint
-/// (<https://ai.google.dev/gemini-api/docs/openai#thinking>: minimal and low
-/// 1,024, medium 8,192, high 24,576), and `none` as a budget of 0 on the
-/// models that can turn thinking off — 2.5 Flash and Flash-Lite, not 2.5 Pro
-/// (<https://cloud.google.com/vertex-ai/generative-ai/docs/thinking>).
-/// A tier the model has no setting for, and every tier on an older model,
-/// is dropped.
+/// `reasoning_effort` as Gemini's `thinkingConfig.thinkingLevel`:
+/// `minimal` / `low` / `medium` / `high` / `xhigh` go there as sent, for
+/// every model, and a model without that level (or without levels at all)
+/// answers for it. `none` and any other tier have no level and are
+/// dropped.
 ///
 /// A caller that asked for its thoughts ([`ChatFormat::thoughts_requested`])
-/// on 2.5 or later also gets `includeThoughts`, on its own when no setting
-/// applies; Gemini returns no thought parts without it. An effort written by
-/// anyone else does not ask, so that request and its response stay as they
-/// would be with no reasoning support, and neither does a request whose
-/// effective setting turns thinking off (`none`).
-fn gemini_thinking_config(
-    req: &ChatFormat,
-    upstream_model: &str,
-) -> Result<Option<serde_json::Value>, BridgeError> {
+/// also gets `includeThoughts`, on its own when no level applies; Gemini
+/// returns no thought parts without it. An effort written by anyone else
+/// does not ask, so that request and its response stay as they would be
+/// with no reasoning support, and neither does a request whose effective
+/// setting turns thinking off (`none`).
+fn gemini_thinking_config(req: &ChatFormat) -> Result<Option<serde_json::Value>, BridgeError> {
     let effort = match req.extra.get("reasoning_effort") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(effort)) => Some(effort.as_str()),
@@ -217,31 +204,16 @@ fn gemini_thinking_config(
         }
     };
     let mut config = serde_json::Map::new();
-    if gemini_3_or_newer(upstream_model) {
-        let level = match effort {
-            Some("minimal") => Some("MINIMAL"),
-            Some("low") => Some("LOW"),
-            Some("medium") => Some("MEDIUM"),
-            Some("high") => Some("HIGH"),
-            _ => None,
-        };
-        if let Some(level) = level {
-            config.insert("thinkingLevel".into(), level.into());
-        }
-    } else if gemini_2_5(upstream_model) {
-        let budget = match (req.thinking_budget_tokens, effort) {
-            (Some(budget), _) => Some(budget),
-            (None, Some("minimal" | "low")) => Some(1024),
-            (None, Some("medium")) => Some(8192),
-            (None, Some("high")) => Some(24576),
-            (None, Some("none")) if !gemini_model_name(upstream_model).contains("-pro") => Some(0),
-            _ => None,
-        };
-        if let Some(budget) = budget {
-            config.insert("thinkingBudget".into(), budget.into());
-        }
-    } else {
-        return Ok(None);
+    let level = match effort {
+        Some("minimal") => Some("MINIMAL"),
+        Some("low") => Some("LOW"),
+        Some("medium") => Some("MEDIUM"),
+        Some("high") => Some("HIGH"),
+        Some("xhigh") => Some("XHIGH"),
+        _ => None,
+    };
+    if let Some(level) = level {
+        config.insert("thinkingLevel".into(), level.into());
     }
     if req.thoughts_requested && effort != Some("none") {
         config.insert("includeThoughts".into(), true.into());
@@ -382,11 +354,8 @@ fn gemini_media_part(
 }
 
 #[cfg(test)]
-fn build_gemini_request(
-    req: &ChatFormat,
-    upstream_model: &str,
-) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    build_gemini_request_with(req, upstream_model, &FetchedMedia::default())
+fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
+    build_gemini_request_with(req, &FetchedMedia::default())
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -412,8 +381,8 @@ fn build_gemini_request(
 ///   `max_tokens`, `stop`, `seed`, the penalties, `n`, `logprobs` /
 ///   `top_logprobs`, `modalities` and `reasoning_effort` → their
 ///   `generationConfig` slots (see [`GeminiGenerationConfig`], [`gemini_thinking_config`])
-/// - `response_format` → `generationConfig.responseMimeType` plus the
-///   schema field this model's generation reads — see
+/// - `response_format` → `generationConfig.responseMimeType` plus
+///   `responseJsonSchema` — see
 ///   [`gemini_json_output`]. Every other `extra` field has no slot in this
 ///   body and is dropped.
 ///
@@ -424,7 +393,6 @@ fn build_gemini_request(
 /// `fetched` holds the media URLs the gateway downloaded for Gemini.
 fn build_gemini_request_with(
     req: &ChatFormat,
-    upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
     let (prefix, conversation) = instructions::split_leading(&req.messages);
@@ -508,11 +476,7 @@ fn build_gemini_request_with(
                             .map(GeminiPart::text)
                             .into_iter()
                             .chain(replayed_images)
-                            .chain(
-                                function_call_parts(calls, upstream_model)?
-                                    .into_iter()
-                                    .map(GeminiPart::Raw),
-                            )
+                            .chain(function_call_parts(calls)?.into_iter().map(GeminiPart::Raw))
                             .collect()
                     }
                 };
@@ -592,7 +556,7 @@ fn build_gemini_request_with(
         candidate_count: extra("n"),
         response_logprobs: extra("logprobs"),
         logprobs: extra("top_logprobs"),
-        thinking_config: gemini_thinking_config(req, upstream_model)?,
+        thinking_config: gemini_thinking_config(req)?,
         response_modalities: extra("modalities").map(gemini_response_modalities),
         response_mime_type,
         response_json_schema,
@@ -653,8 +617,7 @@ mod tests {
             serde_json::json!({"type": "file", "file": {"file_id": "https://x.example/r.pdf"}}),
         ]);
         let req = ChatFormat::new("g", vec![ChatMessage::user("colour?"), call, tool]);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(
             body["contents"][2],
             serde_json::json!({"role": "user", "parts": [{"functionResponse": {
@@ -672,7 +635,7 @@ mod tests {
     #[test]
     fn build_gemini_request_translates_user_turn() {
         let req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 1);
         assert_eq!(body.contents[0].role, "user");
         assert_eq!(body.contents[0].parts[0].as_text(), "hi");
@@ -689,7 +652,7 @@ mod tests {
                 ChatMessage::assistant("hello back"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 2);
         assert_eq!(body.contents[0].role, "user");
         // Gemini uses `model`, NOT `assistant`.
@@ -713,7 +676,7 @@ mod tests {
                 ChatMessage::assistant("a"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let roles: Vec<&str> = body.contents.iter().map(|c| c.role).collect();
         assert_eq!(roles, ["user", "user", "model"]);
         assert!(body
@@ -745,7 +708,7 @@ mod tests {
                     ChatMessage::assistant("a"),
                 ],
             );
-            let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+            let body = build_gemini_request(&req).unwrap();
             let roles: Vec<&str> = body.contents.iter().map(|c| c.role).collect();
             assert_eq!(roles, ["user", "user", "model"], "{parts}");
         }
@@ -760,7 +723,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         // System NOT in contents[].
         assert_eq!(body.contents.len(), 1);
         assert_eq!(body.contents[0].role, "user");
@@ -778,7 +741,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 1);
         let sys = body.system_instruction.as_ref().unwrap();
         assert_eq!(sys.parts[0].as_text(), "follow application instructions");
@@ -794,7 +757,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let sys = body.system_instruction.as_ref().unwrap();
         assert_eq!(sys.parts[0].as_text(), "rule 1\n\nrule 2");
     }
@@ -805,23 +768,23 @@ mod tests {
         req.temperature = Some(0.7);
         req.top_p = Some(0.9);
         req.max_tokens = Some(100);
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let gc = body.generation_config.as_ref().unwrap();
         assert_eq!(gc.temperature, Some(0.7));
         assert_eq!(gc.top_p, Some(0.9));
         assert_eq!(gc.max_output_tokens, Some(100.into()));
     }
 
-    fn gemini_body(extra: serde_json::Value, model: &str) -> serde_json::Value {
+    fn gemini_body(extra: serde_json::Value) -> serde_json::Value {
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.extra = extra.as_object().unwrap().clone();
-        serde_json::to_value(build_gemini_request(&req, model).unwrap()).unwrap()
+        serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap()
     }
 
     fn gemini_refusal(extra: serde_json::Value) -> String {
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.extra = extra.as_object().unwrap().clone();
-        match build_gemini_request(&req, "gemini-2.5-flash") {
+        match build_gemini_request(&req) {
             Err(BridgeError::InvalidRequest(m)) => m,
             other => panic!("{other:?}"),
         }
@@ -829,14 +792,11 @@ mod tests {
 
     #[test]
     fn openai_sampling_fields_reach_their_generation_config_slots() {
-        let body = gemini_body(
-            serde_json::json!({
-                "max_tokens": 10, "max_completion_tokens": 20, "stop": "END", "seed": 7,
-                "presence_penalty": 0.5, "frequency_penalty": -0.25, "n": 2,
-                "logprobs": true, "top_logprobs": 3, "top_k": 9,
-            }),
-            "gemini-2.5-flash",
-        );
+        let body = gemini_body(serde_json::json!({
+            "max_tokens": 10, "max_completion_tokens": 20, "stop": "END", "seed": 7,
+            "presence_penalty": 0.5, "frequency_penalty": -0.25, "n": 2,
+            "logprobs": true, "top_logprobs": 3, "top_k": 9,
+        }));
         assert_eq!(
             body["generationConfig"],
             serde_json::json!({
@@ -846,103 +806,58 @@ mod tests {
             })
         );
         assert_eq!(
-            gemini_body(serde_json::json!({"stop": ["a", "b"]}), "gemini-2.5-flash")
-                ["generationConfig"]["stopSequences"],
+            gemini_body(serde_json::json!({"stop": ["a", "b"]}))["generationConfig"]
+                ["stopSequences"],
             serde_json::json!(["a", "b"])
         );
         // `top_k` reaches Gemini from a `/v1/messages` caller.
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.top_k = Some(40);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(body["generationConfig"], serde_json::json!({"topK": 40}));
     }
 
     #[test]
-    fn reasoning_effort_becomes_each_generation_s_thinking_setting() {
-        let asking = |effort: &str, model: &str, thoughts_requested: bool| {
+    fn reasoning_effort_becomes_a_thinking_level_for_every_model() {
+        let asking = |effort: &str, thoughts_requested: bool| {
             let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
             req.extra
                 .insert("reasoning_effort".into(), serde_json::json!(effort));
             req.thoughts_requested = thoughts_requested;
-            serde_json::to_value(build_gemini_request(&req, model).unwrap())
+            serde_json::to_value(build_gemini_request(&req).unwrap())
                 .unwrap()
                 .pointer("/generationConfig/thinkingConfig")
                 .cloned()
         };
-        let thinking = |effort: &str, model: &str| asking(effort, model, true);
+        let thinking = |effort: &str| asking(effort, true);
         for (effort, level) in [
             ("minimal", "MINIMAL"),
             ("low", "LOW"),
             ("medium", "MEDIUM"),
             ("high", "HIGH"),
+            ("xhigh", "XHIGH"),
         ] {
             assert_eq!(
-                thinking(effort, "gemini-3-flash-preview"),
-                Some(serde_json::json!({"thinkingLevel": level, "includeThoughts": true}))
+                thinking(effort),
+                Some(serde_json::json!({"thinkingLevel": level, "includeThoughts": true})),
+                "{effort}"
             );
         }
-        assert_eq!(thinking("none", "gemini-3-pro-preview"), None);
-        // A tier with no setting still asked for thinking.
+        assert_eq!(thinking("none"), None);
+        // A tier with no level still asked for thinking.
         assert_eq!(
-            thinking("max", "gemini-3-pro-preview"),
+            thinking("max"),
             Some(serde_json::json!({"includeThoughts": true}))
         );
-        assert_eq!(
-            thinking("max", "gemini-2.5-flash"),
-            Some(serde_json::json!({"includeThoughts": true}))
-        );
-        for (effort, budget) in [
-            ("minimal", 1024),
-            ("low", 1024),
-            ("medium", 8192),
-            ("high", 24576),
-        ] {
-            assert_eq!(
-                thinking(effort, "gemini-2.5-pro"),
-                Some(serde_json::json!({"thinkingBudget": budget, "includeThoughts": true}))
-            );
-        }
-        assert_eq!(
-            thinking("none", "gemini-2.5-flash"),
-            Some(serde_json::json!({"thinkingBudget": 0}))
-        );
-        assert_eq!(
-            thinking("none", "gemini-2.5-flash-lite"),
-            Some(serde_json::json!({"thinkingBudget": 0}))
-        );
-        // 2.5 Pro cannot turn thinking off.
-        assert_eq!(thinking("none", "gemini-2.5-pro"), None);
-        assert_eq!(thinking("high", "gemini-2.0-flash"), None);
         // An effort the caller did not send sets the depth and asks for nothing.
         assert_eq!(
-            asking("high", "gemini-3-flash-preview", false),
+            asking("high", false),
             Some(serde_json::json!({"thinkingLevel": "HIGH"}))
         );
-        assert_eq!(
-            asking("high", "gemini-2.5-flash", false),
-            Some(serde_json::json!({"thinkingBudget": 24576}))
-        );
         // A caller that sent nothing gets no thinking setting at all.
-        for model in ["gemini-2.5-flash", "gemini-3-flash-preview"] {
-            assert_eq!(
-                gemini_body(serde_json::json!({}), model)
-                    .pointer("/generationConfig/thinkingConfig"),
-                None
-            );
-        }
-
-        // A `/v1/messages` caller's exact budget wins over its bucketed tier.
-        let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
-        req.extra
-            .insert("reasoning_effort".into(), serde_json::json!("medium"));
-        req.thoughts_requested = true;
-        req.thinking_budget_tokens = Some(3000);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
         assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
-            serde_json::json!({"thinkingBudget": 3000, "includeThoughts": true})
+            gemini_body(serde_json::json!({})).pointer("/generationConfig/thinkingConfig"),
+            None
         );
     }
 
@@ -1013,7 +928,7 @@ mod tests {
             "gemini-1.5-pro",
             "gemini-support-tuned",
         ] {
-            let body = serde_json::to_value(build_gemini_request(&req, model).unwrap()).unwrap();
+            let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
             let gc = &body["generationConfig"];
             assert_eq!(gc["responseMimeType"], "application/json", "{model}");
             // Standard JSON Schema, forwarded as the caller wrote it.
@@ -1025,7 +940,7 @@ mod tests {
     #[test]
     fn gemini_json_object_asks_for_json_without_a_schema() {
         let req = gemini_request_with_response_format(serde_json::json!({"type": "json_object"}));
-        let gc = build_gemini_request(&req, "gemini-2.5-flash")
+        let gc = build_gemini_request(&req)
             .unwrap()
             .generation_config
             .unwrap();
@@ -1036,7 +951,7 @@ mod tests {
     #[test]
     fn gemini_response_format_text_emits_no_generation_config_at_all() {
         let req = gemini_request_with_response_format(serde_json::json!({"type": "text"}));
-        assert!(build_gemini_request(&req, "gemini-2.5-flash")
+        assert!(build_gemini_request(&req)
             .unwrap()
             .generation_config
             .is_none());
@@ -1046,8 +961,7 @@ mod tests {
     fn gemini_response_format_never_reaches_the_wire_verbatim() {
         // It has no top-level Gemini counterpart; forwarding it 400s.
         let req = gemini_request_with_response_format(json_schema_format(person_schema()));
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert!(body.get("response_format").is_none());
         assert_eq!(
             body["generationConfig"]["responseMimeType"],
@@ -1068,8 +982,7 @@ mod tests {
             "my-gemini",
             vec![ChatMessage::system("only system, no user")],
         );
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(
             body["contents"],
             serde_json::json!([{"role": "user", "parts": [{"text": " "}]}])
@@ -1104,10 +1017,8 @@ mod tests {
 
     #[test]
     fn build_gemini_request_translates_a_tool_round_trip() {
-        let body = serde_json::to_value(
-            build_gemini_request(&tool_round_trip_request(), "gemini-2.5-flash").unwrap(),
-        )
-        .unwrap();
+        let body = serde_json::to_value(build_gemini_request(&tool_round_trip_request()).unwrap())
+            .unwrap();
         assert_eq!(
             body["contents"],
             serde_json::json!([
@@ -1140,7 +1051,7 @@ mod tests {
         let mut req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
         req.extra
             .insert("tool_choice".into(), serde_json::json!("required"));
-        let body = build_gemini_request(&req, "gemini-2.5-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert!(body.tool_config.is_none() && body.tools.is_none());
     }
 }

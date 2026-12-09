@@ -16,16 +16,16 @@
 //! - response `functionCall` parts → OpenAI `tool_calls`
 //!   ([`tool_call_from_function_call`]).
 //!
-//! Thought signatures. Gemini 3 rejects history whose function calls lack
+//! Thought signatures. Gemini rejects history whose function calls lack
 //! the `thoughtSignature` it returned with them, and an OpenAI-shaped
 //! client has no field to carry one back in. The signature therefore
 //! rides in the tool call id the client is handed
 //! (`<id>__thought__<signature>`, URL-safe base64 without padding so the
 //! id stays `[A-Za-z0-9_-]`), and is split back out here when the history
 //! returns. Every other bridge strips it
-//! ([`crate::tool_calls`]). A Gemini 3 history with no signature
-//! on a turn's first call (one written by another model) gets Google's
-//! documented placeholder instead.
+//! ([`crate::tool_calls`]). A history with no signature on a turn's
+//! first call (one written by another model) gets Google's documented
+//! placeholder instead, whatever the model.
 //! <https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures>
 
 use crate::{
@@ -35,52 +35,14 @@ use crate::{
 use serde_json::{json, Map, Value};
 
 /// Base64 of `skip_thought_signature_validator`: the value Google
-/// documents for function calls replayed into Gemini 3 without a
-/// signature of their own (history from another model).
+/// documents for function calls replayed without a signature of their
+/// own (history from another model).
 const PLACEHOLDER_THOUGHT_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
 /// Longest tool call id this gateway hands out, and the character set it
 /// keeps to: what OpenAI and Bedrock accept, so the base id survives a
 /// conversation moving to another provider.
 const MAX_TOOL_CALL_ID_LEN: usize = 64;
-
-/// Whether `model` is Gemini 3 or newer — the generations that require a
-/// thought signature on every replayed function call, and so get the
-/// placeholder when the history has none.
-///
-/// A Gemini alias such as `gemini-flash-latest` tracks the newest generation.
-/// Deployment IDs outside the Gemini naming scheme carry no generation information.
-pub(super) fn gemini_3_or_newer(model: &str) -> bool {
-    let name = gemini_model_name(model);
-    let Some(rest) = name.strip_prefix("gemini-") else {
-        return false;
-    };
-    // A name segment ends at `-` or at the end of the name.
-    let ends_segment = |s: &str| s.is_empty() || s.starts_with('-');
-    let older_generation = |rest: &str| -> bool {
-        let Some(after_major) = rest.strip_prefix(['1', '2']) else {
-            return false;
-        };
-        if ends_segment(after_major) {
-            return true;
-        }
-        after_major.strip_prefix('.').is_some_and(|minor| {
-            let digits = minor.chars().take_while(char::is_ascii_digit).count();
-            digits > 0 && ends_segment(&minor[digits..])
-        })
-    };
-    let undated = |rest: &str| -> bool {
-        if rest.strip_prefix("exp").is_some_and(ends_segment) {
-            return true;
-        }
-        ["pro", "flash"].iter().any(|family| {
-            rest.strip_prefix(family).is_some_and(|tail| {
-                ends_segment(tail) && tail != "-latest" && tail != "-lite-latest"
-            })
-        })
-    };
-    !(older_generation(rest) || undated(rest))
-}
 
 /// `tools` → Gemini's `tools` array: every function tool becomes a
 /// declaration in ONE `functionDeclarations` tool. An OpenAI `custom` tool
@@ -135,20 +97,6 @@ pub(super) fn gemini_tools(tools: &Value) -> Result<Option<Vec<Value>>, BridgeEr
         return Ok(None);
     }
     Ok(Some(vec![json!({ "functionDeclarations": declarations })]))
-}
-
-/// The bare, lower-cased model id (`models/` and other path prefixes
-/// dropped).
-pub(super) fn gemini_model_name(model: &str) -> String {
-    let lowered = model.trim().to_ascii_lowercase();
-    lowered.rsplit('/').next().unwrap_or(&lowered).to_string()
-}
-
-/// A Gemini 2.5 model (`gemini-2.5-flash`, `gemini-2.5-pro-preview-…`).
-pub(super) fn gemini_2_5(model: &str) -> bool {
-    gemini_model_name(model)
-        .strip_prefix("gemini-2.5")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
 /// `tool_choice` → `toolConfig`. `none` / `auto` / `required` become the
@@ -338,11 +286,7 @@ fn tool_call_thought_signature(call: &Value) -> Option<String> {
 
 /// An assistant turn's `tool_calls` → `functionCall` parts, each with its
 /// call id and the thought signature it was returned with.
-pub(super) fn function_call_parts(
-    tool_calls: &[Value],
-    upstream_model: &str,
-) -> Result<Vec<Value>, BridgeError> {
-    let needs_signature = gemini_3_or_newer(upstream_model);
+pub(super) fn function_call_parts(tool_calls: &[Value]) -> Result<Vec<Value>, BridgeError> {
     let mut parts = Vec::with_capacity(tool_calls.len());
     for call in tool_calls {
         let Some(function) = call.get("function") else {
@@ -382,7 +326,9 @@ pub(super) fn function_call_parts(
         // Gemini signs only the first call of a parallel batch, so only
         // that one gets the placeholder when the history has none.
         let signature = tool_call_thought_signature(call).or_else(|| {
-            (needs_signature && parts.is_empty()).then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string())
+            parts
+                .is_empty()
+                .then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string())
         });
         if let Some(signature) = signature {
             part.insert("thoughtSignature".into(), signature.into());
@@ -506,34 +452,6 @@ pub(super) struct GeminiFunctionCall {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn generation_gate_matches_gemini_3_and_later() {
-        for older in [
-            "gemini-2.5-flash",
-            "gemini-2.0-flash-001",
-            "gemini-1.5-pro",
-            "gemini-2",
-            "gemini-exp-1206",
-            "gemini-pro",
-            "gemini-flash-lite",
-            "publishers/google/models/gemini-2.5-pro",
-            "gemma-3-27b",
-            "1234567890",
-            "ge-4-ca-c",
-        ] {
-            assert!(!gemini_3_or_newer(older), "{older}");
-        }
-        for newer in [
-            "gemini-3-pro-preview",
-            "gemini-3.1-flash",
-            "gemini-flash-latest",
-            "gemini-flash-lite-latest",
-            "gemini-10-ultra",
-        ] {
-            assert!(gemini_3_or_newer(newer), "{newer}");
-        }
-    }
 
     #[test]
     fn tool_choice_maps_to_function_calling_modes() {
@@ -673,24 +591,15 @@ mod tests {
                    "thoughtSignature": "ab+c/d=="}),
             json!({"functionCall": {"id": "call_b", "name": "get_weather", "args": {"city": "Rome"}}}),
         ];
-        assert_eq!(
-            function_call_parts(&calls, "gemini-2.5-flash").unwrap(),
-            expected
-        );
-        assert_eq!(
-            function_call_parts(&calls, "gemini-3-pro-preview").unwrap(),
-            expected
-        );
+        assert_eq!(function_call_parts(&calls).unwrap(), expected);
     }
 
     #[test]
-    fn unsigned_gemini_3_history_gets_the_placeholder_on_its_first_call_only() {
+    fn unsigned_history_gets_the_placeholder_on_its_first_call_only() {
         let calls = [call("call_a", "f", "{}"), call("call_b", "f", "")];
-        let parts = function_call_parts(&calls, "gemini-3-pro-preview").unwrap();
+        let parts = function_call_parts(&calls).unwrap();
         assert_eq!(parts[0]["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
         assert!(parts[1].get("thoughtSignature").is_none());
-        let older = function_call_parts(&calls, "gemini-2.5-flash").unwrap();
-        assert!(older[0].get("thoughtSignature").is_none());
     }
 
     #[test]
@@ -699,7 +608,7 @@ mod tests {
             json!({"id": "a", "type": "function", "function": {"name": "now", "arguments": ""}}),
             json!({"id": "b", "type": "function", "function": {"name": "now"}}),
         ];
-        for part in function_call_parts(&calls, "gemini-2.5-flash").unwrap() {
+        for part in function_call_parts(&calls).unwrap() {
             assert_eq!(part["functionCall"]["args"], json!({}));
         }
     }
@@ -707,7 +616,7 @@ mod tests {
     #[test]
     fn unparseable_history_arguments_are_refused() {
         assert!(matches!(
-            function_call_parts(&[call("c", "f", "{not json")], "gemini-2.5-flash"),
+            function_call_parts(&[call("c", "f", "{not json")]),
             Err(BridgeError::InvalidRequest(_))
         ));
     }
@@ -792,7 +701,7 @@ mod tests {
         let custom =
             json!({"id": "c", "type": "custom", "custom": {"name": "apply_patch", "input": "x"}});
         assert!(matches!(
-            function_call_parts(&[custom], "gemini-2.5-flash"),
+            function_call_parts(&[custom]),
             Err(BridgeError::InvalidRequest(_))
         ));
     }

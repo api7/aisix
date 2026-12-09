@@ -1021,7 +1021,7 @@ impl VertexBridge {
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
         let body = {
-            let mut body = gemini_chat::build_request(&req, upstream_id, &fetched)?;
+            let mut body = gemini_chat::build_request(&req, &fetched)?;
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };
@@ -1843,7 +1843,7 @@ impl VertexBridge {
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
         let body = {
-            let mut body = gemini_chat::build_request(&req, upstream_id, &fetched)?;
+            let mut body = gemini_chat::build_request(&req, &fetched)?;
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };

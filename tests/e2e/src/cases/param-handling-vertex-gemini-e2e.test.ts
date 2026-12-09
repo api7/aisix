@@ -500,35 +500,31 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     });
   });
 
-  test("reasoning_effort becomes thinkingLevel on Gemini 3 and the published budget on 2.5", async (ctx) => {
+  test("reasoning_effort becomes thinkingLevel on every Gemini model", async (ctx) => {
     if (skip(ctx)) return;
-    const cases: Array<[string, string, unknown]> = [
-      ["pg-3-flash", "minimal", { thinkingLevel: "MINIMAL", includeThoughts: true }],
-      ["pg-3-flash", "high", { thinkingLevel: "HIGH", includeThoughts: true }],
-      ["pg-25-flash", "low", { thinkingBudget: 1024, includeThoughts: true }],
-      ["pg-25-flash", "medium", { thinkingBudget: 8192, includeThoughts: true }],
-      ["pg-25-pro", "high", { thinkingBudget: 24576, includeThoughts: true }],
-      // A tier with no setting of its own still asked for thinking.
-      ["pg-3-flash", "max", { includeThoughts: true }],
-      ["pg-25-flash", "max", { includeThoughts: true }],
-      // `none` asks for no thoughts.
-      ["pg-25-flash", "none", { thinkingBudget: 0 }],
-      ["pg-3-flash", "none", undefined],
-      // An empty value asks for nothing.
-      ["pg-25-flash", "", undefined],
-      ["pg-3-flash", "", undefined],
-      // 2.5 Pro cannot turn thinking off, and 2.0 has no thinking setting.
-      ["pg-25-pro", "none", undefined],
-      ["pg-20-flash", "high", undefined],
-    ];
-    for (const [model, effort, expected] of cases) {
-      const { result, sent } = await capture(() => chat({ model, messages: HI, reasoning_effort: effort }));
-      expect(result.status, `${model} ${effort}: ${result.text}`).toBe(200);
-      expect(sent[0].body.generationConfig?.thinkingConfig, `${model} ${effort}`).toEqual(expected);
+    for (const model of ["pg-3-flash", "pg-25-flash", "pg-25-pro", "pg-20-flash"]) {
+      const cases: Array<[string, unknown]> = [
+        ["minimal", { thinkingLevel: "MINIMAL", includeThoughts: true }],
+        ["low", { thinkingLevel: "LOW", includeThoughts: true }],
+        ["medium", { thinkingLevel: "MEDIUM", includeThoughts: true }],
+        ["high", { thinkingLevel: "HIGH", includeThoughts: true }],
+        ["xhigh", { thinkingLevel: "XHIGH", includeThoughts: true }],
+        // A tier with no level of its own still asked for thinking.
+        ["max", { includeThoughts: true }],
+        // `none` has no level and asks for no thoughts.
+        ["none", undefined],
+        // An empty value asks for nothing.
+        ["", undefined],
+      ];
+      for (const [effort, expected] of cases) {
+        const { result, sent } = await capture(() => chat({ model, messages: HI, reasoning_effort: effort }));
+        expect(result.status, `${model} ${effort}: ${result.text}`).toBe(200);
+        expect(sent[0].body.generationConfig?.thinkingConfig, `${model} ${effort}`).toEqual(expected);
+      }
     }
   });
 
-  test("/v1/messages top_k, stop_sequences and the exact thinking budget reach Gemini", async (ctx) => {
+  test("/v1/messages top_k, stop_sequences and the thinking budget's tier reach Gemini", async (ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() =>
       post("/v1/messages", {
@@ -546,71 +542,46 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       stopSequences: ["END"],
       maxOutputTokens: 4096,
     });
-    expect(sent[0].body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 3000, includeThoughts: true });
+    expect(sent[0].body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "MEDIUM", includeThoughts: true });
   });
 
-  test.for<[string, Record<string, unknown>, unknown]>([
-    ["enabled budget", { thinking: { type: "enabled", budget_tokens: 3000 } }, { thinkingLevel: "MEDIUM", includeThoughts: true }],
-    ["adaptive", { thinking: { type: "adaptive" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
-    ["adaptive with an effort", { thinking: { type: "adaptive" }, output_config: { effort: "low" } }, { thinkingLevel: "LOW", includeThoughts: true }],
-    ["adaptive with summarized display", { thinking: { type: "adaptive", display: "summarized" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
-    ["adaptive with omitted display", { thinking: { type: "adaptive", display: "omitted" } }, { thinkingLevel: "HIGH" }],
-    ["enabled with omitted display", { thinking: { type: "enabled", budget_tokens: 3000, display: "omitted" } }, { thinkingLevel: "MEDIUM" }],
-    ["output_config.effort alone", { output_config: { effort: "high" } }, { thinkingLevel: "HIGH" }],
-    ["enabled with a budget of 0", { thinking: { type: "enabled", budget_tokens: 0 } }, { thinkingLevel: "MINIMAL" }],
-    ["disabled", { thinking: { type: "disabled" } }, undefined],
-    ["disabled with an effort", { thinking: { type: "disabled" }, output_config: { effort: "high" } }, undefined],
-    ["nothing", {}, undefined],
-  ])("/v1/messages thinking on Gemini 3: %s", async ([label, extra, expected], ctx) => {
-    if (skip(ctx)) return;
-    const { result, sent } = await capture(() =>
-      post("/v1/messages", { model: "pg-3-flash", max_tokens: 4096, messages: HI, ...extra }),
-    );
-    expect(result.status, result.text).toBe(200);
-    expect(sent[0].body.generationConfig?.thinkingConfig, label).toEqual(expected);
-  });
-
-  test("/v1/messages turning thinking off or sending nothing keeps the 2.5 request as it was", async (ctx) => {
-    if (skip(ctx)) return;
-    for (const [extra, expected] of [
-      [{ thinking: { type: "disabled" } }, { thinkingBudget: 0 }],
-      [{ thinking: { type: "enabled", budget_tokens: 0 } }, { thinkingBudget: 0 }],
-      [{ thinking: { type: "enabled", budget_tokens: 3000, display: "omitted" } }, { thinkingBudget: 3000 }],
-      [{ thinking: { type: "adaptive", display: "omitted" } }, { thinkingBudget: 24576 }],
-      [{ output_config: { effort: "high" } }, { thinkingBudget: 24576 }],
-      [{}, undefined],
-    ] as const) {
+  describe.each(["pg-3-flash", "pg-25-flash"])("/v1/messages thinking on %s", (model) => {
+    test.for<[string, Record<string, unknown>, unknown]>([
+      ["enabled budget", { thinking: { type: "enabled", budget_tokens: 3000 } }, { thinkingLevel: "MEDIUM", includeThoughts: true }],
+      ["adaptive", { thinking: { type: "adaptive" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
+      ["adaptive with an effort", { thinking: { type: "adaptive" }, output_config: { effort: "low" } }, { thinkingLevel: "LOW", includeThoughts: true }],
+      ["adaptive with summarized display", { thinking: { type: "adaptive", display: "summarized" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
+      ["adaptive with omitted display", { thinking: { type: "adaptive", display: "omitted" } }, { thinkingLevel: "HIGH" }],
+      ["enabled with omitted display", { thinking: { type: "enabled", budget_tokens: 3000, display: "omitted" } }, { thinkingLevel: "MEDIUM" }],
+      ["output_config.effort alone", { output_config: { effort: "high" } }, { thinkingLevel: "HIGH" }],
+      ["enabled with a budget of 0", { thinking: { type: "enabled", budget_tokens: 0 } }, { thinkingLevel: "MINIMAL" }],
+      ["disabled", { thinking: { type: "disabled" } }, undefined],
+      ["disabled with an effort", { thinking: { type: "disabled" }, output_config: { effort: "high" } }, undefined],
+      ["nothing", {}, undefined],
+    ])("%s", async ([label, extra, expected], ctx) => {
+      if (skip(ctx)) return;
       const { result, sent } = await capture(() =>
-        post("/v1/messages", { model: "pg-25-flash", max_tokens: 4096, messages: HI, ...extra }),
+        post("/v1/messages", { model, max_tokens: 4096, messages: HI, ...extra }),
       );
       expect(result.status, result.text).toBe(200);
-      expect(sent[0].body.generationConfig?.thinkingConfig).toEqual(expected);
-    }
+      expect(sent[0].body.generationConfig?.thinkingConfig, label).toEqual(expected);
+    });
   });
 
   test.for<[string, Record<string, unknown>, unknown]>([
     ["pg-3-flash", { reasoning: { effort: "high" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
-    ["pg-25-flash", { reasoning: { effort: "low" } }, { thinkingBudget: 1024, includeThoughts: true }],
-    ["pg-25-flash", { reasoning: { effort: "none" } }, { thinkingBudget: 0 }],
+    ["pg-25-flash", { reasoning: { effort: "low" } }, { thinkingLevel: "LOW", includeThoughts: true }],
+    ["pg-25-flash", { reasoning: { effort: "none" } }, undefined],
     ["pg-3-flash", { reasoning: { effort: "none" } }, undefined],
     ["pg-25-flash", {}, undefined],
     ["pg-3-flash", {}, undefined],
     ["pg-3-flash", { reasoning: { summary: "auto" } }, undefined],
-    ["pg-20-flash", { reasoning: { effort: "high" } }, undefined],
+    ["pg-20-flash", { reasoning: { effort: "high" } }, { thinkingLevel: "HIGH", includeThoughts: true }],
   ])("/v1/responses on %s with %j", async ([model, extra, expected], ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() => post("/v1/responses", { model, input: "hi", ...extra }));
     expect(result.status, result.text).toBe(200);
     expect(sent[0].body.generationConfig?.thinkingConfig).toEqual(expected);
-  });
-
-  test("/v1/messages adaptive thinking asks for thoughts on 2.5", async (ctx) => {
-    if (skip(ctx)) return;
-    const { result, sent } = await capture(() =>
-      post("/v1/messages", { model: "pg-25-flash", max_tokens: 4096, messages: HI, thinking: { type: "adaptive" } }),
-    );
-    expect(result.status, result.text).toBe(200);
-    expect(sent[0].body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 24576, includeThoughts: true });
   });
 
   test("/v1/messages with a budget of 0 stays off when the mapping removes the effort", async (ctx) => {
@@ -666,7 +637,7 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
 
     test.for<[string, unknown]>([
       ["pg-3-default-high", { thinkingLevel: "HIGH" }],
-      ["pg-25-default-high", { thinkingBudget: 24576 }],
+      ["pg-25-default-high", { thinkingLevel: "HIGH" }],
     ])("a %s default writes the effort for a caller that sent nothing, and no includeThoughts", async ([model, expected], ctx) => {
       if (skip(ctx)) return;
       const [path, body] = request(model, {});
@@ -685,7 +656,7 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
 
     test.for<[string, unknown]>([
       ["pg-3-map-none", undefined],
-      ["pg-25-map-none", { thinkingBudget: 0 }],
+      ["pg-25-map-none", undefined],
     ])("%s mapping the effort to none sends no includeThoughts", async ([model, expected], ctx) => {
       if (skip(ctx)) return;
       const [path, body] = request(model, ASKS[name]);

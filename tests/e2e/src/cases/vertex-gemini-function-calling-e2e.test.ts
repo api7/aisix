@@ -499,6 +499,35 @@ describe("function calling on Vertex's native Gemini wire", () => {
   },
   );
 
+  test.for(["vertex-fc-gemini", "vertex-fc-gemini-3"])(
+    "%s: a history written by another model gets the placeholder signature on its first call",
+    async (modelName, ctx) => {
+      if (!etcdReachable || !app || !upstream) return ctx.skip();
+      const res = await post(app, "/v1/chat/completions", {
+        model: modelName,
+        messages: [
+          { role: "user", content: "Weather in Paris and Rome?" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "call_p", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } },
+              { id: "call_r", type: "function", function: { name: "get_weather", arguments: '{"city":"Rome"}' } },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_p", content: "sunny" },
+          { role: "tool", tool_call_id: "call_r", content: "windy" },
+        ],
+        tools: [WEATHER_TOOL],
+      });
+      expect(res.status, await res.text()).toBe(200);
+      const parts = lastUpstreamBody().contents[1].parts;
+      // Base64 of `skip_thought_signature_validator`, Google's documented value.
+      expect(parts[0].thoughtSignature).toBe("c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=");
+      expect(parts[1].thoughtSignature).toBeUndefined();
+    },
+  );
+
   test("messages: a tool_result history goes back as functionResponse parts", async (ctx) => {
     if (!etcdReachable || !app || !upstream) return ctx.skip();
     const question = { role: "user", content: "Weather in Paris and Rome?" };
