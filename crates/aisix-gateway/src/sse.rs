@@ -54,6 +54,11 @@ pub struct SseFrameTooLarge {
     pub limit: usize,
 }
 
+/// The offset of the first line terminator byte in `bytes`.
+pub(crate) fn line_end(bytes: &[u8]) -> Option<usize> {
+    memchr::memchr2(b'\r', b'\n', bytes)
+}
+
 /// Scan `buf` from `from` for the blank line that ends a frame. Returns
 /// `(blank_start, frame_end)`: where that blank line begins, and the offset
 /// just past it.
@@ -73,7 +78,7 @@ fn scan(buf: &[u8], from: usize) -> Option<(usize, usize)> {
         }
         Some(_) => false,
     };
-    while let Some(off) = buf[i..].iter().position(|&b| b == b'\r' || b == b'\n') {
+    while let Some(off) = line_end(&buf[i..]) {
         let at = i + off;
         if off > 0 {
             at_line_start = false;
@@ -142,7 +147,7 @@ impl FrameBoundary {
                 return Some(from);
             }
         }
-        while let Some(at) = bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n') {
+        while let Some(at) = line_end(&bytes[from..]) {
             let blank = self.line_start && at == 0;
             self.line_start = true;
             from += at + 1;
@@ -266,10 +271,7 @@ pub fn lines(frame: &[u8]) -> impl Iterator<Item = SseLine> + '_ {
             return None;
         }
         let start = pos;
-        let (end, term_end) = match frame[start..]
-            .iter()
-            .position(|&b| b == b'\r' || b == b'\n')
-        {
+        let (end, term_end) = match line_end(&frame[start..]) {
             Some(off) => {
                 let end = start + off;
                 let len = if frame[end] == b'\r' && frame.get(end + 1) == Some(&b'\n') {
@@ -297,7 +299,7 @@ pub fn parse_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
     if line.is_empty() || line[0] == b':' {
         return None;
     }
-    match line.iter().position(|&b| b == b':') {
+    match memchr::memchr(b':', line) {
         Some(colon) => {
             let value = &line[colon + 1..];
             Some((&line[..colon], value.strip_prefix(b" ").unwrap_or(value)))

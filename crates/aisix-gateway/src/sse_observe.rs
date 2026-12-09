@@ -7,9 +7,10 @@ use std::time::{Instant, SystemTime};
 use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::sse::{parse_frame, FrameBoundary};
+use crate::sse::{line_end, parse_frame, FrameBoundary};
 
 mod frame;
+mod skim;
 
 use frame::{Frame, Part};
 
@@ -471,6 +472,13 @@ impl SseRecorder {
             if payload == b"[DONE]" {
                 s.terminal.get_or_insert("success");
                 self.classifiable = true;
+            } else if std::str::from_utf8(payload)
+                .ok()
+                .and_then(skim::skim)
+                .is_some_and(|skim| self.facts.settled_by(&skim))
+            {
+                // The full parse would recognize this frame and change nothing else.
+                self.classifiable = true;
             } else if let Ok(frame) = serde_json::from_slice::<Frame<'_>>(payload) {
                 substantive &= frame.kind() != "ping";
                 let recognized = self.facts.observe(&frame, s);
@@ -547,7 +555,7 @@ impl LineScan {
         if std::mem::take(&mut self.after_cr) && bytes.first() == Some(&b'\n') {
             bytes = &bytes[1..];
         }
-        while let Some(at) = bytes.iter().position(|&b| b == b'\r' || b == b'\n') {
+        while let Some(at) = line_end(bytes) {
             self.push(&bytes[..at]);
             self.end_line();
             let cr = bytes[at] == b'\r';
@@ -656,7 +664,7 @@ impl Facts {
             return true;
         }
         let kind = frame.kind();
-        if kind.starts_with("response.") || frame.object.as_str() == "response" {
+        if responses_frame(kind, frame.object.as_str()) {
             let (output, incomplete) = match &frame.response.0 {
                 Some(response) => (&response.output, &response.incomplete_details),
                 None => (&frame.output, &frame.incomplete_details),
@@ -664,37 +672,25 @@ impl Facts {
             for item in output.iter().chain([&frame.item, &frame.part]) {
                 self.part(item);
             }
-            match kind {
-                "response.output_text.delta" | "response.output_text.done" => {
-                    self.text |= frame.delta.filled || frame.text.0;
-                }
-                "response.completed" => {
+            match response_event(kind) {
+                ResponseEvent::Text => self.text |= frame.delta.filled || frame.text.0,
+                ResponseEvent::Completed => {
                     summary.terminal = Some("success");
                     summary.finish_reason = Some(if self.tool { "tool_calls" } else { "stop" });
                 }
-                "response.failed" => summary.terminal = Some("error"),
-                "response.incomplete" => {
+                ResponseEvent::Failed => summary.terminal = Some("error"),
+                ResponseEvent::Incomplete => {
                     summary.terminal = Some("incomplete");
                     finish_reason(summary, incomplete.reason.as_str());
                 }
-                kind if kind.starts_with("response.reasoning_") => self.reasoning = true,
-                kind if kind.starts_with("response.function_call_")
-                    || kind.starts_with("response.custom_tool_call_") =>
-                {
-                    self.tool = true
-                }
-                _ => {}
+                ResponseEvent::Reasoning => self.reasoning = true,
+                ResponseEvent::Tool => self.tool = true,
+                ResponseEvent::Other => {}
             }
             return true;
         }
         match kind {
-            "message_start"
-            | "message_delta"
-            | "message_stop"
-            | "content_block_start"
-            | "content_block_delta"
-            | "content_block_stop"
-            | "ping" => {
+            kind if message_event(kind) => {
                 self.part(&frame.content_block);
                 self.part(&frame.delta.part);
                 for item in frame.message.content.iter() {
@@ -713,28 +709,124 @@ impl Facts {
     }
 
     fn part(&mut self, part: &Part<'_>) {
-        match part.kind.as_str() {
-            "text" | "text_delta" | "output_text" => self.text |= part.text.0,
-            "reasoning" | "summary_text" | "reasoning_text" | "thinking" | "thinking_delta"
-            | "redacted_thinking" => self.reasoning = true,
-            "tool_use"
-            | "server_tool_use"
-            | "input_json_delta"
-            | "function_call"
-            | "custom_tool_call"
-            | "web_search_call"
-            | "file_search_call"
-            | "code_interpreter_call"
-            | "computer_call"
-            | "mcp_call" => self.tool = true,
-            "message" => {
+        match part_kind(part.kind.as_str()) {
+            PartKind::Text => self.text |= part.text.0,
+            PartKind::Reasoning => self.reasoning = true,
+            PartKind::Tool => self.tool = true,
+            PartKind::Message => {
                 for item in part.content.iter() {
                     self.part(item);
                 }
             }
-            _ => {}
+            PartKind::Other => {}
         }
     }
+
+    /// Whether a payload `skim` vouched for would be recognized by
+    /// [`Self::observe`] and leave the facts, the summary and the data gap
+    /// as they are, so it need not be parsed.
+    fn settled_by(&self, skim: &skim::Skim<'_>) -> bool {
+        let (mut text, mut reasoning, mut tool) = (skim.text, skim.reasoning, skim.tool);
+        let recognized = match skim.kind {
+            "error" | "ping" => false,
+            _ if skim.choices || skim.candidates => true,
+            kind if responses_frame(kind, skim.object) => match response_event(kind) {
+                ResponseEvent::Text => {
+                    text = true;
+                    true
+                }
+                ResponseEvent::Reasoning => {
+                    reasoning = true;
+                    true
+                }
+                ResponseEvent::Tool => {
+                    tool = true;
+                    true
+                }
+                ResponseEvent::Other => true,
+                ResponseEvent::Completed | ResponseEvent::Failed | ResponseEvent::Incomplete => {
+                    false
+                }
+            },
+            kind => message_event(kind) && kind != "message_stop",
+        };
+        recognized && (self.text || !text) && (self.reasoning || !reasoning) && (self.tool || !tool)
+    }
+}
+
+/// What a content part or output item of a given `type` tells.
+enum PartKind {
+    Text,
+    Reasoning,
+    Tool,
+    /// A message whose `content` holds more parts.
+    Message,
+    Other,
+}
+
+fn part_kind(kind: &str) -> PartKind {
+    match kind {
+        "text" | "text_delta" | "output_text" => PartKind::Text,
+        "reasoning" | "summary_text" | "reasoning_text" | "thinking" | "thinking_delta"
+        | "redacted_thinking" => PartKind::Reasoning,
+        "tool_use"
+        | "server_tool_use"
+        | "input_json_delta"
+        | "function_call"
+        | "custom_tool_call"
+        | "web_search_call"
+        | "file_search_call"
+        | "code_interpreter_call"
+        | "computer_call"
+        | "mcp_call" => PartKind::Tool,
+        "message" => PartKind::Message,
+        _ => PartKind::Other,
+    }
+}
+
+fn responses_frame(kind: &str, object: &str) -> bool {
+    kind.starts_with("response.") || object == "response"
+}
+
+/// What a Responses API event of a given `type` tells.
+enum ResponseEvent {
+    Text,
+    Completed,
+    Failed,
+    Incomplete,
+    Reasoning,
+    Tool,
+    Other,
+}
+
+fn response_event(kind: &str) -> ResponseEvent {
+    match kind {
+        "response.output_text.delta" | "response.output_text.done" => ResponseEvent::Text,
+        "response.completed" => ResponseEvent::Completed,
+        "response.failed" => ResponseEvent::Failed,
+        "response.incomplete" => ResponseEvent::Incomplete,
+        kind if kind.starts_with("response.reasoning_") => ResponseEvent::Reasoning,
+        kind if kind.starts_with("response.function_call_")
+            || kind.starts_with("response.custom_tool_call_") =>
+        {
+            ResponseEvent::Tool
+        }
+        _ => ResponseEvent::Other,
+    }
+}
+
+/// An Anthropic Messages event.
+fn message_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "message_start"
+            | "message_delta"
+            | "message_stop"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "ping"
+    )
 }
 
 fn finish_reason(summary: &mut SseSummary, reason: &str) {
@@ -1224,6 +1316,50 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         }
     }
 
+    /// The dense benchmark stream: 1000 chat chunks of 200 bytes each, then
+    /// the final chunk and `[DONE]`, delivered one frame per read.
+    fn dense_stream(finish_key: bool) -> Vec<Vec<u8>> {
+        let head = r#"data: {"id":"chatcmpl-perfrig","object":"chat.completion.chunk","created":1765190000,"model":"sse-1000x200-0","choices":[{"index":0,"delta":{"content":""#;
+        let tail = if finish_key {
+            "\"},\"finish_reason\":null}]}\n\n"
+        } else {
+            "\"}}]}\n\n"
+        };
+        let pad = "a".repeat(200 - head.len() - tail.len());
+        let mut frames = vec![format!("{head}{pad}{tail}").into_bytes(); 1000];
+        frames.push(
+            br#"data: {"id":"chatcmpl-perfrig","object":"chat.completion.chunk","created":1765190000,"model":"sse-1000x200-0","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":16,"total_tokens":24}}
+
+data: [DONE]
+
+"#
+            .to_vec(),
+        );
+        frames
+    }
+
+    /// `cargo test --release -p aisix-gateway dense_recorder_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn dense_recorder_cost() {
+        for (name, finish_key) in [("upstream", true), ("downstream", false)] {
+            let frames = dense_stream(finish_key);
+            let streams = 2000;
+            let started = Instant::now();
+            for _ in 0..streams {
+                let mut recorder = recorder(&[]);
+                for frame in &frames {
+                    recorder.feed(std::hint::black_box(frame));
+                }
+                let side = recorder.into_side();
+                assert_eq!(side.summary.has_text, Some(true));
+                std::hint::black_box(side);
+            }
+            let per_frame = started.elapsed().as_nanos() as f64 / (streams * frames.len()) as f64;
+            println!("{name}: {per_frame:.1} ns per frame");
+        }
+    }
+
     /// Each payload's outcome: `None` when it does not parse, otherwise
     /// whether it was recognized and whether its `type` is `ping`.
     type Outcomes = Vec<Option<(bool, bool)>>;
@@ -1256,149 +1392,150 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         (facts, serde_json::to_value(summary).unwrap(), outcomes)
     }
 
+    /// Payload streams of every protocol shape the summary classifies, and
+    /// of malformed and unrecognized payloads.
+    const SHAPES: &[&[&str]] = &[
+        // Chat Completions
+        &[
+            r#"{"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}"#,
+        ],
+        &[r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#],
+        &[r#"{"choices":[{"delta":{"reasoning":"think"}}]}"#],
+        &[r#"{"choices":[{"delta":{"reasoning":""},"finish_reason":"length"}]}"#],
+        &[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        &[r#"{"choices":[{"delta":{"tool_calls":[]},"finish_reason":"content_filter"}]}"#],
+        &[
+            r#"{"choices":[{"delta":{"function_call":{"name":"f"}},"finish_reason":"function_call"}]}"#,
+        ],
+        &[r#"{"choices":[{"delta":{"function_call":"f","tool_calls":"x"}}]}"#],
+        &[
+            r#"{"choices":[{"delta":{"content":[{"type":"text","text":"a"},{"type":"thinking","thinking":"b"}]}}]}"#,
+        ],
+        &[
+            r#"{"choices":[{"message":{"content":"full","tool_calls":[{}]},"finish_reason":"stop"}]}"#,
+        ],
+        &[r#"{"choices":[{"text":"legacy","finish_reason":"weird"},{"text":""}]}"#],
+        &[r#"{"choices":[]}"#, r#"{"choices":"none"}"#],
+        &[r#"{"choices":[1,"x",null,{"delta":null,"message":[]}]}"#],
+        &[r#"{"choices":[{"delta":{"content":"esc\"aped\n"}}]}"#],
+        &[r#"{"choices":[{"delta":{"content":"a"}}],"choices":"later"}"#],
+        &[r#"{"choices":[{"finish_reason":null,"delta":{"content":5}}]}"#],
+        // Gemini
+        &[
+            r#"{"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}],"role":"model"}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{}}"#,
+        ],
+        &[
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"MAX_TOKENS"}]}"#,
+        ],
+        &[
+            r#"{"candidates":[{"content":{"parts":[{"text":"x","thought":"true"}]},"finishReason":"SAFETY"}]}"#,
+        ],
+        &[r#"{"candidates":[{"finishReason":"OTHER"},{"content":"x"},{"content":{"parts":{}}}]}"#],
+        &[r#"{"candidates":[]}"#],
+        // Responses API
+        &[
+            r#"{"type":"response.created","response":{"id":"r","object":"response","status":"in_progress","output":[]}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","content":[]}}"#,
+            r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hel"}"#,
+            r#"{"type":"response.output_text.done","text":"hello"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}"#,
+        ],
+        &[
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"r"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","name":"f"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{"}"#,
+            r#"{"type":"response.completed","response":{"output":[]}}"#,
+        ],
+        &[r#"{"type":"response.custom_tool_call_input.delta","delta":"x"}"#],
+        &[r#"{"type":"response.output_item.done","item":{"type":"web_search_call"}}"#],
+        &[
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}]}}"#,
+        ],
+        &[r#"{"type":"response.failed","response":{"error":{"message":"x"}}}"#],
+        &[
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ],
+        &[r#"{"type":"response.incomplete","incomplete_details":{"reason":"content_filter"}}"#],
+        &[
+            r#"{"type":"response.incomplete","response":null,"incomplete_details":{"reason":"max_output_tokens"}}"#,
+        ],
+        &[
+            r#"{"object":"response","output":[{"type":"mcp_call"},{"type":"message","content":[{"type":"text","text":"t"}]}]}"#,
+        ],
+        &[r#"{"type":"response.output_text.delta","delta":{"text":"obj"}}"#],
+        &[r#"{"type":"response.output_text.delta","delta":"x","delta":""}"#],
+        &[r#"{"type":"response.in_progress","response":"text","item":"x","part":[1]}"#],
+        // Anthropic Messages
+        &[
+            r#"{"type":"message_start","message":{"id":"m","content":[],"usage":{"input_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"t"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_stop"}"#,
+        ],
+        &[
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"f","input":{}}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+        ],
+        &[r#"{"type":"content_block_start","content_block":{"type":"server_tool_use"}}"#],
+        &[
+            r#"{"type":"content_block_start","content_block":{"type":"redacted_thinking","data":"x"}}"#,
+        ],
+        &[r#"{"type":"message_start","message":{"content":[{"type":"text","text":"pre"}]}}"#],
+        &[r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#],
+        &[r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence"}}"#],
+        &[r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#],
+        &[r#"{"type":"message_delta","delta":"text","message":"x"}"#],
+        &[r#"{"type":"ping"}"#],
+        // Errors
+        &[r#"{"error":{"message":"boom","type":"server_error"}}"#],
+        &[r#"{"type":"error","error":{"type":"overloaded_error"}}"#],
+        &[r#"{"error":null,"choices":[{"delta":{"content":"ok"}}]}"#],
+        &[
+            r#"{"error":false}"#,
+            r#"{"error":""}"#,
+            r#"{"error":0}"#,
+            r#"{"error":[]}"#,
+        ],
+        &[r#"{"error":{"x":1},"error":null}"#],
+        // Unrecognized and malformed
+        &[
+            r#"{}"#,
+            r#"{"type":"unknown"}"#,
+            r#"{"foo":{"bar":[1,2,{"baz":null}]}}"#,
+        ],
+        &[
+            r#"[1,2]"#,
+            r#""str""#,
+            r#"42"#,
+            r#"null"#,
+            r#"true"#,
+            r#"-1.5e3"#,
+        ],
+        &[
+            r#""#,
+            r#"{"#,
+            r#"{"choices":[}"#,
+            r#"{} trailing"#,
+            r#"not json"#,
+        ],
+        &[r#"{"type":5,"object":["response"]}"#],
+        &[r#"{"type":"response.completed"}"#],
+    ];
+
     #[test]
     fn typed_classification_matches_the_value_path_for_every_shape() {
-        let streams: &[&[&str]] = &[
-            // Chat Completions
-            &[
-                r#"{"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
-                r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
-                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}"#,
-            ],
-            &[r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#],
-            &[r#"{"choices":[{"delta":{"reasoning":"think"}}]}"#],
-            &[r#"{"choices":[{"delta":{"reasoning":""},"finish_reason":"length"}]}"#],
-            &[
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]},"finish_reason":"tool_calls"}]}"#,
-            ],
-            &[r#"{"choices":[{"delta":{"tool_calls":[]},"finish_reason":"content_filter"}]}"#],
-            &[
-                r#"{"choices":[{"delta":{"function_call":{"name":"f"}},"finish_reason":"function_call"}]}"#,
-            ],
-            &[r#"{"choices":[{"delta":{"function_call":"f","tool_calls":"x"}}]}"#],
-            &[
-                r#"{"choices":[{"delta":{"content":[{"type":"text","text":"a"},{"type":"thinking","thinking":"b"}]}}]}"#,
-            ],
-            &[
-                r#"{"choices":[{"message":{"content":"full","tool_calls":[{}]},"finish_reason":"stop"}]}"#,
-            ],
-            &[r#"{"choices":[{"text":"legacy","finish_reason":"weird"},{"text":""}]}"#],
-            &[r#"{"choices":[]}"#, r#"{"choices":"none"}"#],
-            &[r#"{"choices":[1,"x",null,{"delta":null,"message":[]}]}"#],
-            &[r#"{"choices":[{"delta":{"content":"esc\"aped\n"}}]}"#],
-            &[r#"{"choices":[{"delta":{"content":"a"}}],"choices":"later"}"#],
-            &[r#"{"choices":[{"finish_reason":null,"delta":{"content":5}}]}"#],
-            // Gemini
-            &[
-                r#"{"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}],"role":"model"}}]}"#,
-                r#"{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{}}"#,
-            ],
-            &[
-                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"MAX_TOKENS"}]}"#,
-            ],
-            &[
-                r#"{"candidates":[{"content":{"parts":[{"text":"x","thought":"true"}]},"finishReason":"SAFETY"}]}"#,
-            ],
-            &[
-                r#"{"candidates":[{"finishReason":"OTHER"},{"content":"x"},{"content":{"parts":{}}}]}"#,
-            ],
-            &[r#"{"candidates":[]}"#],
-            // Responses API
-            &[
-                r#"{"type":"response.created","response":{"id":"r","object":"response","status":"in_progress","output":[]}}"#,
-                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","content":[]}}"#,
-                r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#,
-                r#"{"type":"response.output_text.delta","delta":"hel"}"#,
-                r#"{"type":"response.output_text.done","text":"hello"}"#,
-                r#"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}"#,
-            ],
-            &[
-                r#"{"type":"response.reasoning_summary_text.delta","delta":"r"}"#,
-                r#"{"type":"response.output_item.added","item":{"type":"function_call","name":"f"}}"#,
-                r#"{"type":"response.function_call_arguments.delta","delta":"{"}"#,
-                r#"{"type":"response.completed","response":{"output":[]}}"#,
-            ],
-            &[r#"{"type":"response.custom_tool_call_input.delta","delta":"x"}"#],
-            &[r#"{"type":"response.output_item.done","item":{"type":"web_search_call"}}"#],
-            &[
-                r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"s"}]}}"#,
-            ],
-            &[r#"{"type":"response.failed","response":{"error":{"message":"x"}}}"#],
-            &[
-                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
-            ],
-            &[r#"{"type":"response.incomplete","incomplete_details":{"reason":"content_filter"}}"#],
-            &[
-                r#"{"type":"response.incomplete","response":null,"incomplete_details":{"reason":"max_output_tokens"}}"#,
-            ],
-            &[
-                r#"{"object":"response","output":[{"type":"mcp_call"},{"type":"message","content":[{"type":"text","text":"t"}]}]}"#,
-            ],
-            &[r#"{"type":"response.output_text.delta","delta":{"text":"obj"}}"#],
-            &[r#"{"type":"response.output_text.delta","delta":"x","delta":""}"#],
-            &[r#"{"type":"response.in_progress","response":"text","item":"x","part":[1]}"#],
-            // Anthropic Messages
-            &[
-                r#"{"type":"message_start","message":{"id":"m","content":[],"usage":{"input_tokens":1}}}"#,
-                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"t"}}"#,
-                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
-                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"a"}}"#,
-                r#"{"type":"content_block_stop","index":1}"#,
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
-                r#"{"type":"message_stop"}"#,
-            ],
-            &[
-                r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"f","input":{}}}"#,
-                r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#,
-                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
-            ],
-            &[r#"{"type":"content_block_start","content_block":{"type":"server_tool_use"}}"#],
-            &[
-                r#"{"type":"content_block_start","content_block":{"type":"redacted_thinking","data":"x"}}"#,
-            ],
-            &[r#"{"type":"message_start","message":{"content":[{"type":"text","text":"pre"}]}}"#],
-            &[r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#],
-            &[r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence"}}"#],
-            &[r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#],
-            &[r#"{"type":"message_delta","delta":"text","message":"x"}"#],
-            &[r#"{"type":"ping"}"#],
-            // Errors
-            &[r#"{"error":{"message":"boom","type":"server_error"}}"#],
-            &[r#"{"type":"error","error":{"type":"overloaded_error"}}"#],
-            &[r#"{"error":null,"choices":[{"delta":{"content":"ok"}}]}"#],
-            &[
-                r#"{"error":false}"#,
-                r#"{"error":""}"#,
-                r#"{"error":0}"#,
-                r#"{"error":[]}"#,
-            ],
-            &[r#"{"error":{"x":1},"error":null}"#],
-            // Unrecognized and malformed
-            &[
-                r#"{}"#,
-                r#"{"type":"unknown"}"#,
-                r#"{"foo":{"bar":[1,2,{"baz":null}]}}"#,
-            ],
-            &[
-                r#"[1,2]"#,
-                r#""str""#,
-                r#"42"#,
-                r#"null"#,
-                r#"true"#,
-                r#"-1.5e3"#,
-            ],
-            &[
-                r#""#,
-                r#"{"#,
-                r#"{"choices":[}"#,
-                r#"{} trailing"#,
-                r#"not json"#,
-            ],
-            &[r#"{"type":5,"object":["response"]}"#],
-            &[r#"{"type":"response.completed"}"#],
-        ];
-        for payloads in streams {
+        for payloads in SHAPES {
             let (typed_facts, typed_summary, typed) = classify_typed(payloads);
             let (value_facts, value_summary, value) = classify_value(payloads);
             assert_eq!(typed, value, "{payloads:?}");
@@ -1409,5 +1546,259 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
             );
             assert_eq!(typed_summary, value_summary, "{payloads:?}");
         }
+    }
+
+    /// Streams where the facts settle early and a later frame still changes
+    /// the summary, or only looks as if it could.
+    const LATE_CHANGES: &[&[&str]] = &[
+        // Chat Completions: text, then a late reasoning, tool call, finish.
+        &[
+            r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"more"},"finish_reason":null}]}"#,
+            r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"\"finish_reason\":\"stop\",\"tool_calls\":[1],\"error\":{}"}}]}"#,
+            r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"café 😀 \\ \/ \n"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"x"},"logprobs":{"content":[{"token":"x","logprob":-0.0001234,"bytes":[120],"top_logprobs":[]}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"late"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"later"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"f","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
+        ],
+        // Chat Completions: needles a byte scan could misread.
+        &[
+            r#"{"choices":[{"delta":{"content":"a"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":"c"}}],"choices":"later"}"#,
+            r#"{"choices":[{"delta":{"content":"d"}}],"type":"ping"}"#,
+            r#"{"choices":[{"delta":{"content":"f"}}],"error":null}"#,
+            r#"{"choices":[{"delta":{"content":"g"}}],"error":{"message":"late"}}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":"t"}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"tool_use","name":"f"}]}}]}"#,
+            r#"{"choices":[{"delta":{"function_call":{"name":"f"}}}]}"#,
+            r#"{"choices":[{"delta":{"content":"h"},"finish_reason":1e999}]}"#,
+            r#"{"choices":[{"delta":{"content":"i"},"index":1e2}]}"#,
+            r#"{"choices":[{"delta":{"content":"j"},"index":123456789012345678901234567890123}]}"#,
+            r#"{"choices":[{"delta":{"content":"\ud800"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"k"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":"l"},"finish_reason":""}]}"#,
+            r#" {"choices" : [ { "delta" : { "content" : "m" } , "finish_reason" : null } ] } "#,
+            r#"{"choices":[{"delta":{"content":1e999}}]}"#,
+            r#"{"type":"ping","type":"content_block_delta","choices":[{"delta":{"content":"n"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"o"}}],"type":"content_block_delta","type":"ping"}"#,
+            r#"{"choices":[{"delta":{"content":"p"}}],"choices":[]}"#,
+            r#"{"choices":[{"delta":{"content":"q"}}],"type":"error"}"#,
+        ],
+        // Chat Completions: a stream that errors midway.
+        &[
+            r#"{"choices":[{"delta":{"content":"a"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"b"}}]}"#,
+            r#"{"error":{"message":"upstream failed","type":"server_error"}}"#,
+            r#"{"choices":[{"delta":{"content":"c"}}]}"#,
+        ],
+        // Gemini: thoughts, then text, then a late function call and finish.
+        &[
+            r#"{"candidates":[{"content":{"parts":[{"text":"plan","thought":true}],"role":"model"},"index":0}],"modelVersion":"g"}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"more plan","thought":true}],"role":"model"},"index":0}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"answer"}],"role":"model"},"index":0}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"answer 2"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":1}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"late thought","thought":true}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{"a":[1,2]}}}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"answer 3"}]},"finishReason":"STOP"}]}"#,
+        ],
+        // Responses API: text, then late reasoning and a function call.
+        &[
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"r","object":"response","status":"in_progress","output":[]}}"#,
+            r#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"m","type":"message","status":"in_progress","content":[],"role":"assistant"}}"#,
+            r#"{"type":"response.content_part.added","sequence_number":2,"item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","annotations":[],"text":""}}"#,
+            r#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"m","output_index":0,"content_index":0,"delta":"hel","logprobs":[]}"#,
+            r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"m","output_index":0,"content_index":0,"delta":"lo","logprobs":[]}"#,
+            r#"{"type":"response.output_text.done","sequence_number":5,"item_id":"m","output_index":0,"content_index":0,"text":"hello","logprobs":[]}"#,
+            r#"{"type":"response.in_progress","sequence_number":6,"response":{"id":"r","object":"response","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","sequence_number":7,"delta":"why"}"#,
+            r#"{"type":"response.output_item.added","sequence_number":8,"item":{"type":"function_call","name":"f","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","sequence_number":9,"delta":"{"}"#,
+            r#"{"type":"response.output_text.delta","sequence_number":10,"delta":"again"}"#,
+            r#"{"type":"response.completed","sequence_number":11,"response":{"id":"r","object":"response","status":"completed","output":[]}}"#,
+        ],
+        // Responses API: endings.
+        &[
+            r#"{"type":"response.output_text.delta","delta":"x"}"#,
+            r#"{"type":"response.failed","response":{"error":{"message":"x"}}}"#,
+        ],
+        &[
+            r#"{"type":"response.output_text.delta","delta":"x"}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ],
+        &[
+            r#"{"type":"response.output_text.delta","delta":"x"}"#,
+            r#"{"type":"error","code":"server_error","message":"x"}"#,
+        ],
+        // Anthropic Messages: text, then late thinking and a tool call.
+        &[
+            r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"c","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"b"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"t"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"s"}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"f","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ],
+        &[
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        ],
+    ];
+
+    /// Facts a stream may have settled before a frame arrives.
+    const PRELUDES: &[&[&str]] = &[
+        &[],
+        &[r#"{"choices":[{"delta":{"content":"t"}}]}"#],
+        &[r#"{"choices":[{"delta":{"reasoning_content":"r","tool_calls":[{}]}}]}"#],
+        &[r#"{"choices":[{"delta":{"content":"t","reasoning_content":"r"}}]}"#],
+        &[r#"{"choices":[{"delta":{"content":"t","reasoning_content":"r","tool_calls":[{}]}}]}"#],
+    ];
+
+    /// Run `payloads` through the full parse, the way `complete_frame` does,
+    /// and check that every payload the prefilter would skip is one the full
+    /// parse recognizes without changing the facts, the summary or the data
+    /// gap. Returns how many it would skip.
+    fn prefiltered_frames_change_nothing(payloads: &[&[u8]]) -> usize {
+        let mut facts = Facts::default();
+        let mut summary = SseSummary::default();
+        let mut skipped = 0;
+        for payload in payloads {
+            let skip = std::str::from_utf8(payload)
+                .ok()
+                .and_then(skim::skim)
+                .is_some_and(|skim| facts.settled_by(&skim));
+            let before = (
+                (facts.text, facts.reasoning, facts.tool),
+                serde_json::to_value(&summary).unwrap(),
+            );
+            let outcome = serde_json::from_slice::<Frame<'_>>(payload)
+                .ok()
+                .map(|frame| (facts.observe(&frame, &mut summary), frame.kind() == "ping"));
+            if skip {
+                skipped += 1;
+                let shown = String::from_utf8_lossy(payload);
+                assert_eq!(outcome, Some((true, false)), "{shown}");
+                let after = (
+                    (facts.text, facts.reasoning, facts.tool),
+                    serde_json::to_value(&summary).unwrap(),
+                );
+                assert_eq!(after, before, "{shown}");
+            }
+        }
+        skipped
+    }
+
+    fn with_prelude<'a>(prelude: &[&'a str], payloads: &[&'a str]) -> Vec<&'a [u8]> {
+        prelude
+            .iter()
+            .chain(payloads)
+            .map(|payload| payload.as_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn prefiltered_frames_are_ones_the_full_parse_would_not_change_anything_for() {
+        for payloads in SHAPES.iter().chain(LATE_CHANGES) {
+            for prelude in PRELUDES {
+                prefiltered_frames_change_nothing(&with_prelude(prelude, payloads));
+            }
+        }
+        // The prefilter does skip the steady part of each protocol's stream.
+        for (stream, skips) in [(0, 4), (3, 2), (4, 2), (8, 5)] {
+            let skipped =
+                prefiltered_frames_change_nothing(&with_prelude(&[], LATE_CHANGES[stream]));
+            assert!(skipped >= skips, "stream {stream} skipped {skipped}");
+        }
+    }
+
+    #[test]
+    fn prefiltered_frames_stay_unchanged_under_random_edits() {
+        const SPLICES: &[&str] = &[
+            r#","finish_reason":"stop""#,
+            r#","finishReason":"STOP""#,
+            r#","stop_reason":"end_turn""#,
+            r#","error":{}"#,
+            r#","error":null"#,
+            r#","type":"ping""#,
+            r#","type":"error""#,
+            r#","type":"message_stop""#,
+            r#","type":"response.completed""#,
+            r#","type":"thinking""#,
+            r#","type":"tool_use""#,
+            r#","type":"text""#,
+            r#","object":"response""#,
+            r#","choices":[]"#,
+            r#","choices":{}"#,
+            r#","candidates":[]"#,
+            r#","text":"x""#,
+            r#","content":"x""#,
+            r#","delta":"x""#,
+            r#","thought":true"#,
+            r#","reasoning":"r""#,
+            r#","tool_calls":[{}]"#,
+            r#","functionCall":{}"#,
+            r#","n":1e999"#,
+            r#","n":-0.5"#,
+            r#","s":"😀""#,
+        ];
+        const BYTES: &[u8] = b"\"\\{}[],:01-.eE nul\t\x01a\xc3";
+        let corpus: Vec<&str> = SHAPES
+            .iter()
+            .chain(LATE_CHANGES)
+            .flat_map(|payloads| payloads.iter().copied())
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut skipped = 0;
+        for _ in 0..40_000 {
+            let mut payload = corpus[random(corpus.len())].as_bytes().to_vec();
+            for _ in 0..1 + random(3) {
+                let at = random(payload.len() + 1);
+                match random(4) {
+                    0 if !payload.is_empty() => {
+                        payload.remove(at.min(payload.len() - 1));
+                    }
+                    1 => payload.insert(at, BYTES[random(BYTES.len())]),
+                    _ => {
+                        let closers: Vec<usize> = payload
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| **b == b'}')
+                            .map(|(at, _)| at)
+                            .collect();
+                        if let Some(&close) = closers.get(random(closers.len().max(1))) {
+                            let splice = SPLICES[random(SPLICES.len())].as_bytes();
+                            payload.splice(close..close, splice.iter().copied());
+                        }
+                    }
+                }
+            }
+            let prelude = PRELUDES[random(PRELUDES.len())];
+            let mut frames: Vec<&[u8]> = prelude.iter().map(|p| p.as_bytes()).collect();
+            frames.push(&payload);
+            skipped += prefiltered_frames_change_nothing(&frames);
+        }
+        assert!(skipped > 1000, "only {skipped} edited frames were skipped");
     }
 }
