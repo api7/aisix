@@ -223,6 +223,12 @@ impl SsePrefix {
         } else {
             // Keep the most recent complete frames when the total reaches
             // the cap, so a long stream can still retain its terminal error.
+            if kept.len() > cap {
+                // Only a large frame kept alone exceeds the ring; drop its
+                // allocation with it rather than advancing past it.
+                *kept = BytesMut::new();
+                *truncated = true;
+            }
             let mut dropped = false;
             while kept.len() + self.frame.len() > cap {
                 let end = crate::sse::find_frame_end(kept).expect("captured complete SSE frame");
@@ -1161,10 +1167,8 @@ mod tests {
         body.push(error.as_bytes());
         let captured = take_tapped(body);
         assert!(captured.truncated);
-        assert!(captured.bytes.len() <= SUCCESS_SSE_TAP_BYTES);
-        assert!(captured.bytes.len() > SUCCESS_SSE_TAP_BYTES - 2 * delta.len());
-        assert!(captured.bytes.ends_with(error.as_bytes()));
-        assert!(captured.bytes.starts_with(b"data: "));
+        let deltas = (SUCCESS_SSE_TAP_BYTES - error.len()) / delta.len();
+        assert_eq!(captured.bytes, delta.repeat(deltas) + error);
     }
 
     #[test]
@@ -1180,8 +1184,15 @@ mod tests {
         for _ in 0..200 {
             body.push(delta.as_bytes());
         }
-        // A large frame that is not the last one leaves the ring again.
-        body.push(big.as_bytes());
+        // A large frame that is not the last one leaves the ring again, with
+        // the allocation it grew while arriving in pieces.
+        let (first, rest) = big.as_bytes().split_at(60 * 1024);
+        let (second, third) = rest.split_at(55 * 1024);
+        for piece in [first, second, third] {
+            body.push(piece);
+        }
+        body.push(delta.as_bytes());
+        assert!(body.prefix.lock().unwrap().bytes.capacity() <= SUCCESS_SSE_TAP_BYTES);
         for _ in 0..200 {
             body.push(delta.as_bytes());
             let prefix = body.prefix.lock().unwrap();

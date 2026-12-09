@@ -400,9 +400,15 @@ impl SseRecorder {
                 if intact {
                     self.reserve_summary(self.pending_len);
                 }
-                let room = self.buffer_cap().saturating_sub(self.pending.len());
-                self.pending
-                    .extend_from_slice(&part[..part.len().min(room)]);
+                let cap = self.buffer_cap();
+                let kept = &part[..part.len().min(cap.saturating_sub(self.pending.len()))];
+                let needed = self.pending.len() + kept.len();
+                if needed > self.pending.capacity() {
+                    // Grow geometrically, but never past what the budgets cover.
+                    let grown = needed.max(2 * self.pending.capacity()).min(cap);
+                    self.pending.reserve_exact(grown - self.pending.len());
+                }
+                self.pending.extend_from_slice(kept);
             }
             if end.is_some() {
                 self.complete_frame();
@@ -456,7 +462,7 @@ impl SseRecorder {
         s.last_ms = Some(self.last_byte_ms);
         let complete = self.pending.len() == self.pending_len;
         let lines = self.lines.take_frame();
-        let mut substantive = lines.substantive && !lines.keepalive && !lines.done;
+        let mut substantive = lines.substantive && !lines.keepalive && !lines.done && !lines.ping;
         s.data_frames += u64::from(lines.data);
         s.comment_frames += u64::from(lines.comment);
         if lines.data && complete && self.pending_len <= SUMMARY_FRAME_BYTES {
@@ -532,6 +538,8 @@ struct FrameLines {
     keepalive: bool,
     /// The only `data` line is `[DONE]`.
     done: bool,
+    /// The only `data` line is a bare `{"type":"ping"}` payload.
+    ping: bool,
 }
 
 impl LineScan {
@@ -591,7 +599,9 @@ impl LineScan {
             Some((len - start, head.get(start..).unwrap_or_default()))
         };
         if let Some((value_len, value)) = field(b"data") {
-            f.done = !f.data && value_len == 6 && value == b"[DONE]";
+            let sole = !f.data && value_len == value.len();
+            f.done = sole && value == b"[DONE]";
+            f.ping = sole && matches!(value, br#"{"type":"ping"}"# | br#"{"type": "ping"}"#);
             f.data = true;
             f.substantive |= value_len != 0;
         } else if let Some((_, value)) = field(b"event") {
@@ -994,6 +1004,75 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         let summary = capture.into_side().summary;
         assert_eq!(summary.classification_omission, None);
         assert_eq!(summary.has_text, Some(true));
+    }
+
+    #[test]
+    fn a_summary_only_buffer_never_outgrows_its_reservation() {
+        static BUDGET: Semaphore = Semaphore::const_new(SUMMARY_FRAME_BYTES);
+        let mut capture = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &BUDGET,
+        );
+        for size in [33 * 1024, 34 * 1024] {
+            let frame = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+                "x".repeat(size)
+            );
+            for piece in frame.as_bytes().chunks(4096) {
+                capture.feed(piece);
+                assert!(capture.pending.capacity() <= capture.summary_reserved);
+            }
+        }
+        assert_eq!(
+            BUDGET.available_permits(),
+            SUMMARY_FRAME_BYTES - capture.summary_reserved
+        );
+        capture.finish(SseEnd::Eof);
+        assert_eq!(BUDGET.available_permits(), SUMMARY_FRAME_BYTES);
+    }
+
+    #[test]
+    fn a_data_only_ping_stays_out_of_the_data_gap_with_or_without_a_buffer() {
+        static NO_CAPACITY: Semaphore = Semaphore::const_new(0);
+        static BUDGET: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(SUMMARY_BUDGET_BYTES));
+        let answer = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let mut buffered = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &BUDGET,
+        );
+        let mut unbuffered = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &NO_CAPACITY,
+        );
+        let feed = |bytes: &[u8], a: &mut SseRecorder, b: &mut SseRecorder| {
+            a.feed(bytes);
+            b.feed(bytes);
+        };
+        feed(answer, &mut buffered, &mut unbuffered);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        feed(
+            b"data: {\"type\":\"ping\"}\n\n",
+            &mut buffered,
+            &mut unbuffered,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        feed(answer, &mut buffered, &mut unbuffered);
+        let gap = |recorder: SseRecorder| recorder.into_side().summary.max_data_gap_ms;
+        let (buffered, unbuffered) = (gap(buffered), gap(unbuffered));
+        assert!(buffered >= 80, "{buffered}");
+        assert!(unbuffered >= 80, "{unbuffered}");
     }
 
     /// The `serde_json::Value` classification the typed parse replaced.

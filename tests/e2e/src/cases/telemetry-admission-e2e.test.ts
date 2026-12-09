@@ -47,11 +47,21 @@ async function startStack(): Promise<Stack | undefined> {
   const etcd = new EtcdClient();
   if (!(await etcd.ping())) return undefined;
 
-  const cp = await startMockControlPlane({ requireClientCert: true });
-  const sls = await startMockSls();
-  const primary = await startOpenAiUpstream({ status: 502 });
-  const secondary = await startOpenAiUpstream();
-  const batch = await startOpenAiUpstream({
+  const started: Partial<Stack> = {};
+  try {
+    return await seedStack(etcd, started);
+  } catch (error) {
+    await stopStack(started);
+    throw error;
+  }
+}
+
+async function seedStack(etcd: EtcdClient, started: Partial<Stack>): Promise<Stack> {
+  const cp = started.cp = await startMockControlPlane({ requireClientCert: true });
+  const sls = started.sls = await startMockSls();
+  const primary = started.primary = await startOpenAiUpstream({ status: 502 });
+  const secondary = started.secondary = await startOpenAiUpstream();
+  const batch = started.batch = await startOpenAiUpstream({
     scriptedResponses: [
       { nonStreamBody: { id: "batch-quota", object: "batch", status: "completed", output_file_id: "file-quota" } },
       { rawBody: ["gpt-4o-mini", "gpt-4o"].map((model, i) => JSON.stringify({
@@ -60,7 +70,7 @@ async function startStack(): Promise<Stack | undefined> {
       })).join("\n"), rawContentType: "application/jsonl" },
     ],
   });
-  const app = await spawnApp({
+  const app = started.app = await spawnApp({
     extra: { managed: cp.managed },
     extraEnv: { SLS_CRED_TRIAL_LOGS_AK_ID: "mock-id", SLS_CRED_TRIAL_LOGS_AK_SECRET: "mock-key" },
     awaitProxyListener: false,
@@ -104,13 +114,13 @@ async function startStack(): Promise<Stack | undefined> {
   return { app, cp, sls, primary, secondary, batch };
 }
 
-async function stopStack(stack: Stack | undefined): Promise<void> {
-  await stack?.app.exit();
-  await stack?.cp.close();
-  await stack?.sls.close();
-  await stack?.primary.close();
-  await stack?.secondary.close();
-  await stack?.batch.close();
+async function stopStack(stack: Partial<Stack> | undefined): Promise<void> {
+  await stack?.app?.exit();
+  await stack?.cp?.close();
+  await stack?.sls?.close();
+  await stack?.primary?.close();
+  await stack?.secondary?.close();
+  await stack?.batch?.close();
 }
 
 describe("control-plane usage admission", () => {
