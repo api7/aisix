@@ -718,13 +718,19 @@ async fn dispatch(
                     // on to the group's next target rather than ending the
                     // request a target behind it could have answered.
                     if !retryable
-                        && has_usable_fallback
                         && crate::dispatch::anthropic_platform_bridge(
                             &state.hub,
                             snapshot,
                             &target.model,
                         )
                         .is_some()
+                        && (has_usable_fallback
+                            || prepared_fallback(
+                                state,
+                                snapshot,
+                                &attempt_models[target_idx + 1..],
+                            )
+                            .await)
                     {
                         break;
                     }
@@ -752,6 +758,23 @@ async fn dispatch(
         )));
     }
     Err(last_err.unwrap_or(ProxyError::ProviderUnavailable))
+}
+
+/// Whether one of `rest` answers this route once its model is prepared (an
+/// application inference profile resolved). Asked only when a target has
+/// refused, so a request its first target answers looks up no fallback.
+async fn prepared_fallback(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    rest: &[crate::routing::AttemptModel],
+) -> bool {
+    for t in rest {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &t.model).await;
+        if counts_anthropic_tokens(state, snapshot, &t.model) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a target answers this route: an Anthropic-protocol upstream, or
