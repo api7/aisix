@@ -14,8 +14,8 @@ import {
 // `max_completion_tokens`, and its reasoning models reject the old name. A
 // caller that sends `max_tokens` through an `openai` key reaches the upstream
 // with `max_completion_tokens` whatever the model, from every inbound protocol
-// that ends in an upstream Chat Completions call. On an `azure-openai` key
-// only a reasoning deployment gets the rename. Every other parameter is
+// that ends in an upstream Chat Completions call, and so does every deployment
+// on an `azure-openai` key. Every other parameter is
 // forwarded as sent, and an operator's own `param_renames` on the key still
 // decides last.
 
@@ -113,7 +113,8 @@ const cases: Case[] = [
   },
   { label: "azure o-series deployment", key: "azure", inbound: "chat", upstreamModel: "prod-o3-deploy", want: { max_completion_tokens: 50 } },
   { label: "azure gpt-5-chat", key: "azure", inbound: "chat", upstreamModel: "gpt-5-chat", want: { max_completion_tokens: 50 } },
-  { label: "azure gpt-4o deployment", key: "azure", inbound: "chat", upstreamModel: "gpt-4o-prod", want: { max_tokens: 50 } },
+  { label: "azure gpt-4o deployment", key: "azure", inbound: "chat", upstreamModel: "gpt-4o-prod", want: { max_completion_tokens: 50 } },
+  { label: "azure custom deployment name", key: "azure", inbound: "chat", upstreamModel: "team-chat", want: { max_completion_tokens: 50 } },
   // A key's `default_body_fields` `max_tokens` fills in behind the caller: it
   // must not come back beside a converted cap, and it is converted itself.
   {
@@ -151,6 +152,14 @@ const cases: Case[] = [
     key: "azure-default-cap",
     inbound: "chat",
     upstreamModel: "gpt-5-default-deploy",
+    extra: { max_tokens: undefined },
+    want: { max_completion_tokens: 64 },
+  },
+  {
+    label: "azure gpt-4.1, key default max_tokens, caller sent no cap",
+    key: "azure-default-cap",
+    inbound: "chat",
+    upstreamModel: "gpt-41-default-deploy",
     extra: { max_tokens: undefined },
     want: { max_completion_tokens: 64 },
   },

@@ -9,18 +9,6 @@
 
 use serde_json::Value;
 
-/// Whether an Azure OpenAI deployment name names a reasoning model.
-/// Only the last `/`-separated segment is classified, literally and
-/// case-sensitively.
-pub fn is_azure_reasoning_deployment(deployment: &str) -> bool {
-    let name = deployment.rsplit('/').next().unwrap_or(deployment);
-    name.contains("o1")
-        || name.contains("o3")
-        || name.contains("o4")
-        || name.contains("gpt-5")
-        || name.contains("gpt-6")
-}
-
 /// Move `max_tokens` to `max_completion_tokens`; when the caller sent
 /// both, the explicit `max_completion_tokens` wins and `max_tokens` is
 /// dropped. Every other field is left as it is.
@@ -38,30 +26,6 @@ pub fn apply_max_completion_tokens(body: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn azure_openai_classification() {
-        for reasoning in [
-            "o1",
-            "my-o3-deployment",
-            "prod-o4-mini",
-            "gpt-5",
-            "gpt-5-chat",
-            "team-gpt-6",
-            "deployments/o1-preview",
-        ] {
-            assert!(is_azure_reasoning_deployment(reasoning), "{reasoning}");
-        }
-        for plain in [
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-35-turbo",
-            "O3-DEPLOY",
-            "GPT-5",
-        ] {
-            assert!(!is_azure_reasoning_deployment(plain), "{plain}");
-        }
-    }
 
     #[test]
     fn token_cap_renames_max_tokens() {
