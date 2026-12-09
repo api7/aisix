@@ -521,12 +521,12 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(body.stop_sequences).toEqual(["</done>"]);
     expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 512 });
     // Only the Bedrock-known betas, with the ones the body's own features
-    // need; the effort beta because Claude 4.5 takes `effort` as a beta.
+    // need; the body's `output_config.effort` takes none.
+    expect(body.output_config.effort).toBeDefined();
     expect(body.anthropic_beta).toEqual([
       "claude-code-20250219",
       "context-1m-2025-08-07",
       "context-management-2025-06-27",
-      "effort-2025-11-24",
       "fine-grained-tool-streaming-2025-05-14",
       "interleaved-thinking-2025-05-14",
     ]);
@@ -569,7 +569,6 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "claude-code-20250219",
       "context-1m-2025-08-07",
       "context-management-2025-06-27",
-      "effort-2025-11-24",
       "fine-grained-tool-streaming-2025-05-14",
       "interleaved-thinking-2025-05-14",
     ]);

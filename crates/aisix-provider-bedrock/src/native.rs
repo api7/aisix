@@ -52,7 +52,7 @@ impl BedrockBridge {
         drop(fetched);
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
-        platform::shape_request(&mut body, Platform::Bedrock, upstream_id, betas);
+        platform::shape_request(&mut body, Platform::Bedrock, betas);
         let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
@@ -158,7 +158,7 @@ impl BedrockBridge {
         // ARN path.
         let tail = upstream_id.rsplit('/').next().unwrap_or(upstream_id);
         let model_id = strip_region_prefix(tail);
-        let invoke = platform::bedrock_count_tokens_invoke_body(&body, upstream_id);
+        let invoke = platform::bedrock_count_tokens_invoke_body(&body);
         let bytes = Vec::from(
             aisix_gateway::json_body(&invoke)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,

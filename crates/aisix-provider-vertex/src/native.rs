@@ -91,7 +91,7 @@ impl VertexBridge {
         // takes; an unknown one is a 400 there.
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(platform::header_betas(Some(&headers)));
-        let betas = platform::shape_request(&mut body, Platform::Vertex, upstream_id, betas);
+        let betas = platform::shape_request(&mut body, Platform::Vertex, betas);
         let beta_header = HeaderName::from_static("anthropic-beta");
         headers.remove(&beta_header);
         if !betas.is_empty() {

@@ -1584,7 +1584,6 @@ struct CohereBilledUnits {
 fn shape_invoke_body(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     req: &ChatFormat,
-    upstream_id: &str,
     header_betas: Vec<String>,
 ) {
     for key in [
@@ -1604,20 +1603,7 @@ fn shape_invoke_body(
         }
     }
     aisix_provider_anthropic::platform::retain_bedrock_thinking_display(obj);
-    fold_claude_betas(obj, upstream_id, header_betas);
-}
-
-/// Add `betas` and the effort beta the body needs to a Claude body bound
-/// for Bedrock, keeping only the betas Bedrock takes.
-fn fold_claude_betas(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-    upstream_id: &str,
-    mut betas: Vec<String>,
-) {
-    if aisix_provider_anthropic::platform::effort_needs_beta(obj, upstream_id) {
-        betas.push(aisix_provider_anthropic::platform::EFFORT_BETA.to_string());
-    }
-    fold_betas(obj, betas);
+    fold_betas(obj, header_betas);
     aisix_provider_anthropic::platform::retain_bedrock_betas(obj);
 }
 
@@ -1682,7 +1668,7 @@ impl BedrockBridge {
             // URL-borne `model` into the /invoke body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                shape_invoke_body(obj, &req, upstream_id, header_betas(ctx));
+                shape_invoke_body(obj, &req, header_betas(ctx));
                 obj.remove("model");
                 obj.remove("stream");
                 obj.insert(
@@ -3425,7 +3411,8 @@ fn build_converse_additional_model_request_fields(
             }
         }
         aisix_provider_anthropic::platform::retain_bedrock_thinking_display(&mut fields);
-        fold_claude_betas(&mut fields, upstream_id, header_betas(ctx));
+        fold_betas(&mut fields, header_betas(ctx));
+        aisix_provider_anthropic::platform::retain_bedrock_betas(&mut fields);
     } else if let Some((name, value)) = crate::converse_req::reasoning_field(req, upstream_id)? {
         fields.insert(name.to_string(), value);
     }
