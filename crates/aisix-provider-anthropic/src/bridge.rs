@@ -27,9 +27,11 @@ use std::time::{Duration, Instant};
 use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding};
 
 use crate::wire::{
-    anthropic_needs_fetch, apply_auto_prompt_caching, build_request, response_into_chat_response,
-    split_system_with, AnthropicResponse, AnthropicStreamEvent, MediaUrls, StreamState,
+    anthropic_needs_fetch, apply_auto_prompt_caching, build_request, has_positional_system,
+    response_into_chat_response, split_system_with, AnthropicResponse, AnthropicStreamEvent,
+    MediaUrls, StreamState,
 };
+use aisix_gateway::instructions::with_system_placement_hint;
 
 /// Matches the API header that Anthropic bakes backwards-compat into.
 /// Pinned here rather than config-driven so each bridge version ships
@@ -406,7 +408,7 @@ impl Bridge for AnthropicBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let body = {
+        let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
                 keeps_mid_system(&url, &ctx.model),
@@ -414,9 +416,10 @@ impl Bridge for AnthropicBridge {
                 &fetched,
             )
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, false)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            outbound_bytes(&body)?
+            (outbound_bytes(&body)?, positional_system)
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -440,7 +443,11 @@ impl Bridge for AnthropicBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                return Err(with_system_placement_hint(
+                    map_http_error(status, resp).await,
+                    positional_system,
+                    &ctx.model,
+                ));
             }
 
             let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
@@ -475,7 +482,7 @@ impl Bridge for AnthropicBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let body = {
+        let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
                 keeps_mid_system(&url, &ctx.model),
@@ -483,9 +490,10 @@ impl Bridge for AnthropicBridge {
                 &fetched,
             )
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, true)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            outbound_bytes(&body)?
+            (outbound_bytes(&body)?, positional_system)
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -508,12 +516,14 @@ impl Bridge for AnthropicBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
+            return Err(with_system_placement_hint(
                 aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
                     map_http_error(status, resp)
                 })
                 .await,
-            );
+                positional_system,
+                &ctx.model,
+            ));
         }
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);

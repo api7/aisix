@@ -1627,10 +1627,12 @@ impl BedrockBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let client = self.build_client_from_ctx(ctx).await?;
+        let positional_system;
         let body_bytes = {
             let (system, messages) =
                 split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = aisix_provider_anthropic::wire::has_positional_system(&messages);
             // The `model` field is stripped below: /invoke keys the model
             // off the URL.
             let mut anthropic_req = build_request(&req, upstream_id, system, messages, false)?;
@@ -1695,10 +1697,13 @@ impl BedrockBridge {
         if let Some(tier) = native.service_tier.as_ref() {
             call = call.service_tier(tier.r#type().clone());
         }
-        let resp = call
-            .send()
-            .await
-            .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
+        let resp = call.send().await.map_err(|e| {
+            aisix_gateway::instructions::with_system_placement_hint(
+                crate::errors::sdk_error(e, started, deadline),
+                positional_system,
+                &ctx.model,
+            )
+        })?;
         let request_id = aws_sdk_bedrockruntime::operation::RequestId::request_id(&resp)
             .unwrap_or_default()
             .to_string();
@@ -2219,9 +2224,15 @@ fn build_converse_inputs(
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let (result, images) = tool_result_block(msg, index, id, claude, fetched)?;
                 pending_tool_results.push(result);
-                pending_tool_images.extend(images);
-                if let Some(point) = cache.point(tool_message_cache_control(msg)) {
-                    pending_tool_results.push(ContentBlock::CachePoint(point));
+                // The result's breakpoint covers its images too.
+                let point = cache
+                    .point(tool_message_cache_control(msg))
+                    .map(ContentBlock::CachePoint);
+                if images.is_empty() {
+                    pending_tool_results.extend(point);
+                } else {
+                    pending_tool_images.extend(images);
+                    pending_tool_images.extend(point);
                 }
             }
         }
@@ -2604,7 +2615,7 @@ fn converse_media_block(
 /// The text a tool result keeps when its only content was images moved
 /// beside it.
 const TOOL_RESULT_IMAGE_PLACEHOLDER: &str =
-    "[Tool returned an image - see the following user message]";
+    "[Tool returned an image - see the images after the tool results]";
 
 /// One `role:"tool"` message as a Converse `toolResult` block — its text,
 /// documents and video — and its images, which go beside the result in the

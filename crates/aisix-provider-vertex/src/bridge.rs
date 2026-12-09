@@ -60,8 +60,9 @@ mod native;
 // `StreamState` (the same decoder the direct Anthropic bridge uses).
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request as build_anthropic_request,
-    keeps_mid_system, response_into_chat_response, retain_cache_control_fields, split_system_with,
-    AnthropicResponse, AnthropicStreamEvent, MediaUrls, StreamState,
+    has_positional_system, keeps_mid_system, response_into_chat_response,
+    retain_cache_control_fields, split_system_with, AnthropicResponse, AnthropicStreamEvent,
+    MediaUrls, StreamState,
 };
 
 // Llama + the OpenAI-compatible MaaS family on Vertex use the OpenAI
@@ -1095,10 +1096,12 @@ impl VertexBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let positional_system;
         let body_value = {
             let (system, messages) =
                 split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = has_positional_system(&messages);
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -1146,7 +1149,11 @@ impl VertexBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                return Err(with_system_placement_hint(
+                    map_http_error(status, resp).await,
+                    positional_system,
+                    &ctx.model,
+                ));
             }
             let parsed: AnthropicResponse =
                 aisix_provider_anthropic::wire::decode_success_body(resp).await?;
@@ -1213,10 +1220,12 @@ impl VertexBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let positional_system;
         let body_value = {
             let (system, messages) =
                 split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = has_positional_system(&messages);
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, true)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -1263,12 +1272,14 @@ impl VertexBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
+            return Err(with_system_placement_hint(
                 aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
                     map_http_error(status, resp)
                 })
                 .await,
-            );
+                positional_system,
+                &ctx.model,
+            ));
         }
 
         // Native Anthropic SSE → ChatChunk, driven by the shared

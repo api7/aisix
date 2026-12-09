@@ -26,11 +26,16 @@ use crate::bridge::{
 
 /// Whether `/v1/messages` for `upstream_id` takes Bedrock's own Anthropic
 /// route: a Claude model, addressed by its id (region prefix or not), an
-/// inference profile ARN, or an application inference profile ARN once
-/// resolved ([`crate::profile`]). An unresolved application inference
-/// profile keeps the chat translation.
+/// inference profile ARN, an ARN with a path segment naming one (a custom
+/// model), or an application inference profile ARN once resolved
+/// ([`crate::profile`]). An unresolved application inference profile keeps
+/// the chat translation.
 pub(crate) fn serves_anthropic_messages(upstream_id: &str) -> bool {
     BedrockPublisher::from_model_id(upstream_id) == Some(BedrockPublisher::Anthropic)
+        || crate::bridge::is_arn(upstream_id)
+            && upstream_id.split('/').skip(1).any(|segment| {
+                BedrockPublisher::from_model_id(segment) == Some(BedrockPublisher::Anthropic)
+            })
 }
 
 impl BedrockBridge {
@@ -444,6 +449,7 @@ mod tests {
             "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
             "us.anthropic.claude-haiku-4-5-20251001-v1:0",
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:custom-model/anthropic.claude-3-haiku-20240307-v1:0:200k/abc123",
         ] {
             assert!(serves_anthropic_messages(id), "{id}");
         }

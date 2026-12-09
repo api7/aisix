@@ -76,7 +76,7 @@ const CHAT_COMPLETION = {
 const CLAUDE_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claudeprofile1";
 
 /** The default answer for each Bedrock operation the gateway calls. */
-const defaultReply: Responder = (r) => {
+const defaultReply: Responder = (r): Reply => {
   if (r.path === "/inference-profiles/claudeprofile1") {
     return {
       body: {
@@ -774,14 +774,19 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
           { id: "tooluse_b", type: "function", function: { name: "get_weather", arguments: "{}" } },
         ],
       },
-      { role: "tool", tool_call_id: "tooluse_a", content: [{ type: "text", text: "chart a" }, image] },
+      { role: "tool", tool_call_id: "tooluse_a", content: [{ type: "text", text: "chart a" }, image], cache_control: { type: "ephemeral" } },
       { role: "tool", tool_call_id: "tooluse_b", content: [{ type: "text", text: "chart b" }, image] },
     ];
     for (const [model, stream] of [["cc-claude", true], ["cc-gpt-bare", false]] as const) {
       const { result, sent } = await capture(() => chat({ model, stream, tools: TOOLS, messages }));
       expect(result.status, result.text).toBe(200);
       const turn = sent[0].body.messages[2].content;
-      expect(turn.map((b: any) => Object.keys(b)[0]), model).toEqual(["toolResult", "toolResult", "image", "image"]);
+      // Claude's breakpoint on the first result follows that result's image.
+      expect(turn.map((b: any) => Object.keys(b)[0]), model).toEqual(
+        model === "cc-claude"
+          ? ["toolResult", "toolResult", "image", "cachePoint", "image"]
+          : ["toolResult", "toolResult", "image", "image"],
+      );
       expect(turn[0].toolResult).toEqual({ toolUseId: "tooluse_a", content: [{ text: "chart a" }] });
       expect(turn[1].toolResult).toEqual({ toolUseId: "tooluse_b", content: [{ text: "chart b" }] });
       expect(turn[2].image.format).toBe("png");

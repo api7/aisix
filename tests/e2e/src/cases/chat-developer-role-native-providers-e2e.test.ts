@@ -40,6 +40,7 @@ const CHAT_STREAM_REPLY = [
   { choices: [], usage: CHAT_REPLY.usage },
 ].map((chunk) => `data: ${JSON.stringify({ id: CHAT_REPLY.id, ...chunk })}\n\n`).join("")
   + "data: [DONE]\n\n";
+const CLAUDE_SYSTEM_ERROR = "role 'system' is not supported on this model";
 const PLACEMENT_ERROR = "Chat template error: System message must be at the beginning.";
 const FIRST_ROLE_ERROR = "The system role is only allowed in the first message.";
 const UNRELATED_ERROR = "The requested maximum token count is out of range.";
@@ -153,6 +154,20 @@ async function startJsonUpstream(reply: unknown): Promise<RecordingUpstream> {
       if ((path.endsWith(":streamRawPredict") || path === "/v1/messages") && request.stream) {
         res.setHeader("content-type", "text/event-stream");
         res.end(ANTHROPIC_STREAM_REPLY);
+        return;
+      }
+      // A Claude model that rejects a positional system turn, as Haiku 4.5
+      // does on Bedrock.
+      if ((path.endsWith("/invoke") || path.endsWith(":rawPredict")) && path.includes("strict")
+        && request.messages?.some((m: { role: string }) => m.role === "system")) {
+        const bedrockInvoke = path.endsWith("/invoke");
+        res.writeHead(400, {
+          "content-type": "application/json",
+          ...(bedrockInvoke ? { "x-amzn-errortype": "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/" } : {}),
+        });
+        res.end(JSON.stringify(bedrockInvoke
+          ? { message: CLAUDE_SYSTEM_ERROR }
+          : { type: "error", error: { type: "invalid_request_error", message: CLAUDE_SYSTEM_ERROR } }));
         return;
       }
       res.setHeader("content-type", "application/json");
@@ -288,6 +303,12 @@ describe("system and developer instruction placement across protocols", () => {
       provider_key_id: vertexClaudePk.id,
     });
     await seed.createModel({
+      display_name: "dev-vertex-strict",
+      provider: "google",
+      model_name: "claude-haiku-4-5-strict",
+      provider_key_id: vertexClaudePk.id,
+    });
+    await seed.createModel({
       display_name: "dev-vertex-haiku",
       provider: "google",
       model_name: "claude-haiku-4-5@20251001",
@@ -324,6 +345,12 @@ describe("system and developer instruction placement across protocols", () => {
       display_name: "dev-bedrock-opus",
       provider: "bedrock",
       model_name: "us.anthropic.claude-opus-4-8",
+      provider_key_id: bedrockPk.id,
+    });
+    await seed.createModel({
+      display_name: "dev-bedrock-strict",
+      provider: "bedrock",
+      model_name: "us.anthropic.claude-haiku-4-5-strict-v1:0",
       provider_key_id: bedrockPk.id,
     });
     await seed.createModel({
@@ -431,7 +458,7 @@ describe("system and developer instruction placement across protocols", () => {
         "dev-compat-as-user", "dev-vertex-shim-as-user", "dev-vertex-partner-as-user",
         "dev-azure-as-user", "dev-bedrock-gpt-as-user", "dev-strict",
         "dev-failover", "dev-unrelated", "dev-renamed-history", "dev-strict-role",
-        "dev-vertex-haiku", "dev-vertex-opus-as-user", "dev-bedrock-haiku", "dev-bedrock-opus-as-user",
+        "dev-vertex-haiku", "dev-vertex-opus-as-user", "dev-vertex-strict", "dev-bedrock-strict", "dev-bedrock-haiku", "dev-bedrock-opus-as-user",
       ],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -847,6 +874,21 @@ describe("system and developer instruction placement across protocols", () => {
     expect(event!.error_message).toContain("mid_conversation_system to as_user");
     expect(event!.error_message).toContain('"dev-strict"');
   });
+
+  test.for(["dev-vertex-strict", "dev-bedrock-strict"])(
+    "%s: a Claude model rejecting a positional system turn gets the placement hint in usage",
+    async (model, ctx) => {
+      if (!etcdReachable) return ctx.skip();
+      const res = await post({ model, messages: [{ role: "user", content: "hi" }, { role: "system", content: "Reminder" }] }, "/v1/chat/completions");
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(JSON.stringify(body)).toContain(CLAUDE_SYSTEM_ERROR);
+      expect(JSON.stringify(body)).not.toContain("mid_conversation_system");
+      const events = await usageFor(res);
+      expect(events.at(-1)!.error_message).toContain("mid_conversation_system to as_user");
+      expect(events.at(-1)!.error_message).toContain(`"${model}"`);
+    },
+  );
 
   test.for([
     ["dev-renamed-history", PLACEMENT_ERROR, "history"],

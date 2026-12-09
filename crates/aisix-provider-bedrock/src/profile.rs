@@ -29,6 +29,10 @@ use crate::bridge::{auth_headers, BedrockSecret};
 
 /// How long a failed lookup stands before the next request asks again.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Most profiles the process remembers. A model id can be caller-minted
+/// (a wildcard model), so the map is bounded; past it a new ARN is served
+/// unresolved.
+const MAX_PROFILES: usize = 1024;
 /// Bound on one lookup, credentials included; it delays only the first
 /// request that names the profile.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,7 +45,9 @@ enum Entry {
 static PROFILES: LazyLock<RwLock<HashMap<String, Entry>>> = LazyLock::new(Default::default);
 
 pub(crate) fn is_application_profile(model_id: &str) -> bool {
-    model_id.starts_with("arn:") && model_id.contains(":application-inference-profile/")
+    model_id.starts_with("arn:")
+        && model_id.contains(":application-inference-profile/")
+        && crate::bridge::validate_model_id_chars(model_id).is_ok()
 }
 
 /// The model id an application inference profile ARN was resolved to.
@@ -65,15 +71,15 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
     if !is_application_profile(model_id) {
         return;
     }
-    let warned = match PROFILES
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(model_id)
-    {
-        Some(Entry::Resolved(_)) => return,
-        Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => return,
-        Some(Entry::Failed(_)) => true,
-        None => false,
+    let warned = {
+        let profiles = PROFILES.read().unwrap_or_else(PoisonError::into_inner);
+        match profiles.get(model_id) {
+            Some(Entry::Resolved(_)) => return,
+            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => return,
+            Some(Entry::Failed(_)) => true,
+            None if profiles.len() >= MAX_PROFILES => return,
+            None => false,
+        }
     };
     let entry =
         match tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, provider_key, model_id)).await {

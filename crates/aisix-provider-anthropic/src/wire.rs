@@ -572,6 +572,13 @@ fn place_system_turns(messages: &mut [AnthropicMessage<'_>], keep: bool) {
     }
 }
 
+/// Whether a translated body carries a mid-conversation `system` turn, for
+/// the operator hint on an upstream that rejects one
+/// ([`aisix_gateway::instructions::with_system_placement_hint`]).
+pub fn has_positional_system(messages: &[AnthropicMessage<'_>]) -> bool {
+    messages.iter().any(|m| m.role == "system")
+}
+
 /// Whether a target whose Messages API takes mid-conversation `system`
 /// turns gets them: unless the selected model's `mid_conversation_system`
 /// is `as_user`.
