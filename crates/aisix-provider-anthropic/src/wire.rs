@@ -3299,25 +3299,37 @@ fn concat_text_blocks(blocks: &[serde_json::Value]) -> String {
     out
 }
 
-/// Translate one Anthropic `image` or `document` block into the OpenAI
-/// `image_url` content part. Base64 sources become `data:` URLs; URL
-/// sources pass through. Documents map to `image_url` as well — the
-/// LiteLLM `_translate_anthropic_image_to_openai` behavior.
+/// Translate one Anthropic `image` or `document` block into an OpenAI
+/// content part. A base64 document becomes a `file` part, the only Chat
+/// part that carries a PDF; a base64 image becomes a `data:` URL in an
+/// `image_url` part. A URL source of either passes through as `image_url`,
+/// since a `file` part cannot reference a URL.
 fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
     let source = block.get("source")?;
-    let url = match source.get("type").and_then(serde_json::Value::as_str) {
+    let url = match source.get("type").and_then(Value::as_str) {
         Some("base64") => {
-            let media_type = source
-                .get("media_type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("application/octet-stream");
-            let data = source.get("data").and_then(serde_json::Value::as_str)?;
+            let data = source.get("data").and_then(Value::as_str)?;
+            let media_type = source.get("media_type").and_then(Value::as_str);
+            if block.get("type").and_then(Value::as_str) == Some("document") {
+                let filename = block
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("document.pdf");
+                let media_type = media_type.unwrap_or("application/pdf");
+                return Some(serde_json::json!({
+                    "type": "file",
+                    "file": {
+                        "file_data": format!("data:{media_type};base64,{data}"),
+                        "filename": filename,
+                    },
+                }));
+            }
+            let media_type = media_type.unwrap_or("application/octet-stream");
             format!("data:{media_type};base64,{data}")
         }
-        Some("url") => source
-            .get("url")
-            .and_then(serde_json::Value::as_str)?
-            .to_string(),
+        Some("url") => source.get("url").and_then(Value::as_str)?.to_string(),
         _ => return None,
     };
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
@@ -8620,7 +8632,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_image_url_and_document_become_image_parts() {
+    fn inbound_image_url_becomes_image_part_and_base64_document_a_file_part() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{
@@ -8630,6 +8642,9 @@ mod tests {
                     {"type": "document", "source": {
                         "type": "base64", "media_type": "application/pdf", "data": "cGRm"
                     }},
+                    {"type": "document", "title": "q3.pdf", "source": {
+                        "type": "base64", "media_type": "application/pdf", "data": "cGRm"
+                    }},
                 ],
             }],
         });
@@ -8637,9 +8652,12 @@ mod tests {
         let blocks = chat.messages[0].content_blocks.as_ref().unwrap();
         assert_eq!(blocks[0]["image_url"]["url"], "https://x.example/cat.png");
         assert_eq!(
-            blocks[1]["image_url"]["url"],
-            "data:application/pdf;base64,cGRm"
+            blocks[1],
+            serde_json::json!({"type": "file", "file": {
+                "file_data": "data:application/pdf;base64,cGRm", "filename": "document.pdf"
+            }})
         );
+        assert_eq!(blocks[2]["file"]["filename"], "q3.pdf");
     }
 
     #[test]

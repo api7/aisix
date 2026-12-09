@@ -479,6 +479,26 @@ describe("tool-result media across protocol conversion", () => {
     expect(result[1].document).toMatchObject({ format: "pdf", source: { bytes: PDF_B64 } });
   });
 
+  test("chat completions upstream, /v1/messages: a PDF document arrives as a file part, from a user turn and from a tool", async (ctx) => {
+    if (!ready(ctx)) return;
+    const pdf = { type: "document", source: { type: "base64", media_type: "application/pdf", data: PDF_B64 } };
+    const filePart = {
+      type: "file",
+      file: { file_data: `data:application/pdf;base64,${PDF_B64}`, filename: expect.any(String) },
+    };
+    const body = messagesLoop("tm-chat", [{ type: "text", text: "report:" }, pdf]);
+    body.messages[0] = { role: "user", content: [{ type: "text", text: "Summarise this." }, pdf] } as never;
+    const sent = await forwarded("/v1/messages", body);
+    expect(sent.messages[0]).toEqual({
+      role: "user",
+      content: [{ type: "text", text: "Summarise this." }, filePart],
+    });
+    expect(sent.messages.slice(2)).toEqual([
+      { role: "tool", tool_call_id: "call_1", content: "report:" },
+      { role: "user", content: [BOUNDARY, filePart] },
+    ]);
+  });
+
   test("chat completions upstream: one media message follows a run of tool results, before the next user turn", async (ctx) => {
     if (!ready(ctx)) return;
     const sent = await forwarded("/v1/responses", {
