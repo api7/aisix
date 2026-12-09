@@ -297,29 +297,32 @@ describe("tool-result media across protocol conversion", () => {
     parts: [{ inlineData: { mimeType: "image/png", data: PNG_B64 } }],
   };
 
-  test("gemini: every ingress nests the image in functionResponse.parts", async (ctx) => {
-    if (!ready(ctx)) return;
-    const bodies = [
-      await forwarded("/v1/responses", responsesLoop("tm-vertex-gemini", RESPONSES_OUTPUT)),
-      await forwarded("/v1/responses", responsesLoop("tm-studio-gemini", RESPONSES_OUTPUT)),
-      await forwarded("/v1/messages", messagesLoop("tm-vertex-gemini", MESSAGES_CONTENT)),
-      await forwarded("/v1/chat/completions", chatLoop("tm-vertex-gemini", CHAT_CONTENT)),
-    ];
-    for (const body of bodies) {
-      expect(body.contents).toHaveLength(3);
-      expect(body.contents[2].role).toBe("user");
-      expect(body.contents[2].parts).toHaveLength(1);
-      expect(body.contents[2].parts[0].functionResponse).toMatchObject(GEMINI_RESULT);
-    }
-  });
+  const GEMINI_CASES = [
+    ["/v1/responses → Vertex AI", "/v1/responses", () => responsesLoop("tm-vertex-gemini", RESPONSES_OUTPUT)],
+    ["/v1/responses → AI Studio", "/v1/responses", () => responsesLoop("tm-studio-gemini", RESPONSES_OUTPUT)],
+    ["/v1/messages → Vertex AI", "/v1/messages", () => messagesLoop("tm-vertex-gemini", MESSAGES_CONTENT)],
+    ["/v1/chat/completions → Vertex AI", "/v1/chat/completions", () => chatLoop("tm-vertex-gemini", CHAT_CONTENT)],
+  ] as const;
+  for (const [label, path, body] of GEMINI_CASES) {
+    test(`gemini, ${label}: the image is nested in functionResponse.parts`, async (ctx) => {
+      if (!ready(ctx)) return;
+      const sent = await forwarded(path, body());
+      expect(sent.contents).toHaveLength(3);
+      expect(sent.contents[2].role).toBe("user");
+      expect(sent.contents[2].parts).toHaveLength(1);
+      expect(sent.contents[2].parts[0].functionResponse).toMatchObject(GEMINI_RESULT);
+    });
+  }
 
-  test("anthropic: the image rides inside the tool_result", async (ctx) => {
-    if (!ready(ctx)) return;
-    for (const body of [
-      await forwarded("/v1/responses", responsesLoop("tm-claude", RESPONSES_OUTPUT)),
-      await forwarded("/v1/chat/completions", chatLoop("tm-claude", CHAT_CONTENT)),
-    ]) {
-      expect(body.messages.at(-1)).toEqual({
+  const ANTHROPIC_CASES = [
+    ["/v1/responses", () => responsesLoop("tm-claude", RESPONSES_OUTPUT)],
+    ["/v1/chat/completions", () => chatLoop("tm-claude", CHAT_CONTENT)],
+  ] as const;
+  for (const [path, body] of ANTHROPIC_CASES) {
+    test(`anthropic, ${path}: the image rides inside the tool_result`, async (ctx) => {
+      if (!ready(ctx)) return;
+      const sent = await forwarded(path, body());
+      expect(sent.messages.at(-1)).toEqual({
         role: "user",
         content: [
           {
@@ -332,25 +335,27 @@ describe("tool-result media across protocol conversion", () => {
           },
         ],
       });
-    }
-  });
+    });
+  }
 
-  test("bedrock converse: the image rides inside the toolResult from /v1/responses and /v1/messages", async (ctx) => {
-    if (!ready(ctx)) return;
-    for (const body of [
-      await forwarded("/v1/responses", responsesLoop("tm-nova", RESPONSES_OUTPUT)),
-      await forwarded("/v1/messages", messagesLoop("tm-nova", MESSAGES_CONTENT)),
-    ]) {
-      const result = body.messages.at(-1).content[0].toolResult;
+  const CONVERSE_CASES = [
+    ["/v1/responses", () => responsesLoop("tm-nova", RESPONSES_OUTPUT)],
+    ["/v1/messages", () => messagesLoop("tm-nova", MESSAGES_CONTENT)],
+  ] as const;
+  for (const [path, body] of CONVERSE_CASES) {
+    test(`bedrock converse, ${path}: the image rides inside the toolResult`, async (ctx) => {
+      if (!ready(ctx)) return;
+      const sent = await forwarded(path, body());
+      const result = sent.messages.at(-1).content[0].toolResult;
       expect(result.toolUseId).toBe("call_1");
       expect(result.content).toEqual([
         { text: "screenshot:" },
         { image: { format: "png", source: { bytes: PNG_B64 } } },
       ]);
-    }
-  });
+    });
+  }
 
-  test("chat completions upstream: converted tool media follow the tool messages in one user message", async (ctx) => {
+  test("chat completions upstream, /v1/responses: tool media follow the tool messages in one user message", async (ctx) => {
     if (!ready(ctx)) return;
     const viaResponses = await forwarded("/v1/responses", responsesLoop("tm-chat", RESPONSES_OUTPUT));
     expect(viaResponses.messages.slice(2)).toEqual([
@@ -385,6 +390,10 @@ describe("tool-result media across protocol conversion", () => {
       },
     ]);
 
+  });
+
+  test("chat completions upstream, /v1/messages: a media-only tool result leaves a placeholder", async (ctx) => {
+    if (!ready(ctx)) return;
     const viaMessages = await forwarded(
       "/v1/messages",
       messagesLoop("tm-chat", [MESSAGES_CONTENT[1]]),
