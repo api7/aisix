@@ -33,85 +33,103 @@ interface RecordedEvent {
   status_code: number;
 }
 
+interface Stack {
+  app: SpawnedApp;
+  cp: MockControlPlane;
+  sls: MockSls;
+  primary: OpenAiUpstream;
+  secondary: OpenAiUpstream;
+  batch: OpenAiUpstream;
+}
+
+/** A managed gateway of its own, so admission state never carries between tests. */
+async function startStack(): Promise<Stack | undefined> {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return undefined;
+
+  const cp = await startMockControlPlane({ requireClientCert: true });
+  const sls = await startMockSls();
+  const primary = await startOpenAiUpstream({ status: 502 });
+  const secondary = await startOpenAiUpstream();
+  const batch = await startOpenAiUpstream({
+    scriptedResponses: [
+      { nonStreamBody: { id: "batch-quota", object: "batch", status: "completed", output_file_id: "file-quota" } },
+      { rawBody: ["gpt-4o-mini", "gpt-4o"].map((model, i) => JSON.stringify({
+        id: `request-${i}`, custom_id: `line-${i}`,
+        response: { status_code: 200, body: { model, usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } } },
+      })).join("\n"), rawContentType: "application/jsonl" },
+    ],
+  });
+  const app = await spawnApp({
+    extra: { managed: cp.managed },
+    extraEnv: { SLS_CRED_TRIAL_LOGS_AK_ID: "mock-id", SLS_CRED_TRIAL_LOGS_AK_SECRET: "mock-key" },
+    awaitProxyListener: false,
+  });
+  const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
+  for (const [model, upstream] of [["admission-primary", primary], ["admission-secondary", secondary], ["admission-batch", batch]] as const) {
+    const pk = await seed.createProviderKey({ display_name: model, api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    await seed.createModel({ display_name: model, provider: "openai", model_name: "gpt-4o-mini", provider_key_id: pk.id });
+  }
+  await seed.createModel({
+    display_name: "admission-group",
+    routing: {
+      strategy: "failover",
+      targets: [{ model: "admission-primary" }, { model: "admission-secondary" }],
+      retries: 0,
+      max_fallbacks: 1,
+    },
+  });
+  await seed.createObservabilityExporter({
+    name: "trial-logs",
+    enabled: true,
+    kind: "aliyun_sls",
+    endpoint: sls.url,
+    project: "test",
+    logstore: LOGSTORE,
+    credential_ref: "trial_logs",
+  });
+  const keyId = randomUUID();
+  await seed.update("budget_policy", cp.envId, { fail_mode: "closed", closed_grace_seconds: GRACE_SECONDS });
+  await seed.update("budgets", randomUUID(), { scope: "api_key", scope_ref: keyId, period: "month" });
+  await seed.update("api_keys", keyId, { key_hash: createHash("sha256").update(KEY).digest("hex"), allowed_models: ["*"] });
+  const proxy = new ProxyClient(app.proxyUrl, KEY);
+  await waitConfigPropagation(async () => {
+    try {
+      return (await proxy.listModels()).status === 200;
+    } catch (error) {
+      if ((error as { cause?: { code?: string } }).cause?.code === "ECONNREFUSED") return false;
+      throw error;
+    }
+  });
+  return { app, cp, sls, primary, secondary, batch };
+}
+
+async function stopStack(stack: Stack | undefined): Promise<void> {
+  await stack?.app.exit();
+  await stack?.cp.close();
+  await stack?.sls.close();
+  await stack?.primary.close();
+  await stack?.secondary.close();
+  await stack?.batch.close();
+}
+
 describe("control-plane usage admission", () => {
   let app: SpawnedApp | undefined;
   let cp: MockControlPlane | undefined;
   let sls: MockSls | undefined;
-  let primary: OpenAiUpstream | undefined;
-  let secondary: OpenAiUpstream | undefined;
-  let batch: OpenAiUpstream | undefined;
+  let stack: Stack | undefined;
 
   const readRaw = (manager: MockControlPlane) => manager.telemetryBodies.flatMap(
     (body) => (JSON.parse(body) as { events: RecordedEvent[] }).events,
   );
 
   beforeAll(async () => {
-    const etcd = new EtcdClient();
-    if (!(await etcd.ping())) return;
-
-    cp = await startMockControlPlane({ requireClientCert: true });
-    sls = await startMockSls();
-    primary = await startOpenAiUpstream({ status: 502 });
-    secondary = await startOpenAiUpstream();
-    batch = await startOpenAiUpstream({
-      scriptedResponses: [
-        { nonStreamBody: { id: "batch-quota", object: "batch", status: "completed", output_file_id: "file-quota" } },
-        { rawBody: ["gpt-4o-mini", "gpt-4o"].map((model, i) => JSON.stringify({
-          id: `request-${i}`, custom_id: `line-${i}`,
-          response: { status_code: 200, body: { model, usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } } },
-        })).join("\n"), rawContentType: "application/jsonl" },
-      ],
-    });
-    app = await spawnApp({
-      extra: { managed: cp.managed },
-      extraEnv: { SLS_CRED_TRIAL_LOGS_AK_ID: "mock-id", SLS_CRED_TRIAL_LOGS_AK_SECRET: "mock-key" },
-      awaitProxyListener: false,
-    });
-    const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
-    for (const [model, upstream] of [["admission-primary", primary], ["admission-secondary", secondary], ["admission-batch", batch]] as const) {
-      const pk = await seed.createProviderKey({ display_name: model, api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
-      await seed.createModel({ display_name: model, provider: "openai", model_name: "gpt-4o-mini", provider_key_id: pk.id });
-    }
-    await seed.createModel({
-      display_name: "admission-group",
-      routing: {
-        strategy: "failover",
-        targets: [{ model: "admission-primary" }, { model: "admission-secondary" }],
-        retries: 0,
-        max_fallbacks: 1,
-      },
-    });
-    await seed.createObservabilityExporter({
-      name: "trial-logs",
-      enabled: true,
-      kind: "aliyun_sls",
-      endpoint: sls.url,
-      project: "test",
-      logstore: LOGSTORE,
-      credential_ref: "trial_logs",
-    });
-    const keyId = randomUUID();
-    await seed.update("budget_policy", cp.envId, { fail_mode: "closed", closed_grace_seconds: GRACE_SECONDS });
-    await seed.update("budgets", randomUUID(), { scope: "api_key", scope_ref: keyId, period: "month" });
-    await seed.update("api_keys", keyId, { key_hash: createHash("sha256").update(KEY).digest("hex"), allowed_models: ["*"] });
-    const proxy = new ProxyClient(app.proxyUrl, KEY);
-    await waitConfigPropagation(async () => {
-      try {
-        return (await proxy.listModels()).status === 200;
-      } catch (error) {
-        if ((error as { cause?: { code?: string } }).cause?.code === "ECONNREFUSED") return false;
-        throw error;
-      }
-    });
+    stack = await startStack();
+    ({ app, cp, sls } = stack ?? {});
   });
 
   afterAll(async () => {
-    await app?.exit();
-    await cp?.close();
-    await sls?.close();
-    await primary?.close();
-    await secondary?.close();
-    await batch?.close();
+    await stopStack(stack);
   });
 
   test("groups streamed failover, keeps exporting after cutoff and recovers real delivery failures", async (ctx) => {
@@ -215,7 +233,17 @@ describe("control-plane usage admission", () => {
   });
 
   test("detached batch-completion rows share the triggering request's admission", async (ctx) => {
-    if (!app || !cp || !batch) return ctx.skip();
+    // The test above leaves an unlimited admission answer standing.
+    const own = await startStack();
+    if (!own) return ctx.skip();
+    try {
+      await batchAdmission(own);
+    } finally {
+      await stopStack(own);
+    }
+  });
+
+  async function batchAdmission({ app, cp, batch }: Stack): Promise<void> {
     const manager = cp;
     const admissions: TelemetryAdmissionRequest[] = [];
     manager.telemetryAdmission = (body) => {
@@ -241,5 +269,5 @@ describe("control-plane usage admission", () => {
     expect(rows.map((row) => row.usage_request_id)).toEqual(Array(3).fill(poll.usage_request_id));
     expect(new Set(rows.map((row) => row.request_id)).size).toBe(3);
     expect(admissions.some(({ requests }) => requests.some((request) => request.usage_request_id === poll.usage_request_id))).toBe(true);
-  });
+  }
 });
