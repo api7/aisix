@@ -23,7 +23,8 @@ const PDF: &str = "application/pdf";
 /// and write each into its part: a `file` part — and, with `images`, a
 /// downloaded PDF that arrived as an `image_url` — becomes a `file` part
 /// with `file_data`; with `images`, any other image becomes a `data:` URL.
-/// Returns the context with the download time charged to its budget.
+/// Returns the context with the download time charged to its end-to-end
+/// budget.
 pub async fn inline_remote_media<'a, 'c>(
     req: Cow<'a, ChatFormat>,
     ctx: &'c BridgeContext,
@@ -40,7 +41,13 @@ pub async fn inline_remote_media<'a, 'c>(
     } else {
         fetch_media_urls(&req, ctx, Encoding::Base64, wanted).await?
     };
-    let ctx = fetched.charge(ctx);
+    // A streaming context with no end-to-end budget carries only the
+    // chunk-gap budget, which the downloads do not spend.
+    let ctx = if req.stream == Some(true) && ctx.non_streaming_deadline.is_none() {
+        Cow::Borrowed(ctx)
+    } else {
+        fetched.charge(ctx)
+    };
     let rewrites: Vec<(usize, usize, String)> = req
         .messages
         .iter()

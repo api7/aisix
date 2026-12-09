@@ -13,12 +13,13 @@
 //!
 //! A failed lookup (no `bedrock:GetInferenceProfile` permission, a network
 //! error) leaves the ARN unresolved, so the request is served as it would
-//! be without the lookup; the gateway warns once per ARN and asks again
-//! after [`RETRY_AFTER`].
+//! be without the lookup; the gateway warns once per ARN and provider key
+//! and asks again after [`RETRY_AFTER`]. A resolution is never undone by a
+//! later failure.
 //! <https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetInferenceProfile.html>
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use aisix_core::ProviderKey;
@@ -29,20 +30,20 @@ use crate::bridge::{auth_headers, BedrockSecret};
 
 /// How long a failed lookup stands before the next request asks again.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Most profiles the process remembers. A model id can be caller-minted
-/// (a wildcard model), so the map is bounded; past it a new ARN is served
-/// unresolved.
+/// Most profiles the process remembers resolved, and most failed lookups
+/// it holds back at once. A model id can be caller-minted (a wildcard
+/// model), so both are bounded: past the first a new ARN is served
+/// unresolved; failed lookups older than [`RETRY_AFTER`] are dropped first.
 const MAX_PROFILES: usize = 1024;
 /// Bound on one lookup, credentials included; it delays only the first
 /// request that names the profile.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-enum Entry {
-    Resolved(Arc<str>),
-    Failed(Instant),
-}
-
-static PROFILES: LazyLock<RwLock<HashMap<String, Entry>>> = LazyLock::new(Default::default);
+/// Resolved profiles, shared by every provider key: an ARN names one profile.
+static RESOLVED: LazyLock<RwLock<HashMap<String, Arc<str>>>> = LazyLock::new(Default::default);
+/// Failed lookups, per ARN and provider key — another key may be allowed to
+/// look the profile up — with when each failed.
+static FAILED: LazyLock<Mutex<HashMap<(String, u64), Instant>>> = LazyLock::new(Default::default);
 
 pub(crate) fn is_application_profile(model_id: &str) -> bool {
     model_id.starts_with("arn:")
@@ -55,14 +56,20 @@ pub(crate) fn resolved(model_id: &str) -> Option<Arc<str>> {
     if !is_application_profile(model_id) {
         return None;
     }
-    match PROFILES
+    RESOLVED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(model_id)
-    {
-        Some(Entry::Resolved(id)) => Some(id.clone()),
-        _ => None,
-    }
+        .cloned()
+}
+
+/// Which credentials a failed lookup used.
+fn key_fingerprint(provider_key: &ProviderKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    provider_key.api_key.hash(&mut hasher);
+    provider_key.api_base.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Resolve `model_id` if it is an application inference profile ARN the
@@ -71,47 +78,58 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
     if !is_application_profile(model_id) {
         return;
     }
+    if RESOLVED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(model_id)
+    {
+        return;
+    }
+    let failure_key = (model_id.to_string(), key_fingerprint(provider_key));
     let warned = {
-        let profiles = PROFILES.read().unwrap_or_else(PoisonError::into_inner);
-        match profiles.get(model_id) {
-            Some(Entry::Resolved(_)) => return,
-            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => return,
-            Some(Entry::Failed(_)) => true,
-            None if profiles.len() >= MAX_PROFILES => return,
-            None => false,
+        let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+        match failed.get(&failure_key) {
+            Some(at) if at.elapsed() < RETRY_AFTER => return,
+            Some(_) => true,
+            None => {
+                failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+                if failed.len() >= MAX_PROFILES {
+                    return;
+                }
+                false
+            }
         }
     };
-    let entry =
+    let failure =
         match tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, provider_key, model_id)).await {
-            Ok(Ok(id)) => Entry::Resolved(id.into()),
-            Ok(Err(error)) => {
-                if !warned {
-                    tracing::warn!(
-                        profile = model_id,
-                        %error,
-                        "could not resolve the Bedrock application inference profile; \
-                         its requests are served as for a model of unknown publisher \
-                         (the provider key needs bedrock:GetInferenceProfile)"
-                    );
+            Ok(Ok(id)) => {
+                let mut resolved = RESOLVED.write().unwrap_or_else(PoisonError::into_inner);
+                if resolved.len() < MAX_PROFILES {
+                    resolved.insert(model_id.to_string(), id.into());
                 }
-                Entry::Failed(Instant::now())
+                drop(resolved);
+                FAILED
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&failure_key);
+                return;
             }
-            Err(_) => {
-                if !warned {
-                    tracing::warn!(
-                        profile = model_id,
-                        timeout_secs = LOOKUP_TIMEOUT.as_secs(),
-                        "timed out resolving the Bedrock application inference profile; \
-                     its requests are served as for a model of unknown publisher"
-                    );
-                }
-                Entry::Failed(Instant::now())
-            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer within {}s", LOOKUP_TIMEOUT.as_secs()),
         };
-    PROFILES
-        .write()
+    if !warned {
+        tracing::warn!(
+            profile = model_id,
+            error = %failure,
+            "could not resolve the Bedrock application inference profile; \
+             its requests are served as for a model of unknown publisher \
+             (the provider key needs bedrock:GetInferenceProfile)"
+        );
+    }
+    FAILED
+        .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(model_id.to_string(), entry);
+        .insert(failure_key, Instant::now());
 }
 
 #[derive(Deserialize)]

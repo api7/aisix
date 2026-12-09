@@ -39,7 +39,8 @@ pub fn apply_default_token_cap(
     };
     if let Some(obj) = body.as_object_mut() {
         if let Some(cap) = obj.remove("max_completion_tokens") {
-            obj.insert(to.clone(), cap);
+            // A caller's cap already renamed there outranks the default.
+            obj.entry(to.clone()).or_insert(cap);
         }
     }
 }
@@ -75,6 +76,13 @@ mod tests {
         let mut body = json!({"max_tokens": 64});
         apply_default_token_cap(&mut body, &renames);
         assert_eq!(body, json!({"max_tokens": 64}));
+        let renamed = std::collections::HashMap::from([(
+            "max_completion_tokens".to_string(),
+            "max_output_tokens".to_string(),
+        )]);
+        let mut body = json!({"max_output_tokens": 50, "max_tokens": 64});
+        apply_default_token_cap(&mut body, &renamed);
+        assert_eq!(body, json!({"max_output_tokens": 50}));
         let mut body = json!({"max_tokens": 64});
         apply_default_token_cap(&mut body, &Default::default());
         assert_eq!(body, json!({"max_completion_tokens": 64}));
