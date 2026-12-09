@@ -1844,9 +1844,10 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = bedrock_structured_output(&req, upstream_id)
-            .and_then(|s| build_output_config(&req, &s));
-        if let Some(cfg) = output_config.or(native.output_config.clone()) {
+        let output_config = native.output_config.clone().or_else(|| {
+            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        });
+        if let Some(cfg) = output_config {
             call = call.output_config(cfg);
         }
         if let Some(tc) = tool_config {
@@ -1936,9 +1937,10 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = bedrock_structured_output(&req, upstream_id)
-            .and_then(|s| build_output_config(&req, &s));
-        if let Some(cfg) = output_config.or(native.output_config.clone()) {
+        let output_config = native.output_config.clone().or_else(|| {
+            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        });
+        if let Some(cfg) = output_config {
             call = call.output_config(cfg);
         }
         if let Some(tc) = tool_config {
@@ -3338,7 +3340,8 @@ fn clamped_temperature(req: &ChatFormat, constraints: Option<&ParamConstraints>)
 /// gateway translates into it — Claude's thinking controls, another
 /// publisher's `reasoning_effort` shape, `top_k`, and Claude's
 /// disable-parallel-tool-use switch. The gateway's translation wins over a
-/// caller field of the same name.
+/// caller field of the same name, except inside a caller's own
+/// `output_config`, whose members it only fills in.
 ///
 /// The second value is the `max_tokens` a translated Claude thinking budget
 /// needs when the caller sent none.
@@ -3356,8 +3359,23 @@ fn build_converse_additional_model_request_fields(
         thinking_max_tokens = write_thinking_budget(req, &mut extras);
         translate_reasoning_effort_to_anthropic(&mut extras)?;
         for name in ["thinking", "output_config", "anthropic_beta"] {
-            if let Some(value) = extras.remove(name) {
-                fields.insert(name.to_string(), value);
+            let Some(value) = extras.remove(name) else {
+                continue;
+            };
+            // A caller's native `output_config` is the more specific
+            // statement: the translation only fills what it left out.
+            match (fields.get_mut(name), value) {
+                (
+                    Some(serde_json::Value::Object(native)),
+                    serde_json::Value::Object(translated),
+                ) if name == "output_config" => {
+                    for (key, value) in translated {
+                        native.entry(key).or_insert(value);
+                    }
+                }
+                (_, value) => {
+                    fields.insert(name.to_string(), value);
+                }
             }
         }
         aisix_provider_anthropic::platform::retain_bedrock_thinking_display(&mut fields);

@@ -22,6 +22,28 @@ pub fn apply_max_completion_tokens(body: &mut Value) {
     obj.entry("max_completion_tokens").or_insert(max_tokens);
 }
 
+/// A default `max_tokens` (a key's `default_body_fields`) filled in after
+/// `param_renames` ran: converted as a caller's cap is, then given the
+/// operator's own rename of `max_completion_tokens`, which a caller's cap
+/// got before the default was added.
+pub fn apply_default_token_cap(
+    body: &mut Value,
+    renames: &std::collections::HashMap<String, String>,
+) {
+    apply_max_completion_tokens(body);
+    let Some(to) = renames
+        .get("max_completion_tokens")
+        .filter(|to| *to != "max_completion_tokens")
+    else {
+        return;
+    };
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(cap) = obj.remove("max_completion_tokens") {
+            obj.insert(to.clone(), cap);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +64,20 @@ mod tests {
         let mut body = json!({"max_tokens": 64, "max_completion_tokens": 128});
         apply_max_completion_tokens(&mut body);
         assert_eq!(body, json!({"max_completion_tokens": 128}));
+    }
+
+    #[test]
+    fn a_default_cap_takes_the_operator_rename() {
+        let renames = std::collections::HashMap::from([(
+            "max_completion_tokens".to_string(),
+            "max_tokens".to_string(),
+        )]);
+        let mut body = json!({"max_tokens": 64});
+        apply_default_token_cap(&mut body, &renames);
+        assert_eq!(body, json!({"max_tokens": 64}));
+        let mut body = json!({"max_tokens": 64});
+        apply_default_token_cap(&mut body, &Default::default());
+        assert_eq!(body, json!({"max_completion_tokens": 64}));
     }
 
     #[test]

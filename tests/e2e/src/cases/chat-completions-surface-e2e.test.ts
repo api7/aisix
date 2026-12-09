@@ -482,6 +482,7 @@ describe("the Provider Key Chat Completions surface", () => {
       url: GEMINI + ":generateContent",
       body: { generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema } },
     }]);
+    expect((sent[0] as any).body.generationConfig.responseJsonSchema).toEqual(schema);
     expect((sent[0] as any).body.generationConfig.responseSchema).toBeUndefined();
   });
 

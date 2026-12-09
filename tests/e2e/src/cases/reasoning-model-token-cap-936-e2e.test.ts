@@ -50,6 +50,8 @@ type Key =
   | "openai-default-cap"
   | "azure"
   | "azure-default-cap"
+  | "openai-default-cap-renamed"
+  | "azure-default-cap-renamed"
   | "openrouter";
 type Inbound = "chat" | "chat-stream" | "messages" | "responses";
 
@@ -155,6 +157,23 @@ const cases: Case[] = [
     extra: { max_tokens: undefined },
     want: { max_completion_tokens: 64 },
   },
+  // An operator's rename of the cap back to max_tokens covers a default too.
+  {
+    label: "openai, key default max_tokens renamed back, caller sent no cap",
+    key: "openai-default-cap-renamed",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-default",
+    extra: { max_tokens: undefined },
+    want: { max_tokens: 64 },
+  },
+  {
+    label: "azure, key default max_tokens renamed back, caller sent no cap",
+    key: "azure-default-cap-renamed",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-default-deploy",
+    extra: { max_tokens: undefined },
+    want: { max_tokens: 64 },
+  },
   {
     label: "azure gpt-4.1, key default max_tokens, caller sent no cap",
     key: "azure-default-cap",
@@ -239,6 +258,24 @@ describe("OpenAI receives max_completion_tokens", () => {
           provider: "azure",
           adapter: "azure-openai",
           request: { default_body_fields: { max_tokens: 64 } },
+        })
+      ).id,
+      "openai-default-cap-renamed": (
+        await seed.createProviderKey({
+          display_name: "k936-openai-default-cap-renamed",
+          api_key: "sk-mock",
+          api_base: `${plain.baseUrl}/v1`,
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_tokens" } },
+        })
+      ).id,
+      "azure-default-cap-renamed": (
+        await seed.createProviderKey({
+          display_name: "k936-azure-default-cap-renamed",
+          api_key: "azure-mock",
+          api_base: plain.baseUrl,
+          provider: "azure",
+          adapter: "azure-openai",
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_tokens" } },
         })
       ).id,
       openrouter: (

@@ -522,7 +522,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 512 });
     // Only the Bedrock-known betas, with the ones the body's own features
     // need; the body's `output_config.effort` takes none.
-    expect(body.output_config.effort).toBeDefined();
+    expect(body.output_config.effort).toBe("high");
     expect(body.anthropic_beta).toEqual([
       "claude-code-20250219",
       "context-1m-2025-08-07",

@@ -653,7 +653,7 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(&mut body, &r.default_body_fields);
         if chat_completions && !had_max_tokens {
-            aisix_provider_openai::reasoning::apply_max_completion_tokens(&mut body);
+            aisix_provider_openai::reasoning::apply_default_token_cap(&mut body, &r.param_renames);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {

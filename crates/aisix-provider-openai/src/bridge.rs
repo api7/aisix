@@ -454,7 +454,7 @@ fn apply_outbound_overrides<'a>(
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(body, &r.default_body_fields);
         if renames_token_cap && !had_max_tokens {
-            crate::reasoning::apply_max_completion_tokens(body);
+            crate::reasoning::apply_default_token_cap(body, &r.param_renames);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
