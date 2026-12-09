@@ -518,10 +518,9 @@ pub struct ChatFormat {
     pub top_k: Option<u64>,
     /// The exact `thinking.budget_tokens` of a `/v1/messages` caller whose
     /// thinking is `enabled`. `extra.reasoning_effort` still carries the
-    /// tier bucketed from it, for targets that take only a tier; a target
-    /// with a token-budget slot (Claude `thinking.budget_tokens`, Gemini 2.5
-    /// `thinkingBudget`) writes this exact budget instead of mapping the
-    /// tier back to one.
+    /// tier bucketed from it, for targets that take only a tier; Claude's
+    /// `thinking.budget_tokens` takes this exact budget instead of mapping
+    /// the tier back to one.
     #[serde(skip)]
     pub thinking_budget_tokens: Option<u64>,
     /// Whether the caller's own request asked to see the model's thoughts,

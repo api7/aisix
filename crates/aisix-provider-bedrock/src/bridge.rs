@@ -20,9 +20,6 @@
 
 use aisix_gateway::aws_auth::{AssumeRole, AwsAuth, AwsAuthMode, AwsAuthSpec};
 use aisix_gateway::instructions;
-use aisix_gateway::structured_output::{
-    response_into_fake_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
-};
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
     ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
@@ -62,11 +59,10 @@ use std::time::Instant;
 
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
-    claude_media_kind, message_cache_control, response_into_chat_response,
-    retain_cache_control_fields, split_system_with, structured_output_for,
-    tool_choice_states_a_preference, tool_message_cache_control,
-    translate_reasoning_effort_to_anthropic, write_thinking_budget, AnthropicResponse, MediaUrls,
-    StructuredOutput,
+    claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response,
+    retain_cache_control_fields, split_system_with, structured_output_schema,
+    tool_message_cache_control, translate_reasoning_effort_to_anthropic, write_thinking_budget,
+    AnthropicResponse, MediaUrls,
 };
 
 // Per-`ProviderKey` request override pipeline (#302 §5 / #340). The JSON-body
@@ -105,7 +101,7 @@ pub struct BedrockBridge {
     name: &'static str,
     /// HTTP client for the operation the SDK has no call for — the
     /// runtime's OpenAI-compatible Chat Completions endpoint.
-    http: HttpClient,
+    pub(crate) http: HttpClient,
     /// Test-only endpoint URL override. When set, the SDK config's
     /// `endpoint_url` is pinned to this value so wiremock can stand
     /// in for `bedrock-runtime.<region>.amazonaws.com`. Credentials,
@@ -240,7 +236,8 @@ impl BedrockPublisher {
     /// `global.`, `us-gov.`, `au.`, `ca.`, `jp.`, …) — see
     /// [`strip_region_prefix`] for the exact rule.
     pub fn from_model_id(model_id: &str) -> Option<Self> {
-        let stripped = strip_region_prefix(capability_id(model_id));
+        let capability = capability_id(model_id);
+        let stripped = strip_region_prefix(&capability);
         let (publisher_tag, _rest) = stripped.split_once('.')?;
         let tag_lower = publisher_tag.to_ascii_lowercase();
         let body_lower = stripped.to_ascii_lowercase();
@@ -280,16 +277,21 @@ impl BedrockPublisher {
     }
 }
 
-/// The model id a Bedrock ARN carries in its last path segment — an
-/// inference-profile ARN ends in the profile id (`us.anthropic.claude-…`).
-/// An application inference profile or provisioned throughput ARN ends in
-/// an opaque id, which names no publisher. A bare model id is unchanged.
-pub(crate) fn capability_id(model_id: &str) -> &str {
-    if is_arn(model_id) {
+/// The model id that decides what a Bedrock model id gets: an
+/// inference-profile ARN's last path segment (the profile id,
+/// `us.anthropic.claude-…`), the model an application inference profile
+/// routes to once [`crate::profile`] has resolved it, and a bare model id
+/// as it is. An unresolved application inference profile or a provisioned
+/// throughput ARN ends in an opaque id, which names no publisher.
+pub(crate) fn capability_id(model_id: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(resolved) = crate::profile::resolved(model_id) {
+        return std::borrow::Cow::Owned(resolved.to_string());
+    }
+    std::borrow::Cow::Borrowed(if is_arn(model_id) {
         model_id.rsplit('/').next().unwrap_or(model_id)
     } else {
         model_id
-    }
+    })
 }
 
 pub(crate) fn is_arn(model_id: &str) -> bool {
@@ -608,6 +610,7 @@ impl BedrockSecret {
 pub(crate) fn auth_headers(
     auth: &RequestAuth,
     region: &str,
+    method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
@@ -632,7 +635,7 @@ pub(crate) fn auth_headers(
         .map_err(|e| BridgeError::Config(format!("bedrock: build signing params: {e}")))?
         .into();
     let signable = aws_sigv4::http_request::SignableRequest::new(
-        "POST",
+        method,
         url,
         headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         aws_sigv4::http_request::SignableBody::Bytes(body),
@@ -1196,6 +1199,10 @@ impl Bridge for BedrockBridge {
         self.chat_cow(std::borrow::Cow::Borrowed(req), ctx).await
     }
 
+    async fn prepare_model(&self, provider_key: &aisix_core::ProviderKey, upstream_model: &str) {
+        crate::profile::resolve(&self.http, provider_key, upstream_model).await;
+    }
+
     fn serves_anthropic_messages(&self, upstream_model: &str) -> bool {
         crate::native::serves_anthropic_messages(upstream_model)
     }
@@ -1224,6 +1231,7 @@ impl Bridge for BedrockBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let publisher = resolve_publisher(upstream_id)?;
         if crate::openai_compat::serves(&req, upstream_id) {
             let endpoint = self.chat_completions_endpoint(ctx)?;
@@ -1272,6 +1280,7 @@ impl Bridge for BedrockBridge {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         resolve_publisher(upstream_id)?;
         if crate::openai_compat::serves(&req, upstream_id) {
             let endpoint = self.chat_completions_endpoint(ctx)?;
@@ -1279,29 +1288,6 @@ impl Bridge for BedrockBridge {
         }
         // InvokeModel and Converse take tools, not the legacy fields.
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
-        // The tool route's JSON only exists once the synthetic tool call
-        // has been assembled, so it cannot be streamed as it arrives.
-        // Run the request non-streaming — through `chat`, so each
-        // publisher keeps the wire it answers on — and fake-stream the
-        // translated result: the client sees an ordinary chunk sequence,
-        // and usage rides its own terminal chunk exactly as on a real
-        // stream.
-        if matches!(
-            bedrock_structured_output(&req, upstream_id),
-            StructuredOutput::Tool(_)
-        ) {
-            // The leg is not streaming, so it runs under the budget a
-            // non-streaming call would have got — the streaming budget
-            // this context carries bounds a chunk gap, not a completion.
-            let chunks = response_into_fake_stream_chunks(
-                self.chat_cow(req, &ctx.non_streaming_ctx()).await?,
-            );
-            return Ok(legacy.reply_stream(Box::pin(async_stream::stream! {
-                for chunk in chunks {
-                    yield Ok(chunk);
-                }
-            })));
-        }
         self.chat_converse_stream(req, ctx, upstream_id)
             .await
             .map(|stream| legacy.reply_stream(stream))
@@ -1314,7 +1300,7 @@ impl Bridge for BedrockBridge {
     ) -> Result<bytes::Bytes, BridgeError> {
         let model_id = upstream_model(ctx)?;
         validate_model_id_chars(model_id)?;
-        if !strip_region_prefix(capability_id(model_id)).starts_with("cohere.rerank-") {
+        if !strip_region_prefix(&capability_id(model_id)).starts_with("cohere.rerank-") {
             return Err(BridgeError::InvalidRequest(
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
             ));
@@ -1624,25 +1610,13 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
-        // The Anthropic request builder reads the Claude family version
-        // off the model name to pick a structured-output shape, and
-        // `anthropic.claude-…` is not a name it can read. Hand it the
-        // Claude name the Bedrock id carries; the `model` field it lands
-        // in is stripped below, since /invoke keys the model off the URL.
-        // The Anthropic builder sizes a thinking budget against
-        // `max_tokens`, so the caller's cap has to be there under either
-        // name before it runs.
+        // The caller's cap goes in as `max_tokens` under either name.
         let mut req = req;
         if req.max_tokens.is_none() {
             if let Some(cap) = crate::converse_req::max_tokens(&req) {
                 req.to_mut().max_tokens = Some(cap);
             }
         }
-        let anthropic_model = bedrock_claude_model_name(upstream_id).unwrap_or(upstream_id);
-        let synthetic_json_tool = matches!(
-            structured_output_for(&req, anthropic_model),
-            StructuredOutput::Tool(_)
-        );
         // Every intermediate stays inside this block, so only the wire
         // bytes are alive while the upstream is awaited.
         let urls = MediaUrls::Refused("Claude on Amazon Bedrock");
@@ -1653,10 +1627,15 @@ impl BedrockBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let client = self.build_client_from_ctx(ctx).await?;
+        let positional_system;
         let body_bytes = {
-            let (system, messages) = split_system_with(&req, Some(anthropic_model), urls, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
-            let mut anthropic_req = build_request(&req, anthropic_model, system, messages, false)?;
+            let (system, messages) =
+                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                    .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = aisix_provider_anthropic::wire::has_positional_system(&messages);
+            // The `model` field is stripped below: /invoke keys the model
+            // off the URL.
+            let mut anthropic_req = build_request(&req, upstream_id, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
@@ -1718,10 +1697,13 @@ impl BedrockBridge {
         if let Some(tier) = native.service_tier.as_ref() {
             call = call.service_tier(tier.r#type().clone());
         }
-        let resp = call
-            .send()
-            .await
-            .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
+        let resp = call.send().await.map_err(|e| {
+            aisix_gateway::instructions::with_system_placement_hint(
+                crate::errors::sdk_error(e, started, deadline),
+                positional_system,
+                &ctx.model,
+            )
+        })?;
         let request_id = aws_sdk_bedrockruntime::operation::RequestId::request_id(&resp)
             .unwrap_or_default()
             .to_string();
@@ -1731,9 +1713,6 @@ impl BedrockBridge {
         let mut chat = response_into_chat_response(parsed);
         if chat.id.is_empty() {
             chat.id = request_id;
-        }
-        if synthetic_json_tool {
-            unwrap_json_tool_call(&mut chat);
         }
         Ok(chat)
     }
@@ -1836,14 +1815,7 @@ impl BedrockBridge {
         let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
-        // A caller's `response_format` becomes one of two request shapes
-        // here, picked by whether the model constrains its own decoding.
-        let structured = bedrock_structured_output(&req, upstream_id);
-        let json_tool_schema = match &structured {
-            StructuredOutput::Tool(schema) => Some(schema),
-            _ => None,
-        };
-        let tool_config = build_tool_config(&req, json_tool_schema, publisher, upstream_id)?;
+        let tool_config = build_tool_config(&req, publisher)?;
         let mut parts = ConverseParts::build(
             &req,
             upstream_id,
@@ -1872,11 +1844,10 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = match &structured {
-            StructuredOutput::Native(schema) => build_output_config(&req, schema),
-            _ => None,
-        };
-        if let Some(cfg) = output_config.or(native.output_config.clone()) {
+        let output_config = native.output_config.clone().or_else(|| {
+            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        });
+        if let Some(cfg) = output_config {
             call = call.output_config(cfg);
         }
         if let Some(tc) = tool_config {
@@ -1912,9 +1883,6 @@ impl BedrockBridge {
             .to_string();
         let mut chat = converse_output_into_chat_response(resp, upstream_id);
         chat.id = request_id;
-        if json_tool_schema.is_some() {
-            unwrap_json_tool_call(&mut chat);
-        }
         Ok(chat)
     }
 
@@ -1940,10 +1908,7 @@ impl BedrockBridge {
         let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
-        // Only the native structured-output shape reaches this path —
-        // `chat_stream` diverts the tool route before it gets here,
-        // because a tool call cannot be streamed before it is complete.
-        let tool_config = build_tool_config(&req, None, publisher, upstream_id)?;
+        let tool_config = build_tool_config(&req, publisher)?;
         let mut parts = ConverseParts::build(
             &req,
             upstream_id,
@@ -1972,11 +1937,10 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = match bedrock_structured_output(&req, upstream_id) {
-            StructuredOutput::Native(schema) => build_output_config(&req, &schema),
-            _ => None,
-        };
-        if let Some(cfg) = output_config.or(native.output_config.clone()) {
+        let output_config = native.output_config.clone().or_else(|| {
+            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        });
+        if let Some(cfg) = output_config {
             call = call.output_config(cfg);
         }
         if let Some(tc) = tool_config {
@@ -2135,14 +2099,8 @@ impl ConverseParts {
             .then(|| crate::converse_req::neutralize_tool_history(req))
             .flatten();
         let history = neutralized.as_ref().unwrap_or(req);
-        let (systems, messages) = build_converse_inputs(
-            history,
-            publisher,
-            upstream_id,
-            fetched,
-            auto_cache_ttl,
-            guarded,
-        )?;
+        let (systems, messages) =
+            build_converse_inputs(history, publisher, fetched, auto_cache_ttl, guarded)?;
         let (additional, thinking_max_tokens) =
             build_converse_additional_model_request_fields(req, upstream_id, tool_config, ctx)?;
         let inference = build_inference_config(
@@ -2180,7 +2138,6 @@ impl ConverseParts {
 fn build_converse_inputs(
     req: &ChatFormat,
     publisher: Option<BedrockPublisher>,
-    upstream_id: &str,
     fetched: &FetchedMedia,
     auto_cache_ttl: Option<&str>,
     guarded: bool,
@@ -2212,8 +2169,10 @@ fn build_converse_inputs(
         }
     }
     let mut messages: Vec<BedrockMessage> = Vec::new();
-    // Parallel tool calls return in one Converse user message.
+    // Parallel tool calls return in one Converse user message, their
+    // results first and the results' images after them.
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
+    let mut pending_tool_images: Vec<ContentBlock> = Vec::new();
 
     // Converse has no slot for replayed reasoning, so skip reasoning-only
     // turns before grouping adjacent tool results.
@@ -2224,10 +2183,9 @@ fn build_converse_inputs(
     for (index, msg) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
-            messages.push(build_message(
-                ConversationRole::User,
-                std::mem::take(&mut pending_tool_results),
-            )?);
+            let mut blocks = std::mem::take(&mut pending_tool_results);
+            blocks.append(&mut pending_tool_images);
+            messages.push(build_message(ConversationRole::User, blocks)?);
         }
         match msg.role {
             Role::System | Role::Developer => {
@@ -2266,22 +2224,24 @@ fn build_converse_inputs(
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                pending_tool_results.extend(tool_result_blocks(
-                    msg,
-                    index,
-                    id,
-                    claude,
-                    fetched,
-                    tool_result_images_inline(upstream_id),
-                )?);
-                if let Some(point) = cache.point(tool_message_cache_control(msg)) {
-                    pending_tool_results.push(ContentBlock::CachePoint(point));
+                let (result, images) = tool_result_block(msg, index, id, claude, fetched)?;
+                pending_tool_results.push(result);
+                // The result's breakpoint covers its images too.
+                let point = cache
+                    .point(tool_message_cache_control(msg))
+                    .map(ContentBlock::CachePoint);
+                if images.is_empty() {
+                    pending_tool_results.extend(point);
+                } else {
+                    pending_tool_images.extend(images);
+                    pending_tool_images.extend(point);
                 }
             }
         }
     }
     // Flush any trailing tool results (a conversation ending on a result).
     if !pending_tool_results.is_empty() {
+        pending_tool_results.append(&mut pending_tool_images);
         messages.push(build_message(ConversationRole::User, pending_tool_results)?);
     }
     // Converse requires the roles to alternate, so consecutive turns of
@@ -2326,6 +2286,8 @@ enum CachePoints {
 
 impl CachePoints {
     fn for_publisher(publisher: Option<BedrockPublisher>) -> Self {
+        // Only Claude and Nova accept a `cachePoint`; other publishers'
+        // models reject one with a 403.
         match publisher {
             Some(BedrockPublisher::Anthropic) => Self::Claude,
             Some(BedrockPublisher::AmazonNova) => Self::Nova,
@@ -2652,29 +2614,22 @@ fn converse_media_block(
     Ok(ContentBlock::Document(block))
 }
 
-/// Whether this model takes an image inside `toolResult.content`. Claude
-/// does; OpenAI's GPT models on Bedrock reject it there, so their tool
-/// result's images travel beside it in the same turn.
-fn tool_result_images_inline(upstream_id: &str) -> bool {
-    !crate::openai_compat::is_openai_gpt(capability_id(upstream_id))
-}
-
 /// The text a tool result keeps when its only content was images moved
 /// beside it.
 const TOOL_RESULT_IMAGE_PLACEHOLDER: &str =
-    "[Tool returned an image - see the following user message]";
+    "[Tool returned an image - see the images after the tool results]";
 
 /// One `role:"tool"` message as a Converse `toolResult` block — its text,
-/// images and documents — followed by any images the model only takes
-/// beside the result.
-fn tool_result_blocks(
+/// documents and video — and its images, which go beside the result in the
+/// same user message for every model: several publishers' models reject an
+/// image inside `toolResult.content`, and every model takes one beside it.
+fn tool_result_block(
     msg: &ChatMessage,
     index: usize,
     id: String,
     claude: bool,
     fetched: &FetchedMedia,
-    images_inline: bool,
-) -> Result<Vec<ContentBlock>, BridgeError> {
+) -> Result<(ContentBlock, Vec<ContentBlock>), BridgeError> {
     let parts: Vec<ContentBlock> = match msg.content_blocks.as_deref() {
         None => vec![ContentBlock::Text(msg.content_str().to_string())],
         Some(blocks) => {
@@ -2702,9 +2657,6 @@ fn tool_result_blocks(
     for part in parts {
         match part {
             ContentBlock::Text(t) => content.push(ToolResultContentBlock::Text(t)),
-            ContentBlock::Image(img) if images_inline => {
-                content.push(ToolResultContentBlock::Image(img))
-            }
             ContentBlock::Image(img) => siblings.push(ContentBlock::Image(img)),
             ContentBlock::Document(doc) => content.push(ToolResultContentBlock::Document(doc)),
             ContentBlock::Video(video) => content.push(ToolResultContentBlock::Video(video)),
@@ -2728,9 +2680,7 @@ fn tool_result_blocks(
         .set_content(Some(content))
         .build()
         .map_err(|e| BridgeError::Config(format!("bedrock converse: build tool_result: {e}")))?;
-    let mut out = vec![ContentBlock::ToolResult(block)];
-    out.extend(siblings);
-    Ok(out)
+    Ok((ContentBlock::ToolResult(block), siblings))
 }
 
 /// Merge adjacent Converse messages of the same role, keeping their blocks
@@ -3328,8 +3278,7 @@ fn pk_param_constraints(ctx: &BridgeContext) -> Option<&ParamConstraints> {
 /// today, so `max_tokens` / `top_p` are forwarded unclamped (no
 /// constraint field exists for them).
 /// `thinking_max_tokens` is the `max_tokens` a translated thinking budget
-/// needs when the caller sent none; see
-/// [`translate_reasoning_effort_to_anthropic`].
+/// needs when the caller sent none; see [`write_thinking_budget`].
 fn build_inference_config(
     req: &ChatFormat,
     upstream_id: &str,
@@ -3391,7 +3340,8 @@ fn clamped_temperature(req: &ChatFormat, constraints: Option<&ParamConstraints>)
 /// gateway translates into it — Claude's thinking controls, another
 /// publisher's `reasoning_effort` shape, `top_k`, and Claude's
 /// disable-parallel-tool-use switch. The gateway's translation wins over a
-/// caller field of the same name.
+/// caller field of the same name, except inside a caller's own
+/// `output_config`, whose members it only fills in.
 ///
 /// The second value is the `max_tokens` a translated Claude thinking budget
 /// needs when the caller sent none.
@@ -3406,16 +3356,26 @@ fn build_converse_additional_model_request_fields(
     let claude = BedrockPublisher::from_model_id(upstream_id) == Some(BedrockPublisher::Anthropic);
     if claude {
         let mut extras = req.extra.clone();
-        let budget_max_tokens = write_thinking_budget(req, &mut extras);
-        thinking_max_tokens = translate_reasoning_effort_to_anthropic(
-            &mut extras,
-            bedrock_claude_model_name(upstream_id).unwrap_or(upstream_id),
-            crate::converse_req::max_tokens(req),
-        )?
-        .or(budget_max_tokens);
+        thinking_max_tokens = write_thinking_budget(req, &mut extras);
+        translate_reasoning_effort_to_anthropic(&mut extras)?;
         for name in ["thinking", "output_config", "anthropic_beta"] {
-            if let Some(value) = extras.remove(name) {
-                fields.insert(name.to_string(), value);
+            let Some(value) = extras.remove(name) else {
+                continue;
+            };
+            // A caller's native `output_config` is the more specific
+            // statement: the translation only fills what it left out.
+            match (fields.get_mut(name), value) {
+                (
+                    Some(serde_json::Value::Object(native)),
+                    serde_json::Value::Object(translated),
+                ) if name == "output_config" => {
+                    for (key, value) in translated {
+                        native.entry(key).or_insert(value);
+                    }
+                }
+                (_, value) => {
+                    fields.insert(name.to_string(), value);
+                }
             }
         }
         aisix_provider_anthropic::platform::retain_bedrock_thinking_display(&mut fields);
@@ -3435,12 +3395,10 @@ fn build_converse_additional_model_request_fields(
             }
         }
     }
-    // Claude 4.5 and later take the switch beside `toolConfig`; Converse
-    // rejects a `type` there once `toolConfig.toolChoice` names one.
+    // Claude takes the switch beside `toolConfig`; Converse rejects a
+    // `type` there once `toolConfig.toolChoice` names one.
     if let (true, Some(tc), Some(parallel)) = (
-        claude
-            && bedrock_claude_model_name(upstream_id)
-                .is_some_and(aisix_provider_anthropic::wire::supports_native_structured_output),
+        claude,
         tool_config,
         req.extra
             .get("parallel_tool_calls")
@@ -3457,56 +3415,22 @@ fn build_converse_additional_model_request_fields(
     Ok((fields, thinking_max_tokens))
 }
 
-/// Decide what a request's OpenAI `response_format` becomes on Bedrock.
-///
-/// For Claude the decision is the Anthropic crate's — same gate, same
-/// schema sealing and limits — asked with the Claude model name Bedrock's
-/// id *carries* rather than the id itself, which that gate cannot read.
-/// Every model that is not a Claude one takes [`StructuredOutput::Tool`];
-/// a model of another publisher gets the caller's schema as sent, since
-/// Claude's schema subset is not its contract, while an ARN naming no
-/// model keeps the Claude-safe schema. AWS's native structured output on
-/// Converse covers the same Claude families Anthropic's own API does.
-fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> StructuredOutput {
+/// The schema a request's OpenAI `response_format` sends as Converse's
+/// `outputConfig.textFormat`, for every model. Claude, and an ARN naming
+/// no publisher, get the Anthropic crate's schema — sealed and within
+/// Claude's subset; a model of another publisher gets the caller's schema
+/// as sent, since Claude's subset is not its contract.
+fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<serde_json::Value> {
     if !matches!(
         BedrockPublisher::from_model_id(upstream_id),
         None | Some(BedrockPublisher::Anthropic)
     ) {
-        return match req
+        return req
             .extra
             .get("response_format")
-            .and_then(aisix_gateway::structured_output::json_schema_from_response_format)
-        {
-            Some(schema) => StructuredOutput::Tool(schema),
-            None => StructuredOutput::None,
-        };
+            .and_then(aisix_gateway::structured_output::json_schema_from_response_format);
     }
-    structured_output_for(
-        req,
-        bedrock_claude_model_name(upstream_id).unwrap_or(upstream_id),
-    )
-}
-
-/// Pull the Anthropic model name out of a Bedrock model id:
-/// `anthropic.claude-sonnet-4-5-20250929-v1:0` and its region-prefixed
-/// (`us.anthropic.…`) and ARN (`arn:…:inference-profile/us.anthropic.…`)
-/// spellings all yield `claude-sonnet-4-5-20250929-v1:0`.
-///
-/// `None` for every other id — another publisher, or a
-/// provisioned-model / application-inference-profile ARN whose last
-/// segment is an opaque id. An opaque id names a model the gateway
-/// cannot identify, so it takes the tool path, which works regardless.
-fn bedrock_claude_model_name(model_id: &str) -> Option<&str> {
-    // An inference-profile or provisioned-model ARN carries the model id
-    // in its last path segment; a bare id has no `/` and is unchanged.
-    let tail = model_id.rsplit('/').next().unwrap_or(model_id);
-    let (tag, rest) = strip_region_prefix(tail).split_once('.')?;
-    if !tag.eq_ignore_ascii_case("anthropic") {
-        return None;
-    }
-    rest.get(..6)
-        .is_some_and(|head| head.eq_ignore_ascii_case("claude"))
-        .then_some(rest)
+    structured_output_schema(req)
 }
 
 /// The `outputConfig` carrying a schema Bedrock constrains decoding to.
@@ -3563,43 +3487,18 @@ const DEFAULT_JSON_SCHEMA_NAME: &str = "structured_output";
 /// References:
 /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-tool_choice>,
 /// <https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolChoice.html>
-///
-/// `json_tool_schema` is the structured-output tool route: a schema to
-/// append as the synthetic [`JSON_TOOL_NAME`] tool and force the model
-/// onto. Forcing is what makes the reply JSON rather than a suggestion
-/// the model may ignore, and three things outrank it — a `tool_choice`
-/// the caller set themselves, extended thinking (which Anthropic rejects
-/// beside a forced choice), and a publisher whose Converse
-/// implementation has no `toolChoice` at all. Each leaves the synthetic
-/// tool on offer under the model's own `auto`.
 fn build_tool_config(
     req: &ChatFormat,
-    json_tool_schema: Option<&serde_json::Value>,
     publisher: Option<BedrockPublisher>,
-    upstream_id: &str,
 ) -> Result<Option<ToolConfiguration>, BridgeError> {
     // OpenAI `tool_choice:"none"` means "don't call any tool this turn".
     // Converse has no `none`, so send no toolConfig — the model answers
     // in prose, honouring the user-visible contract (no tool call). Tool
     // visibility is lost, but that matches the intent of "none".
-    //
-    // A `response_format` asking for JSON contradicts it: the JSON has
-    // to come out of a tool call on this route. The schema wins — the
-    // caller's `response_format` is the more specific statement about
-    // what the answer must be — and the contradiction still costs the
-    // forcing, so the model is only offered the tool.
-    let caller_forbade_tools =
-        req.extra.get("tool_choice").and_then(|v| v.as_str()) == Some("none");
-    if caller_forbade_tools && json_tool_schema.is_none() {
+    if req.extra.get("tool_choice").and_then(|v| v.as_str()) == Some("none") {
         return Ok(None);
     }
-    // With `response_format` beside it the schema wins — the JSON has to
-    // come out of a tool call on this route — but only the synthetic
-    // tool goes on the table. Putting the caller's own tools back under
-    // no `toolChoice` would hand the model exactly what "none" told it
-    // not to use.
     let tools_json = match req.extra.get("tools") {
-        _ if caller_forbade_tools => &[][..],
         None | Some(serde_json::Value::Null) => &[][..],
         Some(serde_json::Value::Array(tools)) => tools.as_slice(),
         Some(_) => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
@@ -3649,25 +3548,6 @@ fn build_tool_config(
             }
         }
     }
-    if let Some(schema) = json_tool_schema {
-        // The caller's `json_schema.strict` rides the tool that carries
-        // their schema; one the gateway set while translating is not theirs.
-        let strict = req
-            .extra
-            .get("response_format")
-            .and_then(|rf| rf.pointer("/json_schema/strict"))
-            .and_then(|v| v.as_bool())
-            .filter(|_| !req.gateway_strict_schema);
-        if let Ok(spec) = ToolSpecification::builder()
-            .name(JSON_TOOL_NAME)
-            .description(JSON_TOOL_DESCRIPTION)
-            .input_schema(ToolInputSchema::Json(json_to_document(schema)))
-            .set_strict(strict)
-            .build()
-        {
-            tools.push(Tool::ToolSpec(spec));
-        }
-    }
     // Checked even when no tool is sent, so an illegal choice is refused
     // the same way on every request.
     let choice = map_tool_choice(req.extra.get("tool_choice"))?;
@@ -3675,22 +3555,7 @@ fn build_tool_config(
         return Ok(None);
     }
     let mut config = ToolConfiguration::builder().set_tools(Some(tools));
-    let client_set_tool_choice = tool_choice_states_a_preference(req.extra.get("tool_choice"));
-    let thinking_enabled = req
-        .extra
-        .get("thinking")
-        .and_then(|t| t.get("type"))
-        .and_then(|t| t.as_str())
-        .is_some_and(|t| t != "disabled");
-    let force_json_tool = json_tool_schema.is_some()
-        && !client_set_tool_choice
-        && !thinking_enabled
-        && crate::converse_req::forces_json_tool(upstream_id);
-    if force_json_tool {
-        if let Ok(choice) = SpecificToolChoice::builder().name(JSON_TOOL_NAME).build() {
-            config = config.tool_choice(ToolChoice::Tool(choice));
-        }
-    } else if let Some(choice) = choice {
+    if let Some(choice) = choice {
         config = config.tool_choice(choice);
     }
     Ok(config.build().ok())
@@ -3777,7 +3642,6 @@ fn check_history_tool_calls(req: &ChatFormat) -> Result<(), BridgeError> {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use std::time::Duration;
 
     #[test]
     fn stable_json_sorts_nested_keys() {
@@ -5833,74 +5697,55 @@ mod tests {
     }
 
     #[test]
-    fn native_gate_reads_the_claude_name_out_of_the_bedrock_model_id() {
-        // Bedrock wraps the Anthropic model name in a publisher tag, an
-        // optional cross-region prefix and (for profiles) an ARN path.
-        // The native structured-output gate has to see through all three
-        // or every Claude on Bedrock silently takes the tool path.
+    fn every_model_gets_a_structured_output_schema() {
+        // Claude, and an ARN naming no publisher, get the Claude-safe
+        // sealed schema; every other publisher the caller's schema as sent.
         let req = structured_request(person_schema());
         for id in [
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "eu.anthropic.claude-opus-4-5-20251101-v1:0",
+            "us.anthropic.claude-3-5-sonnet-20240620-v1:0",
             "arn:aws:bedrock:us-east-1:1234:inference-profile/us.anthropic.claude-sonnet-4-5-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcd1234",
         ] {
-            assert!(
-                matches!(
-                    bedrock_structured_output(&req, id),
-                    StructuredOutput::Native(_)
-                ),
-                "{id} should take the native path"
-            );
+            let schema = bedrock_structured_output(&req, id).expect(id);
+            assert_eq!(schema["additionalProperties"], false, "{id}");
         }
         for id in [
-            // Claude, but older than the families that constrain their
-            // own decoding — the trailing release date is not a minor.
-            "anthropic.claude-sonnet-4-20250514-v1:0",
-            "us.anthropic.claude-3-5-sonnet-20240620-v1:0",
-            "anthropic.claude-3-haiku-20240307-v1:0",
-            // Every other publisher, and an ARN naming no model, takes the
-            // synthetic tool too.
             "amazon.nova-pro-v1:0",
             "meta.llama3-3-70b-instruct-v1:0",
-            "mistral.mistral-large-2407-v1:0",
-            "cohere.command-r-plus-v1:0",
-            "amazon.titan-text-express-v1",
-            "deepseek.r1-v1:0",
-            "ai21.jamba-1-5-large-v1:0",
+            "mistral.mistral-large-3-675b-instruct",
+            "qwen.qwen3-vl-235b-a22b",
             "openai.gpt-oss-120b-1:0",
-            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcd1234",
-            "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz",
         ] {
-            assert!(
-                matches!(
-                    bedrock_structured_output(&req, id),
-                    StructuredOutput::Tool(_)
-                ),
-                "{id} should take the tool path"
+            assert_eq!(
+                bedrock_structured_output(&req, id),
+                Some(person_schema()),
+                "{id}"
             );
         }
     }
 
     #[tokio::test]
-    async fn invoke_path_carries_the_schema_in_output_config_for_a_4_5_claude() {
+    async fn invoke_path_carries_the_schema_in_output_config_for_every_claude() {
         // Claude on Bedrock answers non-streaming over the Anthropic
         // Messages wire at /invoke, whose native control is
         // `output_config.format` — AWS documents it on that route.
-        let body = capture_bedrock_body(
+        for id in [
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "invoke",
-            &structured_request(person_schema()),
-            false,
-        )
-        .await;
-        let format = &body["output_config"]["format"];
-        assert_eq!(format["type"], "json_schema");
-        assert_eq!(format["schema"]["additionalProperties"], false);
-        // A caller's optional property stays optional.
-        assert_eq!(format["schema"]["required"], serde_json::json!(["name"]));
-        assert!(body.get("response_format").is_none(), "body={body}");
-        assert!(body.get("tools").is_none(), "body={body}");
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+        ] {
+            let body =
+                capture_bedrock_body(id, "invoke", &structured_request(person_schema()), false)
+                    .await;
+            let format = &body["output_config"]["format"];
+            assert_eq!(format["type"], "json_schema", "{id}");
+            assert_eq!(format["schema"]["additionalProperties"], false);
+            // A caller's optional property stays optional.
+            assert_eq!(format["schema"]["required"], serde_json::json!(["name"]));
+            assert!(body.get("response_format").is_none(), "body={body}");
+            assert!(body.get("tools").is_none(), "body={body}");
+            assert!(body.get("tool_choice").is_none(), "body={body}");
+        }
     }
 
     #[tokio::test]
@@ -5945,28 +5790,6 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["name"]));
         // Sealing still happens — Bedrock rejects an open object.
         assert_eq!(schema["additionalProperties"], false);
-    }
-
-    #[tokio::test]
-    async fn invoke_path_falls_back_to_the_synthetic_tool_on_an_older_claude() {
-        let body = capture_bedrock_body(
-            "anthropic.claude-3-5-sonnet-20240620-v1:0",
-            "invoke",
-            &structured_request(person_schema()),
-            false,
-        )
-        .await;
-        let tools = body["tools"]
-            .as_array()
-            .expect("synthetic tool on the wire");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], JSON_TOOL_NAME);
-        assert_eq!(tools[0]["input_schema"]["additionalProperties"], false);
-        assert_eq!(
-            body["tool_choice"],
-            serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME})
-        );
-        assert!(body.get("output_config").is_none(), "body={body}");
     }
 
     #[tokio::test]
@@ -6026,51 +5849,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn converse_tool_path_appends_the_synthetic_tool_and_forces_it_on_nova() {
-        let body = capture_bedrock_body(
+    async fn every_publisher_gets_the_schema_in_converse_output_config() {
+        for model in [
             "amazon.nova-pro-v1:0",
-            "converse",
-            &structured_request(person_schema()),
-            false,
-        )
-        .await;
-        let tools = body["toolConfig"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
-        // Another publisher gets the caller's schema as sent, not Claude's
-        // sealed subset.
-        assert_eq!(tools[0]["toolSpec"]["inputSchema"]["json"], person_schema());
-        // The caller's `json_schema.strict` rides the synthetic tool.
-        assert_eq!(tools[0]["toolSpec"]["strict"], true);
-        assert_eq!(
-            body["toolConfig"]["toolChoice"]["tool"]["name"],
-            JSON_TOOL_NAME
-        );
-        assert!(body.get("outputConfig").is_none(), "body={body}");
-    }
-
-    #[tokio::test]
-    async fn converse_tool_path_leaves_the_choice_auto_where_the_family_has_none() {
-        // Converse honours an explicit `toolChoice` on Anthropic and
-        // Amazon Nova only; sending one anywhere else fails the whole
-        // request, so the synthetic tool is offered rather than forced.
-        let body = capture_bedrock_body(
             "meta.llama3-3-70b-instruct-v1:0",
-            "converse",
-            &structured_request(person_schema()),
-            false,
-        )
-        .await;
-        let tools = body["toolConfig"]["tools"].as_array().unwrap();
-        assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
-        assert!(
-            body["toolConfig"].get("toolChoice").is_none(),
-            "body={body}"
-        );
+            "qwen.qwen3-next-80b-a3b",
+            "mistral.mistral-large-3-675b-instruct",
+            "openai.gpt-oss-120b-1:0",
+        ] {
+            let body = capture_bedrock_body(
+                model,
+                "converse",
+                &structured_request(person_schema()),
+                false,
+            )
+            .await;
+            let definition = &body["outputConfig"]["textFormat"]["structure"]["jsonSchema"];
+            // Another publisher gets the caller's schema as sent, not
+            // Claude's sealed subset.
+            let schema: serde_json::Value =
+                serde_json::from_str(definition["schema"].as_str().unwrap()).unwrap();
+            assert_eq!(schema, person_schema(), "{model}");
+            assert!(body.get("toolConfig").is_none(), "{model}: {body}");
+        }
     }
 
     #[tokio::test]
-    async fn converse_tool_path_keeps_the_callers_tools_and_their_tool_choice() {
+    async fn converse_structured_output_leaves_the_callers_tools_and_choice_alone() {
         let mut req = structured_request(person_schema());
         req.extra.insert(
             "tools".into(),
@@ -6085,105 +5890,19 @@ mod tests {
         );
         let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
         let tools = body["toolConfig"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["toolSpec"]["name"], "get_weather");
-        assert_eq!(tools[1]["toolSpec"]["name"], JSON_TOOL_NAME);
-        // A choice the caller made themselves outranks the forcing.
         assert_eq!(
             body["toolConfig"]["toolChoice"]["tool"]["name"],
             "get_weather"
         );
-    }
+        assert!(body["outputConfig"]["textFormat"].is_object(), "{body}");
 
-    #[tokio::test]
-    async fn a_tool_choice_of_auto_still_outranks_forcing_the_synthetic_tool() {
-        // `auto` is the client saying the model decides. Overriding it
-        // would mean an agent loop's own tools could never be called
-        // while `response_format` is set. The synthetic tool is still
-        // offered, so the model can reach the JSON by itself.
-        let mut req = structured_request(person_schema());
-        req.extra.insert("tool_choice".into(), "auto".into());
-        let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
-        assert_eq!(
-            body["toolConfig"]["tools"][0]["toolSpec"]["name"],
-            JSON_TOOL_NAME
-        );
-        assert!(
-            body["toolConfig"].get("toolChoice").is_none(),
-            "body={body}"
-        );
-    }
-
-    #[tokio::test]
-    async fn converse_tool_choice_none_offers_only_the_synthetic_tool() {
-        // "none" means the caller wants no tool call this turn. The
-        // schema still has to come out of one on this route, but their
-        // own tools must not go back on the table unforced.
-        let mut req = structured_request(person_schema());
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
+        // "none" still sends no tools at all.
         req.extra.insert("tool_choice".into(), "none".into());
         let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
-        let tools = body["toolConfig"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
-        assert!(
-            body["toolConfig"].get("toolChoice").is_none(),
-            "body={body}"
-        );
-    }
-
-    #[tokio::test]
-    async fn every_publisher_is_offered_the_json_tool_and_only_tool_choice_models_are_forced() {
-        // The synthetic tool goes to every publisher; the forced choice
-        // only to models that take a forced tool choice.
-        for (model, forced) in [
-            ("amazon.titan-text-express-v1", false),
-            ("meta.llama3-3-70b-instruct-v1:0", false),
-            ("openai.gpt-oss-120b-1:0", true),
-            ("qwen.qwen3-32b-v1:0", true),
-        ] {
-            let body = capture_bedrock_body(
-                model,
-                "converse",
-                &structured_request(person_schema()),
-                false,
-            )
-            .await;
-            assert_eq!(
-                body["toolConfig"]["tools"][0]["toolSpec"]["name"], JSON_TOOL_NAME,
-                "{model}: body={body}"
-            );
-            assert_eq!(
-                body["toolConfig"].get("toolChoice").is_some(),
-                forced,
-                "{model}: body={body}"
-            );
-            assert!(body.get("outputConfig").is_none(), "body={body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn converse_tool_path_leaves_the_choice_auto_under_extended_thinking() {
-        let mut req = structured_request(person_schema());
-        req.extra.insert(
-            "thinking".into(),
-            serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
-        );
-        let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
-        assert_eq!(
-            body["toolConfig"]["tools"][0]["toolSpec"]["name"],
-            JSON_TOOL_NAME
-        );
-        assert!(
-            body["toolConfig"].get("toolChoice").is_none(),
-            "body={body}"
-        );
+        assert!(body.get("toolConfig").is_none(), "body={body}");
+        assert!(body["outputConfig"]["textFormat"].is_object(), "{body}");
     }
 
     #[tokio::test]
@@ -6236,187 +5955,6 @@ mod tests {
         let converse = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
         assert!(converse.get("outputConfig").is_none(), "body={converse}");
         assert!(converse.get("toolConfig").is_none(), "body={converse}");
-    }
-
-    #[tokio::test]
-    async fn a_small_stream_budget_does_not_cut_the_fake_stream_leg() {
-        // On a streaming dispatch `ctx.deadline` is the streaming budget,
-        // which bounds a chunk gap rather than a whole completion. The
-        // tool route's upstream leg is not streaming, so it runs under
-        // the end-to-end budget the context carries alongside it.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/model/.+/invoke$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(250))
-                    .set_body_json(serde_json::json!({
-                        "id": "msg_json",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-3-5-sonnet-20240620-v1",
-                        "content": [{
-                            "type": "tool_use",
-                            "id": "toolu_json",
-                            "name": JSON_TOOL_NAME,
-                            "input": {"name": "Ada"},
-                        }],
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 9, "output_tokens": 4},
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("anthropic.claude-3-5-sonnet-20240620-v1:0"),
-            sample_pk_with_secret(valid_secret_json()),
-        )
-        // A chunk-gap budget the completion would blow through, beside
-        // the end-to-end budget it fits inside.
-        .with_deadline(Duration::from_millis(50))
-        .with_non_streaming_deadline(Some(Duration::from_secs(30)));
-
-        let mut req = structured_request(person_schema());
-        req.stream = Some(true);
-        let stream = bridge
-            .chat_stream(&req, &ctx)
-            .await
-            .expect("the fake-stream leg must not be cut by the chunk-gap budget");
-        let chunks: Vec<ChatChunk> = futures::StreamExt::collect::<Vec<_>>(stream)
-            .await
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-    }
-
-    #[tokio::test]
-    async fn converse_synthetic_tool_reply_comes_back_as_json_content() {
-        // The reverse translation: the model's call to the synthetic
-        // tool is the answer, so the client sees plain JSON content and
-        // no tool call it never asked for.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/model/.+/converse$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "output": {"message": {"role": "assistant", "content": [
-                    {"toolUse": {
-                        "toolUseId": "tooluse_json",
-                        "name": JSON_TOOL_NAME,
-                        "input": {"name": "Ada"}
-                    }}
-                ]}},
-                "stopReason": "tool_use",
-                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
-                "metrics": {"latencyMs": 1}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("amazon.nova-pro-v1:0"),
-            sample_pk_with_secret(valid_secret_json()),
-        );
-        let chat = bridge
-            .chat(&structured_request(person_schema()), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(chat.message.content.as_deref(), Some(r#"{"name":"Ada"}"#));
-        assert!(!chat.message.extra.contains_key("tool_calls"));
-        assert_eq!(chat.finish_reason, FinishReason::Stop);
-    }
-
-    #[tokio::test]
-    async fn invoke_synthetic_tool_reply_comes_back_as_json_content() {
-        // The /invoke half of the reverse translation: Claude families
-        // that cannot constrain their own decoding answer by calling the
-        // synthetic tool, and that call is the answer.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/model/.+/invoke$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "msg_json",
-                "model": "claude-3-5-sonnet-20240620-v1",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_json",
-                    "name": JSON_TOOL_NAME,
-                    "input": {"name": "Ada"},
-                }],
-                "stop_reason": "tool_use",
-                "usage": {"input_tokens": 9, "output_tokens": 4},
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("anthropic.claude-3-5-sonnet-20240620-v1:0"),
-            sample_pk_with_secret(valid_secret_json()),
-        );
-        let chat = bridge
-            .chat(&structured_request(person_schema()), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(chat.message.content.as_deref(), Some(r#"{"name":"Ada"}"#));
-        assert!(!chat.message.extra.contains_key("tool_calls"));
-        assert_eq!(chat.finish_reason, FinishReason::Stop);
-    }
-
-    #[tokio::test]
-    async fn streaming_the_tool_path_fake_streams_the_non_streaming_answer() {
-        // The JSON only exists once the tool call is complete, so the
-        // stream request never reaches Converse: it runs over the
-        // publisher's own non-streaming wire and is rendered as chunks.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/model/.+/invoke$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "msg_json",
-                "model": "claude-3-5-sonnet-20240620-v1",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_json",
-                    "name": JSON_TOOL_NAME,
-                    "input": {"name": "Ada"},
-                }],
-                "stop_reason": "tool_use",
-                "usage": {"input_tokens": 9, "output_tokens": 4},
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("anthropic.claude-3-5-sonnet-20240620-v1:0"),
-            sample_pk_with_secret(valid_secret_json()),
-        );
-        let mut req = structured_request(person_schema());
-        req.stream = Some(true);
-        let stream = bridge.chat_stream(&req, &ctx).await.unwrap();
-        let chunks: Vec<ChatChunk> = futures::StreamExt::collect::<Vec<_>>(stream)
-            .await
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(chunks.len(), 4);
-        assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-        assert_eq!(chunks[2].finish_reason, Some(FinishReason::Stop));
-        assert!(chunks[3].usage.is_some());
     }
 
     #[tokio::test]
@@ -6687,15 +6225,8 @@ mod tests {
             ]
         }))
         .unwrap();
-        let (_systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (_systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         let roles: Vec<ConversationRole> = messages.iter().map(|m| m.role().clone()).collect();
         assert_eq!(
             roles,
@@ -6731,15 +6262,8 @@ mod tests {
                 ]
             }))
             .unwrap();
-            let (_systems, messages) = build_converse_inputs(
-                &req,
-                None,
-                "meta.llama3-3-70b-instruct-v1:0",
-                &FetchedMedia::default(),
-                None,
-                false,
-            )
-            .unwrap();
+            let (_systems, messages) =
+                build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
             let roles: Vec<ConversationRole> = messages.iter().map(|m| m.role().clone()).collect();
             assert_eq!(
                 roles,
@@ -6763,15 +6287,8 @@ mod tests {
             ],
         );
 
-        let (systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         assert_eq!(systems.len(), 1);
         assert_eq!(
             systems[0],
@@ -6802,15 +6319,8 @@ mod tests {
         }))
         .unwrap();
 
-        let (systems, messages) = build_converse_inputs(
-            &req,
-            None,
-            "meta.llama3-3-70b-instruct-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
         assert!(systems.is_empty());
         // user → assistant(2× toolUse) → user(2× toolResult, coalesced)
         assert_eq!(
@@ -8126,15 +7636,8 @@ mod tests {
         ]);
         let req = ChatFormat::new("m", vec![user]);
         let claude = Some(BedrockPublisher::Anthropic);
-        let (_, messages) = build_converse_inputs(
-            &req,
-            claude,
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            &FetchedMedia::default(),
-            None,
-            false,
-        )
-        .unwrap();
+        let (_, messages) =
+            build_converse_inputs(&req, claude, &FetchedMedia::default(), None, false).unwrap();
         let points = messages[0]
             .content()
             .iter()
@@ -8149,15 +7652,9 @@ mod tests {
         first.content_blocks = Some(vec![serde_json::json!({"type": "text", "text": "",
             "cache_control": ec})]);
         let req = ChatFormat::new("m", vec![first, ChatMessage::user("q".to_string())]);
-        let (_, messages) = build_converse_inputs(
-            &req,
-            claude,
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
-            &FetchedMedia::default(),
-            Some("5m"),
-            false,
-        )
-        .unwrap();
+        let (_, messages) =
+            build_converse_inputs(&req, claude, &FetchedMedia::default(), Some("5m"), false)
+                .unwrap();
         assert!(matches!(
             messages.last().unwrap().content().last(),
             Some(ContentBlock::CachePoint(_))
@@ -8175,7 +7672,6 @@ mod tests {
         let (systems, messages) = build_converse_inputs(
             &req,
             Some(BedrockPublisher::Anthropic),
-            "anthropic.claude-sonnet-4-5-20250929-v1:0",
             &FetchedMedia::default(),
             None,
             false,

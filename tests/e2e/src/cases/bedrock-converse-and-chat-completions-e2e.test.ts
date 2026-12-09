@@ -72,8 +72,32 @@ const CHAT_COMPLETION = {
   usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
 };
 
+/** The application inference profile this account may resolve, and the model it routes to. */
+const CLAUDE_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claudeprofile1";
+
 /** The default answer for each Bedrock operation the gateway calls. */
-const defaultReply: Responder = (r) => {
+const defaultReply: Responder = (r): Reply => {
+  if (r.path === "/inference-profiles/claudeprofile1") {
+    return {
+      body: {
+        inferenceProfileArn: CLAUDE_PROFILE_ARN,
+        inferenceProfileId: "claudeprofile1",
+        type: "APPLICATION",
+        status: "ACTIVE",
+        models: [
+          { modelArn: "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0" },
+          { modelArn: "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0" },
+        ],
+      },
+    };
+  }
+  if (r.path.startsWith("/inference-profiles/")) {
+    return {
+      status: 403,
+      headers: { "x-amzn-errortype": "AccessDeniedException:http://internal.amazon.com/coral/com.amazon.coral.service/" },
+      body: { message: "User is not authorized to perform: bedrock:GetInferenceProfile" },
+    };
+  }
   if (r.path.endsWith("/openai/v1/chat/completions")) {
     if (r.body.stream) {
       const frames = [
@@ -201,6 +225,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       ["cc-nova2", "us.amazon.nova-2-lite-v1:0"],
       ["cc-claude", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"],
       ["cc-arn-app", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz"],
+      ["cc-arn-app-claude", CLAUDE_PROFILE_ARN],
       [
         "cc-arn-claude",
         "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -484,7 +509,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(last.at(-1)).toEqual({ text: "and tomorrow?" });
   });
 
-  test("a Claude thinking budget fits under max_completion_tokens", async (ctx) => {
+  test("a Claude reasoning effort rides output_config beside max_completion_tokens", async (ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() =>
       chat({
@@ -498,9 +523,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(result.status, result.text).toBe(200);
     const body = sent[0].body;
     expect(body.inferenceConfig.maxTokens).toBe(3000);
-    const budget = body.additionalModelRequestFields?.thinking?.budget_tokens;
-    expect(budget).toBeGreaterThan(0);
-    expect(budget).toBeLessThan(3000);
+    expect(body.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
   });
 
   test("a non-streamed Claude request with requestMetadata is served by Converse", async (ctx) => {
@@ -668,19 +691,14 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     });
   });
 
-  test("gpt-oss gets reasoning_effort verbatim, a forced JSON tool for response_format, and model-specific fields", async (ctx) => {
+  test("gpt-oss gets reasoning_effort verbatim, outputConfig.textFormat for response_format, and model-specific fields", async (ctx) => {
     if (skip(ctx)) return;
     respond = (r) =>
       r.path.endsWith("/converse")
         ? {
             body: {
-              output: {
-                message: {
-                  role: "assistant",
-                  content: [{ toolUse: { toolUseId: "t1", name: "json_tool_call", input: { city: "Paris" } } }],
-                },
-              },
-              stopReason: "tool_use",
+              output: { message: { role: "assistant", content: [{ text: '{"city":"Paris"}' }] } },
+              stopReason: "end_turn",
               usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 },
               metrics: { latencyMs: 5 },
             },
@@ -708,8 +726,10 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       reasoning_effort: "high",
       seed: 7,
     });
-    expect(body.toolConfig.tools[0].toolSpec.name).toBe("json_tool_call");
-    expect(body.toolConfig.toolChoice).toEqual({ tool: { name: "json_tool_call" } });
+    expect(body.toolConfig).toBeUndefined();
+    const definition = body.outputConfig.textFormat.structure.jsonSchema;
+    expect(definition.name).toBe("place");
+    expect(JSON.parse(definition.schema)).toEqual({ type: "object", properties: { city: { type: "string" } } });
     const reply = JSON.parse(result.text);
     expect(JSON.parse(reply.choices[0].message.content)).toEqual({ city: "Paris" });
     expect(reply.choices[0].finish_reason).toBe("stop");
@@ -741,48 +761,87 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(body.messages[2].content).toEqual([{ text: "[tool result for tooluse_9: sunny]" }]);
   });
 
-  test("an image in a tool result rides toolResult.content for Claude and beside it for GPT", async (ctx) => {
+  test("a tool result's image rides beside the toolResult for every model, after the turn's results", async (ctx) => {
     if (skip(ctx)) return;
+    const image = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` } };
     const messages = [
       { role: "user", content: "look" },
       {
         role: "assistant",
         content: null,
-        tool_calls: [{ id: "tooluse_img", type: "function", function: { name: "get_weather", arguments: "{}" } }],
-      },
-      {
-        role: "tool",
-        tool_call_id: "tooluse_img",
-        content: [
-          { type: "text", text: "chart" },
-          { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` } },
+        tool_calls: [
+          { id: "tooluse_a", type: "function", function: { name: "get_weather", arguments: "{}" } },
+          { id: "tooluse_b", type: "function", function: { name: "get_weather", arguments: "{}" } },
         ],
       },
+      { role: "tool", tool_call_id: "tooluse_a", content: [{ type: "text", text: "chart a" }, image], cache_control: { type: "ephemeral" } },
+      { role: "tool", tool_call_id: "tooluse_b", content: [{ type: "text", text: "chart b" }, image] },
     ];
-    const claude = await capture(() => chat({ model: "cc-claude", stream: true, tools: TOOLS, messages }));
-    expect(claude.result.status, claude.result.text).toBe(200);
-    const claudeResult = claude.sent[0].body.messages[2].content[0].toolResult;
-    expect(claudeResult.content[0]).toEqual({ text: "chart" });
-    expect(claudeResult.content[1].image.format).toBe("png");
-
-    const gpt = await capture(() => chat({ model: "cc-gpt-bare", tools: TOOLS, messages }));
-    expect(gpt.result.status, gpt.result.text).toBe(200);
-    const turn = gpt.sent[0].body.messages[2].content;
-    expect(turn[0].toolResult.content).toEqual([{ text: "chart" }]);
-    expect(turn[1].image.format).toBe("png");
+    for (const [model, stream] of [["cc-claude", true], ["cc-gpt-bare", false]] as const) {
+      const { result, sent } = await capture(() => chat({ model, stream, tools: TOOLS, messages }));
+      expect(result.status, result.text).toBe(200);
+      const turn = sent[0].body.messages[2].content;
+      // Claude's breakpoint on the first result follows that result's image.
+      expect(turn.map((b: any) => Object.keys(b)[0]), model).toEqual(
+        model === "cc-claude"
+          ? ["toolResult", "toolResult", "image", "cachePoint", "image"]
+          : ["toolResult", "toolResult", "image", "image"],
+      );
+      expect(turn[0].toolResult).toEqual({ toolUseId: "tooluse_a", content: [{ text: "chart a" }] });
+      expect(turn[1].toolResult).toEqual({ toolUseId: "tooluse_b", content: [{ text: "chart b" }] });
+      expect(turn[2].image.format).toBe("png");
+    }
   });
 
-  test("ARN model ids dispatch: an application inference profile through Converse, a Claude profile through InvokeModel", async (ctx) => {
+  test("ARN model ids dispatch: an application inference profile it cannot resolve through Converse, a Claude profile through InvokeModel", async (ctx) => {
     if (skip(ctx)) return;
     const app1 = await capture(() => chat({ model: "cc-arn-app", messages: [{ role: "user", content: "hi" }] }));
     expect(app1.result.status, app1.result.text).toBe(200);
-    expect(app1.sent[0].path).toBe(
+    expect(app1.sent.map((r) => r.path)).toContain(
       "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz/converse",
     );
     const claude = await capture(() => chat({ model: "cc-arn-claude", messages: [{ role: "user", content: "hi" }] }));
     expect(claude.result.status, claude.result.text).toBe(200);
     expect(claude.sent[0].path).toMatch(/inference-profile\/us\.anthropic\.claude-sonnet-4-5-20250929-v1:0\/invoke$/);
     expect(claude.result.text).toContain("invoke answer");
+  });
+
+  test("an application inference profile resolved to Claude is served as Claude, looked up once", async (ctx) => {
+    if (skip(ctx)) return;
+    const lookups = () => received.filter((r) => r.path === "/inference-profiles/claudeprofile1");
+    const invoke = await capture(() => chat({ model: "cc-arn-app-claude", messages: [{ role: "user", content: "hi" }] }));
+    expect(invoke.result.status, invoke.result.text).toBe(200);
+    expect(invoke.sent.at(-1)!.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/invoke`);
+    const lookup = received.find((r) => r.path === "/inference-profiles/claudeprofile1")!;
+    expect(lookup.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIA-cc-e2e\/\d{8}\/us-east-1\/bedrock\//);
+
+    // A streamed chat takes Converse, where Claude's cache points apply.
+    const stream = await capture(() =>
+      chat({
+        model: "cc-arn-app-claude",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }],
+      }),
+    );
+    expect(stream.result.status, stream.result.text).toBe(200);
+    const converse = stream.sent.at(-1)!;
+    expect(converse.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/converse-stream`);
+    expect(converse.body.messages[0].content).toEqual([{ text: "hi" }, { cachePoint: { type: "default" } }]);
+
+    // /v1/messages takes Bedrock's own Anthropic route.
+    const messages = await capture(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": CALLER, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify({ model: "cc-arn-app-claude", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      });
+      return { status: res.status, text: await res.text() };
+    });
+    expect(messages.result.status, messages.result.text).toBe(200);
+    expect(messages.sent.at(-1)!.path).toBe(`/model/${CLAUDE_PROFILE_ARN}/invoke`);
+    expect(messages.sent.at(-1)!.body.anthropic_version).toBe("bedrock-2023-05-31");
+
+    expect(lookups()).toHaveLength(1);
   });
 
   // ── Errors and request ids ──────────────────────────────────────────

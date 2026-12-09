@@ -28,7 +28,6 @@
 use aisix_gateway::{
     gemini::chat as gemini_chat,
     sse::{SseDecoder, SseEvent},
-    structured_output::{response_into_fake_stream_chunks, unwrap_json_tool_call},
     Bridge, BridgeContext, BridgeError, ChatChunkStream, ChatFormat, ChatResponse, EmbeddingObject,
     EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
 };
@@ -61,9 +60,9 @@ mod native;
 // `StreamState` (the same decoder the direct Anthropic bridge uses).
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request as build_anthropic_request,
-    response_into_chat_response, retain_cache_control_fields, split_system_with,
-    structured_output_for, AnthropicResponse, AnthropicStreamEvent, MediaUrls, StreamState,
-    StructuredOutput,
+    has_positional_system, keeps_mid_system, response_into_chat_response,
+    retain_cache_control_fields, split_system_with, AnthropicResponse, AnthropicStreamEvent,
+    MediaUrls, StreamState,
 };
 
 // Llama + the OpenAI-compatible MaaS family on Vertex use the OpenAI
@@ -788,30 +787,6 @@ impl Bridge for VertexBridge {
             }
             _ => (req, Default::default()),
         };
-        // The Claude tool route's JSON only exists once the synthetic
-        // tool call has been assembled, so it cannot be streamed as it
-        // arrives. Run the request non-streaming and fake-stream the
-        // translated result: the client sees an ordinary chunk sequence,
-        // and usage rides its own terminal chunk exactly as on a real
-        // stream. Gemini never takes that route — its structured output
-        // is native — and the OpenAI-shim publishers speak
-        // `response_format` natively.
-        if publisher == VertexPublisher::Anthropic
-            && matches!(
-                structured_output_for(&req, upstream_id),
-                StructuredOutput::Tool(_)
-            )
-        {
-            // The leg is not streaming, so it runs under the budget a
-            // non-streaming call would have got — the streaming budget
-            // this context carries bounds a chunk gap, not a completion.
-            let chunks = response_into_fake_stream_chunks(
-                self.chat_cow(req, &ctx.non_streaming_ctx()).await?,
-            );
-            return Ok(
-                legacy.reply_stream(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
-            );
-        }
         let stream = match publisher {
             VertexPublisher::Google => self.chat_gemini_stream(req, ctx, upstream_id).await,
             VertexPublisher::OpenAiCompat => {
@@ -1021,7 +996,7 @@ impl VertexBridge {
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
         let body = {
-            let mut body = gemini_chat::build_request(&req, upstream_id, &fetched)?;
+            let mut body = gemini_chat::build_request(&req, &fetched)?;
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };
@@ -1114,10 +1089,6 @@ impl VertexBridge {
         // then shape it for Vertex (strip model + stream, add the
         // Vertex `anthropic_version`). Mirrors the Bedrock `/invoke`
         // body shaping, differing only in the version string.
-        let synthetic_json_tool = matches!(
-            structured_output_for(&req, upstream_id),
-            StructuredOutput::Tool(_)
-        );
         let urls = MediaUrls::Refused("Claude on Vertex AI");
         let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, urls)
@@ -1125,9 +1096,12 @@ impl VertexBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let positional_system;
         let body_value = {
-            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            let (system, messages) =
+                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                    .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = has_positional_system(&messages);
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -1175,15 +1149,15 @@ impl VertexBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                return Err(with_system_placement_hint(
+                    map_http_error(status, resp).await,
+                    positional_system,
+                    &ctx.model,
+                ));
             }
             let parsed: AnthropicResponse =
                 aisix_provider_anthropic::wire::decode_success_body(resp).await?;
-            let mut chat = response_into_chat_response(parsed);
-            if synthetic_json_tool {
-                unwrap_json_tool_call(&mut chat);
-            }
-            Ok(chat)
+            Ok(response_into_chat_response(parsed))
         })
         .await
     }
@@ -1246,9 +1220,12 @@ impl VertexBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        let positional_system;
         let body_value = {
-            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            let (system, messages) =
+                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                    .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
+            positional_system = has_positional_system(&messages);
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, true)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -1295,12 +1272,14 @@ impl VertexBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
+            return Err(with_system_placement_hint(
                 aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
                     map_http_error(status, resp)
                 })
                 .await,
-            );
+                positional_system,
+                &ctx.model,
+            ));
         }
 
         // Native Anthropic SSE → ChatChunk, driven by the shared
@@ -1386,6 +1365,9 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         // Only project + region are URL-path tokens; the model id rides
         // in the body and may legitimately contain `/` (e.g.
@@ -1453,6 +1435,9 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -1589,6 +1574,9 @@ impl VertexBridge {
         upstream_id: &str,
         publisher: VertexPublisher,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -1674,6 +1662,9 @@ impl VertexBridge {
         upstream_id: &str,
         publisher: VertexPublisher,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -1843,7 +1834,7 @@ impl VertexBridge {
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
         let body = {
-            let mut body = gemini_chat::build_request(&req, upstream_id, &fetched)?;
+            let mut body = gemini_chat::build_request(&req, &fetched)?;
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };
@@ -2048,7 +2039,7 @@ fn apply_body_overrides<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aisix_gateway::{ChatChunk, ChatMessage, FinishReason, Role};
+    use aisix_gateway::{ChatMessage, FinishReason, Role};
 
     // ─── Publisher resolution (preserved from skeleton) ──────────────
 
@@ -2991,102 +2982,6 @@ mod tests {
         assert!(body.get("tools").is_none(), "body={body}");
     }
 
-    #[tokio::test]
-    async fn a_small_stream_budget_does_not_cut_the_fake_stream_leg() {
-        // On a streaming dispatch the deadline is the streaming budget,
-        // which bounds a chunk gap rather than a whole completion. The
-        // Claude tool route's upstream leg is not streaming, so it runs
-        // under the end-to-end budget carried beside it.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/v1/projects/.+:rawPredict$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(250))
-                    .set_body_json(serde_json::json!({
-                        "id": "msg_json",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-3-5-sonnet",
-                        "content": [{
-                            "type": "tool_use",
-                            "id": "toolu_json",
-                            "name": "json_tool_call",
-                            "input": {"name": "Ada"},
-                        }],
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 3, "output_tokens": 5},
-                    })),
-            )
-            .mount(&server)
-            .await;
-        let bridge = VertexBridge::new().with_api_base_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("claude-3-5-sonnet-v2@20241022"),
-            sample_pk_with_secret(valid_secret_json()),
-        )
-        .with_deadline(std::time::Duration::from_millis(50))
-        .with_non_streaming_deadline(Some(std::time::Duration::from_secs(30)));
-
-        let mut req = gemini_request_with_response_format(json_schema_format(person_schema()));
-        req.stream = Some(true);
-        let stream = bridge
-            .chat_stream(&req, &ctx)
-            .await
-            .expect("the fake-stream leg must not be cut by the chunk-gap budget");
-        let chunks: Vec<ChatChunk> = futures::StreamExt::collect::<Vec<_>>(stream)
-            .await
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-    }
-
-    #[tokio::test]
-    async fn vertex_claude_synthetic_tool_reply_comes_back_as_json_content() {
-        // An older Claude family takes the tool route, and the call it
-        // makes is the answer — the client must not be handed a tool
-        // call it never offered.
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/v1/projects/.+:rawPredict$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "msg_json",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-3-5-sonnet",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_json",
-                    "name": "json_tool_call",
-                    "input": {"name": "Ada"},
-                }],
-                "stop_reason": "tool_use",
-                "usage": {"input_tokens": 3, "output_tokens": 5},
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let bridge = VertexBridge::new().with_api_base_override(server.uri());
-        let ctx = BridgeContext::new(
-            "req-1",
-            sample_model_with("claude-3-5-sonnet-v2@20241022"),
-            sample_pk_with_secret(valid_secret_json()),
-        );
-        let req = gemini_request_with_response_format(json_schema_format(person_schema()));
-        let chat = bridge.chat(&req, &ctx).await.unwrap();
-        assert_eq!(chat.message.content.as_deref(), Some(r#"{"name":"Ada"}"#));
-        assert!(!chat.message.extra.contains_key("tool_calls"));
-        assert_eq!(chat.finish_reason, FinishReason::Stop);
-    }
-
-    /// Capturing responder that returns a native Anthropic SSE stream
-    /// (the `:streamRawPredict` wire) while recording the inbound request
-    /// body — the streaming analogue of [`CapturingAnthropicResponder`].
     #[derive(Clone, Default)]
     struct CapturingAnthropicStreamResponder {
         captured_body: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,

@@ -239,7 +239,7 @@ impl Bridge for ChatBridge {
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
         let model = upstream_model(ctx)?;
-        let (response, legacy) = send_chat(req, ctx, model, false).await?;
+        let (response, legacy) = send_chat(req, ctx, false).await?;
         let response =
             gemini_chat::read_response(response, model, gemini_chat::ResponseSource::GeminiApi)
                 .await?;
@@ -252,7 +252,7 @@ impl Bridge for ChatBridge {
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
         let model = upstream_model(ctx)?;
-        let (response, legacy) = send_chat(req, ctx, model, true).await?;
+        let (response, legacy) = send_chat(req, ctx, true).await?;
         let stream =
             gemini_chat::stream_response(response, model, gemini_chat::ResponseSource::GeminiApi);
         Ok(legacy.reply_stream(stream))
@@ -262,7 +262,6 @@ impl Bridge for ChatBridge {
 async fn send_chat(
     req: Cow<'_, ChatFormat>,
     ctx: &BridgeContext,
-    upstream_model: &str,
     streaming: bool,
 ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
     if req
@@ -290,7 +289,7 @@ async fn send_chat(
     )
     .await?;
     let charged = fetched.charge(ctx);
-    let body = gemini_chat::build_request(&req, upstream_model, &fetched)?;
+    let body = gemini_chat::build_request(&req, &fetched)?;
     drop(fetched);
     drop(req);
     crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);

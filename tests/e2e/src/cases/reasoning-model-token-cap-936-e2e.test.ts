@@ -10,14 +10,14 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E for AISIX-Cloud#936: OpenAI's reasoning models (o-series, gpt-5 and
-// later) reject `max_tokens` on Chat Completions and take the cap as
-// `max_completion_tokens`. A caller that sends the long-standing
-// `max_tokens` to one of them through an `openai` or `azure-openai` key
-// must reach the upstream with `max_completion_tokens` instead — from every
-// inbound protocol that ends in an upstream Chat Completions call — while
-// every other parameter, and every non-reasoning model, is forwarded as
-// sent. An operator's own `param_renames` on the key still decides last.
+// OpenAI's Chat Completions API deprecates `max_tokens` in favour of
+// `max_completion_tokens`, and its reasoning models reject the old name. A
+// caller that sends `max_tokens` through an `openai` key reaches the upstream
+// with `max_completion_tokens` whatever the model, from every inbound protocol
+// that ends in an upstream Chat Completions call, and so does every deployment
+// on an `azure-openai` key. Every other parameter is
+// forwarded as sent, and an operator's own `param_renames` on the key still
+// decides last.
 
 const CALLER_PLAINTEXT = "sk-reasoning-token-cap-936";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -50,6 +50,10 @@ type Key =
   | "openai-default-cap"
   | "azure"
   | "azure-default-cap"
+  | "openai-default-cap-renamed"
+  | "azure-default-cap-renamed"
+  | "openai-default-cap-renamed-elsewhere"
+  | "azure-default-cap-renamed-elsewhere"
   | "openrouter";
 type Inbound = "chat" | "chat-stream" | "messages" | "responses";
 
@@ -62,7 +66,7 @@ interface Case {
   /** Extra caller fields; `chat` and `messages` send `max_tokens: 50`. */
   extra?: Record<string, unknown>;
   /** The token-cap fields the upstream must receive, and nothing else of the two. */
-  want: { max_tokens?: number; max_completion_tokens?: number };
+  want: { max_tokens?: number; max_completion_tokens?: number; max_output_tokens?: number };
 }
 
 const cases: Case[] = [
@@ -76,8 +80,15 @@ const cases: Case[] = [
     extra: { max_completion_tokens: 80 },
     want: { max_completion_tokens: 80 },
   },
-  { label: "openai gpt-5-chat", key: "openai", inbound: "chat", upstreamModel: "gpt-5-chat-latest", want: { max_tokens: 50 } },
-  { label: "openai gpt-4o", key: "openai", inbound: "chat", upstreamModel: "gpt-4o", want: { max_tokens: 50 } },
+  { label: "openai gpt-5-chat", key: "openai", inbound: "chat", upstreamModel: "gpt-5-chat-latest", want: { max_completion_tokens: 50 } },
+  { label: "openai gpt-4o", key: "openai", inbound: "chat", upstreamModel: "gpt-4o", want: { max_completion_tokens: 50 } },
+  {
+    label: "openai fine-tuned model id",
+    key: "openai",
+    inbound: "chat",
+    upstreamModel: "ft:gpt-4.1-mini:acme::B7x2",
+    want: { max_completion_tokens: 50 },
+  },
   { label: "openai streamed", key: "openai-stream", inbound: "chat-stream", upstreamModel: "gpt-5", want: { max_completion_tokens: 50 } },
   { label: "openai via /v1/messages", key: "openai", inbound: "messages", upstreamModel: "o1", want: { max_completion_tokens: 50 } },
   {
@@ -96,7 +107,7 @@ const cases: Case[] = [
   },
   // Only OpenAI's own API defines `max_completion_tokens`; OpenRouter
   // documents `max_tokens` alone, so the caller's field goes out as sent
-  // even when the model is one of OpenAI's reasoning models.
+  // even when the model is one of OpenAI's.
   {
     label: "openrouter serving an OpenAI reasoning model",
     key: "openrouter",
@@ -106,7 +117,8 @@ const cases: Case[] = [
   },
   { label: "azure o-series deployment", key: "azure", inbound: "chat", upstreamModel: "prod-o3-deploy", want: { max_completion_tokens: 50 } },
   { label: "azure gpt-5-chat", key: "azure", inbound: "chat", upstreamModel: "gpt-5-chat", want: { max_completion_tokens: 50 } },
-  { label: "azure gpt-4o deployment", key: "azure", inbound: "chat", upstreamModel: "gpt-4o-prod", want: { max_tokens: 50 } },
+  { label: "azure gpt-4o deployment", key: "azure", inbound: "chat", upstreamModel: "gpt-4o-prod", want: { max_completion_tokens: 50 } },
+  { label: "azure custom deployment name", key: "azure", inbound: "chat", upstreamModel: "team-chat", want: { max_completion_tokens: 50 } },
   // A key's `default_body_fields` `max_tokens` fills in behind the caller: it
   // must not come back beside a converted cap, and it is converted itself.
   {
@@ -125,12 +137,12 @@ const cases: Case[] = [
     want: { max_completion_tokens: 64 },
   },
   {
-    label: "openai non-reasoning, key default max_tokens, caller sent no cap",
+    label: "openai gpt-4o-mini, key default max_tokens, caller sent no cap",
     key: "openai-default-cap",
     inbound: "chat",
     upstreamModel: "gpt-4o-mini",
     extra: { max_tokens: undefined },
-    want: { max_tokens: 64 },
+    want: { max_completion_tokens: 64 },
   },
   {
     label: "azure, key default max_tokens, caller sent max_tokens",
@@ -147,9 +159,49 @@ const cases: Case[] = [
     extra: { max_tokens: undefined },
     want: { max_completion_tokens: 64 },
   },
+  // An operator's rename of the cap back to max_tokens covers a default too.
+  {
+    label: "openai, key default max_tokens renamed back, caller sent no cap",
+    key: "openai-default-cap-renamed",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-default",
+    extra: { max_tokens: undefined },
+    want: { max_tokens: 64 },
+  },
+  {
+    label: "azure, key default max_tokens renamed back, caller sent no cap",
+    key: "azure-default-cap-renamed",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-default-deploy",
+    extra: { max_tokens: undefined },
+    want: { max_tokens: 64 },
+  },
+  // The caller's cap, once renamed, is not replaced by the key default.
+  {
+    label: "openai, key default and rename to another field, caller sent max_tokens",
+    key: "openai-default-cap-renamed-elsewhere",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-elsewhere",
+    want: { max_output_tokens: 50 },
+  },
+  {
+    label: "azure, key default and rename to another field, caller sent max_tokens",
+    key: "azure-default-cap-renamed-elsewhere",
+    inbound: "chat",
+    upstreamModel: "gpt-4o-renamed-elsewhere-deploy",
+    want: { max_output_tokens: 50 },
+  },
+  {
+    label: "azure gpt-4.1, key default max_tokens, caller sent no cap",
+    key: "azure-default-cap",
+    inbound: "chat",
+    upstreamModel: "gpt-41-default-deploy",
+    extra: { max_tokens: undefined },
+    want: { max_completion_tokens: 64 },
+  },
 ];
 
-describe("reasoning models receive max_completion_tokens (AISIX-Cloud#936)", () => {
+describe("OpenAI receives max_completion_tokens", () => {
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
   let plain: OpenAiUpstream | undefined;
@@ -225,6 +277,42 @@ describe("reasoning models receive max_completion_tokens (AISIX-Cloud#936)", () 
           request: { default_body_fields: { max_tokens: 64 } },
         })
       ).id,
+      "openai-default-cap-renamed": (
+        await seed.createProviderKey({
+          display_name: "k936-openai-default-cap-renamed",
+          api_key: "sk-mock",
+          api_base: `${plain.baseUrl}/v1`,
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_tokens" } },
+        })
+      ).id,
+      "azure-default-cap-renamed": (
+        await seed.createProviderKey({
+          display_name: "k936-azure-default-cap-renamed",
+          api_key: "azure-mock",
+          api_base: plain.baseUrl,
+          provider: "azure",
+          adapter: "azure-openai",
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_tokens" } },
+        })
+      ).id,
+      "openai-default-cap-renamed-elsewhere": (
+        await seed.createProviderKey({
+          display_name: "k936-openai-default-cap-renamed-elsewhere",
+          api_key: "sk-mock",
+          api_base: `${plain.baseUrl}/v1`,
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_output_tokens" } },
+        })
+      ).id,
+      "azure-default-cap-renamed-elsewhere": (
+        await seed.createProviderKey({
+          display_name: "k936-azure-default-cap-renamed-elsewhere",
+          api_key: "azure-mock",
+          api_base: plain.baseUrl,
+          provider: "azure",
+          adapter: "azure-openai",
+          request: { default_body_fields: { max_tokens: 64 }, param_renames: { max_completion_tokens: "max_output_tokens" } },
+        })
+      ).id,
       openrouter: (
         await seed.createProviderKey({
           display_name: "k936-openrouter",
@@ -280,9 +368,13 @@ describe("reasoning models receive max_completion_tokens (AISIX-Cloud#936)", () 
     expect(sent, `${c.label}: upstream chat requests for ${c.upstreamModel}`).toHaveLength(1);
     const body = sent[0];
     expect(
-      { max_tokens: body.max_tokens, max_completion_tokens: body.max_completion_tokens },
+      {
+        max_tokens: body.max_tokens,
+        max_completion_tokens: body.max_completion_tokens,
+        max_output_tokens: body.max_output_tokens,
+      },
       `${c.label}: token cap fields of ${JSON.stringify(body)}`,
-    ).toEqual({ max_tokens: undefined, max_completion_tokens: undefined, ...c.want });
+    ).toEqual({ max_tokens: undefined, max_completion_tokens: undefined, max_output_tokens: undefined, ...c.want });
     // Nothing else about the request changes.
     expect(body.temperature, `${c.label}: temperature`).toBe(0.5);
   });

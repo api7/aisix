@@ -101,6 +101,7 @@ mod convert;
 mod errors;
 mod native;
 mod openai_compat;
+mod profile;
 mod wire;
 
 pub use bridge::{BedrockBridge, BedrockPublisher};

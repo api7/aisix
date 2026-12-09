@@ -13,14 +13,11 @@ import {
 // own request shape rather than forwarding an OpenAI body. Both used to
 // drop a caller's `response_format` on the floor and answer in prose.
 //
-//   * Gemini takes `generationConfig.responseMimeType` plus the schema,
-//     in `responseJsonSchema` from Gemini 2 onwards and in the older
-//     OpenAPI-flavoured `responseSchema` before that.
-//   * Bedrock picks by whether the model constrains its own decoding.
-//     A Claude 4.5 answers non-streaming over the Anthropic Messages
-//     `/invoke` wire, whose control is `output_config.format`. Every
-//     other model takes the synthetic `json_tool_call` tool on Converse,
-//     and the call it makes is translated back into JSON content.
+//   * Gemini takes `generationConfig.responseMimeType` plus the schema
+//     in `responseJsonSchema`, whatever the model id.
+//   * Bedrock: a non-streamed Claude request answers over the Anthropic
+//     Messages `/invoke` wire, whose control is `output_config.format`;
+//     every other model takes Converse's `outputConfig.textFormat`.
 
 const CALLER_PLAINTEXT = "sk-provider-structured-output";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -36,21 +33,14 @@ const PERSON_SCHEMA = {
   required: ["name"],
 };
 
+const GEMINI_OTHER_IDS = ["gemini-flash-latest", "gemini-support-tuned"];
+
 const RESPONSE_FORMAT = {
   type: "json_schema",
   json_schema: { name: "person", schema: PERSON_SCHEMA, strict: true },
 };
 
 const ANSWER = '{"name":"Ada","nickname":"Countess"}';
-
-// The streaming budget bounds the gap between chunks; the request
-// budget bounds the whole call. The tool route answers a streaming
-// request with ONE non-streaming upstream call, so it has to be
-// measured against the second — these three values are what tells the
-// two apart.
-const STREAM_BUDGET_MS = 400;
-const REQUEST_BUDGET_MS = 30_000;
-const SLOW_UPSTREAM_MS = 1_200;
 
 interface RecordedRequest {
   path: string;
@@ -126,7 +116,6 @@ describe("chat response_format → Gemini and Bedrock", () => {
   let app: SpawnedApp | undefined;
   let gemini: RecordingUpstream | undefined;
   let bedrock: RecordingUpstream | undefined;
-  let slowBedrock: RecordingUpstream | undefined;
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -161,49 +150,11 @@ describe("chat response_format → Gemini and Bedrock", () => {
             usage: { input_tokens: 7, output_tokens: 11 },
           }
         : {
-            output: {
-              message: {
-                role: "assistant",
-                content: [
-                  {
-                    toolUse: {
-                      toolUseId: "tooluse_json",
-                      name: "json_tool_call",
-                      input: { name: "Ada", nickname: "Countess" },
-                    },
-                  },
-                ],
-              },
-            },
-            stopReason: "tool_use",
+            output: { message: { role: "assistant", content: [{ text: ANSWER }] } },
+            stopReason: "end_turn",
             usage: { inputTokens: 7, outputTokens: 11, totalTokens: 18 },
             metrics: { latencyMs: 1 },
           },
-    );
-
-    // Answers the Converse route with the synthetic tool call, but only
-    // after longer than the streaming chunk-gap budget seeded below.
-    slowBedrock = await startJsonUpstream(
-      () => ({
-        output: {
-          message: {
-            role: "assistant",
-            content: [
-              {
-                toolUse: {
-                  toolUseId: "tooluse_slow",
-                  name: "json_tool_call",
-                  input: { name: "Ada", nickname: "Countess" },
-                },
-              },
-            ],
-          },
-        },
-        stopReason: "tool_use",
-        usage: { inputTokens: 7, outputTokens: 11, totalTokens: 18 },
-        metrics: { latencyMs: 1 },
-      }),
-      SLOW_UPSTREAM_MS,
     );
 
     app = await spawnApp();
@@ -229,12 +180,14 @@ describe("chat response_format → Gemini and Bedrock", () => {
       model_name: "gemini-2.5-flash",
       provider_key_id: vertexPk.id,
     });
-    await seed.createModel({
-      display_name: "json-gemini-legacy",
-      provider: "google",
-      model_name: "gemini-1.5-pro",
-      provider_key_id: vertexPk.id,
-    });
+    for (const model_name of GEMINI_OTHER_IDS) {
+      await seed.createModel({
+        display_name: `json-gemini-${model_name}`,
+        provider: "google",
+        model_name,
+        provider_key_id: vertexPk.id,
+      });
+    }
 
     const bedrockPk = await seed.createProviderKey({
       display_name: "structured-bedrock-pk",
@@ -253,35 +206,14 @@ describe("chat response_format → Gemini and Bedrock", () => {
       model_name: "anthropic.claude-sonnet-4-5-20250929-v1:0",
       provider_key_id: bedrockPk.id,
     });
-    await seed.createModel({
-      display_name: "json-nova",
-      provider: "bedrock",
-      model_name: "amazon.nova-pro-v1:0",
-      provider_key_id: bedrockPk.id,
-    });
-
-    const slowPk = await seed.createProviderKey({
-      display_name: "structured-slow-bedrock-pk",
-      provider: "bedrock",
-      adapter: "bedrock",
-      api_key: JSON.stringify({
-        access_key_id: "AKIA-structured-slow",
-        secret_access_key: "sk-structured-slow",
-        region: "us-west-2",
-      }),
-      api_base: slowBedrock.baseUrl,
-    });
-    // A chunk-gap budget the completion blows through, beside an
-    // end-to-end budget it fits inside — the shape an operator sets when
-    // they want slow-first-token failover but long completions.
-    await seed.createModel({
-      display_name: "json-nova-slow",
-      provider: "bedrock",
-      model_name: "amazon.nova-pro-v1:0",
-      provider_key_id: slowPk.id,
-      stream_timeout: STREAM_BUDGET_MS,
-      timeout: REQUEST_BUDGET_MS,
-    });
+    for (const [display_name, model_name] of [
+      ["json-nova", "amazon.nova-pro-v1:0"],
+      ["json-qwen", "qwen.qwen3-next-80b-a3b"],
+      ["json-mistral", "mistral.mistral-large-3-675b-instruct"],
+      ["json-claude-3-bedrock", "anthropic.claude-3-5-sonnet-20240620-v1:0"],
+    ]) {
+      await seed.createModel({ display_name, provider: "bedrock", model_name, provider_key_id: bedrockPk.id });
+    }
 
     // Seeded last, so this key authenticating implies the whole seed set
     // has reached the gateway's snapshot.
@@ -306,37 +238,6 @@ describe("chat response_format → Gemini and Bedrock", () => {
     await app?.exit();
     await gemini?.close();
     await bedrock?.close();
-    await slowBedrock?.close();
-  });
-
-  test("a streaming tool-route request is not cut by the chunk-gap budget", async (ctx) => {
-    if (!etcdReachable || !app || !slowBedrock) {
-      ctx.skip();
-      return;
-    }
-    // The model carries stream_timeout=400ms and timeout=30s, and the
-    // upstream takes 1.2s. Measured against the streaming budget — which
-    // is what the bridge's deadline is on a streaming dispatch — this
-    // call is cut off; measured against the request budget it is fine.
-    const res = await chat(app, {
-      model: "json-nova-slow",
-      messages: [{ role: "user", content: "who is Ada" }],
-      response_format: RESPONSE_FORMAT,
-      stream: true,
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/event-stream");
-    const raw = await res.text();
-    const frames = raw
-      .split("\n")
-      .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
-      .map((l) => JSON.parse(l.slice(6)));
-    const text = frames
-      .map((f) => f.choices?.[0]?.delta?.content ?? "")
-      .join("");
-    expect(JSON.parse(text)).toEqual({ name: "Ada", nickname: "Countess" });
-    // The upstream leg really did run non-streaming on the Converse route.
-    expect(slowBedrock.received.at(-1)?.path).toMatch(/\/converse$/);
   });
 
   test("gemini 2+ gets responseMimeType and responseJsonSchema", async (ctx) => {
@@ -371,36 +272,35 @@ describe("chat response_format → Gemini and Bedrock", () => {
     expect(sent.body.response_format).toBeUndefined();
   });
 
-  test("gemini 1.x gets the OpenAPI-flavoured responseSchema", async (ctx) => {
+  // An alias that tracks the newest generation and a tuned model's id carry
+  // no version to read; the schema goes the same way.
+  test.for(GEMINI_OTHER_IDS)("gemini %s gets responseJsonSchema too", async (modelName, ctx) => {
     if (!etcdReachable || !app || !gemini) {
       ctx.skip();
       return;
     }
     const res = await chat(app, {
-      model: "json-gemini-legacy",
+      model: `json-gemini-${modelName}`,
       messages: [{ role: "user", content: "who is Ada" }],
       response_format: RESPONSE_FORMAT,
     });
     expect(res.status).toBe(200);
 
     const sent = lastRequest(gemini);
-    expect(sent.path).toContain("gemini-1.5-pro:generateContent");
+    expect(sent.path).toContain(`${modelName}:generateContent`);
     const gc = sent.body.generationConfig;
     expect(gc.responseMimeType).toBe("application/json");
-    expect(gc.responseJsonSchema).toBeUndefined();
-    expect(gc.responseSchema.type).toBe("OBJECT");
-    expect(gc.responseSchema.properties.name.type).toBe("STRING");
-    expect(gc.responseSchema.propertyOrdering).toEqual(["name", "nickname"]);
-    expect(gc.responseSchema.required).toEqual(["name"]);
+    expect(gc.responseJsonSchema).toEqual(PERSON_SCHEMA);
+    expect(gc.responseSchema).toBeUndefined();
   });
 
-  test("a bedrock claude 4.5 gets output_config.format on the messages wire", async (ctx) => {
+  test.for(["json-claude-bedrock", "json-claude-3-bedrock"])("%s gets output_config.format on the messages wire", async (model, ctx) => {
     if (!etcdReachable || !app || !bedrock) {
       ctx.skip();
       return;
     }
     const res = await chat(app, {
-      model: "json-claude-bedrock",
+      model,
       messages: [{ role: "user", content: "who is Ada" }],
       response_format: RESPONSE_FORMAT,
     });
@@ -421,42 +321,48 @@ describe("chat response_format → Gemini and Bedrock", () => {
     expect(sent.body.tools).toBeUndefined();
   });
 
-  test("a bedrock nova gets the synthetic tool and its call comes back as JSON", async (ctx) => {
-    if (!etcdReachable || !app || !bedrock) {
-      ctx.skip();
-      return;
-    }
-    const res = await chat(app, {
-      model: "json-nova",
-      messages: [{ role: "user", content: "who is Ada" }],
-      response_format: RESPONSE_FORMAT,
-    });
-    expect(res.status).toBe(200);
-
-    const sent = lastRequest(bedrock);
-    expect(sent.path).toMatch(/\/converse$/);
-    expect(sent.body.outputConfig).toBeUndefined();
-    const tools = sent.body.toolConfig.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0].toolSpec.name).toBe("json_tool_call");
-    // Claude's sealed schema subset is not Nova's contract: the schema
-    // goes as the caller sent it.
-    expect(tools[0].toolSpec.inputSchema.json).toEqual(PERSON_SCHEMA);
-    // Nova is one of the two families whose Converse honours a
-    // `toolChoice`, so the tool is forced rather than merely offered.
-    expect(sent.body.toolConfig.toolChoice).toEqual({
-      tool: { name: "json_tool_call" },
-    });
-
-    // The caller never offered a tool, so it must not be told the model
-    // stopped to call one.
-    const body = await res.json();
-    const message = body.choices[0].message;
-    expect(JSON.parse(message.content)).toEqual({
-      name: "Ada",
-      nickname: "Countess",
-    });
-    expect(message.tool_calls).toBeUndefined();
-    expect(body.choices[0].finish_reason).toBe("stop");
-  });
+  test.for(["json-nova", "json-qwen", "json-mistral", "json-claude-bedrock"])(
+    "%s gets outputConfig.textFormat on Converse, streamed or not",
+    async (model, ctx) => {
+      if (!etcdReachable || !app || !bedrock) {
+        ctx.skip();
+        return;
+      }
+      // A non-streamed Claude request answers over /invoke; streaming
+      // takes every model to Converse.
+      const claude = model === "json-claude-bedrock";
+      for (const stream of claude ? [true] : [false, true]) {
+        const res = await chat(app, {
+          model,
+          messages: [{ role: "user", content: "who is Ada" }],
+          response_format: RESPONSE_FORMAT,
+          stream,
+        });
+        // This mock answers in JSON, not an event stream, so only the
+        // request a streaming call sends is checked.
+        if (!stream) {
+          expect(res.status, model).toBe(200);
+          const body = await res.json();
+          expect(body.choices[0].message.content).toBe(ANSWER);
+          expect(body.choices[0].finish_reason).toBe("stop");
+        } else {
+          await res.text();
+        }
+        const sent = lastRequest(bedrock);
+        expect(sent.path).toMatch(stream ? /\/converse-stream$/ : /\/converse$/);
+        expect(sent.body.toolConfig, `${model} stream=${stream}`).toBeUndefined();
+        const definition = sent.body.outputConfig.textFormat.structure.jsonSchema;
+        expect(definition.name).toBe("person");
+        // Claude's sealed schema subset is Claude's; another publisher
+        // gets the schema as the caller sent it.
+        const schema = JSON.parse(definition.schema);
+        if (claude) {
+          expect(schema.additionalProperties).toBe(false);
+          expect(schema.required).toEqual(["name"]);
+        } else {
+          expect(schema).toEqual(PERSON_SCHEMA);
+        }
+      }
+    },
+  );
 });

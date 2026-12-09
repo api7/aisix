@@ -557,6 +557,7 @@ async fn dispatch(
         crate::dispatch::CredentialSurface::CountTokens,
     );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
         // count_tokens has no upstream equivalent outside the Anthropic
         // protocol; skip foreign targets in a mixed group rather than
         // dispatching to an upstream that would 404.
@@ -717,13 +718,19 @@ async fn dispatch(
                     // on to the group's next target rather than ending the
                     // request a target behind it could have answered.
                     if !retryable
-                        && has_usable_fallback
                         && crate::dispatch::anthropic_platform_bridge(
                             &state.hub,
                             snapshot,
                             &target.model,
                         )
                         .is_some()
+                        && (has_usable_fallback
+                            || prepared_fallback(
+                                state,
+                                snapshot,
+                                &attempt_models[target_idx + 1..],
+                            )
+                            .await)
                     {
                         break;
                     }
@@ -751,6 +758,23 @@ async fn dispatch(
         )));
     }
     Err(last_err.unwrap_or(ProxyError::ProviderUnavailable))
+}
+
+/// Whether one of `rest` answers this route once its model is prepared (an
+/// application inference profile resolved). Asked only when a target has
+/// refused, so a request its first target answers looks up no fallback.
+async fn prepared_fallback(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    rest: &[crate::routing::AttemptModel],
+) -> bool {
+    for t in rest {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &t.model).await;
+        if counts_anthropic_tokens(state, snapshot, &t.model) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a target answers this route: an Anthropic-protocol upstream, or
@@ -817,11 +841,9 @@ async fn count_tokens_to_target(
             aisix_provider_anthropic::strip_billing_header_attribution(body)
         };
         // This route dispatches only to Anthropic-protocol upstreams, which
-        // read the mapped effort (or, on a family that rejects it, the
-        // thinking budget) themselves, so the mapping outcome the
+        // read the mapped effort themselves, so the mapping outcome the
         // cross-provider bridge needs has no consumer here.
-        let (mapped, _) =
-            crate::effort_mapping::anthropic_native_request(body.as_ref(), model, false);
+        let (mapped, _) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
         let body = match mapped {
             std::borrow::Cow::Owned(mapped) => std::borrow::Cow::Owned(mapped),
             std::borrow::Cow::Borrowed(_) => body,
@@ -1058,7 +1080,7 @@ async fn platform_count_tokens(
     let stripped = aisix_provider_anthropic::strip_billing_header_attribution(body);
     let stripped =
         aisix_provider_anthropic::strip_unsigned_thinking_blocks(stripped.as_ref()).into_owned();
-    let (mapped, _) = crate::effort_mapping::anthropic_native_request(&stripped, model, false);
+    let (mapped, _) = crate::effort_mapping::anthropic_request(&stripped, model);
     let mut outbound = mapped.into_owned();
     if let Some(messages) = outbound.get_mut("messages") {
         aisix_gateway::tool_calls::strip_thought_signatures_in_body(messages);

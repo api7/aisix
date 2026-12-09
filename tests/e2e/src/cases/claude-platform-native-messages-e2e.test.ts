@@ -55,6 +55,13 @@ const VERTEX = "nm-vertex-claude";
 const BEDROCK_NO_COUNT = "nm-bedrock-no-count";
 const ANTHROPIC = "nm-anthropic";
 const COUNT_GROUP = "nm-count-group";
+// Groups whose fallback is an application inference profile the gateway
+// has not resolved yet; each profile routes to Claude.
+const COUNT_PROFILE_GROUP = "nm-count-profile-group";
+const COUNT_PROFILE_UNUSED_GROUP = "nm-count-profile-unused-group";
+const BEDROCK_PROFILE = "nm-bedrock-profile";
+const BEDROCK_PROFILE_UNUSED = "nm-bedrock-profile-unused";
+const profileArn = (id: string) => `arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/${id}`;
 const NO_COUNT_ID = "us.anthropic.claude-nocount-4-5-v1:0";
 const BEDROCK_MANTLE_ONLY = "nm-bedrock-mantle-only";
 const MANTLE_ONLY_ID = "global.anthropic.claude-opus-5-5";
@@ -164,6 +171,11 @@ async function startUpstream(): Promise<Upstream> {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(body));
       };
+      if (path.startsWith("/inference-profiles/")) {
+        return json({
+          models: [{ modelArn: "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0" }],
+        });
+      }
       if (path === "/anthropic/v1/messages/count_tokens") {
         if (JSON.parse(received.at(-1)!.body).model.includes("claude-nocount")) {
           res.writeHead(400, { "content-type": "application/json" });
@@ -418,6 +430,8 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       [VERTEX_OPERATOR_BETAS, vertexOperatorBetasPk, "google", VERTEX_ID],
       [VERTEX_FORWARDED_BETAS, vertexForwardedBetasPk, "google", VERTEX_ID],
       [ANTHROPIC, anthropicPk, "anthropic", "claude-sonnet-4-5"],
+      [BEDROCK_PROFILE, bedrockPk, "bedrock", profileArn("countprofile")],
+      [BEDROCK_PROFILE_UNUSED, bedrockPk, "bedrock", profileArn("unusedprofile")],
     ] as const) {
       models[display_name] = await seed.createModel({
         display_name,
@@ -434,6 +448,15 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
         max_fallbacks: 1,
       },
     });
+    for (const [display_name, first, fallback] of [
+      [COUNT_PROFILE_GROUP, BEDROCK_NO_COUNT, BEDROCK_PROFILE],
+      [COUNT_PROFILE_UNUSED_GROUP, BEDROCK, BEDROCK_PROFILE_UNUSED],
+    ]) {
+      await seed.createModel({
+        display_name,
+        routing: { strategy: "failover", targets: [{ model: first }, { model: fallback }], max_fallbacks: 1 },
+      });
+    }
     const guardrail = await seed.createGuardrail(
       {
         name: "nm-output-keyword",
@@ -521,12 +544,12 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(body.stop_sequences).toEqual(["</done>"]);
     expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 512 });
     // Only the Bedrock-known betas, with the ones the body's own features
-    // need; the effort beta because Claude 4.5 takes `effort` as a beta.
+    // need; the body's `output_config.effort` takes none.
+    expect(body.output_config.effort).toBe("high");
     expect(body.anthropic_beta).toEqual([
       "claude-code-20250219",
       "context-1m-2025-08-07",
       "context-management-2025-06-27",
-      "effort-2025-11-24",
       "fine-grained-tool-streaming-2025-05-14",
       "interleaved-thinking-2025-05-14",
     ]);
@@ -569,7 +592,6 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "claude-code-20250219",
       "context-1m-2025-08-07",
       "context-management-2025-06-27",
-      "effort-2025-11-24",
       "fine-grained-tool-streaming-2025-05-14",
       "interleaved-thinking-2025-05-14",
     ]);
@@ -927,6 +949,30 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "/anthropic/v1/messages/count_tokens",
       "/v1/messages/count_tokens",
     ]);
+  });
+
+  test("count_tokens falls back to an application inference profile resolved only after the first target refused", async (ctx) => {
+    if (skip(ctx)) return;
+    const count = async (model: string) => {
+      const before = upstream!.received.length;
+      const res = await fetch(`${app!.proxyUrl}/v1/messages/count_tokens`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }] }),
+      });
+      return { status: res.status, text: await res.text(), paths: upstream!.received.slice(before).map((r) => r.path) };
+    };
+    const refused = await count(COUNT_PROFILE_GROUP);
+    expect(refused.status, refused.text).toBe(200);
+    expect(JSON.parse(refused.text)).toEqual({ input_tokens: 42 });
+    expect(refused.paths).toContain("/inference-profiles/countprofile");
+    // CountTokens counts against the model the profile routes to.
+    expect(refused.paths.at(-1)).toBe("/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens");
+
+    // A first target that answers leaves its fallback's profile unlooked-up.
+    const answered = await count(COUNT_PROFILE_UNUSED_GROUP);
+    expect(answered.status, answered.text).toBe(200);
+    expect(answered.paths).toEqual(["/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens"]);
   });
 
   test("Vertex AI rawPredict gets the caller's body, adapted, and answers natively", async (ctx) => {

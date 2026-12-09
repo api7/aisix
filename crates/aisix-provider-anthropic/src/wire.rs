@@ -20,13 +20,14 @@
 
 use std::borrow::Cow;
 
+use aisix_core::models::{MidConversationSystem, Model};
 use aisix_core::MappedEffort;
 use aisix_gateway::content_part::{
     display_uri, parse_part, part_error, ContentPart, Media, MediaKind, MediaSource,
 };
 use aisix_gateway::structured_output::{
     apply_schema_limits, json_schema_from_response_format, seal_object_schemas,
-    ANTHROPIC_SCHEMA_LIMITS, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
+    ANTHROPIC_SCHEMA_LIMITS,
 };
 use aisix_gateway::{instructions, media_fetch::FetchedMedia};
 use aisix_gateway::{
@@ -472,19 +473,15 @@ pub enum TranslateError {
 pub fn split_system<'a>(
     req: &'a ChatFormat,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
-    split_system_with(
-        req,
-        Some(&req.model),
-        MediaUrls::Accepted,
-        &FetchedMedia::default(),
-    )
+    split_system_with(req, true, MediaUrls::Accepted, &FetchedMedia::default())
 }
 
-/// For Messages targets with mid-conversation system support, pass the
-/// resolved Claude model name. Custom compatible endpoints pass `None`.
+/// `keep_mid_system`: a mid-conversation instruction stays a `system` turn
+/// where the Messages API places one (see [`keeps_mid_system`]); otherwise
+/// it becomes an annotated user turn.
 pub fn split_system_with<'a>(
     req: &'a ChatFormat,
-    mid_system_model: Option<&str>,
+    keep_mid_system: bool,
     urls: MediaUrls,
     fetched: &FetchedMedia,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
@@ -538,17 +535,16 @@ pub fn split_system_with<'a>(
         }
     }
 
-    place_system_turns(&mut messages, mid_system_model);
+    place_system_turns(&mut messages, keep_mid_system);
     Ok((build_system(prefix), merge_consecutive_roles(messages)))
 }
 
 /// Text instructions can follow a user turn and precede an assistant turn or end the array.
 /// <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
-fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: Option<&str>) {
+fn place_system_turns(messages: &mut [AnthropicMessage<'_>], keep: bool) {
     let Some(mut index) = messages.iter().position(|message| message.role == "system") else {
         return;
     };
-    let supported = mid_system_model.is_some_and(supports_mid_conversation_system);
     while index < messages.len() {
         if messages[index].role != "system" {
             index += 1;
@@ -558,7 +554,7 @@ fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: O
         while index < messages.len() && messages[index].role == "system" {
             index += 1;
         }
-        let can_keep = supported
+        let can_keep = keep
             && start > 0
             && messages[start - 1].role == "user"
             && messages
@@ -576,15 +572,18 @@ fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: O
     }
 }
 
-fn supports_mid_conversation_system(model: &str) -> bool {
-    claude_family_version(model).is_some_and(|version| {
-        version >= (4, 8)
-            && !(version == (5, 0)
-                && model
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("claude-sonnet-"))
-    })
+/// Whether a translated body carries a mid-conversation `system` turn, for
+/// the operator hint on an upstream that rejects one
+/// ([`aisix_gateway::instructions::with_system_placement_hint`]).
+pub fn has_positional_system(messages: &[AnthropicMessage<'_>]) -> bool {
+    messages.iter().any(|m| m.role == "system")
+}
+
+/// Whether a target whose Messages API takes mid-conversation `system`
+/// turns gets them: unless the selected model's `mid_conversation_system`
+/// is `as_user`.
+pub fn keeps_mid_system(model: &Model) -> bool {
+    model.mid_conversation_system.unwrap_or_default() == MidConversationSystem::Preserve
 }
 
 /// A replayed assistant `tool_calls[]` entry needs the `id` its tool
@@ -778,7 +777,7 @@ pub fn build_request<'a>(
         extras.entry("top_k").or_insert(top_k.into());
     }
     let budget_max_tokens = write_thinking_budget(req, &mut extras);
-    let mut tools = extras
+    let tools = extras
         .remove("tools")
         .and_then(translate_openai_tools_to_anthropic);
     let requested_tool_choice = extras.remove("tool_choice");
@@ -794,7 +793,6 @@ pub fn build_request<'a>(
         .as_ref()
         .and_then(serde_json::Value::as_bool)
         == Some(false);
-    let client_set_tool_choice = tool_choice_states_a_preference(requested_tool_choice.as_ref());
     let translated_tool_choice = match requested_tool_choice {
         Some(choice) => translate_openai_tool_choice_to_anthropic(choice)?,
         None => None,
@@ -816,59 +814,33 @@ pub fn build_request<'a>(
             }
         }
     }
-    let thinking_max_tokens =
-        translate_reasoning_effort_to_anthropic(&mut extras, upstream_model, max_tokens)?
-            .or(budget_max_tokens);
+    translate_reasoning_effort_to_anthropic(&mut extras)?;
     // `response_format` is the OpenAI spelling of structured outputs. It
     // has no top-level Anthropic counterpart, so it is always consumed
     // here — riding `extra` onto the body would be rejected as an unknown
-    // parameter. What it becomes instead depends on the target model; see
-    // [`StructuredOutput`]. It reaches this bridge from a chat caller and
-    // from the `/v1/responses` translation of `text.format`.
-    let structured_output = structured_output_for(req, upstream_model);
+    // parameter. Its schema goes in `output_config.format`, for every
+    // model. It reaches this bridge from a chat caller and from the
+    // `/v1/responses` translation of `text.format`.
+    let structured_output = structured_output_schema(req);
     extras.remove("response_format");
-    match structured_output {
-        StructuredOutput::None => {}
-        StructuredOutput::Native(schema) => {
-            let format = serde_json::json!({"type": "json_schema", "schema": schema});
-            match extras.get_mut("output_config") {
-                // `output_config` is a carrier shared with `effort` and
-                // `task_budget`; merge beside whatever is already there.
-                // A `format` the caller sent natively is the more
-                // specific statement of the same setting and wins.
-                Some(serde_json::Value::Object(config)) => {
-                    config.entry("format").or_insert(format);
-                }
-                // Not an object: Anthropic rejects the shape either way,
-                // and replacing it would lose what the caller meant.
-                Some(_) => {}
-                None => {
-                    extras.insert(
-                        "output_config".to_string(),
-                        serde_json::json!({"format": format}),
-                    );
-                }
+    if let Some(schema) = structured_output {
+        let format = serde_json::json!({"type": "json_schema", "schema": schema});
+        match extras.get_mut("output_config") {
+            // `output_config` is a carrier shared with `effort` and
+            // `task_budget`; merge beside whatever is already there.
+            // A `format` the caller sent natively is the more
+            // specific statement of the same setting and wins.
+            Some(serde_json::Value::Object(config)) => {
+                config.entry("format").or_insert(format);
             }
-        }
-        StructuredOutput::Tool(schema) => {
-            tools.get_or_insert_with(Vec::new).push(serde_json::json!({
-                "name": JSON_TOOL_NAME,
-                "description": JSON_TOOL_DESCRIPTION,
-                "input_schema": schema,
-            }));
-            // Forcing the tool is what makes the reply JSON rather than a
-            // suggestion the model may ignore. Two things outrank it: a
-            // `tool_choice` the caller set themselves, and extended
-            // thinking, which Anthropic rejects outright beside a forced
-            // choice. Both leave the synthetic tool on offer under the
-            // model's own `auto`.
-            let thinking_enabled = extras
-                .get("thinking")
-                .and_then(|t| t.get("type"))
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| t != "disabled");
-            if !client_set_tool_choice && !thinking_enabled {
-                tool_choice = Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}));
+            // Not an object: Anthropic rejects the shape either way,
+            // and replacing it would lose what the caller meant.
+            Some(_) => {}
+            None => {
+                extras.insert(
+                    "output_config".to_string(),
+                    serde_json::json!({"format": format}),
+                );
             }
         }
     }
@@ -876,7 +848,7 @@ pub fn build_request<'a>(
         model: upstream_model,
         messages,
         max_tokens: max_tokens
-            .or(thinking_max_tokens)
+            .or(budget_max_tokens)
             .unwrap_or(DEFAULT_MAX_TOKENS),
         system,
         temperature: req.temperature,
@@ -994,67 +966,14 @@ fn translate_stop_to_anthropic(
     Ok(())
 }
 
-/// Whether the client stated a `tool_choice` of their own, which the
-/// structured-output tool route must yield to.
-///
-/// Any value counts, `"auto"` included. `auto` is not an absence of
-/// intent: it is the client saying the model decides, and a client
-/// running an agent loop sends it alongside its own tools on every
-/// turn. Forcing the synthetic tool there would mean those tools could
-/// never be called for as long as `response_format` is set — the loop
-/// would simply stop working. The gateway forces only when the client
-/// left the choice unstated entirely.
-///
-/// An explicit JSON `null` counts as unstated: it is the wire spelling
-/// of "unset" that SDKs emit for an absent optional, and nothing
-/// downstream makes a choice out of it either — the translation maps it
-/// to no `tool_choice` at all. Reading it as a preference would leave a
-/// request that asks for JSON, forces nothing and states nothing, so
-/// the model answers in prose.
-pub fn tool_choice_states_a_preference(tool_choice: Option<&serde_json::Value>) -> bool {
-    tool_choice.is_some_and(|choice| !choice.is_null())
-}
-
-/// Where a request's OpenAI `response_format` lands on the Anthropic wire.
-///
-/// Anthropic has two ways to get JSON out of a model and they are not
-/// interchangeable: `output_config.format` constrains decoding but only
-/// the newest Claude families accept it, while a forced tool call works
-/// on every model that supports tools at all — including the non-Claude
-/// models served behind Anthropic-compatible endpoints. The target
-/// model's name picks between them; see
-/// [`supports_native_structured_output`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StructuredOutput {
-    /// Nothing goes on the wire: the caller sent no `response_format`, or
-    /// sent one carrying no schema (`{"type":"json_object"}`, which has
-    /// no Anthropic counterpart on either path — Anthropic's JSON
-    /// controls are schema-driven).
-    None,
-    /// `output_config.format` — the model's own structured-output field.
-    Native(serde_json::Value),
-    /// A synthetic [`JSON_TOOL_NAME`] tool whose input *is* the answer;
-    /// the reply is translated back into content by
-    /// [`unwrap_json_tool_call`].
-    Tool(serde_json::Value),
-}
-
-/// Decide what the request's `response_format` becomes for
-/// `upstream_model`. Pure, so the bridge can ask the same question again
-/// on the streaming path without rebuilding the body.
-pub fn structured_output_for(req: &ChatFormat, upstream_model: &str) -> StructuredOutput {
-    let Some(schema) = req
-        .extra
+/// The JSON schema of the request's OpenAI `response_format`, as
+/// Anthropic's `output_config.format` takes it; `None` when the caller sent
+/// none or sent one carrying no schema (`{"type":"json_object"}`, which has
+/// no Anthropic counterpart — Anthropic's JSON control is schema-driven).
+pub fn structured_output_schema(req: &ChatFormat) -> Option<serde_json::Value> {
+    req.extra
         .get("response_format")
         .and_then(response_format_schema)
-    else {
-        return StructuredOutput::None;
-    };
-    if supports_native_structured_output(upstream_model) {
-        StructuredOutput::Native(schema)
-    } else {
-        StructuredOutput::Tool(schema)
-    }
 }
 
 /// Pull the JSON schema out of an OpenAI `response_format`, sealed over
@@ -1082,109 +1001,44 @@ fn response_format_schema(response_format: &serde_json::Value) -> Option<serde_j
     Some(schema)
 }
 
-/// Whether `model` names a Claude family that accepts Anthropic's native
-/// structured-output control, `output_config.format`. That is Claude 4.5
-/// and later: `claude-{sonnet,opus,haiku}-4-5`, every `claude-*-4-6` and
-/// above, and every `claude-*-5*`.
-///
-/// The gateway holds only the operator-supplied upstream model name — it
-/// has no capability map — so the family version is read off the name.
-/// Anthropic has used two orderings (`claude-3-5-haiku-…` and
-/// `claude-sonnet-4-5-…`), so the version is the first one- or two-digit
-/// segment rather than a fixed position; the trailing release date is
-/// eight digits and so can never be mistaken for a minor, which is what
-/// keeps `claude-sonnet-4-20250514` at 4.0. `@` splits alongside `-` for
-/// the `claude-sonnet-4-5@20250929` spelling.
-///
-/// Everything this returns `false` for — older Claude families, unparsable
-/// names, and every non-Claude name reached through an
-/// Anthropic-compatible endpoint — takes the tool path, which needs no
-/// capability beyond tool calling.
-pub fn supports_native_structured_output(model: &str) -> bool {
-    claude_family_version(model).is_some_and(|version| version >= (4, 5))
-}
-
-/// The `(major, minor)` family version a Claude model name carries
-/// (`claude-sonnet-4-5-20250929` is `(4, 5)`), `None` for a name that is
-/// not one.
-pub fn claude_family(model: &str) -> Option<(u32, u32)> {
-    claude_family_version(model)
-}
-
-fn claude_family_version(model: &str) -> Option<(u32, u32)> {
-    let lowered = model.trim().to_ascii_lowercase();
-    let segments: Vec<&str> = lowered.split(['-', '@']).collect();
-    if segments.first()? != &"claude" {
-        return None;
-    }
-    // A version segment is one or two digits; anything longer is a
-    // release date (`20250514`) or a build id, never a family number.
-    fn is_version(s: &str) -> bool {
-        (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-    }
-    let major_at = segments.iter().position(|s| is_version(s))?;
-    let major: u32 = segments[major_at].parse().ok()?;
-    let minor = segments
-        .get(major_at + 1)
-        .filter(|s| is_version(s))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    Some((major, minor))
-}
-
 /// Rewrite an OpenAI-shape `reasoning_effort` into Anthropic's thinking
 /// controls, the mirror of [`reasoning_effort_for`]. The field is always
 /// consumed: forwarding it verbatim reaches `/v1/messages` as an unknown
 /// top-level parameter (AISIX-Cloud#1474).
 ///
-/// The target is `output_config.effort`, except on the Claude families
-/// that reject it with a 400 — Haiku 4.5, Sonnet 4.5 and every family
-/// before 4.5 (see [`rejects_effort_parameter`]). Those take a
-/// `thinking.budget_tokens` block instead, sized per tier. Anthropic
-/// requires `max_tokens` above the budget, so the return value is the
-/// `max_tokens` such a request must carry when the caller sent none: the
-/// budget plus [`DEFAULT_MAX_TOKENS`]. A caller's own `max_tokens` is
-/// never changed; the budget is capped below it instead, and a
-/// `max_tokens` too small for Anthropic's minimum budget leaves thinking
-/// off.
-///
-/// On the effort path `thinking` is left alone: a caller asking for a
-/// depth tier has said nothing about which thinking mode it wants.
+/// The target is `output_config.effort`, whatever the model; a model that
+/// does not take it answers with the upstream's own error. `thinking` is
+/// left alone: a caller asking for a depth tier has said nothing about
+/// which thinking mode it wants.
 ///
 /// An effort the caller expressed natively always wins, being the more
 /// specific statement of the same setting. That means `output_config.effort`
 /// specifically, not the presence of an `output_config`: the object also
 /// carries `format` and `task_budget`, and treating it as an effort
 /// declaration would drop the tier of any request that sent one of those.
-/// On the budget path a native `thinking` block wins the same way.
 pub fn translate_reasoning_effort_to_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Result<Option<u32>, BridgeError> {
+) -> Result<(), BridgeError> {
     let Some(effort) = extras.remove("reasoning_effort") else {
-        return Ok(None);
+        return Ok(());
     };
     let effort = match &effort {
         serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Null => return Ok(()),
         _ => {
             return Err(BridgeError::InvalidRequest(
                 "reasoning_effort must be a string".into(),
             ))
         }
     };
-    Ok(reasoning_effort_into_anthropic(
-        extras, effort, model, max_tokens,
-    ))
+    reasoning_effort_into_anthropic(extras, effort);
+    Ok(())
 }
 
 fn reasoning_effort_into_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
     effort: &str,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
+) {
     // A caller who natively turned thinking off has already stated the
     // depth, so the alias adds nothing — and pairing a tier with it
     // would build a request Anthropic rejects above `high`, naming an
@@ -1196,7 +1050,7 @@ fn reasoning_effort_into_anthropic(
         .and_then(|t| t.as_str())
         == Some("disabled")
     {
-        return None;
+        return;
     }
     let has_native_effort = extras
         .get("output_config")
@@ -1214,13 +1068,7 @@ fn reasoning_effort_into_anthropic(
                 serde_json::json!({"type": "disabled"}),
             );
         }
-        return None;
-    }
-    if rejects_effort_parameter(model) {
-        if has_native_effort || extras.contains_key("thinking") {
-            return None;
-        }
-        return insert_thinking_budget(extras, effort, max_tokens);
+        return;
     }
     // Anthropic's vocabulary has no `minimal`; `low` is its floor.
     let tier = match effort {
@@ -1234,7 +1082,7 @@ fn reasoning_effort_into_anthropic(
                 reasoning_effort = %other,
                 "dropping unrecognised reasoning_effort on Anthropic dispatch"
             );
-            return None;
+            return;
         }
     };
     match extras.get_mut("output_config") {
@@ -1255,83 +1103,7 @@ fn reasoning_effort_into_anthropic(
             );
         }
     }
-    None
 }
-
-/// Whether `model` names a Claude family that rejects
-/// `output_config.effort`: Anthropic documents effort support from
-/// Opus 4.5 and Sonnet 4.6 on, so Haiku 4.5, Sonnet 4.5 and every
-/// earlier family answer it with a 400. A name with no readable Claude
-/// version is not one of them.
-pub fn rejects_effort_parameter(model: &str) -> bool {
-    match claude_family_version(model) {
-        Some(version) if version < (4, 5) => true,
-        Some((4, 5)) => !model.to_ascii_lowercase().contains("opus"),
-        _ => false,
-    }
-}
-
-/// Add the `thinking.budget_tokens` block for an effort tier, returning
-/// the `max_tokens` the request needs when the caller sent none.
-fn insert_thinking_budget(
-    extras: &mut serde_json::Map<String, serde_json::Value>,
-    effort: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
-    let Some(budget) = thinking_budget_for(effort, max_tokens) else {
-        tracing::debug!(
-            reasoning_effort = %effort,
-            "dropping reasoning_effort on Anthropic dispatch: no thinking budget for it"
-        );
-        return None;
-    };
-    extras.insert(
-        "thinking".to_string(),
-        serde_json::json!({"type": "enabled", "budget_tokens": budget.budget_tokens}),
-    );
-    budget.required_max_tokens
-}
-
-/// The thinking budget an effort tier asks for on a Claude family that
-/// rejects `output_config.effort` (see [`rejects_effort_parameter`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThinkingBudget {
-    pub budget_tokens: u32,
-    /// The `max_tokens` the request must carry: `Some` only when the
-    /// caller sent none, since Anthropic requires it above the budget.
-    pub required_max_tokens: Option<u32>,
-}
-
-/// Size the thinking budget for an effort tier: minimal/low 1024,
-/// medium 2048, high 4096, xhigh 8192, max 16384. Without a caller
-/// `max_tokens` the request needs the budget plus [`DEFAULT_MAX_TOKENS`];
-/// a caller's own `max_tokens` is kept and the budget capped below it.
-/// `None` for an unrecognised tier, or when `max_tokens` is too small for
-/// Anthropic's minimum budget, in which case thinking stays off.
-pub fn thinking_budget_for(effort: &str, max_tokens: Option<u32>) -> Option<ThinkingBudget> {
-    let budget = match effort {
-        "minimal" | "low" => 1024,
-        "medium" => 2048,
-        "high" => 4096,
-        "xhigh" => 8192,
-        "max" => 16384,
-        _ => return None,
-    };
-    Some(match max_tokens {
-        None => ThinkingBudget {
-            budget_tokens: budget,
-            required_max_tokens: Some(budget + DEFAULT_MAX_TOKENS),
-        },
-        Some(max) if max <= MIN_THINKING_BUDGET_TOKENS => return None,
-        Some(max) => ThinkingBudget {
-            budget_tokens: budget.min(max - 1),
-            required_max_tokens: None,
-        },
-    })
-}
-
-/// The smallest `thinking.budget_tokens` Anthropic accepts.
-const MIN_THINKING_BUDGET_TOKENS: u32 = 1024;
 
 /// Inject a pair of prompt-cache breakpoints into a request that carries
 /// none of its own — one on the last system block, one on the last
@@ -3300,36 +3072,47 @@ fn concat_text_blocks(blocks: &[serde_json::Value]) -> String {
 }
 
 /// Translate one Anthropic `image` or `document` block into an OpenAI
-/// content part. A base64 document becomes a `file` part, the only Chat
-/// part that carries a PDF; a base64 image becomes a `data:` URL in an
-/// `image_url` part. A URL source of either passes through as `image_url`,
-/// since a `file` part cannot reference a URL.
+/// content part. A document becomes a `file` part, the only Chat part that
+/// carries a PDF: its bytes in `file_data`, or its URL in `file_id` for the
+/// bridge to resolve. An image becomes an `image_url` part.
 fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::Value;
     let source = block.get("source")?;
+    let document = block.get("type").and_then(Value::as_str) == Some("document");
+    let filename = || {
+        block
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("document.pdf")
+    };
     let url = match source.get("type").and_then(Value::as_str) {
         Some("base64") => {
             let data = source.get("data").and_then(Value::as_str)?;
             let media_type = source.get("media_type").and_then(Value::as_str);
-            if block.get("type").and_then(Value::as_str) == Some("document") {
-                let filename = block
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or("document.pdf");
+            if document {
                 let media_type = media_type.unwrap_or("application/pdf");
                 return Some(serde_json::json!({
                     "type": "file",
                     "file": {
                         "file_data": format!("data:{media_type};base64,{data}"),
-                        "filename": filename,
+                        "filename": filename(),
                     },
                 }));
             }
             let media_type = media_type.unwrap_or("application/octet-stream");
             format!("data:{media_type};base64,{data}")
         }
-        Some("url") => source.get("url").and_then(Value::as_str)?.to_string(),
+        Some("url") => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            if document {
+                return Some(serde_json::json!({
+                    "type": "file",
+                    "file": {"file_id": url, "filename": filename()},
+                }));
+            }
+            url.to_string()
+        }
         _ => return None,
     };
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
@@ -4306,10 +4089,6 @@ fn content_block_stop_event(index: usize) -> AnthropicSseEvent {
 
 #[cfg(test)]
 mod tests {
-    use aisix_gateway::structured_output::{
-        response_into_fake_stream_chunks, unwrap_json_tool_call,
-    };
-
     use super::*;
 
     const BILLING_LINE: &str =
@@ -4632,7 +4411,7 @@ mod tests {
     }
 
     #[test]
-    fn split_system_mid_conversation_becomes_user_turn() {
+    fn split_system_mid_conversation_becomes_user_turn_when_not_kept() {
         let req = ChatFormat::new(
             "claude",
             vec![
@@ -4641,7 +4420,8 @@ mod tests {
                 ChatMessage::assistant("ok"),
             ],
         );
-        let (system, msgs) = split_system(&req).unwrap();
+        let (system, msgs) =
+            split_system_with(&req, false, MediaUrls::Accepted, &FetchedMedia::default()).unwrap();
         assert!(system.is_none());
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
@@ -4658,7 +4438,7 @@ mod tests {
     #[test]
     fn split_system_mid_conversation_developer_stays_system_in_a_supported_position() {
         let req = ChatFormat::new(
-            "claude-opus-4-8",
+            "claude-haiku-4-5",
             vec![
                 ChatMessage::user("hi"),
                 ChatMessage::developer("follow application instructions"),
@@ -5159,7 +4939,7 @@ mod tests {
                     serde_json::json!([{"type": "text", "text": "hi"}, part]),
                 )],
             );
-            let err = split_system_with(&req, Some(&req.model), urls, &FetchedMedia::default())
+            let err = split_system_with(&req, true, urls, &FetchedMedia::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.starts_with("messages[0].content[1]: "), "{err}");
@@ -6090,15 +5870,6 @@ mod tests {
                 "{extra}: {err:?}"
             );
         }
-
-        // The thinking budget is sized against the caller's cap, whichever
-        // name it came under.
-        let body = build_with(
-            serde_json::json!({"max_completion_tokens": 8000, "reasoning_effort": "low"}),
-            None,
-        );
-        assert_eq!(body["max_tokens"], 8000);
-        assert!(body["thinking"]["budget_tokens"].as_u64().unwrap() < 8000);
     }
 
     #[test]
@@ -7173,28 +6944,27 @@ mod tests {
     // ─── reasoning_effort → Anthropic (AISIX-Cloud#1474) ──────────
 
     #[test]
-    fn effort_support_split_by_claude_family() {
+    fn every_claude_model_gets_the_effort_as_output_config() {
         for model in [
-            "claude-haiku-4-5",
             "claude-haiku-4-5-20251001",
             "claude-sonnet-4-5@20250929",
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
             "claude-3-7-sonnet-20250219",
-            "claude-3-5-haiku-latest",
-        ] {
-            assert!(rejects_effort_parameter(model), "{model}");
-        }
-        for model in [
-            "claude-opus-4-5",
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4-6",
             "claude-opus-4-7",
-            "claude-haiku-5",
-            "glm-4.6",
-            "kimi-k2",
+            "team-claude-alias",
         ] {
-            assert!(!rejects_effort_parameter(model), "{model}");
+            let req = ChatFormat {
+                extra: serde_json::Map::from_iter([("reasoning_effort".into(), "high".into())]),
+                ..ChatFormat::new("c", vec![ChatMessage::user("hi")])
+            };
+            let (_system, messages) = split_system(&req).unwrap();
+            let built = build_request(&req, model, None, messages, false).unwrap();
+            assert_eq!(
+                built.extra.get("output_config"),
+                Some(&serde_json::json!({"effort": "high"})),
+                "{model}"
+            );
+            assert!(!built.extra.contains_key("thinking"), "{model}");
+            assert_eq!(built.max_tokens, DEFAULT_MAX_TOKENS, "{model}");
         }
     }
 
@@ -8632,7 +8402,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_image_url_becomes_image_part_and_base64_document_a_file_part() {
+    fn inbound_image_url_becomes_image_part_and_a_document_a_file_part() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{
@@ -8661,7 +8431,9 @@ mod tests {
         assert_eq!(blocks[2]["file"]["filename"], "q3.pdf");
         assert_eq!(
             blocks[3],
-            serde_json::json!({"type": "image_url", "image_url": {"url": "https://x.example/r.pdf"}})
+            serde_json::json!({"type": "file", "file": {
+                "file_id": "https://x.example/r.pdf", "filename": "document.pdf"
+            }})
         );
     }
 
@@ -8959,7 +8731,9 @@ mod tests {
                 [
                     serde_json::json!({"type": "text", "text": "screenshot:"}),
                     serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aWc="}}),
-                    serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.pdf"}}),
+                    serde_json::json!({"type": "file", "file": {
+                        "file_id": "https://example.com/a.pdf", "filename": "document.pdf"
+                    }}),
                 ]
                 .as_slice()
             )
@@ -9101,53 +8875,22 @@ mod tests {
     }
 
     #[test]
-    fn native_structured_output_gate_admits_4_5_and_later_only() {
-        // Anthropic has used two name orderings and appends a release
-        // date; the gate reads the family version out of both without a
-        // capability map. Everything it rejects takes the tool path.
-        for name in [
+    fn every_model_takes_the_native_structured_output_field() {
+        let req = request_with_response_format(json_schema_format(person_schema()));
+        for model in [
             "claude-sonnet-4-5",
-            "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-5@20250929",
-            "claude-opus-4-5",
-            "claude-haiku-4-5",
-            "claude-opus-4-6",
-            "claude-opus-4-7",
-            "claude-opus-4-8-20260101",
-            "claude-fable-5-1",
-            "claude-mythos-5",
-            "claude-opus-5",
-            "claude-sonnet-5",
-            "CLAUDE-SONNET-4-5",
-        ] {
-            assert!(
-                supports_native_structured_output(name),
-                "{name} should take the native path"
-            );
-        }
-        for name in [
-            // The bare "4" family: the trailing eight-digit release date
-            // is not a minor version.
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
-            "claude-opus-4-1-20250805",
-            "claude-3-7-sonnet-20250219",
             "claude-3-5-haiku-20241022",
-            "claude-3-opus-20240229",
-            "claude-2.1",
-            "claude-instant-1.2",
-            "claude",
-            // Non-Claude names reached through an Anthropic-compatible
-            // endpoint, and Bedrock/Vertex-prefixed spellings.
+            "claude-sonnet-4-20250514",
             "glm-4.5",
             "deepseek-chat",
-            "anthropic.claude-sonnet-4-5-v1:0",
-            "",
         ] {
-            assert!(
-                !supports_native_structured_output(name),
-                "{name} should take the tool path"
+            let built = build(&req, model);
+            assert_eq!(
+                built.extra["output_config"]["format"]["type"], "json_schema",
+                "{model}"
             );
+            assert!(built.tools.is_none(), "{model}");
+            assert!(built.tool_choice.is_none(), "{model}");
         }
     }
 
@@ -9172,7 +8915,7 @@ mod tests {
     }
 
     #[test]
-    fn an_optional_property_stays_optional_on_both_paths() {
+    fn an_optional_property_stays_optional() {
         // Anthropic lists `required` as an ordinary JSON Schema keyword
         // and documents optional properties explicitly, so a caller's
         // optional field must not be promoted to mandatory the way
@@ -9193,15 +8936,10 @@ mod tests {
             native.extra["output_config"]["format"]["schema"]["additionalProperties"],
             false
         );
-
-        let tool = build(&req, "claude-3-5-haiku-20241022");
-        let input_schema = &tool.tools.as_ref().unwrap()[0]["input_schema"];
-        assert_eq!(input_schema["required"], serde_json::json!(["name"]));
-        assert_eq!(input_schema["additionalProperties"], false);
     }
 
     #[test]
-    fn constraints_anthropic_rejects_move_into_the_description_on_both_paths() {
+    fn constraints_anthropic_rejects_move_into_the_description() {
         // Anthropic compiles the schema into a decoding grammar and 400s
         // on any keyword outside its documented subset, so a schema a
         // generator produced from typed models would fail outright. The
@@ -9215,15 +8953,9 @@ mod tests {
         });
         let req = request_with_response_format(json_schema_format(schema));
 
-        for (model, on_the_wire) in [
-            ("claude-sonnet-4-5", None),
-            ("claude-3-5-haiku-20241022", Some(JSON_TOOL_NAME)),
-        ] {
+        for model in ["claude-sonnet-4-5", "claude-3-5-haiku-20241022"] {
             let built = build(&req, model);
-            let sent = match on_the_wire {
-                None => built.extra["output_config"]["format"]["schema"].clone(),
-                Some(_) => built.tools.as_ref().unwrap()[0]["input_schema"].clone(),
-            };
+            let sent = built.extra["output_config"]["format"]["schema"].clone();
             assert!(
                 sent["properties"]["name"].get("maxLength").is_none(),
                 "{model}: maxLength must not reach the wire"
@@ -9270,9 +9002,8 @@ mod tests {
     }
 
     #[test]
-    fn json_object_without_a_schema_emits_nothing_on_either_path() {
-        // Anthropic's JSON controls are schema-driven on both paths, so
-        // a schemaless `json_object` has nothing to translate into. It
+    fn json_object_without_a_schema_emits_nothing() {
+        // Anthropic's JSON control is schema-driven, so a schemaless `json_object` has nothing to translate into. It
         // is still consumed — forwarding it would 400 upstream.
         for model in ["claude-sonnet-4-5", "claude-3-5-haiku-20241022"] {
             let req = request_with_response_format(serde_json::json!({"type": "json_object"}));
@@ -9282,328 +9013,5 @@ mod tests {
             assert!(built.tools.is_none());
             assert!(built.tool_choice.is_none());
         }
-    }
-
-    #[test]
-    fn tool_path_appends_the_synthetic_tool_and_forces_it() {
-        let req = request_with_response_format(json_schema_format(person_schema()));
-        let built = build(&req, "claude-3-5-haiku-20241022");
-        let tools = built.tools.as_ref().expect("synthetic tool on the wire");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], JSON_TOOL_NAME);
-        assert!(tools[0]["description"].as_str().unwrap().contains("JSON"));
-        assert_eq!(tools[0]["input_schema"]["additionalProperties"], false);
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}))
-        );
-        assert!(!built.extra.contains_key("response_format"));
-        assert!(!built.extra.contains_key("output_config"));
-    }
-
-    #[test]
-    fn tool_path_keeps_the_callers_own_tools() {
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        let built = build(&req, "glm-4.5");
-        let tools = built.tools.as_ref().unwrap();
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0]["name"], "get_weather");
-        assert_eq!(tools[1]["name"], JSON_TOOL_NAME);
-    }
-
-    #[test]
-    fn a_tool_choice_the_caller_sent_outranks_the_forced_json_tool() {
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        req.extra.insert(
-            "tool_choice".into(),
-            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
-        );
-        let built = build(&req, "glm-4.5");
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": "get_weather"}))
-        );
-    }
-
-    #[test]
-    fn any_tool_choice_the_client_sent_outranks_forcing_the_json_tool() {
-        // `auto` included. A client running an agent loop sends it
-        // beside its own tools every turn; forcing the synthetic tool
-        // there would mean those tools could never be called for as long
-        // as `response_format` is set. The tool is still offered, so the
-        // model can reach the JSON on its own.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        for stated in [
-            serde_json::json!("auto"),
-            serde_json::json!("required"),
-            serde_json::json!("none"),
-            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
-        ] {
-            req.extra.insert("tool_choice".into(), stated.clone());
-            let built = build(&req, "glm-4.5");
-            assert_ne!(
-                built.tool_choice,
-                Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME})),
-                "tool_choice {stated} must not be overridden"
-            );
-            assert!(
-                built
-                    .tools
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == JSON_TOOL_NAME),
-                "the synthetic tool is still on offer for {stated}"
-            );
-        }
-
-        // With no choice stated at all, the gateway forces — and an
-        // explicit JSON `null` is the wire spelling of unstated, which
-        // SDKs emit for an absent optional.
-        for unstated in [None, Some(serde_json::Value::Null)] {
-            match unstated {
-                Some(v) => req.extra.insert("tool_choice".into(), v),
-                None => req.extra.remove("tool_choice"),
-            };
-            let built = build(&req, "glm-4.5");
-            assert_eq!(
-                built.tool_choice,
-                Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME})),
-                "an unstated tool_choice must not suppress the forcing"
-            );
-        }
-    }
-
-    #[test]
-    fn extended_thinking_leaves_the_synthetic_tool_on_auto() {
-        // Anthropic rejects a forced tool choice beside extended
-        // thinking, so the tool is offered rather than forced.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "thinking".into(),
-            serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
-        );
-        let built = build(&req, "claude-3-7-sonnet-20250219");
-        assert_eq!(built.tools.as_ref().unwrap()[0]["name"], JSON_TOOL_NAME);
-        assert!(built.tool_choice.is_none());
-
-        // Thinking the caller switched off is no obstacle.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra
-            .insert("thinking".into(), serde_json::json!({"type": "disabled"}));
-        let built = build(&req, "claude-3-7-sonnet-20250219");
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}))
-        );
-    }
-
-    /// The bridge's own decode of an upstream reply that called the
-    /// synthetic tool, plus any real tool calls the model made too.
-    fn synthetic_tool_reply(extra_blocks: serde_json::Value) -> ChatResponse {
-        let mut content = vec![serde_json::json!({
-            "type": "tool_use",
-            "id": "toolu_json",
-            "name": JSON_TOOL_NAME,
-            "input": {"name": "Ada"},
-        })];
-        content.extend(extra_blocks.as_array().unwrap().iter().cloned());
-        let body = serde_json::json!({
-            "id": "msg_json_01",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": content,
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 9, "output_tokens": 4},
-        });
-        response_into_chat_response(serde_json::from_value(body).unwrap())
-    }
-
-    #[test]
-    fn unwrapping_the_only_synthetic_call_yields_a_plain_json_completion() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([]));
-        unwrap_json_tool_call(&mut resp);
-        assert_eq!(resp.message.content.as_deref(), Some(r#"{"name":"Ada"}"#));
-        assert!(!resp.message.extra.contains_key("tool_calls"));
-        // A client that never offered a tool must not be told the model
-        // stopped to call one.
-        assert_eq!(resp.finish_reason, FinishReason::Stop);
-    }
-
-    #[test]
-    fn a_prose_preamble_never_survives_into_the_json_answer() {
-        // The tool is often offered rather than forced (a caller's own
-        // `tool_choice`, extended thinking, a family with no forced
-        // choice), and a model that narrates before calling it would
-        // otherwise hand the caller a string that is not JSON.
-        let body = serde_json::json!({
-            "id": "msg_preamble",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": [
-                {"type": "text", "text": "Sure, here you go:"},
-                {"type": "tool_use", "id": "toolu_json", "name": JSON_TOOL_NAME,
-                 "input": {"name": "Ada"}},
-            ],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 9, "output_tokens": 4},
-        });
-        let mut resp = response_into_chat_response(serde_json::from_value(body).unwrap());
-        unwrap_json_tool_call(&mut resp);
-        let content = resp.message.content.as_deref().unwrap();
-        assert_eq!(content, r#"{"name":"Ada"}"#);
-        serde_json::from_str::<serde_json::Value>(content).expect("content parses as JSON");
-    }
-
-    #[test]
-    fn fake_streamed_tool_calls_carry_a_dense_index() {
-        // The streaming shape needs `index`; the non-streaming decode
-        // this is built from does not emit one, and the SSE re-encoder
-        // folds every index-less call onto content block 0.
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "tool_use", "id": "toolu_a", "name": "get_weather", "input": {"city": "SF"}},
-            {"type": "tool_use", "id": "toolu_b", "name": "get_time", "input": {"tz": "UTC"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        let calls = chunks[1].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0]["index"], 0);
-        assert_eq!(calls[1]["index"], 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(calls[1]["function"]["name"], "get_time");
-    }
-
-    #[test]
-    fn unwrapping_beside_a_real_call_keeps_the_real_call_and_its_finish_reason() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "text", "text": "checking"},
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let calls = resp.message.extra["tool_calls"].as_array().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(
-            resp.message.content.as_deref(),
-            Some("checking\n{\"name\":\"Ada\"}")
-        );
-        assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
-    }
-
-    #[test]
-    fn unwrapping_leaves_a_response_without_the_synthetic_call_alone() {
-        let body = serde_json::json!({
-            "id": "msg_plain",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": [
-                {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {}},
-            ],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-        });
-        let mut resp = response_into_chat_response(serde_json::from_value(body).unwrap());
-        let before = serde_json::to_value(&resp).unwrap();
-        unwrap_json_tool_call(&mut resp);
-        assert_eq!(serde_json::to_value(&resp).unwrap(), before);
-    }
-
-    #[test]
-    fn fake_stream_emits_role_content_finish_and_usage_in_order() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([]));
-        unwrap_json_tool_call(&mut resp);
-        let usage = resp.usage.clone();
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(chunks.len(), 4);
-        assert!(chunks.iter().all(|c| c.id == "msg_json_01"));
-        assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
-        assert!(chunks[0].delta.content.is_none());
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-        assert!(chunks[1].delta.tool_calls.is_none());
-        assert_eq!(chunks[2].finish_reason, Some(FinishReason::Stop));
-        assert!(chunks[0..3].iter().all(|c| c.usage.is_none()));
-        assert_eq!(chunks[3].usage, Some(usage));
-        assert!(chunks[3].finish_reason.is_none());
-    }
-
-    #[test]
-    fn fake_stream_emits_reasoning_ahead_of_the_content() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "thinking", "thinking": "the user is Ada", "signature": "sig"},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(chunks.len(), 5);
-        assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
-        assert_eq!(
-            chunks[1].delta.reasoning_content.as_deref(),
-            Some("the user is Ada")
-        );
-        assert!(chunks[1].delta.content.is_none());
-        assert_eq!(
-            chunks[2].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-        assert_eq!(chunks[3].finish_reason, Some(FinishReason::Stop));
-        assert!(chunks[4].usage.is_some());
-    }
-
-    #[test]
-    fn fake_stream_emits_reasoning_ahead_of_real_tool_calls() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "thinking", "thinking": "need the weather", "signature": "sig"},
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(
-            chunks[1].delta.reasoning_content.as_deref(),
-            Some("need the weather")
-        );
-        assert!(chunks[1].delta.tool_calls.is_none());
-        let calls = chunks[2].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(chunks[3].finish_reason, Some(FinishReason::ToolCalls));
-    }
-
-    #[test]
-    fn fake_stream_carries_real_tool_calls_through() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        let calls = chunks[1].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(chunks[2].finish_reason, Some(FinishReason::ToolCalls));
     }
 }

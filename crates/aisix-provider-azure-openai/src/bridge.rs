@@ -36,7 +36,6 @@ use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
     apply_param_renames_tracking, extract_reasoning_field,
 };
-use aisix_provider_openai::reasoning::{is_reasoning_model, ReasoningFamily};
 use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
     response_into_chat_response, stream_chunk_into_chat_chunks,
@@ -628,7 +627,7 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
 fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
-    reasoning_model: bool,
+    chat_completions: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Result<(Value, Option<&'a str>), BridgeError> {
@@ -639,8 +638,8 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
     // second copy, because these two bodies have to stay identical.
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
     // Before `param_renames`, so an operator's explicit rename wins.
-    if reasoning_model {
-        aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+    if chat_completions {
+        aisix_provider_openai::reasoning::apply_max_completion_tokens(&mut body);
     }
     let mut messages_field = Some("messages");
     if let Some(r) = request {
@@ -648,13 +647,13 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(&mut body, constraints);
         }
-        // A default `max_tokens` fills a cap the caller did not send, so a
-        // reasoning model needs it converted as well; a `max_tokens` already
-        // present here was put back by the operator's own rename and stays.
+        // A default `max_tokens` fills a cap the caller did not send, so it
+        // is converted as well; a `max_tokens` already present here was put
+        // back by the operator's own rename and stays.
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(&mut body, &r.default_body_fields);
-        if reasoning_model && !had_max_tokens {
-            aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+        if chat_completions && !had_max_tokens {
+            aisix_provider_openai::reasoning::apply_default_token_cap(&mut body, &r.param_renames);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
@@ -745,6 +744,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;
@@ -769,7 +771,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                true,
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -967,6 +969,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatChunkStream, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;
@@ -982,7 +987,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                true,
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;

@@ -41,7 +41,7 @@ pub enum Adapter {
     AzureOpenai,
 }
 
-/// Handling of instructions after the opening messages when translating to Chat Completions.
+/// Handling of instructions after the opening messages when translating a request.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -345,7 +345,7 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_prompt_caching: Option<AutoPromptCaching>,
 
-    /// How to send mid-conversation system and developer instructions when translating to OpenAI-compatible Chat Completions. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` only for upstreams that require system instructions at the start of the conversation.
+    /// How to send mid-conversation system and developer instructions when translating a request to OpenAI-compatible Chat Completions, or to the Anthropic Messages API of Anthropic, Amazon Bedrock (InvokeModel) or Vertex AI. `preserve` keeps each instruction at its position in the conversation (an instruction between tool results follows the whole run of results) — on the Anthropic Messages API where that API accepts one (after a user turn, before an assistant turn or at the end), sending it as an annotated user message elsewhere; `as_user` sends it as an annotated user message. Amazon Bedrock Converse and other Anthropic-compatible endpoints always receive them as annotated user messages. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` for models that reject system instructions after the start of the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default = "MidConversationSystem::schema_default")]
     pub mid_conversation_system: Option<MidConversationSystem>,
@@ -355,8 +355,6 @@ pub struct Model {
     /// Three entries are reserved. The empty-string key matches a request that sets no effort at all, meaning the effort field is absent, `null`, or empty, and its value is added to the outbound request. The `*` key matches any other present value that has no entry of its own, and never matches a request that sets no effort. A `null` value removes the effort field from the outbound request so the provider's own default applies; mapping `*` to `null` therefore strips the effort from every request whose value has no entry of its own. The empty-string key may not be mapped to `null`, because a request that sets no effort has nothing to remove, and no entry may be mapped to an empty value.
     ///
     /// On the Anthropic messages and token-counting endpoints only `output_config.effort` is read and rewritten. A `thinking` block is not an effort setting for this mapping, so a request that carries `thinking` but no `output_config.effort` sets no effort and the empty-string entry applies to it. When such a request is dispatched to a provider that does not accept the Anthropic protocol, the upstream reasoning effort is derived from the mapped `output_config.effort` when one is present and from `thinking` otherwise, except that an entry that removed the effort sends no effort at all. A request that sets `thinking.type: disabled` is never given an effort by this mapping: on the Anthropic protocol no entry writes a tier to it, though an entry that removes the effort still removes it, and on any other protocol it always sends the `none` effort.
-    ///
-    /// Claude families that reject `output_config.effort` (Haiku 4.5, Sonnet 4.5 and earlier) are the exception on those two endpoints when the model speaks the Anthropic protocol: an effort the empty-string entry would add to a request that sets none becomes `thinking: {type: enabled, budget_tokens}` instead (minimal and low 1024, medium 2048, high 4096, xhigh 8192, max 16384). The budget stays below the request's `max_tokens`, a request on the messages endpoint without `max_tokens` is sent the budget plus 4096, and a `max_tokens` of 1024 or less gets no thinking. A request that already carries a `thinking` block is sent as written, so the empty-string entry has no effect on it for these families, and a value with no budget is not sent at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_mapping: Option<BTreeMap<String, Option<String>>>,
 

@@ -20,19 +20,22 @@ use aws_sdk_bedrockruntime::types::{CountTokensInput, InvokeModelTokensRequest, 
 use serde_json::Value;
 
 use crate::bridge::{
-    strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge, BedrockPublisher,
-    BedrockSecret,
+    capability_id, strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge,
+    BedrockPublisher, BedrockSecret,
 };
 
 /// Whether `/v1/messages` for `upstream_id` takes Bedrock's own Anthropic
-/// route: an `anthropic.` model id, region prefix or not, and an ARN that
-/// names a Claude model. An ARN that hides its model (an application
-/// inference profile) keeps the chat translation.
+/// route: a Claude model, addressed by its id (region prefix or not), an
+/// inference profile ARN, an ARN with a path segment naming one (a custom
+/// model), or an application inference profile ARN once resolved
+/// ([`crate::profile`]). An unresolved application inference profile keeps
+/// the chat translation.
 pub(crate) fn serves_anthropic_messages(upstream_id: &str) -> bool {
-    if upstream_id.starts_with("arn:") {
-        return upstream_id.contains("claude");
-    }
     BedrockPublisher::from_model_id(upstream_id) == Some(BedrockPublisher::Anthropic)
+        || crate::bridge::is_arn(upstream_id)
+            && upstream_id.split('/').skip(1).any(|segment| {
+                BedrockPublisher::from_model_id(segment) == Some(BedrockPublisher::Anthropic)
+            })
 }
 
 impl BedrockBridge {
@@ -43,6 +46,7 @@ impl BedrockBridge {
     ) -> Result<NativeMessages, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
         let fetched = fetch_urls(platform::media_urls(&body), ctx, Encoding::Base64).await?;
         let charged = fetched.charge(ctx);
@@ -52,7 +56,7 @@ impl BedrockBridge {
         drop(fetched);
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
-        platform::shape_request(&mut body, Platform::Bedrock, upstream_id, betas);
+        platform::shape_request(&mut body, Platform::Bedrock, betas);
         let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
@@ -154,11 +158,12 @@ impl BedrockBridge {
     ) -> Result<Value, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         // CountTokens names the base model: no inference-profile prefix, no
-        // ARN path.
-        let tail = upstream_id.rsplit('/').next().unwrap_or(upstream_id);
-        let model_id = strip_region_prefix(tail);
-        let invoke = platform::bedrock_count_tokens_invoke_body(&body, upstream_id);
+        // ARN path, the model an application inference profile routes to.
+        let capability = capability_id(upstream_id);
+        let model_id = strip_region_prefix(&capability);
+        let invoke = platform::bedrock_count_tokens_invoke_body(&body);
         let bytes = Vec::from(
             aisix_gateway::json_body(&invoke)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
@@ -261,7 +266,8 @@ async fn mantle_count_tokens(
         ("anthropic-version".to_string(), "2023-06-01".to_string()),
     ];
     let auth = creds.request_auth(ctx.deadline).await?;
-    let signed = crate::bridge::auth_headers(&auth, creds.region(), &url, &unsigned, &bytes)?;
+    let signed =
+        crate::bridge::auth_headers(&auth, creds.region(), "POST", &url, &unsigned, &bytes)?;
 
     let client = aisix_gateway::upstream_tls::raw_client_for_provider_key(
         ctx.provider_key.upstream_connection().as_ref(),
@@ -443,6 +449,7 @@ mod tests {
             "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
             "us.anthropic.claude-haiku-4-5-20251001-v1:0",
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:custom-model/anthropic.claude-3-haiku-20240307-v1:0:200k/abc123",
         ] {
             assert!(serves_anthropic_messages(id), "{id}");
         }

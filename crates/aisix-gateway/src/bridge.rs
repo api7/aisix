@@ -1570,6 +1570,13 @@ pub trait Bridge: Send + Sync + 'static {
         ))
     }
 
+    /// Learn what the platform says `upstream_model` is, before the
+    /// synchronous decisions keyed on it ([`Bridge::serves_anthropic_messages`],
+    /// [`Bridge::reads_cache_markers`]) are asked: an id that names no model
+    /// itself, such as a Bedrock application inference profile ARN. A
+    /// bridge whose ids always name their model keeps the default no-op.
+    async fn prepare_model(&self, _provider_key: &ProviderKey, _upstream_model: &str) {}
+
     /// Whether `upstream_model` is a Claude model this platform serves on
     /// its own Anthropic Messages routes, so `/v1/messages` reaches it
     /// through [`Bridge::anthropic_messages`] rather than the chat

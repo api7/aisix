@@ -244,7 +244,7 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     if (!etcdReachable || !app) return ctx.skip();
     const request = {
       model: MODEL,
-      reasoning_effort: "low",
+      thinking: { type: "enabled", budget_tokens: 1024 },
       messages: [{ role: "user", content: PROMPT }],
     };
 

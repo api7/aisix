@@ -467,40 +467,23 @@ describe("the Provider Key Chat Completions surface", () => {
     }]);
   });
 
-  test("encodes structured-output unions for a deployment with an arbitrary upstream name", async (ctx) => {
+  test("sends the structured-output schema verbatim for a deployment with an arbitrary upstream name", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
+    const schema = { type: "object", properties: {
+      optional_text: { type: ["string", "null"] }, value: { type: ["string", "integer"] },
+      nullable_value: { type: ["string", "null", "integer"] }, nothing: { type: "null" },
+    } };
     const response = await post(CHAT, { model: "gemini-only", messages: [ASK], response_format: { type: "json_schema",
-      json_schema: { name: "answer", schema: { type: "object", properties: {
-        optional_text: { type: ["string", "null"] }, value: { type: ["string", "integer"] },
-        nullable_value: { type: ["string", "null", "integer"] },
-      } } },
-    } });
+      json_schema: { name: "answer", schema } } });
     expect(response.status).toBe(200);
-    expect(seen.slice(offset)).toMatchObject([{
-      url: GEMINI + ":generateContent", body: { generationConfig: { responseMimeType: "application/json",
-        responseSchema: { type: "OBJECT", properties: {
-          optional_text: { type: "STRING", nullable: true },
-          value: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
-          nullable_value: { anyOf: [{ type: "STRING", nullable: true }, { type: "INTEGER" }] },
-        } },
-      } },
+    const sent = seen.slice(offset);
+    expect(sent).toMatchObject([{
+      url: GEMINI + ":generateContent",
+      body: { generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema } },
     }]);
-  });
-
-  test("rejects a null-only schema before dispatching to a legacy Gemini deployment", async (ctx) => {
-    if (!app) return ctx.skip();
-    const offset = seen.length;
-    for (const type of ["null", ["null"]]) {
-      const response = await post(CHAT, { model: "gemini-only", messages: [ASK], response_format: {
-        type: "json_schema", json_schema: { name: "answer", schema: {
-          type: "object", properties: { value: { type } },
-        } },
-      } });
-      expect(response.status).toBe(400);
-      expect((await response.json()).error.message).toContain("null-only");
-    }
-    expect(seen.slice(offset)).toEqual([]);
+    expect((sent[0] as any).body.generationConfig.responseJsonSchema).toEqual(schema);
+    expect((sent[0] as any).body.generationConfig.responseSchema).toBeUndefined();
   });
 
   test("keeps optional tool calls restricted to the allowed function subset", async (ctx) => {

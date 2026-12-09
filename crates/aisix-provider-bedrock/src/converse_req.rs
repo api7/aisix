@@ -347,7 +347,7 @@ fn output_config(config: &Map<String, Value>) -> Result<Option<OutputConfig>, Br
 
 /// The model id without its cross-region prefix, read through an ARN.
 fn base_id(model_id: &str) -> String {
-    strip_region_prefix(capability_id(model_id)).to_ascii_lowercase()
+    strip_region_prefix(&capability_id(model_id)).to_ascii_lowercase()
 }
 
 fn is_nova_2(model_id: &str) -> bool {
@@ -480,27 +480,6 @@ pub(crate) fn max_tokens(req: &ChatFormat) -> Option<u32> {
         .and_then(Value::as_u64)
         .map(|v| v.min(u32::MAX as u64) as u32)
         .or(req.max_tokens)
-}
-
-/// Whether a request's `response_format` tool is forced on this model. A
-/// forced `toolChoice` is what makes the reply JSON, but Converse rejects
-/// the field on models without tool-choice support, so the synthetic tool
-/// is merely offered there. The set follows the models that support a
-/// forced tool choice on Bedrock.
-pub(crate) fn forces_json_tool(model_id: &str) -> bool {
-    let id = base_id(model_id);
-    let prefixed = |p: &str| id.starts_with(p);
-    (prefixed("anthropic.") || prefixed("amazon.nova") || prefixed("xai.") || prefixed("zai."))
-        || (prefixed("openai.") && !id.contains("gpt-oss-safeguard"))
-        || (prefixed("qwen.") && !prefixed("qwen.qwen3-next") && !prefixed("qwen.qwen3-vl"))
-        || prefixed("deepseek.v3")
-        || prefixed("moonshotai.kimi-k2.5")
-        || prefixed("moonshotai.kimi-k3")
-        || prefixed("minimax.minimax-m2.")
-        || prefixed("nvidia.nemotron-nano-3")
-        || prefixed("nvidia.nemotron-super-3")
-        || prefixed("mistral.devstral-2")
-        || prefixed("mistral.mistral-large-2407")
 }
 
 /// Rewrite tool history into text when the request sends no tools: Converse

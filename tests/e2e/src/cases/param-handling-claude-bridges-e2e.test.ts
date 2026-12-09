@@ -124,11 +124,8 @@ async function startUpstream() {
           type: "message",
           role: "assistant",
           model: VERTEX_OLD_CLAUDE,
-          content: [
-            { type: "text", text: "Sure." },
-            { type: "tool_use", id: "toolu_json", name: "json_tool_call", input: { city: "Paris" } },
-          ],
-          stop_reason: "tool_use",
+          content: [{ type: "text", text: "{\"city\":\"Paris\"}" }],
+          stop_reason: "end_turn",
           stop_sequence: null,
           usage: { input_tokens: 7, output_tokens: 4 },
         });
@@ -433,7 +430,7 @@ describe("Claude bridges handle each field by the target's contract", () => {
     }
   });
 
-  test("Claude below 4.5 on Vertex AI answers structured output on its native route", async (ctx) => {
+  test("Claude below 4.5 on Vertex AI gets output_config.format on its native route", async (ctx) => {
     if (!ready(ctx)) return;
     const request = (stream: boolean) => ({
       model: "pcb-vertex-old-claude",
@@ -453,21 +450,20 @@ describe("Claude bridges handle each field by the target's contract", () => {
     expect(sent.path).toMatch(/:rawPredict$/);
     expect(sent.body.top_k).toBe(3);
     expect(sent.body).not.toHaveProperty("output_format");
-    expect(sent.body.tools.map((t: any) => t.name)).toEqual(["json_tool_call"]);
-    expect(sent.body.tool_choice).toEqual({ type: "tool", name: "json_tool_call" });
+    expect(sent.body.output_config.format).toEqual({
+      type: "json_schema",
+      schema: { type: "object", properties: { city: { type: "string" } } },
+    });
+    expect(sent.body).not.toHaveProperty("tools");
+    expect(sent.body).not.toHaveProperty("tool_choice");
     expect(res.json().content).toEqual([{ type: "text", text: "{\"city\":\"Paris\"}" }]);
-    expect(res.json().stop_reason).toBe("end_turn");
 
     const streamed = await post("/v1/messages", request(true));
     expect(streamed.status, streamed.text).toBe(200);
-    expect(streamed.sent.at(-1)!.path).toMatch(/:rawPredict$/);
-    const events = frames(streamed.text);
-    const text = events
-      .filter((e) => e.type === "content_block_delta" && e.delta.type === "text_delta")
-      .map((e) => e.delta.text)
-      .join("");
-    expect(text).toBe("{\"city\":\"Paris\"}");
-    expect(events.find((e) => e.type === "message_delta")?.delta.stop_reason).toBe("end_turn");
+    const streamedSent = streamed.sent.at(-1)!;
+    expect(streamedSent.path).toMatch(/:streamRawPredict$/);
+    expect(streamedSent.body.output_config.format.type).toBe("json_schema");
+    expect(streamedSent.body).not.toHaveProperty("tools");
   });
 
   test("a structured-output request with no object schema keeps streaming upstream", async (ctx) => {

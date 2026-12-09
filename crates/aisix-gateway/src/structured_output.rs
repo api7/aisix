@@ -1,33 +1,13 @@
 //! Structured outputs: the parts every provider bridge translating an
 //! OpenAI `response_format` needs to agree on.
 //!
-//! Providers reach JSON by two different routes and the gateway uses
-//! both. Where the upstream has a native schema control (Anthropic's
-//! `output_config.format`, Bedrock Converse's `outputConfig.textFormat`,
-//! Gemini's `responseJsonSchema`) the schema goes straight onto the
-//! wire. Where it does not, the schema rides a **synthetic tool** the
-//! model is asked to call — [`JSON_TOOL_NAME`] — whose input *is* the
-//! answer. The tool route needs the same two translations on the way
-//! back everywhere it is used, so they live here rather than in one
-//! provider crate: [`unwrap_json_tool_call`] turns the call back into
-//! content, and [`response_into_fake_stream_chunks`] renders the
-//! completed response as a stream, because a tool call cannot be
-//! streamed before it is complete.
+//! The schema goes onto each upstream's native schema control
+//! (Anthropic's `output_config.format`, Bedrock Converse's
+//! `outputConfig.textFormat`, Gemini's `responseJsonSchema`).
 //!
 //! [`seal_object_schemas`] and [`close_object_schemas`] are the two
 //! schema normalisations these paths need; they differ only in whether
 //! every declared property is forced into `required`.
-
-use crate::chat::{ChatChunk, ChatDelta, ChatResponse, FinishReason, Role};
-
-/// Name of the synthetic tool the tool route asks the model to call.
-/// The response decoder recognises it by this name to translate the
-/// call back into plain JSON content, so the two sides must agree.
-pub const JSON_TOOL_NAME: &str = "json_tool_call";
-
-/// Description carried on the synthetic tool.
-pub const JSON_TOOL_DESCRIPTION: &str =
-    "Respond by calling this tool with your answer as JSON matching its input schema.";
 
 /// Pull the JSON schema out of an OpenAI `response_format`, verbatim.
 ///
@@ -204,10 +184,6 @@ pub struct SchemaLimits {
     /// document the model produces matches whichever branch it followed.
     /// Renaming keeps the alternatives, which dropping would not.
     pub relax_one_of: bool,
-    /// Inline internal `$ref`s and remove the definition blocks they
-    /// point at. For providers whose schema dialect has no `$ref` at
-    /// all; the ones that document internal references keep theirs.
-    pub inline_internal_refs: bool,
 }
 
 /// What Anthropic's structured outputs accept, per the "JSON Schema
@@ -234,66 +210,10 @@ pub const ANTHROPIC_SCHEMA_LIMITS: SchemaLimits = SchemaLimits {
     dropped_keywords: &[],
     allowed_min_items: Some(&[0, 1]),
     relax_one_of: true,
-    inline_internal_refs: false,
-};
-
-/// What Gemini's older `responseSchema` dialect accepts. It is an
-/// OpenAPI 3.0 `Schema` object, not JSON Schema: unknown members are
-/// rejected by name, there is no `$ref`, and the applicator keywords
-/// have no equivalent. Numeric and string bounds *are* part of that
-/// dialect, so unlike Anthropic they survive.
-pub const GEMINI_OPENAPI_SCHEMA_LIMITS: SchemaLimits = SchemaLimits {
-    noted_constraints: &[
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "uniqueItems",
-    ],
-    // Everything the `Schema` type has no member for, taken from
-    // Google's own discovery document rather than from prose:
-    // `GET https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta`,
-    // whose `schemas.Schema.properties` is exactly `anyOf`, `default`,
-    // `description`, `enum`, `example`, `format`, `items`, `maxItems`,
-    // `maxLength`, `maxProperties`, `maximum`, `minItems`, `minLength`,
-    // `minProperties`, `minimum`, `nullable`, `pattern`, `properties`,
-    // `propertyOrdering`, `required`, `title`, `type`. Anything else is
-    // rejected by name, so it cannot simply ride along.
-    dropped_keywords: &[
-        "additionalProperties",
-        "allOf",
-        "not",
-        "if",
-        "then",
-        "else",
-        "const",
-        "contains",
-        "patternProperties",
-        "prefixItems",
-        "propertyNames",
-        "dependentSchemas",
-        "dependentRequired",
-        "unevaluatedProperties",
-        "unevaluatedItems",
-        "readOnly",
-        "writeOnly",
-        "deprecated",
-        "contentEncoding",
-        "contentMediaType",
-        "$schema",
-        "$id",
-        "$comment",
-        "$anchor",
-    ],
-    allowed_min_items: None,
-    relax_one_of: true,
-    inline_internal_refs: true,
 };
 
 /// Narrow `schema` to what `limits` says the provider accepts.
 pub fn apply_schema_limits(schema: &mut serde_json::Value, limits: &SchemaLimits) {
-    if limits.inline_internal_refs {
-        inline_internal_refs(schema);
-    }
     narrow_schema_node(schema, limits);
 }
 
@@ -354,319 +274,6 @@ fn render_constraint(value: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-/// Replace every internal `$ref` with the definition it names and drop
-/// the definition blocks, for dialects that have no `$ref`.
-///
-/// A `$ref` this cannot resolve — external, or recursive past
-/// [`MAX_REF_DEPTH`] — is left exactly as it came in. Nothing this
-/// function could do would make such a schema legal, so the upstream's
-/// own rejection is the honest outcome.
-fn inline_internal_refs(schema: &mut serde_json::Value) {
-    // `$defs` and `definitions` are separate namespaces — a schema may
-    // define the same name in both — so the map is keyed by the pointer
-    // that reaches each one, not by the bare name.
-    let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    for block in ["$defs", "definitions"] {
-        if let Some(entries) = schema.get(block).and_then(|d| d.as_object()) {
-            for (name, definition) in entries {
-                defs.insert(format!("{block}/{name}"), definition.clone());
-            }
-        }
-    }
-    if defs.is_empty() {
-        return;
-    }
-    // Inlining runs on a copy under a global expansion budget, and the
-    // schema is only adopted if it finished inside it. A recursive
-    // definition with several alternatives multiplies at every level —
-    // a few hundred bytes of schema can expand into hundreds of
-    // megabytes — and this runs synchronously while a caller waits, so
-    // the budget has to bound the total work, not just the depth of one
-    // chain. On overrun nothing is rewritten: the `$ref`s go upstream
-    // as the caller wrote them and the provider rejects what it cannot
-    // resolve, which is the same outcome as any other unresolvable
-    // reference here.
-    // Each definition's serialised size, measured once. The count alone
-    // does not bound the work: a definition carrying a few hundred
-    // kilobytes of `description` reaches a hundred megabytes well inside
-    // any sane expansion count, and that document is then serialised
-    // again on its way upstream.
-    let mut budget = RefBudget {
-        expansions: MAX_REF_EXPANSIONS,
-        bytes: MAX_REF_BYTES,
-        sizes: defs
-            .iter()
-            .map(|(name, definition)| (name.clone(), definition.to_string().len()))
-            .collect(),
-    };
-    let mut working = schema.clone();
-    if !substitute_refs(&mut working, &defs, 0, &mut budget) {
-        tracing::debug!("leaving $ref in place: inlining exceeded its expansion budget");
-        return;
-    }
-    if let Some(obj) = working.as_object_mut() {
-        obj.remove("$defs");
-        obj.remove("definitions");
-    }
-    *schema = working;
-}
-
-/// How many times one `$ref` chain is followed before giving up. Bounds
-/// the depth of a single chain; [`MAX_REF_EXPANSIONS`] bounds the whole
-/// job, which is what a recursive definition with several alternatives
-/// actually blows through.
-const MAX_REF_DEPTH: usize = 8;
-
-/// Total `$ref` expansions allowed for one schema. Comfortably above
-/// any hand-written or generated schema — a large typed model produces
-/// tens — and far below the point where expansion costs real time.
-const MAX_REF_EXPANSIONS: usize = 2_000;
-
-/// Total bytes of definition allowed to be spliced in. The count bounds
-/// how many times a definition is copied; this bounds how large the
-/// copies are, which is the half that decides how much memory the
-/// expanded schema — and its re-serialisation on the way upstream —
-/// occupies.
-const MAX_REF_BYTES: usize = 4 * 1024 * 1024;
-
-/// What one inlining pass is allowed to spend.
-struct RefBudget {
-    expansions: usize,
-    bytes: usize,
-    /// Serialised size of each definition, by the key that reaches it.
-    sizes: std::collections::HashMap<String, usize>,
-}
-
-impl RefBudget {
-    /// Charge one expansion of `name`. `false` once either half is gone.
-    fn charge(&mut self, name: &str) -> bool {
-        let Some(expansions) = self.expansions.checked_sub(1) else {
-            return false;
-        };
-        let size = self.sizes.get(name).copied().unwrap_or(0);
-        let Some(bytes) = self.bytes.checked_sub(size) else {
-            return false;
-        };
-        self.expansions = expansions;
-        self.bytes = bytes;
-        true
-    }
-}
-
-/// Expand every resolvable internal `$ref` in `node`. Returns `false`
-/// when `budget` ran out, in which case `node` is left partly rewritten
-/// and the caller must discard it.
-fn substitute_refs(
-    node: &mut serde_json::Value,
-    defs: &serde_json::Map<String, serde_json::Value>,
-    depth: usize,
-    budget: &mut RefBudget,
-) -> bool {
-    if let Some(array) = node.as_array_mut() {
-        for item in array {
-            if !substitute_refs(item, defs, depth, budget) {
-                return false;
-            }
-        }
-        return true;
-    }
-    let Some(obj) = node.as_object_mut() else {
-        return true;
-    };
-    if let Some(reference) = obj.get("$ref").and_then(|r| r.as_str()) {
-        let Some(name) = internal_ref_name(reference) else {
-            return true; // external reference: not ours to resolve
-        };
-        let Some(definition) = defs.get(name) else {
-            return true;
-        };
-        if depth >= MAX_REF_DEPTH {
-            return true; // recursive chain: leave the `$ref` in place
-        }
-        if !budget.charge(name) {
-            return false;
-        }
-        let mut expanded = definition.clone();
-        if !substitute_refs(&mut expanded, defs, depth + 1, budget) {
-            return false;
-        }
-        *node = expanded;
-        return true;
-    }
-    for value in obj.values_mut() {
-        if !substitute_refs(value, defs, depth, budget) {
-            return false;
-        }
-    }
-    true
-}
-
-/// The `<block>/<name>` key a `#/$defs/Name` or `#/definitions/Name`
-/// pointer resolves to. `None` for anything else, which includes every
-/// external reference.
-fn internal_ref_name(reference: &str) -> Option<&str> {
-    let path = reference.strip_prefix("#/")?;
-    let (block, name) = path.split_once('/')?;
-    if !matches!(block, "$defs" | "definitions") || name.is_empty() || name.contains('/') {
-        return None;
-    }
-    Some(path)
-}
-
-/// Undo the tool route: turn the model's call to the synthetic
-/// [`JSON_TOOL_NAME`] tool back into the plain JSON content the caller
-/// asked for. Only ever applied to a response whose request carried the
-/// synthetic tool, so a caller's own tool of that name is never touched.
-///
-/// The call's arguments are already the JSON-encoded tool input, which
-/// is exactly the document the schema describes.
-///
-/// When it is the only call the JSON **replaces** the content: the
-/// caller asked for a document they can parse, and a model that
-/// narrated before calling the tool ("Sure, here you go:") would
-/// otherwise leave them with a string that is not JSON. Any prose is
-/// dropped, `tool_calls` with it, and a tool-use finish reason is
-/// demoted to `stop` — what a client that never offered a tool must
-/// see. Prose is likeliest exactly where the tool could not be forced
-/// (a caller's own `tool_choice`, extended thinking, a Converse family
-/// with no `toolChoice`), so this is not a rare shape.
-///
-/// When the model called real tools alongside it, the caller *did* ask
-/// for tool calls and is parsing the response themselves, so those
-/// calls and their finish reason are left untouched and the JSON is
-/// appended to whatever text came with them.
-pub fn unwrap_json_tool_call(resp: &mut ChatResponse) {
-    let mut json_parts: Vec<String> = Vec::new();
-    let mut real_calls_remain = false;
-    if let Some(serde_json::Value::Array(calls)) = resp.message.extra.get_mut("tool_calls") {
-        calls.retain(|call| {
-            let name = call
-                .pointer("/function/name")
-                .and_then(|n| n.as_str())
-                .unwrap_or_default();
-            if name != JSON_TOOL_NAME {
-                return true;
-            }
-            if let Some(args) = call.pointer("/function/arguments").and_then(|a| a.as_str()) {
-                json_parts.push(args.to_string());
-            }
-            false
-        });
-        real_calls_remain = !calls.is_empty();
-    }
-    if json_parts.is_empty() {
-        return;
-    }
-    let json = json_parts.join("\n");
-    if !real_calls_remain {
-        resp.message.extra.remove("tool_calls");
-        resp.finish_reason = FinishReason::Stop;
-        resp.message.content = Some(json);
-        return;
-    }
-    resp.message.content = Some(match resp.message.content.take() {
-        Some(text) if !text.is_empty() => format!("{text}\n{json}"),
-        _ => json,
-    });
-}
-
-/// Render a complete response as the chunk sequence a streaming client
-/// expects: role, reasoning (when the response carries any), content,
-/// finish, usage.
-///
-/// The tool route cannot stream — the JSON only exists once the tool
-/// call is complete — so a bridge runs that request non-streaming and
-/// fake-streams the result through here. Keeping the usage on its own
-/// terminal chunk matches what a real upstream emits, so the proxy's
-/// accounting and every downstream encoder see an ordinary stream.
-pub fn response_into_fake_stream_chunks(resp: ChatResponse) -> Vec<ChatChunk> {
-    let ChatResponse {
-        id,
-        model,
-        message,
-        finish_reason,
-        logprobs,
-        // Only the bridges whose upstream answers with one choice fake a
-        // stream.
-        more_choices: _,
-        usage,
-        service_tier,
-    } = resp;
-    let chunk = |delta, finish_reason, usage| ChatChunk {
-        id: id.clone(),
-        model: model.clone(),
-        choice_index: 0,
-        delta,
-        finish_reason,
-        logprobs: None,
-        usage,
-        service_tier: service_tier.clone(),
-        accounting_usage: None,
-    };
-    // The non-streaming `tool_calls` shape carries no `index`, but the
-    // streaming one must: OpenAI SDKs accumulate by it, and this repo's
-    // Anthropic SSE re-encoder reads it to key each `content_block`,
-    // folding every index-less call onto block 0. Number them densely
-    // in arrival order, leaving any index a decoder already assigned.
-    let tool_calls = message
-        .extra
-        .get("tool_calls")
-        .and_then(|c| c.as_array())
-        .map(|calls| {
-            calls
-                .iter()
-                .enumerate()
-                .map(|(i, call)| {
-                    let mut call = call.clone();
-                    if let Some(obj) = call.as_object_mut() {
-                        obj.entry("index").or_insert(i.into());
-                    }
-                    call
-                })
-                .collect()
-        });
-    let reasoning = message
-        .extra
-        .get("reasoning_content")
-        .and_then(|r| r.as_str())
-        .filter(|r| !r.is_empty())
-        .map(|r| {
-            chunk(
-                ChatDelta {
-                    reasoning_content: Some(r.to_string()),
-                    ..ChatDelta::default()
-                },
-                None,
-                None,
-            )
-        });
-    let mut chunks = vec![chunk(
-        ChatDelta {
-            role: Some(Role::Assistant),
-            ..ChatDelta::default()
-        },
-        None,
-        None,
-    )];
-    chunks.extend(reasoning);
-    let mut content = chunk(
-        ChatDelta {
-            content: Some(message.content.unwrap_or_default()),
-            tool_calls,
-            ..ChatDelta::default()
-        },
-        None,
-        None,
-    );
-    content.logprobs = logprobs;
-    chunks.extend([
-        content,
-        chunk(ChatDelta::default(), Some(finish_reason), None),
-        chunk(ChatDelta::default(), None, Some(usage)),
-    ]);
-    chunks
 }
 
 #[cfg(test)]
@@ -848,8 +455,7 @@ mod tests {
 
     #[test]
     fn anthropic_limits_leave_internal_references_in_place() {
-        // Anthropic and Bedrock both document internal `$ref`; only the
-        // dialects without one need inlining.
+        // Anthropic and Bedrock both document internal `$ref`.
         let mut schema = serde_json::json!({
             "type": "object",
             "properties": {"pet": {"$ref": "#/$defs/Pet"}},
@@ -858,97 +464,6 @@ mod tests {
         apply_schema_limits(&mut schema, &ANTHROPIC_SCHEMA_LIMITS);
         assert_eq!(schema["properties"]["pet"]["$ref"], "#/$defs/Pet");
         assert!(schema["$defs"]["Pet"].is_object());
-    }
-
-    #[test]
-    fn gemini_limits_inline_internal_references_and_drop_the_blocks() {
-        let mut schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "pet": {"$ref": "#/$defs/Pet"},
-                "other": {"$ref": "#/definitions/Pet"},
-            },
-            "$defs": {"Pet": {"type": "object", "properties": {"kind": {"type": "string"}}}},
-            "definitions": {"Pet": {"type": "string"}},
-        });
-        apply_schema_limits(&mut schema, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        assert_eq!(schema["properties"]["pet"]["type"], "object");
-        assert_eq!(
-            schema["properties"]["pet"]["properties"]["kind"]["type"],
-            "string"
-        );
-        assert_eq!(schema["properties"]["other"]["type"], "string");
-        assert!(schema.get("$defs").is_none());
-        assert!(schema.get("definitions").is_none());
-    }
-
-    #[test]
-    fn an_external_or_recursive_reference_is_left_for_the_upstream_to_reject() {
-        // Nothing inlining can do makes either legal, so the request
-        // goes as written and the provider says why.
-        let mut schema = serde_json::json!({
-            "type": "object",
-            "properties": {"remote": {"$ref": "https://example.com/Pet.json"}},
-            "$defs": {"Pet": {"type": "string"}},
-        });
-        apply_schema_limits(&mut schema, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        assert_eq!(
-            schema["properties"]["remote"]["$ref"],
-            "https://example.com/Pet.json"
-        );
-
-        let mut recursive = serde_json::json!({
-            "$ref": "#/$defs/Node",
-            "$defs": {
-                "Node": {
-                    "type": "object",
-                    "properties": {"child": {"$ref": "#/$defs/Node"}},
-                },
-            },
-        });
-        apply_schema_limits(&mut recursive, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        // Expansion stops at the depth cap rather than looping; the
-        // innermost `$ref` survives and Vertex rejects it.
-        let json = recursive.to_string();
-        assert!(json.contains("#/$defs/Node"), "{json}");
-    }
-
-    #[test]
-    fn gemini_limits_drop_the_applicators_the_dialect_has_no_member_for() {
-        let mut schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "a": {"type": "string", "const": "x", "multipleOf": 2, "uniqueItems": true},
-            },
-            "allOf": [{"type": "object"}],
-            "not": {"type": "null"},
-            "if": {"type": "object"},
-            "then": {"type": "object"},
-            "else": {"type": "object"},
-            "patternProperties": {"^a": {"type": "string"}},
-            "prefixItems": [{"type": "string"}],
-        });
-        apply_schema_limits(&mut schema, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        for dropped in [
-            "allOf",
-            "not",
-            "if",
-            "then",
-            "else",
-            "patternProperties",
-            "prefixItems",
-        ] {
-            assert!(schema.get(dropped).is_none(), "{dropped} must be dropped");
-        }
-        let a = &schema["properties"]["a"];
-        assert!(a.get("const").is_none());
-        assert!(a.get("multipleOf").is_none());
-        assert_eq!(a["description"], "multipleOf: 2, uniqueItems: true");
-        // Bounds ARE part of the OpenAPI dialect, so they survive.
-        let mut bounded = serde_json::json!({"type": "integer", "minimum": 1, "maximum": 9});
-        apply_schema_limits(&mut bounded, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        assert_eq!(bounded["minimum"], 1);
-        assert_eq!(bounded["maximum"], 9);
     }
 
     #[test]
@@ -970,21 +485,16 @@ mod tests {
                 "uniqueItems": {"type": "boolean"},
             },
         });
-        for (label, limits) in [
-            ("anthropic", &ANTHROPIC_SCHEMA_LIMITS),
-            ("gemini", &GEMINI_OPENAPI_SCHEMA_LIMITS),
-        ] {
-            let mut schema = document.clone();
-            apply_schema_limits(&mut schema, limits);
-            assert_eq!(
-                schema["properties"], document["properties"],
-                "{label}: every property must survive untouched"
-            );
-            assert!(
-                schema.get("description").is_none(),
-                "{label}: no note belongs on a node with no constraints"
-            );
-        }
+        let mut schema = document.clone();
+        apply_schema_limits(&mut schema, &ANTHROPIC_SCHEMA_LIMITS);
+        assert_eq!(
+            schema["properties"], document["properties"],
+            "every property must survive untouched"
+        );
+        assert!(
+            schema.get("description").is_none(),
+            "no note belongs on a node with no constraints"
+        );
     }
 
     #[test]
@@ -1016,74 +526,6 @@ mod tests {
         );
         assert!(narrowed["items"][1].get("minimum").is_none());
         assert_eq!(narrowed["items"][1]["description"], "minimum: 2");
-    }
-
-    #[test]
-    fn a_branching_recursive_schema_is_left_alone_rather_than_expanded() {
-        // Each level multiplies by the number of alternatives, so a few
-        // hundred bytes can expand into hundreds of megabytes — on the
-        // request path, with a caller waiting. The budget bounds the
-        // whole job, and on overrun nothing is rewritten.
-        let branches: Vec<serde_json::Value> = (0..7)
-            .map(|i| serde_json::json!({format!("child{i}"): {"$ref": "#/$defs/Node"}}))
-            .collect();
-        let mut properties = serde_json::Map::new();
-        for branch in &branches {
-            for (k, v) in branch.as_object().unwrap() {
-                properties.insert(k.clone(), v.clone());
-            }
-        }
-        let schema = serde_json::json!({
-            "$ref": "#/$defs/Node",
-            "$defs": {"Node": {"type": "object", "properties": properties}},
-        });
-
-        let mut narrowed = schema.clone();
-        let started = std::time::Instant::now();
-        apply_schema_limits(&mut narrowed, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "inlining must not run away: took {elapsed:?}"
-        );
-        // Untouched: the `$ref` and its definition both survive, so the
-        // upstream gets the schema as written and says why it cannot
-        // take it.
-        assert_eq!(narrowed["$ref"], "#/$defs/Node");
-        assert!(narrowed["$defs"]["Node"].is_object());
-        assert!(
-            narrowed.to_string().len() < 4_096,
-            "nothing should have been expanded"
-        );
-    }
-
-    #[test]
-    fn an_ordinary_nested_schema_still_inlines_under_the_budget() {
-        // The budget must not be so tight that real schemas stop
-        // inlining — the generated ones nest a handful of models deep.
-        let mut schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "a": {"$ref": "#/$defs/Inner"},
-                "b": {"$ref": "#/$defs/Inner"},
-                "c": {"type": "array", "items": {"$ref": "#/$defs/Inner"}},
-            },
-            "$defs": {
-                "Inner": {"type": "object", "properties": {"leaf": {"$ref": "#/$defs/Leaf"}}},
-                "Leaf": {"type": "string"},
-            },
-        });
-        apply_schema_limits(&mut schema, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        assert!(schema.get("$defs").is_none());
-        assert_eq!(
-            schema["properties"]["a"]["properties"]["leaf"]["type"],
-            "string"
-        );
-        assert_eq!(
-            schema["properties"]["c"]["items"]["properties"]["leaf"]["type"],
-            "string"
-        );
     }
 
     /// Every position a sub-schema can sit in, with the node to place
@@ -1183,57 +625,6 @@ mod tests {
             );
             assert_eq!(leaf["description"], "maxLength: 7", "{name}");
         }
-    }
-
-    #[test]
-    fn a_definition_too_large_to_splice_is_left_as_a_reference() {
-        // The expansion COUNT alone does not bound the work. This schema
-        // is nowhere near the count budget — twenty references, no
-        // recursion — but each one splices in 400KB, so the document
-        // that would go upstream is megabytes of duplicated text, and it
-        // is serialised again on the way out.
-        let big = "x".repeat(400 * 1024);
-        let mut properties = serde_json::Map::new();
-        for i in 0..20 {
-            properties.insert(format!("f{i}"), serde_json::json!({"$ref": "#/$defs/Big"}));
-        }
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": properties,
-            "$defs": {"Big": {"type": "string", "description": big}},
-        });
-
-        let mut narrowed = schema.clone();
-        apply_schema_limits(&mut narrowed, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-
-        // Sent exactly as the caller wrote it, references intact; the
-        // provider says why it cannot take them.
-        assert_eq!(narrowed["properties"]["f0"]["$ref"], "#/$defs/Big");
-        assert!(narrowed["$defs"]["Big"].is_object());
-        assert!(
-            narrowed.to_string().len() < 2 * big.len(),
-            "nothing should have been spliced in"
-        );
-    }
-
-    #[test]
-    fn a_handful_of_large_references_still_inlines() {
-        // The byte budget must not be so tight that an ordinary schema
-        // with a couple of well-documented models stops inlining.
-        let text = "x".repeat(8 * 1024);
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "a": {"$ref": "#/$defs/Doc"},
-                "b": {"$ref": "#/$defs/Doc"},
-            },
-            "$defs": {"Doc": {"type": "string", "description": text}},
-        });
-        let mut narrowed = schema;
-        apply_schema_limits(&mut narrowed, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-        assert!(narrowed.get("$defs").is_none());
-        assert_eq!(narrowed["properties"]["a"]["type"], "string");
-        assert_eq!(narrowed["properties"]["b"]["type"], "string");
     }
 
     #[test]

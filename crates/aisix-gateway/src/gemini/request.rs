@@ -6,23 +6,20 @@ use crate::content_part::{
     display_uri, parse_part, translate_user_parts, ContentPart, Media, MediaKind, MediaSource,
 };
 use crate::media_fetch::FetchedMedia;
-use crate::structured_output::{
-    apply_schema_limits, json_schema_from_response_format, GEMINI_OPENAPI_SCHEMA_LIMITS,
-};
+use crate::structured_output::json_schema_from_response_format;
 use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
-    function_call_parts, function_response_part, gemini_2_5, gemini_3_or_newer, gemini_model_name,
-    gemini_tool_config, gemini_tools, restrict_allowed_function_calls, single_type,
+    function_call_parts, function_response_part, gemini_tool_config, gemini_tools,
+    restrict_allowed_function_calls,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
 pub fn build_request(
     req: &ChatFormat,
-    upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<serde_json::Value, BridgeError> {
-    let body = build_gemini_request_with(req, upstream_model, fetched)?;
+    let body = build_gemini_request_with(req, fetched)?;
     serde_json::to_value(body)
         .map_err(|e| BridgeError::Config(format!("serialize Gemini request body: {e}")))
 }
@@ -117,50 +114,32 @@ struct GeminiGenerationConfig {
     /// any effect.
     #[serde(skip_serializing_if = "Option::is_none", rename = "responseMimeType")]
     response_mime_type: Option<&'static str>,
-    /// Gemini 2 and later: a standard JSON Schema, sent as the caller
-    /// wrote it.
+    /// A standard JSON Schema, sent as the caller wrote it.
     #[serde(skip_serializing_if = "Option::is_none", rename = "responseJsonSchema")]
     response_json_schema: Option<serde_json::Value>,
-    /// Gemini 1.x: the older OpenAPI-flavoured schema dialect. See
-    /// [`gemini_openapi_schema`].
-    #[serde(skip_serializing_if = "Option::is_none", rename = "responseSchema")]
-    response_schema: Option<serde_json::Value>,
 }
 
 /// What a caller's OpenAI `response_format` becomes in Gemini's
 /// `generationConfig`.
 ///
-/// Gemini has no tool-call fallback here — the constrained decoding is
-/// native, so there is no synthetic tool to force — and no prompt
-/// injection: a model that cannot constrain its decoding is left to
-/// answer as it would have.
+/// The constrained decoding is native, and there is no prompt injection:
+/// a model that cannot constrain its decoding is left to answer as it
+/// would have.
 #[derive(Debug, PartialEq, Eq)]
 enum GeminiJsonOutput {
     /// No `response_format`, or `{"type":"text"}`: nothing to emit.
     None,
     /// `{"type":"json_object"}` — JSON, but no schema to constrain it to.
     MimeOnly,
-    /// Gemini 2+: `responseJsonSchema`, standard JSON Schema.
+    /// `responseJsonSchema`, standard JSON Schema.
     JsonSchema(serde_json::Value),
-    /// Gemini 1.x: `responseSchema`, the OpenAPI-flavoured dialect.
-    OpenApiSchema(serde_json::Value),
 }
 
-/// Decide what `response_format` becomes for `upstream_model`.
-///
-/// Both schema fields carry the same document; which one Gemini reads it
-/// out of is a generation thing. `responseJsonSchema` takes ordinary
-/// JSON Schema and only exists from Gemini 2 onwards; `responseSchema`
-/// is the older OpenAPI-derived subset every generation accepts. An
-/// unrecognisable model name therefore falls back to `responseSchema`,
-/// the one that works everywhere.
+/// Decide what `response_format` becomes.
 ///
 /// A `response_format` that is not an OpenAI one — not an object, or a
 /// `type` other than `text` / `json_object` / `json_schema` — is refused.
-fn gemini_json_output(
-    req: &ChatFormat,
-    upstream_model: &str,
-) -> Result<GeminiJsonOutput, BridgeError> {
+fn gemini_json_output(req: &ChatFormat) -> Result<GeminiJsonOutput, BridgeError> {
     let response_format = match req.extra.get("response_format") {
         None | Some(serde_json::Value::Null) => return Ok(GeminiJsonOutput::None),
         Some(rf @ serde_json::Value::Object(_)) => rf,
@@ -180,16 +159,10 @@ fn gemini_json_output(
             ))
         }
     }
-    let Some(schema) = json_schema_from_response_format(response_format) else {
-        return Ok(GeminiJsonOutput::MimeOnly);
-    };
-    Ok(
-        if gemini_major_version(upstream_model).is_some_and(|major| major >= 2) {
-            GeminiJsonOutput::JsonSchema(schema)
-        } else {
-            GeminiJsonOutput::OpenApiSchema(gemini_openapi_schema(&schema)?)
-        },
-    )
+    Ok(match json_schema_from_response_format(response_format) {
+        Some(schema) => GeminiJsonOutput::JsonSchema(schema),
+        None => GeminiJsonOutput::MimeOnly,
+    })
 }
 
 /// OpenAI's `stop` (a string or an array of strings) as Gemini's
@@ -207,31 +180,19 @@ fn gemini_stop_sequences(req: &ChatFormat) -> Result<Option<serde_json::Value>, 
     }
 }
 
-/// `reasoning_effort` (and a `/v1/messages` caller's exact thinking
-/// budget) as Gemini's `thinkingConfig`.
-///
-/// Gemini 3 and later take a `thinkingLevel`; `minimal` / `low` / `medium` /
-/// `high` go there as sent, and a model that lacks the level answers for
-/// it. Gemini 2.5 takes a `thinkingBudget`: the caller's exact budget when
-/// there is one, else the tier through the table Google publishes for its
-/// OpenAI-compatible endpoint
-/// (<https://ai.google.dev/gemini-api/docs/openai#thinking>: minimal and low
-/// 1,024, medium 8,192, high 24,576), and `none` as a budget of 0 on the
-/// models that can turn thinking off — 2.5 Flash and Flash-Lite, not 2.5 Pro
-/// (<https://cloud.google.com/vertex-ai/generative-ai/docs/thinking>).
-/// A tier the model has no setting for, and every tier on an older model,
-/// is dropped.
+/// `reasoning_effort` as Gemini's `thinkingConfig.thinkingLevel`:
+/// `minimal` / `low` / `medium` / `high` / `xhigh` go there as sent, for
+/// every model, and a model without that level (or without levels at all)
+/// answers for it. `none` and any other tier have no level and are
+/// dropped.
 ///
 /// A caller that asked for its thoughts ([`ChatFormat::thoughts_requested`])
-/// on 2.5 or later also gets `includeThoughts`, on its own when no setting
-/// applies; Gemini returns no thought parts without it. An effort written by
-/// anyone else does not ask, so that request and its response stay as they
-/// would be with no reasoning support, and neither does a request whose
-/// effective setting turns thinking off (`none`).
-fn gemini_thinking_config(
-    req: &ChatFormat,
-    upstream_model: &str,
-) -> Result<Option<serde_json::Value>, BridgeError> {
+/// also gets `includeThoughts`, on its own when no level applies; Gemini
+/// returns no thought parts without it. An effort written by anyone else
+/// does not ask, so that request and its response stay as they would be
+/// with no reasoning support, and neither does a request whose effective
+/// setting turns thinking off (`none`).
+fn gemini_thinking_config(req: &ChatFormat) -> Result<Option<serde_json::Value>, BridgeError> {
     let effort = match req.extra.get("reasoning_effort") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(effort)) => Some(effort.as_str()),
@@ -242,177 +203,21 @@ fn gemini_thinking_config(
         }
     };
     let mut config = serde_json::Map::new();
-    if gemini_3_or_newer(upstream_model) {
-        let level = match effort {
-            Some("minimal") => Some("MINIMAL"),
-            Some("low") => Some("LOW"),
-            Some("medium") => Some("MEDIUM"),
-            Some("high") => Some("HIGH"),
-            _ => None,
-        };
-        if let Some(level) = level {
-            config.insert("thinkingLevel".into(), level.into());
-        }
-    } else if gemini_2_5(upstream_model) {
-        let budget = match (req.thinking_budget_tokens, effort) {
-            (Some(budget), _) => Some(budget),
-            (None, Some("minimal" | "low")) => Some(1024),
-            (None, Some("medium")) => Some(8192),
-            (None, Some("high")) => Some(24576),
-            (None, Some("none")) if !gemini_model_name(upstream_model).contains("-pro") => Some(0),
-            _ => None,
-        };
-        if let Some(budget) = budget {
-            config.insert("thinkingBudget".into(), budget.into());
-        }
-    } else {
-        return Ok(None);
+    let level = match effort {
+        Some("minimal") => Some("MINIMAL"),
+        Some("low") => Some("LOW"),
+        Some("medium") => Some("MEDIUM"),
+        Some("high") => Some("HIGH"),
+        Some("xhigh") => Some("XHIGH"),
+        _ => None,
+    };
+    if let Some(level) = level {
+        config.insert("thinkingLevel".into(), level.into());
     }
     if req.thoughts_requested && effort != Some("none") {
         config.insert("includeThoughts".into(), true.into());
     }
     Ok((!config.is_empty()).then_some(serde_json::Value::Object(config)))
-}
-
-/// Read the generation off a Gemini model name: `2` from
-/// `gemini-2.5-flash`, `3` from `gemini-3-pro-preview`. The gateway
-/// holds no capability map, so the name is all there is.
-///
-/// `None` for anything that is not a `gemini-<digits>` name — including
-/// the undated experimental aliases (`gemini-exp-1206`) — which lands on
-/// the older schema field, the one every generation accepts.
-fn gemini_major_version(model: &str) -> Option<u32> {
-    let lowered = model.trim().to_ascii_lowercase();
-    // Vertex accepts both the bare id and the `models/<id>` spelling.
-    let name = lowered.rsplit('/').next().unwrap_or(&lowered);
-    let rest = name.strip_prefix("gemini")?.trim_start_matches(['-', '_']);
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-/// Rewrite a JSON Schema into the OpenAPI-derived dialect Gemini 1.x
-/// reads out of `responseSchema`:
-///
-///   * `type` is an upper-case OpenAPI type name (`OBJECT`, `STRING`),
-///   * members outside the `Schema` type — `additionalProperties`
-///     among them — do not exist and are rejected by name, which
-///     [`apply_schema_limits`] has already dealt with,
-///   * `propertyOrdering` fixes the order the model emits an object's
-///     members in — omitted, the order is unspecified.
-///
-/// Run after [`apply_schema_limits`], which has already removed the
-/// keywords the dialect has no member for and inlined its `$ref`s.
-///
-/// The ordering emitted is the order the properties appear in the schema
-/// as this gateway serialises it, so the request is self-consistent.
-fn gemini_openapi_schema(schema: &serde_json::Value) -> Result<serde_json::Value, BridgeError> {
-    let mut out = schema.clone();
-    // First narrow the schema to the dialect's vocabulary — this is
-    // also what inlines `$ref`, which the dialect has no spelling for —
-    // then rewrite what survives into the dialect's own shape.
-    apply_schema_limits(&mut out, &GEMINI_OPENAPI_SCHEMA_LIMITS);
-    rewrite_gemini_openapi_schema(&mut out)?;
-    Ok(out)
-}
-
-fn rewrite_gemini_openapi_schema(schema: &mut serde_json::Value) -> Result<(), BridgeError> {
-    let Some(obj) = schema.as_object_mut() else {
-        return Ok(());
-    };
-    if let Some(properties) = obj.get("properties").and_then(|p| p.as_object()) {
-        let ordering: Vec<serde_json::Value> =
-            properties.keys().map(|k| k.as_str().into()).collect();
-        if !ordering.is_empty() {
-            obj.insert("propertyOrdering".to_string(), ordering.into());
-        }
-    }
-    if let Some(properties) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-        for property in properties.values_mut() {
-            rewrite_gemini_openapi_schema(property)?;
-        }
-    }
-    // `items` also has the draft-07 tuple form. Gemini's `Schema.items`
-    // is a single schema, so a tuple array is a shape this dialect
-    // cannot express at all and Vertex rejects it — the same standing
-    // as an unresolvable `$ref`. The elements are still rewritten, so
-    // the two walkers agree about where schemas live and the request
-    // that goes up is the caller's own, not a half-converted one.
-    match obj.get_mut("items") {
-        Some(serde_json::Value::Array(items)) => {
-            for item in items {
-                rewrite_gemini_openapi_schema(item)?;
-            }
-        }
-        Some(items) => rewrite_gemini_openapi_schema(items)?,
-        None => {}
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = obj.get_mut(key).and_then(|b| b.as_array_mut()) {
-            for branch in branches {
-                rewrite_gemini_openapi_schema(branch)?;
-            }
-        }
-    }
-    encode_openapi_type(obj)
-}
-
-fn encode_openapi_type(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(), BridgeError> {
-    use serde_json::{json, Value};
-    let Some(ty) = obj.remove("type") else {
-        return Ok(());
-    };
-    let null_only = || {
-        BridgeError::InvalidRequest(
-            "response_format.json_schema cannot represent a null-only type on this Gemini deployment".into(),
-        )
-    };
-    match ty {
-        Value::String(ty) if ty.eq_ignore_ascii_case("null") => return Err(null_only()),
-        Value::String(ty) => {
-            obj.insert("type".into(), ty.to_ascii_uppercase().into());
-        }
-        Value::Array(mut types) => {
-            let type_count = types.len();
-            types.retain(|ty| {
-                !ty.as_str()
-                    .is_some_and(|ty| ty.eq_ignore_ascii_case("null"))
-            });
-            let nullable = types.len() != type_count;
-            if nullable && types.is_empty() {
-                return Err(null_only());
-            }
-            if let Some(ty) = single_type(&types) {
-                obj.insert("type".into(), ty.to_ascii_uppercase().into());
-                if nullable {
-                    obj.insert("nullable".into(), true.into());
-                }
-            } else {
-                if obj.contains_key("anyOf") {
-                    return Err(BridgeError::InvalidRequest(
-                        "response_format.json_schema cannot combine a type union with anyOf on this Gemini deployment".into(),
-                    ));
-                }
-                let mut alternatives: Vec<_> = types
-                    .into_iter()
-                    .map(|ty| match ty {
-                        Value::String(ty) => json!({"type": ty.to_ascii_uppercase()}),
-                        ty => json!({"type": ty}),
-                    })
-                    .collect();
-                if nullable {
-                    // Vertex has no NULL type. One nullable branch admits null to the union.
-                    alternatives[0]["nullable"] = true.into();
-                }
-                obj.insert("anyOf".into(), Value::Array(alternatives));
-            }
-        }
-        ty => {
-            obj.insert("type".into(), ty);
-        }
-    }
-    Ok(())
 }
 
 /// A user turn's `parts[]`, in the caller's order: text, then media as
@@ -548,11 +353,8 @@ fn gemini_media_part(
 }
 
 #[cfg(test)]
-fn build_gemini_request(
-    req: &ChatFormat,
-    upstream_model: &str,
-) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    build_gemini_request_with(req, upstream_model, &FetchedMedia::default())
+fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
+    build_gemini_request_with(req, &FetchedMedia::default())
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -578,8 +380,8 @@ fn build_gemini_request(
 ///   `max_tokens`, `stop`, `seed`, the penalties, `n`, `logprobs` /
 ///   `top_logprobs`, `modalities` and `reasoning_effort` → their
 ///   `generationConfig` slots (see [`GeminiGenerationConfig`], [`gemini_thinking_config`])
-/// - `response_format` → `generationConfig.responseMimeType` plus the
-///   schema field this model's generation reads — see
+/// - `response_format` → `generationConfig.responseMimeType` plus
+///   `responseJsonSchema` — see
 ///   [`gemini_json_output`]. Every other `extra` field has no slot in this
 ///   body and is dropped.
 ///
@@ -590,7 +392,6 @@ fn build_gemini_request(
 /// `fetched` holds the media URLs the gateway downloaded for Gemini.
 fn build_gemini_request_with(
     req: &ChatFormat,
-    upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
     let (prefix, conversation) = instructions::split_leading(&req.messages);
@@ -674,11 +475,7 @@ fn build_gemini_request_with(
                             .map(GeminiPart::text)
                             .into_iter()
                             .chain(replayed_images)
-                            .chain(
-                                function_call_parts(calls, upstream_model)?
-                                    .into_iter()
-                                    .map(GeminiPart::Raw),
-                            )
+                            .chain(function_call_parts(calls)?.into_iter().map(GeminiPart::Raw))
                             .collect()
                     }
                 };
@@ -725,7 +522,7 @@ fn build_gemini_request_with(
         },
     });
     let mut tools = match req.extra.get("tools") {
-        Some(tools) => gemini_tools(tools, upstream_model)?,
+        Some(tools) => gemini_tools(tools)?,
         None => None,
     };
     // Checked even when no tool is sent, so an illegal choice is refused
@@ -739,17 +536,11 @@ fn build_gemini_request_with(
         None => None,
     }
     .filter(|_| tools.is_some());
-    let (response_mime_type, response_json_schema, response_schema) =
-        match gemini_json_output(req, upstream_model)? {
-            GeminiJsonOutput::None => (None, None, None),
-            GeminiJsonOutput::MimeOnly => (Some(GEMINI_JSON_MIME_TYPE), None, None),
-            GeminiJsonOutput::JsonSchema(schema) => {
-                (Some(GEMINI_JSON_MIME_TYPE), Some(schema), None)
-            }
-            GeminiJsonOutput::OpenApiSchema(schema) => {
-                (Some(GEMINI_JSON_MIME_TYPE), None, Some(schema))
-            }
-        };
+    let (response_mime_type, response_json_schema) = match gemini_json_output(req)? {
+        GeminiJsonOutput::None => (None, None),
+        GeminiJsonOutput::MimeOnly => (Some(GEMINI_JSON_MIME_TYPE), None),
+        GeminiJsonOutput::JsonSchema(schema) => (Some(GEMINI_JSON_MIME_TYPE), Some(schema)),
+    };
     let extra = |key: &str| req.extra.get(key).filter(|v| !v.is_null()).cloned();
     let config = GeminiGenerationConfig {
         temperature: req.temperature,
@@ -764,11 +555,10 @@ fn build_gemini_request_with(
         candidate_count: extra("n"),
         response_logprobs: extra("logprobs"),
         logprobs: extra("top_logprobs"),
-        thinking_config: gemini_thinking_config(req, upstream_model)?,
+        thinking_config: gemini_thinking_config(req)?,
         response_modalities: extra("modalities").map(gemini_response_modalities),
         response_mime_type,
         response_json_schema,
-        response_schema,
     };
     let generation_config = (config != GeminiGenerationConfig::default()).then_some(config);
     Ok(GeminiGenerateContentRequest {
@@ -826,8 +616,7 @@ mod tests {
             serde_json::json!({"type": "file", "file": {"file_id": "https://x.example/r.pdf"}}),
         ]);
         let req = ChatFormat::new("g", vec![ChatMessage::user("colour?"), call, tool]);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(
             body["contents"][2],
             serde_json::json!({"role": "user", "parts": [{"functionResponse": {
@@ -845,7 +634,7 @@ mod tests {
     #[test]
     fn build_gemini_request_translates_user_turn() {
         let req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 1);
         assert_eq!(body.contents[0].role, "user");
         assert_eq!(body.contents[0].parts[0].as_text(), "hi");
@@ -862,7 +651,7 @@ mod tests {
                 ChatMessage::assistant("hello back"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 2);
         assert_eq!(body.contents[0].role, "user");
         // Gemini uses `model`, NOT `assistant`.
@@ -886,7 +675,7 @@ mod tests {
                 ChatMessage::assistant("a"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let roles: Vec<&str> = body.contents.iter().map(|c| c.role).collect();
         assert_eq!(roles, ["user", "user", "model"]);
         assert!(body
@@ -918,7 +707,7 @@ mod tests {
                     ChatMessage::assistant("a"),
                 ],
             );
-            let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+            let body = build_gemini_request(&req).unwrap();
             let roles: Vec<&str> = body.contents.iter().map(|c| c.role).collect();
             assert_eq!(roles, ["user", "user", "model"], "{parts}");
         }
@@ -933,7 +722,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         // System NOT in contents[].
         assert_eq!(body.contents.len(), 1);
         assert_eq!(body.contents[0].role, "user");
@@ -951,7 +740,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert_eq!(body.contents.len(), 1);
         let sys = body.system_instruction.as_ref().unwrap();
         assert_eq!(sys.parts[0].as_text(), "follow application instructions");
@@ -967,7 +756,7 @@ mod tests {
                 ChatMessage::user("hi"),
             ],
         );
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let sys = body.system_instruction.as_ref().unwrap();
         assert_eq!(sys.parts[0].as_text(), "rule 1\n\nrule 2");
     }
@@ -978,23 +767,23 @@ mod tests {
         req.temperature = Some(0.7);
         req.top_p = Some(0.9);
         req.max_tokens = Some(100);
-        let body = build_gemini_request(&req, "gemini-2.0-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         let gc = body.generation_config.as_ref().unwrap();
         assert_eq!(gc.temperature, Some(0.7));
         assert_eq!(gc.top_p, Some(0.9));
         assert_eq!(gc.max_output_tokens, Some(100.into()));
     }
 
-    fn gemini_body(extra: serde_json::Value, model: &str) -> serde_json::Value {
+    fn gemini_body(extra: serde_json::Value) -> serde_json::Value {
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.extra = extra.as_object().unwrap().clone();
-        serde_json::to_value(build_gemini_request(&req, model).unwrap()).unwrap()
+        serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap()
     }
 
     fn gemini_refusal(extra: serde_json::Value) -> String {
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.extra = extra.as_object().unwrap().clone();
-        match build_gemini_request(&req, "gemini-2.5-flash") {
+        match build_gemini_request(&req) {
             Err(BridgeError::InvalidRequest(m)) => m,
             other => panic!("{other:?}"),
         }
@@ -1002,14 +791,11 @@ mod tests {
 
     #[test]
     fn openai_sampling_fields_reach_their_generation_config_slots() {
-        let body = gemini_body(
-            serde_json::json!({
-                "max_tokens": 10, "max_completion_tokens": 20, "stop": "END", "seed": 7,
-                "presence_penalty": 0.5, "frequency_penalty": -0.25, "n": 2,
-                "logprobs": true, "top_logprobs": 3, "top_k": 9,
-            }),
-            "gemini-2.5-flash",
-        );
+        let body = gemini_body(serde_json::json!({
+            "max_tokens": 10, "max_completion_tokens": 20, "stop": "END", "seed": 7,
+            "presence_penalty": 0.5, "frequency_penalty": -0.25, "n": 2,
+            "logprobs": true, "top_logprobs": 3, "top_k": 9,
+        }));
         assert_eq!(
             body["generationConfig"],
             serde_json::json!({
@@ -1019,103 +805,58 @@ mod tests {
             })
         );
         assert_eq!(
-            gemini_body(serde_json::json!({"stop": ["a", "b"]}), "gemini-2.5-flash")
-                ["generationConfig"]["stopSequences"],
+            gemini_body(serde_json::json!({"stop": ["a", "b"]}))["generationConfig"]
+                ["stopSequences"],
             serde_json::json!(["a", "b"])
         );
         // `top_k` reaches Gemini from a `/v1/messages` caller.
         let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         req.top_k = Some(40);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(body["generationConfig"], serde_json::json!({"topK": 40}));
     }
 
     #[test]
-    fn reasoning_effort_becomes_each_generation_s_thinking_setting() {
-        let asking = |effort: &str, model: &str, thoughts_requested: bool| {
+    fn reasoning_effort_becomes_a_thinking_level_for_every_model() {
+        let asking = |effort: &str, thoughts_requested: bool| {
             let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
             req.extra
                 .insert("reasoning_effort".into(), serde_json::json!(effort));
             req.thoughts_requested = thoughts_requested;
-            serde_json::to_value(build_gemini_request(&req, model).unwrap())
+            serde_json::to_value(build_gemini_request(&req).unwrap())
                 .unwrap()
                 .pointer("/generationConfig/thinkingConfig")
                 .cloned()
         };
-        let thinking = |effort: &str, model: &str| asking(effort, model, true);
+        let thinking = |effort: &str| asking(effort, true);
         for (effort, level) in [
             ("minimal", "MINIMAL"),
             ("low", "LOW"),
             ("medium", "MEDIUM"),
             ("high", "HIGH"),
+            ("xhigh", "XHIGH"),
         ] {
             assert_eq!(
-                thinking(effort, "gemini-3-flash-preview"),
-                Some(serde_json::json!({"thinkingLevel": level, "includeThoughts": true}))
+                thinking(effort),
+                Some(serde_json::json!({"thinkingLevel": level, "includeThoughts": true})),
+                "{effort}"
             );
         }
-        assert_eq!(thinking("none", "gemini-3-pro-preview"), None);
-        // A tier with no setting still asked for thinking.
+        assert_eq!(thinking("none"), None);
+        // A tier with no level still asked for thinking.
         assert_eq!(
-            thinking("max", "gemini-3-pro-preview"),
+            thinking("max"),
             Some(serde_json::json!({"includeThoughts": true}))
         );
-        assert_eq!(
-            thinking("max", "gemini-2.5-flash"),
-            Some(serde_json::json!({"includeThoughts": true}))
-        );
-        for (effort, budget) in [
-            ("minimal", 1024),
-            ("low", 1024),
-            ("medium", 8192),
-            ("high", 24576),
-        ] {
-            assert_eq!(
-                thinking(effort, "gemini-2.5-pro"),
-                Some(serde_json::json!({"thinkingBudget": budget, "includeThoughts": true}))
-            );
-        }
-        assert_eq!(
-            thinking("none", "gemini-2.5-flash"),
-            Some(serde_json::json!({"thinkingBudget": 0}))
-        );
-        assert_eq!(
-            thinking("none", "gemini-2.5-flash-lite"),
-            Some(serde_json::json!({"thinkingBudget": 0}))
-        );
-        // 2.5 Pro cannot turn thinking off.
-        assert_eq!(thinking("none", "gemini-2.5-pro"), None);
-        assert_eq!(thinking("high", "gemini-2.0-flash"), None);
         // An effort the caller did not send sets the depth and asks for nothing.
         assert_eq!(
-            asking("high", "gemini-3-flash-preview", false),
+            asking("high", false),
             Some(serde_json::json!({"thinkingLevel": "HIGH"}))
         );
-        assert_eq!(
-            asking("high", "gemini-2.5-flash", false),
-            Some(serde_json::json!({"thinkingBudget": 24576}))
-        );
         // A caller that sent nothing gets no thinking setting at all.
-        for model in ["gemini-2.5-flash", "gemini-3-flash-preview"] {
-            assert_eq!(
-                gemini_body(serde_json::json!({}), model)
-                    .pointer("/generationConfig/thinkingConfig"),
-                None
-            );
-        }
-
-        // A `/v1/messages` caller's exact budget wins over its bucketed tier.
-        let mut req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
-        req.extra
-            .insert("reasoning_effort".into(), serde_json::json!("medium"));
-        req.thoughts_requested = true;
-        req.thinking_budget_tokens = Some(3000);
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
         assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
-            serde_json::json!({"thinkingBudget": 3000, "includeThoughts": true})
+            gemini_body(serde_json::json!({})).pointer("/generationConfig/thinkingConfig"),
+            None
         );
     }
 
@@ -1174,201 +915,42 @@ mod tests {
     }
 
     #[test]
-    fn gemini_generation_gate_reads_the_major_off_the_model_name() {
-        for (name, major) in [
-            ("gemini-2.0-flash", Some(2)),
-            ("gemini-2.5-flash", Some(2)),
-            ("gemini-2.5-pro-preview-05-06", Some(2)),
-            ("gemini-3-pro-preview", Some(3)),
-            ("gemini-3", Some(3)),
-            ("gemini-10-ultra", Some(10)),
-            ("GEMINI-2.5-FLASH", Some(2)),
-            ("models/gemini-2.5-flash", Some(2)),
-            ("gemini-1.5-pro", Some(1)),
-            ("gemini-1.0-pro-002", Some(1)),
-            // Not a `gemini-<digits>` name: no generation to read.
-            ("gemini-exp-1206", None),
-            ("gemini", None),
-            ("text-embedding-005", None),
-            ("claude-sonnet-4-5", None),
-        ] {
-            assert_eq!(gemini_major_version(name), major, "{name}");
-        }
-    }
-
-    #[test]
-    fn gemini_2_and_later_carry_the_schema_in_response_json_schema() {
+    fn every_model_carries_the_schema_in_response_json_schema() {
         let mut schema = person_schema();
         schema["properties"]["nullable_value"] =
             serde_json::json!({"type": ["string", "null", "integer"]});
         schema["properties"]["null_only"] = serde_json::json!({"type": "null"});
         let req = gemini_request_with_response_format(json_schema_format(schema.clone()));
-        let body = build_gemini_request(&req, "gemini-2.5-flash").unwrap();
-        let gc = body.generation_config.as_ref().unwrap();
-        assert_eq!(gc.response_mime_type, Some("application/json"));
-        // Standard JSON Schema, forwarded as the caller wrote it.
-        assert_eq!(gc.response_json_schema.as_ref(), Some(&schema));
-        assert!(gc.response_schema.is_none());
-    }
-
-    #[test]
-    fn gemini_1_x_carries_the_schema_in_the_openapi_dialect() {
-        let req = gemini_request_with_response_format(json_schema_format(person_schema()));
-        let body = build_gemini_request(&req, "gemini-1.5-pro").unwrap();
-        let gc = body.generation_config.as_ref().unwrap();
-        assert_eq!(gc.response_mime_type, Some("application/json"));
-        assert!(gc.response_json_schema.is_none());
-        let schema = gc.response_schema.as_ref().unwrap();
-        // Upper-case OpenAPI type names, no `additionalProperties`
-        // (Gemini rejects it), and an explicit member ordering.
-        assert_eq!(schema["type"], "OBJECT");
-        assert_eq!(schema["properties"]["name"]["type"], "STRING");
-        assert_eq!(schema["properties"]["pet"]["type"], "OBJECT");
-        assert_eq!(
-            schema["properties"]["pet"]["properties"]["kind"]["type"],
-            "STRING"
-        );
-        assert!(schema.get("additionalProperties").is_none());
-        assert_eq!(
-            schema["propertyOrdering"],
-            serde_json::json!(["name", "pet"])
-        );
-        assert_eq!(
-            schema["properties"]["pet"]["propertyOrdering"],
-            serde_json::json!(["kind"])
-        );
-        // `required` is the caller's own statement on both dialects.
-        assert_eq!(schema["required"], serde_json::json!(["name"]));
-    }
-
-    #[test]
-    fn gemini_openapi_dialect_reaches_arrays_and_branches() {
-        let req = gemini_request_with_response_format(json_schema_format(serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"id": {"type": "integer"}},
-                "additionalProperties": false,
-            },
-            "anyOf": [{"type": "string"}],
-        })));
-        let body = build_gemini_request(&req, "gemini-1.5-flash").unwrap();
-        let schema = body.generation_config.unwrap().response_schema.unwrap();
-        assert_eq!(schema["type"], "ARRAY");
-        assert_eq!(schema["items"]["type"], "OBJECT");
-        assert_eq!(schema["items"]["properties"]["id"]["type"], "INTEGER");
-        assert!(schema["items"].get("additionalProperties").is_none());
-        assert_eq!(schema["anyOf"][0]["type"], "STRING");
-    }
-
-    #[test]
-    fn gemini_property_ordering_matches_the_schema_as_it_goes_on_the_wire() {
-        // `propertyOrdering` is only useful if it names the properties
-        // in the order the request itself presents them; a list that
-        // disagrees with the accompanying `properties` object would fix
-        // an order the schema does not show.
-        let req = gemini_request_with_response_format(json_schema_format(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "zeta": {"type": "string"},
-                "alpha": {"type": "string"},
-                "mid": {"type": "string"},
-            },
-        })));
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-1.5-pro").unwrap()).unwrap();
-        let schema = &body["generationConfig"]["responseSchema"];
-        let on_the_wire: Vec<&str> = schema["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let ordering: Vec<&str> = schema["propertyOrdering"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(ordering, on_the_wire);
-    }
-
-    #[test]
-    fn gemini_openapi_dialect_inlines_definitions_and_represents_type_unions() {
-        // The dialect is an OpenAPI `Schema` object: it rejects members
-        // by name, so `$defs` cannot ride along and `$ref` has no
-        // spelling. The definitions are inlined and the blocks removed
-        // before the dialect rewrite, so what `$ref` pointed at gets the
-        // same upper-casing as everything else.
-        let req = gemini_request_with_response_format(json_schema_format(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "pet": {"$ref": "#/$defs/Pet"},
-                "nickname": {"type": ["string", "null"]},
-            },
-            "$defs": {
-                "Pet": {
-                    "type": "object",
-                    "properties": {"kind": {"type": "string"}},
-                    "additionalProperties": false,
-                },
-            },
-        })));
-        let schema = build_gemini_request(&req, "gemini-1.5-pro")
-            .unwrap()
-            .generation_config
-            .unwrap()
-            .response_schema
-            .unwrap();
-        assert!(schema.get("$defs").is_none(), "{schema}");
-        let pet = &schema["properties"]["pet"];
-        assert!(pet.get("$ref").is_none(), "{schema}");
-        assert_eq!(pet["type"], "OBJECT");
-        assert_eq!(pet["properties"]["kind"]["type"], "STRING");
-        assert!(pet.get("additionalProperties").is_none());
-        assert_eq!(
-            schema["properties"]["nickname"],
-            serde_json::json!({"type": "STRING", "nullable": true})
-        );
-    }
-
-    #[test]
-    fn legacy_schema_refuses_an_intersection_of_two_alternatives() {
-        let schema = serde_json::json!({"type": ["string", "integer"], "anyOf": [
-            {"type": "string", "minLength": 2},
-            {"type": "integer", "minimum": 5},
-        ]});
-        let req = gemini_request_with_response_format(json_schema_format(schema.clone()));
-        let error = build_gemini_request(&req, "gemini-1.5-pro").unwrap_err();
-        assert!(
-            matches!(error, BridgeError::InvalidRequest(message) if message.contains("response_format.json_schema"))
-        );
-        let config = build_gemini_request(&req, "gemini-2.5-flash")
-            .unwrap()
-            .generation_config
-            .unwrap();
-        assert_eq!(config.response_json_schema, Some(schema));
+        for model in [
+            "gemini-2.5-flash",
+            "gemini-flash-latest",
+            "gemini-1.5-pro",
+            "gemini-support-tuned",
+        ] {
+            let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
+            let gc = &body["generationConfig"];
+            assert_eq!(gc["responseMimeType"], "application/json", "{model}");
+            // Standard JSON Schema, forwarded as the caller wrote it.
+            assert_eq!(gc["responseJsonSchema"], schema, "{model}");
+            assert!(gc.get("responseSchema").is_none(), "{model}");
+        }
     }
 
     #[test]
     fn gemini_json_object_asks_for_json_without_a_schema() {
-        for model in ["gemini-2.5-flash", "gemini-1.5-pro"] {
-            let req =
-                gemini_request_with_response_format(serde_json::json!({"type": "json_object"}));
-            let gc = build_gemini_request(&req, model)
-                .unwrap()
-                .generation_config
-                .unwrap();
-            assert_eq!(gc.response_mime_type, Some("application/json"));
-            assert!(gc.response_json_schema.is_none());
-            assert!(gc.response_schema.is_none());
-        }
+        let req = gemini_request_with_response_format(serde_json::json!({"type": "json_object"}));
+        let gc = build_gemini_request(&req)
+            .unwrap()
+            .generation_config
+            .unwrap();
+        assert_eq!(gc.response_mime_type, Some("application/json"));
+        assert!(gc.response_json_schema.is_none());
     }
 
     #[test]
     fn gemini_response_format_text_emits_no_generation_config_at_all() {
         let req = gemini_request_with_response_format(serde_json::json!({"type": "text"}));
-        assert!(build_gemini_request(&req, "gemini-2.5-flash")
+        assert!(build_gemini_request(&req)
             .unwrap()
             .generation_config
             .is_none());
@@ -1378,8 +960,7 @@ mod tests {
     fn gemini_response_format_never_reaches_the_wire_verbatim() {
         // It has no top-level Gemini counterpart; forwarding it 400s.
         let req = gemini_request_with_response_format(json_schema_format(person_schema()));
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert!(body.get("response_format").is_none());
         assert_eq!(
             body["generationConfig"]["responseMimeType"],
@@ -1400,8 +981,7 @@ mod tests {
             "my-gemini",
             vec![ChatMessage::system("only system, no user")],
         );
-        let body =
-            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
         assert_eq!(
             body["contents"],
             serde_json::json!([{"role": "user", "parts": [{"text": " "}]}])
@@ -1436,10 +1016,8 @@ mod tests {
 
     #[test]
     fn build_gemini_request_translates_a_tool_round_trip() {
-        let body = serde_json::to_value(
-            build_gemini_request(&tool_round_trip_request(), "gemini-2.5-flash").unwrap(),
-        )
-        .unwrap();
+        let body = serde_json::to_value(build_gemini_request(&tool_round_trip_request()).unwrap())
+            .unwrap();
         assert_eq!(
             body["contents"],
             serde_json::json!([
@@ -1472,7 +1050,7 @@ mod tests {
         let mut req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
         req.extra
             .insert("tool_choice".into(), serde_json::json!("required"));
-        let body = build_gemini_request(&req, "gemini-2.5-flash").unwrap();
+        let body = build_gemini_request(&req).unwrap();
         assert!(body.tool_config.is_none() && body.tools.is_none());
     }
 }

@@ -33,9 +33,9 @@ use aisix_core::models::{MidConversationSystem, Model};
 use aisix_gateway::instructions;
 use aisix_gateway::tool_calls::{TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER};
 use aisix_gateway::{
-    BridgeError, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, Role, UsageStats,
+    ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
+    EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
+    UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -346,60 +346,7 @@ pub fn translated_chat_has_mid_instruction(
             })
 }
 
-/// The hint is operator-facing. Keep the upstream message and envelope for the caller.
-pub fn with_system_placement_hint(
-    mut error: BridgeError,
-    has_mid_instruction: bool,
-    model: &Model,
-) -> BridgeError {
-    if let (
-        true,
-        BridgeError::UpstreamStatus {
-            status: 400,
-            message,
-            diagnostic,
-            ..
-        },
-    ) = (has_mid_instruction, &mut error)
-    {
-        if diagnostic.is_none() && is_system_placement_error(message) {
-            *diagnostic = Some(format!(
-                "upstream returned HTTP 400: {message} (Set mid_conversation_system to as_user in Advanced settings for the target model {:?}.)",
-                model.display_name,
-            ));
-        }
-    }
-    error
-}
-
-fn is_system_placement_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    if message.contains("system role is only allowed in the first message")
-        || message.contains("developer role is only allowed in the first message")
-    {
-        return true;
-    }
-    ["system message", "developer message"]
-        .into_iter()
-        .any(|role| {
-            message.match_indices(role).any(|(start, _)| {
-                let suffix = &message[start + role.len()..];
-                let suffix = suffix.strip_prefix('s').unwrap_or(suffix);
-                [
-                    " must be at the beginning",
-                    " must be at the start",
-                    " must be the first message",
-                    " must appear at the beginning",
-                    " is only allowed at the beginning",
-                    " are only allowed at the beginning",
-                    " is not allowed in the middle",
-                    " are not allowed in the middle",
-                ]
-                .into_iter()
-                .any(|rule| suffix.starts_with(rule))
-            })
-        })
-}
+pub use aisix_gateway::instructions::with_system_placement_hint;
 
 fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
     parts.iter().any(|part| part["type"] != "text")

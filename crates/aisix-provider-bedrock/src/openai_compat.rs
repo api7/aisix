@@ -13,13 +13,9 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::content_part::{parse_part, ContentPart, Media, MediaSource};
-use aisix_gateway::media_fetch::{
-    fetch_media_urls, fetch_media_urls_including_tool_results, Encoding,
-};
 use aisix_gateway::{
-    BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse, Role,
-    SseDecoder, SseEvent,
+    BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse, SseDecoder,
+    SseEvent,
 };
 use aisix_provider_openai::wire::{
     build_request, messages_with_system_policy, response_into_chat_response,
@@ -156,75 +152,6 @@ fn shape_body(body: &mut Value) {
     }
 }
 
-/// A user turn's remote image URLs, inlined as `data:` URLs from what the
-/// gateway downloaded for them — and a tool result's, on a translated
-/// request, whose media reach this endpoint in a user turn.
-///
-/// The second value is the request's deadline less the time the downloads
-/// took, which is what the upstream call has left.
-async fn inline_remote_images<'a>(
-    req: Cow<'a, ChatFormat>,
-    ctx: &BridgeContext,
-) -> Result<(Cow<'a, ChatFormat>, Option<Duration>), BridgeError> {
-    let is_image = |m: &Media<'_>| m.kind == aisix_gateway::content_part::MediaKind::Image;
-    let tool_results = req.translated_from_other_api;
-    let fetched = if tool_results {
-        fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, is_image).await?
-    } else {
-        fetch_media_urls(&req, ctx, Encoding::Base64, is_image).await?
-    };
-    let deadline = fetched.charge(ctx).deadline;
-    let mut req = req;
-    let rewrites: Vec<(usize, usize, String)> = req
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            matches!(m.role, Role::User | Role::System | Role::Developer)
-                || (tool_results && matches!(m.role, Role::Tool | Role::Function))
-        })
-        .flat_map(|(mi, m)| {
-            m.content_blocks
-                .iter()
-                .flatten()
-                .enumerate()
-                .filter_map(move |(pi, block)| {
-                    let Ok(ContentPart::Media(media)) = parse_part(block) else {
-                        return None;
-                    };
-                    let MediaSource::Uri { uri, .. } = media.source else {
-                        return None;
-                    };
-                    Some((mi, pi, uri.to_string()))
-                })
-        })
-        .collect();
-    for (mi, pi, uri) in rewrites {
-        let Some(download) = fetched.take(&uri) else {
-            continue;
-        };
-        let data_url = format!(
-            "data:{};base64,{}",
-            download.mime_type,
-            download.data.into_base64()
-        );
-        if let Some(block) = req.to_mut().messages[mi]
-            .content_blocks
-            .as_mut()
-            .and_then(|b| b.get_mut(pi))
-        {
-            match block.get_mut("image_url") {
-                Some(Value::Object(image_url)) => {
-                    image_url.insert("url".into(), Value::String(data_url));
-                }
-                Some(slot) => *slot = Value::String(data_url),
-                None => {}
-            }
-        }
-    }
-    Ok((req, deadline))
-}
-
 /// The endpoint URL: the provider key's `api_base` when set, else the
 /// region's bedrock-runtime host, with the Chat Completions path appended
 /// unless the base already carries it.
@@ -250,7 +177,7 @@ fn authenticated_headers(
     mut headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Result<http::HeaderMap, BridgeError> {
-    let auth = auth_headers(auth, region, url, &headers, body)?;
+    let auth = auth_headers(auth, region, "POST", url, &headers, body)?;
     headers.extend(auth);
     let mut map = http::HeaderMap::new();
     for (name, value) in headers {
@@ -396,13 +323,18 @@ async fn send(
     model_id: &str,
     stream: bool,
 ) -> Result<(reqwest::Response, Instant, Option<Duration>), BridgeError> {
-    let (req, deadline) = inline_remote_images(req, ctx).await?;
+    // This endpoint reads no media URL itself: every image, and a file the
+    // translation referenced by URL, is downloaded and sent inline — a PDF
+    // as a `file` part.
+    let (req, charged) =
+        aisix_provider_openai::remote_media::inline_remote_media(req, ctx, true).await?;
+    let deadline = charged.deadline;
     let (body, has_mid_instruction) = {
         let messages =
             messages_with_system_policy(&req, DeveloperRoleMode::Preserve, false, &ctx.model);
         let mut body = serde_json::to_value(build_request(
             &req,
-            capability_id(model_id),
+            &capability_id(model_id),
             &messages,
             stream,
         ))
