@@ -1591,6 +1591,26 @@ data: [DONE]
             r#"{"choices":[{"delta":{"content":"p"}}],"choices":[]}"#,
             r#"{"choices":[{"delta":{"content":"q"}}],"type":"error"}"#,
         ],
+        // Chat Completions: null and empty fields beside every delta.
+        &[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":null},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"a","reasoning_content":null,"tool_calls":null,"function_call":null},"finish_reason":""}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"b","reasoning_content":"","reasoning":null,"tool_calls":[]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"c","reasoning_content":null,"tool_calls":null},"finish_reason":null}],"error":null}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"d","reasoning_content":null,"tool_calls":null},"finish_reason":null}],"usage":{"error":{"x":1}}}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"e","function_call":"f","tool_calls":{}},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"f","reasoning_content":5,"text":""},"finish_reason":7}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"g","reasoning_content":null,"tool_calls":[{"index":0}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"","reasoning_content":"late"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"h"},"finish_reason":"stop"}]}"#,
+        ],
+        // Gemini: a thought flag that is not `true`.
+        &[
+            r#"{"candidates":[{"content":{"parts":[{"text":"a","thought":false}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"b","thought":"true"}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"c","thought":null}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"d","thought":true}]}}]}"#,
+        ],
         // Chat Completions: a stream that errors midway.
         &[
             r#"{"choices":[{"delta":{"content":"a"}}]}"#,
@@ -1720,7 +1740,7 @@ data: [DONE]
             }
         }
         // The prefilter does skip the steady part of each protocol's stream.
-        for (stream, skips) in [(0, 4), (3, 2), (4, 2), (8, 5)] {
+        for (stream, skips) in [(0, 4), (2, 5), (3, 2), (5, 2), (6, 2), (10, 5)] {
             let skipped =
                 prefiltered_frames_change_nothing(&with_prelude(&[], LATE_CHANGES[stream]));
             assert!(skipped >= skips, "stream {stream} skipped {skipped}");

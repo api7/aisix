@@ -8,12 +8,13 @@
 //! - it is stricter than the full parse everywhere: no surrogate `\u`
 //!   escape, no exponent, no number longer than 32 bytes, no key with an
 //!   escape, at most 64 levels of nesting (the caller checks UTF-8 first);
-//! - it reports every key, at any depth, through which the full parse could
-//!   set a fact, a finish reason or a terminal state, so a payload carrying
-//!   one is parsed unless that fact is already settled;
-//! - it gives up on a key that ends the stream's classification outright
-//!   (`error`, a non-null finish or stop reason), and on a top-level `type`,
-//!   `object`, `choices` or `candidates` of a shape it does not decide on.
+//! - it reports every key, at any depth, whose value the full parse would
+//!   count as a fact, so a payload carrying one is parsed unless that fact
+//!   is already settled;
+//! - it gives up on a value that ends the stream's classification outright
+//!   (a top-level non-null `error`, a non-empty finish or stop reason), and
+//!   on a top-level `type`, `object`, `choices` or `candidates` of a shape it
+//!   does not decide on.
 
 use std::ops::Range;
 
@@ -41,9 +42,19 @@ pub(super) struct Skim<'a> {
 
 enum Value {
     Null,
+    True,
     Str { range: Range<usize>, escaped: bool },
-    Array,
+    Array { empty: bool },
+    Object,
     Other,
+}
+
+impl Value {
+    /// A string the full parse reads as non-empty: an escape never decodes
+    /// to nothing.
+    fn filled(&self) -> bool {
+        matches!(self, Self::Str { range, .. } if !range.is_empty())
+    }
 }
 
 pub(super) fn skim(payload: &str) -> Option<Skim<'_>> {
@@ -123,20 +134,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn array(&mut self, depth: usize) -> Option<()> {
+    /// Whether the array is empty.
+    fn array(&mut self, depth: usize) -> Option<bool> {
         if depth > MAX_DEPTH {
             return None;
         }
         self.at += 1;
         self.ws();
         if self.eat(b']') {
-            return Some(());
+            return Some(true);
         }
         loop {
             self.value(depth)?;
             self.ws();
             if self.eat(b']') {
-                return Some(());
+                return Some(false);
             }
             if !self.eat(b',') {
                 return None;
@@ -150,12 +162,11 @@ impl<'a> Reader<'a> {
         Some(match self.peek()? {
             b'{' => {
                 self.object(depth + 1)?;
-                Value::Other
+                Value::Object
             }
-            b'[' => {
-                self.array(depth + 1)?;
-                Value::Array
-            }
+            b'[' => Value::Array {
+                empty: self.array(depth + 1)?,
+            },
             b'"' => {
                 let (range, escaped) = self.string()?;
                 Value::Str { range, escaped }
@@ -166,7 +177,7 @@ impl<'a> Reader<'a> {
             }
             b't' => {
                 self.literal(b"true")?;
-                Value::Other
+                Value::True
             }
             b'f' => {
                 self.literal(b"false")?;
@@ -247,15 +258,14 @@ impl<'a> Reader<'a> {
     fn key(&mut self, name: &str, value: Value, top: bool) -> Option<()> {
         let text = self.text;
         let out = &mut self.out;
+        // Each key as the slots that read it under this name count it.
         match name {
-            "error" => return None,
-            "finish_reason" | "finishReason" | "stop_reason" if !matches!(value, Value::Null) => {
-                return None;
-            }
-            "text" => out.text = true,
-            "content" | "delta" if matches!(value, Value::Str { .. }) => out.text = true,
-            "reasoning_content" | "reasoning" | "thought" => out.reasoning = true,
-            "tool_calls" | "function_call" | "functionCall" => out.tool = true,
+            "finish_reason" | "finishReason" | "stop_reason" if value.filled() => return None,
+            "text" | "content" | "delta" => out.text |= value.filled(),
+            "reasoning_content" | "reasoning" => out.reasoning |= value.filled(),
+            "thought" => out.reasoning |= matches!(value, Value::True),
+            "tool_calls" => out.tool |= matches!(value, Value::Array { empty: false }),
+            "function_call" | "functionCall" => out.tool |= matches!(value, Value::Object),
             _ => {}
         }
         if !top {
@@ -288,9 +298,10 @@ impl<'a> Reader<'a> {
                     escaped: false,
                 },
             ) => out.object = &text[range],
-            ("choices", Value::Array) => out.choices = true,
-            ("candidates", Value::Array) => out.candidates = true,
-            ("type" | "object" | "choices" | "candidates", _) => return None,
+            ("error", Value::Null) => {}
+            ("choices", Value::Array { .. }) => out.choices = true,
+            ("candidates", Value::Array { .. }) => out.candidates = true,
+            ("error" | "type" | "object" | "choices" | "candidates", _) => return None,
             _ => {}
         }
         Some(())
