@@ -3409,13 +3409,8 @@ fn build_converse_additional_model_request_fields(
     let claude = BedrockPublisher::from_model_id(upstream_id) == Some(BedrockPublisher::Anthropic);
     if claude {
         let mut extras = req.extra.clone();
-        let budget_max_tokens = write_thinking_budget(req, &mut extras);
-        thinking_max_tokens = translate_reasoning_effort_to_anthropic(
-            &mut extras,
-            bedrock_claude_model_name(upstream_id).unwrap_or(upstream_id),
-            crate::converse_req::max_tokens(req),
-        )?
-        .or(budget_max_tokens);
+        thinking_max_tokens = write_thinking_budget(req, &mut extras);
+        translate_reasoning_effort_to_anthropic(&mut extras)?;
         for name in ["thinking", "output_config", "anthropic_beta"] {
             if let Some(value) = extras.remove(name) {
                 fields.insert(name.to_string(), value);

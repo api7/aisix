@@ -795,9 +795,7 @@ pub fn build_request<'a>(
             }
         }
     }
-    let thinking_max_tokens =
-        translate_reasoning_effort_to_anthropic(&mut extras, upstream_model, max_tokens)?
-            .or(budget_max_tokens);
+    translate_reasoning_effort_to_anthropic(&mut extras)?;
     // `response_format` is the OpenAI spelling of structured outputs. It
     // has no top-level Anthropic counterpart, so it is always consumed
     // here — riding `extra` onto the body would be rejected as an unknown
@@ -855,7 +853,7 @@ pub fn build_request<'a>(
         model: upstream_model,
         messages,
         max_tokens: max_tokens
-            .or(thinking_max_tokens)
+            .or(budget_max_tokens)
             .unwrap_or(DEFAULT_MAX_TOKENS),
         system,
         temperature: req.temperature,
@@ -1116,54 +1114,39 @@ fn claude_family_version(model: &str) -> Option<(u32, u32)> {
 /// consumed: forwarding it verbatim reaches `/v1/messages` as an unknown
 /// top-level parameter (AISIX-Cloud#1474).
 ///
-/// The target is `output_config.effort`, except on the Claude families
-/// that reject it with a 400 — Haiku 4.5, Sonnet 4.5 and every family
-/// before 4.5 (see [`rejects_effort_parameter`]). Those take a
-/// `thinking.budget_tokens` block instead, sized per tier. Anthropic
-/// requires `max_tokens` above the budget, so the return value is the
-/// `max_tokens` such a request must carry when the caller sent none: the
-/// budget plus [`DEFAULT_MAX_TOKENS`]. A caller's own `max_tokens` is
-/// never changed; the budget is capped below it instead, and a
-/// `max_tokens` too small for Anthropic's minimum budget leaves thinking
-/// off.
-///
-/// On the effort path `thinking` is left alone: a caller asking for a
-/// depth tier has said nothing about which thinking mode it wants.
+/// The target is `output_config.effort`, whatever the model; a model that
+/// does not take it answers with the upstream's own error. `thinking` is
+/// left alone: a caller asking for a depth tier has said nothing about
+/// which thinking mode it wants.
 ///
 /// An effort the caller expressed natively always wins, being the more
 /// specific statement of the same setting. That means `output_config.effort`
 /// specifically, not the presence of an `output_config`: the object also
 /// carries `format` and `task_budget`, and treating it as an effort
 /// declaration would drop the tier of any request that sent one of those.
-/// On the budget path a native `thinking` block wins the same way.
 pub fn translate_reasoning_effort_to_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Result<Option<u32>, BridgeError> {
+) -> Result<(), BridgeError> {
     let Some(effort) = extras.remove("reasoning_effort") else {
-        return Ok(None);
+        return Ok(());
     };
     let effort = match &effort {
         serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Null => return Ok(()),
         _ => {
             return Err(BridgeError::InvalidRequest(
                 "reasoning_effort must be a string".into(),
             ))
         }
     };
-    Ok(reasoning_effort_into_anthropic(
-        extras, effort, model, max_tokens,
-    ))
+    reasoning_effort_into_anthropic(extras, effort);
+    Ok(())
 }
 
 fn reasoning_effort_into_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
     effort: &str,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
+) {
     // A caller who natively turned thinking off has already stated the
     // depth, so the alias adds nothing — and pairing a tier with it
     // would build a request Anthropic rejects above `high`, naming an
@@ -1175,7 +1158,7 @@ fn reasoning_effort_into_anthropic(
         .and_then(|t| t.as_str())
         == Some("disabled")
     {
-        return None;
+        return;
     }
     let has_native_effort = extras
         .get("output_config")
@@ -1193,13 +1176,7 @@ fn reasoning_effort_into_anthropic(
                 serde_json::json!({"type": "disabled"}),
             );
         }
-        return None;
-    }
-    if rejects_effort_parameter(model) {
-        if has_native_effort || extras.contains_key("thinking") {
-            return None;
-        }
-        return insert_thinking_budget(extras, effort, max_tokens);
+        return;
     }
     // Anthropic's vocabulary has no `minimal`; `low` is its floor.
     let tier = match effort {
@@ -1213,7 +1190,7 @@ fn reasoning_effort_into_anthropic(
                 reasoning_effort = %other,
                 "dropping unrecognised reasoning_effort on Anthropic dispatch"
             );
-            return None;
+            return;
         }
     };
     match extras.get_mut("output_config") {
@@ -1234,83 +1211,7 @@ fn reasoning_effort_into_anthropic(
             );
         }
     }
-    None
 }
-
-/// Whether `model` names a Claude family that rejects
-/// `output_config.effort`: Anthropic documents effort support from
-/// Opus 4.5 and Sonnet 4.6 on, so Haiku 4.5, Sonnet 4.5 and every
-/// earlier family answer it with a 400. A name with no readable Claude
-/// version is not one of them.
-pub fn rejects_effort_parameter(model: &str) -> bool {
-    match claude_family_version(model) {
-        Some(version) if version < (4, 5) => true,
-        Some((4, 5)) => !model.to_ascii_lowercase().contains("opus"),
-        _ => false,
-    }
-}
-
-/// Add the `thinking.budget_tokens` block for an effort tier, returning
-/// the `max_tokens` the request needs when the caller sent none.
-fn insert_thinking_budget(
-    extras: &mut serde_json::Map<String, serde_json::Value>,
-    effort: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
-    let Some(budget) = thinking_budget_for(effort, max_tokens) else {
-        tracing::debug!(
-            reasoning_effort = %effort,
-            "dropping reasoning_effort on Anthropic dispatch: no thinking budget for it"
-        );
-        return None;
-    };
-    extras.insert(
-        "thinking".to_string(),
-        serde_json::json!({"type": "enabled", "budget_tokens": budget.budget_tokens}),
-    );
-    budget.required_max_tokens
-}
-
-/// The thinking budget an effort tier asks for on a Claude family that
-/// rejects `output_config.effort` (see [`rejects_effort_parameter`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThinkingBudget {
-    pub budget_tokens: u32,
-    /// The `max_tokens` the request must carry: `Some` only when the
-    /// caller sent none, since Anthropic requires it above the budget.
-    pub required_max_tokens: Option<u32>,
-}
-
-/// Size the thinking budget for an effort tier: minimal/low 1024,
-/// medium 2048, high 4096, xhigh 8192, max 16384. Without a caller
-/// `max_tokens` the request needs the budget plus [`DEFAULT_MAX_TOKENS`];
-/// a caller's own `max_tokens` is kept and the budget capped below it.
-/// `None` for an unrecognised tier, or when `max_tokens` is too small for
-/// Anthropic's minimum budget, in which case thinking stays off.
-pub fn thinking_budget_for(effort: &str, max_tokens: Option<u32>) -> Option<ThinkingBudget> {
-    let budget = match effort {
-        "minimal" | "low" => 1024,
-        "medium" => 2048,
-        "high" => 4096,
-        "xhigh" => 8192,
-        "max" => 16384,
-        _ => return None,
-    };
-    Some(match max_tokens {
-        None => ThinkingBudget {
-            budget_tokens: budget,
-            required_max_tokens: Some(budget + DEFAULT_MAX_TOKENS),
-        },
-        Some(max) if max <= MIN_THINKING_BUDGET_TOKENS => return None,
-        Some(max) => ThinkingBudget {
-            budget_tokens: budget.min(max - 1),
-            required_max_tokens: None,
-        },
-    })
-}
-
-/// The smallest `thinking.budget_tokens` Anthropic accepts.
-const MIN_THINKING_BUDGET_TOKENS: u32 = 1024;
 
 /// Inject a pair of prompt-cache breakpoints into a request that carries
 /// none of its own — one on the last system block, one on the last
@@ -6016,15 +5917,6 @@ mod tests {
                 "{extra}: {err:?}"
             );
         }
-
-        // The thinking budget is sized against the caller's cap, whichever
-        // name it came under.
-        let body = build_with(
-            serde_json::json!({"max_completion_tokens": 8000, "reasoning_effort": "low"}),
-            None,
-        );
-        assert_eq!(body["max_tokens"], 8000);
-        assert!(body["thinking"]["budget_tokens"].as_u64().unwrap() < 8000);
     }
 
     #[test]
@@ -7099,28 +6991,27 @@ mod tests {
     // ─── reasoning_effort → Anthropic (AISIX-Cloud#1474) ──────────
 
     #[test]
-    fn effort_support_split_by_claude_family() {
+    fn every_claude_model_gets_the_effort_as_output_config() {
         for model in [
-            "claude-haiku-4-5",
             "claude-haiku-4-5-20251001",
             "claude-sonnet-4-5@20250929",
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
             "claude-3-7-sonnet-20250219",
-            "claude-3-5-haiku-latest",
-        ] {
-            assert!(rejects_effort_parameter(model), "{model}");
-        }
-        for model in [
-            "claude-opus-4-5",
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4-6",
             "claude-opus-4-7",
-            "claude-haiku-5",
-            "glm-4.6",
-            "kimi-k2",
+            "team-claude-alias",
         ] {
-            assert!(!rejects_effort_parameter(model), "{model}");
+            let req = ChatFormat {
+                extra: serde_json::Map::from_iter([("reasoning_effort".into(), "high".into())]),
+                ..ChatFormat::new("c", vec![ChatMessage::user("hi")])
+            };
+            let (_system, messages) = split_system(&req).unwrap();
+            let built = build_request(&req, model, None, messages, false).unwrap();
+            assert_eq!(
+                built.extra.get("output_config"),
+                Some(&serde_json::json!({"effort": "high"})),
+                "{model}"
+            );
+            assert!(!built.extra.contains_key("thinking"), "{model}");
+            assert_eq!(built.max_tokens, DEFAULT_MAX_TOKENS, "{model}");
         }
     }
 

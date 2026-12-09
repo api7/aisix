@@ -484,7 +484,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(last.at(-1)).toEqual({ text: "and tomorrow?" });
   });
 
-  test("a Claude thinking budget fits under max_completion_tokens", async (ctx) => {
+  test("a Claude reasoning effort rides output_config beside max_completion_tokens", async (ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() =>
       chat({
@@ -498,9 +498,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(result.status, result.text).toBe(200);
     const body = sent[0].body;
     expect(body.inferenceConfig.maxTokens).toBe(3000);
-    const budget = body.additionalModelRequestFields?.thinking?.budget_tokens;
-    expect(budget).toBeGreaterThan(0);
-    expect(budget).toBeLessThan(3000);
+    expect(body.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
   });
 
   test("a non-streamed Claude request with requestMetadata is served by Converse", async (ctx) => {

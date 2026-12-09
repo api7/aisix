@@ -817,11 +817,9 @@ async fn count_tokens_to_target(
             aisix_provider_anthropic::strip_billing_header_attribution(body)
         };
         // This route dispatches only to Anthropic-protocol upstreams, which
-        // read the mapped effort (or, on a family that rejects it, the
-        // thinking budget) themselves, so the mapping outcome the
+        // read the mapped effort themselves, so the mapping outcome the
         // cross-provider bridge needs has no consumer here.
-        let (mapped, _) =
-            crate::effort_mapping::anthropic_native_request(body.as_ref(), model, false);
+        let (mapped, _) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
         let body = match mapped {
             std::borrow::Cow::Owned(mapped) => std::borrow::Cow::Owned(mapped),
             std::borrow::Cow::Borrowed(_) => body,
@@ -1058,7 +1056,7 @@ async fn platform_count_tokens(
     let stripped = aisix_provider_anthropic::strip_billing_header_attribution(body);
     let stripped =
         aisix_provider_anthropic::strip_unsigned_thinking_blocks(stripped.as_ref()).into_owned();
-    let (mapped, _) = crate::effort_mapping::anthropic_native_request(&stripped, model, false);
+    let (mapped, _) = crate::effort_mapping::anthropic_request(&stripped, model);
     let mut outbound = mapped.into_owned();
     if let Some(messages) = outbound.get_mut("messages") {
         aisix_gateway::tool_calls::strip_thought_signatures_in_body(messages);

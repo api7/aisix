@@ -194,7 +194,7 @@ describe("streaming tool-route structured output keeps the reasoning", () => {
       type: "json_schema",
       json_schema: { name: "person", schema: PERSON_SCHEMA },
     },
-    reasoning_effort: "low",
+    thinking: { type: "enabled", budget_tokens: 1024 },
     stream,
   });
 
