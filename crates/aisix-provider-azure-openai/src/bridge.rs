@@ -37,7 +37,7 @@ use aisix_provider_openai::overrides::{
     apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
     StreamDoneOutcome,
 };
-use aisix_provider_openai::reasoning::{is_reasoning_model, ReasoningFamily};
+use aisix_provider_openai::reasoning::is_azure_reasoning_deployment;
 use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
     response_into_chat_response, stream_chunk_into_chat_chunks,
@@ -641,7 +641,7 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
     // Before `param_renames`, so an operator's explicit rename wins.
     if reasoning_model {
-        aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+        aisix_provider_openai::reasoning::apply_max_completion_tokens(&mut body);
     }
     let mut messages_field = Some("messages");
     if let Some(r) = request {
@@ -655,7 +655,7 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(&mut body, &r.default_body_fields);
         if reasoning_model && !had_max_tokens {
-            aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+            aisix_provider_openai::reasoning::apply_max_completion_tokens(&mut body);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
@@ -770,7 +770,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                is_azure_reasoning_deployment(deployment),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -983,7 +983,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                is_azure_reasoning_deployment(deployment),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;

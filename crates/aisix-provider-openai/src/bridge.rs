@@ -43,7 +43,6 @@ use crate::overrides::{
     apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
     StreamDoneOutcome,
 };
-use crate::reasoning::{is_reasoning_model, ReasoningFamily};
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
     messages_with_system_policy, response_into_chat_response, stream_chunk_into_chat_chunks,
@@ -51,14 +50,12 @@ use crate::wire::{
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
-/// Whether this dispatch moves a reasoning model's `max_tokens` to
-/// `max_completion_tokens`. Only OpenAI's own API defines the second
-/// field; an OpenAI-compatible platform serving the same model names
-/// (OpenRouter documents only `max_tokens`) gets the field the caller
-/// sent.
-fn renames_token_cap(ctx: &BridgeContext, upstream: &str) -> bool {
+/// Whether this dispatch moves `max_tokens` to `max_completion_tokens`.
+/// Only OpenAI's own API defines the second field; an OpenAI-compatible
+/// platform (OpenRouter documents only `max_tokens`) gets the field the
+/// caller sent.
+fn renames_token_cap(ctx: &BridgeContext) -> bool {
     developer_role_mode(ctx) == DeveloperRoleMode::Preserve
-        && is_reasoning_model(ReasoningFamily::Openai, upstream)
 }
 
 fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
@@ -423,14 +420,14 @@ where
 fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
-    reasoning_model: bool,
+    renames_token_cap: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Result<(Value, Option<&'a str>), BridgeError> {
     let mut body = serde_json::to_value(typed)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
-    let messages_field = apply_outbound_overrides(&mut body, reasoning_model, request, response);
+    let messages_field = apply_outbound_overrides(&mut body, renames_token_cap, request, response);
     Ok((body, messages_field))
 }
 
@@ -438,13 +435,13 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
 /// caller already owns as a `Value`.
 fn apply_outbound_overrides<'a>(
     body: &mut Value,
-    reasoning_model: bool,
+    renames_token_cap: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Option<&'a str> {
     // Before `param_renames`, so an operator's explicit rename wins.
-    if reasoning_model {
-        crate::reasoning::apply_reasoning_token_cap(body);
+    if renames_token_cap {
+        crate::reasoning::apply_max_completion_tokens(body);
     }
     let mut messages_field = Some("messages");
     if let Some(r) = request {
@@ -452,13 +449,13 @@ fn apply_outbound_overrides<'a>(
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
-        // A default `max_tokens` fills a cap the caller did not send, so a
-        // reasoning model needs it converted as well; a `max_tokens` already
-        // present here was put back by the operator's own rename and stays.
+        // A default `max_tokens` fills a cap the caller did not send, so it
+        // is converted as well; a `max_tokens` already present here was put
+        // back by the operator's own rename and stays.
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(body, &r.default_body_fields);
-        if reasoning_model && !had_max_tokens {
-            crate::reasoning::apply_reasoning_token_cap(body);
+        if renames_token_cap && !had_max_tokens {
+            crate::reasoning::apply_max_completion_tokens(body);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
@@ -593,7 +590,7 @@ impl Bridge for OpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                renames_token_cap(ctx, upstream),
+                renames_token_cap(ctx),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -852,7 +849,7 @@ impl Bridge for OpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                renames_token_cap(ctx, upstream),
+                renames_token_cap(ctx),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;

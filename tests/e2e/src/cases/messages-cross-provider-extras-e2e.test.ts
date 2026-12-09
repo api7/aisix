@@ -172,7 +172,8 @@ describe("Anthropic Messages → OpenAI upstream: Anthropic-only extras are not 
     ).toBeUndefined();
 
     // Translatable fields must still flow.
-    expect(sentBody.max_tokens).toBe(200);
+    expect(sentBody.max_completion_tokens).toBe(200);
+    expect(sentBody.max_tokens).toBeUndefined();
     expect(sentBody.temperature).toBe(0.5);
     expect(sentBody.stop).toEqual(["\\n\\nHuman:"]);
     expect(sentBody.user).toBe("user-123");

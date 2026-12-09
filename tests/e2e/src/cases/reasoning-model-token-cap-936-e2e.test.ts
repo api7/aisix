@@ -10,14 +10,14 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E for AISIX-Cloud#936: OpenAI's reasoning models (o-series, gpt-5 and
-// later) reject `max_tokens` on Chat Completions and take the cap as
-// `max_completion_tokens`. A caller that sends the long-standing
-// `max_tokens` to one of them through an `openai` or `azure-openai` key
-// must reach the upstream with `max_completion_tokens` instead — from every
-// inbound protocol that ends in an upstream Chat Completions call — while
-// every other parameter, and every non-reasoning model, is forwarded as
-// sent. An operator's own `param_renames` on the key still decides last.
+// OpenAI's Chat Completions API deprecates `max_tokens` in favour of
+// `max_completion_tokens`, and its reasoning models reject the old name. A
+// caller that sends `max_tokens` through an `openai` key reaches the upstream
+// with `max_completion_tokens` whatever the model, from every inbound protocol
+// that ends in an upstream Chat Completions call. On an `azure-openai` key
+// only a reasoning deployment gets the rename. Every other parameter is
+// forwarded as sent, and an operator's own `param_renames` on the key still
+// decides last.
 
 const CALLER_PLAINTEXT = "sk-reasoning-token-cap-936";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -76,8 +76,15 @@ const cases: Case[] = [
     extra: { max_completion_tokens: 80 },
     want: { max_completion_tokens: 80 },
   },
-  { label: "openai gpt-5-chat", key: "openai", inbound: "chat", upstreamModel: "gpt-5-chat-latest", want: { max_tokens: 50 } },
-  { label: "openai gpt-4o", key: "openai", inbound: "chat", upstreamModel: "gpt-4o", want: { max_tokens: 50 } },
+  { label: "openai gpt-5-chat", key: "openai", inbound: "chat", upstreamModel: "gpt-5-chat-latest", want: { max_completion_tokens: 50 } },
+  { label: "openai gpt-4o", key: "openai", inbound: "chat", upstreamModel: "gpt-4o", want: { max_completion_tokens: 50 } },
+  {
+    label: "openai fine-tuned model id",
+    key: "openai",
+    inbound: "chat",
+    upstreamModel: "ft:gpt-4.1-mini:acme::B7x2",
+    want: { max_completion_tokens: 50 },
+  },
   { label: "openai streamed", key: "openai-stream", inbound: "chat-stream", upstreamModel: "gpt-5", want: { max_completion_tokens: 50 } },
   { label: "openai via /v1/messages", key: "openai", inbound: "messages", upstreamModel: "o1", want: { max_completion_tokens: 50 } },
   {
@@ -96,7 +103,7 @@ const cases: Case[] = [
   },
   // Only OpenAI's own API defines `max_completion_tokens`; OpenRouter
   // documents `max_tokens` alone, so the caller's field goes out as sent
-  // even when the model is one of OpenAI's reasoning models.
+  // even when the model is one of OpenAI's.
   {
     label: "openrouter serving an OpenAI reasoning model",
     key: "openrouter",
@@ -125,12 +132,12 @@ const cases: Case[] = [
     want: { max_completion_tokens: 64 },
   },
   {
-    label: "openai non-reasoning, key default max_tokens, caller sent no cap",
+    label: "openai gpt-4o-mini, key default max_tokens, caller sent no cap",
     key: "openai-default-cap",
     inbound: "chat",
     upstreamModel: "gpt-4o-mini",
     extra: { max_tokens: undefined },
-    want: { max_tokens: 64 },
+    want: { max_completion_tokens: 64 },
   },
   {
     label: "azure, key default max_tokens, caller sent max_tokens",
@@ -149,7 +156,7 @@ const cases: Case[] = [
   },
 ];
 
-describe("reasoning models receive max_completion_tokens (AISIX-Cloud#936)", () => {
+describe("OpenAI receives max_completion_tokens", () => {
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
   let plain: OpenAiUpstream | undefined;
