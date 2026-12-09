@@ -3,8 +3,7 @@
 use serde::Serialize;
 
 use crate::content_part::{
-    check_tool_result_parts, display_uri, parse_part, translate_user_parts, ContentPart, Media,
-    MediaKind, MediaSource,
+    display_uri, parse_part, translate_user_parts, ContentPart, Media, MediaKind, MediaSource,
 };
 use crate::media_fetch::FetchedMedia;
 use crate::structured_output::json_schema_from_response_format;
@@ -267,6 +266,27 @@ fn gemini_user_parts(
     .map_err(BridgeError::InvalidRequest)
 }
 
+/// A tool result's media as `functionResponse.parts`, each built the way
+/// a user turn's media is; its text stays in `functionResponse.response`.
+fn gemini_tool_result_media(
+    m: &ChatMessage,
+    index: usize,
+    fetched: &FetchedMedia,
+) -> Result<Vec<serde_json::Value>, BridgeError> {
+    let Some(blocks) = m.content_blocks.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let parts = translate_user_parts(
+        blocks,
+        index,
+        "Gemini",
+        |_| None,
+        |media, _| gemini_media_part(media, fetched).map(Some),
+    )
+    .map_err(BridgeError::InvalidRequest)?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
 /// An assistant turn's generated `images`, the part shape the same turn's
 /// response carried them in. Media downloads cover user turns only and are
 /// counted per use, so these never draw on them.
@@ -456,10 +476,10 @@ fn build_gemini_request_with(
                 }
             }
             Role::Tool | Role::Function => {
-                check_tool_result_parts(m, index).map_err(BridgeError::InvalidRequest)?;
                 tool_responses.push(GeminiPart::Raw(function_response_part(
                     m,
                     &prior_tool_calls,
+                    gemini_tool_result_media(m, index, fetched)?,
                 )?))
             }
             Role::Assistant => {
@@ -614,6 +634,40 @@ mod tests {
     }
 
     // ─── Gemini request body translation ───────────────────────────────
+
+    #[test]
+    fn tool_result_media_rides_function_response_parts() {
+        let mut call = ChatMessage::assistant("");
+        call.content = None;
+        call.extra.insert(
+            "tool_calls".into(),
+            serde_json::json!([{"id": "a", "type": "function",
+                                "function": {"name": "shot", "arguments": "{}"}}]),
+        );
+        let mut tool = ChatMessage::tool("");
+        tool.content = None;
+        tool.tool_call_id = Some("a".into());
+        tool.content_blocks = Some(vec![
+            serde_json::json!({"type": "text", "text": "screenshot:"}),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}}),
+            serde_json::json!({"type": "file", "file": {"file_id": "https://x.example/r.pdf"}}),
+        ]);
+        let req = ChatFormat::new("g", vec![ChatMessage::user("colour?"), call, tool]);
+        let body =
+            serde_json::to_value(build_gemini_request(&req, "gemini-2.5-flash").unwrap()).unwrap();
+        assert_eq!(
+            body["contents"][2],
+            serde_json::json!({"role": "user", "parts": [{"functionResponse": {
+                "id": "a",
+                "name": "shot",
+                "response": {"content": "screenshot:"},
+                "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "iVBOR"}},
+                    {"fileData": {"mimeType": "application/pdf", "fileUri": "https://x.example/r.pdf"}},
+                ],
+            }}]})
+        );
+    }
 
     #[test]
     fn build_gemini_request_translates_user_turn() {

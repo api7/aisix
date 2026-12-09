@@ -2329,10 +2329,6 @@ fn add_variant_titles(doc: &mut Value) {
             "/components/schemas/SlsContentMode/oneOf",
             &["Metadata only", "Full content"],
         ),
-        (
-            "/components/schemas/StreamDoneMarker/oneOf",
-            &["Required", "Optional", "None"],
-        ),
     ];
 
     for (pointer, titles) in variant_titles {

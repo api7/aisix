@@ -14,7 +14,7 @@
 //! `OpenAiBridge` and reuses the helpers from
 //! `aisix_provider_openai::overrides`.
 
-use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
+use aisix_core::{RequestOverrides, ResponseOverrides};
 use aisix_gateway::upstream_http::with_deadline;
 use aisix_gateway::{
     apply_request_headers, Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream,
@@ -34,8 +34,7 @@ use std::time::{Duration, Instant};
 use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
-    StreamDoneOutcome,
+    apply_param_renames_tracking, extract_reasoning_field,
 };
 use aisix_provider_openai::reasoning::is_azure_reasoning_deployment;
 use aisix_provider_openai::wire::{
@@ -1031,13 +1030,6 @@ impl Bridge for AzureOpenAiBridge {
             .response
             .as_ref()
             .and_then(|r| r.reasoning_field.clone());
-        let done_marker_policy = ctx
-            .provider_key
-            .response
-            .as_ref()
-            .and_then(|r| r.stream_done_marker);
-        let bridge_name = self.name;
-        let request_id_for_log = ctx.request_id.clone();
 
         // Audit H2: thread the budget into the streaming loop so a slow /
         // hanging upstream body can't wedge the connection after headers
@@ -1048,14 +1040,7 @@ impl Bridge for AzureOpenAiBridge {
         let per_chunk_timeout = ctx.deadline;
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(
-            byte_stream,
-            reasoning_path,
-            done_marker_policy,
-            bridge_name,
-            request_id_for_log,
-            per_chunk_timeout,
-        );
+        let stream = build_chunk_stream(byte_stream, reasoning_path, per_chunk_timeout);
         Ok(Box::pin(stream))
     }
 }
@@ -1063,9 +1048,6 @@ impl Bridge for AzureOpenAiBridge {
 fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
-    done_marker_policy: Option<StreamDoneMarker>,
-    bridge_name: &'static str,
-    request_id: String,
     per_chunk_timeout: Option<Duration>,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
@@ -1075,7 +1057,6 @@ where
         let mut decoder = SseDecoder::new();
         let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
-        let mut done_marker_seen = false;
         'outer: loop {
             // Audit H2: bound each individual chunk wait. `tokio::time::timeout`
             // (not `timeout_at`) so the budget restarts on every chunk — the
@@ -1098,10 +1079,7 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => {
-                        done_marker_seen = true;
-                        break 'outer;
-                    }
+                    SseEvent::Done => break 'outer,
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
@@ -1112,38 +1090,13 @@ where
             }
         }
         match decoder.finish().map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
-            Some(SseEvent::Done) => {
-                done_marker_seen = true;
-            }
             Some(SseEvent::Data(payload)) => {
                 let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                 for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                     yield chunk;
                 }
             }
-            None => {}
-        }
-        // Issue #302 §5 `response.stream_done_marker` — violations
-        // are logged (operator diagnostic) but never error the
-        // request: customer chunks have already been delivered.
-        if let Some(policy) = done_marker_policy {
-            match apply_stream_done_marker_policy(policy, done_marker_seen) {
-                StreamDoneOutcome::Ok => {}
-                StreamDoneOutcome::MissingDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream stream ended without [DONE] marker (policy=Required)"
-                    );
-                }
-                StreamDoneOutcome::UnexpectedDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream emitted [DONE] marker (policy=None)"
-                    );
-                }
-            }
+            Some(SseEvent::Done) | None => {}
         }
     }
 }
@@ -2676,14 +2629,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let mut stream = Box::pin(build_chunk_stream(
-            byte_stream,
-            None,
-            None,
-            "azure-openai",
-            "req-per-chunk".to_string(),
-            Some(budget),
-        ));
+        let mut stream = Box::pin(build_chunk_stream(byte_stream, None, Some(budget)));
 
         let mut content = String::new();
         while let Some(item) = stream.next().await {

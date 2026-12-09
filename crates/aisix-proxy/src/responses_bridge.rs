@@ -242,14 +242,16 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
                     text: String::new(),
                     blocks: None,
                 });
-            messages.push(ChatMessage {
+            let mut message = ChatMessage {
                 role: Role::Tool,
                 content: Some(output.text),
                 content_blocks: output.blocks,
                 name: None,
                 tool_call_id: Some(call_id.to_string()),
                 extra: Map::new(),
-            });
+            };
+            message.drop_derived_content();
+            messages.push(message);
         }
         // The model's own earlier chain-of-thought. It becomes an assistant
         // message carrying nothing but `reasoning_content`, which
@@ -600,14 +602,10 @@ fn input_audio_block(part: &Value) -> Option<Value> {
 
 /// A `function_call_output.output` rendered as chat `tool` content.
 ///
-/// The chat `tool` role is text-only, so the output is always a plain
-/// string: OpenAI rejects a `tool` message carrying an `image_url` part
-/// outright ("Image URLs are only allowed for messages with role 'user'"),
-/// and the bridges that do not speak content blocks (Anthropic, Gemini,
-/// Bedrock) read the concatenated text anyway — so forwarding the image
-/// would turn a tool result that used to answer into a 400 without any
-/// upstream gaining the image. Non-text parts are dropped and their text
-/// siblings still reach the model.
+/// Text stays a plain string. An image, file or audio part the tool
+/// returned rides `blocks` in its chat part form, beside the text parts,
+/// and each provider bridge places it where its protocol carries a tool
+/// result's media.
 fn function_call_output_to_chat(output: &Value) -> ChatContent {
     // A tool that returned JSON reaches the upstream as that JSON
     // serialised — a chat `tool` message carries a string, and rendering
@@ -615,10 +613,10 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
     // it is the Responses content-part shape when its elements are parts,
     // and a plain JSON array (a list of records, say) otherwise, which
     // would parse as parts and come out empty. An array that is both
-    // keeps its parts as text and serialises the rest in place, so no
-    // element the tool returned is silently dropped. `null` and an
-    // absent output stay the empty string.
-    match output {
+    // keeps its parts and serialises the rest in place, so no element the
+    // tool returned is silently dropped. `null` and an absent output stay
+    // the empty string.
+    let items = match output {
         Value::Object(_) | Value::Number(_) | Value::Bool(_) => {
             return ChatContent {
                 text: serde_json::to_string(output).unwrap_or_default(),
@@ -633,32 +631,55 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
                 blocks: None,
             }
         }
-        // A mixed array is rendered element by element: every element
-        // the model would otherwise never see arrives as its own JSON,
-        // in the position the tool put it in.
-        Value::Array(items) => {
-            let mut text = String::new();
-            for item in items {
-                if is_content_part(item) {
-                    if let Some(s) = item.as_str() {
-                        text.push_str(s);
-                    } else if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        text.push_str(t);
-                    }
-                    // A typed non-text part (an image, a file, audio) has
-                    // no text and no `tool`-role counterpart; it is the
-                    // one thing this role cannot carry.
-                } else {
-                    text.push_str(&serde_json::to_string(item).unwrap_or_default());
+        Value::Array(items) => items,
+        _ => return responses_content_to_chat(output, false),
+    };
+    // A mixed array is rendered element by element: every element the
+    // model would otherwise never see arrives as its own JSON, in the
+    // position the tool put it in.
+    let mut text = String::new();
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut has_media = false;
+    fn push_text(text: &mut String, blocks: &mut Vec<Value>, t: &str) {
+        text.push_str(t);
+        blocks.push(json!({"type": "text", "text": t}));
+    }
+    for item in items {
+        if !is_content_part(item) {
+            let json = serde_json::to_string(item).unwrap_or_default();
+            push_text(&mut text, &mut blocks, &json);
+            continue;
+        }
+        if let Some(s) = item.as_str() {
+            push_text(&mut text, &mut blocks, s);
+            continue;
+        }
+        let media = match item.get("type").and_then(Value::as_str) {
+            Some("input_image") => Some(input_image_block(item)),
+            Some("input_file") => Some(input_file_block(item)),
+            Some("input_audio") => Some(input_audio_block(item)),
+            _ => None,
+        };
+        match media {
+            Some(block) => {
+                // A part with no chat form (an `input_image` carrying only
+                // a `file_id`) is left out, as it is from a user turn.
+                if let Some(block) = block {
+                    blocks.push(block);
+                    has_media = true;
                 }
             }
-            return ChatContent { text, blocks: None };
+            None => {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    push_text(&mut text, &mut blocks, t);
+                }
+            }
         }
-        _ => {}
     }
-    let mut content = responses_content_to_chat(output, false);
-    content.blocks = None;
-    content
+    ChatContent {
+        text,
+        blocks: has_media.then_some(blocks),
+    }
 }
 
 /// Whether one array element is a Responses content part rather than a
@@ -3559,27 +3580,53 @@ mod tests {
         assert!(chat.messages[0].content_blocks.is_none());
     }
 
-    /// A tool result carrying an image forwards it as an `image_url` part;
-    /// a text-only tool result stays a plain string.
+    /// A tool result's image, file and audio parts ride the tool message
+    /// in their chat part form beside its text, for each provider bridge
+    /// to place; a `file_id`-only image has no chat form and is left out,
+    /// as it is from a user turn.
     #[test]
-    fn tool_output_array_keeps_its_text_and_drops_the_image() {
-        // OpenAI answers 400 "Image URLs are only allowed for messages
-        // with role 'user'" to a `tool` message carrying an image part,
-        // and no bridge reads blocks off a tool message, so the image is
-        // dropped and its text siblings still reach the model.
+    fn tool_output_array_keeps_its_media_beside_its_text() {
         let chat = responses_request_to_chat(
             "m",
             &json!({
                 "model": "m",
-                "input": [{"type": "function_call_output", "call_id": "call_1", "output": [
-                    {"type": "input_text", "text": "screenshot:"},
-                    {"type": "input_image", "image_url": "https://example.com/s.png"},
-                ]}],
+                "input": [
+                    {"type": "function_call_output", "call_id": "call_1", "output": [
+                        {"type": "input_text", "text": "screenshot:"},
+                        {"type": "input_image", "image_url": "https://example.com/s.png"},
+                        {"type": "input_image", "file_id": "file-1"},
+                        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"},
+                        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                    ]},
+                    {"type": "custom_tool_call_output", "call_id": "call_2", "output": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,iVBOR"},
+                    ]},
+                ],
             }),
         );
         assert!(matches!(chat.messages[0].role, Role::Tool));
         assert_eq!(chat.messages[0].content_str(), "screenshot:");
-        assert!(chat.messages[0].content_blocks.is_none());
+        assert_eq!(
+            chat.messages[0].content_blocks.as_deref(),
+            Some(
+                [
+                    json!({"type": "text", "text": "screenshot:"}),
+                    json!({"type": "image_url", "image_url": {"url": "https://example.com/s.png"}}),
+                    json!({"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}}),
+                    json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(chat.messages[1].content_str(), "");
+        assert_eq!(
+            chat.messages[1].content_blocks.as_deref(),
+            Some(
+                [json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}})]
+                    .as_slice()
+            )
+        );
     }
 
     #[test]

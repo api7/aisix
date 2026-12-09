@@ -5746,9 +5746,7 @@ mod tests {
             "display_name": "deepseek-prod",
             "api_key": "sk-x",
             "response": {
-                "stream_done_marker":     "required",
                 "content_list_to_string": false,
-                "error_envelope":         "openai",
                 "reasoning_field":        "delta.reasoning_content"
             }
         });
@@ -5784,16 +5782,6 @@ mod tests {
             "display_name": "x",
             "api_key": "k",
             "response": { "reasoning_fields": "delta.foo" }
-        });
-        assert!(validate_provider_key(&v).is_err());
-    }
-
-    #[test]
-    fn provider_key_response_rejects_unknown_stream_done_marker() {
-        let v = json!({
-            "display_name": "x",
-            "api_key": "k",
-            "response": { "stream_done_marker": "maybe" }
         });
         assert!(validate_provider_key(&v).is_err());
     }

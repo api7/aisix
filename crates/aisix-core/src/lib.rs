@@ -68,8 +68,8 @@ pub use models::{
     ObservabilityExporter, ParamConstraints, PassthroughAuthMode, PassthroughCredentialMode,
     PassthroughRoute, PolicyScope, PolicyWindow, ProviderApis, ProviderKey, RateLimit,
     RateLimitPolicy, RateLimitWindowType, RequestOverrides, ResponseOverrides, Routing,
-    RoutingStrategy, RoutingTarget, SchemaError, StreamDoneMarker, Tags, Team, TelemetryKind,
-    TelemetryTags, User, WhenAllUnavailablePolicy, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
+    RoutingStrategy, RoutingTarget, SchemaError, Tags, Team, TelemetryKind, TelemetryTags, User,
+    WhenAllUnavailablePolicy, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use resource::{Resource, ResourceEntry};
 pub use sched::{demote_current_thread, run_demoted};
