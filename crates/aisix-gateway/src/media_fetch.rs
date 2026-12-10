@@ -72,7 +72,8 @@ pub fn init(cfg: &aisix_core::config::MediaFetchConfig, request_body_limit_bytes
 }
 
 /// What one request may still hold: its inbound body plus every byte
-/// downloaded for it, against `proxy.request_body_limit_bytes`.
+/// downloaded for it, once for each part that names the download, against
+/// `proxy.request_body_limit_bytes`.
 struct RequestBudget {
     inbound: usize,
     used: AtomicUsize,
@@ -430,6 +431,9 @@ async fn fetch_one(
             result => break result?,
         }
     };
+    // Every further part naming the URL gets its own copy, so each is
+    // charged like the download itself.
+    held.claim(bytes.len().saturating_mul(w.uses.saturating_sub(1)))?;
     let mime_type = w
         .explicit_mime_type
         .clone()
@@ -853,6 +857,33 @@ mod tests {
         let roomy = RequestBudget::new(5, 15);
         assert!(download(&url, &settings, &roomy).await.is_ok());
         assert_eq!(roomy.used.load(Ordering::Relaxed), 15);
+    }
+
+    #[tokio::test]
+    async fn every_part_naming_a_download_is_charged_for_its_copy() {
+        let port = serve(
+            b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nconnection: close\r\n\r\n0123456789",
+        )
+        .await;
+        let settings = with_allowed(&["127.0.0.1"]);
+        let w = |uses| Wanted {
+            uri: format!("http://127.0.0.1:{port}/a.png"),
+            explicit_mime_type: None,
+            location: String::new(),
+            uses,
+        };
+        // 5 inbound + 3 × 10 > 30, though one download alone fits.
+        let held = RequestBudget::new(5, 30);
+        let got = fetch_one(&w(3), &settings, Encoding::Bytes, &held).await;
+        assert_eq!(
+            got.map(|_| ()).map_err(|f| f.failure),
+            Err(Failure::OverRequestLimit { downloaded: 30 })
+        );
+        let roomy = RequestBudget::new(5, 35);
+        assert!(fetch_one(&w(3), &settings, Encoding::Bytes, &roomy)
+            .await
+            .is_ok());
+        assert_eq!(roomy.used.load(Ordering::Relaxed), 35);
     }
 
     /// A one-shot HTTP server on loopback answering every request with
