@@ -24,7 +24,7 @@ use futures::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use std::time::{Duration, Instant};
 
-use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding};
+use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding};
 
 use crate::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request, has_positional_system,
@@ -402,7 +402,7 @@ impl Bridge for AnthropicBridge {
         let upstream = upstream_model(ctx)?;
 
         let url = messages_url(ctx)?;
-        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
         .await?;
@@ -476,7 +476,7 @@ impl Bridge for AnthropicBridge {
         let upstream = upstream_model(ctx)?;
 
         let url = messages_url(ctx)?;
-        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
         .await?;

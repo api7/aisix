@@ -72,7 +72,8 @@ pub fn init(cfg: &aisix_core::config::MediaFetchConfig, request_body_limit_bytes
 }
 
 /// What one request may still hold: its inbound body plus every byte
-/// downloaded for it, against `proxy.request_body_limit_bytes`.
+/// downloaded for it, once for each part that names the download, against
+/// `proxy.request_body_limit_bytes`.
 struct RequestBudget {
     inbound: usize,
     used: AtomicUsize,
@@ -224,9 +225,11 @@ pub struct MediaUrl {
     pub location: String,
 }
 
-/// Download every `http(s)` media URL in the request's user turns that
-/// `needs_fetch` says the upstream cannot read, as `encoding`. The
-/// translation then takes each from the result instead of the URL.
+/// Download every `http(s)` media URL in the turns whose `role` the
+/// translation inlines media from (`inlines`) that `needs_fetch` says the
+/// upstream cannot read, as `encoding`. The translation then takes each
+/// from the result instead of the URL, for every media part in those
+/// turns that names it.
 ///
 /// Off (`upstream.media_fetch.enabled: false`), nothing is downloaded and
 /// the translation refuses those parts. A failed download is a 400 naming
@@ -237,28 +240,8 @@ pub async fn fetch_media_urls(
     req: &ChatFormat,
     ctx: &BridgeContext,
     encoding: Encoding,
+    inlines: impl Fn(Role) -> bool,
     needs_fetch: impl Fn(&Media<'_>) -> bool,
-) -> Result<FetchedMedia, BridgeError> {
-    fetch_media_urls_in(req, ctx, encoding, needs_fetch, false).await
-}
-
-/// [`fetch_media_urls`] for an upstream that also takes media inside a
-/// tool result (`role:"tool"` content parts).
-pub async fn fetch_media_urls_including_tool_results(
-    req: &ChatFormat,
-    ctx: &BridgeContext,
-    encoding: Encoding,
-    needs_fetch: impl Fn(&Media<'_>) -> bool,
-) -> Result<FetchedMedia, BridgeError> {
-    fetch_media_urls_in(req, ctx, encoding, needs_fetch, true).await
-}
-
-async fn fetch_media_urls_in(
-    req: &ChatFormat,
-    ctx: &BridgeContext,
-    encoding: Encoding,
-    needs_fetch: impl Fn(&Media<'_>) -> bool,
-    tool_results: bool,
 ) -> Result<FetchedMedia, BridgeError> {
     if !settings().enabled {
         return Ok(FetchedMedia::default());
@@ -267,12 +250,8 @@ async fn fetch_media_urls_in(
     // Every part naming a URL takes the download from the result, whether
     // or not that part alone would have needed it, so all are counted.
     let mut occurrences: HashMap<&str, usize> = HashMap::new();
-    // System turns are included: the Anthropic translation carries a
-    // system turn that follows the conversation as a user turn.
     for (message, m) in req.messages.iter().enumerate() {
-        let scanned = matches!(m.role, Role::User | Role::System | Role::Developer)
-            || (tool_results && matches!(m.role, Role::Tool | Role::Function));
-        if !scanned {
+        if !inlines(m.role) {
             continue;
         }
         for (part, block) in m.content_blocks.iter().flatten().enumerate() {
@@ -302,6 +281,13 @@ async fn fetch_media_urls_in(
     }
     let uses = |uri: &str| occurrences.get(uri).copied().unwrap_or(1);
     fetch_wanted(dedupe(urls, uses), ctx, encoding).await
+}
+
+/// The [`fetch_media_urls`] scope of a translation that carries media in
+/// user turns and tool results, and only text from system and developer
+/// turns.
+pub fn user_and_tool_turns(role: Role) -> bool {
+    matches!(role, Role::User | Role::Tool | Role::Function)
 }
 
 /// Download `urls` as `encoding` — the [`fetch_media_urls`] rules for a
@@ -422,7 +408,7 @@ async fn fetch_one(
     let url = Url::parse(&w.uri).map_err(|_| Failure::BadUrl)?;
     let mut attempt = 1;
     let (bytes, content_type, final_url) = loop {
-        match download(&url, settings, held).await {
+        match download(&url, settings, held, w.uses).await {
             Err(f) if f.failure.retryable() && attempt < MAX_ATTEMPTS => {
                 tokio::time::sleep(RETRY_BACKOFF * attempt).await;
                 attempt += 1;
@@ -449,11 +435,13 @@ async fn fetch_one(
 
 /// One attempt: the URL and its redirects, each hop checked on its own.
 /// Returns the body, the response's non-generic media type, and the URL
-/// that answered.
+/// that answered. The request is charged `copies` times its bytes, one for
+/// each part that takes the download.
 async fn download(
     url: &Url,
     settings: &MediaFetchSettings,
     held: &RequestBudget,
+    copies: usize,
 ) -> Result<(Vec<u8>, Option<String>, Url), Failed> {
     let mut current = url.clone();
     for hop in 0..=MAX_REDIRECTS {
@@ -479,7 +467,7 @@ async fn download(
             .filter(|m| {
                 !m.is_empty() && m != "application/octet-stream" && !m.starts_with("binary/")
             });
-        let body = read_capped(resp, settings.max_bytes, held)
+        let body = read_capped(resp, settings.max_bytes, held, copies)
             .await
             .map_err(at)?;
         return Ok((body, content_type, current));
@@ -529,19 +517,21 @@ async fn fetch_hop(
 }
 
 /// Read the body into one buffer, refusing it once it passes `max` or
-/// takes the request past its total. A body that is not kept gives its
+/// its `copies` take the request past its total — before reading, when
+/// the response declares its length. A body that is not kept gives its
 /// bytes back to the request's total.
 async fn read_capped(
     mut resp: reqwest::Response,
     max: u64,
     held: &RequestBudget,
+    copies: usize,
 ) -> Result<Vec<u8>, Failure> {
     let declared = resp.content_length();
     if declared.is_some_and(|len| len > max) {
         return Err(Failure::TooLarge);
     }
     if let Some(len) = declared {
-        held.check(len)?;
+        held.check(len.saturating_mul(copies as u64))?;
     }
     let mut body = Vec::with_capacity(declared.unwrap_or(0) as usize);
     let mut claimed = 0;
@@ -550,8 +540,9 @@ async fn read_capped(
             if body.len() as u64 + chunk.len() as u64 > max {
                 return Err(Failure::TooLarge);
             }
-            claimed += chunk.len();
-            held.claim(chunk.len())?;
+            let charge = chunk.len().saturating_mul(copies);
+            claimed += charge;
+            held.claim(charge)?;
             body.extend_from_slice(&chunk);
         }
         Ok(())
@@ -608,9 +599,10 @@ enum Failure {
     Timeout,
     Status(u16),
     TooLarge,
-    /// The request's inbound body plus its downloads passed
-    /// `proxy.request_body_limit_bytes`; `downloaded` is what the downloads
-    /// had reached when they did.
+    /// The request's inbound body plus its downloads, one copy for each
+    /// part that takes one, passed `proxy.request_body_limit_bytes`;
+    /// `downloaded` is what those copies had reached, or would reach by
+    /// the declared length, when they did.
     OverRequestLimit {
         downloaded: u64,
     },
@@ -828,7 +820,7 @@ mod tests {
         url: &Url,
         settings: &MediaFetchSettings,
     ) -> Result<(Vec<u8>, Option<String>, Url), Failure> {
-        download(url, settings, &RequestBudget::unlimited())
+        download(url, settings, &RequestBudget::unlimited(), 1)
             .await
             .map_err(|f| f.failure)
     }
@@ -840,7 +832,7 @@ mod tests {
         let settings = with_allowed(&["127.0.0.1"]);
         // 5 inbound + 10 downloaded > 12.
         let held = RequestBudget::new(5, 12);
-        let got = download(&url, &settings, &held).await;
+        let got = download(&url, &settings, &held, 1).await;
         assert_eq!(
             got.map(|_| ()).map_err(|f| f.failure),
             Err(Failure::OverRequestLimit { downloaded: 10 })
@@ -851,8 +843,55 @@ mod tests {
             "the dropped body is given back"
         );
         let roomy = RequestBudget::new(5, 15);
-        assert!(download(&url, &settings, &roomy).await.is_ok());
+        assert!(download(&url, &settings, &roomy, 1).await.is_ok());
         assert_eq!(roomy.used.load(Ordering::Relaxed), 15);
+    }
+
+    #[tokio::test]
+    async fn every_part_naming_a_download_is_charged_for_its_copy() {
+        let port = serve(
+            b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nconnection: close\r\n\r\n0123456789",
+        )
+        .await;
+        let settings = with_allowed(&["127.0.0.1"]);
+        let w = |uses| Wanted {
+            uri: format!("http://127.0.0.1:{port}/a.png"),
+            explicit_mime_type: None,
+            location: String::new(),
+            uses,
+        };
+        // 5 inbound + 3 × 10 > 30, though one download alone fits.
+        let held = RequestBudget::new(5, 30);
+        let got = fetch_one(&w(3), &settings, Encoding::Bytes, &held).await;
+        assert_eq!(
+            got.map(|_| ()).map_err(|f| f.failure),
+            Err(Failure::OverRequestLimit { downloaded: 30 })
+        );
+        let roomy = RequestBudget::new(5, 35);
+        assert!(fetch_one(&w(3), &settings, Encoding::Bytes, &roomy)
+            .await
+            .is_ok());
+        assert_eq!(roomy.used.load(Ordering::Relaxed), 35);
+    }
+
+    /// A declared length that cannot fit once per part is refused before
+    /// the body is read: this body is cut short, so reading it would fail
+    /// differently.
+    #[tokio::test]
+    async fn a_declared_length_is_charged_for_every_copy_before_reading() {
+        let port =
+            serve(b"HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n0123456789")
+                .await;
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a")).unwrap();
+        let settings = with_allowed(&["127.0.0.1"]);
+        // 5 inbound + 15 fits; 5 + 3 × 15 does not.
+        let held = RequestBudget::new(5, 30);
+        let got = download(&url, &settings, &held, 3).await;
+        assert_eq!(
+            got.map(|_| ()).map_err(|f| f.failure),
+            Err(Failure::OverRequestLimit { downloaded: 45 })
+        );
+        assert_eq!(held.used.load(Ordering::Relaxed), 5);
     }
 
     /// A one-shot HTTP server on loopback answering every request with
@@ -1019,7 +1058,7 @@ mod tests {
         let hop = format!("\"http://localhost:{target}/b.png\"");
 
         let settings = with_allowed(&["127.0.0.1"]);
-        let got = download(&url, &settings, &RequestBudget::unlimited())
+        let got = download(&url, &settings, &RequestBudget::unlimited(), 1)
             .await
             .unwrap_err();
         assert!(matches!(got.failure, Failure::Blocked(_)), "{got:?}");
@@ -1036,7 +1075,7 @@ mod tests {
         assert!(!message.contains("secret"), "{message}");
 
         let settings = with_allowed(&["127.0.0.1", "localhost"]);
-        let got = download(&url, &settings, &RequestBudget::unlimited())
+        let got = download(&url, &settings, &RequestBudget::unlimited(), 1)
             .await
             .unwrap_err();
         assert_eq!(got.failure, Failure::Status(404));
@@ -1154,7 +1193,7 @@ mod tests {
             ]}],
         }))
         .unwrap();
-        let fetched = fetch_media_urls(&req, &ctx(), Encoding::Bytes, |m| {
+        let fetched = fetch_media_urls(&req, &ctx(), Encoding::Bytes, user_and_tool_turns, |m| {
             matches!(
                 m.source,
                 MediaSource::Uri {

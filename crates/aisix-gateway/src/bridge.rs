@@ -492,13 +492,15 @@ pub enum BridgeError {
     #[error("{diagnostic}")]
     InvalidRequestWithDiagnostic { message: String, diagnostic: String },
     /// The request outgrew `proxy.request_body_limit_bytes` once the media
-    /// the gateway downloaded for it is counted with its inbound body.
-    /// The same 413 an over-limit inbound body gets; never retried, and
-    /// raised before the upstream is contacted. The message counts both
-    /// parts, since the inbound body alone is under the limit.
+    /// the gateway downloads for it — one copy for each part that takes a
+    /// download — is counted with its inbound body. The same 413 an
+    /// over-limit inbound body gets; never retried, and raised before the
+    /// upstream is contacted. The message counts both, since the inbound
+    /// body alone is under the limit.
     #[error(
-        "the request body ({inbound_bytes} bytes) plus downloaded media ({downloaded_bytes} \
-         bytes) exceeds the {limit_bytes}-byte request_body_limit_bytes limit"
+        "the request body ({inbound_bytes} bytes) plus media from URLs ({downloaded_bytes} \
+         bytes, one copy for each part that references a URL) exceeds the \
+         {limit_bytes}-byte request_body_limit_bytes limit"
     )]
     RequestTooLarge {
         limit_bytes: usize,

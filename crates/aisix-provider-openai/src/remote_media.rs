@@ -14,9 +14,7 @@ use std::borrow::Cow;
 use aisix_gateway::content_part::{
     display_uri, parse_part, ContentPart, Media, MediaKind, MediaSource,
 };
-use aisix_gateway::media_fetch::{
-    fetch_media_urls, fetch_media_urls_including_tool_results, Encoding,
-};
+use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
 use aisix_gateway::{BridgeContext, BridgeError, ChatFormat, Role};
 use serde_json::{json, Value};
 
@@ -39,11 +37,12 @@ pub async fn inline_remote_media<'a, 'c>(
         MediaKind::Image => images,
         MediaKind::Audio => false,
     };
-    let fetched = if translated {
-        fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, wanted).await?
-    } else {
-        fetch_media_urls(&req, ctx, Encoding::Base64, wanted).await?
+    // Chat carries media in system and developer turns too.
+    let inlines = |role: Role| {
+        matches!(role, Role::User | Role::System | Role::Developer)
+            || (translated && matches!(role, Role::Tool | Role::Function))
     };
+    let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, inlines, wanted).await?;
     // A streaming context with no end-to-end budget carries only the
     // chunk-gap budget, which the downloads do not spend.
     let ctx = if req.stream == Some(true) && ctx.non_streaming_deadline.is_none() {
@@ -55,10 +54,7 @@ pub async fn inline_remote_media<'a, 'c>(
         .messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| {
-            matches!(m.role, Role::User | Role::System | Role::Developer)
-                || (translated && matches!(m.role, Role::Tool | Role::Function))
-        })
+        .filter(|(_, m)| inlines(m.role))
         .flat_map(|(mi, m)| {
             m.content_blocks
                 .iter()
