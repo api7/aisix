@@ -259,8 +259,8 @@ fn gemini_tool_result_media(
 }
 
 /// An assistant turn's generated `images`, the part shape the same turn's
-/// response carried them in. Media downloads cover user turns only and are
-/// counted per use, so these never draw on them.
+/// response carried them in. Media downloads cover user turns and tool
+/// results only and are counted per use, so these never draw on them.
 fn gemini_replayed_image_parts(
     m: &ChatMessage,
     index: usize,
