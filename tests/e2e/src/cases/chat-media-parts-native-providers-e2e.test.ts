@@ -841,9 +841,15 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
       model_name: "gpt-4.1",
       provider_key_id: chatPk.id,
     });
+    await seed.createModel({
+      display_name: "media-total-bedrock-claude",
+      provider: "bedrock",
+      model_name: "anthropic.claude-3-5-haiku-20241022-v1:0",
+      provider_key_id: pk.id,
+    });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["media-total-nova", "media-total-chat"],
+      allowed_models: ["media-total-nova", "media-total-chat", "media-total-bedrock-claude"],
     });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -877,7 +883,7 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
     const inbound = Buffer.byteLength(JSON.stringify(body));
     expect(inbound).toBeLessThan(LIMIT);
     const m = message.match(
-      /request body \((\d+) bytes\) plus downloaded media \((\d+) bytes\) exceeds the (\d+)-byte/,
+      /request body \((\d+) bytes\) plus media from URLs \((\d+) bytes, one copy for each part that references a URL\) exceeds the (\d+)-byte/,
     );
     expect(m, message).not.toBeNull();
     expect(Number(m![1])).toBe(inbound);
@@ -931,7 +937,7 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
   /** The downloaded-media count in a 413: every part that names a URL
    * carries its own copy, so a repeated URL counts once per naming. */
   function downloadedBytes(message: string): number {
-    const m = message.match(/plus downloaded media \((\d+) bytes\)/);
+    const m = message.match(/plus media from URLs \((\d+) bytes/);
     expect(m, message).not.toBeNull();
     return Number(m![1]);
   }
@@ -977,6 +983,57 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
     expectCountsTheDownload(error.message, body);
     expect(downloadedBytes(error.message)).toBe(2 * PAD_BYTES);
     expect(upstream.received.length).toBe(before);
+  });
+
+  test("a URL named twice counts twice: Claude on Bedrock through its own Messages route", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const img = { type: "image", source: { type: "url", url: url("/pad-a.png") } };
+    const once = await send("/v1/messages", {
+      model: "media-total-bedrock-claude",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, img] }],
+    });
+    expect(once.status, once.text).toBe(200);
+    expect(upstream.received.at(-1)!.path).toMatch(/\/invoke$/);
+
+    const before = upstream.received.length;
+    const body = {
+      model: "media-total-bedrock-claude",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, img, img] }],
+    };
+    const twice = await send("/v1/messages", body);
+    expect(twice.status, twice.text).toBe(413);
+    const error = JSON.parse(twice.text).error;
+    expect(error.type).toBe("request_too_large");
+    expectCountsTheDownload(error.message, body);
+    expect(downloadedBytes(error.message)).toBe(2 * PAD_BYTES);
+    expect(upstream.received.length).toBe(before);
+  });
+
+  // Converse takes only text from a system turn, so its media there is
+  // neither sent nor downloaded, and is not counted.
+  test("a URL in a system turn an upstream takes only text from is not counted", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const repeated = await send("/v1/chat/completions", {
+      model: "media-total-nova",
+      messages: [
+        { role: "system", content: [text("be brief"), image(url("/pad-a.png"))] },
+        { role: "user", content: [text("hi"), image(url("/pad-a.png"))] },
+      ],
+    });
+    expect(repeated.status, repeated.text).toBe(200);
+
+    const hits = media.hits.get("/pad-b.png") ?? 0;
+    const systemOnly = await send("/v1/chat/completions", {
+      model: "media-total-nova",
+      messages: [
+        { role: "system", content: [text("be brief"), image(url("/pad-b.png"))] },
+        { role: "user", content: [text("hi"), image(url("/pad-a.png"))] },
+      ],
+    });
+    expect(systemOnly.status, systemOnly.text).toBe(200);
+    expect(media.hits.get("/pad-b.png") ?? 0).toBe(hits);
   });
 });
 

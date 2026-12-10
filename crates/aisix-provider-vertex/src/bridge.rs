@@ -43,7 +43,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::media_fetch::{fetch_media_urls_including_tool_results, Encoding};
+use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding};
 
 use crate::token_mint::{ServiceAccountKey, TokenMinter};
 use crate::wire;
@@ -985,10 +985,11 @@ impl VertexBridge {
             },
         )?;
 
-        let fetched = fetch_media_urls_including_tool_results(
+        let fetched = fetch_media_urls(
             &req,
             ctx,
             Encoding::Base64,
+            user_and_tool_turns,
             gemini_chat::needs_media_fetch,
         )
         .await?;
@@ -1090,7 +1091,7 @@ impl VertexBridge {
         // Vertex `anthropic_version`). Mirrors the Bedrock `/invoke`
         // body shaping, differing only in the version string.
         let urls = MediaUrls::Refused("Claude on Vertex AI");
-        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;
@@ -1214,7 +1215,7 @@ impl VertexBridge {
         // in the body (only `model` is stripped into the URL). Add the
         // Vertex `anthropic_version`.
         let urls = MediaUrls::Refused("Claude on Vertex AI");
-        let fetched = fetch_media_urls_including_tool_results(&req, ctx, Encoding::Base64, |m| {
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, urls)
         })
         .await?;
@@ -1823,10 +1824,11 @@ impl VertexBridge {
             },
         )?;
 
-        let fetched = fetch_media_urls_including_tool_results(
+        let fetched = fetch_media_urls(
             &req,
             ctx,
             Encoding::Base64,
+            user_and_tool_turns,
             gemini_chat::needs_media_fetch,
         )
         .await?;
