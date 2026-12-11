@@ -21,8 +21,8 @@ import {
 // budget 1024): reasoning text deltas on block 0, the last one empty, then
 // a signature-only delta. The text is shortened and the signature replaced
 // with a marker; a redacted-reasoning block is added. A Chat Completions
-// caller receives both as `delta.thinking_blocks`; the Responses API keeps
-// ciphertext out of the reply.
+// caller receives both as `delta.thinking_blocks`; the Responses API carries
+// them only inside the reasoning item's opaque `encrypted_content`.
 //
 // `/v1/messages` is the exception: it reaches Claude on Bedrock through
 // InvokeModelWithResponseStream, in the Anthropic wire, so the signature
@@ -337,7 +337,12 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     const completed = sseData(raw).find((e) => e.type === "response.completed");
     expect(completed, raw).toBeDefined();
     expect(reasoningIn(completed.response.output)).toContain(encoded);
-    expectNoOpaqueReasoning(raw);
+    // Claude's signature and redacted block travel only inside the opaque
+    // envelope the reasoning item carries for the caller to replay; nowhere
+    // else in the stream.
+    const reasoning = completed.response.output.find((i: any) => i.type === "reasoning");
+    expect(reasoning.encrypted_content).toMatch(/^aisix_state_v1:/);
+    expectNoOpaqueReasoning(raw.replace(/"aisix_state_v1:[^"]*"/g, '""'));
   });
 
   // A non-Anthropic publisher answers through Converse both ways, so its
