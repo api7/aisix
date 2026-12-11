@@ -244,12 +244,13 @@ fn provider_error(
         )),
         CallError::Call(err) => match classify(&err) {
             ConnectError::Rejected(detail) => ProviderError::Rejected(detail),
-            // Already retried on a freshly authenticated connection and
-            // refused again, so it does not belong on the routine warn
-            // path — but it does not belong under "your credentials are
-            // wrong" either, since etcd just accepted them. Its own
-            // variant, and its own line.
-            ConnectError::Unauthenticated(detail) => ProviderError::TokenRefused(detail),
+            // Already retried on a fresh connection and refused again, so
+            // it does not belong on the routine warn path — but it does
+            // not belong under "your credentials are wrong" either: etcd
+            // just accepted them, or there are none and what it refuses
+            // is the client certificate. Its own variant, and its own
+            // line.
+            ConnectError::Unauthenticated(detail) => ProviderError::Unauthenticated(detail),
             ConnectError::Unreachable(_) => into_err(format_etcd_error(&err)),
         },
     }
@@ -1289,7 +1290,7 @@ mod tests {
             .await
             .expect_err("a server that only answers 16 cannot serve a read");
         assert!(
-            matches!(err, ProviderError::TokenRefused(_)),
+            matches!(err, ProviderError::Unauthenticated(_)),
             "a re-authenticated call etcd refused again is not a credentials problem, \
              got {err:?}",
         );

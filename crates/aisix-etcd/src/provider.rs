@@ -49,18 +49,25 @@ pub enum ProviderError {
     /// joining the retry loop.
     #[error("etcd rejected the connection: {0}")]
     Rejected(String),
-    /// etcd refused the auth token on a connection that had authenticated
-    /// moments earlier — the call was already retried on a freshly
-    /// authenticated connection and refused again.
+    /// etcd answered `Unauthenticated` on a connection opened moments
+    /// earlier — the call was already retried on a fresh connection, which
+    /// authenticated again if credentials are configured, and refused
+    /// again.
     ///
-    /// Kept apart from [`ProviderError::Rejected`] because it points
-    /// somewhere else entirely. A `Rejected` is a configuration mistake
-    /// an operator can go and fix; this one says the credentials are
-    /// being accepted and the token still is not, which is nobody's
-    /// username and password. Sending an operator to check a password
-    /// that is fine is how a real cause stays unfound.
-    #[error("etcd refused an auth token it had just issued: {0}")]
-    TokenRefused(String),
+    /// Two causes, told apart by the configuration rather than by the
+    /// server's message. With a username and password, etcd issued
+    /// the token it is refusing, so the credentials are fine. With a
+    /// client certificate and no username (how a managed gateway connects
+    /// to the control plane), there is no token: the server is refusing
+    /// the certificate itself — the control plane answers this way for a
+    /// gateway certificate that has been revoked or has expired.
+    ///
+    /// Kept apart from [`ProviderError::Rejected`] because neither cause
+    /// is a username or password an operator can go and fix, and sending
+    /// one to check a password that is fine is how a real cause stays
+    /// unfound.
+    #[error("etcd refused this gateway as unauthenticated on a fresh connection: {0}")]
+    Unauthenticated(String),
     #[error("etcd range request failed: {0}")]
     Range(String),
     #[error("etcd watch stream failed: {0}")]

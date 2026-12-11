@@ -1849,23 +1849,34 @@ impl<P: ConfigProvider> Supervisor<P> {
                             "etcd refused this gateway's credentials — no configuration can be \
                              read until they are fixed; still retrying",
                         );
-                    } else if matches!(err, ProviderError::TokenRefused(_)) {
-                        // Deliberately NOT the line above. etcd accepted
-                        // the credentials — it issued the token being
-                        // refused — so pointing at the username and
-                        // password sends an operator somewhere there is
-                        // nothing to find. The causes are the auth store
-                        // changing faster than the gateway can
-                        // re-authenticate, and, under `--auth-token jwt`,
-                        // a token that is already outside its `ttl` when
-                        // it arrives because the two clocks disagree.
+                    } else if matches!(err, ProviderError::Unauthenticated(_)) {
+                        // Deliberately NOT the line above: neither cause
+                        // is a username or password to go and fix. With
+                        // no username configured there is no token, so
+                        // what the server refuses is the client
+                        // certificate — the control plane ends a managed
+                        // gateway's watch and refuses its reconnects this
+                        // way once its certificate is revoked or expires.
+                        // With a username, etcd issued the token it is
+                        // refusing: the auth store is changing faster than
+                        // the gateway can re-authenticate, or, under
+                        // `--auth-token jwt`, the token is already past its
+                        // `ttl` on arrival because the two clocks disagree.
+                        // One line for both, naming each by the
+                        // configuration it applies to; the server's own
+                        // message is in `error`.
                         tracing::error!(
                             error = %err,
                             backoff_ms = delay.as_millis() as u64,
-                            "etcd would not accept an auth token it had just issued to this \
-                             gateway — the credentials are fine; check whether etcd's auth \
-                             store is being changed continuously, and whether this host's \
-                             clock agrees with etcd's; still retrying",
+                            "etcd refused this gateway as unauthenticated even on a fresh \
+                             connection, so no configuration can be read. If the gateway \
+                             connects with a client certificate and no etcd username (as a \
+                             managed gateway does), the certificate has been revoked or has \
+                             expired: issue a new gateway certificate and restart the gateway \
+                             with it. If it authenticates with an etcd username and password, \
+                             etcd accepted them moments ago: check whether etcd's auth store \
+                             is being changed continuously, and whether this host's clock \
+                             agrees with etcd's. Still retrying",
                         );
                     } else {
                         tracing::warn!(

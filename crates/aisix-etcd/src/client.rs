@@ -116,6 +116,13 @@ pub enum ConnectError {
     /// regenerated at startup, a member brought up on an empty data
     /// directory.
     ///
+    /// A connection with no username carries no token, and there this is
+    /// a refusal of the client certificate instead: the control plane
+    /// answers a managed gateway's revoked or expired certificate with
+    /// `Unauthenticated`. Reconnecting cannot cure that one; it is
+    /// reported as [`crate::ProviderError::Unauthenticated`] after the
+    /// one retry, like a token that stays refused.
+    ///
     /// Kept apart from [`Self::Rejected`] because the two need opposite
     /// handling. A refused credential never becomes a good one, so
     /// waiting on it is what turns a typo into a permanently empty
@@ -606,8 +613,8 @@ impl LazyEtcdClient {
                 ConnectError::Unauthenticated(detail) if !reauthenticated => {
                     tracing::info!(
                         error = %detail,
-                        "etcd no longer accepts this connection's auth token — \
-                         authenticating again and retrying",
+                        "etcd refused this connection as unauthenticated — reconnecting \
+                         (authenticating again if a username is configured) and retrying once",
                     );
                     self.invalidate(generation);
                     reauthenticated = true;
