@@ -3759,12 +3759,39 @@ mod tests {
             MAX_LIST_PAGES
         );
 
+        // The caller's own batch lies just past where the scan stopped.
+        let mine = signer().sign_owner(
+            "jobs-a",
+            &Owner {
+                key_id: "k-1".into(),
+                team_id: None,
+                jwt: None,
+            },
+        );
+        Mock::given(wm_method("GET"))
+            .and(path("/v1/batches"))
+            .and(query_param("after", "batch_f99"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list", "has_more": false,
+                "data": [{"id": "batch_mine", "object": "batch", "metadata": {"aisix_owner": mine}}],
+            })))
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
         let resp = app
             .clone()
             .oneshot(get(format!("/v1/batches?model=jobs-a&after={cursor}")))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1, "{v}");
+        assert_eq!(
+            opened(data[0]["id"].as_str().unwrap()),
+            Some(("batch_mine".to_string(), "jobs-a".to_string()))
+        );
         let received = upstream.received_requests().await.unwrap();
         assert_eq!(
             received[MAX_LIST_PAGES].url.query(),
@@ -3817,6 +3844,50 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Two provider-key rows on one account (same endpoint and credential)
+    /// may carry a job's two files.
+    #[tokio::test]
+    async fn a_validation_file_from_another_row_of_the_same_account_is_accepted() {
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("POST"))
+            .and(path("/v1/fine_tuning/jobs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "ft1"})),
+            )
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        let mut twin = openai_pk(PK_B, &upstream.uri());
+        twin.value.api_key = openai_pk(PK_A, &upstream.uri()).value.api_key;
+        snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
+        snap.provider_keys.insert(twin);
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.models.insert(model("m-b", "jobs-b", PK_B));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let app = build_app(snap);
+        let body = serde_json::json!({
+            "model": "gpt-4o-mini-2024-07-18",
+            "training_file": signed("file-train", "jobs-a"),
+            "validation_file": signed("file-val", "jobs-b"),
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/fine_tuning/jobs")
+                    .header("authorization", "Bearer sk-caller")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent: Value =
+            serde_json::from_slice(&upstream.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(sent["validation_file"], "file-val");
     }
 
     /// The owner token takes a metadata slot: a create already using every
