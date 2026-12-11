@@ -642,10 +642,6 @@ async fn dispatch(
                     &auth,
                 )
             })?;
-    crate::usage_attr::note_failure_request(snapshot, || {
-        String::from_utf8_lossy(&body_bytes).into_owned()
-    });
-
     // Guardrail chain for this route (+ the caller's key/team/env scopes).
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: route_id,
@@ -682,6 +678,9 @@ async fn dispatch(
         .map_or(body_bytes, Bytes::from),
         _ => body_bytes,
     };
+    crate::usage_attr::note_failure_request(snapshot, || {
+        String::from_utf8_lossy(&body_bytes).into_owned()
+    });
     let raw_shape = detect_raw_usage_shape(protocol, &body_bytes);
     let metering = metering_protocol(protocol, raw_shape, &path);
 

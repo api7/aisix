@@ -702,9 +702,7 @@ async fn dispatch(
         );
     }
 
-    crate::usage_attr::note_failure_request(snapshot, || {
-        serde_json::to_string(&*body).unwrap_or_default()
-    });
+    crate::usage_attr::note_failure_request(snapshot, || captured_request(body));
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);

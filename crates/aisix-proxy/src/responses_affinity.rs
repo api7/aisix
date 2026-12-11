@@ -456,14 +456,16 @@ pub(crate) fn passthrough_body(
     if !contains(ENC_PREFIX.as_bytes()) && !contains(tagged_response_id.as_bytes()) {
         return None;
     }
-    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let sent: Value = serde_json::from_slice(body).ok()?;
+    let mut value = sent.clone();
     let affinity = ContextAffinity::unwrap_request(&mut value);
     // A route is no model, so only its provider key can read tagged context.
     let value = affinity
         .body_for_target(snapshot, &value, "", provider_key_id)
         .unwrap_or(value);
     let value = strip_state_envelopes(&value).unwrap_or(value);
-    serde_json::to_vec(&value).ok()
+    // A prefix in plain text is no marker: such a body keeps its bytes.
+    (value != sent).then(|| serde_json::to_vec(&value).ok())?
 }
 
 /// An item without its ciphertext and the item id the ciphertext belongs to;

@@ -769,6 +769,13 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
     await respond({ model: OR_A, input: [input[0]] });
     const user = lastBody((p) => p.startsWith(`/${OR_A}/`)).messages.find((m: any) => m.role === "user");
     expect(JSON.stringify(user.content)).toContain(`${ENVELOPE_PREFIX}what does this mean?`);
+
+    // A passthrough route relays such a body byte for byte (its keys here
+    // are deliberately out of order).
+    const routed = { model: "gpt-5", input, instructions: "be brief" };
+    await respond(routed, app!, `/${NATIVE_A}-route/responses`);
+    const raw = captured.filter((c) => c.path.startsWith(`/${NATIVE_A}-route/`)).at(-1)!.raw;
+    expect(raw).toBe(JSON.stringify(routed));
   });
 
   test("a configured passthrough route speaking Responses never forwards a gateway marker", async (ctx) => {
