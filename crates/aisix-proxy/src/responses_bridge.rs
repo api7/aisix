@@ -1464,9 +1464,10 @@ fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Val
     item
 }
 
-/// The fields of a chat message this ingress renders itself; whatever else
-/// an upstream put on the message is carried in the turn's envelope.
-const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT];
+/// The fields of a chat message this ingress renders itself, and the
+/// generated media (`images`, `audio`) it discards; whatever else an
+/// upstream put on the message is carried in the turn's envelope.
+const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT, "images", "audio"];
 
 /// The envelope a response's assistant turn carries its reasoning state in
 /// (see [`aisix_gateway::reasoning_envelope`]): its reasoning items and the
@@ -2391,7 +2392,9 @@ impl ResponsesSseEncoder {
             aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
         }
         for (key, value) in &chunk.delta.extra {
-            CarriedFields::merge_streamed(&mut self.state_fields, key, value);
+            if !RENDERED_MESSAGE_FIELDS.contains(&key.as_str()) {
+                CarriedFields::merge_streamed(&mut self.state_fields, key, value);
+            }
         }
 
         // The first content or tool-call delta after a reasoning run ends it,
