@@ -28,7 +28,7 @@ jobs:
     name: lint (fmt + clippy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # The :latest / openapi-latest.json decision docker-image.yml makes on
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
@@ -54,7 +54,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
@@ -67,7 +67,7 @@ jobs:
     name: schema drift (resources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -99,7 +99,7 @@ jobs:
     name: generate admin openapi
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -230,7 +230,7 @@ jobs:
       ETCD_AUTH_TTL_TEST_PASSWORD: aisix-ci-etcd
       ETCD_AUTH_TTL_TEST_SECS: 5
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -373,7 +373,7 @@ jobs:
       LLVM_PROFILE_FILE: "coverage/aisix-%p-%m.profraw"
       AISIX_BUILD_VERSION: 0.0.0-ci
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -469,13 +469,13 @@ jobs:
         image: redis:7-alpine
         ports: ["6377:6379"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: aisix-bin
           path: target/debug
       - run: chmod +x target/debug/aisix
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           # pnpm 11 requires Node 22.13 or newer — it imports `node:sqlite`
           # for its store index. The job only passes on Node 20 because it
@@ -588,7 +588,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -596,7 +596,7 @@ jobs:
           toolchain: stable
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: build the conformance target
@@ -609,7 +609,7 @@ jobs:
     needs: [rust-unit, e2e]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: coverage-unit, path: cov/unit }
       - uses: actions/download-artifact@v8

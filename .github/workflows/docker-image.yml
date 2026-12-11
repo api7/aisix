@@ -104,7 +104,7 @@ jobs:
       contents: read
       packages: write # push the per-architecture image by digest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -553,7 +553,7 @@ jobs:
       contents: read
     steps:
       # For `.trivyignore`, the reviewed exceptions to the gate.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -598,7 +598,7 @@ jobs:
       packages: write
       id-token: write # keyless cosign signing via GitHub OIDC
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -670,7 +670,7 @@ jobs:
           fi
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Group the tag set by repository and create one manifest list per
       # repository from every digest the build job exported. The digest each
@@ -774,7 +774,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
