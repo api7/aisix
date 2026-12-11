@@ -4,8 +4,10 @@
 //! client (`<id>__thought__<signature>`, the signature URL-safe base64
 //! without padding), because no client protocol has another field that
 //! brings it back with the history. Only Gemini upstreams read it: the
-//! Vertex Gemini bridge, and the OpenAI bridge when it targets Google's
-//! OpenAI-compatible endpoint ([`chat_with_google_thought_signatures`]).
+//! native Gemini request builder ([`crate::gemini`]), which both the Vertex
+//! AI Gemini bridge and the Gemini API's own chat bridge use, and the
+//! OpenAI bridge when it targets Google's OpenAI-compatible endpoint
+//! ([`chat_with_google_thought_signatures`]).
 //! Every other upstream must see the base id alone: OpenAI caps tool-call
 //! ids at 64 characters and Bedrock also restricts them to
 //! `[A-Za-z0-9_-]`, so a conversation that started on Gemini and moves to

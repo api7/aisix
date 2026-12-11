@@ -922,7 +922,8 @@ impl Bridge for OpenAiBridge {
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier);
+        let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -931,13 +932,13 @@ fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
     header_tier: Option<aisix_gateway::ServiceTier>,
+    mut tool_call_indexer: ToolCallIndexer,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
         'outer: while let Some(next) = stream.next().await {
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;

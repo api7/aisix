@@ -892,12 +892,28 @@ pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<(String, bool)> {
         .enumerate()
         .flat_map(|(i, m)| {
             let in_turn = i >= window_from && !m.role.is_instruction();
-            m.content_blocks
+            let parts = m
+                .content_blocks
                 .iter()
                 .flatten()
                 .flat_map(aisix_gateway::chat::reasoning_part_slots)
                 .filter(|slot| slot.signed && !slot.text.is_empty())
-                .map(move |slot| (slot.text.to_owned(), in_turn))
+                .map(|slot| slot.text.to_owned());
+            // Replayed thinking blocks (`thinking_blocks`) are reasoning
+            // state, which no mask walk touches; their signed text is
+            // judged here. Signatures, redacted data and raw blocks are
+            // never offered.
+            let state = m
+                .reasoning_blocks
+                .iter()
+                .filter_map(|item| match &item.block {
+                    aisix_gateway::reasoning_state::ReasoningBlock::Thinking {
+                        text,
+                        signature: Some(signature),
+                    } if !signature.is_empty() && !text.is_empty() => Some(text.clone()),
+                    _ => None,
+                });
+            parts.chain(state).map(move |text| (text, in_turn))
         })
         .collect()
 }

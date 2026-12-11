@@ -15,6 +15,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::reasoning_state::{ReasoningDelta, ReasoningItem};
+
 /// Role of a chat message. Provider bridges are responsible for preserving
 /// roles that their upstream accepts and translating the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +109,12 @@ pub struct ChatMessage {
     /// conversation history replay works through the proxy without a
     /// schema bump every time OpenAI ships a new field.
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// The upstream's reasoning-continuity state for this turn, in order
+    /// (see [`crate::reasoning_state`]). A client's `thinking_blocks` lands
+    /// here on parse. Not serialized with the message — it is never
+    /// forwarded as a field, captured or exported; only the response cache
+    /// keeps it ([`ChatResponse`]).
+    pub reasoning_blocks: Vec<ReasoningItem>,
 }
 
 /// Serialized with the text a block-array message derives written out as
@@ -176,13 +184,22 @@ impl TryFrom<ChatMessageRaw> for ChatMessage {
         // anything we'd derive from `content`. Otherwise use the
         // blocks extracted from the array-form of `content`.
         let content_blocks = raw.content_blocks.or(derived_blocks);
+        let mut extra = raw.extra;
+        // A replayed `thinking_blocks` is the gateway's to restore, never a
+        // field forwarded as sent.
+        let reasoning_blocks = extra
+            .remove("thinking_blocks")
+            .filter(|_| raw.role == Role::Assistant)
+            .map(|v| crate::reasoning_state::from_thinking_blocks(&v))
+            .unwrap_or_default();
         let mut message = Self {
             role: raw.role,
             content,
             content_blocks,
             name: raw.name,
             tool_call_id: raw.tool_call_id,
-            extra: raw.extra,
+            extra,
+            reasoning_blocks,
         };
         // A serialized block-array message (a cache round trip) carries the
         // derived text beside its blocks; it is not stored twice either.
@@ -351,6 +368,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -362,6 +380,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -373,6 +392,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -384,6 +404,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -400,6 +421,7 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -1534,6 +1556,7 @@ pub struct ChatResponse {
     pub id: String,
     pub model: String,
     /// The first choice's message.
+    #[serde(with = "cached_message")]
     pub message: ChatMessage,
     pub finish_reason: FinishReason,
     /// The first choice's `logprobs`, verbatim.
@@ -1556,10 +1579,52 @@ pub struct ChatResponse {
 #[serde(deny_unknown_fields)]
 pub struct ChatChoice {
     pub index: u32,
+    #[serde(with = "cached_message")]
     pub message: ChatMessage,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Value>,
+}
+
+/// A response message as the response cache stores it: the message's own
+/// serialization plus its reasoning state, under a key only this
+/// round trip writes and reads, so a cache hit hands back the same state
+/// while no client request can supply it.
+mod cached_message {
+    use super::ChatMessage;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const KEY: &str = "aisix_reasoning_state";
+
+    pub fn serialize<S: Serializer>(
+        message: &ChatMessage,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if message.reasoning_blocks.is_empty() {
+            return message.serialize(serializer);
+        }
+        let mut value = serde_json::to_value(message).map_err(serde::ser::Error::custom)?;
+        let state =
+            serde_json::to_value(&message.reasoning_blocks).map_err(serde::ser::Error::custom)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert(KEY.into(), state);
+        }
+        value.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ChatMessage, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        let state = value.as_object_mut().and_then(|fields| fields.remove(KEY));
+        let mut message: ChatMessage =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        if let Some(state) = state {
+            message.reasoning_blocks =
+                serde_json::from_value(state).map_err(serde::de::Error::custom)?;
+        }
+        Ok(message)
+    }
 }
 
 impl ChatResponse {
@@ -1672,6 +1737,7 @@ impl ChatChunk {
             && d.tool_calls.is_none()
             && d.reasoning_content.is_none()
             && d.audio.is_none()
+            && d.reasoning_blocks.is_empty()
             && d.extra.is_empty()
             && self.logprobs.is_none()
     }
@@ -1725,6 +1791,10 @@ pub struct ChatDelta {
     /// streaming counterpart of the non-stream `message.audio`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<serde_json::Value>,
+    /// Fragments of the upstream's reasoning-continuity state (see
+    /// [`crate::reasoning_state`]). Never serialized with the chunk.
+    #[serde(skip)]
+    pub reasoning_blocks: Vec<ReasoningDelta>,
     /// Every other delta field an OpenAI-shape upstream streamed
     /// (`refusal`, `function_call`, `annotations`, …), relayed as sent.
     #[serde(default, flatten, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -2797,6 +2867,7 @@ mod tests {
             id: "cmpl-1".into(),
             model: "m".into(),
             delta: ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: Some("hello".into()),

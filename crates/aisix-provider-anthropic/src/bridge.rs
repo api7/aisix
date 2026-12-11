@@ -28,10 +28,11 @@ use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding
 
 use crate::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request, has_positional_system,
-    response_into_chat_response, split_system_with, AnthropicResponse, AnthropicStreamEvent,
+    response_into_chat_response_from, split_system_with, AnthropicResponse, AnthropicStreamEvent,
     MediaUrls, StreamState,
 };
 use aisix_gateway::instructions::with_system_placement_hint;
+use aisix_gateway::reasoning_state::{Publisher, ReasoningOrigin};
 
 /// Matches the API header that Anthropic bakes backwards-compat into.
 /// Pinned here rather than config-driven so each bridge version ships
@@ -207,15 +208,30 @@ fn messages_url(ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
     )
 }
 
-/// Anthropic's own Messages API takes mid-conversation `system` turns; a
-/// compatible endpoint elsewhere gets them as annotated user turns.
-fn keeps_mid_system(url: &EndpointUrl, model: &aisix_core::Model) -> bool {
+/// Whether the endpoint is Anthropic's own Messages API.
+fn is_anthropic_api(url: &EndpointUrl) -> bool {
     matches!(url, EndpointUrl::Parsed(url)
         if url.scheme() == "https"
             && url.host_str() == Some("api.anthropic.com")
             && url.port().is_none()
             && url.path() == "/v1/messages")
-        && crate::wire::keeps_mid_system(model)
+}
+
+/// Anthropic's own Messages API takes mid-conversation `system` turns; a
+/// compatible endpoint elsewhere gets them as annotated user turns.
+fn keeps_mid_system(url: &EndpointUrl, model: &aisix_core::Model) -> bool {
+    is_anthropic_api(url) && crate::wire::keeps_mid_system(model)
+}
+
+/// Who the reasoning state this endpoint returns comes from: Claude only
+/// on Anthropic's own API, never a compatible endpoint elsewhere.
+fn reasoning_origin(url: &EndpointUrl, ctx: &BridgeContext) -> ReasoningOrigin {
+    let publisher = if is_anthropic_api(url) {
+        Publisher::Claude
+    } else {
+        Publisher::Other
+    };
+    ReasoningOrigin::new(publisher, &ctx.provider_key_id)
 }
 
 fn api_key(ctx: &BridgeContext) -> Result<&str, BridgeError> {
@@ -402,6 +418,7 @@ impl Bridge for AnthropicBridge {
         let upstream = upstream_model(ctx)?;
 
         let url = messages_url(ctx)?;
+        let origin = reasoning_origin(&url, ctx);
         let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
@@ -411,6 +428,7 @@ impl Bridge for AnthropicBridge {
         let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
+                is_anthropic_api(&url),
                 keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
@@ -451,7 +469,7 @@ impl Bridge for AnthropicBridge {
             }
 
             let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
-            Ok(legacy.reply(response_into_chat_response(parsed)))
+            Ok(legacy.reply(response_into_chat_response_from(parsed, &origin)))
         })
         .await
     }
@@ -476,6 +494,7 @@ impl Bridge for AnthropicBridge {
         let upstream = upstream_model(ctx)?;
 
         let url = messages_url(ctx)?;
+        let origin = reasoning_origin(&url, ctx);
         let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
@@ -485,6 +504,7 @@ impl Bridge for AnthropicBridge {
         let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
+                is_anthropic_api(&url),
                 keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
@@ -527,13 +547,14 @@ impl Bridge for AnthropicBridge {
         }
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(byte_stream);
+        let stream = build_chunk_stream(byte_stream, origin);
         Ok(legacy.reply_stream(Box::pin(stream)))
     }
 }
 
 fn build_chunk_stream<S>(
     byte_stream: S,
+    origin: ReasoningOrigin,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
@@ -541,7 +562,7 @@ where
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
         let mut stream = Box::pin(byte_stream);
-        let mut state = StreamState::default();
+        let mut state = StreamState::from_origin(origin);
 
         loop {
             // At EOF, `finish` flushes a last frame the upstream never
@@ -593,7 +614,9 @@ mod tests {
                 .into_iter()
                 .map(|c| Ok::<_, reqwest::Error>(bytes::Bytes::from(c))),
         );
-        build_chunk_stream(bytes).collect().await
+        build_chunk_stream(bytes, ReasoningOrigin::new(Publisher::Claude, "pk"))
+            .collect()
+            .await
     }
 
     fn sse(event: &str, data: serde_json::Value) -> String {
@@ -996,6 +1019,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let req = ChatFormat::new(
             "my-claude",
             vec![ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some("tool output".into()),
                 content_blocks: None,
@@ -1278,6 +1302,7 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             let endpoint = messages_url(&ctx).unwrap();
             let (_, messages) = split_system_with(
                 &req,
+                is_anthropic_api(&endpoint),
                 keeps_mid_system(&endpoint, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,

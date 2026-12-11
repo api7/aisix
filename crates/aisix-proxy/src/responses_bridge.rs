@@ -189,6 +189,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
         Some("tool_search_output") => {
             if let Some(call_id) = client_tool_search_item_call_id(item, "tool_search_output") {
                 messages.push(ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some(client_tool_search_output_text(item)),
                     content_blocks: None,
@@ -243,6 +244,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
                     blocks: None,
                 });
             let mut message = ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some(output.text),
                 content_blocks: output.blocks,
@@ -264,6 +266,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
                 let mut extra = Map::new();
                 extra.insert(REASONING_CONTENT.to_string(), Value::String(text));
                 messages.push(ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Assistant,
                     content: None,
                     content_blocks: None,
@@ -342,6 +345,7 @@ fn push_tool_call(messages: &mut Vec<ChatMessage>, tc: Value) {
     let mut extra = Map::new();
     extra.insert("tool_calls".to_string(), Value::Array(vec![tc]));
     messages.push(ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: Role::Assistant,
         content: None,
         content_blocks: None,
@@ -405,6 +409,7 @@ fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             // `""`, not `null`: a turn with no tool call and no text still
             // states an (empty) answer.
             out.push(ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Assistant,
                 content: Some(String::new()),
                 content_blocks: None,
@@ -466,6 +471,7 @@ struct ChatContent {
 impl ChatContent {
     fn into_message(self, role: Role) -> ChatMessage {
         let mut message = ChatMessage {
+            reasoning_blocks: Vec::new(),
             role,
             content: Some(self.text),
             content_blocks: self.blocks,
@@ -4172,6 +4178,7 @@ mod tests {
             id: "id".into(),
             model: "m".into(),
             message: ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Assistant,
                 content: text.map(|s| s.to_string()),
                 content_blocks: None,

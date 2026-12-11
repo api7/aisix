@@ -1512,6 +1512,7 @@ mod tests {
 
     fn msg(role: Role, content: &str) -> ChatMessage {
         ChatMessage {
+            reasoning_blocks: Vec::new(),
             role,
             content: Some(content.to_string()),
             content_blocks: None,

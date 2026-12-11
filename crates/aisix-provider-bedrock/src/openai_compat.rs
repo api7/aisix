@@ -449,9 +449,9 @@ pub(crate) async fn chat_stream(
     let (resp, _, _) = send(&endpoint, req, ctx, model_id, true).await?;
     let request_id = request_id_header(resp.headers());
     let byte_stream = aisix_gateway::upstream_sse_stream(resp);
+    let mut indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
     let stream = async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut indexer = ToolCallIndexer::default();
         let mut minted: Vec<((u32, u64), String)> = Vec::new();
         let mut byte_stream = Box::pin(byte_stream);
         'outer: while let Some(next) = byte_stream.next().await {

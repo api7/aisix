@@ -635,6 +635,7 @@ fn choice_into_parts(
         None => (None, None),
     };
     let message = ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: role_from_str(&c.message.role),
         content,
         content_blocks,
@@ -874,12 +875,24 @@ pub struct OpenAiStreamDelta {
 /// One indexer lives for exactly one upstream stream.
 ///
 /// Each choice of a multi-choice stream numbers its calls on its own.
+///
+/// It also numbers the stream's signed reasoning parts, kept as reasoning
+/// state from the provider key it was built for.
 #[derive(Debug, Default)]
 pub struct ToolCallIndexer {
     choices: std::collections::BTreeMap<u32, ChoiceToolCallIndexer>,
+    provider_key: String,
 }
 
 impl ToolCallIndexer {
+    /// The indexer of a stream answered by the provider key `provider_key`.
+    pub fn for_provider_key(provider_key: &str) -> Self {
+        Self {
+            provider_key: provider_key.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn choice(&mut self, index: u32) -> &mut ChoiceToolCallIndexer {
         self.choices.entry(index).or_default()
     }
@@ -889,6 +902,7 @@ impl ToolCallIndexer {
 struct ChoiceToolCallIndexer {
     next: u64,
     current: Option<(u64, Option<String>)>,
+    reasoning_items: u32,
 }
 
 impl ChoiceToolCallIndexer {
@@ -973,6 +987,22 @@ fn delta_runs(
     runs
 }
 
+/// The reasoning parts of a streamed part array that a signature covers
+/// (on the part or on one of its entries).
+fn signed_reasoning_parts(
+    content: Option<&OpenAiResponseContent>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let parts = match content {
+        Some(OpenAiResponseContent::Parts(parts)) => parts.as_slice(),
+        _ => &[],
+    };
+    parts.iter().filter(|part| {
+        aisix_gateway::chat::reasoning_part_slots(part)
+            .iter()
+            .any(|slot| slot.signed)
+    })
+}
+
 /// One gateway chunk per choice the frame carries, each keyed by its
 /// choice index; the frame's usage rides the last of them. A choice whose
 /// part-array content interleaves text and reasoning is one chunk per
@@ -995,7 +1025,25 @@ pub fn stream_chunk_into_chat_chunks(
         .enumerate()
         .flat_map(|(position, c)| {
             let choice_index = c.index.unwrap_or(position as u32);
+            let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                aisix_gateway::reasoning_state::Publisher::Other,
+                &tool_call_indexer.provider_key,
+            );
             let indexer = tool_call_indexer.choice(choice_index);
+            let reasoning_blocks = signed_reasoning_parts(c.delta.content.as_ref())
+                .map(|part| {
+                    let index = indexer.reasoning_items;
+                    indexer.reasoning_items += 1;
+                    aisix_gateway::reasoning_state::ReasoningDelta {
+                        index,
+                        item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                            origin.clone(),
+                            aisix_gateway::reasoning_state::RawWire::OpenAi,
+                            part.clone(),
+                        ),
+                    }
+                })
+                .collect();
             let reasoning_field =
                 chat_reasoning_text(c.delta.reasoning_content, c.delta.reasoning, &c.delta.extra);
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
@@ -1016,9 +1064,10 @@ pub fn stream_chunk_into_chat_chunks(
                     accounting_usage: None,
                 })
                 .collect();
-            // The role opens the choice's chunks; everything else the
-            // delta carries closes them.
+            // The role and the reasoning state open the choice's chunks;
+            // everything else the delta carries closes them.
             chunks[0].delta.role = c.delta.role.as_deref().map(role_from_str);
+            chunks[0].delta.reasoning_blocks = reasoning_blocks;
             let last = chunks.last_mut().expect("at least one run");
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);

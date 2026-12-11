@@ -60,7 +60,7 @@ mod native;
 // `StreamState` (the same decoder the direct Anthropic bridge uses).
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request as build_anthropic_request,
-    has_positional_system, keeps_mid_system, response_into_chat_response,
+    has_positional_system, keeps_mid_system, response_into_chat_response_from,
     retain_cache_control_fields, split_system_with, AnthropicResponse, AnthropicStreamEvent,
     MediaUrls, StreamState,
 };
@@ -112,6 +112,14 @@ pub struct VertexBridge {
     /// host so wiremock can stand in.
     #[cfg(test)]
     api_base_override: Option<String>,
+}
+
+/// Reasoning state from Vertex AI's `anthropic` publisher is Claude's.
+fn claude_origin(ctx: &BridgeContext) -> aisix_gateway::reasoning_state::ReasoningOrigin {
+    aisix_gateway::reasoning_state::ReasoningOrigin::new(
+        aisix_gateway::reasoning_state::Publisher::Claude,
+        &ctx.provider_key_id,
+    )
 }
 
 impl VertexBridge {
@@ -1026,7 +1034,13 @@ impl VertexBridge {
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
             }
-            gemini_chat::read_response(resp, upstream_id, gemini_chat::ResponseSource::Vertex).await
+            gemini_chat::read_response(
+                resp,
+                upstream_id,
+                gemini_chat::ResponseSource::Vertex,
+                &ctx.provider_key_id,
+            )
+            .await
         })
         .await
     }
@@ -1100,7 +1114,7 @@ impl VertexBridge {
         let positional_system;
         let body_value = {
             let (system, messages) =
-                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                split_system_with(&req, true, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             positional_system = has_positional_system(&messages);
             let mut anthropic_req =
@@ -1158,7 +1172,10 @@ impl VertexBridge {
             }
             let parsed: AnthropicResponse =
                 aisix_provider_anthropic::wire::decode_success_body(resp).await?;
-            Ok(response_into_chat_response(parsed))
+            Ok(response_into_chat_response_from(
+                parsed,
+                &claude_origin(ctx),
+            ))
         })
         .await
     }
@@ -1224,7 +1241,7 @@ impl VertexBridge {
         let positional_system;
         let body_value = {
             let (system, messages) =
-                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                split_system_with(&req, true, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             positional_system = has_positional_system(&messages);
             let mut anthropic_req =
@@ -1290,9 +1307,10 @@ impl VertexBridge {
         // from `message_start`), emit any chunk, and stop on the
         // terminal `message_stop`. Anthropic emits no `[DONE]` sentinel.
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
+        let origin = claude_origin(ctx);
         let stream = async_stream::try_stream! {
             let mut decoder = SseDecoder::new();
-            let mut state = StreamState::default();
+            let mut state = StreamState::from_origin(origin);
             let mut byte_stream = Box::pin(byte_stream);
 
             loop {
@@ -1490,9 +1508,9 @@ impl VertexBridge {
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
+        let mut tool_call_indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
         let stream = async_stream::try_stream! {
             let mut decoder = SseDecoder::new();
-            let mut tool_call_indexer = ToolCallIndexer::default();
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
@@ -1733,9 +1751,9 @@ impl VertexBridge {
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
+        let mut tool_call_indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
         let stream = async_stream::try_stream! {
             let mut decoder = SseDecoder::new();
-            let mut tool_call_indexer = ToolCallIndexer::default();
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
@@ -1875,6 +1893,7 @@ impl VertexBridge {
             resp,
             upstream_id,
             gemini_chat::ResponseSource::Vertex,
+            &ctx.provider_key_id,
         ))
     }
 }

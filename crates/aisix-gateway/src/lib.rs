@@ -38,6 +38,7 @@ pub mod headroom;
 pub mod hub;
 pub mod instructions;
 pub mod media_fetch;
+pub mod reasoning_state;
 pub mod response_tap;
 pub mod sse;
 pub mod sse_observe;

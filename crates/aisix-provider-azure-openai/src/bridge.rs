@@ -1045,7 +1045,8 @@ impl Bridge for AzureOpenAiBridge {
         let per_chunk_timeout = ctx.deadline;
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(byte_stream, reasoning_path, per_chunk_timeout);
+        let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, per_chunk_timeout, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -1054,13 +1055,13 @@ fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
     per_chunk_timeout: Option<Duration>,
+    mut tool_call_indexer: ToolCallIndexer,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
         'outer: loop {
             // Audit H2: bound each individual chunk wait. `tokio::time::timeout`
@@ -2634,7 +2635,12 @@ mod tests {
         });
 
         let started = Instant::now();
-        let mut stream = Box::pin(build_chunk_stream(byte_stream, None, Some(budget)));
+        let mut stream = Box::pin(build_chunk_stream(
+            byte_stream,
+            None,
+            Some(budget),
+            ToolCallIndexer::default(),
+        ));
 
         let mut content = String::new();
         while let Some(item) = stream.next().await {
