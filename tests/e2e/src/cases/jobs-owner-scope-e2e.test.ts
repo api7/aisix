@@ -373,12 +373,16 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     expect((await call("c", "GET", `/v1/batches/${batch.id}`)).status).toBe(404);
   });
 
-  test("a raw provider id and the unsigned id shape are not accepted", async (ctx) => {
+  test("a raw provider id, the unsigned id shape and a tampered id are not accepted", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const unsigned = `aisix-${Buffer.from("file-1;model,owner-m").toString("base64url")}`;
+    const genuine = await upload("a", "owner-m");
+    const sealed = Buffer.from(genuine.slice("aisix-".length), "base64url");
+    sealed[sealed.length - 1] ^= 1;
+    const tampered = `aisix-${sealed.toString("base64url")}`;
 
     const refused = await upstreamCallsDuring(async () => {
-      for (const id of ["file-1", unsigned]) {
+      for (const id of ["file-1", unsigned, tampered]) {
         expect((await call("a", "GET", `/v1/files/${id}?model=owner-m`)).status, id).toBe(404);
         expect((await call("a", "GET", `/v1/files/${id}/content?model=owner-m`)).status, id).toBe(404);
         const batch = await call("a", "POST", "/v1/batches?model=owner-m", {
@@ -449,6 +453,17 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     });
     expect(created.status).toBe(200);
     const batch = (await created.json()) as { id: string };
+
+    // Neither the id the caller can pass around nor the owner token the
+    // provider stores names the person behind the token.
+    const sentToProvider = upstream!.received.filter((r) => r.method === "POST" && r.path === "/v1/batches").at(-1)!;
+    const ownerToken: string = JSON.parse(sentToProvider.body).metadata.aisix_owner;
+    for (const opaque of [batch.id.slice("aisix-".length), ownerToken]) {
+      const decoded = Buffer.from(opaque, "base64url").toString("latin1");
+      for (const identity of ["alice", "owner-idp", "claim-dept", jwtKeyId]) {
+        expect(decoded, opaque).not.toContain(identity);
+      }
+    }
 
     // A teammate holding a plain key observes the completion.
     expect((await call("a", "GET", `/v1/batches/${batch.id}`)).status).toBe(200);

@@ -34,9 +34,16 @@ name: docker-image
 # under emulation. Each leg compiles `aisix` on the runner itself
 # (scripts/build-image-binary.sh, with a persistent cargo cache) and the
 # Dockerfile only packages that binary. Each leg pushes an untagged,
-# arch-specific image addressed by digest; the `merge` job assembles the tag
-# set from those digests, one manifest list per registry, and is also where
-# signing and the OpenAPI publishing happen. Nothing is tagged until both legs succeed.
+# arch-specific image addressed by digest, which the `scan` job checks for
+# vulnerabilities; the `merge` job assembles the tag set from those digests,
+# one manifest list per registry, and signs it. Nothing is tagged until both
+# legs build and pass the scan.
+# The Admin API OpenAPI document is published by its own `openapi` job, which
+# never logs in to a registry: it compiles the workspace, and so runs every
+# dependency's build script, with no registry credential on the runner.
+#
+# Permissions are granted per job, each the minimum it needs: only `build`
+# and `merge` push to GHCR, and only `merge` signs (OIDC `id-token`).
 
 on:
   push:
@@ -63,8 +70,6 @@ env:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write # keyless cosign signing via GitHub OIDC
 
 concurrency:
   group: docker-image-${{ github.ref }}
@@ -95,8 +100,13 @@ jobs:
     # stable release tags take that path (see "Decide build mode"), but the
     # timeout has to cover them.
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write # push the per-architecture image by digest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # Build mode. PGO (#967) is reserved for the artifact customers actually
       # run: a STABLE release tag (vX.Y.Z). `-rc.N` candidates build the same
@@ -167,7 +177,9 @@ jobs:
           fi
           echo "scratch=$scratch" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - uses: ./.github/actions/setup-protoc
 
@@ -178,7 +190,7 @@ jobs:
       # 10 GB quota on entries nothing can read. main builds only `thin`, so
       # in practice main/:dev builds warm and `-rc.N` / stable tags compile
       # their dependencies cold (the profiles' artifacts are not shared).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: docker-image-${{ matrix.arch }}-${{ steps.pgomode.outputs.profile }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -203,10 +215,10 @@ jobs:
           scripts/build-image-binary.sh "$PROFILE"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -217,7 +229,7 @@ jobs:
       # builds stay GHCR-only.
       - name: Log in to Docker Hub
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -225,7 +237,7 @@ jobs:
 
       - name: Compute tags + labels
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           # GHCR always; Docker Hub mirror only on release tags. The
           # second line resolves to an empty string (ignored) otherwise.
@@ -270,7 +282,7 @@ jobs:
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -518,18 +530,77 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Tagging happens here and nowhere else: one manifest list per registry,
-  # carrying the full tag set, assembled from the per-architecture digests
-  # both legs pushed. Signing and the OpenAPI publishing moved here with it —
-  # they are per-image, not per-architecture, and must sign/describe the
-  # manifest list customers actually pull.
-  merge:
-    name: merge manifests
+  # Each leg's image, scanned before anything is tagged. A job of its own
+  # that never logs in to a registry (the package is public), so the
+  # scanner and the vulnerability database it downloads run with no
+  # registry credential on the runner. Gates on CRITICAL and HIGH findings
+  # that have a fixed package version; one with no fix yet (typically in the
+  # base image) is not actionable here and would otherwise block every build
+  # until upstream ships one. A reviewed exception goes in `.trivyignore`,
+  # which says how. Being its own job, a failed scan (a vulnerability
+  # database that would not download, say) is re-run alone with "Re-run
+  # failed jobs", without rebuilding the images.
+  scan:
+    name: scan (${{ matrix.arch }})
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    permissions:
+      contents: read
+    steps:
+      # For `.trivyignore`, the reviewed exceptions to the gate.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+
+      - name: Resolve the image reference
+        id: image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -eu
+          set -- *
+          test "$#" -eq 1
+          echo "ref=${REGISTRY}/${IMAGE_NAME}@sha256:$1" >> "$GITHUB_OUTPUT"
+
+      - name: Scan the image for fixable vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.ref }}
+          scanners: vuln
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+          trivyignores: .trivyignore
+
+  # Tagging happens here and nowhere else: one manifest list per registry,
+  # carrying the full tag set, assembled from the per-architecture digests
+  # both legs pushed. Signing moved here with it — it is per-image, not
+  # per-architecture, and must sign the manifest list customers actually pull.
+  merge:
+    name: merge manifests
+    needs: [build, scan]
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless cosign signing via GitHub OIDC
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Download digests
         uses: actions/download-artifact@v8
@@ -545,10 +616,10 @@ jobs:
           path: ${{ runner.temp }}/tagset
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -556,7 +627,7 @@ jobs:
 
       - name: Log in to Docker Hub
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ secrets.DOCKER_REGISTRY }}
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -578,8 +649,8 @@ jobs:
 
       # Decided here, immediately before tagging, rather than when the build
       # started (a PGO build takes over an hour, and a higher tag can land
-      # meanwhile), and recomputed if this job is re-run. The OpenAPI step
-      # reuses this output so `:latest` and `openapi-latest.json` agree.
+      # meanwhile), and recomputed if this job is re-run. The `openapi` job
+      # makes the same decision for `openapi-latest.json`.
       - name: Decide whether this tag moves :latest
         id: latestrel
         run: |
@@ -599,7 +670,7 @@ jobs:
           fi
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
       # Group the tag set by repository and create one manifest list per
       # repository from every digest the build job exported. The digest each
@@ -691,9 +762,24 @@ jobs:
             test "$platforms" = "linux/amd64,linux/arm64"
           done
 
+  # Publishes the Admin API OpenAPI document once the images are out. A job
+  # of its own so that compiling the workspace — every dependency's build
+  # script included — happens on a runner that never logged in to a registry.
+  openapi:
+    name: publish Admin API OpenAPI
+    needs: merge
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Check OpenAPI publishing secrets
         id: openapi-secrets
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -712,13 +798,15 @@ jobs:
             echo "::notice::OpenAPI publishing skipped because S3/CloudFront secrets are not configured."
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
         if: steps.openapi-secrets.outputs.enabled == 'true'
 
       - uses: ./.github/actions/setup-protoc
         if: steps.openapi-secrets.outputs.enabled == 'true'
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.openapi-secrets.outputs.enabled == 'true'
 
       - name: Build Admin API OpenAPI
@@ -727,7 +815,7 @@ jobs:
 
       - name: Configure AWS credentials
         if: steps.openapi-secrets.outputs.enabled == 'true'
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -745,9 +833,13 @@ jobs:
         if: steps.openapi-secrets.outputs.enabled == 'true' && startsWith(github.ref, 'refs/tags/v')
         env:
           S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          LATEST: ${{ steps.latestrel.outputs.value }}
         run: |
           set -euo pipefail
+          # Decided afresh, not taken from `merge`: re-running this job alone
+          # after a higher release has shipped must not move
+          # `openapi-latest.json` back to this one.
+          LATEST="$(git ls-remote --tags --refs origin 'refs/tags/v*' \
+            | sed 's#.*refs/tags/##' | scripts/is-latest-release.sh "$GITHUB_REF_NAME")"
           VERSION="${GITHUB_REF_NAME#v}"
           jq --arg version "$VERSION" '.info.version = $version' ./openapi.json > "openapi-${VERSION}.json"
           aws s3 cp "./openapi-${VERSION}.json" "s3://${S3_BUCKET}/ai-gateway/openapi-${VERSION}.json"
@@ -764,7 +856,7 @@ jobs:
 
       - name: Invalidate OpenAPI CloudFront paths
         if: steps.openapi-secrets.outputs.enabled == 'true'
-        uses: chetan/invalidate-cloudfront-action@v2
+        uses: chetan/invalidate-cloudfront-action@6adb1f613f4102ad81cd08a7ba83b8abe490cb8d # v2.4.2
         env:
           DISTRIBUTION: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
           PATHS_FROM: .updated_openapi_files

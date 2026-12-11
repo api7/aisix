@@ -1,10 +1,33 @@
-import { createHmac } from "node:crypto";
+import { createCipheriv, createHmac, hkdfSync } from "node:crypto";
 
 /**
  * The startup `id_signing_key` every spawned gateway gets unless a case
  * opts out (`spawnApp({ idSigningKey: null })`).
  */
 export const E2E_ID_SIGNING_KEY = "aisix-e2e-id-signing-key-0123456789abcdef";
+
+/**
+ * `base64url(nonce || ciphertext || tag)`: the payload sealed with
+ * ChaCha20-Poly1305 under a key derived from `secret`, with `domain` as the
+ * associated data and a keyed hash of the payload as the nonce — what the
+ * gateway hands out, so a case can build an id it accepts.
+ */
+function seal(secret: string, domain: string, payload: unknown[]): string {
+  const derive = (label: string) =>
+    Buffer.from(hkdfSync("sha256", secret, "aisix/id-signing-key", label, 32));
+  const plaintext = Buffer.from(JSON.stringify(payload));
+  const nonce = createHmac("sha256", derive("aisix/ids/nonce-key/v1"))
+    .update(domain)
+    .update(plaintext)
+    .digest()
+    .subarray(0, 12);
+  const cipher = createCipheriv("chacha20-poly1305", derive("aisix/ids/aead-key/v1"), nonce, {
+    authTagLength: 16,
+  });
+  cipher.setAAD(Buffer.from(domain), { plaintextLength: plaintext.length });
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  return Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString("base64url");
+}
 
 /**
  * The id the gateway hands API key `keyId` (of team `teamId`) for provider
@@ -20,14 +43,7 @@ export function signedJobId(
   teamId: string | null = null,
   secret: string = E2E_ID_SIGNING_KEY,
 ): string {
-  const payload = Buffer.from(JSON.stringify([raw, model, keyId, teamId, null])).toString("base64url");
-  const tag = createHmac("sha256", secret)
-    .update("aisix/jobs/id\0")
-    .update(payload)
-    .digest()
-    .subarray(0, 16)
-    .toString("base64url");
-  return `aisix-${payload}.${tag}`;
+  return `aisix-${seal(secret, "aisix/jobs/id\0", [raw, model, keyId, teamId, null])}`;
 }
 
 /**
@@ -43,14 +59,5 @@ export function signedVideoId(
   teamId: string | null = null,
   secret: string = E2E_ID_SIGNING_KEY,
 ): string {
-  const payload = Buffer.from(JSON.stringify([modelId, alias, task, keyId, teamId])).toString(
-    "base64url",
-  );
-  const tag = createHmac("sha256", secret)
-    .update("aisix/videos/id\0")
-    .update(payload)
-    .digest()
-    .subarray(0, 16)
-    .toString("base64url");
-  return `${payload}.${tag}`;
+  return seal(secret, "aisix/videos/id\0", [modelId, alias, task, keyId, teamId]);
 }

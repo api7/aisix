@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Check out the release-notes header template
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Create draft release with header + generated notes
         env:
