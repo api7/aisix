@@ -568,9 +568,11 @@ impl<'a> RefResolver<'a> {
     ///
     /// `unevaluatedProperties` / `unevaluatedItems` cannot see the target
     /// from an `allOf` entry, so they go on the copy's top level instead.
-    /// When the target declares the same keyword itself, the copy cannot
-    /// hold both, and the node becomes the plain equivalent of the `$ref`:
-    /// the target as the only `allOf` entry, every sibling beside it.
+    /// A target that declares either keyword itself must not see the
+    /// siblings' evaluations, so when it has any assertion sibling the node
+    /// becomes the plain equivalent of the `$ref`: the target as the first
+    /// `allOf` entry (followed by a sibling `allOf`'s entries), every other
+    /// sibling beside it.
     fn apply_schema_ref_siblings(
         &mut self,
         resolved: Value,
@@ -599,18 +601,21 @@ impl<'a> RefResolver<'a> {
             Value::Object(m) => m,
             _ => Map::new(),
         };
+        if !assertions.is_empty() && UNEVALUATED_KEYWORDS.iter().any(|k| base.contains_key(*k)) {
+            let mut all_of = vec![resolved];
+            if let Some(Value::Array(sibling)) = assertions.remove("allOf") {
+                all_of.extend(sibling);
+            }
+            let mut wrapper = annotations;
+            wrapper.extend(assertions);
+            wrapper.insert("allOf".to_string(), Value::Array(all_of));
+            return Value::Object(wrapper);
+        }
         let mut unevaluated = Map::new();
         for key in UNEVALUATED_KEYWORDS {
             if let Some(value) = assertions.remove(key) {
                 unevaluated.insert(key.to_string(), value);
             }
-        }
-        if unevaluated.keys().any(|k| base.contains_key(k)) {
-            let mut wrapper = annotations;
-            wrapper.extend(assertions);
-            wrapper.extend(unevaluated);
-            wrapper.insert("allOf".to_string(), Value::Array(vec![resolved]));
-            return Value::Object(wrapper);
         }
         base.extend(annotations);
         base.extend(unevaluated);

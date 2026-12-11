@@ -1168,6 +1168,52 @@ mod tests {
         );
     }
 
+    fn closed_spec(property: Value) -> (Value, Value) {
+        let schemas = json!({
+            "Closed": { "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "unevaluatedProperties": false }
+        });
+        let closed = schemas["Closed"].clone();
+        let body_schema = json!({ "type": "object", "properties": { "p": property } });
+        let (body, _) = body_and_query(&body_spec("3.1.0", schemas, body_schema));
+        (body["properties"]["p"].clone(), closed)
+    }
+
+    #[test]
+    fn a_closed_target_never_sees_its_ref_siblings_evaluations() {
+        // `extra` must stay rejected by the target's own keyword.
+        let (p, closed) = closed_spec(json!({ "$ref": "#/components/schemas/Closed",
+            "properties": { "extra": { "type": "string" } } }));
+        assert_eq!(
+            p,
+            json!({
+                "allOf": [ closed.clone() ],
+                "properties": { "extra": { "type": "string" } }
+            })
+        );
+        // Annotations alone keep the copy form.
+        let (p, _) = closed_spec(json!({ "$ref": "#/components/schemas/Closed",
+            "description": "nearer" }));
+        let mut described = closed;
+        described["description"] = json!("nearer");
+        assert_eq!(p, described);
+    }
+
+    #[test]
+    fn a_sibling_allof_is_merged_after_the_wrapped_target() {
+        let (p, closed) = closed_spec(json!({ "$ref": "#/components/schemas/Closed",
+            "unevaluatedProperties": { "type": "string" },
+            "allOf": [ { "required": ["label"] } ] }));
+        assert_eq!(
+            p,
+            json!({
+                "allOf": [ closed, { "required": ["label"] } ],
+                "unevaluatedProperties": { "type": "string" }
+            })
+        );
+    }
+
     #[test]
     fn data_keywords_are_copied_as_written_not_resolved() {
         let data = json!({ "$ref": "#/components/schemas/S" });
