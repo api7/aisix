@@ -738,6 +738,28 @@ async fn dispatch(
                 .map(|pk| pk.id.as_str()),
         )
         .map_or(body_bytes, Bytes::from),
+        // A Messages history gets back what this route's provider key
+        // sealed and never an envelope ([`aisix_provider_anthropic::replay_envelopes`]).
+        PassthroughProtocol::AnthropicMessages => {
+            let reaches_claude = pk_entry
+                .as_ref()
+                .is_some_and(|pk| pk.value.provider.eq_ignore_ascii_case("anthropic"))
+                || reqwest::Url::parse(url.as_str())
+                    .ok()
+                    .is_some_and(|u| u.host_str() == Some("api.anthropic.com"));
+            let provider_key = pk_entry
+                .as_ref()
+                .filter(|_| !caller_credential)
+                .map_or("", |pk| pk.id.as_str());
+            let target = if reaches_claude {
+                aisix_provider_anthropic::EnvelopeTarget::Claude
+            } else {
+                aisix_provider_anthropic::EnvelopeTarget::Other { provider_key }
+            };
+            let key = crate::job_ids::envelope_key(state, snapshot);
+            replay_messages_envelopes(&body_bytes, key.as_ref(), target)
+                .map_or(body_bytes, Bytes::from)
+        }
         _ => body_bytes,
     };
     crate::usage_attr::note_failure_request(snapshot, || {
@@ -1554,6 +1576,25 @@ fn anthropic_message_output_text(v: &serde_json::Value) -> String {
 /// response envelope, because a provider can return a different compatible
 /// envelope than the request. Detection drives extraction only; the relay
 /// forwards bytes verbatim regardless.
+
+/// The Messages body with its reasoning-state envelopes restored or
+/// removed; `None` when it carries none, so the body keeps its bytes.
+fn replay_messages_envelopes(
+    body: &[u8],
+    key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
+    target: aisix_provider_anthropic::EnvelopeTarget<'_>,
+) -> Option<Vec<u8>> {
+    let marker = b"aisix_enc_v1:state_";
+    if !body.windows(marker.len()).any(|w| w == marker) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match aisix_provider_anthropic::replay_envelopes(&value, key, target) {
+        std::borrow::Cow::Owned(replayed) => serde_json::to_vec(&replayed).ok(),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassthroughProtocol {
     /// No recognized envelope: guardrails scan every decoded JSON string

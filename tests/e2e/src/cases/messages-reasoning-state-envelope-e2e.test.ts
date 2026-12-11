@@ -263,6 +263,8 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
           events(GEMINI_STREAM);
         } else if (path.endsWith(":generateContent")) {
           json(GEMINI_REPLY);
+        } else if (path.endsWith("/v1/messages/count_tokens")) {
+          json({ input_tokens: 42 });
         } else if (path.startsWith("/third-") && path.endsWith("/v1/messages")) {
           if (streamed) events(THIRD_STREAM);
           else json(THIRD_REPLY);
@@ -320,6 +322,7 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
         [THIRD_A, "third-a"],
         [THIRD_B, "third-b"],
       ]) {
+        const routed = alias === THIRD_A;
         const pk = await seed.createProviderKey({
           display_name: `${alias}-pk`,
           provider: "byo",
@@ -333,6 +336,15 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
           model_name: "third-reasoner",
           provider_key_id: pk.id,
         });
+        if (routed) {
+          // The same endpoint reached through a configured passthrough route.
+          await seed.createPassthroughRoute({
+            name: "msg-envelope-third-route",
+            path_prefix: "/third-route",
+            target_url: `${base}/third-a-route/v1`,
+            provider_key_id: pk.id,
+          });
+        }
       }
       const claude = await seed.createProviderKey({
         display_name: `${CLAUDE}-pk`,
@@ -344,6 +356,12 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
         display_name: CLAUDE,
         provider: "anthropic",
         model_name: "claude-haiku-4-5",
+        provider_key_id: claude.id,
+      });
+      await seed.createPassthroughRoute({
+        name: "msg-envelope-claude-route",
+        path_prefix: "/claude-route",
+        target_url: `${base}/claude-route/v1`,
         provider_key_id: claude.id,
       });
       // Seeded last, so this key authenticating implies the whole seed set
@@ -540,6 +558,30 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
         expect(assistantOf(lastBody((p) => p.startsWith("/claude/"))).content.map((b: any) => b.type)).toEqual([
           "tool_use",
         ]);
+
+        // count_tokens counts the history `/v1/messages` would send.
+        await post("/v1/messages/count_tokens", turn2(THIRD_A, first));
+        expect(
+          assistantOf(lastBody((p) => p.startsWith("/third-a/") && p.endsWith("/count_tokens"))).content[0],
+        ).toEqual({ type: "thinking", thinking: THIRD_THINKING, signature: THIRD_SIGNATURE });
+        await post("/v1/messages/count_tokens", turn2(CLAUDE, first));
+        expect(
+          assistantOf(lastBody((p) => p.startsWith("/claude/") && p.endsWith("/count_tokens"))).content.map(
+            (b: any) => b.type,
+          ),
+        ).toEqual(["tool_use"]);
+
+        // A configured passthrough route: its own key gets the originals
+        // back, a Claude route none of it.
+        await post("/third-route/v1/messages", turn2("third-reasoner", first));
+        expect(assistantOf(lastBody((p) => p.startsWith("/third-a-route/"))).content.slice(0, 2)).toEqual([
+          { type: "thinking", thinking: THIRD_THINKING, signature: THIRD_SIGNATURE },
+          { type: "redacted_thinking", data: THIRD_REDACTED },
+        ]);
+        await post("/claude-route/v1/messages", turn2("claude-haiku-4-5", first));
+        expect(
+          assistantOf(lastBody((p) => p.startsWith("/claude-route/"))).content.map((b: any) => b.type),
+        ).toEqual(["tool_use"]);
 
         // A translated target gets the readable text.
         await messages(turn2(OR_A, first));
