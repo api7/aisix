@@ -298,9 +298,9 @@ describe("streamed reasoning content parts", () => {
       if (!etcdReachable || !app) return ctx.skip();
       const raw = await stream(app, "/v1/messages", messagesBody(`srp-${shape}`));
       // The upstream's signature is not a Claude signature; the block
-      // carries the empty one, as a non-streamed answer's does.
+      // carries it sealed for the provider key that returned it.
       expect(messagesBlocks(raw), raw).toEqual([
-        { type: "thinking", thinking: THINKING, signature: "" },
+        { type: "thinking", thinking: THINKING, signature: expect.stringMatching(/^aisix_enc_v1:state_v1\./) },
         { type: "text", text: ANSWER },
       ]);
     },

@@ -1742,9 +1742,9 @@ impl ChatChunk {
             && self.logprobs.is_none()
     }
 
-    /// Carries nothing but reasoning state another publisher produced,
-    /// which a Chat Completions caller is never shown: no finish reason,
-    /// usage, or delta payload of any other kind.
+    /// Carries nothing but reasoning state a Chat Completions caller is
+    /// never shown (anything but Claude's `thinking_blocks` fragments): no
+    /// finish reason, usage, or delta payload of any other kind.
     pub fn carries_only_internal_state(&self) -> bool {
         let d = &self.delta;
         self.finish_reason.is_none()
@@ -1752,7 +1752,7 @@ impl ChatChunk {
             && !d.reasoning_blocks.is_empty()
             && d.reasoning_blocks
                 .iter()
-                .all(|b| b.item.origin.publisher != crate::reasoning_state::Publisher::Claude)
+                .all(|b| crate::reasoning_state::thinking_block_delta(b).is_none())
             && d.role.is_none()
             && d.content.is_none()
             && d.tool_calls.is_none()
@@ -1970,6 +1970,43 @@ pub struct EmbeddingUsage {
 
 #[cfg(test)]
 mod tests {
+
+    /// A chunk whose only payload is state a Chat Completions caller is
+    /// not shown is no frame; one with a Claude signature fragment is.
+    #[test]
+    fn only_unrenderable_state_is_internal() {
+        use crate::reasoning_state::{
+            Publisher, RawWire, ReasoningDelta, ReasoningItem, ReasoningOrigin,
+        };
+        let with = |item: ReasoningItem| ChatChunk {
+            delta: ChatDelta {
+                reasoning_blocks: vec![ReasoningDelta { index: 0, item }],
+                ..ChatDelta::default()
+            },
+            id: String::new(),
+            model: String::new(),
+            choice_index: 0,
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        };
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let other = ReasoningOrigin::new(Publisher::Other, "pk");
+        let raw = serde_json::json!({"type": "server_tool_use"});
+        assert!(
+            with(ReasoningItem::raw(claude.clone(), RawWire::Anthropic, raw))
+                .carries_only_internal_state()
+        );
+        assert!(with(ReasoningItem::redacted(other, "d".into())).carries_only_internal_state());
+        assert!(!with(ReasoningItem::thinking(
+            claude,
+            String::new(),
+            Some("sig".into())
+        ))
+        .carries_only_internal_state());
+    }
     use super::*;
 
     #[test]

@@ -451,14 +451,20 @@ fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             if matches!(m.role, Role::Assistant) {
                 let mut texts: Vec<String> = Vec::new();
                 let mut blocks = Vec::new();
+                // One turn's carried fields, which a stream may have sealed
+                // in parts across its reasoning items, fold back into one.
+                let mut carried = Map::new();
                 for mut r in pending.drain(..) {
                     if let Some(Value::String(text)) = r.extra.remove(REASONING_CONTENT) {
                         texts.push(text);
                     }
                     blocks.append(&mut r.reasoning_blocks);
                     for (key, value) in r.extra {
-                        m.extra.entry(key).or_insert(value);
+                        CarriedFields::merge_streamed(&mut carried, &key, &value);
                     }
+                }
+                for (key, value) in carried {
+                    m.extra.entry(key).or_insert(value);
                 }
                 texts.extend(
                     m.extra

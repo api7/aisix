@@ -313,8 +313,15 @@ describe("an answer whose content is an array of parts", () => {
       });
       const body = (await res.json()) as any;
       expect(res.status, JSON.stringify(body)).toBe(200);
+      // A signed part is reasoning state, sealed into the block's
+      // signature for the provider key that returned it.
+      const signed = JSON.stringify(REASONING_PARTS[shape]).includes('"signature"');
       expect(body.content).toEqual([
-        { type: "thinking", thinking: THINKING, signature: "" },
+        {
+          type: "thinking",
+          thinking: THINKING,
+          signature: signed ? expect.stringMatching(/^aisix_enc_v1:state_v1\./) : "",
+        },
         { type: "text", text: ANSWER },
       ]);
     },

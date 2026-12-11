@@ -3984,12 +3984,16 @@ pub fn chat_response_into_anthropic_json(
     chat_response_into_anthropic_json_with(resp, model_display_name, None)
 }
 
-/// The fields of a chat message a Messages response renders itself, and
-/// the generated media (`images`, `audio`) it discards; whatever else an
-/// upstream put on the message travels in the turn's envelope.
+/// The fields of a chat message a Messages response renders itself (the
+/// readable reasoning under each name an upstream gives it, rendered as the
+/// thinking text), and the generated media (`images`, `audio`) it discards;
+/// whatever else an upstream put on the message travels in the turn's
+/// envelope.
 const MESSAGES_RENDERED_FIELDS: &[&str] = &[
     "tool_calls",
     "reasoning_content",
+    "reasoning",
+    "reasoning_text",
     "refusal",
     "images",
     "audio",

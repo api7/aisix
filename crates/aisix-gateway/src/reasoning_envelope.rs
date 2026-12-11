@@ -222,8 +222,10 @@ impl TurnState {
     /// `target_provider_key` can read: a signed Claude item for any target
     /// (only a Claude target renders it), every other item and the carried
     /// fields only when the target's provider key is the one they came
-    /// from. Carried fields go back onto the message as they were, never
-    /// over a field the message already has. The rest is dropped; the
+    /// from. Carried fields go back onto the message as they were; a field
+    /// the message already holds from an earlier envelope of the same turn
+    /// is continued, as a stream that sealed it in parts would have folded
+    /// it ([`CarriedFields::merge_streamed`]). The rest is dropped; the
     /// turn's readable reasoning text travels separately.
     pub fn restore_onto(self, message: &mut ChatMessage, target_provider_key: &str) {
         let same_key =
@@ -236,7 +238,7 @@ impl TurnState {
         if let Some(carried) = self.fields.filter(|c| same_key(Some(&c.provider_key))) {
             for (key, value) in carried.fields {
                 if !MODELLED_FIELDS.contains(&key.as_str()) {
-                    message.extra.entry(key).or_insert(value);
+                    CarriedFields::merge_streamed(&mut message.extra, &key, &value);
                 }
             }
         }
@@ -358,6 +360,22 @@ mod tests {
         let mut keyless = ChatMessage::assistant("a");
         state().restore_onto(&mut keyless, "");
         assert_eq!(keyless.reasoning_blocks.len(), 1);
+    }
+
+    /// A field a stream sealed in two parts comes back whole.
+    #[test]
+    fn a_field_sealed_in_parts_is_restored_whole() {
+        let part = |text: &str| TurnState {
+            items: Vec::new(),
+            fields: Some(CarriedFields {
+                provider_key: "pk-a".into(),
+                fields: Map::from_iter([("encrypted_content".into(), json!(text))]),
+            }),
+        };
+        let mut message = ChatMessage::assistant("a");
+        part("cipher").restore_onto(&mut message, "pk-a");
+        part("text").restore_onto(&mut message, "pk-a");
+        assert_eq!(message.extra["encrypted_content"], json!("ciphertext"));
     }
 
     #[test]

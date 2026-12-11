@@ -121,12 +121,18 @@ const sseOf = (frames: unknown[]) => frames.map((c) => `data: ${JSON.stringify(c
 
 const OPENAI_STREAM = sseOf([
   chunk({ role: "assistant", reasoning: PLAN.slice(0, 10), reasoning_details: [REASONING_DETAILS[0]] }),
-  chunk({ reasoning: PLAN.slice(10), reasoning_details: [REASONING_DETAILS[1]] }),
+  // A field the upstream streams in parts, the first before the tool call
+  // ends the thinking block, the rest with the last frame.
+  chunk({
+    reasoning: PLAN.slice(10),
+    reasoning_details: [REASONING_DETAILS[1]],
+    encrypted_content: QWEN_CIPHERTEXT.slice(0, 10),
+  }),
   chunk({
     tool_calls: [{ index: 0, id: TOOL_ID, type: "function", function: { name: "get_weather", arguments: ARGUMENTS } }],
   }),
   // Message-level state the upstream sends only with its last frame.
-  chunk({ encrypted_content: QWEN_CIPHERTEXT, x_future_field: FUTURE_FIELD }, "tool_calls"),
+  chunk({ encrypted_content: QWEN_CIPHERTEXT.slice(10), x_future_field: FUTURE_FIELD }, "tool_calls"),
   usageFrame,
 ]);
 
@@ -471,7 +477,7 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
           // in a redacted block at the end of the turn.
           const redacted = first.filter((b) => b.type === "redacted_thinking");
           expect(redacted).toHaveLength(1);
-          expect(openEnvelope(redacted[0].data)).toContain(QWEN_CIPHERTEXT);
+          expect(openEnvelope(redacted[0].data)).toContain(QWEN_CIPHERTEXT.slice(10));
         }
 
         await messages(turn2(OR_A, first));
