@@ -2115,6 +2115,10 @@ pub struct DownstreamConfig {
     ///
     /// An in-flight request is never interrupted, however long it runs: the
     /// timer only arms once the connection is between requests.
+    ///
+    /// A newly accepted connection is bounded either way: one that has not
+    /// sent its first bytes within this timeout (60 seconds when it is `0`),
+    /// or has not completed its TLS handshake within 60 seconds, is closed.
     pub idle_timeout_secs: u64,
     /// Interval between SSE heartbeat comments (`:\n\n`) sent on a
     /// streaming response while the upstream produces nothing.

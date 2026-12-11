@@ -627,6 +627,10 @@ downstream:
   # usable — the same failure this gateway avoids upstream by keeping
   # pool_idle_timeout_secs low. If you set this, keep it ABOVE the pool
   # idle timeout of the node in front.
+  #
+  # Independently of this, a newly accepted connection that sends nothing
+  # within this timeout (60 seconds when it is 0), or does not complete its
+  # TLS handshake within 60 seconds, is closed.
   idle_timeout_secs: 0
 
   # Interval between SSE heartbeat comments (":\n\n") sent while a

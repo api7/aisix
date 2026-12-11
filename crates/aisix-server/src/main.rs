@@ -2518,7 +2518,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Rewind<I> {
 /// A TLS listener never reaches here — ALPN has already answered.
 async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
     mut stream: I,
-    first_bytes_timeout: Option<Duration>,
+    first_bytes_timeout: Duration,
 ) -> std::io::Result<(Downstream, Rewind<I>)> {
     use tokio::io::AsyncReadExt;
 
@@ -2536,21 +2536,18 @@ async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
         Ok::<(), std::io::Error>(())
     };
 
-    match first_bytes_timeout {
-        // The same window `downstream.idle_timeout_secs` gives a request
-        // head, applied here because this read happens BEFORE hyper has
-        // a connection to arm its own timer on. hyper's version read has
-        // no timer of its own, so without this a peer that connects and
-        // then says nothing holds its slot until the platform reclaims
-        // the socket (AISIX-Cloud#1126).
-        Some(d) => tokio::time::timeout(d, read).await.map_err(|_| {
+    // Bounded because this read happens BEFORE hyper has a connection to
+    // arm its own timer on, and hyper's version read has no timer of its
+    // own: without it a peer that connects and then says nothing holds its
+    // slot until the platform reclaims the socket (AISIX-Cloud#1126).
+    tokio::time::timeout(first_bytes_timeout, read)
+        .await
+        .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "downstream opened a connection and sent nothing",
             )
-        })??,
-        None => read.await?,
-    }
+        })??;
 
     let version = if head[..filled] == *PREFACE_HEAD {
         Downstream::Http2
@@ -2558,6 +2555,26 @@ async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
         Downstream::Http1
     };
     Ok((version, Rewind::new(head[..filled].to_vec(), stream)))
+}
+
+/// Wait up to `window` for the first bytes of a connection whose protocol
+/// is already known, and hand back a stream that still starts at them.
+async fn first_bytes<I: tokio::io::AsyncRead + Unpin>(
+    mut stream: I,
+    window: Duration,
+) -> std::io::Result<Rewind<I>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = [0u8; 1];
+    let n = tokio::time::timeout(window, stream.read(&mut head))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "downstream opened a connection and sent nothing",
+            )
+        })??;
+    Ok(Rewind::new(head[..n].to_vec(), stream))
 }
 
 /// A dual-stack (`[::]`) listener reports an IPv4 client as
@@ -2957,6 +2974,17 @@ fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::D
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
 ///
+/// How long a newly accepted connection may take to send its first bytes
+/// (the PROXY header, if any, and the start of its first request) when
+/// `downstream.idle_timeout_secs` is `0`. A connection that has not started
+/// a request holds a slot and nothing else; the bound is the common server
+/// default for a request head. Once a request has started, nothing here
+/// applies: an established connection stays the client's to close.
+const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a TLS listener waits for a client to complete its handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The single accept path for every listener the gateway binds — both
 /// serving modes, TLS and plaintext, proxy and control surfaces. The
 /// per-listener differences are all parameters, so a rule proved on one
@@ -2999,8 +3027,9 @@ async fn accept_loop(
     // held idle connections forever before AISIX-Cloud#1126.
     //
     // HTTP/2 has no equivalent knob in hyper; h2 connections are
-    // unaffected. `sniff_downstream_version` covers the one window that
-    // precedes either builder.
+    // unaffected. The first-bytes window (`sniff_downstream_version` on a
+    // plaintext listener, `first_bytes` after a TLS handshake) covers the
+    // one window that precedes either builder.
     let mut http1 = hyper::server::conn::http1::Builder::new();
     if let Some(d) = idle_timeout {
         http1
@@ -3101,11 +3130,14 @@ async fn accept_loop(
             // accept loop.
             // One first-bytes window covers the PROXY header and the
             // version sniff together, not one each.
-            let first_bytes_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+            let first_bytes_window = idle_timeout.unwrap_or(FIRST_BYTES_TIMEOUT);
+            let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
             let (peer, stream) = match proxy_protocol {
                 None => (peer, Rewind::new(Vec::new(), stream)),
                 Some(trusted) => {
-                    match read_proxy_header(stream, peer, &trusted, idle_timeout, label).await {
+                    match read_proxy_header(stream, peer, &trusted, Some(first_bytes_window), label)
+                        .await
+                    {
                         Some((peer, stream)) => (canonical_peer(peer), stream),
                         None => return,
                     }
@@ -3124,25 +3156,45 @@ async fn accept_loop(
                 Err(never) => match never {},
             };
             match tls {
-                Some(tls) => match tls.accept(stream).await {
-                    Ok(stream) => {
-                        let conn = stream.get_ref().1;
-                        let version = match conn.alpn_protocol() {
-                            Some(proto) if proto == b"h2" => Downstream::Http2,
-                            _ => Downstream::Http1,
+                Some(tls) => {
+                    let stream =
+                        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await
+                        {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(e)) => {
+                                tracing::debug!(label, error = %e, "TLS handshake failed");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(label, "TLS handshake timed out");
+                                return;
+                            }
                         };
-                        let tls_info = downstream_tls_info(conn);
-                        serve_connection(
-                            stream, version, service, tls_info, &http1, &http2, shutdown, label,
-                        )
-                        .await;
+                    let conn = stream.get_ref().1;
+                    let version = match conn.alpn_protocol() {
+                        Some(proto) if proto == b"h2" => Downstream::Http2,
+                        _ => Downstream::Http1,
+                    };
+                    let tls_info = downstream_tls_info(conn);
+                    // ALPN has settled the version; what is left to bound is
+                    // a client that completes the handshake and then says
+                    // nothing, which hyper's own timer does not cover while
+                    // `idle_timeout` is unset (and h2 never does).
+                    match first_bytes(stream, first_bytes_window).await {
+                        Ok(stream) => {
+                            serve_connection(
+                                stream, version, service, tls_info, &http1, &http2, shutdown, label,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            tracing::debug!(label, error = %e, "reading the first request failed")
+                        }
                     }
-                    Err(e) => tracing::debug!(label, error = %e, "TLS handshake failed"),
-                },
+                }
                 None => match sniff_downstream_version(
                     stream,
-                    first_bytes_deadline
-                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now())),
+                    first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
                 )
                 .await
                 {
@@ -3169,8 +3221,7 @@ async fn accept_loop(
     // what is left here is idle pooled connections, which end as soon as
     // `serve_connection` hands them the cancel signal, and connections that
     // have not sent a request yet, which are served first and so are held
-    // for up to `downstream.idle_timeout_secs` (unbounded when it is 0; a
-    // TLS handshake that stalls is not bounded by it either).
+    // until their first-bytes window (or TLS handshake timeout) runs out.
     drop(alive);
     let _ = all_connections_ended.recv().await;
     // A connection that upgraded ends its task at the 101, but its session
@@ -3254,9 +3305,10 @@ async fn serve_connection<I, S>(
             // owed an answer like any other (AISIX-Cloud#1394), so a
             // connection is retired only between requests, once it has
             // answered one: the request that arrives is served with
-            // `Connection: close`, and a connection that never sends one
-            // is bounded by `downstream.idle_timeout_secs` exactly as the
-            // version sniff bounds a plaintext one. A pooled connection
+            // `Connection: close`. A connection that sends nothing never
+            // gets here — the first-bytes window closes it in the accept
+            // loop — and one whose request head stalls is bounded by
+            // `downstream.idle_timeout_secs`. A pooled connection
             // idle when the drain ends is retired then, as before.
             //
             // Waiting for the answer is also what keeps an upgrade intact:
@@ -4632,7 +4684,7 @@ managed:
         client.write_all(PREFACE).await.expect("write preface");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, None)
+        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http2);
@@ -4733,7 +4785,7 @@ managed:
         client.write_all(HEAD).await.expect("write head");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, None)
+        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http1);
@@ -4755,7 +4807,7 @@ managed:
         let (accepted, _peer) = listener.accept().await.expect("accept");
         drop(client);
 
-        let (version, _stream) = sniff_downstream_version(accepted, None)
+        let (version, _stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http1);
@@ -4774,7 +4826,7 @@ managed:
         let _client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let err = match sniff_downstream_version(accepted, Some(Duration::from_millis(50))).await {
+        let err = match sniff_downstream_version(accepted, Duration::from_millis(50)).await {
             Ok(_) => panic!("a silent peer must not be waited on forever"),
             Err(e) => e,
         };
