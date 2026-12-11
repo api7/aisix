@@ -60,7 +60,7 @@ pub enum ProviderError {
     /// client certificate and no username (how a managed gateway connects
     /// to the control plane), there is no token: the server is refusing
     /// the certificate itself — the control plane answers this way for a
-    /// gateway certificate that has been revoked or has expired.
+    /// gateway certificate that has been revoked.
     ///
     /// Kept apart from [`ProviderError::Rejected`] because neither cause
     /// is a username or password an operator can go and fix, and sending

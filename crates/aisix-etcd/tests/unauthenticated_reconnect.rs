@@ -1,7 +1,7 @@
 //! A gateway whose client certificate the control plane stops accepting.
 //!
-//! Once a managed gateway's certificate is revoked or expires, the control
-//! plane's etcd endpoint ends the gateway's watch stream and answers every
+//! Once a managed gateway's certificate is revoked, the control plane's
+//! etcd endpoint ends the gateway's watch stream and answers every
 //! reconnect with gRPC `Unauthenticated`. The gateway connects with a
 //! client certificate and no etcd username, so there is no auth token in
 //! play: the line it logs must point at the certificate, not tell the
@@ -38,7 +38,10 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
     }
 }
 
-const REFUSAL: &str = "certificate revoked or expired";
+/// What the control plane ends an open watch with, and what it answers a
+/// reconnect with.
+const STREAM_CUT: &str = "certificate revoked or expired";
+const REFUSAL: &str = "certificate revoked";
 
 fn unauthenticated() -> http::Response<()> {
     http::Response::builder()
@@ -96,7 +99,7 @@ async fn spawn_revoking_etcd() -> String {
                         revoked.store(true, Ordering::SeqCst);
                         let mut trailers = http::HeaderMap::new();
                         trailers.insert("grpc-status", http::HeaderValue::from_static("16"));
-                        trailers.insert("grpc-message", http::HeaderValue::from_static(REFUSAL));
+                        trailers.insert("grpc-message", http::HeaderValue::from_static(STREAM_CUT));
                         let _ = body.send_trailers(trailers);
                     });
                 }
@@ -148,11 +151,14 @@ async fn a_certificate_refused_on_reconnect_is_reported_as_the_certificate() {
         "etcd refused this gateway as unauthenticated even on a fresh connection, so no \
          configuration can be read.",
         "If the gateway connects with a client certificate and no etcd username (as a managed \
-         gateway does), the certificate has been revoked or has expired: issue a new gateway \
-         certificate and restart the gateway with it.",
+         gateway does), the control plane no longer accepts that certificate, which is what \
+         happens once it is revoked: issue a new gateway certificate and restart the gateway \
+         with it.",
         "If it authenticates with an etcd username and password, etcd accepted them moments \
          ago: check whether etcd's auth store is being changed continuously, and whether this \
-         host's clock agrees with etcd's. Still retrying",
+         host's clock agrees with etcd's.",
+        "If it has neither, etcd requires authentication: set etcd.user and etcd.password_env. \
+         Still retrying",
         REFUSAL,
     ] {
         assert!(
