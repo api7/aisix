@@ -21,6 +21,7 @@ import { spawnApp, type SpawnedApp } from "../harness/index.js";
 // than 60 seconds does not lengthen the window for a silent new connection.
 
 const NEW_CONNECTION_TIMEOUT_MS = 60_000;
+const SHORT_IDLE_S = 3;
 /** How long past the timeout the probes keep watching. */
 const OBSERVE_MS = NEW_CONNECTION_TIMEOUT_MS + 15_000;
 
@@ -64,6 +65,7 @@ function watch(socket: Socket, startedAt: number, ready: string, onOpen: (s: Soc
 describe("downstream: a connection that never starts a request is closed", () => {
   let app: SpawnedApp | undefined;
   let longIdleApp: SpawnedApp | undefined;
+  let shortIdleApp: SpawnedApp | undefined;
   let dir: string | undefined;
 
   beforeAll(async () => {
@@ -86,11 +88,17 @@ describe("downstream: a connection that never starts a request is closed", () =>
       resourcesFile: '_format_version: "2"\n',
       extra: { downstream: { idle_timeout_secs: 300 } },
     });
+    shortIdleApp = await spawnApp({
+      resourcesFile: '_format_version: "2"\n',
+      extra: { downstream: { idle_timeout_secs: SHORT_IDLE_S } },
+      proxyListeners: [{}, { tls: { cert_file: certFile, key_file: keyFile } }],
+    });
   });
 
   afterAll(async () => {
     await app?.exit();
     await longIdleApp?.exit();
+    await shortIdleApp?.exit();
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
@@ -131,4 +139,21 @@ describe("downstream: a connection that never starts a request is closed", () =>
     },
     OBSERVE_MS + 30_000,
   );
+
+  test("within a shorter idle_timeout_secs, on a TLS listener too", async () => {
+    const plainPort = Number(new URL(shortIdleApp!.proxyUrl).port);
+    const tlsPort = Number(new URL(shortIdleApp!.proxyUrls[1]).port);
+    const startedAt = Date.now();
+    const probes = await Promise.all([
+      watch(connect(plainPort, "127.0.0.1"), startedAt, "connect", () => {}),
+      // Connected to the TLS port and never sent a ClientHello.
+      watch(connect(tlsPort, "127.0.0.1"), startedAt, "connect", () => {}),
+    ]);
+    for (const [i, probe] of probes.entries()) {
+      expect(probe.ready, `probe ${i} never connected`).toBe(true);
+      expect(probe.closedAfterMs, `probe ${i} was never closed`).not.toBeNull();
+      expect(probe.closedAfterMs!, `probe ${i}`).toBeGreaterThanOrEqual(SHORT_IDLE_S * 1000 - 500);
+      expect(probe.closedAfterMs!, `probe ${i}`).toBeLessThan(SHORT_IDLE_S * 1000 + 5_000);
+    }
+  }, OBSERVE_MS + 30_000);
 });

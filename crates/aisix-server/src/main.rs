@@ -3129,9 +3129,9 @@ async fn accept_loop(
             // task: a client that stalls in any must not hold up the
             // accept loop.
             // One first-bytes window covers the PROXY header and the
-            // version sniff together, not one each. On a TLS listener the
-            // handshake has its own timeout, and the first request bytes
-            // after it a fresh window.
+            // version sniff (or the ClientHello) together, not one each. On
+            // a TLS listener the handshake then has its own timeout, and the
+            // first request bytes after it a fresh window.
             let first_bytes_window =
                 idle_timeout.map_or(FIRST_BYTES_TIMEOUT, |d| d.min(FIRST_BYTES_TIMEOUT));
             let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
@@ -3160,6 +3160,21 @@ async fn accept_loop(
             };
             match tls {
                 Some(tls) => {
+                    // The ClientHello is the connection's first bytes, so it
+                    // owes them within the same window as a plaintext one;
+                    // the handshake that follows has its own timeout.
+                    let stream = match first_bytes(
+                        stream,
+                        first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await
+                    {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            tracing::debug!(label, error = %e, "reading the TLS handshake failed");
+                            return;
+                        }
+                    };
                     let stream =
                         match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await
                         {
@@ -3179,10 +3194,11 @@ async fn accept_loop(
                         _ => Downstream::Http1,
                     };
                     let tls_info = downstream_tls_info(conn);
-                    // ALPN has settled the version; what is left to bound is
-                    // a client that completes the handshake and then says
-                    // nothing, which hyper's own timer does not cover while
-                    // `idle_timeout` is unset (and h2 never does).
+                    // ALPN has settled the version. A client that completes
+                    // the handshake and then says nothing gets a fresh
+                    // first-bytes window for its first request, which hyper's
+                    // own timer does not cover while `idle_timeout` is unset
+                    // (and h2 never does).
                     match first_bytes(stream, first_bytes_window).await {
                         Ok(stream) => {
                             serve_connection(
