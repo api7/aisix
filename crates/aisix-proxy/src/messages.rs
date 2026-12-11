@@ -4367,8 +4367,16 @@ fn drain_anthropic_sse_frames_sealed(
                         )
                     })
                     .and_then(|_| {
+                        let data = serde_json::to_string(&json).ok()?;
+                        // A payload the upstream split over several `data:`
+                        // lines is rewritten as one frame of its own rather
+                        // than relayed unsealed.
                         crate::model_echo::splice_sse_frame(&frame, |_| {
-                            serde_json::to_vec(&json).ok()
+                            Some(data.clone().into_bytes())
+                        })
+                        .or_else(|| {
+                            let event = json.get("type").and_then(Value::as_str)?;
+                            Some(format!("event: {event}\ndata: {data}\n\n").into_bytes())
                         })
                     });
                 if let Some(sealed) = sealed {

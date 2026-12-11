@@ -1569,14 +1569,6 @@ fn anthropic_message_output_text(v: &serde_json::Value) -> String {
         .join("\n")
 }
 
-/// The body envelope detected for one exchange. Not configuration:
-/// detected per request from the body's top-level keys
-/// ([`detect_protocol`]) and sticky for request extraction, stream frames,
-/// capture, and usage. Buffered output guardrails independently classify the
-/// response envelope, because a provider can return a different compatible
-/// envelope than the request. Detection drives extraction only; the relay
-/// forwards bytes verbatim regardless.
-
 /// The Messages body with its reasoning-state envelopes restored or
 /// removed; `None` when it carries none, so the body keeps its bytes.
 fn replay_messages_envelopes(
@@ -1595,6 +1587,13 @@ fn replay_messages_envelopes(
     }
 }
 
+/// The body envelope detected for one exchange. Not configuration:
+/// detected per request from the body's top-level keys
+/// ([`detect_protocol`]) and sticky for request extraction, stream frames,
+/// capture, and usage. Buffered output guardrails independently classify the
+/// response envelope, because a provider can return a different compatible
+/// envelope than the request. Detection drives extraction only; the relay
+/// forwards bytes verbatim regardless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassthroughProtocol {
     /// No recognized envelope: guardrails scan every decoded JSON string

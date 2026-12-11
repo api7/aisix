@@ -168,7 +168,13 @@ const THIRD_REPLY = {
 };
 
 function anthropicSse(events: Array<Record<string, unknown>>): string {
-  return events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+  return events
+    .map((e) => {
+      // A payload may span several `data:` lines; the signature's does here.
+      const data = JSON.stringify(e).replace('"delta":{"type":"signature_delta"', '"delta":\ndata: {"type":"signature_delta"');
+      return `event: ${e.type}\ndata: ${data}\n\n`;
+    })
+    .join("");
 }
 
 const THIRD_STREAM = anthropicSse([
@@ -210,9 +216,14 @@ interface Captured {
 function assemble(text: string): any[] {
   const content: any[] = [];
   const partial: Record<number, string> = {};
-  for (const line of text.split("\n")) {
-    if (!line.startsWith("data: ")) continue;
-    const e = JSON.parse(line.slice("data: ".length));
+  for (const frame of text.split("\n\n")) {
+    const data = frame
+      .split("\n")
+      .filter((l) => l.startsWith("data: "))
+      .map((l) => l.slice("data: ".length))
+      .join("\n");
+    if (!data) continue;
+    const e = JSON.parse(data);
     if (e.type === "content_block_start") content[e.index] = { ...e.content_block };
     if (e.type === "content_block_delta") {
       const b = content[e.index];
