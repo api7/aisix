@@ -23,7 +23,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use aisix_gateway::reasoning_envelope::{CarriedFields, TurnState};
+use aisix_gateway::reasoning_envelope::{CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::tool_calls::{
     client_tool_search_arguments, client_tool_search_function, client_tool_search_item_call_id,
     client_tool_search_output_text, is_client_tool_search, CLIENT_TOOL_SEARCH_NAME,
@@ -51,6 +51,7 @@ pub fn responses_request_to_chat(
     model: &str,
     body: &Value,
     target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
 ) -> ChatFormat {
     let mut messages: Vec<ChatMessage> = Vec::new();
 
@@ -69,7 +70,7 @@ pub fn responses_request_to_chat(
         }
         Some(Value::Array(items)) => {
             for item in items {
-                append_input_item(&mut messages, item, target_provider_key);
+                append_input_item(&mut messages, item, target_provider_key, envelope_key);
             }
             messages = attach_replayed_reasoning(messages);
         }
@@ -142,7 +143,12 @@ pub fn responses_request_to_chat(
 }
 
 /// Append one Responses-API `input` array element as chat message(s).
-fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value, target_provider_key: &str) {
+fn append_input_item(
+    messages: &mut Vec<ChatMessage>,
+    item: &Value,
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) {
     // A bare-string element is user text.
     if let Some(text) = item.as_str() {
         if !text.is_empty() {
@@ -290,7 +296,8 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value, target_provi
             if let Some(state) = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .and_then(TurnState::decode)
+                .zip(envelope_key)
+                .and_then(|(value, key)| TurnState::open(value, key))
             {
                 state.restore_onto(&mut message, target_provider_key);
             }
@@ -1202,11 +1209,12 @@ pub fn chat_response_to_responses_json(
     created_at: i64,
     reply: &ResponsesReplyContext,
     provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
 ) -> Value {
     let (status, incomplete_reason) = responses_status(&resp.finish_reason);
     let output = build_output_items(
         resp.message.reasoning_text().as_deref(),
-        turn_envelope(&resp.message, provider_key).as_deref(),
+        turn_envelope(&resp.message, provider_key, envelope_key).as_deref(),
         resp.message.text().as_deref(),
         resp.message
             .extra
@@ -1472,13 +1480,18 @@ const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT, "ima
 /// The envelope a response's assistant turn carries its reasoning state in
 /// (see [`aisix_gateway::reasoning_envelope`]): its reasoning items and the
 /// message fields this ingress does not render, as returned by
-/// `provider_key`'s upstream. `None` when there is none.
-fn turn_envelope(message: &ChatMessage, provider_key: &str) -> Option<String> {
+/// `provider_key`'s upstream, sealed under `envelope_key`. `None` when there
+/// is none, or no key to seal it with.
+fn turn_envelope(
+    message: &ChatMessage,
+    provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) -> Option<String> {
     TurnState {
         items: message.reasoning_blocks.clone(),
         fields: CarriedFields::unrendered(&message.extra, RENDERED_MESSAGE_FIELDS, provider_key),
     }
-    .encode()
+    .seal(envelope_key?)
 }
 
 /// A completed assistant `message` item carrying `text`.
@@ -1908,6 +1921,9 @@ pub struct ResponsesSseEncoder {
     /// whose reasoning resumes after its text carries the later state on a
     /// later item; `state_fields` holds only fields not yet sent.
     items_sent: usize,
+    /// What envelopes are sealed under; without one the turn carries no
+    /// state.
+    envelope_key: Option<EnvelopeKey>,
 }
 
 impl ResponsesSseEncoder {
@@ -1956,6 +1972,7 @@ impl ResponsesSseEncoder {
             carrier: None,
             late_carrier: None,
             items_sent: 0,
+            envelope_key: None,
         }
     }
 
@@ -1966,9 +1983,17 @@ impl ResponsesSseEncoder {
         self
     }
 
+    /// Seal the turn's reasoning state under `key`; without a key the
+    /// stream carries none.
+    pub fn with_envelope_key(mut self, key: Option<EnvelopeKey>) -> Self {
+        self.envelope_key = key;
+        self
+    }
+
     fn has_state(&self) -> bool {
-        self.state_items.len() > self.items_sent
-            || (!self.state_fields.is_empty() && !self.provider_key.is_empty())
+        self.envelope_key.is_some()
+            && (self.state_items.len() > self.items_sent
+                || (!self.state_fields.is_empty() && !self.provider_key.is_empty()))
     }
 
     /// The envelope for the state not yet sent, marking it sent.
@@ -1989,7 +2014,7 @@ impl ResponsesSseEncoder {
                 }
             }),
         }
-        .encode()
+        .seal(self.envelope_key.as_ref()?)
     }
 
     /// The held reasoning item's `output_item.done`, carrying the envelope
@@ -3629,12 +3654,24 @@ mod tests {
         created_at: i64,
         reply: &ResponsesReplyContext,
     ) -> Value {
-        super::chat_response_to_responses_json(resp, requested_model, created_at, reply, "")
+        super::chat_response_to_responses_json(
+            resp,
+            requested_model,
+            created_at,
+            reply,
+            "",
+            Some(&test_key()),
+        )
+    }
+
+    /// The environment key the tests seal envelopes under.
+    fn test_key() -> EnvelopeKey {
+        EnvelopeKey::derive(b"test-environment-secret")
     }
 
     /// The translation for an attempt on provider key `pk-test`.
     fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
-        super::responses_request_to_chat(model, body, "pk-test")
+        super::responses_request_to_chat(model, body, "pk-test", Some(&test_key()))
     }
     use aisix_gateway::{ChatDelta, Role};
     use std::collections::BTreeSet;
@@ -5286,7 +5323,7 @@ mod tests {
     fn envelope_items(item: &Value) -> Vec<aisix_gateway::reasoning_state::ReasoningItem> {
         item["encrypted_content"]
             .as_str()
-            .and_then(TurnState::decode)
+            .and_then(|v| TurnState::open(v, &test_key()))
             .map(|s| s.items)
             .unwrap_or_default()
     }
@@ -5296,8 +5333,9 @@ mod tests {
     /// text, each item ahead of the text it led to.
     #[test]
     fn streaming_state_after_text_rides_the_later_reasoning_item() {
-        let mut enc =
-            ResponsesSseEncoder::new("resp_1", "m", 1, no_custom_tools()).with_provider_key("pk");
+        let mut enc = ResponsesSseEncoder::new("resp_1", "m", 1, no_custom_tools())
+            .with_provider_key("pk")
+            .with_envelope_key(Some(test_key()));
         let mut all = enc.next_events(&signed_thinking_chunk(0, "first", "S1"));
         all.extend(enc.next_events(&content_chunk("text one")));
         all.extend(enc.next_events(&signed_thinking_chunk(1, "second", "S2")));
@@ -5331,7 +5369,14 @@ mod tests {
         let mut resp = chat_response_with(Some("hi"), None, FinishReason::Stop);
         resp.message.extra.insert("refusal".into(), Value::Null);
         resp.message.extra.insert("annotations".into(), json!([]));
-        let out = super::chat_response_to_responses_json(&resp, "m", 1, &no_custom_tools(), "pk");
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
         assert!(out["output"]
             .as_array()
             .unwrap()
@@ -5340,7 +5385,14 @@ mod tests {
         resp.message
             .extra
             .insert("reasoning_details".into(), json!([{"k": 1}]));
-        let out = super::chat_response_to_responses_json(&resp, "m", 1, &no_custom_tools(), "pk");
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
         assert!(out["output"][0]["encrypted_content"]
             .as_str()
             .unwrap()

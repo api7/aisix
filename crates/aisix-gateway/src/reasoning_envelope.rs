@@ -10,35 +10,70 @@
 //! ([`TurnState::restore_onto`]). The gateway does not need to know the
 //! fields: what it does not render rides along.
 //!
-//! Wire shape: `aisix_state_v1:` followed by the URL-safe, unpadded base64
-//! of the JSON of a [`TurnState`]:
+//! Wire shape: [`PREFIX`] followed by the URL-safe, unpadded base64 of a
+//! 12-byte random nonce and the ChaCha20-Poly1305 sealing of the JSON of a
+//! [`TurnState`], under a key derived (HKDF-SHA256) from the environment's
+//! `id_signing_key`, with the prefix as associated data. The client can
+//! neither read nor forge it; one that does not open (tampered, sealed in
+//! another environment, unknown version) carries nothing. Without a key no
+//! envelope is written and none is read.
 //!
-//! ```json
-//! {"items": [{"origin": {"publisher": "claude", "provider_key": "pk"},
-//!             "block": {"kind": "thinking", "text": "…", "signature": "…"}}],
-//!  "fields": {"provider_key": "pk", "fields": {"reasoning_details": […]}}}
-//! ```
+//! The prefix stays inside the context-affinity family (`aisix_enc_v1:`)
+//! and the sealed part never contains `;`: gateways that predate the
+//! envelope read such a value as an affinity tag that does not decode and
+//! strip it, so an envelope reaching one in a rolling upgrade or after a
+//! rollback degrades to the readable reasoning text instead of reaching
+//! an upstream.
 //!
 //! An envelope never reaches an upstream: it is unpacked on a converting
 //! ingress and removed from a body forwarded natively.
 
 use base64::Engine as _;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::chat::ChatMessage;
 use crate::reasoning_state::{RawWire, ReasoningBlock, ReasoningItem};
 
-/// The prefix of every envelope.
-pub const PREFIX: &str = "aisix_state_v1:";
+/// The prefix of every envelope this release writes.
+pub const PREFIX: &str = "aisix_enc_v1:state_v1.";
+
+/// What every envelope version starts with: a later version is still
+/// recognised (and removed) here even though it does not open.
+const VERSION_FAMILY: &str = "aisix_enc_v1:state_";
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
 }
 
-/// Whether a string is an envelope (whether or not it decodes).
+/// Whether a string is an envelope of any version (whether or not it opens).
 pub fn is_envelope(value: &str) -> bool {
-    value.starts_with(PREFIX)
+    value.starts_with(VERSION_FAMILY)
+}
+
+/// The key envelopes are sealed under, derived from the environment's
+/// signing secret.
+#[derive(Clone)]
+pub struct EnvelopeKey(LessSafeKey);
+
+impl std::fmt::Debug for EnvelopeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnvelopeKey(..)")
+    }
+}
+
+impl EnvelopeKey {
+    pub fn derive(secret: &[u8]) -> Self {
+        let unbound: UnboundKey =
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"aisix/reasoning-state-envelope")
+                .extract(secret)
+                .expand(&[b"v1"], &CHACHA20_POLY1305)
+                .expect("an HKDF output of one AEAD key is within bounds")
+                .into();
+        Self(LessSafeKey::new(unbound))
+    }
 }
 
 /// Message fields the gateway models itself. An envelope never sets them:
@@ -128,8 +163,8 @@ impl TurnState {
         self.items.is_empty() && self.fields.is_none()
     }
 
-    /// The envelope, `None` for an empty state.
-    pub fn encode(&self) -> Option<String> {
+    /// The envelope sealed under `key`, `None` for an empty state.
+    pub fn seal(&self, key: &EnvelopeKey) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -146,15 +181,39 @@ impl TurnState {
                 *block = crate::gemini::response::without_answer_text(block);
             }
         }
-        let json = serde_json::to_vec(&state).ok()?;
-        Some(format!("{PREFIX}{}", b64().encode(json)))
+        let mut sealed = serde_json::to_vec(&state).ok()?;
+        let mut nonce = [0u8; NONCE_LEN];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        key.0
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(PREFIX.as_bytes()),
+                &mut sealed,
+            )
+            .ok()?;
+        let mut out = nonce.to_vec();
+        out.append(&mut sealed);
+        Some(format!("{PREFIX}{}", b64().encode(out)))
     }
 
-    /// The state an envelope carries; `None` for any other string and for
-    /// an envelope that does not decode.
-    pub fn decode(value: &str) -> Option<Self> {
-        let raw = b64().decode(value.strip_prefix(PREFIX)?).ok()?;
-        serde_json::from_slice(&raw).ok()
+    /// The state an envelope sealed under `key` carries; `None` for any
+    /// other string and for an envelope that does not open.
+    pub fn open(value: &str, key: &EnvelopeKey) -> Option<Self> {
+        let bytes = b64().decode(value.strip_prefix(PREFIX)?).ok()?;
+        if bytes.len() < NONCE_LEN {
+            return None;
+        }
+        let (nonce, sealed) = bytes.split_at(NONCE_LEN);
+        let mut sealed = sealed.to_vec();
+        let plain = key
+            .0
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).ok()?,
+                Aad::from(PREFIX.as_bytes()),
+                &mut sealed,
+            )
+            .ok()?;
+        serde_json::from_slice(plain).ok()
     }
 
     /// Give `message` the part of this state the target served by
@@ -208,16 +267,53 @@ mod tests {
         }
     }
 
+    fn key() -> EnvelopeKey {
+        EnvelopeKey::derive(b"environment-secret")
+    }
+
     #[test]
-    fn an_envelope_round_trips_and_nothing_else_decodes() {
+    fn an_envelope_round_trips_and_nothing_else_opens() {
         let s = state();
-        let env = s.encode().unwrap();
+        let env = s.seal(&key()).unwrap();
         assert!(is_envelope(&env));
-        assert_eq!(TurnState::decode(&env), Some(s));
-        assert_eq!(TurnState::default().encode(), None);
-        assert_eq!(TurnState::decode("gAAAA"), None);
-        assert_eq!(TurnState::decode("aisix_state_v1:!!"), None);
-        assert_eq!(TurnState::decode("aisix_enc_v1:abc;x"), None);
+        assert!(env.starts_with("aisix_enc_v1:") && !env.contains(';'));
+        assert_eq!(TurnState::open(&env, &key()), Some(s));
+        assert_eq!(TurnState::default().seal(&key()), None);
+        assert_eq!(TurnState::open("gAAAA", &key()), None);
+        assert_eq!(TurnState::open("aisix_enc_v1:state_v1.!!", &key()), None);
+        assert_eq!(TurnState::open("aisix_enc_v1:abc;x", &key()), None);
+    }
+
+    /// The client can neither read an envelope nor write one: a changed
+    /// byte, another environment's key and a hand-written plain JSON
+    /// payload all open to nothing.
+    #[test]
+    fn a_tampered_foreign_or_forged_envelope_does_not_open() {
+        let env = state().seal(&key()).unwrap();
+        assert!(!env.contains("reasoning_details"));
+
+        let mut raw = b64().decode(env.strip_prefix(PREFIX).unwrap()).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 1;
+        let tampered = format!("{PREFIX}{}", b64().encode(raw));
+        assert_eq!(TurnState::open(&tampered, &key()), None);
+
+        assert_eq!(
+            TurnState::open(&env, &EnvelopeKey::derive(b"another-environment")),
+            None
+        );
+
+        let forged = format!(
+            "{PREFIX}{}",
+            b64().encode(serde_json::to_vec(&state()).unwrap())
+        );
+        assert_eq!(TurnState::open(&forged, &key()), None);
+        let unsealed_v1 = format!(
+            "aisix_state_v1:{}",
+            b64().encode(serde_json::to_vec(&state()).unwrap())
+        );
+        assert!(!is_envelope(&unsealed_v1));
+        assert_eq!(TurnState::open(&unsealed_v1, &key()), None);
     }
 
     /// The answer a client was shown, masked or not, is never repeated in
@@ -233,7 +329,7 @@ mod tests {
             )],
             fields: None,
         };
-        let back = TurnState::decode(&s.encode().unwrap()).unwrap();
+        let back = TurnState::open(&s.seal(&key()).unwrap(), &key()).unwrap();
         assert_eq!(
             back.items,
             vec![ReasoningItem::raw(

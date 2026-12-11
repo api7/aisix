@@ -47,6 +47,7 @@ use serde_json::Value;
 use crate::json_splice::PathSeg;
 
 const ENC_PREFIX: &str = "aisix_enc_v1:";
+const ENCRYPTED_CONTENT: &str = "encrypted_content";
 const RESP_ID_PREFIX: &str = "resp_";
 const RESP_ID_TAG: &str = "aisix:v1;";
 
@@ -182,10 +183,14 @@ pub(crate) struct ContextAffinity {
     nested: Vec<(usize, Vec<PathSeg>, Origin)>,
 }
 
-/// Untag every gateway marker nested inside one input item — anything but
-/// the item's own `encrypted_content`, which [`ContextAffinity::unwrap_request`]
-/// judges as a whole. A tagged value is restored and recorded, one whose tag
-/// does not decode and any carried-state envelope lose their field.
+/// Untag every gateway marker nested inside one input item — the
+/// `encrypted_content` fields below the item's own, which
+/// [`ContextAffinity::unwrap_request`] judges as a whole (Codex re-embeds
+/// ciphertext in `agent_message.content[]` and `function_call_output.output[]`
+/// parts). Only those fields are read: the gateway writes its markers
+/// nowhere else, and text that merely starts with a prefix is the user's.
+/// A tagged value is restored and recorded; one whose tag does not decode,
+/// and any carried-state envelope, lose their field.
 fn unwrap_nested(
     item: &mut Value,
     item_index: usize,
@@ -199,32 +204,31 @@ fn unwrap_nested(
     ) {
         match value {
             Value::Object(map) => {
-                let keys: Vec<String> = map.keys().cloned().collect();
-                for key in keys {
-                    if path.is_empty() && key == "encrypted_content" {
-                        continue;
-                    }
-                    let slot = map.get_mut(&key).expect("key just listed");
-                    if let Value::String(s) = slot {
+                if !path.is_empty() {
+                    if let Some(Value::String(s)) = map.get_mut(ENCRYPTED_CONTENT) {
                         if aisix_gateway::reasoning_envelope::is_envelope(s) {
-                            map.remove(&key);
-                            continue;
-                        }
-                        match decode_encrypted_content(s) {
-                            EncryptedContent::Plain => {}
-                            EncryptedContent::Undecodable => {
-                                map.remove(&key);
+                            map.remove(ENCRYPTED_CONTENT);
+                        } else {
+                            match decode_encrypted_content(s) {
+                                EncryptedContent::Plain => {}
+                                EncryptedContent::Undecodable => {
+                                    map.remove(ENCRYPTED_CONTENT);
+                                }
+                                EncryptedContent::Marked { origin, original } => {
+                                    *s = original;
+                                    let mut at = path.clone();
+                                    at.push(PathSeg::Key(ENCRYPTED_CONTENT.to_string()));
+                                    nested.push((item_index, at, origin));
+                                }
                             }
-                            EncryptedContent::Marked { origin, original } => {
-                                *slot = Value::String(original);
-                                let mut at = path.clone();
-                                at.push(PathSeg::Key(key));
-                                nested.push((item_index, at, origin));
-                            }
                         }
+                    }
+                }
+                for (key, slot) in map.iter_mut() {
+                    if key == ENCRYPTED_CONTENT {
                         continue;
                     }
-                    path.push(PathSeg::Key(key));
+                    path.push(PathSeg::Key(key.clone()));
                     walk(slot, path, item_index, nested);
                     path.pop();
                 }
@@ -242,14 +246,15 @@ fn unwrap_nested(
     walk(item, &mut Vec::new(), item_index, nested);
 }
 
-/// Whether any string inside `value` carries a gateway marker.
+/// Whether an `encrypted_content` field anywhere inside `value` carries a
+/// gateway marker.
 fn carries_marker(value: &Value) -> bool {
     match value {
-        Value::String(s) => {
-            s.starts_with(ENC_PREFIX) || aisix_gateway::reasoning_envelope::is_envelope(s)
-        }
         Value::Array(items) => items.iter().any(carries_marker),
-        Value::Object(map) => map.values().any(carries_marker),
+        Value::Object(map) => map.iter().any(|(key, v)| match v {
+            Value::String(s) => key == ENCRYPTED_CONTENT && s.starts_with(ENC_PREFIX),
+            other => carries_marker(other),
+        }),
         _ => false,
     }
 }
@@ -304,13 +309,17 @@ impl ContextAffinity {
         for mut item in items {
             let mut nested = Vec::new();
             unwrap_nested(&mut item, input.len(), &mut nested);
+            // A carried-state envelope stays for the converting ingress to
+            // open; a natively served attempt removes it
+            // ([`strip_state_envelopes`]).
             let decoded = item
-                .get("encrypted_content")
+                .get(ENCRYPTED_CONTENT)
                 .and_then(Value::as_str)
+                .filter(|s| !aisix_gateway::reasoning_envelope::is_envelope(s))
                 .map(decode_encrypted_content);
             match decoded {
                 Some(EncryptedContent::Marked { origin, original }) => {
-                    item["encrypted_content"] = Value::String(original);
+                    item[ENCRYPTED_CONTENT] = Value::String(original);
                     affinity.encrypted.push((input.len(), origin));
                 }
                 Some(EncryptedContent::Undecodable) => match strip_ciphertext(item) {
@@ -430,6 +439,31 @@ pub(crate) fn strip_state_envelopes(body: &Value) -> Option<Value> {
         }));
     }
     Some(body)
+}
+
+/// A configured passthrough route's Responses body without the gateway's
+/// markers: tagged ciphertext is untagged when the route's provider key can
+/// read it and removed otherwise, a tagged response id is restored, and a
+/// carried-state envelope is removed. `None` when the body carries no
+/// marker (the route then relays it byte for byte) or is not JSON.
+pub(crate) fn passthrough_body(
+    snapshot: &aisix_core::AisixSnapshot,
+    body: &[u8],
+    provider_key_id: Option<&str>,
+) -> Option<Vec<u8>> {
+    let tagged_response_id = format!("\"{RESP_ID_PREFIX}{}", b64().encode(RESP_ID_TAG));
+    let contains = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    if !contains(ENC_PREFIX.as_bytes()) && !contains(tagged_response_id.as_bytes()) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let affinity = ContextAffinity::unwrap_request(&mut value);
+    // A route is no model, so only its provider key can read tagged context.
+    let value = affinity
+        .body_for_target(snapshot, &value, "", provider_key_id)
+        .unwrap_or(value);
+    let value = strip_state_envelopes(&value).unwrap_or(value);
+    serde_json::to_vec(&value).ok()
 }
 
 /// An item without its ciphertext and the item id the ciphertext belongs to;
@@ -663,6 +697,34 @@ mod tests {
             assert_ne!(origin, "m-1");
             assert!(origin.starts_with("m-1;"));
             assert_eq!(original, "gAAAA;x");
+        }
+    }
+
+    /// Gateways from 1.9.0 through 1.13.0 judge only an item's own
+    /// `encrypted_content`, with the decoder verbatim below, and strip the
+    /// field (dropping an item left with no readable text) when it carries
+    /// the prefix but does not decode. A carried-state envelope must land
+    /// there, never pass as a foreign value they would forward upstream.
+    #[test]
+    fn a_state_envelope_is_stripped_by_older_gateways() {
+        fn released_decode(value: &str) -> Option<Option<(String, String)>> {
+            let rest = value.strip_prefix("aisix_enc_v1:")?;
+            Some(rest.split_once(';').and_then(|(origin, original)| {
+                let origin = String::from_utf8(b64().decode(origin).ok()?).ok()?;
+                (!origin.is_empty()).then(|| (origin, original.to_string()))
+            }))
+        }
+        let key = aisix_gateway::reasoning_envelope::EnvelopeKey::derive(b"secret");
+        let state = aisix_gateway::reasoning_envelope::TurnState {
+            items: Vec::new(),
+            fields: Some(aisix_gateway::reasoning_envelope::CarriedFields {
+                provider_key: "pk".into(),
+                fields: serde_json::Map::from_iter([("k".into(), json!("v".repeat(300)))]),
+            }),
+        };
+        for _ in 0..64 {
+            let envelope = state.seal(&key).unwrap();
+            assert_eq!(released_decode(&envelope), Some(None), "{envelope}");
         }
     }
 

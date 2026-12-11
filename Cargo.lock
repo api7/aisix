@@ -184,6 +184,7 @@ dependencies = [
  "memchr",
  "rcgen",
  "reqwest 0.12.28",
+ "ring",
  "rustls",
  "rustls-native-certs 0.8.3",
  "rustls-pemfile",

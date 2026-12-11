@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
+  E2E_ID_SIGNING_KEY,
   EtcdClient,
   SeedClient,
   eventStream,
@@ -12,9 +13,9 @@ import {
 
 // E2E: on `/v1/responses` served by translating to another protocol, the
 // opaque reasoning state an upstream returns on a turn rides back to the
-// client in the turn's `reasoning` item `encrypted_content`, as an
-// `aisix_state_v1:` envelope, and the next turn hands it back to an upstream
-// that can read it:
+// client in the turn's `reasoning` item `encrypted_content`, as an envelope
+// sealed under the environment's `id_signing_key`, and the next turn hands
+// it back to an upstream that can read it:
 //
 // - Claude's signed thinking and redacted thinking go to any Claude target,
 //   whichever key or route served the turn;
@@ -26,8 +27,38 @@ import {
 //
 // On the native Responses route a replayed envelope is removed before the
 // body is forwarded, and the gateway's own context tags are untagged or
-// removed wherever they sit in the input, nested parts included. No mock
-// upstream ever receives a gateway marker.
+// removed in any `encrypted_content` of the input, nested parts included,
+// and a configured passthrough route speaking the Responses protocol does
+// the same. No mock upstream ever receives a gateway marker.
+//
+// The client can neither read nor write an envelope: a tampered one, one
+// sealed under another key and a hand-written unsealed one carry nothing,
+// and without an `id_signing_key` no envelope is written or read.
+
+const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
+
+function envelopeKey(secret: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", secret, "aisix/reasoning-state-envelope", "v1", 32));
+}
+
+function sealEnvelope(state: unknown, secret: string): string {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("chacha20-poly1305", envelopeKey(secret), nonce, { authTagLength: 16 });
+  const plain = Buffer.from(JSON.stringify(state));
+  cipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: plain.length });
+  const sealed = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+  return ENVELOPE_PREFIX + Buffer.concat([nonce, sealed]).toString("base64url");
+}
+
+function openEnvelope(envelope: string, secret: string): string {
+  const raw = Buffer.from(envelope.slice(ENVELOPE_PREFIX.length), "base64url");
+  const decipher = createDecipheriv("chacha20-poly1305", envelopeKey(secret), raw.subarray(0, 12), {
+    authTagLength: 16,
+  });
+  decipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: raw.length - 28 });
+  decipher.setAuthTag(raw.subarray(raw.length - 16));
+  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString();
+}
 
 const CALLER = "sk-responses-reasoning-envelope";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -251,9 +282,14 @@ interface Captured {
 
 describe("reasoning state rides a /v1/responses turn in an envelope", () => {
   let app: SpawnedApp | undefined;
+  // The same seed on a gateway with no `id_signing_key`.
+  let keyless: SpawnedApp | undefined;
   let upstream: Server | undefined;
   let etcdReachable = false;
   let captured: Captured[] = [];
+  const providerKeyIds: Record<string, string> = {};
+  // Set by a case whose own prompt text starts with a marker prefix.
+  let promptCarriesPrefix = false;
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -303,6 +339,8 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
     const base = `http://127.0.0.1:${addr.port}`;
 
     app = await spawnApp();
+    keyless = await spawnApp({ idSigningKey: null });
+    const keylessSeed = new SeedClient(etcd, keyless.etcdPrefix);
     const seed = new SeedClient(etcd, app.etcdPrefix);
     for (const alias of [OR_A, OR_B]) {
       const pk = await seed.createProviderKey({
@@ -312,6 +350,7 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
         api_key: "sk-or-envelope",
         api_base: `${base}/${alias}/v1`,
       });
+      providerKeyIds[alias] = pk.id;
       await seed.createModel({
         display_name: alias,
         provider: "openrouter",
@@ -371,37 +410,67 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
         api_key: `sk-${alias}`,
         api_base: `${base}/${alias}/v1`,
       });
+      providerKeyIds[alias] = pk.id;
       await seed.createModel({ display_name: alias, provider: "openai", model_name: "gpt-5", provider_key_id: pk.id });
+      await seed.createPassthroughRoute({
+        name: `${alias}-route`,
+        path_prefix: `/${alias}-route`,
+        target_url: `${base}/${alias}-route/v1`,
+        provider_key_id: pk.id,
+      });
+    }
+    for (const alias of [OR_A, NATIVE_A]) {
+      const pk = await keylessSeed.createProviderKey({
+        display_name: `${alias}-pk`,
+        provider: alias === OR_A ? "openrouter" : "openai",
+        adapter: "openai",
+        api_key: "sk-keyless",
+        api_base: `${base}/keyless-${alias}/v1`,
+      });
+      await keylessSeed.createModel({
+        display_name: alias,
+        provider: alias === OR_A ? "openrouter" : "openai",
+        model_name: alias === OR_A ? "anthropic/claude-haiku-4.5" : "gpt-5",
+        provider_key_id: pk.id,
+      });
     }
     // Seeded last, so this key authenticating implies the whole seed set
     // has reached the gateway's snapshot.
-    await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
-      await res.text();
-      return res.status === 200;
-    });
+    for (const [s, gateway] of [
+      [seed, app],
+      [keylessSeed, keyless],
+    ] as const) {
+      await s.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"], allowed_routes: ["*"] });
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${gateway.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+        await res.text();
+        return res.status === 200;
+      });
+    }
   });
 
   afterAll(async () => {
     await app?.exit();
+    await keyless?.exit();
     await new Promise<void>((resolve) => (upstream ? upstream.close(() => resolve()) : resolve()));
   });
 
   beforeEach(() => {
     captured = [];
+    promptCarriesPrefix = false;
   });
 
   // No gateway marker of any kind ever reaches an upstream.
   afterEach(() => {
+    if (promptCarriesPrefix) return;
     for (const c of captured) {
       expect(c.raw, c.path).not.toContain("aisix_state_v1:");
       expect(c.raw, c.path).not.toContain("aisix_enc_v1:");
     }
   });
 
-  async function respond(body: Record<string, unknown>): Promise<any> {
-    const res = await fetch(`${app!.proxyUrl}/v1/responses`, {
+  async function respond(body: Record<string, unknown>, gateway = app!, path = "/v1/responses"): Promise<any> {
+    const res = await fetch(`${gateway.proxyUrl}${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -447,7 +516,7 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
   function envelopeOf(output: any[]): string {
     const reasoning = output.find((i) => i.type === "reasoning");
     expect(reasoning, JSON.stringify(output)).toBeDefined();
-    expect(reasoning.encrypted_content).toMatch(/^aisix_state_v1:/);
+    expect(reasoning.encrypted_content.startsWith(ENVELOPE_PREFIX), reasoning.encrypted_content).toBe(true);
     return reasoning.encrypted_content;
   }
 
@@ -534,9 +603,10 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
     const first = await respond(turn1(GEMINI_A, false));
     const envelope = envelopeOf(first.output);
     // The answer the client was shown is not repeated in the envelope.
-    expect(Buffer.from(envelope.slice("aisix_state_v1:".length), "base64url").toString()).not.toContain(
-      GEMINI_ANSWER,
-    );
+    expect(envelope).not.toContain(GEMINI_TEXT_SIGNATURE);
+    const opened = openEnvelope(envelope, E2E_ID_SIGNING_KEY);
+    expect(opened).toContain(GEMINI_TEXT_SIGNATURE);
+    expect(opened).not.toContain(GEMINI_ANSWER);
 
     await respond(turn2(GEMINI_A, first.output));
     const same = lastBody((p) => p.includes("/projects/proj-a/") && p.endsWith(":generateContent"));
@@ -609,5 +679,132 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
       expect(other[2].output[1]).not.toHaveProperty("encrypted_content");
       expect(other[2].output[0]).toEqual({ type: "input_text", text: "sub-agent reply" });
     });
+  });
+
+  describe("an envelope the gateway did not seal", () => {
+    const replayed = (encrypted: string) => [
+      { type: "reasoning", summary: [{ type: "summary_text", text: PLAN }], encrypted_content: encrypted },
+      { type: "function_call", call_id: TOOL_ID, name: "get_weather", arguments: ARGUMENTS },
+    ];
+    const carried = () => ({
+      fields: { provider_key: providerKeyIds[OR_A], fields: { reasoning_details: REASONING_DETAILS } },
+    });
+    const unsealed = (prefix: string) => prefix + Buffer.from(JSON.stringify(carried())).toString("base64url");
+
+    async function carriedTo(encrypted: string): Promise<any> {
+      await respond(turn2(OR_A, replayed(encrypted)));
+      return assistantOf(lastBody((p) => p.startsWith(`/${OR_A}/`)));
+    }
+
+    test("carries nothing when tampered with", async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const first = await respond(turn1(OR_A, false));
+      const envelope = envelopeOf(first.output);
+      expect(envelope).not.toContain("OR_SIG_1");
+      const raw = Buffer.from(envelope.slice(ENVELOPE_PREFIX.length), "base64url");
+      raw[raw.length - 1] ^= 1;
+      const tampered = ENVELOPE_PREFIX + raw.toString("base64url");
+      const output = first.output.map((i: any) => (i.type === "reasoning" ? { ...i, encrypted_content: tampered } : i));
+
+      await respond(turn2(OR_A, output));
+      const sent = assistantOf(lastBody((p) => p.startsWith(`/${OR_A}/`)));
+      expect(sent).not.toHaveProperty("reasoning_details");
+      expect(sent).not.toHaveProperty("encrypted_content");
+      expect(sent).not.toHaveProperty("x_future_field");
+      expect(sent.reasoning_content).toBe(PLAN);
+    });
+
+    test("carries nothing when sealed under another key or written by hand", async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      // The environment's own seal is what makes an envelope carry state.
+      expect((await carriedTo(sealEnvelope(carried(), E2E_ID_SIGNING_KEY))).reasoning_details).toEqual(
+        REASONING_DETAILS,
+      );
+      for (const forged of [
+        sealEnvelope(carried(), "another-environment-signing-key-0123456789"),
+        unsealed(ENVELOPE_PREFIX),
+        unsealed("aisix_state_v1:"),
+      ]) {
+        const sent = await carriedTo(forged);
+        expect(sent, forged).not.toHaveProperty("reasoning_details");
+        expect(sent.reasoning_content).toBe(PLAN);
+      }
+    });
+  });
+
+  test("without an id_signing_key no envelope is written and none is read", async (ctx) => {
+    if (!etcdReachable || !keyless) return ctx.skip();
+    for (const stream of [false, true]) {
+      const first = await respond(turn1(OR_A, stream), keyless);
+      const reasoning = first.output.find((i: any) => i.type === "reasoning");
+      expect(reasoning.summary[0].text).toBe(PLAN);
+      expect(reasoning, JSON.stringify(reasoning)).not.toHaveProperty("encrypted_content");
+    }
+
+    const envelope = sealEnvelope({ fields: { provider_key: "any", fields: { x: 1 } } }, E2E_ID_SIGNING_KEY);
+    const replay = [{ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }], encrypted_content: envelope }];
+    await respond(turn2(OR_A, [...replay, { type: "function_call", call_id: TOOL_ID, name: "get_weather", arguments: ARGUMENTS }]), keyless);
+    expect(assistantOf(lastBody((p) => p.startsWith(`/keyless-${OR_A}/`))).reasoning_content).toBe(PLAN);
+
+    await respond({ model: NATIVE_A, input: [{ role: "user", content: PROMPT }, ...replay] }, keyless);
+    const native = lastBody((p) => p.startsWith(`/keyless-${NATIVE_A}/`)).input;
+    expect(native[1]).toEqual({ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }] });
+  });
+
+  test("text that merely starts with a marker prefix reaches the upstream unchanged", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    promptCarriesPrefix = true;
+    const input = [
+      { role: "user", content: [{ type: "input_text", text: `${ENVELOPE_PREFIX}what does this mean?` }] },
+      { type: "function_call_output", call_id: "call_a", output: "aisix_enc_v1:abc;def" },
+      {
+        type: "function_call_output",
+        call_id: "call_b",
+        output: [{ type: "input_text", text: "aisix_state_v1:e30" }],
+      },
+    ];
+    await respond({ model: NATIVE_A, input });
+    expect(lastBody((p) => p.startsWith(`/${NATIVE_A}/`)).input).toEqual(input);
+
+    await respond({ model: OR_A, input: [input[0]] });
+    const user = lastBody((p) => p.startsWith(`/${OR_A}/`)).messages.find((m: any) => m.role === "user");
+    expect(JSON.stringify(user.content)).toContain(`${ENVELOPE_PREFIX}what does this mean?`);
+  });
+
+  test("a configured passthrough route speaking Responses never forwards a gateway marker", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const first = await respond({ model: NATIVE_A, input: [{ role: "user", content: PROMPT }] });
+    const tagged = first.output.find((i: any) => i.type === "reasoning").encrypted_content;
+    expect(tagged).toMatch(/^aisix_enc_v1:/);
+    const envelope = envelopeOf((await respond(turn1(OR_A, false))).output);
+    const body = {
+      model: "gpt-5",
+      input: [
+        { role: "user", content: PROMPT },
+        { type: "reasoning", id: "rs_tagged", summary: [], encrypted_content: tagged },
+        { type: "reasoning", id: "rs_env", summary: [{ type: "summary_text", text: PLAN }], encrypted_content: envelope },
+        {
+          type: "agent_message",
+          author: "worker",
+          recipient: "root",
+          content: [{ type: "encrypted_content", encrypted_content: tagged }],
+        },
+      ],
+    };
+
+    // The route's provider key served the tagged ciphertext: it gets it back.
+    const same = await respond(body, app!, `/${NATIVE_A}-route/responses`);
+    expect(same.output[0].encrypted_content).toBe(NATIVE_CIPHERTEXT);
+    const sameSent = lastBody((p) => p.startsWith(`/${NATIVE_A}-route/`)).input;
+    expect(sameSent[1]).toEqual({ type: "reasoning", id: "rs_tagged", summary: [], encrypted_content: NATIVE_CIPHERTEXT });
+    expect(sameSent[2]).toEqual({ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }] });
+    expect(sameSent[3].content[0].encrypted_content).toBe(NATIVE_CIPHERTEXT);
+
+    // Another key's route gets none of it.
+    await respond(body, app!, `/${NATIVE_B}-route/responses`);
+    const otherSent = lastBody((p) => p.startsWith(`/${NATIVE_B}-route/`)).input;
+    expect(otherSent.map((i: any) => i.type ?? i.role)).toEqual(["user", "reasoning", "agent_message"]);
+    expect(otherSent[1]).toEqual({ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }] });
+    expect(otherSent[2].content[0]).toEqual({ type: "encrypted_content" });
   });
 });

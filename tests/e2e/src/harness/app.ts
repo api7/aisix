@@ -35,9 +35,10 @@ export interface AppOverrides {
   extra?: Record<string, unknown>;
   /**
    * The startup `id_signing_key` the files / batches / fine-tuning surface
-   * signs its ids with. Defaults to {@link E2E_ID_SIGNING_KEY}, so every
-   * case can drive that surface; `null` leaves it unset, for a case that
-   * seeds an `id_signing_key` resource instead or wants the 503.
+   * signs its ids with, and `/v1/responses` seals carried reasoning state
+   * under. Defaults to {@link E2E_ID_SIGNING_KEY}, so every case can drive
+   * both; `null` leaves it unset, for a case that seeds an `id_signing_key`
+   * resource instead or wants the 503 (or no carried state).
    */
   idSigningKey?: string | null;
   /**

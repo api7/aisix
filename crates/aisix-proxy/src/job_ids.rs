@@ -143,6 +143,31 @@ pub(crate) struct OwnedId {
     pub owner: Owner,
 }
 
+/// The environment's signing secret: the snapshot's one `id_signing_key`
+/// row, else the startup `id_signing_key`. `None` when there is neither, or
+/// more than one row.
+pub(crate) fn environment_secret(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+) -> Option<Vec<u8>> {
+    match snapshot.id_signing_key.entries().as_slice() {
+        [row] => Some(row.value.secret.as_bytes().to_vec()),
+        [] => state.id_signing_key.as_ref().map(|s| s.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+/// The key `/v1/responses` seals carried reasoning state under
+/// ([`aisix_gateway::reasoning_envelope`]); `None` without a signing secret,
+/// in which case no state is carried.
+pub(crate) fn envelope_key(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+) -> Option<aisix_gateway::reasoning_envelope::EnvelopeKey> {
+    environment_secret(state, snapshot)
+        .map(|secret| aisix_gateway::reasoning_envelope::EnvelopeKey::derive(&secret))
+}
+
 /// Mints and verifies ids under one environment's secret.
 #[derive(Clone)]
 pub(crate) struct IdSigner {
@@ -158,23 +183,18 @@ impl IdSigner {
         state: &ProxyState,
         snapshot: &aisix_core::AisixSnapshot,
     ) -> Result<Self, ProxyError> {
-        let rows = snapshot.id_signing_key.entries();
-        match rows.as_slice() {
-            [row] => Ok(Self::new(row.value.secret.as_bytes())),
-            [] => state
-                .id_signing_key
-                .as_ref()
-                .map(|secret| Self::new(secret.as_bytes()))
-                .ok_or(ProxyError::IdSigningKeyUnavailable),
-            _ => {
-                tracing::warn!(
-                    rows = rows.len(),
-                    "multiple id_signing_key rows in snapshot; files, batches, fine-tuning and \
-                     videos stay unavailable until exactly one remains",
-                );
-                Err(ProxyError::IdSigningKeyUnavailable)
-            }
+        if let Some(secret) = environment_secret(state, snapshot) {
+            return Ok(Self::new(&secret));
         }
+        let rows = snapshot.id_signing_key.entries().len();
+        if rows > 1 {
+            tracing::warn!(
+                rows,
+                "multiple id_signing_key rows in snapshot; files, batches, fine-tuning and \
+                 videos stay unavailable until exactly one remains",
+            );
+        }
+        Err(ProxyError::IdSigningKeyUnavailable)
     }
 
     pub(crate) fn new(secret: &[u8]) -> Self {

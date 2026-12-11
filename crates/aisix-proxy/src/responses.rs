@@ -2470,6 +2470,9 @@ async fn responses_cross_provider_to_target(
     // Resolved PK id for per-PK telemetry attribution on the emitted
     // UsageEvent (AISIX-Cloud#867).
     let provider_key_id = pk_entry.id.clone();
+    // Reasoning state rides the turn sealed under the environment's key;
+    // without one it is not carried.
+    let envelope_key = crate::job_ids::envelope_key(state, snapshot);
     let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_chat_bridge(&state.hub, &pk_entry.value)
         .ok_or(ProxyError::ProviderUnavailable)?;
 
@@ -2481,6 +2484,7 @@ async fn responses_cross_provider_to_target(
         requested_model,
         outbound_body.as_ref(),
         &provider_key_id,
+        envelope_key.as_ref(),
     );
     chat.thoughts_requested =
         aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
@@ -2592,7 +2596,8 @@ async fn responses_cross_provider_to_target(
             created_at,
             reply,
         )
-        .with_provider_key(&provider_key_id);
+        .with_provider_key(&provider_key_id)
+        .with_envelope_key(envelope_key.clone());
         // Only an output-hook guardrail needs the streamed response text.
         // When attached with a hold-back policy (Window/BufferFull — any
         // block-capable chain), the bridge buffers the SSE and scans before
@@ -2996,6 +3001,7 @@ async fn responses_cross_provider_to_target(
         created_at,
         &reply,
         &provider_key_id,
+        envelope_key.as_ref(),
     );
     crate::attribution::note_responses_result(&json_body);
     // Content capture (AISIX-Cloud#947): the client-visible Responses JSON

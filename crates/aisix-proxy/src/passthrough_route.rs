@@ -15,7 +15,9 @@
 //! `anthropic-version` header ([`refine_request_protocol`]). It drives
 //! guardrail text extraction, content capture and usage extraction for both
 //! the request and the response (buffered or streamed). Detection never
-//! affects the relay itself — bodies are forwarded verbatim regardless —
+//! affects the relay itself — bodies are forwarded verbatim regardless,
+//! except that a Responses body loses the gateway's own context markers
+//! (`responses_affinity::passthrough_body`) —
 //! and every extraction degrades to the whole lossy-UTF-8 body when the
 //! detected shape yields no text, so a mis-detected envelope loses no audit
 //! coverage. SSE upstream responses are always relayed incrementally;
@@ -668,6 +670,18 @@ async fn dispatch(
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
     };
     let protocol = refine_request_protocol(protocol, &path, &incoming_headers);
+    // The one rewrite of a relayed body: a Responses body loses the
+    // gateway's own markers, which no upstream can read, before anything
+    // else reads it.
+    let body_bytes = match protocol {
+        PassthroughProtocol::OpenaiResponses => crate::responses_affinity::passthrough_body(
+            snapshot,
+            &body_bytes,
+            pk_entry.as_ref().map(|pk| pk.id.as_str()),
+        )
+        .map_or(body_bytes, Bytes::from),
+        _ => body_bytes,
+    };
     let raw_shape = detect_raw_usage_shape(protocol, &body_bytes);
     let metering = metering_protocol(protocol, raw_shape, &path);
 
