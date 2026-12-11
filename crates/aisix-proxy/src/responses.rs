@@ -505,9 +505,7 @@ pub async fn responses(
             // Every failure row of this request reports the (post-mask)
             // request body and, without an upstream answer, this error body
             // (AISIX-Cloud#1013, #1921).
-            crate::usage_attr::note_failure_request(&snapshot, || {
-                serde_json::to_string(&body).unwrap_or_default()
-            });
+            crate::usage_attr::note_failure_request(&snapshot, || captured_request(&body));
             crate::usage_attr::note_client_error(&snapshot, &err);
             // Per #655: emit one zero-token UsageEvent per FAILED attempt so
             // the dashboard's Logs tab surfaces each failed upstream try.

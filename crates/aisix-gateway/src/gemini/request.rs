@@ -501,6 +501,17 @@ fn build_gemini_request_with(
                     .and_then(serde_json::Value::as_array)
                     .filter(|calls| !calls.is_empty());
                 let state = replayed_state_parts(m);
+                // A signed image part the state holds is the same image
+                // `images` carries; it goes back once, as the model sent it.
+                let replayed_images = if state.as_ref().is_some_and(|parts| {
+                    parts.iter().any(
+                        |p| matches!(p, GeminiPart::Raw(part) if part.get("inlineData").is_some()),
+                    )
+                }) {
+                    Vec::new()
+                } else {
+                    replayed_images
+                };
                 let parts = match tool_calls {
                     None if replayed_images.is_empty() && state.is_none() => {
                         vec![GeminiPart::text(m.content_str())]

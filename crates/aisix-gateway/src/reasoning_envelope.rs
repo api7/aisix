@@ -41,6 +41,33 @@ pub fn is_envelope(value: &str) -> bool {
     value.starts_with(PREFIX)
 }
 
+/// Message fields the gateway models itself. An envelope never sets them:
+/// they are the turn the client replayed, not state an upstream left on it.
+const MODELLED_FIELDS: &[&str] = &[
+    "role",
+    "content",
+    "content_blocks",
+    "name",
+    "tool_call_id",
+    "tool_calls",
+    "function_call",
+    "thinking_blocks",
+    "reasoning_content",
+];
+
+/// `null` or an empty string, array or object: what an upstream writes on
+/// every message (`refusal: null`, `annotations: []`) whatever it returned,
+/// so it is not state.
+pub fn holds_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
 /// One assistant turn's carried state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnState {
@@ -70,7 +97,7 @@ impl CarriedFields {
     ) -> Option<Self> {
         let fields: Map<String, Value> = extra
             .iter()
-            .filter(|(k, _)| !rendered.contains(&k.as_str()))
+            .filter(|(k, v)| !rendered.contains(&k.as_str()) && !holds_nothing(v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         (!fields.is_empty() && !provider_key.is_empty()).then(|| Self {
@@ -83,7 +110,7 @@ impl CarriedFields {
     /// the value streamed so far, anything else replaces it. A `null`
     /// fragment carries nothing.
     pub fn merge_streamed(fields: &mut Map<String, Value>, key: &str, value: &Value) {
-        if value.is_null() {
+        if holds_nothing(value) {
             return;
         }
         match (fields.get_mut(key), value) {
@@ -147,7 +174,9 @@ impl TurnState {
             }));
         if let Some(carried) = self.fields.filter(|c| same_key(Some(&c.provider_key))) {
             for (key, value) in carried.fields {
-                message.extra.entry(key).or_insert(value);
+                if !MODELLED_FIELDS.contains(&key.as_str()) {
+                    message.extra.entry(key).or_insert(value);
+                }
             }
         }
     }

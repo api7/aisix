@@ -210,10 +210,11 @@ impl<'a> AnthropicMessage<'a> {
         reasoning: Vec<serde_json::Value>,
     ) -> Self {
         let mut content = reasoning;
+        let reasoning_len = content.len();
         if let Some(blocks) = blocks {
             content.extend(anthropic_text_blocks(blocks));
         }
-        if content.iter().all(is_thinking_block) && !text.is_empty() {
+        if content.len() == reasoning_len && !text.is_empty() {
             content.push(serde_json::json!({"type": "text", "text": text}));
         }
         if let Some(tcs) = tool_calls {
@@ -228,13 +229,6 @@ impl<'a> AnthropicMessage<'a> {
             _lifetime: std::marker::PhantomData,
         }
     }
-}
-
-fn is_thinking_block(block: &serde_json::Value) -> bool {
-    matches!(
-        block.get("type").and_then(serde_json::Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    )
 }
 
 /// The replayable reasoning state of an assistant turn, as Anthropic
@@ -8614,6 +8608,18 @@ mod tests {
         let out = response_into_chat_response(serde_json::from_str(body).unwrap());
         assert_eq!(out.message.content_str(), "done");
         assert_eq!(out.message.extra["reasoning_content"], "one\ntwo");
+    }
+
+    #[test]
+    fn a_restored_raw_block_keeps_the_turn_text() {
+        let reasoning = vec![
+            serde_json::json!({"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}}),
+        ];
+        let turn = AnthropicMessage::assistant("the answer", None, None, reasoning);
+        assert_eq!(
+            turn.content.last().unwrap(),
+            &serde_json::json!({"type": "text", "text": "the answer"})
+        );
     }
 
     #[test]

@@ -1899,10 +1899,14 @@ pub struct ResponsesSseEncoder {
     /// carries the envelope the whole stream built.
     carrier: Option<ReasoningState>,
     /// A reasoning item opened at the close only to carry state no
-    /// reasoning item was there to hold: `(item id, output_index, envelope)`.
-    late_carrier: Option<(String, u32, String)>,
-    /// Set once the envelope went out on an item.
-    envelope_sent: bool,
+    /// reasoning item was there to hold: `(item id, envelope, anchor)`, the
+    /// anchor being the `output_index` of the first item still open when it
+    /// went out, which its `output_item.done` preceded.
+    late_carrier: Option<(String, String, Option<u32>)>,
+    /// How many of `state_items` an envelope already went out with. A turn
+    /// whose reasoning resumes after its text carries the later state on a
+    /// later item; `state_fields` holds only fields not yet sent.
+    items_sent: usize,
 }
 
 impl ResponsesSseEncoder {
@@ -1950,7 +1954,7 @@ impl ResponsesSseEncoder {
             state_fields: Map::new(),
             carrier: None,
             late_carrier: None,
-            envelope_sent: false,
+            items_sent: 0,
         }
     }
 
@@ -1962,13 +1966,21 @@ impl ResponsesSseEncoder {
     }
 
     fn has_state(&self) -> bool {
-        !self.state_items.is_empty()
+        self.state_items.len() > self.items_sent
             || (!self.state_fields.is_empty() && !self.provider_key.is_empty())
+    }
+
+    /// The envelope for the state not yet sent, marking it sent.
+    fn take_envelope(&mut self) -> Option<String> {
+        let envelope = self.envelope();
+        self.items_sent = self.state_items.len();
+        self.state_fields.clear();
+        envelope
     }
 
     fn envelope(&self) -> Option<String> {
         TurnState {
-            items: self.state_items.clone(),
+            items: self.state_items[self.items_sent.min(self.state_items.len())..].to_vec(),
             fields: (!self.state_fields.is_empty() && !self.provider_key.is_empty()).then(|| {
                 CarriedFields {
                     provider_key: self.provider_key.clone(),
@@ -1985,8 +1997,7 @@ impl ResponsesSseEncoder {
         let Some(r) = self.carrier.take() else {
             return Vec::new();
         };
-        let envelope = self.envelope();
-        self.envelope_sent = true;
+        let envelope = self.take_envelope();
         let item = reasoning_item_json(&r.item_id, &r.text, envelope.as_deref());
         let output_index = r.output_index;
         self.reasoning_done.push(ReasoningState { envelope, ..r });
@@ -1999,13 +2010,12 @@ impl ResponsesSseEncoder {
     /// At the close, a reasoning item for state that arrived after every
     /// reasoning item had closed, or on a turn with no readable reasoning.
     fn late_carrier_events(&mut self) -> Vec<ResponsesSseEvent> {
-        if self.envelope_sent || !self.has_state() {
+        if !self.has_state() {
             return Vec::new();
         }
-        let Some(envelope) = self.envelope() else {
+        let Some(envelope) = self.take_envelope() else {
             return Vec::new();
         };
-        self.envelope_sent = true;
         let item_id = format!("rs_{}", Uuid::new_v4().simple());
         let output_index = self.next_output_index;
         self.next_output_index += 1;
@@ -2023,7 +2033,19 @@ impl ResponsesSseEncoder {
                 "item": reasoning_item_json(&item_id, "", Some(&envelope)),
             }),
         );
-        self.late_carrier = Some((item_id, output_index, envelope));
+        let anchor = self
+            .text_item_id
+            .as_ref()
+            .map(|_| self.text_output_index)
+            .into_iter()
+            .chain(
+                self.tool_calls
+                    .values()
+                    .filter(|tc| tc.item_added)
+                    .map(|tc| tc.output_index),
+            )
+            .min();
+        self.late_carrier = Some((item_id, envelope, anchor));
         vec![added, done]
     }
 
@@ -2245,19 +2267,19 @@ impl ResponsesSseEncoder {
         for tc in self.tool_calls.values() {
             items.push((tc.output_index, tc.done_item()));
         }
-        items.sort_by_key(|(idx, _)| *idx);
-        let mut items: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
-        // The late carrier went out last, but a client replaying this output
-        // must find it ahead of the turn it belongs to, as it went out ahead
-        // of their `output_item.done` events.
-        if let Some((item_id, _, envelope)) = &self.late_carrier {
-            let at = items
-                .iter()
-                .position(|item| item["type"] != "reasoning")
-                .unwrap_or(items.len());
-            items.insert(at, reasoning_item_json(item_id, "", Some(envelope)));
+        // The late carrier was announced last but went out ahead of the
+        // items still open at the close; a client replaying this output must
+        // find it there too, ahead of the part of the turn it belongs to.
+        let mut keyed: Vec<((u32, u8), Value)> =
+            items.into_iter().map(|(idx, v)| ((idx, 1), v)).collect();
+        if let Some((item_id, envelope, anchor)) = &self.late_carrier {
+            keyed.push((
+                (anchor.unwrap_or(u32::MAX), 0),
+                reasoning_item_json(item_id, "", Some(envelope)),
+            ));
         }
-        items
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, v)| v).collect()
     }
 
     /// Translate one chunk into the SSE events to emit (possibly empty).
@@ -2268,12 +2290,6 @@ impl ResponsesSseEncoder {
         // A Responses response is one answer.
         let chunk = &*chunk.first_choice_only();
         self.accumulate_usage(chunk);
-        for delta in &chunk.delta.reasoning_blocks {
-            aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
-        }
-        for (key, value) in &chunk.delta.extra {
-            CarriedFields::merge_streamed(&mut self.state_fields, key, value);
-        }
         if let Some(tier) = chunk.service_tier.as_ref().and_then(|t| t.openai_value()) {
             self.service_tier = Some(tier.to_owned());
         }
@@ -2367,6 +2383,15 @@ impl ResponsesSseEncoder {
                     "delta": delta,
                 }),
             ));
+        }
+
+        // Folded after a held item that this chunk's reasoning run releases
+        // went out, so that item carries only the state that preceded it.
+        for delta in &chunk.delta.reasoning_blocks {
+            aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
+        }
+        for (key, value) in &chunk.delta.extra {
+            CarriedFields::merge_streamed(&mut self.state_fields, key, value);
         }
 
         // The first content or tool-call delta after a reasoning run ends it,
@@ -2535,9 +2560,9 @@ impl ResponsesSseEncoder {
             return Vec::new();
         };
         let (item_id, output_index, text) = (r.item_id.clone(), r.output_index, r.text.clone());
-        // The turn's first reasoning item, once state has arrived, is held
-        // open to carry it: state can still arrive with the answer.
-        let hold = self.carrier.is_none() && !self.envelope_sent && self.has_state();
+        // A reasoning item closing with state not yet sent is held open to
+        // carry it: more state can still arrive with the answer.
+        let hold = self.carrier.is_none() && self.has_state();
         if hold {
             self.carrier = Some(r);
         } else {
@@ -3591,6 +3616,8 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREFIX_FOR_TEST: &str = aisix_gateway::reasoning_envelope::PREFIX;
 
     /// The rendering of a response no provider key answered.
     fn chat_response_to_responses_json(
@@ -5235,6 +5262,86 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }
+    }
+
+    fn signed_thinking_chunk(index: u32, text: &str, signature: &str) -> ChatChunk {
+        let mut chunk = reasoning_chunk(text);
+        chunk.delta.reasoning_blocks = vec![aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::thinking(
+                aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                    aisix_gateway::reasoning_state::Publisher::Claude,
+                    "pk",
+                ),
+                text.into(),
+                Some(signature.into()),
+            ),
+        }];
+        chunk
+    }
+
+    fn envelope_items(item: &Value) -> Vec<aisix_gateway::reasoning_state::ReasoningItem> {
+        item["encrypted_content"]
+            .as_str()
+            .and_then(TurnState::decode)
+            .map(|s| s.items)
+            .unwrap_or_default()
+    }
+
+    /// Reasoning that resumes after the answer's text carries its own state
+    /// on its own item; the first item keeps the state that preceded the
+    /// text, each item ahead of the text it led to.
+    #[test]
+    fn streaming_state_after_text_rides_the_later_reasoning_item() {
+        let mut enc =
+            ResponsesSseEncoder::new("resp_1", "m", 1, no_custom_tools()).with_provider_key("pk");
+        let mut all = enc.next_events(&signed_thinking_chunk(0, "first", "S1"));
+        all.extend(enc.next_events(&content_chunk("text one")));
+        all.extend(enc.next_events(&signed_thinking_chunk(1, "second", "S2")));
+        all.extend(enc.next_events(&content_chunk("text two")));
+        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::default()))));
+        let done: Vec<&Value> = all
+            .iter()
+            .filter(|e| e.event_type == "response.output_item.done")
+            .map(|e| &e.data["item"])
+            .collect();
+        let kinds: Vec<&str> = done.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["reasoning", "message", "reasoning", "message"]);
+        let texts = |item: &Value| -> Vec<String> {
+            envelope_items(item)
+                .into_iter()
+                .map(|i| match i.block {
+                    aisix_gateway::reasoning_state::ReasoningBlock::Thinking { text, .. } => text,
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        assert_eq!(texts(done[0]), ["first"]);
+        assert_eq!(texts(done[2]), ["second"]);
+    }
+
+    /// Fields an upstream writes on every message whatever it returned
+    /// (`refusal: null`, `annotations: []`) are not state: an answer that
+    /// carries nothing else gets no reasoning item.
+    #[test]
+    fn empty_message_fields_are_not_state() {
+        let mut resp = chat_response_with(Some("hi"), None, FinishReason::Stop);
+        resp.message.extra.insert("refusal".into(), Value::Null);
+        resp.message.extra.insert("annotations".into(), json!([]));
+        let out = super::chat_response_to_responses_json(&resp, "m", 1, &no_custom_tools(), "pk");
+        assert!(out["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["type"] != "reasoning"));
+        resp.message
+            .extra
+            .insert("reasoning_details".into(), json!([{"k": 1}]));
+        let out = super::chat_response_to_responses_json(&resp, "m", 1, &no_custom_tools(), "pk");
+        assert!(out["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(PREFIX_FOR_TEST));
     }
 
     fn finish_chunk(usage: Option<UsageStats>) -> ChatChunk {
