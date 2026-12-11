@@ -2971,9 +2971,6 @@ fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::D
     Some(aisix_proxy::DownstreamTlsInfo { protocol, group })
 }
 
-/// Accept and serve on `listener` until the drain ends, then wait for
-/// the connections still open to finish.
-///
 /// How long a newly accepted connection may take to send its first bytes
 /// (the PROXY header, if any, and the start of its first request) when
 /// `downstream.idle_timeout_secs` is `0`. A connection that has not started
@@ -2985,6 +2982,9 @@ const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a TLS listener waits for a client to complete its handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Accept and serve on `listener` until the drain ends, then wait for
+/// the connections still open to finish.
+///
 /// The single accept path for every listener the gateway binds — both
 /// serving modes, TLS and plaintext, proxy and control surfaces. The
 /// per-listener differences are all parameters, so a rule proved on one
@@ -3129,7 +3129,9 @@ async fn accept_loop(
             // task: a client that stalls in any must not hold up the
             // accept loop.
             // One first-bytes window covers the PROXY header and the
-            // version sniff together, not one each.
+            // version sniff together, not one each. On a TLS listener the
+            // handshake has its own timeout, and the first request bytes
+            // after it a fresh window.
             let first_bytes_window = idle_timeout.unwrap_or(FIRST_BYTES_TIMEOUT);
             let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
             let (peer, stream) = match proxy_protocol {
