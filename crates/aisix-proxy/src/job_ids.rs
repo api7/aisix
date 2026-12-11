@@ -280,24 +280,36 @@ impl IdSigner {
     /// The owner token a batch or fine-tuning job carries in its metadata:
     /// the Model it routes through and its owner.
     ///
-    /// Providers cap a metadata value at 512 characters. A JWT identity too
-    /// long to fit is left out of the token (the object's id still carries
-    /// it), so the create is never refused for it.
+    /// Providers cap a metadata value at 512 characters, so the create is
+    /// never refused for the token: what does not fit is left out, the JWT
+    /// identity first and then the Model name (both stay in the object's
+    /// id). Without the Model a list still shows the object to its owner
+    /// and team, but leaves billing a completed batch to a retrieve by id.
     pub(crate) fn sign_owner(&self, model: &str, owner: &Owner) -> String {
-        let seal = |owner: &Owner| {
+        let seal = |model: &str, owner: &Owner| {
             let payload = serde_json::json!([model, owner.key_id, owner.team_id, owner.jwt]);
             self.seal(OWNER_DOMAIN, &payload)
         };
-        let token = seal(owner);
-        if token.len() <= MAX_METADATA_VALUE_CHARS || owner.jwt.is_none() {
+        let token = seal(model, owner);
+        if token.len() <= MAX_METADATA_VALUE_CHARS {
+            return token;
+        }
+        let owner = owner.without_jwt();
+        let token = seal(model, &owner);
+        if token.len() <= MAX_METADATA_VALUE_CHARS {
+            tracing::warn!(
+                api_key_id = %owner.key_id,
+                "JWT identity too long for the owner token; a list-settled batch is attributed \
+                 to the key alone",
+            );
             return token;
         }
         tracing::warn!(
             api_key_id = %owner.key_id,
-            "JWT identity too long for the owner token; a list-settled batch is attributed \
-             to the key alone",
+            "Model name too long for the owner token; a completed batch is billed when it is \
+             retrieved by id rather than when it is listed",
         );
-        seal(&owner.without_jwt())
+        seal("", &owner)
     }
 
     /// A list position the caller can resume from when a page ran out of
@@ -377,11 +389,12 @@ impl IdSigner {
         .then_some((entry_id, alias, task_id, owner))
     }
 
-    pub(crate) fn open_owner(&self, token: &str) -> Option<(String, Owner)> {
+    /// The Model (when the token had room for it) and the owner.
+    pub(crate) fn open_owner(&self, token: &str) -> Option<(Option<String>, Owner)> {
         let payload = self.opened_payload(OWNER_DOMAIN, token)?;
         let (model, key_id, team_id, jwt): OwnerPayload = leading(&payload, 4)?;
-        (!model.is_empty() && !key_id.is_empty()).then_some((
-            model,
+        (!key_id.is_empty()).then_some((
+            (!model.is_empty()).then_some(model),
             Owner {
                 key_id,
                 team_id,
@@ -495,6 +508,31 @@ mod tests {
         assert_eq!(signer.open_id(&id).unwrap().owner, creator);
         let token = signer.sign_owner("jobs-a", &creator);
         assert_eq!(signer.open_owner(&token).unwrap().1, creator);
+    }
+
+    #[test]
+    fn an_owner_token_never_exceeds_the_metadata_limit() {
+        let signer = IdSigner::new(SECRET);
+        // 120 characters, the longest name the control plane accepts, of
+        // three bytes each.
+        let model = "模".repeat(120);
+        let creator = Owner {
+            key_id: "c3a5f1de-2b7e-4c1a-9a0e-5d4b2f8e6a71".into(),
+            team_id: Some("0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b".into()),
+            ..jwt_owner(&"s".repeat(200))
+        };
+        let token = signer.sign_owner(&model, &creator);
+        assert!(token.len() <= MAX_METADATA_VALUE_CHARS, "{}", token.len());
+        let (opened_model, opened_owner) = signer.open_owner(&token).unwrap();
+        assert_eq!(opened_model, None);
+        assert_eq!(opened_owner, creator.without_jwt());
+        // A name that fits is kept once the JWT identity is dropped.
+        let token = signer.sign_owner("jobs-a", &creator);
+        assert!(token.len() <= MAX_METADATA_VALUE_CHARS);
+        assert_eq!(
+            signer.open_owner(&token).unwrap().0.as_deref(),
+            Some("jobs-a")
+        );
     }
 
     #[test]
@@ -616,7 +654,7 @@ mod tests {
         let token = signer.sign_owner("jobs-a", &owner("k1", Some("t1")));
         assert_eq!(
             signer.open_owner(&token),
-            Some(("jobs-a".to_string(), owner("k1", Some("t1"))))
+            Some((Some("jobs-a".to_string()), owner("k1", Some("t1"))))
         );
         assert_eq!(signer.open_owner("garbage"), None);
     }

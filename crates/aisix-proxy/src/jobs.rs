@@ -2091,13 +2091,16 @@ async fn list_owned(
                 // can go on to download — so one request starts at most
                 // `limit` settlements, never one per batch in the account;
                 // and only once the list is actually returned.
-                if surface == crate::operation::BATCHES {
+                if let (true, Some(model)) = (surface == crate::operation::BATCHES, &model) {
                     settle.push((model.clone(), owner.clone(), raw.clone(), entry.clone()));
                 }
+                // A token with no room for its Model: the ids are minted
+                // for the Model this list went through, which reaches the
+                // same upstream account.
                 rewrite_response_ids(
                     &mut entry,
                     Rewrite {
-                        model: &model,
+                        model: model.as_deref().unwrap_or(target.display_name()),
                         owner: &owner,
                         signer: &signer,
                     },
