@@ -63,6 +63,7 @@ mod host;
 mod http_client;
 mod images;
 mod images_edits;
+mod job_ids;
 mod jobs;
 mod json_splice;
 mod jwt;

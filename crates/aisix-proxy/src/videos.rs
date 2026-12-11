@@ -23,8 +23,9 @@
 //! — the GET routes decode it, re-resolve the Model row (and thus the
 //! ProviderKey credential) from the live snapshot, and call the
 //! provider's task endpoint. Same encode-routing-into-the-id approach as
-//! the jobs surface (`jobs::encode_routed_id`), minus the `aisix-` prefix
-//! since video ids never round-trip into other request bodies.
+//! the jobs surface, minus the `aisix-` prefix since video ids never
+//! round-trip into other request bodies; unlike jobs ids, a video id is not
+//! signed and names no owner.
 //!
 //! **Phase 1 provider coverage** (dispatch by the Model's open
 //! `provider` string, case-insensitive; any other provider returns 501

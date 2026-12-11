@@ -678,6 +678,17 @@ shutdown:
   # here by health check.
   min_drain_secs: 30
 
+# Secret the ids of files, batches and fine-tuning jobs are signed with:
+# an id then works only for the API key that created the object, or another
+# key of the same team. At least 32 bytes, and the same on every gateway
+# serving the same callers. Read when the resource source carries no
+# `id_signing_key` resource; without either, the files, batches and
+# fine-tuning endpoints answer 503. Changing it invalidates every id handed
+# out under the old one. A secret — set it through the environment rather
+# than this file:
+#   AISIX_ID_SIGNING_KEY="$(openssl rand -base64 32)"
+# id_signing_key: "<at least 32 bytes>"
+
 # Models, API keys, provider keys, guardrails, cache policies, and
 # observability exporters are NOT defined in this file. They come from
 # the configured resource source: the `resources_file` above, direct

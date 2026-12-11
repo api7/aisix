@@ -10,6 +10,7 @@ use super::budget::{Budget, BudgetPolicy};
 use super::cache_policy::CachePolicy;
 use super::claim_mapping::ClaimMapping;
 use super::guardrail::{Guardrail, GuardrailAttachment};
+use super::id_signing_key::IdSigningKey;
 use super::mcp_auth_settings::McpAuthSettings;
 use super::mcp_policy::McpPolicy;
 use super::mcp_server::McpServer;
@@ -111,6 +112,10 @@ pub struct AisixSnapshot {
     /// — a singleton row the control plane writes only while its switch is
     /// on. Read through [`AisixSnapshot::excludes_estimated_usage`].
     pub usage_accounting: ResourceTable<UsageAccounting>,
+    /// The secret ids on the files, batches and fine-tuning surface are
+    /// signed with: `/aisix/<env>/id_signing_key/<env-id>` — a singleton
+    /// row.
+    pub id_signing_key: ResourceTable<IdSigningKey>,
 }
 
 impl AisixSnapshot {
@@ -143,6 +148,7 @@ impl AisixSnapshot {
             + self.budgets.len()
             + self.budget_policy.len()
             + self.usage_accounting.len()
+            + self.id_signing_key.len()
     }
 
     /// Whether estimated usage is kept out of token rate limits. Two rows

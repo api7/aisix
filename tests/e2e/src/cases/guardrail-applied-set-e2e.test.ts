@@ -5,6 +5,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startMockSls,
   startOpenAiUpstream,
@@ -95,6 +96,7 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
   let upstream: OpenAiUpstream | undefined;
   let realtime: RealtimeUpstream | undefined;
   let etcdReachable = false;
+  let callerKeyId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -185,11 +187,11 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
     });
 
     // Caller key LAST: it authenticating implies every row above is live.
-    await seed.createApiKey({
+    callerKeyId = (await seed.createApiKey({
       key_hash: sha256(KEY),
       allowed_models: ["*"],
       allowed_routes: ["*"],
-    });
+    })).id;
     const proxy = new ProxyClient(app.proxyUrl, KEY);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   }, 90_000);
@@ -355,8 +357,7 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
   test("a refusal on /v1/batches names the guardrail that refused it", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const status = await postJson("/v1/batches", {
-      model: "gas-batches",
-      input_file_id: "file-gas-in",
+      input_file_id: signedJobId("file-gas-in", "gas-batches", callerKeyId),
       endpoint: "/v1/chat/completions",
       completion_window: "24h",
       metadata: { note: FORBIDDEN },
@@ -400,8 +401,7 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
   test("an allowed /v1/batches request names the guardrail that screened it", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const status = await postJson("/v1/batches", {
-      model: "gas-batches",
-      input_file_id: "file-gas-in",
+      input_file_id: signedJobId("file-gas-in", "gas-batches", callerKeyId),
       endpoint: "/v1/chat/completions",
       completion_window: "24h",
     });

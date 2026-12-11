@@ -337,6 +337,8 @@ pub(crate) fn error_class(err: &ProxyError) -> &'static str {
         // Its `error.type` is the generic `api_error`, which would hide
         // the failure among every other gateway-side fault.
         ProxyError::SemanticDecisionFailed { .. } => "semantic_decision_failed",
+        // Same reason: a missing deployment secret, not a generic fault.
+        ProxyError::IdSigningKeyUnavailable => "id_signing_key_unavailable",
         other => other.kind(),
     }
 }
@@ -658,6 +660,9 @@ pub(crate) fn attempt_reached_upstream(err: &ProxyError) -> bool {
         | ProxyError::McpUserOAuth { .. }
         | ProxyError::ModelNotFound(_)
         | ProxyError::VideoNotFound(_)
+        | ProxyError::JobObjectNotFound(_)
+        | ProxyError::JobListForbidden(_)
+        | ProxyError::IdSigningKeyUnavailable
         | ProxyError::ModelForbidden(_)
         | ProxyError::ModelIpRestricted(_)
         | ProxyError::RouteIpRestricted(_)

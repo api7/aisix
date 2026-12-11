@@ -1218,6 +1218,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // so a real DP scrape surfaces UsageEvent throughput without
     // needing cp-api or an OTLP receiver in the loop.
     proxy_state = proxy_state.with_usage_sink(usage_sink.with_metrics((*metrics).clone()));
+    proxy_state = proxy_state.with_id_signing_key(cfg.id_signing_key.clone());
     // With no dp-manager, per-user MCP tokens and semantic session pins stay in
     // this process and do not survive a restart.
     if let Some(h) = heartbeat_cfg.as_ref() {
