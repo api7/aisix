@@ -1742,6 +1742,26 @@ impl ChatChunk {
             && self.logprobs.is_none()
     }
 
+    /// Carries nothing but reasoning state another publisher produced,
+    /// which a Chat Completions caller is never shown: no finish reason,
+    /// usage, or delta payload of any other kind.
+    pub fn carries_only_internal_state(&self) -> bool {
+        let d = &self.delta;
+        self.finish_reason.is_none()
+            && self.usage.is_none()
+            && !d.reasoning_blocks.is_empty()
+            && d.reasoning_blocks
+                .iter()
+                .all(|b| b.item.origin.publisher != crate::reasoning_state::Publisher::Claude)
+            && d.role.is_none()
+            && d.content.is_none()
+            && d.tool_calls.is_none()
+            && d.reasoning_content.is_none()
+            && d.audio.is_none()
+            && d.extra.is_empty()
+            && self.logprobs.is_none()
+    }
+
     /// This chunk as a renderer with one answer per response reads it: a
     /// later choice's delta, finish and logprobs are left out, and only
     /// what the stream as a whole reports (usage, tier) stays.

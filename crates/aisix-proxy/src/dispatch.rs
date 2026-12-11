@@ -351,6 +351,45 @@ pub(crate) fn is_first_party_anthropic(snapshot: &AisixSnapshot, model: &Model) 
     model.provider.as_deref() == Some("anthropic") && speaks_anthropic(snapshot, model)
 }
 
+/// Whether a Messages body forwarded natively to this target reaches an
+/// official Claude publisher, which refuses any thinking signature or
+/// redacted data it did not issue: Claude on a platform's own Messages
+/// routes, an `anthropic` key, or any key whose Messages base is
+/// Anthropic's own API host.
+pub(crate) fn messages_reach_claude(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+    platform: bool,
+) -> bool {
+    platform
+        || is_first_party_anthropic(snapshot, model)
+        || resolve_provider_key(snapshot, model)
+            .ok()
+            .and_then(|pk| resolve_base_url_for(&pk.value, ApiSurface::Messages).ok())
+            .and_then(|base| reqwest::Url::parse(&base).ok())
+            .is_some_and(|url| url.host_str() == Some("api.anthropic.com"))
+}
+
+/// The history of a Messages body forwarded natively to this target, with
+/// the reasoning-state envelopes it carries restored or removed
+/// ([`aisix_provider_anthropic::replay_envelopes`]).
+pub(crate) fn replay_native_envelopes<'a>(
+    state: &crate::state::ProxyState,
+    snapshot: &AisixSnapshot,
+    model: &Model,
+    platform: bool,
+    body: &'a serde_json::Value,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    let key = crate::job_ids::envelope_key(state, snapshot);
+    let provider_key = model.provider_key_id.as_deref().unwrap_or_default();
+    let target = if messages_reach_claude(snapshot, model, platform) {
+        aisix_provider_anthropic::EnvelopeTarget::Claude
+    } else {
+        aisix_provider_anthropic::EnvelopeTarget::Other { provider_key }
+    };
+    aisix_provider_anthropic::replay_envelopes(body, key.as_ref(), target)
+}
+
 /// Whether this Model's upstream serves `surface` natively — i.e. whether
 /// the caller's body may be forwarded verbatim instead of being translated
 /// through a provider bridge.

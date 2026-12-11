@@ -6712,6 +6712,11 @@ where
                     if reported && chunk.finish_reason.is_none() && chunk.has_no_payload() {
                         continue;
                     }
+                    // Another publisher's reasoning state has no place on
+                    // this wire; a chunk carrying only that is not a frame.
+                    if chunk.carries_only_internal_state() {
+                        continue;
+                    }
                     Some(chunk)
                 }
                 Err(err) => {

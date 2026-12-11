@@ -25,6 +25,7 @@ use aisix_core::MappedEffort;
 use aisix_gateway::content_part::{
     display_uri, parse_part, part_error, ContentPart, Media, MediaKind, MediaSource,
 };
+use aisix_gateway::reasoning_envelope::{is_envelope, CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
 };
@@ -2935,6 +2936,202 @@ pub fn strip_unsigned_thinking_blocks(body: &serde_json::Value) -> Cow<'_, serde
     Cow::Owned(body)
 }
 
+/// Where a native `/v1/messages` body is forwarded, for the reasoning-state
+/// envelopes its history carries ([`replay_envelopes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum EnvelopeTarget<'a> {
+    /// An official Claude publisher, which refuses any signature or
+    /// redacted data it did not issue.
+    Claude,
+    /// Any other endpoint that speaks the Messages wire, served by this
+    /// provider key.
+    Other { provider_key: &'a str },
+}
+
+/// Prepare the reasoning-state envelopes in a replayed Messages history for
+/// a natively forwarded body. An envelope never reaches an upstream:
+///
+/// - for a Claude target every `thinking` block signed with one and every
+///   `redacted_thinking` block carrying one is removed;
+/// - for another endpoint, a block whose envelope opens under `key` to a
+///   signature or redacted data that endpoint's provider key produced
+///   ([`seal_reasoning_blocks`]) gets it back in place. Anything else
+///   degrades to what that endpoint accepts today: a `thinking` block
+///   loses its signature (the empty one the block shape requires), and a
+///   `redacted_thinking` block is removed.
+///
+/// An assistant message left with no blocks is removed.
+pub fn replay_envelopes<'a>(
+    body: &'a serde_json::Value,
+    key: Option<&EnvelopeKey>,
+    target: EnvelopeTarget<'_>,
+) -> Cow<'a, serde_json::Value> {
+    use serde_json::Value;
+    let sealed = |b: &Value| {
+        match b.get("type").and_then(Value::as_str) {
+            Some("thinking") => b.get("signature"),
+            Some("redacted_thinking") => b.get("data"),
+            _ => None,
+        }
+        .and_then(Value::as_str)
+        .is_some_and(is_envelope)
+    };
+    let carries_one = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(sealed))
+            })
+        });
+    if !carries_one {
+        return Cow::Borrowed(body);
+    }
+    let restored = |block: &Value| -> Option<String> {
+        let EnvelopeTarget::Other { provider_key } = target else {
+            return None;
+        };
+        let field = if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            "signature"
+        } else {
+            "data"
+        };
+        let state = TurnState::open(block.get(field)?.as_str()?, key?)?;
+        state
+            .items
+            .into_iter()
+            .filter(|item| {
+                !provider_key.is_empty()
+                    && item.origin.provider_key.as_deref() == Some(provider_key)
+            })
+            .find_map(|item| match (field, item.block) {
+                ("signature", ReasoningBlock::Thinking { signature, .. }) => {
+                    signature.filter(|s| !s.is_empty())
+                }
+                ("data", ReasoningBlock::Redacted { data }) => Some(data),
+                _ => None,
+            })
+    };
+    let mut body = body.clone();
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        msgs.retain_mut(
+            |m| match m.get_mut("content").and_then(Value::as_array_mut) {
+                Some(blocks) if blocks.iter().any(sealed) => {
+                    blocks.retain_mut(|b| {
+                        if !sealed(b) {
+                            return true;
+                        }
+                        let is_thinking = b.get("type").and_then(Value::as_str) == Some("thinking");
+                        match (restored(b), target) {
+                            (_, EnvelopeTarget::Claude) => false,
+                            (Some(original), _) => {
+                                b[if is_thinking { "signature" } else { "data" }] = original.into();
+                                true
+                            }
+                            (None, _) if is_thinking => {
+                                b["signature"] = "".into();
+                                true
+                            }
+                            (None, _) => false,
+                        }
+                    });
+                    !blocks.is_empty()
+                }
+                _ => true,
+            },
+        );
+    }
+    Cow::Owned(body)
+}
+
+/// Seal the signature or redacted data of one Anthropic content block (a
+/// response block, or a streamed `content_block_start` block) that a
+/// non-Claude Messages endpoint returned, so the client holds an envelope
+/// only `provider_key` gets back ([`replay_envelopes`]). Only the signature
+/// or data is carried; the readable text stays the client's. Returns
+/// whether the block changed.
+pub fn seal_reasoning_block(
+    block: &mut serde_json::Value,
+    key: &EnvelopeKey,
+    provider_key: &str,
+) -> bool {
+    use serde_json::Value;
+    let origin = ReasoningOrigin::new(Publisher::Other, provider_key);
+    let (field, item) = match block.get("type").and_then(Value::as_str) {
+        Some("thinking") => match block.get("signature").and_then(Value::as_str) {
+            Some(sig) if !sig.is_empty() && !is_envelope(sig) => (
+                "signature",
+                ReasoningItem::thinking(origin, String::new(), Some(sig.to_owned())),
+            ),
+            _ => return false,
+        },
+        Some("redacted_thinking") => match block.get("data").and_then(Value::as_str) {
+            Some(data) if !data.is_empty() && !is_envelope(data) => {
+                ("data", ReasoningItem::redacted(origin, data.to_owned()))
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(envelope) = (TurnState {
+        items: vec![item],
+        fields: None,
+    })
+    .seal(key) else {
+        return false;
+    };
+    block[field] = envelope.into();
+    true
+}
+
+/// [`seal_reasoning_block`] over every block of a Messages response body.
+pub fn seal_reasoning_blocks(body: &mut serde_json::Value, key: &EnvelopeKey, provider_key: &str) {
+    if let Some(blocks) = body
+        .get_mut("content")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for block in blocks {
+            seal_reasoning_block(block, key, provider_key);
+        }
+    }
+}
+
+/// Seal a streamed event of a non-Claude Messages endpoint in place: the
+/// signature of a `signature_delta`, and the block a `content_block_start`
+/// opens ([`seal_reasoning_block`]). Returns whether the event changed.
+pub fn seal_reasoning_event(
+    event: &mut serde_json::Value,
+    key: &EnvelopeKey,
+    provider_key: &str,
+) -> bool {
+    use serde_json::Value;
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => event
+            .get_mut("content_block")
+            .is_some_and(|block| seal_reasoning_block(block, key, provider_key)),
+        Some("content_block_delta") => {
+            let Some(delta) = event
+                .get_mut("delta")
+                .filter(|d| d.get("type").and_then(Value::as_str) == Some("signature_delta"))
+            else {
+                return false;
+            };
+            let mut block = serde_json::json!({
+                "type": "thinking",
+                "signature": delta.get("signature").cloned().unwrap_or(Value::Null),
+            });
+            if !seal_reasoning_block(&mut block, key, provider_key) {
+                return false;
+            }
+            delta["signature"] = block["signature"].take();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Drop the client's billing-header attribution line from an Anthropic
 /// `/v1/messages` body's `system` field, returning the body unchanged
 /// (borrowed) when there is nothing to drop.
@@ -3034,7 +3231,12 @@ pub fn strip_billing_header_attribution(body: &serde_json::Value) -> Cow<'_, ser
 pub fn parse_inbound_request(
     body: &serde_json::Value,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Dispatch, CacheMarkers::Drop)
+    parse_inbound(
+        body,
+        InboundUse::Dispatch,
+        CacheMarkers::Drop,
+        EnvelopeReplay::NONE,
+    )
 }
 
 /// What a translation does with the caller's `cache_control` prompt-cache
@@ -3071,7 +3273,36 @@ pub fn parse_inbound_request_with(
     body: &serde_json::Value,
     markers: CacheMarkers,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Dispatch, markers)
+    parse_inbound(body, InboundUse::Dispatch, markers, EnvelopeReplay::NONE)
+}
+
+/// Where a replayed reasoning-state envelope
+/// ([`aisix_gateway::reasoning_envelope`]) is opened, and the provider key
+/// of the attempt it is restored for.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvelopeReplay<'a> {
+    pub key: Option<&'a EnvelopeKey>,
+    pub provider_key: &'a str,
+}
+
+impl EnvelopeReplay<'_> {
+    pub const NONE: EnvelopeReplay<'static> = EnvelopeReplay {
+        key: None,
+        provider_key: "",
+    };
+}
+
+/// [`parse_inbound_request_with`] that also opens each envelope a replayed
+/// `thinking` signature or `redacted_thinking` data carries and gives the
+/// assistant turn the part of it the attempt's provider key can read
+/// ([`TurnState::restore_onto`]). An envelope that does not open carries
+/// nothing; the block's readable text is replayed as before.
+pub fn parse_inbound_request_replaying(
+    body: &serde_json::Value,
+    markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
+) -> Result<ChatFormat, AnthropicInboundError> {
+    parse_inbound(body, InboundUse::Dispatch, markers, replay)
 }
 
 /// The same parse, for the **input guardrail scan**: an assistant turn's
@@ -3088,13 +3319,19 @@ pub fn parse_inbound_request_with(
 pub fn parse_inbound_request_for_scan(
     body: &serde_json::Value,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Scan, CacheMarkers::Drop)
+    parse_inbound(
+        body,
+        InboundUse::Scan,
+        CacheMarkers::Drop,
+        EnvelopeReplay::NONE,
+    )
 }
 
 fn parse_inbound(
     body: &serde_json::Value,
     purpose: InboundUse,
     markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
 ) -> Result<ChatFormat, AnthropicInboundError> {
     use serde_json::Value;
     let obj = body.as_object().ok_or(AnthropicInboundError::NotAnObject)?;
@@ -3154,7 +3391,7 @@ fn parse_inbound(
                 translate_user_blocks(blocks, markers, &mut messages);
             }
             ("assistant", Some(Value::Array(blocks))) => {
-                messages.push(translate_assistant_blocks(blocks, purpose, markers));
+                messages.push(translate_assistant_blocks(blocks, purpose, markers, replay));
             }
             ("system", Some(Value::Array(blocks))) => {
                 let content = m.get("content").unwrap_or(&Value::Null);
@@ -3557,6 +3794,7 @@ fn translate_assistant_blocks(
     blocks: &[serde_json::Value],
     purpose: InboundUse,
     markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
 ) -> ChatMessage {
     use serde_json::Value;
     let mut text = String::new();
@@ -3565,6 +3803,10 @@ fn translate_assistant_blocks(
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut reasoning: Vec<&str> = Vec::new();
     let mut reasoning_blocks: Vec<ReasoningItem> = Vec::new();
+    let mut carried: Vec<TurnState> = Vec::new();
+    let mut open_envelope = |value: &str| {
+        carried.extend(replay.key.and_then(|key| TurnState::open(value, key)));
+    };
     let replayed = ReasoningOrigin {
         publisher: Publisher::Claude,
         provider_key: None,
@@ -3601,11 +3843,13 @@ fn translate_assistant_blocks(
                             if !t.is_empty() {
                                 reasoning.push(t);
                             }
-                            if let Some(signature) = block
+                            let signature = block
                                 .get("signature")
                                 .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
+                                .filter(|s| !s.is_empty());
+                            if let Some(envelope) = signature.filter(|s| is_envelope(s)) {
+                                open_envelope(envelope);
+                            } else if let Some(signature) = signature {
                                 reasoning_blocks.push(ReasoningItem::thinking(
                                     replayed.clone(),
                                     t.to_owned(),
@@ -3624,8 +3868,12 @@ fn translate_assistant_blocks(
                         .and_then(Value::as_str)
                         .filter(|d| !d.is_empty()),
                 ) {
-                    reasoning_blocks
-                        .push(ReasoningItem::redacted(replayed.clone(), data.to_owned()));
+                    if is_envelope(data) {
+                        open_envelope(data);
+                    } else {
+                        reasoning_blocks
+                            .push(ReasoningItem::redacted(replayed.clone(), data.to_owned()));
+                    }
                 }
             }
             other => {
@@ -3662,6 +3910,9 @@ fn translate_assistant_blocks(
         );
     }
     msg.reasoning_blocks = reasoning_blocks;
+    for state in carried {
+        state.restore_onto(&mut msg, replay.provider_key);
+    }
     msg
 }
 
@@ -3730,6 +3981,52 @@ pub fn chat_response_into_anthropic_json(
     resp: &ChatResponse,
     model_display_name: &str,
 ) -> serde_json::Value {
+    chat_response_into_anthropic_json_with(resp, model_display_name, None)
+}
+
+/// The fields of a chat message a Messages response renders itself, and
+/// the generated media (`images`, `audio`) it discards; whatever else an
+/// upstream put on the message travels in the turn's envelope.
+const MESSAGES_RENDERED_FIELDS: &[&str] = &[
+    "tool_calls",
+    "reasoning_content",
+    "refusal",
+    "images",
+    "audio",
+];
+
+/// The reasoning state of a translated turn a Messages client cannot be
+/// shown, sealed for it to hand back
+/// ([`aisix_gateway::reasoning_envelope`]): every reasoning item another
+/// publisher produced and the message fields Messages does not render, as
+/// returned by `provider_key`'s upstream. Claude's own thinking is rendered
+/// as its own blocks instead. `None` when there is none, or no key.
+pub fn messages_turn_envelope(
+    message: &ChatMessage,
+    provider_key: &str,
+    key: Option<&EnvelopeKey>,
+) -> Option<String> {
+    TurnState {
+        items: message
+            .reasoning_blocks
+            .iter()
+            .filter(|item| item.origin.publisher != Publisher::Claude)
+            .cloned()
+            .collect(),
+        fields: CarriedFields::unrendered(&message.extra, MESSAGES_RENDERED_FIELDS, provider_key),
+    }
+    .seal(key?)
+}
+
+/// [`chat_response_into_anthropic_json`] carrying the turn's sealed
+/// reasoning state (`envelope`, from [`messages_turn_envelope`]): as the
+/// `signature` of the thinking block holding the readable reasoning, or,
+/// when there is none, as the `data` of a `redacted_thinking` block.
+pub fn chat_response_into_anthropic_json_with(
+    resp: &ChatResponse,
+    model_display_name: &str,
+    envelope: Option<&str>,
+) -> serde_json::Value {
     let refusal = resp
         .message
         .extra
@@ -3744,8 +4041,9 @@ pub fn chat_response_into_anthropic_json(
     // ahead of the text and tool_use it produced. Claude's own thinking
     // comes back as it was issued, signature and redacted blocks included,
     // so the client can replay it. Reasoning from anyone else carries no
-    // signature the client could replay to Claude, so `signature` is the
-    // empty string the block shape still requires.
+    // signature the client could replay to Claude: its block is signed with
+    // the turn's envelope, or with the empty string the block shape still
+    // requires when there is none.
     let claude_blocks: Vec<serde_json::Value> = resp
         .message
         .reasoning_blocks
@@ -3753,14 +4051,18 @@ pub fn chat_response_into_anthropic_json(
         .filter_map(ReasoningItem::claude_block)
         .map(|b| b.anthropic_json())
         .collect();
+    let mut envelope = envelope;
     if !claude_blocks.is_empty() {
         content.extend(claude_blocks);
     } else if let Some(reasoning) = resp.message.reasoning_text() {
         content.push(serde_json::json!({
             "type": "thinking",
             "thinking": reasoning,
-            "signature": "",
+            "signature": envelope.take().unwrap_or_default(),
         }));
+    }
+    if let Some(data) = envelope {
+        content.push(serde_json::json!({"type": "redacted_thinking", "data": data}));
     }
 
     if let Some(text) = resp.message.text().filter(|s| !s.is_empty()) {
@@ -3906,6 +4208,49 @@ pub struct AnthropicSseEncoder {
     seen_cache_creation_tokens: u32,
     seen_cache_read_tokens: u32,
     usage_seen: bool,
+    /// The turn's reasoning state another publisher produced, sealed into
+    /// the stream for the client to hand back. `None` without a key.
+    carrier: Option<StateCarrier>,
+}
+
+/// Collects a translated stream's reasoning state and seals what has not
+/// been sent yet ([`messages_turn_envelope`] for a stream).
+#[derive(Debug)]
+struct StateCarrier {
+    key: EnvelopeKey,
+    provider_key: String,
+    items: Vec<ReasoningItem>,
+    items_sent: usize,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl StateCarrier {
+    fn fold(&mut self, delta: &ChatDelta) {
+        for item in &delta.reasoning_blocks {
+            aisix_gateway::reasoning_state::fold_delta(&mut self.items, item);
+        }
+        for (key, value) in &delta.extra {
+            if !MESSAGES_RENDERED_FIELDS.contains(&key.as_str()) {
+                CarriedFields::merge_streamed(&mut self.fields, key, value);
+            }
+        }
+    }
+
+    /// The envelope for the state not sealed yet, marking it sent.
+    fn take(&mut self) -> Option<String> {
+        let items = self.items[self.items_sent.min(self.items.len())..]
+            .iter()
+            .filter(|item| item.origin.publisher != Publisher::Claude)
+            .cloned()
+            .collect();
+        self.items_sent = self.items.len();
+        let fields = std::mem::take(&mut self.fields);
+        TurnState {
+            items,
+            fields: CarriedFields::unrendered(&fields, &[], &self.provider_key),
+        }
+        .seal(&self.key)
+    }
 }
 
 impl AnthropicSseEncoder {
@@ -3942,7 +4287,23 @@ impl AnthropicSseEncoder {
             seen_cache_creation_tokens: 0,
             seen_cache_read_tokens: 0,
             usage_seen: false,
+            carrier: None,
         }
+    }
+
+    /// Carry the reasoning state another publisher returns, sealed under
+    /// `key` for `provider_key`: on the signature of the thinking block
+    /// holding the readable reasoning before it stops, and what remains
+    /// at the end of the turn as a `redacted_thinking` block.
+    pub fn with_state_carrier(mut self, key: Option<EnvelopeKey>, provider_key: &str) -> Self {
+        self.carrier = key.map(|key| StateCarrier {
+            key,
+            provider_key: provider_key.to_owned(),
+            items: Vec::new(),
+            items_sent: 0,
+            fields: serde_json::Map::new(),
+        });
+        self
     }
 
     /// Translate one chunk into the Anthropic SSE events to emit.
@@ -3979,6 +4340,9 @@ impl AnthropicSseEncoder {
         }
 
         let mut events = Vec::new();
+        if let Some(carrier) = self.carrier.as_mut() {
+            carrier.fold(&chunk.delta);
+        }
 
         // Claude's own thinking streams from its reasoning state, whose
         // text is exactly what the signature covers; any other reasoning
@@ -4215,6 +4579,7 @@ impl AnthropicSseEncoder {
         // ── Finish ──
         if let Some(fr) = &chunk.finish_reason {
             self.close_open_blocks(&mut events);
+            self.flush_carrier(&mut events);
 
             let stop_reason = anthropic_stop_reason(fr, self.refused);
             if self.usage_seen {
@@ -4350,14 +4715,41 @@ impl AnthropicSseEncoder {
             self.sent_message_start = true;
         }
         self.close_open_blocks(&mut events);
+        self.flush_carrier(&mut events);
         events.extend(self.closing_pair("end_turn"));
         events
     }
 
     fn close_thinking_block(&mut self, events: &mut Vec<AnthropicSseEvent>) {
-        self.thinking_item = None;
+        let claude_item = self.thinking_item.take().is_some();
         if let Some(idx) = self.thinking_block_index.take() {
+            if !claude_item {
+                self.sign_with_envelope(events, idx);
+            }
             events.push(content_block_stop_event(idx));
+        }
+    }
+
+    /// A `signature_delta` carrying the state sealed so far, for the
+    /// thinking block `idx` that holds another publisher's reasoning.
+    fn sign_with_envelope(&mut self, events: &mut Vec<AnthropicSseEvent>, idx: usize) {
+        if let Some(signature) = self.carrier.as_mut().and_then(StateCarrier::take) {
+            events.push(AnthropicSseEvent {
+                event: "content_block_delta",
+                data: serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "signature_delta", "signature": signature},
+                }),
+            });
+        }
+    }
+
+    /// The state left unsealed at the end of the turn, as a
+    /// `redacted_thinking` block.
+    fn flush_carrier(&mut self, events: &mut Vec<AnthropicSseEvent>) {
+        if let Some(data) = self.carrier.as_mut().and_then(StateCarrier::take) {
+            self.redacted_block(events, &data);
         }
     }
 
@@ -4381,8 +4773,13 @@ impl AnthropicSseEncoder {
     /// of its own.
     fn close_open_blocks(&mut self, events: &mut Vec<AnthropicSseEvent>) {
         let mut open: Vec<usize> = Vec::new();
-        self.thinking_item = None;
-        open.extend(self.thinking_block_index.take());
+        let claude_item = self.thinking_item.take().is_some();
+        if let Some(idx) = self.thinking_block_index.take() {
+            if !claude_item {
+                self.sign_with_envelope(events, idx);
+            }
+            open.push(idx);
+        }
         open.extend(self.text_block_index.take());
         open.extend(
             self.tool_calls
@@ -4426,6 +4823,8 @@ impl AnthropicSseEncoder {
                         "delta": {"type": "signature_delta", "signature": signature},
                     }),
                 });
+            } else {
+                self.sign_with_envelope(events, idx);
             }
             events.push(content_block_stop_event(idx));
         }
