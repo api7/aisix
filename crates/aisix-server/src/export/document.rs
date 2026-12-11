@@ -342,6 +342,16 @@ pub fn build_export_document(
         |_| String::new(),
         |_, _| {}
     );
+    // Every id the gateway handed out on the files, batches and
+    // fine-tuning surface is signed with it, so a file-mode gateway needs
+    // the same secret for those ids to keep working.
+    export!(
+        id_signing_key,
+        "id_signing_key",
+        "ID_SIGNING_KEY",
+        |_| String::new(),
+        |doc, ctx| { redact_top_level(doc, "secret", ctx) }
+    );
     export!(pricing, "pricing", "PRICING", |p| p.key.clone(), |_, _| {});
     export!(
         global_collections,

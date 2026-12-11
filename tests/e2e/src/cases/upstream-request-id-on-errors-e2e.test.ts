@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   eventStreamException,
   slsLogsFor,
   spawnApp,
@@ -188,6 +189,7 @@ describe("the provider's request id on failed attempts and token counts", () => 
   let upstream: Server | undefined;
   let sls: MockSls | undefined;
   let etcdReachable = false;
+  let callerKeyId = "";
   const auth = { authorization: `Bearer ${CALLER}` };
 
   async function json(path: string, body: Record<string, unknown>): Promise<Sent> {
@@ -303,7 +305,7 @@ describe("the provider's request id on failed attempts and token counts", () => 
     }
 
     // Seeded last: this key authenticating implies the whole seed set.
-    await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
+    callerKeyId = (await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: auth });
       await res.text();
@@ -356,8 +358,7 @@ describe("the provider's request id on failed attempts and token counts", () => 
   test("an upstream error the jobs surface relays carries the provider's request id", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await json("/v1/batches", {
-      model: OPENAI,
-      input_file_id: "file-urid",
+      input_file_id: signedJobId("file-urid", OPENAI, callerKeyId),
       endpoint: "/v1/chat/completions",
       completion_window: "24h",
     });

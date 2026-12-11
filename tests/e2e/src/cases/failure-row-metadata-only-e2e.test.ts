@@ -7,6 +7,7 @@ import { WebSocket as WsClient } from "ws";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   expectFailureRowsNamed,
   spawnApp,
   startMcpUpstream,
@@ -43,6 +44,7 @@ describe("failure rows name the failure under metadata_only", () => {
   const upstreams: OpenAiUpstream[] = [];
   let mcpUpstream: McpUpstream | undefined;
   let etcdReachable = false;
+  let callerKeyId = "";
 
   async function fixedUpstream(
     status: number,
@@ -223,7 +225,7 @@ describe("failure rows name the failure under metadata_only", () => {
       enabled: true,
     });
 
-    await seed.createApiKey({
+    callerKeyId = (await seed.createApiKey({
       key_hash: hash(CALLER),
       allowed_models: ["*"],
       allowed_routes: [
@@ -235,7 +237,7 @@ describe("failure rows name the failure under metadata_only", () => {
       ],
       allowed_agents: ["*"],
       mcp_access: { allow: ["*"] },
-    });
+    })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
         headers: { authorization: `Bearer ${CALLER}` },
@@ -300,7 +302,9 @@ describe("failure rows name the failure under metadata_only", () => {
 
   test("jobs: a relayed upstream failure carries what the upstream said", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const r = await post("/v1/batches?model=meta-jobs-500", { input_file_id: "f" });
+    const r = await post("/v1/batches", {
+      input_file_id: signedJobId("f", "meta-jobs-500", callerKeyId),
+    });
     expect(r.status).toBe(500);
     expect(r.text).toBe(jsonError);
     const row = await rowOf(r.requestId, "the jobs row");

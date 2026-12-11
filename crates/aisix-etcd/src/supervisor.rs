@@ -2529,6 +2529,7 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = src;
     for e in models.entries() {
         dst.models.insert_arc(e);
@@ -2596,6 +2597,9 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
     for e in usage_accounting.entries() {
         dst.usage_accounting.insert_arc(e);
     }
+    for e in id_signing_key.entries() {
+        dst.id_signing_key.insert_arc(e);
+    }
 }
 
 /// Remove `(kind, id)` from `snap`.
@@ -2628,6 +2632,7 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = snap;
     match kind {
         "models" => {
@@ -2698,6 +2703,9 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
         }
         "usage_accounting" => {
             usage_accounting.remove(id);
+        }
+        "id_signing_key" => {
+            id_signing_key.remove(id);
         }
         _ => {}
     }
@@ -2778,6 +2786,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = snap;
     match kind {
         "models" => models.get_by_id(id).is_some(),
@@ -2802,6 +2811,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         "budgets" => budgets.get_by_id(id).is_some(),
         "budget_policy" => budget_policy.get_by_id(id).is_some(),
         "usage_accounting" => usage_accounting.get_by_id(id).is_some(),
+        "id_signing_key" => id_signing_key.get_by_id(id).is_some(),
         _ => false,
     }
 }
@@ -2845,6 +2855,7 @@ fn resource_counts(snap: &AisixSnapshot) -> BTreeMap<String, usize> {
         ("budgets", snap.budgets.len()),
         ("budget_policy", snap.budget_policy.len()),
         ("usage_accounting", snap.usage_accounting.len()),
+        ("id_signing_key", snap.id_signing_key.len()),
     ] {
         if n > 0 {
             counts.insert(kind.to_string(), n);

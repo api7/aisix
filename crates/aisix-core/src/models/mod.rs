@@ -23,6 +23,7 @@ pub mod claim_mapping;
 pub mod embedding;
 pub mod ensemble;
 pub mod guardrail;
+pub mod id_signing_key;
 pub mod mcp_auth_settings;
 pub mod mcp_policy;
 pub mod mcp_ref;
@@ -66,6 +67,7 @@ pub use guardrail::{
     KeywordConfig, KeywordPattern, LakeraConfig, OpenaiModerationConfig, PiiConfig,
     PiiCustomPattern, PiiDetectorConfig, PresidioConfig, PresidioEntityConfig, SemanticConfig,
 };
+pub use id_signing_key::IdSigningKey;
 pub use mcp_auth_settings::{McpAnonymousAccess, McpAuthSettings, McpServerAllowlist};
 pub use mcp_policy::{McpAccess, McpPolicy, McpPolicyScope};
 pub use mcp_ref::{LiveMcpServerIndex, McpServerIndex, McpToolRef};
@@ -109,16 +111,16 @@ pub use schema::{
     validate_budget_policy_lenient, validate_cache_policy, validate_cache_policy_lenient,
     validate_claim_mapping, validate_claim_mapping_lenient, validate_guardrail,
     validate_guardrail_attachment, validate_guardrail_attachment_lenient,
-    validate_guardrail_lenient, validate_mcp_auth_settings, validate_mcp_auth_settings_lenient,
-    validate_mcp_policy, validate_mcp_policy_lenient, validate_mcp_server,
-    validate_mcp_server_lenient, validate_model, validate_model_lenient,
-    validate_observability_exporter, validate_observability_exporter_lenient,
-    validate_oidc_provider, validate_oidc_provider_lenient, validate_passthrough_route,
-    validate_passthrough_route_lenient, validate_pricing, validate_pricing_lenient,
-    validate_provider_key, validate_provider_key_lenient, validate_rate_limit_policy,
-    validate_rate_limit_policy_lenient, validate_team, validate_team_lenient,
-    validate_usage_accounting, validate_usage_accounting_lenient, validate_user,
-    validate_user_lenient, SchemaError,
+    validate_guardrail_lenient, validate_id_signing_key, validate_id_signing_key_lenient,
+    validate_mcp_auth_settings, validate_mcp_auth_settings_lenient, validate_mcp_policy,
+    validate_mcp_policy_lenient, validate_mcp_server, validate_mcp_server_lenient, validate_model,
+    validate_model_lenient, validate_observability_exporter,
+    validate_observability_exporter_lenient, validate_oidc_provider,
+    validate_oidc_provider_lenient, validate_passthrough_route, validate_passthrough_route_lenient,
+    validate_pricing, validate_pricing_lenient, validate_provider_key,
+    validate_provider_key_lenient, validate_rate_limit_policy, validate_rate_limit_policy_lenient,
+    validate_team, validate_team_lenient, validate_usage_accounting,
+    validate_usage_accounting_lenient, validate_user, validate_user_lenient, SchemaError,
 };
 pub use semantic::{
     Aggregation, ClassifierType, DistanceMetric, EmbeddingFailureMode, OnEmbeddingFailure,

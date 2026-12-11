@@ -463,7 +463,7 @@ describe("resolved resource tags", () => {
     try {
       await budget(modelBudgetId, "model_tag:relay", name);
       await waitForWrites();
-      const job = await fetch(`${app.proxyUrl}/v1/files?model=${name}`, {
+      const job = await fetch(`${app.proxyUrl}/v1/batches?model=${name}`, {
         headers: { "x-aisix-api-key": CALLER },
       });
       expect(job.status).toBe(429);

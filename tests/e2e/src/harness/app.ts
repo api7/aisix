@@ -9,6 +9,7 @@ import { stringify as yamlStringify } from "yaml";
 import { pickFreePorts } from "./ports.js";
 import { EtcdClient, etcdEndpoint } from "./etcd.js";
 import { harnessRequest } from "./http.js";
+import { E2E_ID_SIGNING_KEY } from "./job-ids.js";
 
 export interface AppOverrides {
   /**
@@ -32,6 +33,13 @@ export interface AppOverrides {
   prometheusPath?: string;
   /** Extra raw config keys merged into the YAML at the top level. */
   extra?: Record<string, unknown>;
+  /**
+   * The startup `id_signing_key` the files / batches / fine-tuning surface
+   * signs its ids with. Defaults to {@link E2E_ID_SIGNING_KEY}, so every
+   * case can drive that surface; `null` leaves it unset, for a case that
+   * seeds an `id_signing_key` resource instead or wants the 503.
+   */
+  idSigningKey?: string | null;
   /**
    * `proxy.real_ip` block (#492). Merged into the base proxy config so
    * the listener addr is preserved. Configures nginx-style trusted-proxy
@@ -458,6 +466,9 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
           }
         : {}),
     },
+    ...(overrides.idSigningKey === null
+      ? {}
+      : { id_signing_key: overrides.idSigningKey ?? E2E_ID_SIGNING_KEY }),
     admin: adminEnabled
       ? { addr: `127.0.0.1:${adminPort}`, admin_keys: [adminKey] }
       : { addr: `127.0.0.1:${adminPort}`, enabled: false },

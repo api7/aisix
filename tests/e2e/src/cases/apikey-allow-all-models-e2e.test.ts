@@ -55,8 +55,8 @@ describe("api key allow_all_models: every model, including ones added later", ()
 
   // No `model` hint: the jobs surface falls back to the first direct model
   // the key may use, which is the candidate filter under test.
-  const listFiles = (plaintext: string) =>
-    fetch(`${app!.proxyUrl}/v1/files`, {
+  const listBatches = (plaintext: string) =>
+    fetch(`${app!.proxyUrl}/v1/batches`, {
       headers: { authorization: `Bearer ${plaintext}` },
     });
 
@@ -121,11 +121,11 @@ describe("api key allow_all_models: every model, including ones added later", ()
     if (!etcdReachable || !app || !upstream) return ctx.skip();
 
     const before = upstream.receivedRequests.length;
-    expect((await listFiles(KEYS.all)).status).toBe(200);
+    expect((await listBatches(KEYS.all)).status).toBe(200);
     expect(
       upstream.receivedRequests
         .slice(before)
-        .some((r) => r.method === "GET" && r.path.startsWith("/v1/files")),
+        .some((r) => r.method === "GET" && r.path.startsWith("/v1/batches")),
     ).toBe(true);
   });
 
@@ -135,6 +135,6 @@ describe("api key allow_all_models: every model, including ones added later", ()
     // The model exists, so a 403 is authorization and not "not found".
     expect((await chat(KEYS.emptyIds, LATE_MODEL)).status).toBe(403);
     expect(await listedNames(KEYS.emptyIds)).toEqual([]);
-    expect((await listFiles(KEYS.emptyIds)).status).toBe(400);
+    expect((await listBatches(KEYS.emptyIds)).status).toBe(400);
   });
 });

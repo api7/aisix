@@ -5,6 +5,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startA2aUpstream,
   startMockSls,
@@ -119,6 +120,7 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
   let streamUp: OpenAiUpstream | undefined;
   const upstreams: OpenAiUpstream[] = [];
   let etcdReachable = false;
+  let callerKeyId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -219,12 +221,12 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     }
 
     // Caller key LAST: it authenticating implies every row above is live.
-    await seed.createApiKey({
+    callerKeyId = (await seed.createApiKey({
       key_hash: sha256(KEY),
       allowed_models: ["*"],
       allowed_routes: ["*"],
       allowed_agents: ["*"],
-    });
+    })).id;
     const proxy = new ProxyClient(app.proxyUrl, KEY);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   }, 90_000);
@@ -365,8 +367,7 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
   test("/v1/batches: the job body and its reply are reported", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await postJson("/v1/batches", {
-      model: "pmu-batches",
-      input_file_id: "file-pmu-in",
+      input_file_id: signedJobId("file-pmu-in", "pmu-batches", callerKeyId),
       endpoint: "/v1/chat/completions",
       completion_window: "24h",
       metadata: { note: PROMPT },

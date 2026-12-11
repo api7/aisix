@@ -5,6 +5,7 @@ import {
   ProxyClient,
   SeedClient,
   scrapeMetrics,
+  signedJobId,
   spawnApp,
   startMockControlPlane,
   startMockSls,
@@ -40,6 +41,7 @@ interface Stack {
   primary: OpenAiUpstream;
   secondary: OpenAiUpstream;
   batch: OpenAiUpstream;
+  keyId: string;
 }
 
 /** A managed gateway of its own, so admission state never carries between tests. */
@@ -111,7 +113,7 @@ async function seedStack(etcd: EtcdClient, started: Partial<Stack>): Promise<Sta
       throw error;
     }
   });
-  return { app, cp, sls, primary, secondary, batch };
+  return { app, cp, sls, primary, secondary, batch, keyId };
 }
 
 async function stopStack(stack: Partial<Stack> | undefined): Promise<void> {
@@ -253,7 +255,7 @@ describe("control-plane usage admission", () => {
     }
   });
 
-  async function batchAdmission({ app, cp, batch }: Stack): Promise<void> {
+  async function batchAdmission({ app, cp, batch, keyId }: Stack): Promise<void> {
     const manager = cp;
     const admissions: TelemetryAdmissionRequest[] = [];
     manager.telemetryAdmission = (body) => {
@@ -263,8 +265,8 @@ describe("control-plane usage admission", () => {
     await waitConfigPropagation(async () => sumMetric(await scrapeMetrics(app!.metricsUrl), "aisix_usage_delivery_unhealthy_seconds") === 0);
 
     const requestId = "retrieve-batch";
-    const reply = await fetch(`${app.proxyUrl}/v1/batches/batch-quota`, {
-      headers: { authorization: `Bearer ${KEY}`, "x-aisix-model": "admission-batch", "x-aisix-request-id": requestId },
+    const reply = await fetch(`${app.proxyUrl}/v1/batches/${signedJobId("batch-quota", "admission-batch", keyId)}`, {
+      headers: { authorization: `Bearer ${KEY}`, "x-aisix-request-id": requestId },
     });
     expect(reply.status).toBe(200);
     expect((await reply.json()).status).toBe("completed");

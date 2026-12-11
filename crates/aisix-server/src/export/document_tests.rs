@@ -303,6 +303,11 @@ fn every_other_kind() -> Vec<RawEntry> {
             json!({"exclude_estimated_usage": true}),
         ),
         (
+            "/aisix/id_signing_key",
+            ENV,
+            json!({"secret": "0123456789abcdef0123456789abcdef"}),
+        ),
+        (
             "/aisix/pricing",
             PRICE,
             json!({"key": "openai/gpt-4o", "input_per_1k": 5, "output_per_1k": 15}),
@@ -349,6 +354,7 @@ fn every_kind_the_gateway_reads_is_exported_except_budgets() {
         ("users", USER),
         ("budget_policy", ENV),
         ("usage_accounting", ENV),
+        ("id_signing_key", ENV),
         ("pricing", PRICE),
     ] {
         assert_eq!(find(&doc, kind)[0]["id"], json!(id), "{kind}");
@@ -356,6 +362,11 @@ fn every_kind_the_gateway_reads_is_exported_except_budgets() {
     assert_eq!(
         find(&doc, "usage_accounting")[0]["exclude_estimated_usage"],
         json!(true)
+    );
+    let secret = find(&doc, "id_signing_key")[0]["secret"].clone();
+    assert!(
+        secret.as_str().is_some_and(|s| s.starts_with("${")),
+        "the signing secret is exported as a placeholder, got {secret}"
     );
     assert_eq!(
         doc.global_collections,
@@ -382,10 +393,17 @@ fn every_kind_the_gateway_reads_is_exported_except_budgets() {
 fn every_exported_kind_loads_back_from_the_file() {
     let doc = export_entries(&every_other_kind());
     let yaml = super::super::yaml_emit::emit_yaml(&doc).unwrap();
-    let entries = aisix_etcd::file_source::read_str(&yaml, "exported.yaml", 1, &|_| None)
+    // The signing secret is the one placeholder in this file; the operator
+    // supplies it.
+    let supplied = |name: &str| {
+        name.contains("ID_SIGNING_KEY")
+            .then(|| "0123456789abcdef0123456789abcdef".to_string())
+    };
+    let entries = aisix_etcd::file_source::read_str(&yaml, "exported.yaml", 1, &supplied)
         .unwrap_or_else(|e| panic!("{e}\n{yaml}"));
     let (loaded, stats) = build_snapshot(&aisix_etcd::file_source::prefixes(), &entries);
     assert!(stats.rejections.is_empty(), "{:?}", stats.rejections);
+    assert!(loaded.id_signing_key.get_by_id(ENV).is_some());
     assert!(loaded.teams.get_by_id(TEAM).is_some());
     assert!(loaded.users.get_by_id(USER).is_some());
     assert!(loaded.budget_policy.get_by_id(ENV).is_some());

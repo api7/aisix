@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -18,7 +19,7 @@ import {
 // family, each through its own minted alias, and reads the whole metrics
 // dump afterwards — chat included (`wildcard-identity` pins its streamed
 // series), and the jobs surface, whose routing model arrives as a query
-// or header hint or inside a caller-supplied gateway id.
+// or header hint or inside a gateway id the caller sends back.
 
 const CALLER_PLAINTEXT = "sk-wildcard-metric-family-caller";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -76,10 +77,10 @@ describe("wildcard-served success metrics label as the row across the endpoint f
 
   const get = (path: string): Call => () => fetch(`${app!.proxyUrl}${path}`, { headers: auth });
 
-  // A gateway-minted jobs id, `aisix-<base64url("<raw>;model,<model>")>`,
-  // is sent back by the caller — so the model inside it is caller-supplied.
-  const routedId = (raw: string, model: string) =>
-    `aisix-${Buffer.from(`${raw};model,${model}`).toString("base64url")}`;
+  // A gateway-minted jobs id names the model it routes through; the caller
+  // sends it back on every later call.
+  let callerKeyId = "";
+  const routedId = (raw: string, model: string) => signedJobId(raw, model, callerKeyId);
 
   const multipart = (path: string, fields: Record<string, string>, file: string): Call => () => {
     const form = new FormData();
@@ -122,18 +123,23 @@ describe("wildcard-served success metrics label as the row across the endpoint f
     ],
     [
       "batches",
-      json("/v1/batches?model=wfam/minted-batches", {
-        input_file_id: "file-raw",
-        endpoint: "/v1/chat/completions",
-        completion_window: "24h",
-      }),
+      () =>
+        json("/v1/batches", {
+          input_file_id: routedId("file-raw", "wfam/minted-batches"),
+          endpoint: "/v1/chat/completions",
+          completion_window: "24h",
+        })(),
     ],
     [
       "fine_tuning/jobs",
-      json("/v1/fine_tuning/jobs?model=wfam/minted-finetune", { model: "base-model", training_file: "file-raw" }),
+      () =>
+        json("/v1/fine_tuning/jobs", {
+          model: "base-model",
+          training_file: routedId("file-raw", "wfam/minted-finetune"),
+        })(),
     ],
-    ["files/:id", get(`/v1/files/${routedId("file-raw", "wfam/minted-file-id")}`)],
-    ["batches/:id", get(`/v1/batches/${routedId("batch-raw", "wfam/minted-batch-id")}`)],
+    ["files/:id", () => get(`/v1/files/${routedId("file-raw", "wfam/minted-file-id")}`)()],
+    ["batches/:id", () => get(`/v1/batches/${routedId("batch-raw", "wfam/minted-batch-id")}`)()],
   ];
 
   beforeAll(async () => {
@@ -171,7 +177,7 @@ describe("wildcard-served success metrics label as the row across the endpoint f
 
     // Seeded last: once it authenticates, both rows are in the snapshot
     // (tests/e2e/AGENTS.md).
-    await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
+    callerKeyId = (await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: auth });
       await res.arrayBuffer();

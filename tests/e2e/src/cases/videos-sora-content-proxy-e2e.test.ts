@@ -10,6 +10,7 @@ import {
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
+  signedVideoId,
 } from "../harness/index.js";
 
 // E2E: OpenAI Sora on /v1/videos — the FIRST Proxy-delivery consumer of the
@@ -76,10 +77,9 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
       redirect: "manual",
     });
 
+  let callerKeyId = "";
   const syntheticId = (modelId: string, alias: string, task: string) =>
-    Buffer.from(
-      `${modelId}:${Buffer.from(alias).toString("base64url")}:${task}`,
-    ).toString("base64url");
+    signedVideoId(modelId, alias, task, callerKeyId);
 
   let soraUpstream: OpenAiUpstream | undefined;
 
@@ -245,10 +245,12 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
     soraErrModelId = errModel.id;
     soraProbeId = probe.id;
 
-    await seed.createApiKey({
-      key_hash: CALLER_KEY_HASH,
-      allowed_models: ["*"],
-    });
+    callerKeyId = (
+      await seed.createApiKey({
+        key_hash: CALLER_KEY_HASH,
+        allowed_models: ["*"],
+      })
+    ).id;
 
     // Readiness: the probe model must answer a completed poll, proving the
     // apikey + provider-key + model rows propagated to the data plane.

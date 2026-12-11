@@ -18,13 +18,14 @@
 //!    the whole file.
 //!
 //! **Stateless task addressing**: the gateway persists nothing. The
-//! caller-visible id is `base64url_nopad("<model_entry_id>:<upstream_task_id>")`
-//! (for a Model Group, the id of the target that accepted the task)
-//! — the GET routes decode it, re-resolve the Model row (and thus the
-//! ProviderKey credential) from the live snapshot, and call the
-//! provider's task endpoint. Same encode-routing-into-the-id approach as
-//! the jobs surface (`jobs::encode_routed_id`), minus the `aisix-` prefix
-//! since video ids never round-trip into other request bodies.
+//! caller-visible id names the Model entry that accepted the task (for a
+//! Model Group, the target), the model name the caller addressed, the
+//! provider's task id and the API key that submitted it, signed under the
+//! environment's `id_signing_key` (`job_ids::IdSigner::sign_video_id`) —
+//! the GET routes verify it, answer 404 unless the caller is that key or a
+//! key of its team, re-resolve the Model row (and thus the ProviderKey
+//! credential) from the live snapshot, and call the provider's task
+//! endpoint. Without a signing key the surface answers 503.
 //!
 //! **Phase 1 provider coverage** (dispatch by the Model's open
 //! `provider` string, case-insensitive; any other provider returns 501
@@ -76,8 +77,6 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -130,44 +129,6 @@ const RUNWAY_VERSION_VALUE: &str = "2024-11-06";
 const OPENAI_VIDEOS_PATH: &str = "/videos";
 
 // ─────────────────────────── id codec ───────────────────────────
-
-/// Encode `(model_entry_id, requested_alias, upstream_task_id)` into the
-/// caller-visible video id:
-/// `base64url_nopad("<model_entry_id>:<base64url_nopad(alias)>:<task_id>")`.
-///
-/// The alias segment carries the model name the caller REQUESTED at
-/// submit time (which, for wildcard Models like `wan/*`, differs from
-/// the stored display name). The GET routes re-run the key ACL against
-/// this alias — the identical check the submit performed — so a key
-/// allowlisted for `wan/turbo` can poll the task it submitted even
-/// though it cannot access the literal `wan/*` display name. The alias
-/// is itself base64url-encoded so it can never collide with the `:`
-/// separators regardless of its content.
-fn encode_video_id(model_entry_id: &str, alias: &str, task_id: &str) -> String {
-    URL_SAFE_NO_PAD.encode(format!(
-        "{model_entry_id}:{}:{task_id}",
-        URL_SAFE_NO_PAD.encode(alias)
-    ))
-}
-
-/// Decode a caller-supplied video id back to
-/// `(model_entry_id, requested_alias, task_id)`. `None` for anything
-/// that isn't a well-formed gateway id — the GET routes surface that as
-/// 404 (the id can't name a task this gateway submitted). The first two
-/// segments never contain `:` (UUID-shaped entry id, base64url alias),
-/// so two `split_once` calls leave the remainder — which MAY contain
-/// `:` — as the provider task id.
-fn decode_video_id(id: &str) -> Option<(String, String, String)> {
-    let bytes = URL_SAFE_NO_PAD.decode(id).ok()?;
-    let s = String::from_utf8(bytes).ok()?;
-    let (entry_id, rest) = s.split_once(':')?;
-    let (alias_b64, task_id) = rest.split_once(':')?;
-    let alias = String::from_utf8(URL_SAFE_NO_PAD.decode(alias_b64).ok()?).ok()?;
-    if entry_id.is_empty() || alias.is_empty() || task_id.is_empty() {
-        return None;
-    }
-    Some((entry_id.to_string(), alias, task_id.to_string()))
-}
 
 // ─────────────────────── status normalisation ───────────────────────
 
@@ -1890,6 +1851,9 @@ async fn dispatch_create(
     crate::usage_attr::note_failure_request(snapshot, || {
         serde_json::to_string(&body).unwrap_or_default()
     });
+    // Before anything is submitted: a task whose id cannot be signed could
+    // never be polled.
+    let signer = crate::job_ids::IdSigner::resolve(state, snapshot)?;
     let model_entry = crate::model_resolve::resolve_model(snapshot, &body.model)
         .ok_or_else(|| ProxyError::ModelNotFound(body.model.clone()))?;
     let model_id = model_entry.id.to_string();
@@ -2078,7 +2042,12 @@ async fn dispatch_create(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let video = VideoObject {
-        id: encode_video_id(&target.model_entry.id, &body.model, &submit.task_id),
+        id: signer.sign_video_id(
+            &target.model_entry.id,
+            &body.model,
+            &submit.task_id,
+            &crate::job_ids::Owner::of(auth),
+        ),
         object: "video",
         // Echo the caller's requested model name, like every other
         // typed endpoint (wildcard aliases included).
@@ -2129,6 +2098,7 @@ async fn dispatch_create(
 /// client-facing `model` echoes the one the caller used. Telemetry labels
 /// keep using `display_name` — see `usage_attr`.
 fn resolve_get_target(
+    state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     video_id: &str,
@@ -2138,7 +2108,13 @@ fn resolve_get_target(
         err: ProxyError::VideoNotFound(video_id.to_string()),
         model: None,
     };
-    let (entry_id, alias, task_id) = decode_video_id(video_id).ok_or_else(not_found)?;
+    let signer = crate::job_ids::IdSigner::resolve(state, snapshot)
+        .map_err(|err| GetTargetFailure { err, model: None })?;
+    // Another key's id, an unsigned one and a forged one all read as an id
+    // this gateway never minted.
+    let (entry_id, alias, task_id) = signer
+        .open_video_for(video_id, auth)
+        .ok_or_else(not_found)?;
     let model_entry = snapshot.models.get_by_id(&entry_id).ok_or_else(not_found)?;
     let display_name = model_entry.value.display_name.clone();
     match resolve_video_target(snapshot, auth, model_entry, &alias, client_ctx) {
@@ -2195,7 +2171,7 @@ pub async fn get_video(
     let snapshot = state.load_dispatch_snapshot();
 
     let (target, task_id, requested_alias) =
-        match resolve_get_target(&snapshot, &auth, &video_id, &client) {
+        match resolve_get_target(&state, &snapshot, &auth, &video_id, &client) {
             Ok(resolved) => resolved,
             Err(failure) => {
                 return telemetry.finish_without_target(failure.err, failure.model.as_deref())
@@ -2266,12 +2242,13 @@ pub async fn video_content(
     // One snapshot for the whole request (#941) — see `embeddings`.
     let snapshot = state.load_dispatch_snapshot();
 
-    let (target, task_id, _) = match resolve_get_target(&snapshot, &auth, &video_id, &client) {
-        Ok(resolved) => resolved,
-        Err(failure) => {
-            return telemetry.finish_without_target(failure.err, failure.model.as_deref())
-        }
-    };
+    let (target, task_id, _) =
+        match resolve_get_target(&state, &snapshot, &auth, &video_id, &client) {
+            Ok(resolved) => resolved,
+            Err(failure) => {
+                return telemetry.finish_without_target(failure.err, failure.model.as_deref())
+            }
+        };
 
     let result: Result<(Response, bool), ProxyError> = async {
         let gate = VideoFollowup::new(&state, &snapshot, &auth, &target);
@@ -2444,6 +2421,28 @@ fn emit_submit_usage_event(
 
 #[cfg(test)]
 mod tests {
+    const VIDEO_TEST_SECRET: &str = "videos-unit-test-signing-secret-0123456789";
+
+    /// A video id the gateway would have handed key `k-1`.
+    fn encode_video_id(model_entry_id: &str, alias: &str, task_id: &str) -> String {
+        crate::job_ids::IdSigner::new(VIDEO_TEST_SECRET.as_bytes()).sign_video_id(
+            model_entry_id,
+            alias,
+            task_id,
+            &crate::job_ids::Owner {
+                key_id: "k-1".into(),
+                team_id: None,
+                jwt: None,
+            },
+        )
+    }
+
+    fn decode_video_id(id: &str) -> Option<(String, String, String)> {
+        crate::job_ids::IdSigner::new(VIDEO_TEST_SECRET.as_bytes())
+            .open_video(id)
+            .map(|(entry, alias, task, _)| (entry, alias, task))
+    }
+
     use super::*;
 
     use aisix_core::resource::ResourceEntry;
@@ -2482,86 +2481,6 @@ mod tests {
         assert_eq!(map_task_status("CANCELED"), "failed");
         assert_eq!(map_task_status("UNKNOWN"), "failed");
         assert_eq!(map_task_status("SOMETHING_NEW"), "failed");
-    }
-
-    #[test]
-    fn video_id_roundtrip() {
-        let id = encode_video_id(
-            "11111111-2222-3333-4444-555555555555",
-            "wan/turbo",
-            "task-abc.123",
-        );
-        assert_eq!(
-            decode_video_id(&id),
-            Some((
-                "11111111-2222-3333-4444-555555555555".to_string(),
-                "wan/turbo".to_string(),
-                "task-abc.123".to_string()
-            ))
-        );
-        // A task id containing `:` survives — the first two segments
-        // (entry id, base64url alias) never contain one.
-        let id = encode_video_id("m-1", "my-video", "ns:task:9");
-        assert_eq!(
-            decode_video_id(&id),
-            Some((
-                "m-1".to_string(),
-                "my-video".to_string(),
-                "ns:task:9".to_string()
-            ))
-        );
-        // An alias containing `:` cannot break the framing — it rides
-        // base64url-encoded inside its segment.
-        let id = encode_video_id("m-1", "weird:alias", "task-1");
-        assert_eq!(
-            decode_video_id(&id),
-            Some((
-                "m-1".to_string(),
-                "weird:alias".to_string(),
-                "task-1".to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn video_id_tamper_rejection() {
-        // Not base64url.
-        assert_eq!(decode_video_id("!!!not-base64!!!"), None);
-        // Valid base64 of a string with no separator.
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode("no-separator")),
-            None
-        );
-        // Two-segment (pre-alias) shape no longer decodes.
-        assert_eq!(decode_video_id(&URL_SAFE_NO_PAD.encode("entry:task")), None);
-        // Empty segments.
-        let alias_b64 = URL_SAFE_NO_PAD.encode("alias");
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode(format!(":{alias_b64}:task"))),
-            None
-        );
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode("model::task")),
-            None
-        );
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode(format!("model:{alias_b64}:"))),
-            None
-        );
-        // Alias segment that isn't valid base64url.
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode("model:!!!:task")),
-            None
-        );
-        // Non-UTF8 payload.
-        assert_eq!(
-            decode_video_id(&URL_SAFE_NO_PAD.encode([0xff, 0xfe, b':', b'x'])),
-            None
-        );
-        // Raw provider task id (never minted by this gateway) — decodes
-        // as base64 only by coincidence, and then fails the separator
-        // check; either way it must not resolve.
-        assert_eq!(decode_video_id("task-123"), None);
     }
 
     #[test]
@@ -2857,7 +2776,11 @@ mod tests {
     fn build_app(snap: AisixSnapshot) -> axum::Router {
         let hub = Arc::new(Hub::new());
         let handle = SnapshotHandle::new(snap);
-        crate::build_router(crate::ProxyState::new(handle, hub, &cfg()).without_cache())
+        crate::build_router(
+            crate::ProxyState::new(handle, hub, &cfg())
+                .without_cache()
+                .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into())),
+        )
     }
 
     fn post_videos(body: serde_json::Value) -> Request<axum::body::Body> {
@@ -3053,6 +2976,7 @@ mod tests {
         let app = crate::build_router(
             crate::ProxyState::new(handle, Arc::new(Hub::new()), &cfg())
                 .without_cache()
+                .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into()))
                 .with_usage_sink(UsageSink::new(tx)),
         );
         let resp = tower::ServiceExt::oneshot(
@@ -3223,6 +3147,7 @@ mod tests {
                 &cfg(),
             )
             .without_cache()
+            .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into()))
             .with_usage_sink(UsageSink::new(tx)),
         );
         let resp = tower::ServiceExt::oneshot(
@@ -3400,7 +3325,9 @@ mod tests {
         let snap = new_snap("http://unused", "minimax", "");
         let hub = Arc::new(Hub::new());
         let handle = SnapshotHandle::new(snap);
-        let state = crate::ProxyState::new(handle, hub, &cfg()).without_cache();
+        let state = crate::ProxyState::new(handle, hub, &cfg())
+            .without_cache()
+            .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into()));
         let metrics = state.metrics.clone();
         let app = crate::build_router(state);
 
@@ -3464,7 +3391,9 @@ mod tests {
 
         let hub = Arc::new(Hub::new());
         let handle = SnapshotHandle::new(snap);
-        let state = crate::ProxyState::new(handle, hub, &cfg()).without_cache();
+        let state = crate::ProxyState::new(handle, hub, &cfg())
+            .without_cache()
+            .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into()));
         let metrics = state.metrics.clone();
         let app = crate::build_router(state);
 
@@ -4435,6 +4364,7 @@ mod tests {
         let app = crate::build_router(
             crate::ProxyState::new(handle, hub, &cfg())
                 .without_cache()
+                .with_id_signing_key(Some(VIDEO_TEST_SECRET.to_string().into()))
                 .with_usage_sink(UsageSink::new(tx)),
         );
 
