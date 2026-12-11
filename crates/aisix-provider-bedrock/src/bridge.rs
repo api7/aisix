@@ -2891,8 +2891,10 @@ fn converse_output_into_chat_response(
                     }
                     ContentBlock::ReasoningContent(ReasoningContentBlock::RedactedContent(
                         blob,
-                    )) => reasoning_blocks
-                        .push(ReasoningItem::redacted(origin.clone(), redacted_data(blob))),
+                    )) => reasoning_blocks.extend(
+                        redacted_data(blob)
+                            .map(|data| ReasoningItem::redacted(origin.clone(), data)),
+                    ),
                     _ => {}
                 }
             }
@@ -3027,12 +3029,10 @@ fn reasoning_origin(publisher: Option<BedrockPublisher>, ctx: &BridgeContext) ->
 }
 
 /// Converse carries Claude's `redacted_thinking.data` string as the bytes
-/// of `redactedContent`; bytes that are not text are kept base64-encoded.
-fn redacted_data(blob: &Blob) -> String {
-    match std::str::from_utf8(blob.as_ref()) {
-        Ok(data) => data.to_owned(),
-        Err(_) => base64::engine::general_purpose::STANDARD.encode(blob.as_ref()),
-    }
+/// of `redactedContent`. Bytes that are not that string could not be
+/// written back as they came, so they are not kept.
+fn redacted_data(blob: &Blob) -> Option<String> {
+    std::str::from_utf8(blob.as_ref()).ok().map(str::to_owned)
 }
 
 /// The Converse reasoning block for a Claude thinking item.
@@ -3257,13 +3257,13 @@ fn emit_converse_chunk(
                 )),
                 Some(ContentBlockDelta::ReasoningContent(
                     ReasoningContentBlockDelta::RedactedContent(blob),
-                )) => out.push(state.reasoning_chunk(
-                    upstream_id,
-                    block_index,
-                    ReasoningBlock::Redacted {
-                        data: redacted_data(&blob),
-                    },
-                )),
+                )) => out.extend(redacted_data(&blob).map(|data| {
+                    state.reasoning_chunk(
+                        upstream_id,
+                        block_index,
+                        ReasoningBlock::Redacted { data },
+                    )
+                })),
                 _ => {}
             }
         }

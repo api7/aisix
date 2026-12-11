@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 /// release wrote under the old form is then never looked up — a miss on
 /// every backend — instead of failing to decode or decoding with a field
 /// defaulted.
-const ENTRY_FORMAT: u32 = 2;
+const ENTRY_FORMAT: u32 = 3;
 
 /// Stable fingerprint of a chat request — the inputs to the upstream call.
 /// We hash this struct (not the whole `ChatFormat`) so caching policy is

@@ -1784,7 +1784,10 @@ enum KnownResponseBlock {
         signature: Option<String>,
     },
     #[serde(rename = "redacted_thinking")]
-    RedactedThinking { data: String },
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
 }
 
 #[derive(Debug)]
@@ -2387,10 +2390,10 @@ pub struct StreamState {
 /// Whether a `content_block_start` block is reasoning state: thinking,
 /// redacted thinking, or a block type this decoder does not model.
 fn is_reasoning_block_start(block: &serde_json::Value) -> bool {
-    !matches!(
-        block.get("type").and_then(serde_json::Value::as_str),
-        Some("text" | "tool_use")
-    )
+    block
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| !matches!(t, "text" | "tool_use"))
 }
 
 impl StreamState {
@@ -3846,6 +3849,7 @@ struct ToolCallState {
     name: String,
     content_block_index: usize,
     started: bool,
+    stopped: bool,
 }
 
 /// State machine for re-encoding a stream of internal `ChatChunk`s as
@@ -3873,6 +3877,10 @@ pub struct AnthropicSseEncoder {
     /// Reasoning that arrived while a tool_use block was open, written as
     /// its own thinking block once the tool_use blocks close.
     held_reasoning: String,
+    /// Claude's signature for the held reasoning, and redacted thinking that
+    /// arrived while a tool_use block was open, written with it.
+    held_signature: Option<String>,
+    held_redacted: Vec<String>,
     /// The upstream streamed a `refusal`, so the answer ends as one.
     refused: bool,
     /// Stop reason captured at the `finish_reason` chunk while the
@@ -3921,6 +3929,8 @@ impl AnthropicSseEncoder {
             next_block_index: 0,
             tool_calls: std::collections::BTreeMap::new(),
             held_reasoning: String::new(),
+            held_signature: None,
+            held_redacted: Vec::new(),
             refused: false,
             pending_stop_reason: None,
             seen_input_tokens: 0,
@@ -4037,7 +4047,7 @@ impl AnthropicSseEncoder {
         // call's remaining argument fragments would then have nowhere to go.
         // It is written as its own thinking block once the tool_use blocks
         // close.
-        let tool_block_open = self.tool_calls.values().any(|t| t.started);
+        let tool_block_open = self.tool_calls.values().any(|t| t.started && !t.stopped);
         if has_reasoning && tool_block_open {
             self.held_reasoning
                 .push_str(reasoning_text.unwrap_or_default());
@@ -4068,6 +4078,15 @@ impl AnthropicSseEncoder {
                 ReasoningBlock::Thinking {
                     signature: Some(signature),
                     ..
+                } if !signature.is_empty() && tool_block_open => {
+                    self.held_signature = Some(signature.clone());
+                }
+                ReasoningBlock::Redacted { data } if tool_block_open => {
+                    self.held_redacted.push(data.clone());
+                }
+                ReasoningBlock::Thinking {
+                    signature: Some(signature),
+                    ..
                 } if !signature.is_empty() => {
                     if self.thinking_block_index.is_none()
                         || self.thinking_item != Some(delta.index)
@@ -4086,17 +4105,7 @@ impl AnthropicSseEncoder {
                 }
                 ReasoningBlock::Redacted { data } => {
                     self.close_open_blocks(&mut events);
-                    let idx = self.next_block_index;
-                    self.next_block_index += 1;
-                    events.push(AnthropicSseEvent {
-                        event: "content_block_start",
-                        data: serde_json::json!({
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": {"type": "redacted_thinking", "data": data},
-                        }),
-                    });
-                    events.push(content_block_stop_event(idx));
+                    self.redacted_block(&mut events, data);
                 }
                 _ => {}
             }
@@ -4153,6 +4162,7 @@ impl AnthropicSseEncoder {
                         name: String::new(),
                         content_block_index: 0,
                         started: false,
+                        stopped: false,
                     });
 
                 if !id.is_empty() {
@@ -4374,9 +4384,12 @@ impl AnthropicSseEncoder {
         open.extend(self.text_block_index.take());
         open.extend(
             self.tool_calls
-                .values()
-                .filter(|t| t.started)
-                .map(|t| t.content_block_index),
+                .values_mut()
+                .filter(|t| t.started && !t.stopped)
+                .map(|t| {
+                    t.stopped = true;
+                    t.content_block_index
+                }),
         );
         open.sort_unstable();
         events.extend(open.into_iter().map(content_block_stop_event));
@@ -4402,8 +4415,35 @@ impl AnthropicSseEncoder {
                     },
                 }),
             });
+            if let Some(signature) = self.held_signature.take() {
+                events.push(AnthropicSseEvent {
+                    event: "content_block_delta",
+                    data: serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "signature_delta", "signature": signature},
+                    }),
+                });
+            }
             events.push(content_block_stop_event(idx));
         }
+        for data in std::mem::take(&mut self.held_redacted) {
+            self.redacted_block(events, &data);
+        }
+    }
+
+    fn redacted_block(&mut self, events: &mut Vec<AnthropicSseEvent>, data: &str) {
+        let idx = self.next_block_index;
+        self.next_block_index += 1;
+        events.push(AnthropicSseEvent {
+            event: "content_block_start",
+            data: serde_json::json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {"type": "redacted_thinking", "data": data},
+            }),
+        });
+        events.push(content_block_stop_event(idx));
     }
 
     fn message_start_event(&self) -> AnthropicSseEvent {
@@ -8708,6 +8748,110 @@ mod tests {
                 serde_json::json!(["content_block_start", 1, {"type": "thinking", "thinking": "", "signature": ""}]),
                 serde_json::json!(["content_block_delta", 1, {"type": "thinking_delta", "thinking": "b"}]),
                 serde_json::json!(["content_block_delta", 1, {"type": "signature_delta", "signature": "sig-b"}]),
+                serde_json::json!(["content_block_stop", 1, null]),
+                serde_json::json!(["content_block_start", 2, {"type": "redacted_thinking", "data": "opaque"}]),
+                serde_json::json!(["content_block_stop", 2, null]),
+            ]
+        );
+    }
+
+    /// Claude thinking that arrives while a tool_use block is open is held
+    /// with its signature and redacted blocks, and every block stops once.
+    #[test]
+    fn messages_stream_holds_claude_thinking_behind_an_open_tool_block() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let base = |delta: ChatDelta, finish: Option<FinishReason>| ChatChunk {
+            id: "c".into(),
+            model: "m".into(),
+            choice_index: 0,
+            delta,
+            finish_reason: finish,
+            logprobs: None,
+            usage: Some(UsageStats::default()),
+            service_tier: None,
+            accounting_usage: None,
+        };
+        let state = |block: ReasoningBlock, text: Option<&str>| ChatDelta {
+            reasoning_content: text.map(str::to_owned),
+            reasoning_blocks: vec![ReasoningDelta {
+                index: 0,
+                item: ReasoningItem {
+                    origin: claude.clone(),
+                    block,
+                },
+            }],
+            ..Default::default()
+        };
+        let mut encoder = AnthropicSseEncoder::new("id", "m", 0);
+        let chunks = [
+            base(
+                ChatDelta {
+                    tool_calls: Some(vec![serde_json::json!({"index": 0, "id": "t",
+                        "function": {"name": "f", "arguments": "{}"}})]),
+                    ..Default::default()
+                },
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Thinking {
+                        text: "late".into(),
+                        signature: None,
+                    },
+                    Some("late"),
+                ),
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Thinking {
+                        text: String::new(),
+                        signature: Some("sig".into()),
+                    },
+                    None,
+                ),
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Redacted {
+                        data: "opaque".into(),
+                    },
+                    None,
+                ),
+                None,
+            ),
+            base(ChatDelta::default(), Some(FinishReason::ToolCalls)),
+        ];
+        let events: Vec<serde_json::Value> = chunks
+            .iter()
+            .flat_map(|c| encoder.next_events(c))
+            .map(|e| e.data)
+            .filter(|e| {
+                e["type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("content_block"))
+            })
+            .collect();
+        let shapes: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                serde_json::json!([
+                    e["type"],
+                    e["index"],
+                    e.get("delta").or(e.get("content_block"))
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                serde_json::json!(["content_block_start", 0, {"type": "tool_use", "id": "t", "name": "f", "input": {}}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "input_json_delta", "partial_json": "{}"}]),
+                serde_json::json!(["content_block_stop", 0, null]),
+                serde_json::json!(["content_block_start", 1, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "thinking_delta", "thinking": "late"}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "signature_delta", "signature": "sig"}]),
                 serde_json::json!(["content_block_stop", 1, null]),
                 serde_json::json!(["content_block_start", 2, {"type": "redacted_thinking", "data": "opaque"}]),
                 serde_json::json!(["content_block_stop", 2, null]),

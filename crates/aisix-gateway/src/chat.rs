@@ -475,9 +475,9 @@ impl ChatMessage {
     }
 
     /// An assistant turn whose only payload is reasoning — the
-    /// `reasoning_content` slot or reasoning content parts (see
-    /// [`Self::reasoning_text`]): no text, no other content blocks, no
-    /// tool calls. A client replaying a model's earlier chain-of-thought
+    /// `reasoning_content` slot, reasoning content parts (see
+    /// [`Self::reasoning_text`]) or reasoning state: no text, no other
+    /// content blocks, no tool calls. A client replaying a model's earlier chain-of-thought
     /// that no answer followed sends one (the `/v1/responses` bridge
     /// builds it from such a `reasoning` item). A bridge whose wire has no
     /// slot for replayed reasoning must skip it rather than render an
@@ -491,7 +491,7 @@ impl ChatMessage {
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty)
-            && self.reasoning_text().is_some()
+            && (self.reasoning_text().is_some() || !self.reasoning_blocks.is_empty())
     }
 }
 
