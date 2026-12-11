@@ -184,8 +184,10 @@ impl FunctionCall {
             return None;
         }
         let mut part = json!({"functionCall":{"name":self.name,"args":args}});
-        if !self.id.is_empty() {
-            part["functionCall"]["id"] = self.id.into();
+        // The signature goes in `thoughtSignature`, not in the id.
+        let id = aisix_gateway::tool_calls::strip_thought_signature(&self.id);
+        if !id.is_empty() {
+            part["functionCall"]["id"] = id.into();
         }
         if let Some(s) = self.signature {
             part["thoughtSignature"] = s;

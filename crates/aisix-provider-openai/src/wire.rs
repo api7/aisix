@@ -600,8 +600,11 @@ fn choice_into_parts(
 ) -> (u32, ChatMessage, FinishReason, Option<serde_json::Value>) {
     let mut extra = c.message.extra;
     let has_tool_calls = c.message.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
-    if let Some(tool_calls) = c.message.tool_calls {
+    if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
+            tool_calls
+                .iter_mut()
+                .for_each(aisix_gateway::tool_calls::embed_google_thought_signature);
             extra.insert(
                 "tool_calls".to_string(),
                 serde_json::Value::Array(tool_calls),
@@ -1019,6 +1022,9 @@ pub fn stream_chunk_into_chat_chunks(
             let last = chunks.last_mut().expect("at least one run");
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
+                calls
+                    .iter_mut()
+                    .for_each(aisix_gateway::tool_calls::embed_google_thought_signature);
                 calls
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());

@@ -75,6 +75,26 @@ fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
     }
 }
 
+/// The request with its tool-call thought signatures shaped for the target.
+/// Google's OpenAI-compatible endpoint (a key of the `google` provider)
+/// takes them in `extra_content.google.thought_signature`; every other
+/// target sees base ids only.
+fn with_thought_signatures_for_target<'a>(
+    req: std::borrow::Cow<'a, ChatFormat>,
+    ctx: &BridgeContext,
+) -> std::borrow::Cow<'a, ChatFormat> {
+    if ctx
+        .provider_key
+        .provider
+        .trim()
+        .eq_ignore_ascii_case("google")
+    {
+        aisix_gateway::tool_calls::chat_with_google_thought_signatures(req)
+    } else {
+        aisix_gateway::tool_calls::chat_without_thought_signatures(req)
+    }
+}
+
 /// Default OpenAI upstream host. Used only when `ProviderKey.api_base`
 /// is empty AND the dispatching PK identifies the openai vendor — the
 /// family-bridge safety guard in `resolve_base` refuses this fallback
@@ -578,7 +598,7 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -839,7 +859,7 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;

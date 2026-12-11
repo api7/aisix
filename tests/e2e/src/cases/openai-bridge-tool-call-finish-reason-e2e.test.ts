@@ -54,6 +54,8 @@ const PARIS = call("call_121133", "Paris", {
   extra_content: { google: { thought_signature: "THOUGHT_SIGNATURE_FIXTURE" } },
 });
 const ROME = call("call_121134", "Rome");
+// The id a client is handed for PARIS: its thought signature rides in it.
+const PARIS_ID = "call_121133__thought__THOUGHT_SIGNATURE_FIXTURE";
 
 function sse(events: string[]): string {
   return [...events, "[DONE]"].map((e) => `data: ${e}\n\n`).join("");
@@ -203,7 +205,7 @@ describe("tool-calling turns ended with `stop` by an OpenAI-compatible upstream"
 
       const chunks = sseData(await post("/v1/chat/completions", { ...chatRequest(model), stream: true }));
       const calls = chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
-      expect(calls.map((c: any) => c.id)).toEqual(["call_121133", "call_121134"]);
+      expect(calls.map((c: any) => c.id)).toEqual([PARIS_ID, "call_121134"]);
       const finishes = chunks.map((c) => c.choices?.[0]?.finish_reason).filter(Boolean);
       expect(finishes).toEqual(["tool_calls"]);
     });
@@ -231,12 +233,12 @@ describe("tool-calling turns ended with `stop` by an OpenAI-compatible upstream"
 
       const plain = JSON.parse(await post("/v1/responses", request));
       expect(plain.status).toBe("completed");
-      expect(calls(plain.output)).toEqual(["call_121133", "call_121134"]);
+      expect(calls(plain.output)).toEqual([PARIS_ID, "call_121134"]);
 
       const events = sseData(await post("/v1/responses", { ...request, stream: true }));
       const completed = events.find((e) => e.type === "response.completed");
       expect(completed?.response.status).toBe("completed");
-      expect(calls(completed.response.output)).toEqual(["call_121133", "call_121134"]);
+      expect(calls(completed.response.output)).toEqual([PARIS_ID, "call_121134"]);
     });
 
     test("a tool-calling turn cut off by the token limit still reports the limit", async (ctx) => {

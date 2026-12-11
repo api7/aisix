@@ -29,15 +29,13 @@
 //! <https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures>
 
 use crate::{
-    tool_calls::{split_thought_signature, strip_thought_signature, THOUGHT_SIGNATURE_SEPARATOR},
+    tool_calls::{
+        decode_signature, encode_signature, split_thought_signature, strip_thought_signature,
+        PLACEHOLDER_THOUGHT_SIGNATURE, THOUGHT_SIGNATURE_SEPARATOR,
+    },
     BridgeError, ChatMessage,
 };
 use serde_json::{json, Map, Value};
-
-/// Base64 of `skip_thought_signature_validator`: the value Google
-/// documents for function calls replayed without a signature of their
-/// own (history from another model).
-const PLACEHOLDER_THOUGHT_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
 /// Longest tool call id this gateway hands out, and the character set it
 /// keeps to: what OpenAI and Bedrock accept, so the base id survives a
@@ -231,36 +229,6 @@ pub(super) fn restrict_allowed_function_calls(
             .is_some_and(|name| names.contains(&name))
     });
     Ok(())
-}
-
-/// Gemini's signature (standard base64) → the URL-safe, unpadded form
-/// carried in an id.
-fn encode_signature(signature: &str) -> String {
-    signature
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            c => c,
-        })
-        .collect()
-}
-
-/// The inverse of [`encode_signature`].
-fn decode_signature(encoded: &str) -> String {
-    let mut signature: String = encoded
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            c => c,
-        })
-        .collect();
-    while !signature.len().is_multiple_of(4) {
-        signature.push('=');
-    }
-    signature
 }
 
 /// The thought signature a replayed tool call carries: a

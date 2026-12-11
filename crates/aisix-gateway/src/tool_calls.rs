@@ -3,7 +3,9 @@
 //! Gemini's thought signature rides in the tool-call id the gateway hands a
 //! client (`<id>__thought__<signature>`, the signature URL-safe base64
 //! without padding), because no client protocol has another field that
-//! brings it back with the history. Only the Vertex Gemini bridge reads it.
+//! brings it back with the history. Only Gemini upstreams read it: the
+//! Vertex Gemini bridge, and the OpenAI bridge when it targets Google's
+//! OpenAI-compatible endpoint ([`chat_with_google_thought_signatures`]).
 //! Every other upstream must see the base id alone: OpenAI caps tool-call
 //! ids at 64 characters and Bedrock also restricts them to
 //! `[A-Za-z0-9_-]`, so a conversation that started on Gemini and moves to
@@ -386,6 +388,135 @@ pub fn split_thought_signature(id: &str) -> (&str, Option<&str>) {
 /// `id` without a thought-signature suffix.
 pub fn strip_thought_signature(id: &str) -> &str {
     split_thought_signature(id).0
+}
+
+/// Base64 of `skip_thought_signature_validator`: the value Google
+/// documents for function calls replayed without a signature of their
+/// own (history from another model).
+pub const PLACEHOLDER_THOUGHT_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+
+/// Gemini's signature (standard base64) → the URL-safe, unpadded form
+/// carried in an id.
+pub fn encode_signature(signature: &str) -> String {
+    signature
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// The inverse of [`encode_signature`].
+pub fn decode_signature(encoded: &str) -> String {
+    let mut signature: String = encoded
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    while !signature.len().is_multiple_of(4) {
+        signature.push('=');
+    }
+    signature
+}
+
+/// Where Google's OpenAI-compatible endpoint puts a tool call's thought
+/// signature, on the response and on the replayed history alike.
+/// <https://ai.google.dev/gemini-api/docs/thought-signatures>
+const GOOGLE_SIGNATURE_POINTER: &str = "/extra_content/google/thought_signature";
+
+fn google_signature(call: &Value) -> Option<&str> {
+    call.pointer(GOOGLE_SIGNATURE_POINTER)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Append the `extra_content.google.thought_signature` an OpenAI-shaped
+/// tool call came back with to its id, so a client that replays the call
+/// from id, name and arguments alone still hands the signature back.
+/// The call's other fields, `extra_content` included, stay as they are.
+pub fn embed_google_thought_signature(call: &mut Value) {
+    let Some(signature) = google_signature(call).map(encode_signature) else {
+        return;
+    };
+    if let Some(Value::String(id)) = call.get_mut("id") {
+        if !id.is_empty() && !id.contains(THOUGHT_SIGNATURE_SEPARATOR) {
+            id.push_str(THOUGHT_SIGNATURE_SEPARATOR);
+            id.push_str(&signature);
+        }
+    }
+}
+
+/// `req` prepared for Google's OpenAI-compatible endpoint: every tool-call
+/// id is reduced to its base id, and each assistant tool call carries its
+/// thought signature in `extra_content.google.thought_signature` — the one
+/// the client sent there, else the one its id carried. A turn whose first
+/// call has neither gets Google's placeholder, as on the native Gemini
+/// wire; Gemini signs only the first call of a parallel batch.
+pub fn chat_with_google_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
+    let has_tool_calls = req.messages.iter().any(|m| {
+        m.extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+    });
+    if !has_tool_calls {
+        return chat_without_thought_signatures(req);
+    }
+    let mut req = req.into_owned();
+    for m in &mut req.messages {
+        if let Some(id) = m.tool_call_id.as_mut() {
+            let base = strip_thought_signature(id).len();
+            id.truncate(base);
+        }
+        let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for (position, call) in calls.iter_mut().enumerate() {
+            let from_id = match call.get_mut("id") {
+                Some(Value::String(id)) => match id.split_once(THOUGHT_SIGNATURE_SEPARATOR) {
+                    Some((base, signature)) => {
+                        let signature =
+                            (!signature.is_empty()).then(|| decode_signature(signature));
+                        *id = base.to_string();
+                        signature
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            if google_signature(call).is_some() {
+                continue;
+            }
+            let Some(signature) = from_id
+                .or_else(|| (position == 0).then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string()))
+            else {
+                continue;
+            };
+            set_google_signature(call, signature);
+        }
+    }
+    Cow::Owned(req)
+}
+
+/// Set `extra_content.google.thought_signature`, keeping whatever else the
+/// client put in `extra_content`.
+fn set_google_signature(call: &mut Value, signature: String) {
+    if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
+        google.insert("thought_signature".into(), signature.into());
+    } else if let Some(Value::Object(extra)) = call.get_mut("extra_content") {
+        extra.insert("google".into(), json!({ "thought_signature": signature }));
+    } else if let Some(call) = call.as_object_mut() {
+        call.insert(
+            "extra_content".into(),
+            json!({ "google": { "thought_signature": signature } }),
+        );
+    }
 }
 
 fn has_signature(v: Option<&Value>) -> bool {
@@ -913,6 +1044,65 @@ mod tests {
             chat_without_thought_signatures(Cow::Borrowed(&stripped)),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn a_google_signature_rides_in_the_id_and_comes_back_in_extra_content() {
+        let mut call = json!({"id": "call_1", "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": "ab+c/d=="}}});
+        embed_google_thought_signature(&mut call);
+        assert_eq!(call["id"], "call_1__thought__ab-c_d");
+        assert_eq!(
+            call["extra_content"]["google"]["thought_signature"],
+            "ab+c/d=="
+        );
+        let mut unsigned = json!({"id": "call_2", "type": "function"});
+        embed_google_thought_signature(&mut unsigned);
+        assert_eq!(unsigned["id"], "call_2");
+
+        let mut replayed = call.clone();
+        replayed.as_object_mut().unwrap().remove("extra_content");
+        let req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    replayed,
+                    {"id": "call_3", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1__thought__ab-c_d", "content": "ok"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_4__thought__old", "type": "function",
+                     "function": {"name": "f", "arguments": "{}"},
+                     "extra_content": {"google": {"thought_signature": "client"}, "other": 1}},
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_5", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let out = chat_with_google_thought_signatures(Cow::Borrowed(&req));
+        let calls = |i: usize| out.messages[i].extra["tool_calls"].clone();
+        assert_eq!(
+            calls(0),
+            json!([
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"},
+                 "extra_content": {"google": {"thought_signature": "ab+c/d=="}}},
+                {"id": "call_3", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ])
+        );
+        assert_eq!(out.messages[1].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(
+            calls(2)[0],
+            json!({"id": "call_4", "type": "function", "function": {"name": "f", "arguments": "{}"},
+                   "extra_content": {"google": {"thought_signature": "client"}, "other": 1}})
+        );
+        assert_eq!(
+            calls(3)[0]["extra_content"]["google"]["thought_signature"],
+            PLACEHOLDER_THOUGHT_SIGNATURE
+        );
+        assert_eq!(calls(3)[0]["id"], "call_5");
     }
 
     #[test]
