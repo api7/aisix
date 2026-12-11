@@ -369,3 +369,180 @@ describe("mcp openapi e2e: REST API exposed as MCP tools", () => {
     }
   });
 });
+
+// The input schema `tools/list` serves for each operation keeps what the
+// document says about the argument: an explicitly empty (or `true`) schema
+// accepts any value, only a missing one gets a default type, and under
+// OpenAPI 3.1 a constraint written beside a schema `$ref` applies on top of
+// the referenced schema's own rather than replacing it.
+describe("mcp openapi e2e: tools/list input schemas follow the document", () => {
+  const KEY = "sk-mcp-openapi-schemas";
+  let app: SpawnedApp | undefined;
+  let etcdReachable = false;
+
+  const item = {
+    type: "object",
+    description: "A catalog item",
+    properties: { id: { type: "string" }, label: { type: "string" } },
+    required: ["id"],
+  };
+  const spec = (openapi: string) => ({
+    openapi,
+    info: { title: "Schemas", version: "1.0.0" },
+    components: { schemas: { Item: item } },
+    paths: {
+      "/free": {
+        post: {
+          operationId: "freeForm",
+          parameters: [{ name: "filter", in: "query", schema: {} }],
+          requestBody: { content: { "application/json": { schema: {} } } },
+        },
+      },
+      "/defaults": {
+        post: {
+          operationId: "defaults",
+          parameters: [{ name: "filter", in: "query" }],
+          requestBody: { content: { "application/json": {} } },
+        },
+      },
+      "/items": {
+        post: {
+          operationId: "createItem",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  $ref: "#/components/schemas/Item",
+                  required: ["label"],
+                  description: "The item to create",
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  const oas31Base = spec("3.1.0");
+  // Boolean schemas exist only from 3.1 on.
+  const oas31 = {
+    ...oas31Base,
+    paths: {
+      ...oas31Base.paths,
+      "/anything": {
+        post: {
+          operationId: "anything",
+          parameters: [{ name: "filter", in: "query", schema: true }],
+          requestBody: { content: { "application/json": { schema: true } } },
+        },
+      },
+    },
+  };
+
+  const listTools = async (): Promise<
+    Array<{ name: string; inputSchema?: Record<string, unknown> }>
+  > => {
+    const post = (body: unknown) =>
+      fetch(`${app!.proxyUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify(body),
+      });
+    await post({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "mcp-openapi-e2e", version: "0.1" },
+      },
+    });
+    await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const res = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { result: { tools: never[] } }).result.tools;
+  };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+
+    app = await spawnApp();
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    for (const [name, document] of [
+      ["oas30", spec("3.0.3")],
+      ["oas31", oas31],
+    ] as const) {
+      await seed.update("mcp_servers", randomUUID(), {
+        name,
+        type: "openapi",
+        url: "http://127.0.0.1:1/",
+        enabled: true,
+        spec: document,
+      });
+    }
+    await seed.createApiKey({
+      key_hash: sha256(KEY),
+      allowed_models: [],
+      mcp_access: { allow: ["*"] },
+    });
+    const gate = new ProxyClient(app.proxyUrl, KEY);
+    await waitConfigPropagation(async () => (await gate.listModels()).status === 200);
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.exit();
+  });
+
+  test("explicit empty schemas accept anything; missing ones get defaults", async () => {
+    if (!etcdReachable) return;
+    const tools = await listTools();
+    const schemaOf = (name: string) => tools.find((t) => t.name === name)?.inputSchema;
+
+    for (const server of ["oas30", "oas31"]) {
+      expect(schemaOf(`${server}__freeform`)).toEqual({
+        type: "object",
+        properties: { filter: {}, body: {} },
+        required: [],
+      });
+      expect(schemaOf(`${server}__defaults`)).toEqual({
+        type: "object",
+        properties: { filter: { type: "string" }, body: { type: "object" } },
+        required: [],
+      });
+    }
+    expect(schemaOf("oas31__anything")).toEqual({
+      type: "object",
+      properties: { filter: {}, body: {} },
+      required: [],
+    });
+  });
+
+  test("a constraint beside a schema $ref adds to the target under 3.1 only", async () => {
+    if (!etcdReachable) return;
+    const tools = await listTools();
+    const bodyOf = (name: string) =>
+      (tools.find((t) => t.name === name)?.inputSchema?.properties as
+        | Record<string, unknown>
+        | undefined)?.body;
+
+    // 3.1: the item must carry both `id` (target) and `label` (sibling);
+    // the nearer description wins.
+    expect(bodyOf("oas31__createitem")).toEqual({
+      ...item,
+      description: "The item to create",
+      allOf: [{ required: ["label"] }],
+    });
+    // 3.0: `$ref` replaces its object, so only the annotation applies.
+    expect(bodyOf("oas30__createitem")).toEqual({
+      ...item,
+      description: "The item to create",
+    });
+  });
+});

@@ -126,7 +126,7 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
             // agent into calls that cannot succeed.
             let request_body = operation
                 .get("requestBody")
-                .map(|rb| resolver.resolve(rb, 0));
+                .map(|rb| resolver.resolve(rb, 0, false));
             let body_schema = match &request_body {
                 Some(rb) => match json_body_schema(rb, &mut resolver) {
                     BodyOutcome::Schema(schema) => Some(schema),
@@ -189,11 +189,11 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
                     _ => continue,
                 }
 
-                let mut schema = match param.get("schema") {
-                    Some(s) => resolver.resolve(s, 0),
-                    None => Value::Null,
-                };
-                if !schema.is_object() || schema.as_object().is_some_and(Map::is_empty) {
+                let mut schema = param
+                    .get("schema")
+                    .map(|s| present_schema(resolver.resolve(s, 0, true)))
+                    .unwrap_or(Value::Null);
+                if !schema.is_object() {
                     schema = json!({ "type": "string" });
                 }
                 if let Some(desc) = param.get("description").and_then(Value::as_str) {
@@ -210,9 +210,9 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
             }
 
             let has_body = if let Some(mut schema) = body_schema {
-                // A non-object or degraded-to-`{}` schema still gets an
-                // object hint, mirroring the string default on parameters.
-                if !schema.is_object() || schema.as_object().is_some_and(Map::is_empty) {
+                // A present value that is not a schema at all gets the same
+                // object hint as a missing one.
+                if !schema.is_object() {
                     schema = json!({ "type": "object" });
                 }
                 if let Some(desc) = request_body
@@ -291,7 +291,7 @@ fn json_body_schema(request_body: &Value, resolver: &mut RefResolver<'_>) -> Bod
         Some((_, media)) => {
             let schema = media
                 .get("schema")
-                .map(|s| resolver.resolve(s, 0))
+                .map(|s| present_schema(resolver.resolve(s, 0, true)))
                 .unwrap_or_else(|| json!({ "type": "object" }));
             BodyOutcome::Schema(schema)
         }
@@ -362,19 +362,76 @@ fn resolve_parameter(
     };
     let target_name = reference.strip_prefix("#/components/parameters/")?;
     let target = components.get("parameters")?.get(target_name)?;
-    Some(resolver.resolve(target, 0))
+    Some(resolver.resolve(target, 0, false))
+}
+
+/// A boolean schema as the equivalent object schema, so a description can
+/// be attached: `true` accepts anything (`{}`), `false` nothing.
+/// Anything else passes through unchanged.
+fn present_schema(schema: Value) -> Value {
+    match schema {
+        Value::Bool(true) => json!({}),
+        Value::Bool(false) => json!({ "not": {} }),
+        other => other,
+    }
+}
+
+/// Keywords that, written next to a Schema Object `$ref`, replace the
+/// referenced schema's own instead of constraining alongside it: they
+/// describe the instance rather than validate it. `x-*` extensions are
+/// treated the same way.
+const REF_SIBLING_ANNOTATIONS: [&str; 14] = [
+    "$comment",
+    "allowEmptyValue",
+    "default",
+    "deprecated",
+    "description",
+    "discriminator",
+    "example",
+    "examples",
+    "externalDocs",
+    "nullable",
+    "readOnly",
+    "title",
+    "writeOnly",
+    "xml",
+];
+
+fn is_ref_sibling_annotation(key: &str) -> bool {
+    key.starts_with("x-") || REF_SIBLING_ANNOTATIONS.contains(&key)
+}
+
+/// Whether the document's `openapi` field names 3.1 or later. Absent or
+/// unparseable reads as 3.0.
+fn is_openapi_31_or_later(root: &Value) -> bool {
+    let Some(version) = root.get("openapi").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    let (Some(Ok(major)), Some(Ok(minor))) = (
+        parts.next().map(str::parse::<u64>),
+        parts.next().map(str::parse::<u64>),
+    ) else {
+        return false;
+    };
+    (major, minor) >= (3, 1)
 }
 
 /// Bounded local-`$ref` inliner.
 ///
 /// Replaces `{"$ref": "#/..."}` nodes with their (recursively resolved)
-/// targets; sibling keys next to `$ref` overlay the resolved target (the
-/// OpenAPI 3.1 `summary`/`description` pattern). External refs, missing
-/// targets, cycles past [`MAX_REF_DEPTH`], and documents spending more than
-/// [`MAX_REF_EXPANSIONS`] lookups degrade the node to `{}` — schema
-/// "anything" — rather than failing the operation.
+/// targets. External refs, missing targets, cycles past [`MAX_REF_DEPTH`],
+/// and documents spending more than [`MAX_REF_EXPANSIONS`] lookups degrade
+/// the node to `{}` — schema "anything" — rather than failing the operation.
+///
+/// Sibling keys next to a `$ref` depend on what the ref stands for. Outside
+/// a Schema Object (a Parameter, a RequestBody…) they overlay the resolved
+/// target. A Schema Object `$ref` — anything under a `schema` key, and
+/// everything nested in or referenced from one — follows
+/// [`Self::apply_schema_ref_siblings`].
 struct RefResolver<'a> {
     root: &'a Value,
+    openapi_31: bool,
     expansions: usize,
 }
 
@@ -382,44 +439,102 @@ impl<'a> RefResolver<'a> {
     fn new(root: &'a Value) -> Self {
         Self {
             root,
+            openapi_31: is_openapi_31_or_later(root),
             expansions: 0,
         }
     }
 
-    fn resolve(&mut self, node: &Value, depth: usize) -> Value {
+    fn resolve(&mut self, node: &Value, depth: usize, schema: bool) -> Value {
         match node {
             Value::Object(map) => {
                 if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                    let resolved = self.resolve_ref(reference, depth);
-                    // Sibling keys overlay the resolved target.
-                    if map.len() > 1 {
-                        let mut base = match resolved {
-                            Value::Object(m) => m,
-                            _ => Map::new(),
-                        };
-                        for (k, v) in map {
-                            if k != "$ref" {
-                                base.insert(k.clone(), self.resolve(v, depth));
-                            }
-                        }
-                        return Value::Object(base);
+                    let resolved = self.resolve_ref(reference, depth, schema);
+                    if map.len() == 1 {
+                        return resolved;
                     }
-                    return resolved;
+                    if schema {
+                        return self.apply_schema_ref_siblings(resolved, map, depth);
+                    }
+                    let mut base = match resolved {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    };
+                    for (k, v) in map {
+                        if k != "$ref" {
+                            base.insert(k.clone(), self.resolve(v, depth, k == "schema"));
+                        }
+                    }
+                    return Value::Object(base);
                 }
                 Value::Object(
                     map.iter()
-                        .map(|(k, v)| (k.clone(), self.resolve(v, depth)))
+                        .map(|(k, v)| {
+                            let schema = schema || k == "schema";
+                            (k.clone(), self.resolve(v, depth, schema))
+                        })
                         .collect(),
                 )
             }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|v| self.resolve(v, depth)).collect())
-            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|v| self.resolve(v, depth, schema))
+                    .collect(),
+            ),
             other => other.clone(),
         }
     }
 
-    fn resolve_ref(&mut self, reference: &str, depth: usize) -> Value {
+    /// Apply the siblings of a Schema Object `$ref` to its resolved target.
+    ///
+    /// Annotation siblings ([`is_ref_sibling_annotation`]) replace the
+    /// target's keyword of the same name in both versions. Every other
+    /// sibling is dropped under OpenAPI 3.0, where `$ref` replaces its
+    /// object; under 3.1 they apply alongside the target, so they are
+    /// gathered into one schema appended as the last `allOf` entry rather
+    /// than overwriting the target's own constraints.
+    fn apply_schema_ref_siblings(
+        &mut self,
+        resolved: Value,
+        node: &Map<String, Value>,
+        depth: usize,
+    ) -> Value {
+        let mut annotations = Map::new();
+        let mut assertions = Map::new();
+        for (k, v) in node {
+            if k == "$ref" {
+                continue;
+            }
+            // A dropped sibling is still resolved so the expansion budget
+            // is spent in the same order whichever version applies.
+            let resolved_sibling = self.resolve(v, depth, true);
+            if is_ref_sibling_annotation(k) {
+                annotations.insert(k.clone(), resolved_sibling);
+            } else if self.openapi_31 {
+                assertions.insert(k.clone(), resolved_sibling);
+            }
+        }
+        if annotations.is_empty() && assertions.is_empty() {
+            return resolved;
+        }
+        let mut base = match present_schema(resolved) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        base.extend(annotations);
+        if !assertions.is_empty() {
+            let conjunct = Value::Object(assertions);
+            match base.get_mut("allOf") {
+                Some(Value::Array(all_of)) => all_of.push(conjunct),
+                _ => {
+                    base.insert("allOf".to_string(), Value::Array(vec![conjunct]));
+                }
+            }
+        }
+        Value::Object(base)
+    }
+
+    fn resolve_ref(&mut self, reference: &str, depth: usize, schema: bool) -> Value {
         if depth >= MAX_REF_DEPTH || self.expansions >= MAX_REF_EXPANSIONS {
             return json!({});
         }
@@ -429,7 +544,7 @@ impl<'a> RefResolver<'a> {
         };
         self.expansions += 1;
         match self.root.pointer(pointer) {
-            Some(target) => self.resolve(target, depth + 1),
+            Some(target) => self.resolve(target, depth + 1, schema),
             None => json!({}),
         }
     }
