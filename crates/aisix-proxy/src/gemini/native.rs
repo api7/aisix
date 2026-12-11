@@ -298,7 +298,7 @@ async fn send_chat(
     )
     .await?;
     let charged = fetched.charge(ctx);
-    let body = gemini_chat::build_request(&req, &fetched)?;
+    let body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
     drop(fetched);
     drop(req);
     crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);

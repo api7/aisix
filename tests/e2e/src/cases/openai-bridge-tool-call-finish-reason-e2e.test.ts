@@ -54,8 +54,9 @@ const PARIS = call("call_121133", "Paris", {
   extra_content: { google: { thought_signature: "THOUGHT_SIGNATURE_FIXTURE" } },
 });
 const ROME = call("call_121134", "Rome");
-// The id a client is handed for PARIS: its thought signature rides in it.
-const PARIS_ID = "call_121133__thought__THOUGHT_SIGNATURE_FIXTURE";
+// The id a client is handed for PARIS: its thought signature rides in it,
+// after a tag naming the provider key that issued it.
+const PARIS_ID = expect.stringMatching(/^call_121133__o_[A-Za-z0-9_-]{8}__thought__THOUGHT_SIGNATURE_FIXTURE$/);
 
 function sse(events: string[]): string {
   return [...events, "[DONE]"].map((e) => `data: ${e}\n\n`).join("");

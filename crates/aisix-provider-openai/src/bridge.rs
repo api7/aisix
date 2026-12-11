@@ -89,7 +89,7 @@ fn with_thought_signatures_for_target<'a>(
         .trim()
         .eq_ignore_ascii_case("google")
     {
-        aisix_gateway::tool_calls::chat_with_google_thought_signatures(req)
+        aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
     } else {
         aisix_gateway::tool_calls::chat_without_thought_signatures(req)
     }

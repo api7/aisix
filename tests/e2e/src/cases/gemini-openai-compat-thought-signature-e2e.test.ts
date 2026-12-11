@@ -31,6 +31,8 @@ const SIGNATURE = "EqQBCqEB+/xyZ9==";
 const PLACEHOLDER = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 const UPSTREAM_CALL_ID = "call_13298561420097269030";
 const GOOGLE = "sig-gemini";
+// Another Google key: Gemini refuses a signature a different backend issued.
+const GOOGLE_OTHER_KEY = "sig-gemini-other-key";
 const OTHER = "sig-deepseek";
 const PROMPT = "What is the weather in Paris?";
 const WEATHER_PARAMS = {
@@ -117,6 +119,7 @@ describe("Gemini thought signatures through Google's OpenAI-compatible endpoint"
     const seed = new SeedClient(etcd, app.etcdPrefix);
     for (const [provider, alias, name] of [
       ["google", GOOGLE, "gemini-3.5-flash-lite"],
+      ["google", GOOGLE_OTHER_KEY, "gemini-3.5-flash-lite"],
       ["deepseek", OTHER, "deepseek-chat"],
     ]) {
       const pk = await seed.createProviderKey({
@@ -235,6 +238,19 @@ describe("Gemini thought signatures through Google's OpenAI-compatible endpoint"
       if (!etcdReachable || !app) return ctx.skip();
       await post("/v1/responses", turn2(GOOGLE, "call_from_another_model"));
       expectPlaceholder(replayedCalls(), "call_from_another_model");
+    });
+
+    test("a signature issued through another Google key is replaced by the placeholder", async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const turn1 = JSON.parse(
+        await post("/v1/responses", { model: GOOGLE, tools, tool_choice: "required", input: PROMPT }),
+      );
+      const callId = callIdOf(turn1.output);
+      await post("/v1/responses", turn2(GOOGLE_OTHER_KEY, callId));
+      expectPlaceholder(replayedCalls(), UPSTREAM_CALL_ID);
+      // The key that issued it still gets it back.
+      await post("/v1/responses", turn2(GOOGLE, callId));
+      expectSigned(replayedCalls());
     });
 
     test("another OpenAI-compatible target gets the plain id", async (ctx) => {

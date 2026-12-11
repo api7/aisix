@@ -16,11 +16,13 @@ use super::tools::{
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
+/// `provider_key` is the id of the key the request goes out through.
 pub fn build_request(
     req: &ChatFormat,
     fetched: &FetchedMedia,
+    provider_key: &str,
 ) -> Result<serde_json::Value, BridgeError> {
-    let body = build_gemini_request_with(req, fetched)?;
+    let body = build_gemini_request_with(req, fetched, provider_key)?;
     serde_json::to_value(body)
         .map_err(|e| BridgeError::Config(format!("serialize Gemini request body: {e}")))
 }
@@ -399,7 +401,7 @@ fn gemini_media_part(
 
 #[cfg(test)]
 fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    build_gemini_request_with(req, &FetchedMedia::default())
+    build_gemini_request_with(req, &FetchedMedia::default(), "pk")
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -434,10 +436,13 @@ fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest
 /// and on what this translation cannot express: a hosted tool, a tool
 /// result with no call to answer, or call arguments that are not JSON.
 ///
-/// `fetched` holds the media URLs the gateway downloaded for Gemini.
+/// `fetched` holds the media URLs the gateway downloaded for Gemini, and
+/// `provider_key` is the id of the key the request goes out through: a
+/// replayed thought signature another key issued is not sent.
 fn build_gemini_request_with(
     req: &ChatFormat,
     fetched: &FetchedMedia,
+    provider_key: &str,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
     let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut contents: Vec<GeminiContent> = Vec::new();
@@ -530,7 +535,11 @@ fn build_gemini_request_with(
                             .unwrap_or_else(|| answer_text_part(m, None))
                             .into_iter()
                             .chain(replayed_images)
-                            .chain(function_call_parts(calls)?.into_iter().map(GeminiPart::Raw))
+                            .chain(
+                                function_call_parts(calls, provider_key)?
+                                    .into_iter()
+                                    .map(GeminiPart::Raw),
+                            )
                             .collect()
                     }
                 };

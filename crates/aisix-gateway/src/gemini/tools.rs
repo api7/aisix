@@ -19,19 +19,20 @@
 //! Thought signatures. Gemini rejects history whose function calls lack
 //! the `thoughtSignature` it returned with them, and an OpenAI-shaped
 //! client has no field to carry one back in. The signature therefore
-//! rides in the tool call id the client is handed
-//! (`<id>__thought__<signature>`, URL-safe base64 without padding so the
-//! id stays `[A-Za-z0-9_-]`), and is split back out here when the history
-//! returns. Every other bridge strips it
-//! ([`crate::tool_calls`]). A history with no signature on a turn's
-//! first call (one written by another model) gets Google's documented
-//! placeholder instead, whatever the model.
+//! rides in the tool call id the client is handed, with the provider key
+//! that issued it (`<id>__o_<origin>__thought__<signature>`, URL-safe base64
+//! without padding so the id stays `[A-Za-z0-9_-]`), and is split back out
+//! here when the history returns to that provider key. Every other bridge
+//! strips it ([`crate::tool_calls`]). A history with no signature for the
+//! target on a turn's first call (one written by another model, or signed
+//! through another provider key) gets Google's documented placeholder
+//! instead, whatever the model.
 //! <https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures>
 
 use crate::{
     tool_calls::{
-        encode_signature, replayed_thought_signature, split_thought_signature,
-        strip_thought_signature, PLACEHOLDER_THOUGHT_SIGNATURE, THOUGHT_SIGNATURE_SEPARATOR,
+        replayed_thought_signature, signed_id, split_thought_signature, strip_thought_signature,
+        PLACEHOLDER_THOUGHT_SIGNATURE, THOUGHT_SIGNATURE_SEPARATOR,
     },
     BridgeError, ChatMessage,
 };
@@ -232,8 +233,12 @@ pub(super) fn restrict_allowed_function_calls(
 }
 
 /// An assistant turn's `tool_calls` → `functionCall` parts, each with its
-/// call id and the thought signature it was returned with.
-pub(super) fn function_call_parts(tool_calls: &[Value]) -> Result<Vec<Value>, BridgeError> {
+/// call id and the thought signature it was returned with, when
+/// `provider_key` (the target's id) issued it.
+pub(super) fn function_call_parts(
+    tool_calls: &[Value],
+    provider_key: &str,
+) -> Result<Vec<Value>, BridgeError> {
     let mut parts = Vec::with_capacity(tool_calls.len());
     for call in tool_calls {
         let Some(function) = call.get("function") else {
@@ -272,7 +277,7 @@ pub(super) fn function_call_parts(tool_calls: &[Value]) -> Result<Vec<Value>, Br
         part.insert("functionCall".into(), Value::Object(function_call));
         // Gemini signs only the first call of a parallel batch, so only
         // that one gets the placeholder when the history has none.
-        let signature = replayed_thought_signature(call).or_else(|| {
+        let signature = replayed_thought_signature(call, provider_key).or_else(|| {
             parts
                 .is_empty()
                 .then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string())
@@ -359,11 +364,13 @@ fn portable_id(id: &str) -> bool {
 /// A response `functionCall` part → an OpenAI `tool_calls[]` entry
 /// (without `index`; the streaming path adds it). The id is Gemini's own
 /// when it sent a portable one, else a minted `call_…`; a thought
-/// signature on the part is appended to it so the client hands it back
-/// with the history.
+/// signature on the part is appended to it, with `provider_key` (the id of
+/// the key that answered) as its origin, so the client hands it back with
+/// the history.
 pub(super) fn tool_call_from_function_call(
     function_call: &GeminiFunctionCall,
     thought_signature: Option<&str>,
+    provider_key: &str,
 ) -> Value {
     let mut id = function_call
         .id
@@ -371,8 +378,7 @@ pub(super) fn tool_call_from_function_call(
         .filter(|id| portable_id(id))
         .unwrap_or_else(|| format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..28]));
     if let Some(signature) = thought_signature.filter(|s| !s.is_empty()) {
-        id.push_str(THOUGHT_SIGNATURE_SEPARATOR);
-        id.push_str(&encode_signature(signature));
+        id = signed_id(&id, signature, provider_key);
     }
     let arguments = function_call
         .args
@@ -538,21 +544,51 @@ mod tests {
                    "thoughtSignature": "ab+c/d=="}),
             json!({"functionCall": {"id": "call_b", "name": "get_weather", "args": {"city": "Rome"}}}),
         ];
-        assert_eq!(function_call_parts(&calls).unwrap(), expected);
+        assert_eq!(function_call_parts(&calls, "pk").unwrap(), expected);
+    }
+
+    #[test]
+    fn a_signature_goes_back_only_to_the_provider_key_that_issued_it() {
+        let fc: GeminiFunctionCall =
+            serde_json::from_value(json!({"id": "call_a", "name": "f"})).unwrap();
+        let first = tool_call_from_function_call(&fc, Some("c2lnQQ=="), "ai-studio");
+        let fc: GeminiFunctionCall =
+            serde_json::from_value(json!({"id": "call_b", "name": "f"})).unwrap();
+        let second = tool_call_from_function_call(&fc, Some("c2lnQg=="), "ai-studio");
+        let calls = [first, second];
+
+        let same = function_call_parts(&calls, "ai-studio").unwrap();
+        assert_eq!(same[0]["thoughtSignature"], "c2lnQQ==");
+        assert_eq!(same[1]["thoughtSignature"], "c2lnQg==");
+        assert_eq!(same[0]["functionCall"]["id"], "call_a");
+
+        // Vertex AI refuses a signature AI Studio issued, and the reverse.
+        let other = function_call_parts(&calls, "vertex").unwrap();
+        assert_eq!(other[0]["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
+        assert!(other[1].get("thoughtSignature").is_none());
+        assert_eq!(other[1]["functionCall"]["id"], "call_b");
+    }
+
+    #[test]
+    fn a_signature_without_its_origin_goes_to_any_provider_key() {
+        let parts =
+            function_call_parts(&[call("call_a__thought__c2ln", "f", "{}")], "any").unwrap();
+        assert_eq!(parts[0]["thoughtSignature"], "c2ln");
+        assert_eq!(parts[0]["functionCall"]["id"], "call_a");
     }
 
     #[test]
     fn a_signature_kept_in_extra_content_is_replayed() {
         let mut signed = call("call_a", "f", "{}");
         signed["extra_content"] = json!({"google": {"thought_signature": "c2ln"}});
-        let parts = function_call_parts(&[signed]).unwrap();
+        let parts = function_call_parts(&[signed], "pk").unwrap();
         assert_eq!(parts[0]["thoughtSignature"], "c2ln");
     }
 
     #[test]
     fn unsigned_history_gets_the_placeholder_on_its_first_call_only() {
         let calls = [call("call_a", "f", "{}"), call("call_b", "f", "")];
-        let parts = function_call_parts(&calls).unwrap();
+        let parts = function_call_parts(&calls, "pk").unwrap();
         assert_eq!(parts[0]["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
         assert!(parts[1].get("thoughtSignature").is_none());
     }
@@ -563,7 +599,7 @@ mod tests {
             json!({"id": "a", "type": "function", "function": {"name": "now", "arguments": ""}}),
             json!({"id": "b", "type": "function", "function": {"name": "now"}}),
         ];
-        for part in function_call_parts(&calls).unwrap() {
+        for part in function_call_parts(&calls, "pk").unwrap() {
             assert_eq!(part["functionCall"]["args"], json!({}));
         }
     }
@@ -571,7 +607,7 @@ mod tests {
     #[test]
     fn unparseable_history_arguments_are_refused() {
         assert!(matches!(
-            function_call_parts(&[call("c", "f", "{not json")]),
+            function_call_parts(&[call("c", "f", "{not json")], "pk"),
             Err(BridgeError::InvalidRequest(_))
         ));
     }
@@ -613,10 +649,14 @@ mod tests {
         let fc: GeminiFunctionCall =
             serde_json::from_value(json!({"name": "get_weather", "args": {"city": "Paris"}}))
                 .unwrap();
-        let tc = tool_call_from_function_call(&fc, Some("ab+c/d=="));
+        let tc = tool_call_from_function_call(&fc, Some("ab+c/d=="), "pk");
         let id = tc["id"].as_str().unwrap();
-        let (bare, sig) = split_thought_signature(id);
+        let (bare, origin, sig) = crate::tool_calls::split_signed_id(id);
         assert!(bare.starts_with("call_") && bare.len() == 33, "{bare}");
+        assert_eq!(
+            origin,
+            crate::tool_calls::thought_signature_origin("pk").as_deref()
+        );
         assert_eq!(sig, Some("ab-c_d"));
         assert!(id
             .bytes()
@@ -625,14 +665,14 @@ mod tests {
 
         let fc: GeminiFunctionCall =
             serde_json::from_value(json!({"id": "native-1", "name": "now"})).unwrap();
-        let tc = tool_call_from_function_call(&fc, None);
+        let tc = tool_call_from_function_call(&fc, None, "pk");
         assert_eq!(tc["id"], "native-1");
         assert_eq!(tc["function"]["arguments"], "{}");
 
         for unportable in ["has space", "a/b", &"x".repeat(65)] {
             let fc: GeminiFunctionCall =
                 serde_json::from_value(json!({"id": unportable, "name": "now"})).unwrap();
-            let tc = tool_call_from_function_call(&fc, None);
+            let tc = tool_call_from_function_call(&fc, None, "pk");
             assert!(
                 tc["id"].as_str().unwrap().starts_with("call_"),
                 "{unportable}"
@@ -656,7 +696,7 @@ mod tests {
         let custom =
             json!({"id": "c", "type": "custom", "custom": {"name": "apply_patch", "input": "x"}});
         assert!(matches!(
-            function_call_parts(&[custom]),
+            function_call_parts(&[custom], "pk"),
             Err(BridgeError::InvalidRequest(_))
         ));
     }

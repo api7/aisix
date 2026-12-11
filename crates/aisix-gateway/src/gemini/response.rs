@@ -304,7 +304,16 @@ fn gemini_chunk_into_chat_chunks(
             tool_calls,
             images,
             raw_parts,
-        } = c.content.map(gemini_parts_into_message).unwrap_or_default();
+        } = c
+            .content
+            .map(|content| {
+                let key = state
+                    .origin
+                    .as_ref()
+                    .and_then(|o| o.provider_key.as_deref());
+                gemini_parts_into_message(content, key.unwrap_or_default())
+            })
+            .unwrap_or_default();
         let origin = state.origin.clone().unwrap_or_else(|| gemini_origin(""));
         // Distinguish "no finishReason field" from "finishReason: STOP".
         // The non-stream path collapses both to FinishReason::Stop (since
@@ -596,8 +605,11 @@ struct GeminiMessageParts {
 /// A candidate's parts → the turn's text, its reasoning (`thought: true`
 /// text parts, as sent), its OpenAI-shape `tool_calls` (no `index`) and its
 /// generated images (interim `thought: true` ones included), each in part
-/// order.
-fn gemini_parts_into_message(content: GeminiResponseContent) -> GeminiMessageParts {
+/// order. `provider_key` is the id of the key that answered.
+fn gemini_parts_into_message(
+    content: GeminiResponseContent,
+    provider_key: &str,
+) -> GeminiMessageParts {
     let mut out = GeminiMessageParts::default();
     for GeminiPartWithRaw { part, raw } in content.parts {
         out.raw_parts.extend(raw);
@@ -612,6 +624,7 @@ fn gemini_parts_into_message(content: GeminiResponseContent) -> GeminiMessagePar
             out.tool_calls.push(tool_call_from_function_call(
                 &call,
                 part.thought_signature.as_deref(),
+                provider_key,
             ));
         }
         if let Some(inline) = part.inline_data {
@@ -703,7 +716,12 @@ fn gemini_candidate_into_choice(
         tool_calls,
         images,
         raw_parts,
-    } = c.content.map(gemini_parts_into_message).unwrap_or_default();
+    } = c
+        .content
+        .map(|content| {
+            gemini_parts_into_message(content, origin.provider_key.as_deref().unwrap_or_default())
+        })
+        .unwrap_or_default();
     let mut message = ChatMessage::assistant(text);
     message.reasoning_blocks = raw_parts
         .into_iter()
