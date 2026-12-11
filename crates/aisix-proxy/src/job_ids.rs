@@ -33,30 +33,83 @@ pub(crate) const ID_PREFIX: &str = "aisix-";
 /// under. Reserved: a caller-supplied value is overwritten at create.
 pub(crate) const OWNER_METADATA_KEY: &str = "aisix_owner";
 
+/// The providers' limit on one metadata value.
+const MAX_METADATA_VALUE_CHARS: usize = 512;
+
+/// `[raw, model, key_id, team_id, jwt]`.
+type IdPayload = (String, String, String, Option<String>, Option<CreatorJwt>);
+/// `[model, key_id, team_id, jwt]`.
+type OwnerPayload = (String, String, Option<String>, Option<CreatorJwt>);
+
 /// Bytes of the HMAC-SHA256 output kept as the tag.
 const TAG_LEN: usize = 16;
 
 const ID_DOMAIN: &[u8] = b"aisix/jobs/id\0";
 const OWNER_DOMAIN: &[u8] = b"aisix/jobs/owner\0";
 const CURSOR_DOMAIN: &[u8] = b"aisix/jobs/cursor\0";
+const VIDEO_DOMAIN: &[u8] = b"aisix/videos/id\0";
 
 /// Prefix of a list cursor: a position in the upstream list, valid only as
 /// `after` for the key it was issued to.
 const CURSOR_PREFIX: &str = "aisix-cursor-";
 
 /// The API key an object belongs to, with the team it belonged to when the
-/// object was created.
+/// object was created — kept as recorded then, so a key that later moves
+/// teams, or is deleted, does not change who shares its objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Owner {
     pub key_id: String,
     pub team_id: Option<String>,
+    /// The token identity that created the object, when it authenticated
+    /// with a JWT. Usage attribution only: access stays key- and team-based.
+    pub jwt: Option<CreatorJwt>,
 }
+
+/// What a JWT caller's usage rows carry beyond its key: the subject, the
+/// trust provider, the claim mapping that chose the key, and the tags the
+/// token's `tag_claims` set over the key's own (only those, so the payload
+/// stays small).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CreatorJwt {
+    #[serde(rename = "s")]
+    pub subject: String,
+    #[serde(rename = "p")]
+    pub provider: String,
+    #[serde(rename = "m", default, skip_serializing_if = "Option::is_none")]
+    pub claim_mapping: Option<String>,
+    #[serde(rename = "t", default, skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
+}
+
+type Tags = aisix_core::models::Tags;
 
 impl Owner {
     pub(crate) fn of(auth: &AuthenticatedKey) -> Self {
+        let jwt = auth.jwt.as_ref().map(|jwt| {
+            let own = auth.owner.effective_tags(auth.key());
+            CreatorJwt {
+                subject: jwt.subject.clone(),
+                provider: jwt.provider.clone(),
+                claim_mapping: jwt.claim_mapping.clone(),
+                tags: auth
+                    .tags
+                    .iter()
+                    .filter(|(k, v)| own.get(*k) != Some(*v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            }
+        });
         Self {
             key_id: auth.entry.id.clone(),
             team_id: auth.key().team_id.clone(),
+            jwt,
+        }
+    }
+
+    fn without_jwt(&self) -> Self {
+        Self {
+            jwt: None,
+            ..self.clone()
         }
     }
 
@@ -147,7 +200,7 @@ impl IdSigner {
 
     /// The id handed to the caller for provider id `raw`.
     pub(crate) fn sign_id(&self, raw: &str, model: &str, owner: &Owner) -> String {
-        let payload = serde_json::json!([raw, model, owner.key_id, owner.team_id]);
+        let payload = serde_json::json!([raw, model, owner.key_id, owner.team_id, owner.jwt]);
         format!("{ID_PREFIX}{}", self.seal(ID_DOMAIN, &payload))
     }
 
@@ -155,12 +208,16 @@ impl IdSigner {
     pub(crate) fn open_id(&self, id: &str) -> Option<OwnedId> {
         let sealed = id.strip_prefix(ID_PREFIX)?;
         let payload = self.verified_payload(ID_DOMAIN, sealed)?;
-        let (raw, model, key_id, team_id): (String, String, String, Option<String>) =
+        let (raw, model, key_id, team_id, jwt): IdPayload =
             serde_json::from_slice(&payload).ok()?;
         (!raw.is_empty() && !model.is_empty() && !key_id.is_empty()).then_some(OwnedId {
             raw,
             model,
-            owner: Owner { key_id, team_id },
+            owner: Owner {
+                key_id,
+                team_id,
+                jwt,
+            },
         })
     }
 
@@ -179,9 +236,25 @@ impl IdSigner {
 
     /// The owner token a batch or fine-tuning job carries in its metadata:
     /// the Model it routes through and its owner.
+    ///
+    /// Providers cap a metadata value at 512 characters. A JWT identity too
+    /// long to fit is left out of the token (the object's id still carries
+    /// it), so the create is never refused for it.
     pub(crate) fn sign_owner(&self, model: &str, owner: &Owner) -> String {
-        let payload = serde_json::json!([model, owner.key_id, owner.team_id]);
-        self.seal(OWNER_DOMAIN, &payload)
+        let seal = |owner: &Owner| {
+            let payload = serde_json::json!([model, owner.key_id, owner.team_id, owner.jwt]);
+            self.seal(OWNER_DOMAIN, &payload)
+        };
+        let token = seal(owner);
+        if token.len() <= MAX_METADATA_VALUE_CHARS || owner.jwt.is_none() {
+            return token;
+        }
+        tracing::warn!(
+            api_key_id = %owner.key_id,
+            "JWT identity too long for the owner token; a list-settled batch is attributed \
+             to the key alone",
+        );
+        seal(&owner.without_jwt())
     }
 
     /// A list position the caller can resume from when a page ran out of
@@ -212,11 +285,66 @@ impl IdSigner {
         self.open_for(after, auth).map(|owned| owned.raw)
     }
 
+    /// A `/v1/videos` id: the Model entry that accepted the task, the model
+    /// name the caller addressed, the provider's task id, and the owner.
+    /// Signed under its own domain, so it never passes as a jobs id or the
+    /// reverse. Videos are billed at submit, so no token identity rides in
+    /// it.
+    pub(crate) fn sign_video_id(
+        &self,
+        entry_id: &str,
+        alias: &str,
+        task_id: &str,
+        owner: &Owner,
+    ) -> String {
+        let payload = serde_json::json!([entry_id, alias, task_id, owner.key_id, owner.team_id]);
+        self.seal(VIDEO_DOMAIN, &payload)
+    }
+
+    /// `(entry_id, alias, task_id)` of a video id the caller may use, or
+    /// `None` for every other id alike.
+    pub(crate) fn open_video_for(
+        &self,
+        id: &str,
+        auth: &AuthenticatedKey,
+    ) -> Option<(String, String, String)> {
+        let (entry_id, alias, task_id, owner) = self.open_video(id)?;
+        owner.admits(auth).then_some((entry_id, alias, task_id))
+    }
+
+    /// Verify a video id's signature, whoever asks.
+    pub(crate) fn open_video(&self, id: &str) -> Option<(String, String, String, Owner)> {
+        let payload = self.verified_payload(VIDEO_DOMAIN, id)?;
+        let (entry_id, alias, task_id, key_id, team_id): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = serde_json::from_slice(&payload).ok()?;
+        let owner = Owner {
+            key_id,
+            team_id,
+            jwt: None,
+        };
+        (!entry_id.is_empty()
+            && !alias.is_empty()
+            && !task_id.is_empty()
+            && !owner.key_id.is_empty())
+        .then_some((entry_id, alias, task_id, owner))
+    }
+
     pub(crate) fn open_owner(&self, token: &str) -> Option<(String, Owner)> {
         let payload = self.verified_payload(OWNER_DOMAIN, token)?;
-        let (model, key_id, team_id): (String, String, Option<String>) =
-            serde_json::from_slice(&payload).ok()?;
-        (!model.is_empty() && !key_id.is_empty()).then_some((model, Owner { key_id, team_id }))
+        let (model, key_id, team_id, jwt): OwnerPayload = serde_json::from_slice(&payload).ok()?;
+        (!model.is_empty() && !key_id.is_empty()).then_some((
+            model,
+            Owner {
+                key_id,
+                team_id,
+                jwt,
+            },
+        ))
     }
 }
 
@@ -230,7 +358,45 @@ mod tests {
         Owner {
             key_id: key.into(),
             team_id: team.map(str::to_string),
+            jwt: None,
         }
+    }
+
+    fn jwt_owner(subject: &str) -> Owner {
+        Owner {
+            jwt: Some(CreatorJwt {
+                subject: subject.into(),
+                provider: "corp-sso".into(),
+                claim_mapping: Some("by-group".into()),
+                tags: [("cost_center".to_string(), "r&d".to_string())].into(),
+            }),
+            ..owner("k1", Some("t1"))
+        }
+    }
+
+    #[test]
+    fn a_jwt_creator_rides_in_the_id_and_the_token() {
+        let signer = IdSigner::new(SECRET);
+        let creator = jwt_owner("alice@example.com");
+        let id = signer.sign_id("batch_1", "jobs-a", &creator);
+        assert_eq!(signer.open_id(&id).unwrap().owner, creator);
+        let token = signer.sign_owner("jobs-a", &creator);
+        assert_eq!(signer.open_owner(&token).unwrap().1, creator);
+    }
+
+    #[test]
+    fn an_owner_token_too_long_for_metadata_drops_only_the_jwt_identity() {
+        let signer = IdSigner::new(SECRET);
+        let creator = jwt_owner(&"s".repeat(400));
+        let token = signer.sign_owner("jobs-a", &creator);
+        assert!(token.len() <= MAX_METADATA_VALUE_CHARS);
+        assert_eq!(
+            signer.open_owner(&token).unwrap().1,
+            owner("k1", Some("t1"))
+        );
+        // The id has no such limit and keeps it.
+        let id = signer.sign_id("batch_1", "jobs-a", &creator);
+        assert_eq!(signer.open_id(&id).unwrap().owner, creator);
     }
 
     #[test]
@@ -262,7 +428,7 @@ mod tests {
         let (_, tag) = id.rsplit_once('.').unwrap();
         let forged = format!(
             "{ID_PREFIX}{}.{tag}",
-            URL_SAFE_NO_PAD.encode(r#"["file-abc","jobs-a","k2",null]"#)
+            URL_SAFE_NO_PAD.encode(r#"["file-abc","jobs-a","k2",null,null]"#)
         );
         assert_eq!(signer.open_id(&forged), None);
         // The unsigned shape ids had before they carried an owner.
@@ -277,6 +443,37 @@ mod tests {
         let token = signer.sign_owner("jobs-a", &owner("k1", None));
         assert_eq!(signer.open_id(&format!("{ID_PREFIX}{token}")), None);
         assert_eq!(signer.open_owner(id.strip_prefix(ID_PREFIX).unwrap()), None);
+    }
+
+    #[test]
+    fn a_video_id_round_trips_and_is_no_jobs_id() {
+        let signer = IdSigner::new(SECRET);
+        let creator = owner("k1", Some("t1"));
+        // An alias or task id carrying `:` or `.` cannot break the framing.
+        let id = signer.sign_video_id("m-1", "weird:alias", "ns:task.9", &creator);
+        assert_eq!(
+            signer.open_video(&id),
+            Some((
+                "m-1".into(),
+                "weird:alias".into(),
+                "ns:task.9".into(),
+                creator.clone()
+            ))
+        );
+        assert_eq!(signer.open_id(&format!("{ID_PREFIX}{id}")), None);
+        let jobs = signer.sign_id("file-1", "m", &creator);
+        assert_eq!(
+            signer.open_video(jobs.strip_prefix(ID_PREFIX).unwrap()),
+            None
+        );
+        // The unsigned shape video ids had before.
+        let legacy =
+            URL_SAFE_NO_PAD.encode(format!("m-1:{}:task-1", URL_SAFE_NO_PAD.encode("my-video")));
+        assert_eq!(signer.open_video(&legacy), None);
+        assert_eq!(
+            IdSigner::new(b"another-secret-another-secret-xx").open_video(&id),
+            None
+        );
     }
 
     #[test]

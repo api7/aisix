@@ -9,6 +9,7 @@ import {
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
+  signedVideoId,
 } from "../harness/index.js";
 
 // E2E: the unified /v1/videos surface (submit → poll → fetch).
@@ -48,6 +49,7 @@ describe("videos e2e: unified submit/poll/content surface", () => {
   let seed: SeedClient | undefined;
   let etcdReachable = false;
   let probeModelId = "";
+  let callerKeyId = "";
   const upstreams: OpenAiUpstream[] = [];
 
   const headers = {
@@ -182,20 +184,18 @@ describe("videos e2e: unified submit/poll/content surface", () => {
     });
     probeModelId = probeModel.id;
 
-    await seed.createApiKey({
-      key_hash: CALLER_KEY_HASH,
-      allowed_models: ["*"],
-    });
+    callerKeyId = (
+      await seed.createApiKey({
+        key_hash: CALLER_KEY_HASH,
+        allowed_models: ["*"],
+      })
+    ).id;
 
     // Readiness: poll a synthetic id on the probe model. A completed
     // video object proves the apikey + model + provider-key rows have
     // all propagated. The probe never touches the scripted upstream or
-    // the rpm=1 model. Id layout: entry-id : b64url(alias) : task-id,
-    // all wrapped in base64url.
-    const probeAlias = Buffer.from(PROBE_MODEL).toString("base64url");
-    const probeVideoId = Buffer.from(
-      `${probeModelId}:${probeAlias}:probe-task`,
-    ).toString("base64url");
+    // the rpm=1 model.
+    const probeVideoId = signedVideoId(probeModelId, PROBE_MODEL, "probe-task", callerKeyId);
     await waitConfigPropagation(async () => {
       try {
         const r = await getVideo(probeVideoId);
@@ -331,10 +331,7 @@ describe("videos e2e: unified submit/poll/content surface", () => {
 
     // A well-formed encoding that names a model entry which does not
     // exist is equally a 404.
-    const ghostAlias = Buffer.from("some-model").toString("base64url");
-    const ghost = Buffer.from(
-      `no-such-model-entry:${ghostAlias}:task-1`,
-    ).toString("base64url");
+    const ghost = signedVideoId("no-such-model-entry", "some-model", "task-1", callerKeyId);
     const ghostResp = await getVideo(ghost);
     expect(ghostResp.status).toBe(404);
     await ghostResp.text();

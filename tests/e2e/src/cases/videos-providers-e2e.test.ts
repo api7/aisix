@@ -8,6 +8,7 @@ import {
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
+  signedVideoId,
 } from "../harness/index.js";
 
 // E2E: /v1/videos provider adapters beyond DashScope — Zhipu BigModel
@@ -75,10 +76,9 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
       redirect: "manual",
     });
 
+  let callerKeyId = "";
   const syntheticId = (modelId: string, alias: string, task: string) =>
-    Buffer.from(
-      `${modelId}:${Buffer.from(alias).toString("base64url")}:${task}`,
-    ).toString("base64url");
+    signedVideoId(modelId, alias, task, callerKeyId);
 
   let zhipuUpstream: OpenAiUpstream | undefined;
   let arkUpstream: OpenAiUpstream | undefined;
@@ -255,10 +255,12 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
     arkProbeId = arkProbe.id;
     runwayProbeId = runwayProbe.id;
 
-    await seed.createApiKey({
-      key_hash: CALLER_KEY_HASH,
-      allowed_models: ["*"],
-    });
+    callerKeyId = (
+      await seed.createApiKey({
+        key_hash: CALLER_KEY_HASH,
+        allowed_models: ["*"],
+      })
+    ).id;
 
     // Readiness: both probe models must answer a completed poll, which
     // proves the apikey and both providers' model + provider-key rows

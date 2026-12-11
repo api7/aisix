@@ -2,16 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  agentClaims,
   EtcdClient,
   SeedClient,
   spawnApp,
+  startMockIdp,
   waitConfigPropagation,
+  type MockIdp,
   type SpawnedApp,
 } from "../harness/index.js";
 import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 
-// E2E: files, batches and fine-tuning jobs belong to the API key that
-// created them. An id the gateway hands out works for that key and for
+// E2E: files, batches, fine-tuning jobs and videos belong to the API key
+// that created them. An id the gateway hands out works for that key and for
 // other keys of its team, and for nobody else; a provider's raw id and the
 // unsigned id shape of earlier releases are not accepted at all. Lists are
 // narrowed the same way, `GET /v1/files` is refused, a completed batch is
@@ -153,6 +156,17 @@ async function startJobsUpstream(): Promise<JobsUpstream> {
         }
         if (method === "GET") return json(200, batch);
       }
+      if (method === "POST" && path === "/v1/videos") {
+        return json(200, { id: `video_${++seq}`, object: "video", status: "queued", progress: 0 });
+      }
+      if (method === "GET" && seg[2] === "videos" && seg[4] === "content") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "video/mp4");
+        return res.end("mp4-bytes");
+      }
+      if (method === "GET" && seg[2] === "videos" && seg.length === 4) {
+        return json(200, { id: seg[3], object: "video", status: "completed", progress: 100 });
+      }
       return json(404, { error: { message: `no mock for ${method} ${path}` } });
     });
   });
@@ -171,8 +185,10 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
   let app: SpawnedApp | undefined;
   let upstream: JobsUpstream | undefined;
   let otlp: MockOtlp | undefined;
+  let idp: MockIdp | undefined;
   let etcdReachable = false;
   const keyIds = {} as Record<Caller, string>;
+  let jwtKeyId = "";
 
   const call = (who: Caller, method: string, path: string, body?: unknown) =>
     fetch(`${app!.proxyUrl}${path}`, {
@@ -239,7 +255,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       api_key: "sk-upstream-owner",
       api_base: `${upstream.baseUrl}/v1`,
     });
-    for (const name of ["owner-m", "owner-get", "owner-list"]) {
+    for (const name of ["owner-m", "owner-get", "owner-list", "owner-jwt"]) {
       await seed.createModel({
         display_name: name,
         provider: "openai",
@@ -247,6 +263,31 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
         provider_key_id: pk.id,
       });
     }
+    await seed.createModel({
+      display_name: "owner-video",
+      provider: "openai",
+      model_name: "sora-2-mock",
+      provider_key_id: pk.id,
+    });
+    // A token caller of team-1, whose `department` tag its token sets.
+    idp = await startMockIdp();
+    await seed.createOidcProvider({
+      name: "owner-idp",
+      issuer: idp.url,
+      audiences: ["aisix-gateway"],
+      jwks_uri: idp.jwksUrl,
+      tag_claims: { department: "department" },
+    });
+    jwtKeyId = (
+      await seed.createApiKey({
+        key_hash: sha256("sk-owner-jwt-unused"),
+        allowed_models: ["*"],
+        jwt_subject: "alice",
+        jwt_provider: "owner-idp",
+        team_id: "team-1",
+        tags: { department: "key-dept" },
+      })
+    ).id;
     for (const who of Object.keys(CALLERS) as Caller[]) {
       const { plaintext, team } = CALLERS[who];
       const key = await seed.createApiKey({
@@ -272,6 +313,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     await app?.exit();
     await upstream?.close();
     await otlp?.close();
+    await idp?.close();
   });
 
   test("another key cannot read, download or delete a file, nor batch it", async (ctx) => {
@@ -385,6 +427,75 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     await expect.poll(completion, { timeout: 15_000 }).toBeDefined();
     expect(completion()!.attributes["aisix.api_key_id"]).toBe(keyIds.a);
     expect(completion()!.attributes["aisix.team_id"]).toBe("team-1");
+  });
+
+  test("a batch created by a token caller is billed to that token identity", async (ctx) => {
+    if (!etcdReachable || !app || !otlp || !idp) return ctx.skip();
+    const token = idp.sign(agentClaims(idp.url, { sub: "alice", department: "claim-dept" }));
+    const bearer = { authorization: `Bearer ${token}` };
+    const form = new FormData();
+    form.set("model", "owner-jwt");
+    form.set("file", new Blob(['{"custom_id":"r1"}\n']), "input.jsonl");
+    const uploaded = await fetch(`${app.proxyUrl}/v1/files`, { method: "POST", headers: bearer, body: form });
+    expect(uploaded.status).toBe(200);
+    const created = await fetch(`${app.proxyUrl}/v1/batches`, {
+      method: "POST",
+      headers: { ...bearer, "content-type": "application/json" },
+      body: JSON.stringify({
+        input_file_id: ((await uploaded.json()) as { id: string }).id,
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      }),
+    });
+    expect(created.status).toBe(200);
+    const batch = (await created.json()) as { id: string };
+
+    // A teammate holding a plain key observes the completion.
+    expect((await call("a", "GET", `/v1/batches/${batch.id}`)).status).toBe(200);
+
+    const completion = () =>
+      otlp!.spans.find(
+        (s) =>
+          s.attributes["aisix.operation"] === "batch_completion" &&
+          s.attributes["aisix.requested_model"] === "owner-jwt",
+      );
+    await expect.poll(completion, { timeout: 15_000 }).toBeDefined();
+    expect(completion()!.attributes).toMatchObject({
+      "aisix.api_key_id": jwtKeyId,
+      "aisix.jwt_subject": "alice",
+      "aisix.jwt_provider": "owner-idp",
+      "aisix.tags.department": "claim-dept",
+    });
+  });
+
+  test("a video belongs to the key that submitted it and to its team", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const submitted = await call("a", "POST", "/v1/videos", { model: "owner-video", prompt: "a boat" });
+    expect(submitted.status).toBe(200);
+    const video = (await submitted.json()) as { id: string };
+
+    const refused = await upstreamCallsDuring(async () => {
+      for (const who of ["c", "d"] as const) {
+        expect((await call(who, "GET", `/v1/videos/${video.id}`)).status, who).toBe(404);
+        expect((await call(who, "GET", `/v1/videos/${video.id}/content`)).status, who).toBe(404);
+      }
+      // The unsigned id shape of earlier releases.
+      const unsigned = Buffer.from(
+        `${randomUUID()}:${Buffer.from("owner-video").toString("base64url")}:video_1`,
+      ).toString("base64url");
+      expect((await call("a", "GET", `/v1/videos/${unsigned}`)).status).toBe(404);
+    });
+    expect(refused).toEqual([]);
+
+    // The submitter and a teammate poll and download it.
+    for (const who of ["a", "b"] as const) {
+      const polled = await call(who, "GET", `/v1/videos/${video.id}`);
+      expect(polled.status, who).toBe(200);
+      expect(((await polled.json()) as { status: string }).status).toBe("completed");
+      const content = await call(who, "GET", `/v1/videos/${video.id}/content`);
+      expect(content.status, who).toBe(200);
+      expect(await content.text()).toBe("mp4-bytes");
+    }
   });
 
   test("a batch list holds the caller's and its team's batches only, retrievable by their ids", async (ctx) => {
@@ -503,7 +614,7 @@ describe("jobs e2e: without a signing key the surface is unavailable", () => {
     await app?.exit();
   });
 
-  test("files, batches and fine-tuning answer 503 until the environment has a key", async (ctx) => {
+  test("files, batches, fine-tuning and videos answer 503 until the environment has a key", async (ctx) => {
     if (!etcdReachable || !app || !seed) return ctx.skip();
     const auth = { authorization: `Bearer ${CALLER}` };
     const form = new FormData();
@@ -516,6 +627,12 @@ describe("jobs e2e: without a signing key the surface is unavailable", () => {
       await fetch(`${app.proxyUrl}/v1/batches?model=nokey-m`, { headers: auth }),
       await fetch(`${app.proxyUrl}/v1/batches/aisix-x.y`, { headers: auth }),
       await fetch(`${app.proxyUrl}/v1/fine_tuning/jobs?model=nokey-m`, { headers: auth }),
+      await fetch(`${app.proxyUrl}/v1/videos/x.y`, { headers: auth }),
+      await fetch(`${app.proxyUrl}/v1/videos`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ model: "nokey-m", prompt: "a boat" }),
+      }),
     ];
     for (const res of responses) {
       expect(res.status, res.url).toBe(503);

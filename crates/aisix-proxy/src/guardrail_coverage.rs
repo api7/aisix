@@ -332,6 +332,7 @@ fn census_file_id() -> String {
         &crate::job_ids::Owner {
             key_id: "ak-census".into(),
             team_id: None,
+            jwt: None,
         },
     )
 }

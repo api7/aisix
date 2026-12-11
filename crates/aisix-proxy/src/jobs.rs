@@ -739,7 +739,7 @@ fn stamp_owner(body: &mut Value, token: String) -> Result<(), ProxyError> {
         Some(Value::Object(metadata)) => {
             // The providers take at most 16 pairs, and one is the gateway's.
             if !metadata.contains_key(OWNER_METADATA_KEY)
-                && metadata.len() >= MAX_CALLER_METADATA_PAIRS
+                && metadata.len() > MAX_CALLER_METADATA_PAIRS
             {
                 return Err(ProxyError::InvalidRequest(format!(
                     "`metadata` may carry at most {MAX_CALLER_METADATA_PAIRS} pairs here: the \
@@ -1723,7 +1723,14 @@ pub(crate) async fn create_ft_job(
             Some(v) => {
                 let same_account = crate::model_resolve::resolve_model(&snapshot, &v.model)
                     .and_then(|m| m.value.provider_key_id.clone())
-                    .is_some_and(|pk| pk == target.pk_entry.id);
+                    .and_then(|pk| snapshot.provider_keys.get_by_id(&pk))
+                    .is_some_and(|pk| {
+                        let (a, b) = (&pk.value, &target.pk_entry.value);
+                        pk.id == target.pk_entry.id
+                            || (a.adapter == b.adapter
+                                && a.api_base == b.api_base
+                                && a.api_key == b.api_key)
+                    });
                 if !same_account {
                     return Err(ProxyError::InvalidRequest(format!(
                         "`validation_file` was uploaded through model {:?}, whose provider \
@@ -2013,6 +2020,7 @@ async fn list_owned(
         let mut kept: Vec<Value> = Vec::new();
         let mut has_more = false;
         let mut budget_spent = false;
+        let mut settle: Vec<(String, Owner, String, Value)> = Vec::new();
         let mut envelope: Option<(StatusCode, HeaderMap, serde_json::Map<String, Value>)> = None;
         for page_no in 1..=MAX_LIST_PAGES {
             let mut query = passed.clone();
@@ -2080,13 +2088,10 @@ async fn list_owned(
                 }
                 // Settled for the entries the caller is shown — the ones it
                 // can go on to download — so one request starts at most
-                // `limit` settlements, never one per batch in the account.
+                // `limit` settlements, never one per batch in the account;
+                // and only once the list is actually returned.
                 if surface == crate::operation::BATCHES {
-                    if let Some(billing) = BillingTarget::resolve(&snapshot, &model) {
-                        maybe_attribute_batch(
-                            &state, &snapshot, &owner, &client, billing, &raw, &entry,
-                        );
-                    }
+                    settle.push((model.clone(), owner.clone(), raw.clone(), entry.clone()));
                 }
                 rewrite_response_ids(
                     &mut entry,
@@ -2148,6 +2153,11 @@ async fn list_owned(
             &mut applied,
         )
         .await?;
+        for (model, owner, raw, entry) in &settle {
+            if let Some(billing) = BillingTarget::resolve(&snapshot, model) {
+                maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
+            }
+        }
         let (status, resp_headers, bytes) = response;
         Ok((json_response(status, &resp_headers, bytes, None), target))
     }
@@ -2347,6 +2357,12 @@ fn batch_attribution_request_id(raw_batch_id: &str, idx: usize, multi: bool) -> 
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes()).to_string()
 }
 
+/// Batch output downloads in flight at once, process-wide.
+const MAX_CONCURRENT_ATTRIBUTIONS: usize = 8;
+
+static ATTRIBUTION_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ATTRIBUTIONS)));
+
 /// The Model and credential a batch's usage is attributed and downloaded
 /// through.
 struct BillingTarget {
@@ -2397,13 +2413,14 @@ impl BillingTarget {
 }
 
 /// The identity a batch's usage rows carry: the creating key as the
-/// snapshot knows it now, with its member, team and tags. A key deleted
-/// since keeps its id and the team the batch recorded.
+/// snapshot knows it now, with its member, team and tags, overlaid with the
+/// token identity that created the batch when it was a JWT caller. A key
+/// deleted since keeps its id and the team the batch recorded.
 fn creator_identity(
     snapshot: &aisix_core::AisixSnapshot,
     creator: &Owner,
 ) -> aisix_gateway::CallerIdentity {
-    match snapshot.apikeys.get_by_id(&creator.key_id) {
+    let mut caller = match snapshot.apikeys.get_by_id(&creator.key_id) {
         Some(entry) => {
             let names = aisix_core::KeyOwnerNames::resolve(snapshot, &entry.value);
             let tags = Arc::new(names.effective_tags(&entry.value));
@@ -2417,7 +2434,12 @@ fn creator_identity(
             user_name: None,
             tags: Arc::default(),
         },
+    };
+    if let Some(jwt) = creator.jwt.as_ref().filter(|j| !j.tags.is_empty()) {
+        let tags = Arc::make_mut(&mut caller.tags);
+        tags.extend(jwt.tags.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    caller
 }
 
 /// First-completed-observation hook: claim the batch in the process-lifetime
@@ -2453,13 +2475,23 @@ fn maybe_attribute_batch(
         tracing::warn!(batch_id = %raw_batch_id, "batch output_file_id failed charset guard; skipping attribution");
         return;
     }
-    if !state.billed_batches.insert(raw_batch_id.to_string()) {
+    if state.billed_batches.contains(raw_batch_id) {
         return; // already attributed by this process
+    }
+    // Each download buffers a whole output file; past the bound the batch is
+    // left unclaimed, so a later retrieve or list settles it.
+    let Ok(slot) = Arc::clone(&ATTRIBUTION_SLOTS).try_acquire_owned() else {
+        tracing::debug!(batch_id = %raw_batch_id, "batch attribution deferred: downloads at capacity");
+        return;
+    };
+    if !state.billed_batches.insert(raw_batch_id.to_string()) {
+        return;
     }
 
     let state = state.clone();
     let resource_tags = state.resource_tags.for_snapshot(snapshot);
     let caller = creator_identity(snapshot, creator);
+    let creator_jwt = creator.jwt.clone();
     let api_key_id = caller.api_key_id.clone();
     let request_headers = client.request_headers.clone();
     let client_type = client.client_type().to_owned();
@@ -2479,11 +2511,12 @@ fn maybe_attribute_batch(
         .then(crate::attribution::usage_request);
 
     tokio::spawn(async move {
+        let _slot = slot;
         if let Err(e) = attribute_batch_usage(
             &state,
             &resource_tags,
             &api_key_id,
-            None,
+            creator_jwt.as_ref(),
             &caller,
             &request_headers,
             &client_type,
@@ -2519,7 +2552,7 @@ async fn attribute_batch_usage(
     state: &ProxyState,
     resource_tags: &crate::usage_attr::ResourceTagSnapshot,
     api_key_id: &str,
-    jwt: Option<&std::sync::Arc<crate::auth::JwtIdentity>>,
+    jwt: Option<&crate::job_ids::CreatorJwt>,
     caller: &aisix_gateway::CallerIdentity,
     request_headers: &std::collections::BTreeMap<String, String>,
     client_type: &str,
@@ -2681,7 +2714,15 @@ async fn attribute_batch_usage(
         resource_tags.stamp(&mut event);
         // Attribution names the batch's creator — the same key the event's
         // api_key_id already reflects.
-        crate::usage_attr::apply_caller_identity(&mut event, jwt, caller);
+        crate::usage_attr::apply_caller_identity(&mut event, None, caller);
+        if let Some(jwt) = jwt {
+            crate::usage_attr::apply_jwt_identity(
+                &mut event,
+                &jwt.subject,
+                &jwt.provider,
+                jwt.claim_mapping.as_deref(),
+            );
+        }
         let usage_model =
             crate::usage_attr::usage_event_model_label(&snap, &event.requested_model).into_owned();
         state.usage_sink.try_emit(
@@ -2815,6 +2856,7 @@ mod tests {
             &Owner {
                 key_id: "k-1".into(),
                 team_id: None,
+                jwt: None,
             },
         )
     }
@@ -3652,14 +3694,12 @@ mod tests {
                     assert_eq!(resp.status(), StatusCode::OK, "{model_name} {list}");
                     let received = upstream.received_requests().await.unwrap();
                     assert_eq!(received.len(), before + 2, "{model_name} {list}");
-                    assert!(
-                        received[before + 1]
-                            .url
-                            .path()
-                            .ends_with(list.trim_start_matches("/v1")),
-                        "{model_name} {list}: {}",
-                        received[before + 1].url
-                    );
+                    let expected = match model_name {
+                        "jobs-oa" => list.to_string(),
+                        "jobs-az-dated" => format!("/openai{}", list.trim_start_matches("/v1")),
+                        _ => format!("/openai{list}"),
+                    };
+                    assert_eq!(received[before + 1].url.path(), expected, "{model_name}");
                 } else {
                     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{model_name} {list}");
                     assert_eq!(
@@ -3789,6 +3829,42 @@ mod tests {
         snap.models.insert(model("m-a", "jobs-a", PK_A));
         snap.apikeys.insert(apikey_entry(&["*"]));
         let app = build_app(snap);
+        // Fifteen caller pairs leave the gateway its slot.
+        Mock::given(wm_method("POST"))
+            .and(path("/v1/batches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "b1"})))
+            .mount(&upstream)
+            .await;
+        let fifteen: serde_json::Map<String, Value> = (0..15)
+            .map(|i| (format!("k{i}"), Value::from("v")))
+            .collect();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/batches")
+                    .header("authorization", "Bearer sk-caller")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "input_file_id": signed("file-in", "jobs-a"),
+                            "endpoint": "/v1/chat/completions",
+                            "completion_window": "24h",
+                            "metadata": fifteen,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent: Value =
+            serde_json::from_slice(&upstream.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(sent["metadata"].as_object().unwrap().len(), 16);
+        let before = upstream.received_requests().await.unwrap().len();
+
         let metadata: serde_json::Map<String, Value> = (0..16)
             .map(|i| (format!("k{i}"), Value::from("v")))
             .collect();
@@ -3811,7 +3887,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert!(upstream.received_requests().await.unwrap().is_empty());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), before);
     }
 
     // ---- guards ----

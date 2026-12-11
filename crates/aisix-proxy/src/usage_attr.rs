@@ -573,9 +573,26 @@ pub(crate) fn apply_caller_identity(
     let Some(jwt) = jwt else {
         return;
     };
-    event.jwt_subject = sanitize_tag(jwt.subject.clone());
-    event.jwt_provider = sanitize_tag(jwt.provider.clone());
-    event.jwt_claim_mapping = sanitize_tag(jwt.claim_mapping.clone().unwrap_or_default());
+    apply_jwt_identity(
+        event,
+        &jwt.subject,
+        &jwt.provider,
+        jwt.claim_mapping.as_deref(),
+    );
+}
+
+/// The JWT half of [`apply_caller_identity`], for a row whose token identity
+/// was recorded earlier rather than presented on this request (a batch's
+/// creator).
+pub(crate) fn apply_jwt_identity(
+    event: &mut UsageEvent,
+    subject: &str,
+    provider: &str,
+    claim_mapping: Option<&str>,
+) {
+    event.jwt_subject = sanitize_tag(subject.to_string());
+    event.jwt_provider = sanitize_tag(provider.to_string());
+    event.jwt_claim_mapping = sanitize_tag(claim_mapping.unwrap_or_default().to_string());
 }
 
 /// The content cap the snapshot's enabled exporters ask for, `None` when none
