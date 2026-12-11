@@ -30,8 +30,8 @@
 
 use crate::{
     tool_calls::{
-        decode_signature, encode_signature, split_thought_signature, strip_thought_signature,
-        PLACEHOLDER_THOUGHT_SIGNATURE, THOUGHT_SIGNATURE_SEPARATOR,
+        encode_signature, replayed_thought_signature, split_thought_signature,
+        strip_thought_signature, PLACEHOLDER_THOUGHT_SIGNATURE, THOUGHT_SIGNATURE_SEPARATOR,
     },
     BridgeError, ChatMessage,
 };
@@ -231,27 +231,6 @@ pub(super) fn restrict_allowed_function_calls(
     Ok(())
 }
 
-/// The thought signature a replayed tool call carries: a
-/// `provider_specific_fields.thought_signature` on the call or on its
-/// function, else the one embedded in its id.
-fn tool_call_thought_signature(call: &Value) -> Option<String> {
-    fn explicit(v: Option<&Value>) -> Option<&str> {
-        v.and_then(|v| v.pointer("/provider_specific_fields/thought_signature"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    }
-    explicit(Some(call))
-        .or_else(|| explicit(call.get("function")))
-        .map(str::to_string)
-        .or_else(|| {
-            call.get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| split_thought_signature(id).1)
-                .filter(|s| !s.is_empty())
-                .map(decode_signature)
-        })
-}
-
 /// An assistant turn's `tool_calls` → `functionCall` parts, each with its
 /// call id and the thought signature it was returned with.
 pub(super) fn function_call_parts(tool_calls: &[Value]) -> Result<Vec<Value>, BridgeError> {
@@ -293,7 +272,7 @@ pub(super) fn function_call_parts(tool_calls: &[Value]) -> Result<Vec<Value>, Br
         part.insert("functionCall".into(), Value::Object(function_call));
         // Gemini signs only the first call of a parallel batch, so only
         // that one gets the placeholder when the history has none.
-        let signature = tool_call_thought_signature(call).or_else(|| {
+        let signature = replayed_thought_signature(call).or_else(|| {
             parts
                 .is_empty()
                 .then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string())
@@ -560,6 +539,14 @@ mod tests {
             json!({"functionCall": {"id": "call_b", "name": "get_weather", "args": {"city": "Rome"}}}),
         ];
         assert_eq!(function_call_parts(&calls).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_signature_kept_in_extra_content_is_replayed() {
+        let mut signed = call("call_a", "f", "{}");
+        signed["extra_content"] = json!({"google": {"thought_signature": "c2ln"}});
+        let parts = function_call_parts(&[signed]).unwrap();
+        assert_eq!(parts[0]["thoughtSignature"], "c2ln");
     }
 
     #[test]

@@ -436,6 +436,30 @@ fn google_signature(call: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The thought signature a replayed tool call carries: one the client sent
+/// in `extra_content.google.thought_signature`, or in a
+/// `provider_specific_fields.thought_signature` on the call or on its
+/// function, else the one embedded in its id. Every Gemini route reads
+/// replayed history through this.
+pub fn replayed_thought_signature(call: &Value) -> Option<String> {
+    fn explicit(v: Option<&Value>) -> Option<&str> {
+        v.and_then(|v| v.pointer("/provider_specific_fields/thought_signature"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+    google_signature(call)
+        .or_else(|| explicit(Some(call)))
+        .or_else(|| explicit(call.get("function")))
+        .map(str::to_string)
+        .or_else(|| {
+            call.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| split_thought_signature(id).1)
+                .filter(|s| !s.is_empty())
+                .map(decode_signature)
+        })
+}
+
 /// Append the `extra_content.google.thought_signature` an OpenAI-shaped
 /// tool call came back with to its id, so a client that replays the call
 /// from id, name and arguments alone still hands the signature back.
@@ -454,19 +478,33 @@ pub fn embed_google_thought_signature(call: &mut Value) {
 
 /// `req` prepared for Google's OpenAI-compatible endpoint: every tool-call
 /// id is reduced to its base id, and each assistant tool call carries its
-/// thought signature in `extra_content.google.thought_signature` — the one
-/// the client sent there, else the one its id carried. A turn whose first
-/// call has neither gets Google's placeholder, as on the native Gemini
-/// wire; Gemini signs only the first call of a parallel batch.
+/// thought signature ([`replayed_thought_signature`]) in
+/// `extra_content.google.thought_signature`. A turn whose first call has
+/// none gets Google's placeholder, as on the native Gemini wire; Gemini
+/// signs only the first call of a parallel batch. Borrowed back unchanged
+/// when every call already has that shape.
 pub fn chat_with_google_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
-    let has_tool_calls = req.messages.iter().any(|m| {
-        m.extra
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .is_some_and(|calls| !calls.is_empty())
+    fn needs_rewrite(position: usize, call: &Value) -> bool {
+        has_signature(call.get("id"))
+            || (google_signature(call).is_none()
+                && (position == 0 || replayed_thought_signature(call).is_some()))
+    }
+    let rewrite = req.messages.iter().any(|m| {
+        m.tool_call_id
+            .as_deref()
+            .is_some_and(|id| id.contains(THOUGHT_SIGNATURE_SEPARATOR))
+            || m.extra
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .enumerate()
+                        .any(|(position, call)| needs_rewrite(position, call))
+                })
     });
-    if !has_tool_calls {
-        return chat_without_thought_signatures(req);
+    if !rewrite {
+        return req;
     }
     let mut req = req.into_owned();
     for m in &mut req.messages {
@@ -478,27 +516,12 @@ pub fn chat_with_google_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, 
             continue;
         };
         for (position, call) in calls.iter_mut().enumerate() {
-            let from_id = match call.get_mut("id") {
-                Some(Value::String(id)) => match id.split_once(THOUGHT_SIGNATURE_SEPARATOR) {
-                    Some((base, signature)) => {
-                        let signature =
-                            (!signature.is_empty()).then(|| decode_signature(signature));
-                        *id = base.to_string();
-                        signature
-                    }
-                    None => None,
-                },
-                _ => None,
-            };
-            if google_signature(call).is_some() {
-                continue;
+            let signature = replayed_thought_signature(call)
+                .or_else(|| (position == 0).then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string()));
+            strip_in_place(call.get_mut("id"));
+            if let Some(signature) = signature.filter(|_| google_signature(call).is_none()) {
+                set_google_signature(call, signature);
             }
-            let Some(signature) = from_id
-                .or_else(|| (position == 0).then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string()))
-            else {
-                continue;
-            };
-            set_google_signature(call, signature);
         }
     }
     Cow::Owned(req)
@@ -1078,6 +1101,10 @@ mod tests {
                 ]},
                 {"role": "assistant", "content": null, "tool_calls": [
                     {"id": "call_5", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_6", "type": "function", "function": {"name": "f", "arguments": "{}",
+                     "provider_specific_fields": {"thought_signature": "psf"}}}
                 ]}
             ]
         }))
@@ -1103,6 +1130,14 @@ mod tests {
             PLACEHOLDER_THOUGHT_SIGNATURE
         );
         assert_eq!(calls(3)[0]["id"], "call_5");
+        assert_eq!(
+            calls(4)[0]["extra_content"]["google"]["thought_signature"],
+            "psf"
+        );
+        assert!(matches!(
+            chat_with_google_thought_signatures(Cow::Borrowed(&out)),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

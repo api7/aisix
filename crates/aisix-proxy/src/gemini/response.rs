@@ -185,11 +185,16 @@ impl FunctionCall {
         }
         let mut part = json!({"functionCall":{"name":self.name,"args":args}});
         // The signature goes in `thoughtSignature`, not in the id.
-        let id = aisix_gateway::tool_calls::strip_thought_signature(&self.id);
+        let (id, from_id) = aisix_gateway::tool_calls::split_thought_signature(&self.id);
         if !id.is_empty() {
             part["functionCall"]["id"] = id.into();
         }
-        if let Some(s) = self.signature {
+        let signature = self.signature.or_else(|| {
+            from_id
+                .filter(|s| !s.is_empty())
+                .map(|s| aisix_gateway::tool_calls::decode_signature(s).into())
+        });
+        if let Some(s) = signature {
             part["thoughtSignature"] = s;
         }
         Some(part)
@@ -269,5 +274,28 @@ impl Stream {
 
     pub(super) fn finish(&mut self) -> Option<Value> {
         self.pending_finish.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_carried_in_the_id_moves_to_thought_signature() {
+        let chat = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_a__thought__ab-c_d", "type": "function",
+             "function": {"name": "f", "arguments": "{}"}},
+            {"id": "call_b__thought__x", "type": "function",
+             "function": {"name": "f", "arguments": "{}"},
+             "extra_content": {"google": {"thought_signature": "kept"}}}
+        ]}}]});
+        let out = unary(chat, None);
+        let parts = &out["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[0]["functionCall"]["id"], "call_a");
+        assert_eq!(parts[0]["thoughtSignature"], "ab+c/d==");
+        assert_eq!(parts[1]["functionCall"]["id"], "call_b");
+        assert_eq!(parts[1]["thoughtSignature"], "kept");
     }
 }
