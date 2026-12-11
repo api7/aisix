@@ -10,15 +10,18 @@
 //! — non-streaming JSON and streaming SSE. This mirrors the cross-provider
 //! path of `/v1/messages` (`messages::cross_provider_dispatch`).
 //!
-//! Only the Responses fields that map cleanly onto chat completions are
-//! carried (`instructions`, `input` — including its image / file / audio
-//! content parts —, `tools`, `tool_choice`, `temperature`, `top_p`,
-//! `max_output_tokens`, `stream`, `reasoning.effort`, and `text.format` as
-//! `response_format`). Other OpenAI-only knobs (`store`,
-//! `previous_response_id`, `text.verbosity`, …) are dropped rather than
-//! forwarded — the downstream provider bridges flatten unknown `extra`
-//! fields onto the upstream wire, where an OpenAI-only key would 400 (e.g.
-//! Anthropic).
+//! The Responses fields that map onto chat completions are translated
+//! (`instructions`, `input` — including its image / file / audio content
+//! parts —, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`,
+//! `top_p`, `max_output_tokens`, `stream`, `reasoning.effort`, and
+//! `text.format` as `response_format`). The Responses fields chat
+//! completions has no place for ([`UNTRANSLATABLE_FIELDS`]) are dropped.
+//! Every other top-level field goes into the chat request as the chat
+//! ingress would take it — a field both APIs define the same way
+//! (`prompt_cache_key`, `safety_identifier`, `service_tier`, …) and a field
+//! the Responses API does not define (`anthropic_beta`, a provider's own
+//! parameter) alike — and the provider bridge handles it by its platform's
+//! contract.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,6 +39,54 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
+
+/// The fields of the Responses create request this translation reads (and
+/// the chat request's own members, which no body field may stand in for).
+const TRANSLATED_FIELDS: &[&str] = &[
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "max_tokens",
+    "messages",
+    "model",
+    "parallel_tool_calls",
+    "reasoning",
+    "stream",
+    "temperature",
+    "text",
+    "tool_choice",
+    "tools",
+    "top_p",
+];
+
+/// The Responses create request's fields that chat completions cannot
+/// carry: server-side state and conversation management, hosted features,
+/// and fields whose chat namesake means something else (`store` keeps a
+/// completion for evaluation, chat `metadata` is accepted only alongside
+/// it, and chat `top_logprobs` needs the logprobs this translation does not
+/// render back). They are dropped. `client_metadata` is the Codex CLI's own
+/// request telemetry.
+/// <https://platform.openai.com/docs/api-reference/responses/create>
+const UNTRANSLATABLE_FIELDS: &[&str] = &[
+    "access_programs",
+    "background",
+    "background_options",
+    "client_metadata",
+    "context_management",
+    "conversation",
+    "image",
+    "include",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_options",
+    "storage_routing",
+    "store",
+    "top_logprobs",
+    "truncation",
+];
 
 /// Translate a `/v1/responses` request body into the gateway's canonical
 /// [`ChatFormat`]. Unlike `responses::responses_input_to_chat` (which is a
@@ -79,6 +130,16 @@ pub fn responses_request_to_chat(
 
     let mut chat = ChatFormat::new(model, messages);
     chat.translated_from_other_api = true;
+    if let Some(body) = body.as_object() {
+        chat.extra.extend(
+            body.iter()
+                .filter(|(key, _)| {
+                    !TRANSLATED_FIELDS.contains(&key.as_str())
+                        && !UNTRANSLATABLE_FIELDS.contains(&key.as_str())
+                })
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
     chat.temperature = body.get("temperature").and_then(|v| v.as_f64());
     chat.top_p = body.get("top_p").and_then(|v| v.as_f64());
     // Responses calls the cap `max_output_tokens`; tolerate `max_tokens`
@@ -3697,6 +3758,53 @@ mod tests {
     }
 
     // ── Request translation ──────────────────────────────────────
+
+    #[test]
+    fn fields_the_translation_does_not_read_go_into_the_chat_request() {
+        let mut body = json!({
+            "model": "m",
+            "input": "hi",
+            "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+            "x_vendor_knob": {"a": 1},
+            "prompt_cache_key": "conv-1",
+            "safety_identifier": "user-1",
+            "service_tier": "flex",
+            "messages": [{"role": "user", "content": "not the conversation"}],
+        });
+        let responses_only = [
+            "store",
+            "include",
+            "previous_response_id",
+            "metadata",
+            "client_metadata",
+            "truncation",
+            "background",
+            "conversation",
+            "prompt",
+        ];
+        for field in responses_only.iter().chain(UNTRANSLATABLE_FIELDS) {
+            body[*field] = json!(true);
+        }
+        let chat = responses_request_to_chat("m", &body);
+        let extra: BTreeSet<&str> = chat.extra.keys().map(String::as_str).collect();
+        assert_eq!(
+            extra,
+            BTreeSet::from([
+                "anthropic_beta",
+                "prompt_cache_key",
+                "safety_identifier",
+                "service_tier",
+                "x_vendor_knob",
+            ])
+        );
+        assert_eq!(
+            chat.extra["anthropic_beta"],
+            json!(["interleaved-thinking-2025-05-14"])
+        );
+        assert_eq!(chat.extra["x_vendor_knob"], json!({"a": 1}));
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].content_str(), "hi");
+    }
 
     #[test]
     fn instructions_become_system_and_input_string_becomes_user() {
