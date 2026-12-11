@@ -848,11 +848,227 @@ mod tests {
             } } }
         });
         let tools = generate_tools(&spec).unwrap();
-        // External ref → `{}` → coerced to an object schema for `body`.
+        // A present schema whose ref degrades to `{}` stays "anything".
+        assert_eq!(tools[0].input_schema["properties"]["body"], json!({}));
+    }
+
+    fn body_and_query(spec: &Value) -> (Value, Value) {
+        let tools = generate_tools(spec).unwrap();
+        let props = &tools[0].input_schema["properties"];
+        (props["body"].clone(), props["q"].clone())
+    }
+
+    fn op_with(version: Option<&str>, query_schema: Value, body_schema: Value) -> Value {
+        let mut spec = json!({
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "parameters": [ { "name": "q", "in": "query", "schema": query_schema } ],
+                "requestBody": { "content": { "application/json": { "schema": body_schema } } }
+            } } }
+        });
+        if let Some(v) = version {
+            spec["openapi"] = json!(v);
+        }
+        spec
+    }
+
+    #[test]
+    fn present_schemas_are_kept_as_written_and_missing_ones_get_defaults() {
+        for version in ["3.0.3", "3.1.0"] {
+            let (body, q) = body_and_query(&op_with(Some(version), json!({}), json!({})));
+            assert_eq!((body, q), (json!({}), json!({})), "{version}");
+        }
+        let (body, q) = body_and_query(&op_with(Some("3.1.0"), json!(true), json!(false)));
+        assert_eq!(q, json!({}));
+        assert_eq!(body, json!({ "not": {} }));
+
+        // A description still lands on an otherwise empty schema.
+        let mut spec = op_with(Some("3.1.0"), json!({}), json!({}));
+        spec["paths"]["/a"]["post"]["parameters"][0]["description"] = json!("free form");
+        let (_, q) = body_and_query(&spec);
+        assert_eq!(q, json!({ "description": "free form" }));
+
+        // Missing schema, and a present value that is no schema at all.
+        let missing = json!({
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "parameters": [ { "name": "q", "in": "query" } ],
+                "requestBody": { "content": { "application/json": {} } }
+            } } }
+        });
         assert_eq!(
-            tools[0].input_schema["properties"]["body"]["type"],
-            "object"
+            body_and_query(&missing),
+            (json!({ "type": "object" }), json!({ "type": "string" }))
         );
+        assert_eq!(
+            body_and_query(&op_with(Some("3.1.0"), json!("x"), json!(null))),
+            (json!({ "type": "object" }), json!({ "type": "string" }))
+        );
+    }
+
+    fn labeled_spec(version: &str) -> Value {
+        json!({
+            "openapi": version,
+            "components": { "schemas": {
+                "Item": { "type": "object", "description": "target",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"] },
+                "Tagged": { "type": "object",
+                    "allOf": [ { "required": ["a"] } ] }
+            } },
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "requestBody": { "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "item": { "$ref": "#/components/schemas/Item",
+                                  "description": "nearer",
+                                  "x-label": "kept",
+                                  "required": ["label"],
+                                  "properties": { "label": { "type": "string" } } },
+                        "tagged": { "$ref": "#/components/schemas/Tagged",
+                                    "required": ["b"] }
+                    }
+                } } } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn openapi_31_schema_ref_siblings_constrain_alongside_the_target() {
+        let (body, _) = body_and_query(&labeled_spec("3.1.0"));
+        assert_eq!(
+            body["properties"]["item"],
+            json!({
+                "type": "object",
+                "description": "nearer",
+                "x-label": "kept",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "allOf": [ {
+                    "required": ["label"],
+                    "properties": { "label": { "type": "string" } }
+                } ]
+            })
+        );
+        // Appended after the target's own allOf entries.
+        assert_eq!(
+            body["properties"]["tagged"]["allOf"],
+            json!([ { "required": ["a"] }, { "required": ["b"] } ])
+        );
+    }
+
+    #[test]
+    fn openapi_30_schema_ref_siblings_keep_annotations_and_drop_the_rest() {
+        for version in ["3.0.3", "not-a-version", "3.+1.0"] {
+            let (body, _) = body_and_query(&labeled_spec(version));
+            assert_eq!(
+                body["properties"]["item"],
+                json!({
+                    "type": "object",
+                    "description": "nearer",
+                    "x-label": "kept",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"]
+                }),
+                "{version}"
+            );
+            assert_eq!(
+                body["properties"]["tagged"]["allOf"],
+                json!([ { "required": ["a"] } ]),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_schema_refs_keep_overlaying_their_siblings() {
+        // A RequestBody ref's siblings overlay the target in either version,
+        // while the Schema Object ref inside it follows the 3.1 rule.
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": {
+                "requestBodies": { "Note": {
+                    "required": false,
+                    "description": "target",
+                    "content": { "application/json": { "schema": {
+                        "$ref": "#/components/schemas/Note", "required": ["text"] } } }
+                } },
+                "schemas": { "Note": { "type": "object", "required": ["id"] } }
+            },
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "requestBody": { "$ref": "#/components/requestBodies/Note",
+                                 "required": true, "description": "nearer" }
+            } } }
+        });
+        let tools = generate_tools(&spec).unwrap();
+        let schema = &tools[0].input_schema;
+        assert_eq!(schema["required"], json!(["body"]));
+        assert_eq!(
+            schema["properties"]["body"],
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "description": "nearer",
+                "allOf": [ { "required": ["text"] } ]
+            })
+        );
+    }
+
+    #[test]
+    fn ref_budgets_still_bound_schema_refs_with_siblings() {
+        // Depth: a self-referencing property bottoms out at `{}`, which then
+        // carries the sibling conjunct.
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": { "schemas": {
+                "Node": { "type": "object",
+                    "properties": { "next": {
+                        "$ref": "#/components/schemas/Node", "minProperties": 1 } } }
+            } },
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "requestBody": { "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/Node" } } } }
+            } } }
+        });
+        let (body, _) = body_and_query(&spec);
+        let mut node = body["properties"]["next"].clone();
+        let mut depth = 0;
+        while node.get("type").is_some() {
+            assert_eq!(node["allOf"], json!([ { "minProperties": 1 } ]));
+            node = node["properties"]["next"].clone();
+            depth += 1;
+        }
+        assert_eq!(depth, 15);
+        assert_eq!(node, json!({ "allOf": [ { "minProperties": 1 } ] }));
+
+        // Expansions: past 256 lookups a ref degrades to `{}` too.
+        let properties: Map<String, Value> = (0..300)
+            .map(|i| {
+                (
+                    format!("p{i:03}"),
+                    json!({ "$ref": "#/components/schemas/S", "minLength": 1 }),
+                )
+            })
+            .collect();
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": { "schemas": { "S": { "type": "string" } } },
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "requestBody": { "content": { "application/json": {
+                    "schema": { "type": "object", "properties": properties } } } }
+            } } }
+        });
+        let (body, _) = body_and_query(&spec);
+        let props = body["properties"].as_object().unwrap();
+        let expanded = props.values().filter(|p| p.get("type").is_some()).count();
+        assert_eq!(expanded, 256);
+        assert!(props
+            .values()
+            .all(|p| p["allOf"] == json!([ { "minLength": 1 } ])));
     }
 
     #[test]
