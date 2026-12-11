@@ -178,8 +178,8 @@ pub(crate) struct ContextAffinity {
     /// Tagged values nested deeper inside an item (a Codex
     /// `function_call_output.output[]` or `agent_message.content[]` part):
     /// the item's index, the path to the field holding the value, and its
-    /// origin. A target that cannot read one gets the item without that
-    /// field.
+    /// origin. A target that cannot read one gets the item without the
+    /// part holding it.
     nested: Vec<(usize, Vec<PathSeg>, Origin)>,
 }
 
@@ -189,38 +189,44 @@ pub(crate) struct ContextAffinity {
 /// ciphertext in `agent_message.content[]` and `function_call_output.output[]`
 /// parts). Only those fields are read: the gateway writes its markers
 /// nowhere else, and text that merely starts with a prefix is the user's.
-/// A tagged value is restored and recorded; one whose tag does not decode,
-/// and any carried-state envelope, lose their field.
+/// A tagged value is restored and recorded; a part whose tag does not
+/// decode, or that carries a carried-state envelope, is removed whole (a
+/// part left as a bare `{"type": "encrypted_content"}` is no valid part).
+/// A container emptied that way stays, empty: OpenAI accepts an empty
+/// `output` or `content` list.
 fn unwrap_nested(
     item: &mut Value,
     item_index: usize,
     nested: &mut Vec<(usize, Vec<PathSeg>, Origin)>,
 ) {
+    /// Whether `value`, an array element, is a part to remove.
     fn walk(
         value: &mut Value,
         path: &mut Vec<PathSeg>,
         item_index: usize,
         nested: &mut Vec<(usize, Vec<PathSeg>, Origin)>,
-    ) {
+    ) -> bool {
         match value {
             Value::Object(map) => {
                 if !path.is_empty() {
                     if let Some(Value::String(s)) = map.get_mut(ENCRYPTED_CONTENT) {
-                        if aisix_gateway::reasoning_envelope::is_envelope(s) {
-                            map.remove(ENCRYPTED_CONTENT);
-                        } else {
-                            match decode_encrypted_content(s) {
-                                EncryptedContent::Plain => {}
-                                EncryptedContent::Undecodable => {
-                                    map.remove(ENCRYPTED_CONTENT);
-                                }
+                        let unreadable = aisix_gateway::reasoning_envelope::is_envelope(s)
+                            || match decode_encrypted_content(s) {
+                                EncryptedContent::Plain => false,
+                                EncryptedContent::Undecodable => true,
                                 EncryptedContent::Marked { origin, original } => {
                                     *s = original;
                                     let mut at = path.clone();
                                     at.push(PathSeg::Key(ENCRYPTED_CONTENT.to_string()));
                                     nested.push((item_index, at, origin));
+                                    false
                                 }
+                            };
+                        if unreadable {
+                            if matches!(path.last(), Some(PathSeg::Index(_))) {
+                                return true;
                             }
+                            map.remove(ENCRYPTED_CONTENT);
                         }
                     }
                 }
@@ -232,15 +238,24 @@ fn unwrap_nested(
                     walk(slot, path, item_index, nested);
                     path.pop();
                 }
+                false
             }
             Value::Array(items) => {
-                for (i, v) in items.iter_mut().enumerate() {
-                    path.push(PathSeg::Index(i));
-                    walk(v, path, item_index, nested);
+                for v in std::mem::take(items) {
+                    let mut v = v;
+                    let recorded = nested.len();
+                    path.push(PathSeg::Index(items.len()));
+                    let remove = walk(&mut v, path, item_index, nested);
                     path.pop();
+                    if remove {
+                        nested.truncate(recorded);
+                    } else {
+                        items.push(v);
+                    }
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
     walk(item, &mut Vec::new(), item_index, nested);
@@ -259,10 +274,16 @@ fn carries_marker(value: &Value) -> bool {
     }
 }
 
-/// Remove the field `path` names inside `item`.
-fn remove_at(item: &mut Value, path: &[PathSeg]) {
-    let Some((PathSeg::Key(last), parents)) = path.split_last() else {
+/// Remove what holds the `encrypted_content` field `path` names inside
+/// `item`: the part when the field's object is an array element, else the
+/// field alone (see [`unwrap_nested`]).
+fn remove_part_at(item: &mut Value, path: &[PathSeg]) {
+    let Some((PathSeg::Key(field), parents)) = path.split_last() else {
         return;
+    };
+    let (target, parents) = match parents.split_last() {
+        Some((PathSeg::Index(i), rest)) => (Err(*i), rest),
+        _ => (Ok(field), parents),
     };
     let mut cur = item;
     for seg in parents {
@@ -278,8 +299,56 @@ fn remove_at(item: &mut Value, path: &[PathSeg]) {
             _ => return,
         };
     }
-    if let Value::Object(m) = cur {
-        m.remove(last);
+    match (target, cur) {
+        (Ok(field), Value::Object(m)) => {
+            m.remove(field);
+        }
+        (Err(i), Value::Array(a)) if i < a.len() => {
+            a.remove(i);
+        }
+        _ => {}
+    }
+}
+
+/// Remove, inside `item`, what holds each of the `encrypted_content` fields
+/// `paths` name ([`remove_part_at`]). A part inside another part being
+/// removed goes with it, and later parts of an array are removed before
+/// earlier ones, so every path still names what it named.
+fn remove_parts(item: &mut Value, paths: &[&[PathSeg]]) {
+    fn part(path: &[PathSeg]) -> &[PathSeg] {
+        match path {
+            [rest @ .., PathSeg::Index(_), PathSeg::Key(_)] => &path[..rest.len() + 1],
+            _ => path,
+        }
+    }
+    fn cmp(a: &[PathSeg], b: &[PathSeg]) -> std::cmp::Ordering {
+        for (x, y) in a.iter().zip(b) {
+            let order = match (x, y) {
+                (PathSeg::Index(x), PathSeg::Index(y)) => x.cmp(y),
+                (PathSeg::Key(x), PathSeg::Key(y)) => x.cmp(y),
+                (PathSeg::Index(_), PathSeg::Key(_)) => std::cmp::Ordering::Less,
+                (PathSeg::Key(_), PathSeg::Index(_)) => std::cmp::Ordering::Greater,
+            };
+            if order.is_ne() {
+                return order;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+    let mut paths: Vec<&[PathSeg]> = paths
+        .iter()
+        .copied()
+        .filter(|path| {
+            let inner = part(path);
+            !paths.iter().any(|other| {
+                let outer = part(other);
+                outer.len() < inner.len() && inner.starts_with(outer)
+            })
+        })
+        .collect();
+    paths.sort_by(|a, b| cmp(b, a));
+    for path in paths {
+        remove_part_at(item, path);
     }
 }
 
@@ -374,9 +443,14 @@ impl ContextAffinity {
         }
         let mut body = body.clone();
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-            for (idx, path) in unreadable_nested {
-                if let Some(item) = input.get_mut(idx) {
-                    remove_at(item, path);
+            for (idx, item) in input.iter_mut().enumerate() {
+                let paths: Vec<&[PathSeg]> = unreadable_nested
+                    .iter()
+                    .filter(|(i, _)| *i == idx)
+                    .map(|(_, path)| *path)
+                    .collect();
+                if !paths.is_empty() {
+                    remove_parts(item, &paths);
                 }
             }
             let items = std::mem::take(input);
@@ -800,6 +874,39 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn a_nested_part_nobody_can_read_goes_whole() {
+        let tagged = mark_encrypted_content("m-1", Some("pk-1"), "CT");
+        let envelope = format!("{}AAAA", aisix_gateway::reasoning_envelope::PREFIX);
+        let part = |ct: &str| json!({"type": "encrypted_content", "encrypted_content": ct});
+        let text = json!({"type": "input_text", "text": "reply"});
+        let mut body = json!({"input": [
+            {"type": "function_call_output", "call_id": "c", "output": [
+                part("aisix_enc_v1:%%;junk"), text, part(&envelope), part(&tagged), part(&tagged)
+            ]},
+            {"type": "agent_message", "author": "a", "recipient": "b",
+             "content": [part(&envelope)]},
+        ]});
+        let affinity = ContextAffinity::unwrap_request(&mut body);
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "function_call_output", "call_id": "c",
+                 "output": [text, part("CT"), part("CT")]},
+                {"type": "agent_message", "author": "a", "recipient": "b", "content": []},
+            ])
+        );
+
+        let snapshot = origin_on("m-1", "pk-1");
+        assert!(affinity
+            .body_for_target(&snapshot, &body, "m-1", Some("pk-1"))
+            .is_none());
+        let other = affinity
+            .body_for_target(&snapshot, &body, "m-2", Some("pk-2"))
+            .unwrap();
+        assert_eq!(other["input"][0]["output"], json!([text]));
     }
 
     #[test]

@@ -679,15 +679,21 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
 
       await respond({ model: NATIVE_A, input: history });
       const same = lastBody((p) => p.startsWith(`/${NATIVE_A}/`)).input;
-      expect(same[1].content[0].encrypted_content).toBe(NATIVE_CIPHERTEXT);
-      expect(same[2].output[1].encrypted_content).toBe(NATIVE_CIPHERTEXT);
-      expect(same[2].output[2]).not.toHaveProperty("encrypted_content");
+      expect(same[1].content).toEqual([{ type: "encrypted_content", encrypted_content: NATIVE_CIPHERTEXT }]);
+      // The envelope's part goes whole: a bare `{type: "encrypted_content"}`
+      // is no valid part.
+      expect(same[2].output).toEqual([
+        { type: "input_text", text: "sub-agent reply" },
+        { type: "encrypted_content", encrypted_content: NATIVE_CIPHERTEXT },
+      ]);
 
+      // Another key reads none of it: the parts go, and the containers stay
+      // behind empty, which OpenAI accepts.
       await respond({ model: NATIVE_B, input: history });
       const other = lastBody((p) => p.startsWith(`/${NATIVE_B}/`)).input;
-      expect(other[1].content[0]).not.toHaveProperty("encrypted_content");
-      expect(other[2].output[1]).not.toHaveProperty("encrypted_content");
-      expect(other[2].output[0]).toEqual({ type: "input_text", text: "sub-agent reply" });
+      expect(other[1]).toEqual({ type: "agent_message", author: "worker", recipient: "root", content: [] });
+      expect(other[2].output).toEqual([{ type: "input_text", text: "sub-agent reply" }]);
+      expect(other).toHaveLength(3);
     });
   });
 
@@ -822,7 +828,7 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
     const otherSent = lastBody((p) => p.startsWith(`/${NATIVE_B}-route/`)).input;
     expect(otherSent.map((i: any) => i.type ?? i.role)).toEqual(["user", "reasoning", "agent_message"]);
     expect(otherSent[1]).toEqual({ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }] });
-    expect(otherSent[2].content[0]).toEqual({ type: "encrypted_content" });
+    expect(otherSent[2].content).toEqual([]);
 
     // A caller that sends its own upstream credential is not the route's
     // provider key, even on that key's route.
