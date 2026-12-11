@@ -38,7 +38,7 @@ import {
 const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
 
 function envelopeKey(secret: string): Buffer {
-  return Buffer.from(hkdfSync("sha256", secret, "aisix/reasoning-state-envelope", "v1", 32));
+  return Buffer.from(hkdfSync("sha256", secret, "aisix/id-signing-key", "aisix/reasoning-state/aead-key/v1", 32));
 }
 
 function sealEnvelope(state: unknown, secret: string): string {

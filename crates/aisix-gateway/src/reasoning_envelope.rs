@@ -66,10 +66,12 @@ impl std::fmt::Debug for EnvelopeKey {
 
 impl EnvelopeKey {
     pub fn derive(secret: &[u8]) -> Self {
+        // The salt every key derived from this secret shares; the label
+        // keeps this key apart from the job-id keys derived beside it.
         let unbound: UnboundKey =
-            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"aisix/reasoning-state-envelope")
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"aisix/id-signing-key")
                 .extract(secret)
-                .expand(&[b"v1"], &CHACHA20_POLY1305)
+                .expand(&[b"aisix/reasoning-state/aead-key/v1"], &CHACHA20_POLY1305)
                 .expect("an HKDF output of one AEAD key is within bounds")
                 .into();
         Self(LessSafeKey::new(unbound))
