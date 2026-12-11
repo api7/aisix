@@ -110,6 +110,16 @@ pub struct Config {
     /// config-rs via the `AISIX_` prefix.
     #[serde(default)]
     pub bedrock_endpoint_url: Option<String>,
+    /// Secret the ids of files, batches, fine-tuning jobs and videos are
+    /// signed with, so an id only works for the API key that created the object
+    /// (or a key of the same team). Read when the configuration source
+    /// carries no `id_signing_key` resource, which is how a gateway without
+    /// a control plane gets one. At least 32 bytes, identical on every
+    /// gateway serving the same callers. Unset, and without that resource,
+    /// the files, batches, fine-tuning and videos endpoints answer 503. A secret:
+    /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
+    #[serde(default)]
+    pub id_signing_key: Option<crate::models::HmacSecret>,
     /// Keys the loaded file or environment carried that name no setting:
     /// the dotted path, and the `AISIX_*` variable that set it, if one did.
     /// See [`Config::ignored_keys`].
@@ -2177,12 +2187,13 @@ impl Default for ShutdownConfig {
 /// injects such variables, rather than reported as an ignored key.
 /// `config_top_level_keys_match_the_struct` fails the build when a field
 /// is added or renamed without this list following.
-const TOP_LEVEL_ENV_KEYS: [&str; 13] = [
+const TOP_LEVEL_ENV_KEYS: [&str; 14] = [
     "admin",
     "bedrock_endpoint_url",
     "cache",
     "downstream",
     "etcd",
+    "id_signing_key",
     "managed",
     "observability",
     "outbound",
@@ -2758,6 +2769,15 @@ impl Config {
             redis
                 .validate("cache.redis")
                 .map_err(BootstrapError::Config)?;
+        }
+        if let Some(secret) = &self.id_signing_key {
+            if secret.len_bytes() < crate::models::HMAC_SECRET_MIN_BYTES {
+                return Err(BootstrapError::Config(format!(
+                    "id_signing_key must be at least {} bytes long (got {})",
+                    crate::models::HMAC_SECRET_MIN_BYTES,
+                    secret.len_bytes()
+                )));
+            }
         }
         // A half-configured client identity would otherwise be silently
         // dropped and surface much later as an upstream 4xx from a peer

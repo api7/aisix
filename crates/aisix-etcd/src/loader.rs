@@ -36,9 +36,10 @@ use aisix_core::models::{
     PassthroughRoute, ProviderKey, RateLimitPolicy, SchemaError,
 };
 use aisix_core::models::{
-    validate_budget_lenient, validate_budget_policy_lenient, validate_pricing_lenient,
-    validate_team_lenient, validate_usage_accounting_lenient, validate_user_lenient, Budget,
-    BudgetPolicy, Pricing, Team, UsageAccounting, User,
+    validate_budget_lenient, validate_budget_policy_lenient, validate_id_signing_key_lenient,
+    validate_pricing_lenient, validate_team_lenient, validate_usage_accounting_lenient,
+    validate_user_lenient, Budget, BudgetPolicy, IdSigningKey, Pricing, Team, UsageAccounting,
+    User,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::AisixSnapshot;
@@ -567,6 +568,22 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     &mut stats,
                 ) {
                     snapshot.budget_policy.insert(entry);
+                }
+            }
+            "id_signing_key" => {
+                // A secret too short to sign with is rejected like a
+                // schema failure, so the jobs surface answers 503 instead
+                // of signing with it.
+                if let Some(entry) = validate_and_parse_with_semantics::<IdSigningKey>(
+                    &raw.key,
+                    raw.revision,
+                    parsed,
+                    &value,
+                    validate_id_signing_key_lenient,
+                    |k| k.validate_semantics(),
+                    &mut stats,
+                ) {
+                    snapshot.id_signing_key.insert(entry);
                 }
             }
             "usage_accounting" => {

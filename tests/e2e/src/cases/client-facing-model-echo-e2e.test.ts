@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -516,24 +516,19 @@ describe("client-facing model echo e2e: the response names what the caller asked
     // `display_name`, renaming the caller's job to `wan-echo/*`.
     expect(job.model).toBe("wan-echo/turbo");
 
-    // The alias is decoded from the id the CLIENT holds, so a forged one
-    // must not be echoed back as though the gateway had attested it. Mint an
-    // id for the same row carrying a name the row does not serve: the poll
-    // falls back to the row's own name instead of parroting the forgery.
-    const [entryId] = Buffer.from(video.id!, "base64url")
-      .toString("utf8")
-      .split(":");
+    // The alias rides in the id the CLIENT holds, so a forged one must never
+    // be echoed back as though the gateway had attested it: an id carrying a
+    // name the row does not serve, minted outside the gateway, names no job.
     const forged = Buffer.from(
-      `${entryId}:${Buffer.from("not-a-name-this-row-serves").toString("base64url")}:task-echo-01`,
+      `${randomUUID()}:${Buffer.from("not-a-name-this-row-serves").toString("base64url")}:task-echo-01`,
     ).toString("base64url");
     const forgedPoll = await fetch(`${app.proxyUrl}/v1/videos/${forged}`, {
       method: "GET",
       headers: { authorization: HEADERS.authorization },
       redirect: "manual",
     });
-    expect(forgedPoll.status).toBe(200);
-    const forgedJob = (await forgedPoll.json()) as { model?: unknown };
-    expect(forgedJob.model).toBe("wan-echo/*");
+    expect(forgedPoll.status).toBe(404);
+    await forgedPoll.text();
   });
 
   test("/v1/embeddings echoes the alias", async (ctx) => {

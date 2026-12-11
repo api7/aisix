@@ -450,6 +450,7 @@ dependencies = [
  "dashmap",
  "futures",
  "hex",
+ "hmac 0.12.1",
  "http-body 1.0.1",
  "http-body-util",
  "ipnet",

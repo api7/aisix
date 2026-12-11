@@ -7,6 +7,7 @@ import { WebSocket as WsClient, WebSocketServer } from "ws";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   eventStream,
   eventStreamException,
   expectFailureRowsNamed,
@@ -110,6 +111,7 @@ describe("failure rows carry request and response bodies", () => {
   const upstreams: OpenAiUpstream[] = [];
   let etcdReachable = false;
   let seed: SeedClient;
+  let callerKeyId = "";
 
   const headers = {
     authorization: `Bearer ${CALLER}`,
@@ -553,7 +555,7 @@ describe("failure rows carry request and response bodies", () => {
       allowed_models: ["row-ok"],
       rate_limit: { rpm: 1 },
     });
-    await seed.createApiKey({
+    callerKeyId = (await seed.createApiKey({
       key_hash: hash(CALLER),
       allowed_routes: ["*"],
       allowed_agents: ["*"],
@@ -612,7 +614,7 @@ describe("failure rows carry request and response bodies", () => {
         "row-responses-blocked",
         "row-responses-bridge-blocked",
       ],
-    });
+    })).id;
 
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers });
@@ -945,14 +947,17 @@ describe("failure rows carry request and response bodies", () => {
     expect(row.get("response")).toBe(COUNT_IN_BAND_ERROR);
   });
 
+  const jobId = (raw: string, model: string) => signedJobId(raw, model, callerKeyId);
   test.each([
-    ["/v1/batches/batch_1", "row-jobs-cut", false],
+    ["/v1/batches/{batch_1}", "row-jobs-cut", false],
     ["/v1/fine_tuning/jobs", "row-jobs-cut", false],
-    ["/v1/fine_tuning/jobs/job_1", "row-jobs-error-cut", false],
-    ["/v1/files/file_1/content", "row-jobs-cut", true],
-  ] as const)("%s records a partial response according to its output guardrail path", async (path, model, opaque) => {
+    ["/v1/fine_tuning/jobs/{job_1}", "row-jobs-error-cut", false],
+    ["/v1/files/{file_1}/content", "row-jobs-cut", true],
+  ] as const)("%s records a partial response according to its output guardrail path", async (route, model, opaque) => {
     if (!etcdReachable) return;
-    const res = await fetch(`${app!.proxyUrl}${path}?model=${model}`, { headers });
+    const path = route.replace(/\{(\w+)\}/, (_, raw: string) => jobId(raw, model));
+    const query = path.includes("aisix-") ? "" : `?model=${model}`;
+    const res = await fetch(`${app!.proxyUrl}${path}${query}`, { headers });
     const body = await res.text();
     expect(res.status).toBe(502);
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, `the failed ${path} row`);
@@ -968,7 +973,9 @@ describe("failure rows carry request and response bodies", () => {
 
   test("jobs records the complete upstream error after its output guardrail allows it", async () => {
     if (!etcdReachable) return;
-    const res = await fetch(`${app!.proxyUrl}/v1/batches/batch_1?model=row-jobs-checked`, { headers });
+    const res = await fetch(`${app!.proxyUrl}/v1/batches/${jobId("batch_1", "row-jobs-checked")}`, {
+      headers,
+    });
     await res.text();
     expect(res.status).toBe(400);
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the checked jobs error row");
@@ -1050,7 +1057,11 @@ describe("failure rows carry request and response bodies", () => {
 
   const STATUS_FALLBACK = "upstream returned 502 Bad Gateway";
   const FRAGMENT = '{"error":{"message":"sentinel-cut';
-  const cutBatch = ["/v1/batches?model=row-truncated", { input_file_id: "cut-prompt" }] as const;
+  const cutBatch = () =>
+    [
+      "/v1/batches",
+      { input_file_id: jobId("file-cut", "row-truncated"), metadata: { note: "cut-prompt" } },
+    ] as const;
 
   // The caller's half is what origin/main answers: these routes differ in
   // whether a fragment of a cut body reaches the caller.
@@ -1102,7 +1113,7 @@ describe("failure rows carry request and response bodies", () => {
 
   test("jobs: a body cut off answers the caller as an unparseable body; the row and the log say why", async () => {
     if (!etcdReachable) return;
-    const res = await post(cutBatch[0], cutBatch[1]);
+    const res = await post(...cutBatch());
     const body = await res.text();
     expect(res.status).toBe(502);
     expect(clientMessage(body)).toBe("upstream returned an unparseable body");
@@ -1160,14 +1171,15 @@ describe("failure rows carry request and response bodies", () => {
     ["images", "/v1/images/generations", { model: "row-any-400", prompt: "path-prompt" }, ANY_400],
     ["rerank", "/v1/rerank", { model: "row-rerank-400", query: "path-prompt", documents: ["a"] }, ANY_400],
     ["decisions", "/v1/decisions", { model: "row-any-400", input: "path-prompt", questions: [{ type: "predicate", name: "q", instructions: "i" }] }, ANY_400],
-    ["jobs", "/v1/batches?model=row-any-400", { input_file_id: "path-prompt" }, ANY_400],
+    ["jobs", "/v1/batches", () => ({ input_file_id: jobId("file-any", "row-any-400"), metadata: { note: "path-prompt" } }), ANY_400],
     ["messages", "/v1/messages", { model: "row-any-400", max_tokens: 5, messages: [{ role: "user", content: "path-prompt" }] }, ANY_400],
     ["count_tokens", "/v1/messages/count_tokens", { model: "row-count-400", messages: [{ role: "user", content: "path-prompt" }] }, ANY_400],
     ["bedrock converse", "/v1/chat/completions", { model: "row-bedrock-400", messages: [{ role: "user", content: "path-prompt" }] }, '{"message":"sentinel-bedrock-answer"}'],
     ["a2a", "/a2a/row-agent", { jsonrpc: "2.0", id: "1", method: "message/send", params: { message: { role: "user", parts: [{ kind: "text", text: "path-prompt" }], messageId: "m-1" } } }, "sentinel-a2a-answer"],
   ] as const)("%s: an upstream failure carries both bodies", async (_what, path, payload, answer) => {
     if (!etcdReachable) return;
-    const res = await post(path, payload, { "anthropic-version": "2023-06-01" });
+    const body = typeof payload === "function" ? payload() : payload;
+    const res = await post(path, body, { "anthropic-version": "2023-06-01" });
     await res.text();
     expect(res.status).toBeGreaterThanOrEqual(400);
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, `the ${path} row`);

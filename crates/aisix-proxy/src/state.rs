@@ -348,6 +348,10 @@ pub struct ProxyStateInner {
     /// by `(env_id, request_id)` — but only while the original row is still
     /// within usage retention, which is why an entry here must not expire.
     pub billed_batches: Arc<dashmap::DashSet<String>>,
+    /// The startup `id_signing_key`, the fallback signing secret of the
+    /// jobs surface when the snapshot carries no `id_signing_key` row
+    /// (`job_ids::IdSigner::resolve`).
+    pub id_signing_key: Option<aisix_core::models::HmacSecret>,
     /// Boot-compiled User-Agent → `client_type` classifier: operator
     /// rules from `observability.metrics.client_type_rules` first, then
     /// the built-in allowlist (AISIX-Cloud#1045). Default = built-ins
@@ -494,6 +498,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -553,6 +558,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -626,6 +632,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -689,6 +696,12 @@ impl ProxyState {
         let inner = Arc::make_mut(&mut self.inner);
         inner.mcp_oauth = Arc::new(aisix_mcp::UserOAuthManager::new(Arc::clone(&store)));
         inner.session_pins = Arc::new(crate::session_affinity::SessionPins::new(store));
+        self
+    }
+
+    /// Apply the startup `id_signing_key`.
+    pub fn with_id_signing_key(mut self, secret: Option<aisix_core::models::HmacSecret>) -> Self {
+        Arc::make_mut(&mut self.inner).id_signing_key = secret;
         self
     }
 

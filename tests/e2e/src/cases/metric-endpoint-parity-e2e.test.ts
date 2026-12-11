@@ -702,9 +702,10 @@ describe("every proxy route emits every per-request metric family", () => {
       route: "/v1/files",
       name: "file list",
       endpoint: "/v1/files",
-      model: "par-jobs",
-      families: [...REQUEST, "e2e_upstream", "deployment", "ratelimit_remaining"],
-      drive: async () => void (await expectCall("/v1/files", { headers: jobsModel })),
+      families: [...REQUEST],
+      // Refused before any upstream: a file records no owner to narrow the
+      // list to.
+      drive: async () => void (await expectCall("/v1/files", { headers: jobsModel }, 403)),
     },
     {
       route: "/v1/files/:id",

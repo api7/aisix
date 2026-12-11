@@ -12,6 +12,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   waitConfigPropagation,
   type SpawnedApp,
@@ -24,8 +25,8 @@ import {
 // chat completions, with each route's own path appended once:
 //
 // - unset or a dated `api_version`: `/openai/realtime?api-version=…&deployment=<d>`
-//   and `/openai/files?api-version=…`;
-// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files`.
+//   and `/openai/files/<id>?api-version=…`;
+// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`.
 //
 // The resource host is real Azure, which a spec cannot stand up, so the
 // gateway runs behind a forward proxy (`HTTPS_PROXY`) that tunnels every
@@ -170,6 +171,7 @@ async function firstFrame(app: SpawnedApp, model: string): Promise<{ type: strin
 
 describe("azure-openai api_base with a pasted /openai/v1 path on realtime and files/batches", () => {
   let etcdReachable = false;
+  let callerId = "";
   let app: SpawnedApp | undefined;
   let resource: Mock | undefined;
   let proxy: Awaited<ReturnType<typeof startConnectProxy>> | undefined;
@@ -209,10 +211,11 @@ describe("azure-openai api_base with a pasted /openai/v1 path on realtime and fi
       });
     }
     // Seeded last: once it authenticates, every resource above is live.
-    await seed.createApiKey({
+    const caller = await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
       allowed_models: ["*"],
     });
+    callerId = caller.id;
     const client = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await client.listModels()).status === 200);
   }, 60_000);
@@ -237,18 +240,19 @@ describe("azure-openai api_base with a pasted /openai/v1 path on realtime and fi
   });
 
   for (const route of ["files", "batches"] as const) {
-    test.each(versions)(`${route} list (%s)`, async (version) => {
+    test.each(versions)(`${route} retrieve (%s)`, async (version) => {
       if (!etcdReachable || !app || !resource || !proxy) return;
       const before = resource.http.length;
-      const res = await fetch(`${app.proxyUrl}/v1/${route}?model=az-base-${version}&limit=5`, {
+      const id = signedJobId("obj-1", `az-base-${version}`, callerId);
+      const res = await fetch(`${app.proxyUrl}/v1/${route}/${id}`, {
         headers: { authorization: `Bearer ${CALLER}` },
       });
       const text = await res.text();
       expect(res.status, text).toBe(200);
       expect(resource.http.slice(before)).toEqual([
         version === "v1"
-          ? `/openai/v1/${route}?limit=5`
-          : `/openai/${route}?api-version=${version === "dated" ? DATED : "2024-10-21"}&limit=5`,
+          ? `/openai/v1/${route}/obj-1`
+          : `/openai/${route}/obj-1?api-version=${version === "dated" ? DATED : "2024-10-21"}`,
       ]);
       expect(proxy.targets).toContain(`${RESOURCE_HOST}:443`);
     });
@@ -316,6 +320,7 @@ describe("azure-openai override api_base ending in /openai or /openai/v1", () =>
   const kept = (p: PathKind) => (p === "proxy" ? "/proxy" : "");
 
   let etcdReachable = false;
+  let callerId = "";
   let app: SpawnedApp | undefined;
   let host: Mock | undefined;
 
@@ -344,10 +349,11 @@ describe("azure-openai override api_base ending in /openai or /openai/v1", () =>
       });
     }
     // Seeded last: once it authenticates, every resource above is live.
-    await seed.createApiKey({
+    const caller = await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
       allowed_models: ["*"],
     });
+    callerId = caller.id;
     const client = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await client.listModels()).status === 200);
   }, 60_000);
@@ -403,16 +409,17 @@ describe("azure-openai override api_base ending in /openai or /openai/v1", () =>
     ]);
   });
 
-  test.each(cases)("files list (%s, %s)", async (p, v) => {
+  test.each(cases)("file retrieve (%s, %s)", async (p, v) => {
     if (!etcdReachable || !app || !host) return;
     const before = host.http.length;
-    const res = await fetch(`${app.proxyUrl}/v1/files?model=${model(p, v)}&limit=5`, {
+    const id = signedJobId("file-1", model(p, v), callerId);
+    const res = await fetch(`${app.proxyUrl}/v1/files/${id}`, {
       headers: { authorization: `Bearer ${CALLER}` },
     });
     const text = await res.text();
     expect(res.status, text).toBe(200);
     expect(host.http.slice(before)).toEqual([
-      v === "v1" ? `${kept(p)}/openai/v1/files?limit=5` : `${kept(p)}/openai/files?api-version=${DATED}&limit=5`,
+      v === "v1" ? `${kept(p)}/openai/v1/files/file-1` : `${kept(p)}/openai/files/file-1?api-version=${DATED}`,
     ]);
   });
 });

@@ -12,6 +12,7 @@ import {
   waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
+  signedVideoId,
 } from "../harness/index.js";
 
 // A failure after a follow-up route knows its model is labelled with that
@@ -46,8 +47,9 @@ describe("failure labels on the routes that resolve their model mid-request", ()
   const upstreams: OpenAiUpstream[] = [];
   let sessionUpstream: WebSocketServer | undefined;
 
+  let callerKeyId = "";
   const videoId = (modelId: string, alias: string, task: string) =>
-    Buffer.from(`${modelId}:${Buffer.from(alias).toString("base64url")}:${task}`).toString("base64url");
+    signedVideoId(modelId, alias, task, callerKeyId);
 
   const getVideo = async (id: string, suffix = "") => {
     const res = await fetch(`${app!.proxyUrl}/v1/videos/${id}${suffix}`, {
@@ -122,9 +124,6 @@ describe("failure labels on the routes that resolve their model mid-request", ()
     const ipLockedModel = await seedVideoModel(VIDEO_IP_LOCKED, refusing.baseUrl, {
       allowed_cidrs: ["203.0.113.0/24"],
     });
-    ipLockedId = videoId(ipLockedModel.id, VIDEO_IP_LOCKED, "task-1");
-    refusedId = videoId(refusedModel.id, VIDEO_REFUSED, "task-1");
-    pendingId = videoId(pendingModel.id, VIDEO_PENDING, "task-1");
 
     const realtimePk = await seed.createProviderKey({
       display_name: `${REALTIME_MODEL}-pk`,
@@ -175,7 +174,10 @@ describe("failure labels on the routes that resolve their model mid-request", ()
       provider_key_id: sessionPk.id,
     });
 
-    await seed.createApiKey({ key_hash: sha256(CALLER), allowed_models: ["*"] });
+    callerKeyId = (await seed.createApiKey({ key_hash: sha256(CALLER), allowed_models: ["*"] })).id;
+    ipLockedId = videoId(ipLockedModel.id, VIDEO_IP_LOCKED, "task-1");
+    refusedId = videoId(refusedModel.id, VIDEO_REFUSED, "task-1");
+    pendingId = videoId(pendingModel.id, VIDEO_PENDING, "task-1");
     await seed.createApiKey({
       key_hash: sha256(REALTIME_DENIED_CALLER),
       allowed_models: [VIDEO_REFUSED, REALTIME_NO_PROTOCOL],

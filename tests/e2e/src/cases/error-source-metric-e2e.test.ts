@@ -6,6 +6,7 @@ import {
   awaitWindowHeadroom,
   EtcdClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -53,6 +54,7 @@ describe("error_source on the request counters", () => {
   const httpServers: HttpServer[] = [];
   let etcdReachable = false;
   let seed: SeedClient;
+  let callerKeyId = "";
 
   async function fixedUpstream(status: number): Promise<string> {
     const server = createServer((req, res) => {
@@ -263,13 +265,13 @@ describe("error_source on the request counters", () => {
       rate_limit: { rpm: 1 },
     });
     // Written last: its authenticating implies every row above has landed.
-    await seed.createApiKey({
+    callerKeyId = (await seed.createApiKey({
       key_hash: hash(CALLER),
       allowed_models: ["*"],
       allowed_routes: ["es-route-500"],
       allowed_agents: ["*"],
       user_id: USER,
-    });
+    })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
         headers: { authorization: `Bearer ${CALLER}` },
@@ -500,7 +502,9 @@ describe("error_source on the request counters", () => {
     expect(await send("/a2a/es-no-such-agent", call)).toBe(404);
     await expectSource({ endpoint: "/a2a", status: "404" }, "aisix", proxyOnly);
 
-    expect(await send("/v1/batches?model=es-jobs-400", { input_file_id: "f" })).toBe(400);
+    expect(
+      await send("/v1/batches", { input_file_id: signedJobId("f", "es-jobs-400", callerKeyId) }),
+    ).toBe(400);
     await expectSource({ endpoint: "/v1/batches", status: "400" }, "upstream", proxyOnly);
 
     await new Promise<void>((resolve, reject) => {

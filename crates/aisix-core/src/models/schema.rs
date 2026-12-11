@@ -73,6 +73,7 @@ pub struct Schemas {
     pub budget: Validator,
     pub budget_policy: Validator,
     pub usage_accounting: Validator,
+    pub id_signing_key: Validator,
 }
 
 pub static SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::compile(true)));
@@ -86,7 +87,7 @@ pub static LENIENT_SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::
 /// [`resource_root_schema`] takes. The published schema files and the
 /// validator sets are built from this list, so a new resource cannot reach
 /// one without reaching the other.
-pub const RESOURCES: [&str; 21] = [
+pub const RESOURCES: [&str; 22] = [
     "model",
     "api_key",
     "provider_key",
@@ -108,6 +109,7 @@ pub const RESOURCES: [&str; 21] = [
     "budget",
     "budget_policy",
     "usage_accounting",
+    "id_signing_key",
 ];
 
 /// Whether a resource's write contract closes unknown top-level fields.
@@ -151,6 +153,7 @@ pub fn resource_root_schema(resource: &str, strict: bool) -> Value {
         "budget" => budget_root_schema(strict),
         "budget_policy" => budget_policy_root_schema(),
         "usage_accounting" => usage_accounting_root_schema(strict),
+        "id_signing_key" => id_signing_key_root_schema(),
         other => panic!("unknown resource {other:?}"),
     };
     if strict {
@@ -192,6 +195,7 @@ impl Schemas {
             budget: build("budget"),
             budget_policy: build("budget_policy"),
             usage_accounting: build("usage_accounting"),
+            id_signing_key: build("id_signing_key"),
         }
     }
 }
@@ -823,6 +827,14 @@ pub fn validate_usage_accounting(value: &Value) -> Result<(), SchemaError> {
 
 pub fn validate_usage_accounting_lenient(value: &Value) -> Result<(), SchemaError> {
     validate(&LENIENT_SCHEMAS.usage_accounting, value)
+}
+
+pub fn validate_id_signing_key(value: &Value) -> Result<(), SchemaError> {
+    validate(&SCHEMAS.id_signing_key, value)
+}
+
+pub fn validate_id_signing_key_lenient(value: &Value) -> Result<(), SchemaError> {
+    validate(&LENIENT_SCHEMAS.id_signing_key, value)
 }
 
 pub fn validate_observability_exporter_lenient(value: &Value) -> Result<(), SchemaError> {
@@ -2413,6 +2425,13 @@ pub fn usage_accounting_root_schema(strict: bool) -> Value {
         require_property(&mut schema, "exclude_estimated_usage");
     }
     schema
+}
+
+/// Canonical JSON Schema for the `id_signing_key` resource, derived from
+/// the [`IdSigningKey`](crate::models::IdSigningKey) struct. `secret` is
+/// required on both sets: a row without one cannot sign anything.
+pub fn id_signing_key_root_schema() -> Value {
+    struct_root_schema::<crate::models::IdSigningKey>(false)
 }
 
 /// Canonical JSON Schema for the `team` resource, derived from the

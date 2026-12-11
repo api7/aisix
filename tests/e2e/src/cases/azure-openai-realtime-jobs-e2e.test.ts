@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -16,9 +17,9 @@ import {
 //
 // - unset: the dated routes with their own defaults —
 //   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>` and
-//   `/openai/files?api-version=2024-10-21`;
+//   `/openai/files/<id>?api-version=2024-10-21`;
 // - a dated value: the same routes with that version;
-// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files`, no
+// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`, no
 //   api-version.
 //
 // Azure v1 API: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle
@@ -66,6 +67,7 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
   let app: SpawnedApp | undefined;
   let realtime: Awaited<ReturnType<typeof startRealtimeUpstream>> | undefined;
   let jobs: OpenAiUpstream | undefined;
+  let callerId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -97,7 +99,7 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
         });
       }
     }
-    await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
+    callerId = (await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
       await res.text();
@@ -137,10 +139,11 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
   });
 
   for (const route of ["files", "batches"] as const) {
-    test.each(versions)(`${route} list (%s)`, async (version) => {
+    test.each(versions)(`${route} retrieve (%s)`, async (version) => {
       if (!etcdReachable || !app || !jobs) return;
       const before = jobs.receivedRequests.length;
-      const res = await fetch(`${app.proxyUrl}/v1/${route}?model=az-jobs-${version}&limit=5`, {
+      const id = signedJobId("obj-1", `az-jobs-${version}`, callerId);
+      const res = await fetch(`${app.proxyUrl}/v1/${route}/${id}`, {
         headers: { authorization: `Bearer ${CALLER}` },
       });
       const text = await res.text();
@@ -149,8 +152,8 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
       expect(sent).toHaveLength(1);
       const expected =
         version === "v1"
-          ? `/openai/v1/${route}?limit=5`
-          : `/openai/${route}?api-version=${version === "dated" ? DATED : "2024-10-21"}&limit=5`;
+          ? `/openai/v1/${route}/obj-1`
+          : `/openai/${route}/obj-1?api-version=${version === "dated" ? DATED : "2024-10-21"}`;
       expect(sent[0]!.path).toBe(expected);
       expect(sent[0]!.headers["api-key"]).toBe(SECRET);
       expect(sent[0]!.headers["authorization"]).toBeUndefined();

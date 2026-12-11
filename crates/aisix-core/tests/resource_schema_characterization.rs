@@ -1632,6 +1632,11 @@ const UNKNOWN_FIELD_TOLERANCE: &[Probe] = &[
         pointer: "",
         document: || json!({"exclude_estimated_usage": true}),
     },
+    Probe {
+        resource: "id_signing_key",
+        pointer: "",
+        document: || json!({"secret": "0123456789abcdef0123456789abcdef"}),
+    },
 ];
 
 /// The two resources whose write contract closes NOTHING — not the root, not

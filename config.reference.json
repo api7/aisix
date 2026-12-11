@@ -25,6 +25,7 @@
       "tls": null,
       "user": null
     },
+    "id_signing_key": null,
     "managed": {
       "cp_base_url": null,
       "cp_ca_cert_file": null,

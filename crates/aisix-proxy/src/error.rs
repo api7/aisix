@@ -255,6 +255,24 @@ pub enum ProxyError {
     /// caller supplied it, so it leaks nothing.
     #[error("video {0:?} not found")]
     VideoNotFound(String),
+    /// An id on the files / batches / fine-tuning surface that names no
+    /// object this caller may use: not signed by this environment, signed
+    /// for another API key (outside a shared team), or a raw provider id.
+    /// All read the same, so an id leaks nothing about what exists.
+    #[error("No such object: {0}")]
+    JobObjectNotFound(String),
+    /// A jobs list the gateway cannot narrow to the caller's own objects:
+    /// the provider keeps nothing on the object the gateway could scope it
+    /// by.
+    #[error("{0}")]
+    JobListForbidden(&'static str),
+    /// No `id_signing_key` is configured, so the files / batches /
+    /// fine-tuning / videos surfaces cannot mint or verify an id.
+    #[error(
+        "files, batches, fine-tuning and videos are unavailable: no id signing key is \
+         configured for this gateway"
+    )]
+    IdSigningKeyUnavailable,
     #[error("API key is not allowed to use model {0:?}")]
     ModelForbidden(String),
     /// The resolved client IP is outside the model's `allowed_cidrs`
@@ -503,6 +521,9 @@ impl ProxyError {
             ProxyError::RouteForbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::ModelNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::VideoNotFound(_) => StatusCode::NOT_FOUND,
+            ProxyError::JobObjectNotFound(_) => StatusCode::NOT_FOUND,
+            ProxyError::JobListForbidden(_) => StatusCode::FORBIDDEN,
+            ProxyError::IdSigningKeyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::WebSocketUpgradeRequired { status, .. } => *status,
             ProxyError::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -554,6 +575,11 @@ impl ProxyError {
             ProxyError::RouteForbidden(_) => "permission_denied",
             ProxyError::ModelNotFound(_) => "model_not_found",
             ProxyError::VideoNotFound(_) => "video_not_found",
+            ProxyError::JobObjectNotFound(_) => "invalid_request_error",
+            ProxyError::JobListForbidden(_) => "permission_denied",
+            // A gateway-side dependency is missing, like `JwksUnavailable`;
+            // `error.code` carries the distinction.
+            ProxyError::IdSigningKeyUnavailable => "api_error",
             ProxyError::InvalidRequest(_) => "invalid_request_error",
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
             ProxyError::RequestTooLarge { .. } => "invalid_request_error",
@@ -722,6 +748,9 @@ impl ProxyError {
                 aisix_mcp::UserOAuthFailure::Unavailable => "mcp_oauth_unavailable",
             }),
             ProxyError::SemanticDecisionFailed { .. } => env.with_code("semantic_routing_failed"),
+            ProxyError::JobObjectNotFound(_) => env.with_code("not_found"),
+            ProxyError::JobListForbidden(_) => env.with_code("list_not_supported"),
+            ProxyError::IdSigningKeyUnavailable => env.with_code("id_signing_key_unavailable"),
             // Same stable-code convention, for the one distinction a
             // caller cannot make from `error.type`: `content_filter`
             // covers both a policy refusal and a fail-closed row that

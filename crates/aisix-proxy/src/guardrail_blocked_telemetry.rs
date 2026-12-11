@@ -225,6 +225,8 @@ fn router() -> (axum::Router, tokio::sync::mpsc::Receiver<UsageEvent>) {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     let state = crate::ProxyState::new(SnapshotHandle::new(snapshot()), hub, &cfg())
         .without_cache()
+        // The jobs and videos surfaces answer 503 without one.
+        .with_id_signing_key(Some("guardrail-blocked-signing-secret-0123456789".to_string().into()))
         .with_usage_sink(UsageSink::new(tx));
     (crate::build_router(state), rx)
 }

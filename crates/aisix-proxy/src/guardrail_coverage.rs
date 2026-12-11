@@ -321,6 +321,21 @@ fn posture_covers_every_mounted_surface() {
 // ---------------------------------------------------------------------------
 
 const CALLER: &str = "sk-census-caller";
+const CENSUS_SIGNING_SECRET: &str = "census-signing-secret-0123456789abcdef";
+
+/// A file id the census caller uploaded, as the gateway would have handed
+/// it out.
+fn census_file_id() -> String {
+    crate::job_ids::IdSigner::new(CENSUS_SIGNING_SECRET.as_bytes()).sign_id(
+        "file-census",
+        "census-openai",
+        &crate::job_ids::Owner {
+            key_id: "ak-census".into(),
+            team_id: None,
+            jwt: None,
+        },
+    )
+}
 /// SHA-256 of `CALLER`.
 const CALLER_HASH: &str = "d73b98669c1f938ed09ee3d8e81ecdbb58f7bf38c57a4f78c301e7bdadc2fdf2";
 const GUARDRAIL_ROW: &str = "census-block";
@@ -369,6 +384,11 @@ fn census_snapshot() -> AisixSnapshot {
     }))
     .expect("valid api key");
     snap.apikeys.insert(ResourceEntry::new("ak-census", key, 1));
+    let signing_key: aisix_core::models::IdSigningKey =
+        serde_json::from_value(serde_json::json!({ "secret": CENSUS_SIGNING_SECRET }))
+            .expect("valid signing key");
+    snap.id_signing_key
+        .insert(ResourceEntry::new("env-census", signing_key, 1));
 
     let pk: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
         "display_name": "census-openai",
@@ -676,12 +696,12 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             }),
         ),
         // The jobs surfaces that still screen: both send a re-serialised
-        // JSON request body, and both route off the encoded file id rather
+        // JSON request body, and both route off the signed file id rather
         // than a `model` field, so neither needs a prior upload to drive.
         "/v1/batches" => json(
             surface,
             serde_json::json!({
-                "input_file_id": crate::jobs::encode_routed_id("file-census", "census-openai"),
+                "input_file_id": census_file_id(),
                 "endpoint": "/v1/chat/completions",
                 "completion_window": "24h",
             }),
@@ -690,7 +710,7 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             surface,
             serde_json::json!({
                 "model": "gpt-4o-mini-2024-07-18",
-                "training_file": crate::jobs::encode_routed_id("file-census", "census-openai"),
+                "training_file": census_file_id(),
             }),
         ),
         // `tasks/get` carries no message at all.
