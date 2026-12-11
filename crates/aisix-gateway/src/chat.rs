@@ -1953,6 +1953,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reasoning_state_survives_the_cache_and_stays_out_of_the_message() {
+        use crate::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
+        let mut message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant", "content": "a",
+            "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "sig"}]
+        }))
+        .unwrap();
+        assert!(!message.extra.contains_key("thinking_blocks"));
+        assert_eq!(message.reasoning_blocks.len(), 1);
+        message.reasoning_blocks.push(ReasoningItem::raw(
+            ReasoningOrigin::new(Publisher::Other, "pk-9"),
+            RawWire::Gemini,
+            serde_json::json!({"text": "x", "thoughtSignature": "g"}),
+        ));
+        // Neither a captured message nor a forwarded one carries the state.
+        let plain = serde_json::to_string(&message).unwrap();
+        assert!(!plain.contains("sig") && !plain.contains("thoughtSignature"), "{plain}");
+
+        let response = ChatResponse {
+            id: "r".into(),
+            model: "m".into(),
+            message: message.clone(),
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: vec![ChatChoice {
+                index: 1,
+                message: message.clone(),
+                finish_reason: FinishReason::Stop,
+                logprobs: None,
+            }],
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        let cached: ChatResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(cached.message.reasoning_blocks, message.reasoning_blocks);
+        assert_eq!(
+            cached.more_choices[0].message.reasoning_blocks,
+            message.reasoning_blocks
+        );
+    }
+
+    #[test]
     fn reasoning_part_slots_read_text_and_signature() {
         let mistral = serde_json::json!({"type": "thinking", "signature": "s",
             "thinking": [{"type": "text", "text": "a"}, {"type": "image", "url": "x"}]});

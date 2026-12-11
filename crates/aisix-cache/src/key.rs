@@ -300,7 +300,11 @@ fn message_pair(m: &ChatMessage) -> (String, String) {
     // canonical content blocks, `j:` decorated) so a plain message
     // whose CONTENT happens to equal another form's serialization can
     // never collide with it.
-    if m.name.is_none() && m.tool_call_id.is_none() && m.extra.is_empty() {
+    if m.name.is_none()
+        && m.tool_call_id.is_none()
+        && m.extra.is_empty()
+        && m.reasoning_blocks.is_empty()
+    {
         let prefix = if m.content_blocks.is_some() {
             "b:"
         } else {
@@ -311,12 +315,16 @@ fn message_pair(m: &ChatMessage) -> (String, String) {
             format!("{prefix}{content_repr}"),
         );
     }
-    let decorated = serde_json::json!({
+    let mut decorated = serde_json::json!({
         "content": content_repr,
         "name": m.name,
         "tool_call_id": m.tool_call_id,
         "extra": canonicalise(&serde_json::Value::Object(m.extra.clone())),
     });
+    // Replayed reasoning state reaches a Claude upstream as well.
+    if !m.reasoning_blocks.is_empty() {
+        decorated["reasoning"] = serde_json::to_value(&m.reasoning_blocks).unwrap_or_default();
+    }
     (role_str(m.role).to_string(), format!("j:{decorated}"))
 }
 
@@ -844,5 +852,20 @@ mod tests {
             semantic_prompt_text(&forged).unwrap(),
             semantic_prompt_text(&literal).unwrap(),
         );
+    }
+
+    #[test]
+    fn replayed_thinking_blocks_change_the_fingerprint() {
+        let history = |signature: &str| -> Vec<ChatMessage> {
+            serde_json::from_value(serde_json::json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "thinking_blocks": [
+                    {"type": "thinking", "thinking": "t", "signature": signature}]},
+                {"role": "user", "content": "more"},
+            ]))
+            .unwrap()
+        };
+        let pairs = |m: Vec<ChatMessage>| m.iter().map(message_pair).collect::<Vec<_>>();
+        assert_ne!(pairs(history("a")), pairs(history("b")));
     }
 }
