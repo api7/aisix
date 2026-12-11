@@ -2187,6 +2187,48 @@ mod tests {
         assert!(chunks.iter().all(|c| c.choice_index == 0));
     }
 
+    /// A streamed reasoning part a signature covers is kept, as sent, as
+    /// reasoning state from the stream's provider key; its text still
+    /// streams as reasoning. An unsigned part is not state.
+    #[test]
+    fn stream_chunk_keeps_signed_reasoning_parts_as_state() {
+        let signed = serde_json::json!({"type": "thinking", "signature": "sig",
+            "thinking": [{"type": "text", "text": "plan"}]});
+        let entry_signed = serde_json::json!({"type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "more", "signature": "s2"}]});
+        let unsigned = serde_json::json!({"type": "thinking",
+            "thinking": [{"type": "text", "text": "loose"}]});
+        let raw = stream_chunk(serde_json::json!({
+            "id": "c", "model": "m",
+            "choices": [{"index": 0, "delta": {"content": [
+                signed.clone(), unsigned, entry_signed.clone(), {"type": "text", "text": "Hi"}
+            ]}}]
+        }));
+        let mut indexer = ToolCallIndexer::for_provider_key("pk-7");
+        let chunks = stream_chunk_into_chat_chunks(raw, &mut indexer);
+        assert_eq!(
+            chunks[0].delta.reasoning_content.as_deref(),
+            Some("planloosemore")
+        );
+        let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+            aisix_gateway::reasoning_state::Publisher::Other,
+            "pk-7",
+        );
+        let state: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.delta.reasoning_blocks.clone())
+            .collect();
+        let raw_item = |index, part| aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                origin.clone(),
+                aisix_gateway::reasoning_state::RawWire::OpenAi,
+                part,
+            ),
+        };
+        assert_eq!(state, vec![raw_item(0, signed), raw_item(1, entry_signed)]);
+    }
+
     /// A delta whose parts carry neither text nor reasoning keeps relaying
     /// an empty content; a lone reasoning part is a reasoning chunk alone.
     #[test]

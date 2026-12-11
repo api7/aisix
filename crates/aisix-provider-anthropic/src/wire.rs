@@ -8569,6 +8569,211 @@ mod tests {
     }
 
     #[test]
+    fn claude_reasoning_state_is_kept_in_order_with_its_origin() {
+        let body = r#"{
+            "id": "msg_t", "type": "message", "role": "assistant", "model": "claude",
+            "content": [
+                {"type": "thinking", "thinking": "one", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {}},
+                {"type": "text", "text": "done"}
+            ]
+        }"#;
+        let origin = ReasoningOrigin::new(Publisher::Claude, "pk-1");
+        let out = response_into_chat_response_from(serde_json::from_str(body).unwrap(), &origin);
+        assert_eq!(
+            out.message.reasoning_blocks,
+            vec![
+                ReasoningItem::thinking(origin.clone(), "one".into(), Some("sig".into())),
+                ReasoningItem::redacted(origin.clone(), "opaque".into()),
+                ReasoningItem::raw(
+                    origin.clone(),
+                    RawWire::Anthropic,
+                    serde_json::json!({"type": "server_tool_use", "id": "srv",
+                        "name": "web_search", "input": {}}),
+                ),
+            ]
+        );
+    }
+
+    /// A translated `/v1/messages` reply renders Claude's own thinking as
+    /// issued and anyone else's with the empty signature.
+    #[test]
+    fn messages_render_claude_thinking_with_its_signature() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let mut message = ChatMessage::assistant("done");
+        message
+            .extra
+            .insert("reasoning_content".into(), "why".into());
+        message.reasoning_blocks = vec![
+            ReasoningItem::thinking(claude.clone(), "why".into(), Some("sig".into())),
+            ReasoningItem::redacted(claude, "opaque".into()),
+        ];
+        let resp = |message: ChatMessage| ChatResponse {
+            id: "r".into(),
+            model: "m".into(),
+            message,
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: Vec::new(),
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        let out = chat_response_into_anthropic_json(&resp(message.clone()), "m");
+        assert_eq!(
+            out["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "why", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "done"},
+            ])
+        );
+        for item in &mut message.reasoning_blocks {
+            item.origin.publisher = Publisher::Other;
+        }
+        let out = chat_response_into_anthropic_json(&resp(message), "m");
+        assert_eq!(
+            out["content"][0],
+            serde_json::json!({"type": "thinking", "thinking": "why", "signature": ""})
+        );
+        assert_eq!(out["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn messages_stream_claude_thinking_with_signature_and_redacted_blocks() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let chunk = |reasoning: Option<&str>, block: ReasoningBlock, index: u32| ChatChunk {
+            id: "c".into(),
+            model: "m".into(),
+            choice_index: 0,
+            delta: ChatDelta {
+                reasoning_content: reasoning.map(str::to_owned),
+                reasoning_blocks: vec![ReasoningDelta {
+                    index,
+                    item: ReasoningItem {
+                        origin: claude.clone(),
+                        block,
+                    },
+                }],
+                ..Default::default()
+            },
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        };
+        let thinking = |text: &str, signature: Option<&str>| ReasoningBlock::Thinking {
+            text: text.into(),
+            signature: signature.map(Into::into),
+        };
+        let mut encoder = AnthropicSseEncoder::new("id", "m", 0);
+        let events: Vec<serde_json::Value> = [
+            chunk(Some("a"), thinking("a", None), 0),
+            chunk(None, thinking("", Some("sig-a")), 0),
+            // A second block's reasoning text carries the joining newline;
+            // the block itself must keep the text its signature covers.
+            chunk(Some("\nb"), thinking("b", None), 1),
+            chunk(None, thinking("", Some("sig-b")), 1),
+            chunk(
+                None,
+                ReasoningBlock::Redacted {
+                    data: "opaque".into(),
+                },
+                2,
+            ),
+        ]
+        .iter()
+        .flat_map(|c| encoder.next_events(c))
+        .map(|e| e.data)
+        .collect();
+        let shapes: Vec<serde_json::Value> = events
+            .iter()
+            .filter(|e| e["type"] != "message_start")
+            .map(|e| {
+                serde_json::json!([
+                    e["type"],
+                    e["index"],
+                    e.get("delta").or(e.get("content_block"))
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                serde_json::json!(["content_block_start", 0, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "thinking_delta", "thinking": "a"}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "signature_delta", "signature": "sig-a"}]),
+                serde_json::json!(["content_block_stop", 0, null]),
+                serde_json::json!(["content_block_start", 1, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "thinking_delta", "thinking": "b"}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "signature_delta", "signature": "sig-b"}]),
+                serde_json::json!(["content_block_stop", 1, null]),
+                serde_json::json!(["content_block_start", 2, {"type": "redacted_thinking", "data": "opaque"}]),
+                serde_json::json!(["content_block_stop", 2, null]),
+            ]
+        );
+    }
+
+    /// A replayed signed `thinking` and a `redacted_thinking` block become
+    /// Claude reasoning state, which a Claude target takes back ahead of the
+    /// turn's text and tool use; an unsigned block does not.
+    #[test]
+    fn messages_replay_keeps_signed_thinking_for_claude_targets() {
+        let body = serde_json::json!({
+            "model": "m",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "unsigned", "signature": ""},
+                    {"type": "thinking", "thinking": "signed", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "a"},
+                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+                ]},
+            ],
+        });
+        let req = parse_inbound_request(&body).unwrap();
+        let assistant = req
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Assistant)
+            .unwrap();
+        assert_eq!(assistant.reasoning_blocks.len(), 2);
+        let (_, messages) = split_system_with(
+            &req,
+            true,
+            true,
+            MediaUrls::Accepted,
+            &FetchedMedia::default(),
+        )
+        .unwrap();
+        let types: Vec<&str> = messages[1]
+            .content
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["thinking", "redacted_thinking", "text", "tool_use"]);
+        assert_eq!(messages[1].content[0]["signature"], "sig");
+        let (_, messages) = split_system_with(
+            &req,
+            false,
+            true,
+            MediaUrls::Accepted,
+            &FetchedMedia::default(),
+        )
+        .unwrap();
+        assert!(messages[1]
+            .content
+            .iter()
+            .all(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking"));
+    }
+
+    #[test]
     fn non_streaming_response_without_thinking_has_no_reasoning_content() {
         let body = r#"{"id": "m", "model": "c", "content": [{"type": "text", "text": "x"}]}"#;
         let out = response_into_chat_response(serde_json::from_str(body).unwrap());

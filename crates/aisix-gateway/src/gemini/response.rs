@@ -893,6 +893,55 @@ mod tests {
     // ─── Gemini response translation ───────────────────────────────────
 
     #[test]
+    fn signed_and_unmodelled_parts_are_kept_as_reasoning_state() {
+        let parts = serde_json::json!([
+            {"text": "thinking", "thought": true, "thoughtSignature": "t-sig"},
+            {"text": "answer", "thoughtSignature": "a-sig"},
+            {"text": "plain"},
+            {"functionCall": {"name": "f", "args": {}}, "thoughtSignature": "f-sig"},
+            {"executableCode": {"language": "PYTHON", "code": "1"}},
+        ]);
+        let raw: GeminiGenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": parts.clone()},
+                "finishReason": "STOP"}]
+        }))
+        .unwrap();
+        let chat = gemini_response_into_chat_response(raw, "gemini", &gemini_origin("pk"));
+        let kept: Vec<_> = chat
+            .message
+            .reasoning_blocks
+            .iter()
+            .map(|item| {
+                assert_eq!(item.origin, gemini_origin("pk"));
+                match &item.block {
+                    crate::reasoning_state::ReasoningBlock::Raw {
+                        wire: RawWire::Gemini,
+                        block,
+                    } => block.clone(),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![parts[0].clone(), parts[1].clone(), parts[4].clone()]
+        );
+        assert_eq!(chat.message.content_str(), "answerplain");
+
+        let frame: GeminiGenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [parts[1].clone()]}}]
+        }))
+        .unwrap();
+        let mut state = GeminiStreamState::default();
+        let chunks = gemini_chunk_into_chat_chunks(frame, "gemini", &mut state);
+        let streamed: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.delta.reasoning_blocks.iter().map(|d| d.index))
+            .collect();
+        assert_eq!(streamed, [0]);
+    }
+
+    #[test]
     fn gemini_response_translates_text_into_chat_response() {
         let raw: GeminiGenerateContentResponse = serde_json::from_str(
             r#"{

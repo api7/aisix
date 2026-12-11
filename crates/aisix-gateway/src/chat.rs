@@ -1969,7 +1969,10 @@ mod tests {
         ));
         // Neither a captured message nor a forwarded one carries the state.
         let plain = serde_json::to_string(&message).unwrap();
-        assert!(!plain.contains("sig") && !plain.contains("thoughtSignature"), "{plain}");
+        assert!(
+            !plain.contains("sig") && !plain.contains("thoughtSignature"),
+            "{plain}"
+        );
 
         let response = ChatResponse {
             id: "r".into(),
