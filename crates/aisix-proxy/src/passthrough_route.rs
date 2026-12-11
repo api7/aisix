@@ -666,6 +666,65 @@ async fn dispatch(
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
     };
     let protocol = refine_request_protocol(protocol, &path, &incoming_headers);
+    // A route forwards the caller's headers by default, so the operator's
+    // `forward_client_headers` is an OVERRIDE of the strip set above: the
+    // names it admits ride upstream even though this route would otherwise
+    // have removed them. That is what puts the caller's own credential on
+    // an internal upstream that authorizes on it — in `gateway_key` mode
+    // `authorization` is exactly the header the gateway just consumed to
+    // identify this caller, and the strip set would otherwise take it.
+    //
+    // `header_forward_blocked` still holds: `host`, the hop-by-hop
+    // headers, and the gateway's own namespace break the exchange rather
+    // than changing who it comes from, so no pattern reaches them. And
+    // `content-length` on top of it, which the standard pipeline gets from
+    // its second tier: reqwest derives the outbound length from the body
+    // it is handed, but hyper honours a caller-set value verbatim instead,
+    // so a relayed copy is a request-framing bug waiting for the first
+    // body this route rewrites.
+    //
+    // The exact-name rule is per ROUTE here. `/v1/*` and MCP read the
+    // caller's credential out of `authorization` or `x-api-key`, both on
+    // the shared list, but a route names its own slots: under `auth_mode:
+    // header_key` the gateway credential arrives in `auth_header_name`,
+    // and `identity_header` is one the route promises to strip. Neither
+    // can be a name the shared list already covers in any way that helps:
+    // the route schema rejects most of them outright, and the two it
+    // permits are on that list anyway. So without this a `["x-*"]`
+    // pattern would relay the very header this gateway authenticated the
+    // caller with. Naming either in full still forwards it — the rule is
+    // unchanged, only its input.
+    //
+    // A fixed array rather than a collected `Vec`: there are at most two,
+    // on a per-request path. An unset slot stands as `""`, which matches
+    // nothing — a header name is never empty, on the wire or in the
+    // schema, so the empty entry needs no filtering out.
+    let route_slots = [
+        route.auth_header_name.as_deref().unwrap_or_default(),
+        route.identity_header.as_deref().unwrap_or_default(),
+    ];
+    let forwards = |name: &str| {
+        aisix_core::forward_pattern_admits_with(&route.forward_client_headers, name, &route_slots)
+            && !aisix_core::header_forward_blocked(name)
+            && name != "content-length"
+    };
+
+    // Whether the caller's own credential takes the slot the configured
+    // provider key would be injected into, so the injection below leaves
+    // it alone and the upstream authenticates as the caller. Resolved from
+    // what the caller ACTUALLY sent, not from the configuration: an
+    // operator who opts a slot in must not blank the gateway's credential
+    // for every caller who happens to send nothing there. (Under `inject`
+    // every credential slot is in the strip set, so `forwards` decides.)
+    let caller_credential = pk_entry.as_ref().is_some_and(|pk| {
+        let slot = if pk.value.provider.eq_ignore_ascii_case("anthropic") {
+            "x-api-key"
+        } else {
+            "authorization"
+        };
+        incoming_headers.contains_key(slot) && forwards(slot)
+    });
+
     // The one rewrite of a relayed body: a Responses body loses the
     // gateway's own markers, which no upstream can read, before anything
     // else reads it.
@@ -673,7 +732,10 @@ async fn dispatch(
         PassthroughProtocol::OpenaiResponses => crate::responses_affinity::passthrough_body(
             snapshot,
             &body_bytes,
-            pk_entry.as_ref().map(|pk| pk.id.as_str()),
+            pk_entry
+                .as_ref()
+                .filter(|_| !caller_credential)
+                .map(|pk| pk.id.as_str()),
         )
         .map_or(body_bytes, Bytes::from),
         _ => body_bytes,
@@ -861,49 +923,6 @@ async fn dispatch(
         }
     }
 
-    // A route forwards the caller's headers by default, so the operator's
-    // `forward_client_headers` is an OVERRIDE of the strip set above: the
-    // names it admits ride upstream even though this route would otherwise
-    // have removed them. That is what puts the caller's own credential on
-    // an internal upstream that authorizes on it — in `gateway_key` mode
-    // `authorization` is exactly the header the gateway just consumed to
-    // identify this caller, and the strip set would otherwise take it.
-    //
-    // `header_forward_blocked` still holds: `host`, the hop-by-hop
-    // headers, and the gateway's own namespace break the exchange rather
-    // than changing who it comes from, so no pattern reaches them. And
-    // `content-length` on top of it, which the standard pipeline gets from
-    // its second tier: reqwest derives the outbound length from the body
-    // it is handed, but hyper honours a caller-set value verbatim instead,
-    // so a relayed copy is a request-framing bug waiting for the first
-    // body this route rewrites.
-    //
-    // The exact-name rule is per ROUTE here. `/v1/*` and MCP read the
-    // caller's credential out of `authorization` or `x-api-key`, both on
-    // the shared list, but a route names its own slots: under `auth_mode:
-    // header_key` the gateway credential arrives in `auth_header_name`,
-    // and `identity_header` is one the route promises to strip. Neither
-    // can be a name the shared list already covers in any way that helps:
-    // the route schema rejects most of them outright, and the two it
-    // permits are on that list anyway. So without this a `["x-*"]`
-    // pattern would relay the very header this gateway authenticated the
-    // caller with. Naming either in full still forwards it — the rule is
-    // unchanged, only its input.
-    //
-    // A fixed array rather than a collected `Vec`: there are at most two,
-    // on a per-request path. An unset slot stands as `""`, which matches
-    // nothing — a header name is never empty, on the wire or in the
-    // schema, so the empty entry needs no filtering out.
-    let route_slots = [
-        route.auth_header_name.as_deref().unwrap_or_default(),
-        route.identity_header.as_deref().unwrap_or_default(),
-    ];
-    let forwards = |name: &str| {
-        aisix_core::forward_pattern_admits_with(&route.forward_client_headers, name, &route_slots)
-            && !aisix_core::header_forward_blocked(name)
-            && name != "content-length"
-    };
-
     if let Some(sse) = crate::attribution::sse_request() {
         sse.note_route_credentials(&url, &incoming_headers, &route_slots);
         if let Some(key) = &pk_entry {
@@ -911,12 +930,6 @@ async fn dispatch(
         }
     }
     let mut builder = http_client.request(method.clone(), &url);
-    // Which slots the caller's own headers are taking, so the injection
-    // below leaves them alone. Resolved from what the caller ACTUALLY
-    // sent, not from the configuration: an operator who opts a slot in
-    // must not blank the gateway's credential for every caller who happens
-    // to send nothing there.
-    let mut forwarded_slots: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (name, value) in &incoming_headers {
         let lower = name.as_str().to_ascii_lowercase();
         // Asked of EVERY inbound header, not only the ones the strip set
@@ -935,11 +948,8 @@ async fn dispatch(
         if output_guardrail_active && lower == "accept-encoding" {
             continue;
         }
-        if strip.contains(&lower) {
-            if !forwards(&lower) {
-                continue;
-            }
-            forwarded_slots.insert(lower);
+        if strip.contains(&lower) && !forwards(&lower) {
+            continue;
         }
         builder = builder.header(name, value);
     }
@@ -954,14 +964,12 @@ async fn dispatch(
     // statement about the INJECTION, not about the wire: a caller who
     // repeated the slot still has every value relayed below, which is
     // what `forward_client_headers` promises on this surface.
-    let mut caller_credential = false;
     if let Some(pk) = pk_entry.as_ref() {
         let api_key = pk.value.api_key.as_str();
         let provider_lower = pk.value.provider.to_ascii_lowercase();
         if provider_lower == "anthropic" {
             // Anthropic's documented auth shape (#166): `x-api-key` +
             // `anthropic-version`, never a redundant Bearer alongside.
-            caller_credential = forwarded_slots.contains("x-api-key");
             if !caller_credential {
                 builder = builder.header("x-api-key", api_key);
             }
@@ -974,11 +982,8 @@ async fn dispatch(
             if !incoming_headers.contains_key("anthropic-version") {
                 builder = builder.header("anthropic-version", "2023-06-01");
             }
-        } else {
-            caller_credential = forwarded_slots.contains("authorization");
-            if !caller_credential {
-                builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
-            }
+        } else if !caller_credential {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
         }
     }
 

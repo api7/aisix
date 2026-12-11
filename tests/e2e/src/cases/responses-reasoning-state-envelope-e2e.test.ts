@@ -418,6 +418,16 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
         target_url: `${base}/${alias}-route/v1`,
         provider_key_id: pk.id,
       });
+      // The same key, but a caller may send its own upstream credential.
+      await seed.createPassthroughRoute({
+        name: `${alias}-byo-route`,
+        path_prefix: `/${alias}-byo-route`,
+        target_url: `${base}/${alias}-byo-route/v1`,
+        provider_key_id: pk.id,
+        auth_mode: "header_key",
+        auth_header_name: "x-aisix-api-key",
+        forward_client_headers: ["authorization"],
+      });
     }
     for (const alias of [OR_A, NATIVE_A]) {
       const pk = await keylessSeed.createProviderKey({
@@ -813,5 +823,21 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
     expect(otherSent.map((i: any) => i.type ?? i.role)).toEqual(["user", "reasoning", "agent_message"]);
     expect(otherSent[1]).toEqual({ type: "reasoning", summary: [{ type: "summary_text", text: PLAN }] });
     expect(otherSent[2].content[0]).toEqual({ type: "encrypted_content" });
+
+    // A caller that sends its own upstream credential is not the route's
+    // provider key, even on that key's route.
+    const byo = await fetch(`${app!.proxyUrl}/${NATIVE_A}-byo-route/responses`, {
+      method: "POST",
+      headers: {
+        "x-aisix-api-key": CALLER,
+        authorization: "Bearer sk-callers-own-upstream-key",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    expect(byo.status, await byo.text()).toBe(200);
+    const byoHit = captured.filter((c) => c.path.startsWith(`/${NATIVE_A}-byo-route/`)).at(-1)!;
+    expect(byoHit.raw).not.toContain(NATIVE_CIPHERTEXT);
+    expect(byoHit.body.input.map((i: any) => i.type ?? i.role)).toEqual(["user", "reasoning", "agent_message"]);
   });
 });
