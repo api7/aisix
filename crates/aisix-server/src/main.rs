@@ -2972,8 +2972,8 @@ fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::D
 }
 
 /// How long a newly accepted connection may take to send its first bytes
-/// (the PROXY header, if any, and the start of its first request) when
-/// `downstream.idle_timeout_secs` is `0`. A connection that has not started
+/// (the PROXY header, if any, and the start of its first request), or
+/// `downstream.idle_timeout_secs` when that is shorter. A connection that has not started
 /// a request holds a slot and nothing else; the bound is the common server
 /// default for a request head. Once a request has started, nothing here
 /// applies: an established connection stays the client's to close.
@@ -3132,7 +3132,8 @@ async fn accept_loop(
             // version sniff together, not one each. On a TLS listener the
             // handshake has its own timeout, and the first request bytes
             // after it a fresh window.
-            let first_bytes_window = idle_timeout.unwrap_or(FIRST_BYTES_TIMEOUT);
+            let first_bytes_window =
+                idle_timeout.map_or(FIRST_BYTES_TIMEOUT, |d| d.min(FIRST_BYTES_TIMEOUT));
             let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
             let (peer, stream) = match proxy_protocol {
                 None => (peer, Rewind::new(Vec::new(), stream)),

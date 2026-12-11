@@ -17,7 +17,8 @@ import { spawnApp, type SpawnedApp } from "../harness/index.js";
 //
 // are each closed after 60 seconds, while a keep-alive connection that has
 // completed a request and then sits idle for longer is left open — that one
-// remains the client's to close.
+// remains the client's to close. A configured `idle_timeout_secs` longer
+// than 60 seconds does not lengthen the window for a silent new connection.
 
 const NEW_CONNECTION_TIMEOUT_MS = 60_000;
 /** How long past the timeout the probes keep watching. */
@@ -56,6 +57,7 @@ function watch(socket: Socket, startedAt: number, ready: string, onOpen: (s: Soc
 
 describe("downstream: a connection that never starts a request is closed", () => {
   let app: SpawnedApp | undefined;
+  let longIdleApp: SpawnedApp | undefined;
   let dir: string | undefined;
 
   beforeAll(async () => {
@@ -74,10 +76,15 @@ describe("downstream: a connection that never starts a request is closed", () =>
       // The harness needs a plaintext listener for its own readiness check.
       proxyListeners: [{}, { tls: { cert_file: certFile, key_file: keyFile } }],
     });
+    longIdleApp = await spawnApp({
+      resourcesFile: '_format_version: "2"\n',
+      extra: { downstream: { idle_timeout_secs: 300 } },
+    });
   });
 
   afterAll(async () => {
     await app?.exit();
+    await longIdleApp?.exit();
     if (dir) await rm(dir, { recursive: true, force: true });
   });
 
@@ -88,7 +95,8 @@ describe("downstream: a connection that never starts a request is closed", () =>
       const tlsPort = Number(new URL(app!.proxyUrls[1]).port);
       const startedAt = Date.now();
 
-      const [silent, stalledHandshake, silentAfterHandshake, idleKeepAlive] = await Promise.all([
+      const longIdlePort = Number(new URL(longIdleApp!.proxyUrl).port);
+      const [silent, stalledHandshake, silentAfterHandshake, idleKeepAlive, silentUnderLongIdle] = await Promise.all([
         watch(connect(plainPort, "127.0.0.1"), startedAt, "connect", () => {}),
         // The first bytes of a TLS record header, and never the rest.
         watch(connect(tlsPort, "127.0.0.1"), startedAt, "connect", (s) => s.write(Buffer.from([0x16, 0x03, 0x01]))),
@@ -101,9 +109,10 @@ describe("downstream: a connection that never starts a request is closed", () =>
         watch(connect(plainPort, "127.0.0.1"), startedAt, "connect", (s) =>
           s.write("GET /livez HTTP/1.1\r\nHost: e2e\r\nConnection: keep-alive\r\n\r\n"),
         ),
+        watch(connect(longIdlePort, "127.0.0.1"), startedAt, "connect", () => {}),
       ]);
 
-      for (const [name, probe] of Object.entries({ silent, stalledHandshake, silentAfterHandshake })) {
+      for (const [name, probe] of Object.entries({ silent, stalledHandshake, silentAfterHandshake, silentUnderLongIdle })) {
         expect(probe.closedAfterMs, `${name} was never closed`).not.toBeNull();
         expect(probe.closedAfterMs!, name).toBeGreaterThanOrEqual(NEW_CONNECTION_TIMEOUT_MS - 1_000);
         expect(probe.closedAfterMs!, name).toBeLessThan(NEW_CONNECTION_TIMEOUT_MS + 10_000);

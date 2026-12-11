@@ -326,7 +326,8 @@ upstream:
 # the peer — set it only when a node in front pools connections for a
 # known, shorter time, and keep it above that value. A new connection
 # that sends nothing within 60 seconds (or within `idle_timeout_secs` when
-# set), or stalls its TLS handshake for 60 seconds, is closed regardless.
+# set and shorter), or stalls its TLS handshake for 60 seconds, is closed
+# regardless.
 downstream:
   idle_timeout_secs: 0
   # sse_keepalive_interval_secs: 15
