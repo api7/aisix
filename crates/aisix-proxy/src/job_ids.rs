@@ -38,6 +38,11 @@ const TAG_LEN: usize = 16;
 
 const ID_DOMAIN: &[u8] = b"aisix/jobs/id\0";
 const OWNER_DOMAIN: &[u8] = b"aisix/jobs/owner\0";
+const CURSOR_DOMAIN: &[u8] = b"aisix/jobs/cursor\0";
+
+/// Prefix of a list cursor: a position in the upstream list, valid only as
+/// `after` for the key it was issued to.
+const CURSOR_PREFIX: &str = "aisix-cursor-";
 
 /// The API key an object belongs to, with the team it belonged to when the
 /// object was created.
@@ -177,6 +182,34 @@ impl IdSigner {
     pub(crate) fn sign_owner(&self, model: &str, owner: &Owner) -> String {
         let payload = serde_json::json!([model, owner.key_id, owner.team_id]);
         self.seal(OWNER_DOMAIN, &payload)
+    }
+
+    /// A list position the caller can resume from when a page ran out of
+    /// scan budget before finding its own entries. It names an upstream
+    /// position, never an object, and opens only for the key it was issued
+    /// to.
+    pub(crate) fn sign_cursor(&self, raw: &str, auth: &AuthenticatedKey) -> String {
+        let payload = serde_json::json!([raw, auth.entry.id]);
+        format!("{CURSOR_PREFIX}{}", self.seal(CURSOR_DOMAIN, &payload))
+    }
+
+    /// The upstream position `after` names: a cursor issued to this key, or
+    /// an id the caller may use.
+    pub(crate) fn open_after(
+        &self,
+        after: &str,
+        auth: &AuthenticatedKey,
+    ) -> Result<String, ProxyError> {
+        if let Some(sealed) = after.strip_prefix(CURSOR_PREFIX) {
+            let opened = self
+                .verified_payload(CURSOR_DOMAIN, sealed)
+                .and_then(|p| serde_json::from_slice::<(String, String)>(&p).ok());
+            return match opened {
+                Some((raw, key_id)) if key_id == auth.entry.id && !raw.is_empty() => Ok(raw),
+                _ => Err(ProxyError::JobObjectNotFound(after.to_string())),
+            };
+        }
+        self.open_for(after, auth).map(|owned| owned.raw)
     }
 
     pub(crate) fn open_owner(&self, token: &str) -> Option<(String, Owner)> {

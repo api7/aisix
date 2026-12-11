@@ -731,12 +731,21 @@ fn carries_owner_metadata(target: &JobTarget, surface: crate::operation::Surface
 /// Write the owner token into a create body's `metadata`, replacing any
 /// caller-supplied value of the reserved key. A `metadata` that is not an
 /// object is left for the provider to refuse.
-fn stamp_owner(body: &mut Value, token: String) {
+fn stamp_owner(body: &mut Value, token: String) -> Result<(), ProxyError> {
     let Some(obj) = body.as_object_mut() else {
-        return;
+        return Ok(());
     };
     match obj.get_mut("metadata") {
         Some(Value::Object(metadata)) => {
+            // The providers take at most 16 pairs, and one is the gateway's.
+            if !metadata.contains_key(OWNER_METADATA_KEY)
+                && metadata.len() >= MAX_CALLER_METADATA_PAIRS
+            {
+                return Err(ProxyError::InvalidRequest(format!(
+                    "`metadata` may carry at most {MAX_CALLER_METADATA_PAIRS} pairs here: the \
+                     gateway reserves one, `{OWNER_METADATA_KEY}`, to record the object's owner"
+                )));
+            }
             metadata.insert(OWNER_METADATA_KEY.into(), Value::String(token));
         }
         None | Some(Value::Null) => {
@@ -747,7 +756,12 @@ fn stamp_owner(body: &mut Value, token: String) {
         }
         Some(_) => {}
     }
+    Ok(())
 }
+
+/// Metadata pairs a caller may send where the gateway writes its owner
+/// token: the providers' limit of 16, less the gateway's one.
+const MAX_CALLER_METADATA_PAIRS: usize = 15;
 
 // ─────────────────────── telemetry plumbing ───────────────────────
 
@@ -1396,7 +1410,7 @@ pub(crate) async fn create_batch(
             stamp_owner(
                 &mut req_json,
                 signer.sign_owner(target.display_name(), &owner),
-            );
+            )?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
 
@@ -1716,7 +1730,7 @@ pub(crate) async fn create_ft_job(
             stamp_owner(
                 &mut req_json,
                 signer.sign_owner(target.display_name(), &owner),
-            );
+            )?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
 
@@ -1928,16 +1942,23 @@ async fn list_owned(
                  returned when the object was created",
             ));
         }
-        let limit = params
-            .get("limit")
-            .and_then(|l| l.parse::<usize>().ok())
-            .unwrap_or(LIST_DEFAULT_LIMIT)
-            .clamp(1, LIST_MAX_LIMIT);
+        let limit = match params.get("limit") {
+            Some(l) => l
+                .parse::<usize>()
+                .ok()
+                .filter(|l| (1..=LIST_MAX_LIMIT).contains(l))
+                .ok_or_else(|| {
+                    ProxyError::InvalidRequest(format!(
+                        "`limit` must be an integer from 1 to {LIST_MAX_LIMIT}"
+                    ))
+                })?,
+            None => LIST_DEFAULT_LIMIT,
+        };
         let mut after = match params.get("after").filter(|a| !a.is_empty()) {
             Some(after) => {
-                let owned = signer.open_for(after, &auth)?;
-                require_safe_upstream_id(&owned.raw)?;
-                Some(owned.raw)
+                let raw = signer.open_after(after, &auth)?;
+                require_safe_upstream_id(&raw)?;
+                Some(raw)
             }
             None => None,
         };
@@ -1973,6 +1994,7 @@ async fn list_owned(
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let mut kept: Vec<Value> = Vec::new();
         let mut has_more = false;
+        let mut budget_spent = false;
         let mut envelope: Option<(StatusCode, HeaderMap, serde_json::Map<String, Value>)> = None;
         for page_no in 1..=MAX_LIST_PAGES {
             let mut query = passed.clone();
@@ -2031,15 +2053,17 @@ async fn list_owned(
                 else {
                     continue;
                 };
+                if !owner.admits(&auth) {
+                    continue;
+                }
+                // Settled for the entries the caller is shown — the ones it
+                // can go on to download — never for the rest of the account.
                 if surface == crate::operation::BATCHES {
                     if let Some(billing) = BillingTarget::resolve(&snapshot, &model) {
                         maybe_attribute_batch(
                             &state, &snapshot, &owner, &client, billing, &raw, &entry,
                         );
                     }
-                }
-                if !owner.admits(&auth) {
-                    continue;
                 }
                 if kept.len() == limit {
                     has_more = true;
@@ -2064,6 +2088,7 @@ async fn list_owned(
             }
             // The page budget ran out with the upstream still holding more.
             has_more = page_no == MAX_LIST_PAGES;
+            budget_spent = has_more;
         }
 
         let Some((status, resp_headers, mut page)) = envelope else {
@@ -2074,8 +2099,16 @@ async fn list_owned(
         if page.contains_key("first_id") {
             page.insert("first_id".into(), first.unwrap_or(Value::Null));
         }
-        if page.contains_key("last_id") {
-            page.insert("last_id".into(), last.unwrap_or(Value::Null));
+        match (budget_spent, &after) {
+            // Scanning stopped short: `last_id` resumes where it did, so a
+            // caller whose entries lie further down still reaches them.
+            (true, Some(scanned)) => {
+                page.insert("last_id".into(), signer.sign_cursor(scanned, &auth).into());
+            }
+            _ if page.contains_key("last_id") => {
+                page.insert("last_id".into(), last.unwrap_or(Value::Null));
+            }
+            _ => {}
         }
         page.insert("data".into(), Value::Array(kept));
         page.insert("has_more".into(), Value::Bool(has_more));
@@ -3598,6 +3631,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A list that spends its scan budget on other keys' entries still
+    /// hands the caller a position to resume from, and only the caller.
+    #[tokio::test]
+    async fn a_list_out_of_scan_budget_returns_a_resumable_cursor() {
+        let upstream = MockServer::builder().start().await;
+        let foreign: Vec<Value> = (0..100)
+            .map(|i| serde_json::json!({"id": format!("batch_f{i}"), "object": "batch", "metadata": null}))
+            .collect();
+        Mock::given(wm_method("GET"))
+            .and(path("/v1/batches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list", "data": foreign, "first_id": "batch_f0",
+                "last_id": "batch_f99", "has_more": true
+            })))
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let app = build_app(snap);
+        let get = |uri: String| {
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("authorization", "Bearer sk-caller")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        let resp = app
+            .clone()
+            .oneshot(get("/v1/batches?model=jobs-a".into()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(v["data"], serde_json::json!([]));
+        assert_eq!(v["has_more"], true);
+        let cursor = v["last_id"].as_str().expect("a cursor").to_string();
+        assert!(!cursor.contains("batch_f99"), "the cursor is not a raw id");
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            MAX_LIST_PAGES
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(get(format!("/v1/batches?model=jobs-a&after={cursor}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let received = upstream.received_requests().await.unwrap();
+        assert_eq!(
+            received[MAX_LIST_PAGES].url.query(),
+            Some("limit=100&after=batch_f99"),
+            "the next scan resumes where the last one stopped"
+        );
+
+        // A cursor is no object id.
+        let resp = app
+            .clone()
+            .oneshot(get(format!("/v1/batches/{cursor}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // A malformed limit is refused rather than guessed.
+        let resp = app
+            .oneshot(get("/v1/batches?model=jobs-a&limit=abc".into()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The owner token takes a metadata slot: a create already using every
+    /// slot the provider allows is refused with a reason, not sent to fail.
+    #[tokio::test]
+    async fn a_create_with_full_metadata_is_refused_before_the_upstream() {
+        let upstream = MockServer::builder().start().await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let app = build_app(snap);
+        let metadata: serde_json::Map<String, Value> = (0..16)
+            .map(|i| (format!("k{i}"), Value::from("v")))
+            .collect();
+        let body = serde_json::json!({
+            "input_file_id": signed("file-in", "jobs-a"),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "metadata": metadata,
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/batches")
+                    .header("authorization", "Bearer sk-caller")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
     }
 
     // ---- guards ----
