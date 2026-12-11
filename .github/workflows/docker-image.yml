@@ -597,8 +597,6 @@ jobs:
       contents: read
       packages: write
       id-token: write # keyless cosign signing via GitHub OIDC
-    outputs:
-      latest: ${{ steps.latestrel.outputs.value }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -652,7 +650,7 @@ jobs:
       # Decided here, immediately before tagging, rather than when the build
       # started (a PGO build takes over an hour, and a higher tag can land
       # meanwhile), and recomputed if this job is re-run. The `openapi` job
-      # reuses this output so `:latest` and `openapi-latest.json` agree.
+      # makes the same decision for `openapi-latest.json`.
       - name: Decide whether this tag moves :latest
         id: latestrel
         run: |
@@ -835,9 +833,13 @@ jobs:
         if: steps.openapi-secrets.outputs.enabled == 'true' && startsWith(github.ref, 'refs/tags/v')
         env:
           S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          LATEST: ${{ needs.merge.outputs.latest }}
         run: |
           set -euo pipefail
+          # Decided afresh, not taken from `merge`: re-running this job alone
+          # after a higher release has shipped must not move
+          # `openapi-latest.json` back to this one.
+          LATEST="$(git ls-remote --tags --refs origin 'refs/tags/v*' \
+            | sed 's#.*refs/tags/##' | scripts/is-latest-release.sh "$GITHUB_REF_NAME")"
           VERSION="${GITHUB_REF_NAME#v}"
           jq --arg version "$VERSION" '.info.version = $version' ./openapi.json > "openapi-${VERSION}.json"
           aws s3 cp "./openapi-${VERSION}.json" "s3://${S3_BUCKET}/ai-gateway/openapi-${VERSION}.json"

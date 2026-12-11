@@ -29,22 +29,28 @@ interface Closed {
   closedAfterMs: number | null;
   /** What the server sent before closing. */
   received: string;
+  /** Whether the socket reached its ready event (TCP connect, or a completed TLS handshake). */
+  ready: boolean;
 }
 
 /** Watch `socket` for up to `OBSERVE_MS` after `startedAt`; `onOpen` runs once it is usable. */
 function watch(socket: Socket, startedAt: number, ready: string, onOpen: (s: Socket) => void): Promise<Closed> {
   return new Promise((resolve, reject) => {
     let received = "";
+    let opened = false;
     let settled = false;
     const settle = (closedAfterMs: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve({ closedAfterMs, received });
+      resolve({ closedAfterMs, received, ready: opened });
     };
     const timer = setTimeout(() => settle(null), OBSERVE_MS);
-    socket.once(ready, () => onOpen(socket));
+    socket.once(ready, () => {
+      opened = true;
+      onOpen(socket);
+    });
     socket.on("data", (d: Buffer) => (received += d.toString("latin1")));
     socket.on("close", () => settle(Date.now() - startedAt));
     socket.on("error", (e: NodeJS.ErrnoException) => {
@@ -113,6 +119,9 @@ describe("downstream: a connection that never starts a request is closed", () =>
       ]);
 
       for (const [name, probe] of Object.entries({ silent, stalledHandshake, silentAfterHandshake, silentUnderLongIdle })) {
+        // A probe that never got going (a TLS handshake that never
+        // completed) would be closed for some other reason than its own.
+        expect(probe.ready, `${name} never connected`).toBe(true);
         expect(probe.closedAfterMs, `${name} was never closed`).not.toBeNull();
         expect(probe.closedAfterMs!, name).toBeGreaterThanOrEqual(NEW_CONNECTION_TIMEOUT_MS - 1_000);
         expect(probe.closedAfterMs!, name).toBeLessThan(NEW_CONNECTION_TIMEOUT_MS + 10_000);
