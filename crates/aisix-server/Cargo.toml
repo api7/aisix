@@ -57,12 +57,12 @@ base64.workspace = true
 rcgen.workspace = true
 uuid.workspace = true
 hostname.workspace = true
-x509-parser = "0.16"
+x509-parser = "0.18"
 # `SO_REUSEPORT` for the thread-per-core proxy listeners. `all` is
 # explicit because `set_reuse_port` lives behind it — it resolves
 # without the feature today only because other dependencies happen to
 # enable it on the same socket2, which a version bump would end.
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 # `TokioIo`/`TokioExecutor`/`TokioTimer` and the tower->hyper service
 # bridge the accept loop needs. Version dispatch is the gateway's own
 # (`Downstream`), so `server-auto` is deliberately not enabled.
