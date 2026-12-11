@@ -1071,6 +1071,147 @@ mod tests {
             .all(|p| p["allOf"] == json!([ { "minLength": 1 } ])));
     }
 
+    fn body_spec(version: &str, schemas: Value, body_schema: Value) -> Value {
+        json!({
+            "openapi": version,
+            "components": { "schemas": schemas },
+            "paths": { "/a": { "post": {
+                "operationId": "a",
+                "requestBody": { "content": { "application/json": { "schema": body_schema } } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn unevaluated_ref_siblings_go_on_the_target_copy_and_summary_is_an_annotation() {
+        let schemas = json!({
+            "Item": { "type": "object", "summary": "target",
+                "properties": { "id": { "type": "string" } } },
+            "List": { "type": "array", "prefixItems": [ { "type": "string" } ] }
+        });
+        let body_schema = json!({
+            "type": "object",
+            "properties": {
+                "item": { "$ref": "#/components/schemas/Item",
+                          "unevaluatedProperties": false,
+                          "required": ["label"],
+                          "summary": "nearer" },
+                "list": { "$ref": "#/components/schemas/List",
+                          "unevaluatedItems": false }
+            }
+        });
+        let (body, _) = body_and_query(&body_spec("3.1.0", schemas.clone(), body_schema.clone()));
+        // The top-level keyword still sees `id` from the target and anything
+        // the in-place allOf entry declares.
+        assert_eq!(
+            body["properties"]["item"],
+            json!({
+                "type": "object",
+                "summary": "nearer",
+                "properties": { "id": { "type": "string" } },
+                "unevaluatedProperties": false,
+                "allOf": [ { "required": ["label"] } ]
+            })
+        );
+        assert_eq!(
+            body["properties"]["list"],
+            json!({
+                "type": "array",
+                "prefixItems": [ { "type": "string" } ],
+                "unevaluatedItems": false
+            })
+        );
+
+        let (body, _) = body_and_query(&body_spec("3.0.3", schemas, body_schema));
+        assert_eq!(
+            body["properties"]["item"],
+            json!({
+                "type": "object",
+                "summary": "nearer",
+                "properties": { "id": { "type": "string" } }
+            })
+        );
+        assert_eq!(
+            body["properties"]["list"],
+            json!({ "type": "array", "prefixItems": [ { "type": "string" } ] })
+        );
+    }
+
+    #[test]
+    fn an_unevaluated_sibling_the_target_also_declares_keeps_the_ref_as_allof() {
+        let schemas = json!({
+            "Closed": { "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "unevaluatedProperties": false }
+        });
+        let body_schema = json!({
+            "$ref": "#/components/schemas/Closed",
+            "unevaluatedProperties": { "type": "string" },
+            "minProperties": 1,
+            "description": "nearer",
+            "x-label": "kept"
+        });
+        let (body, _) = body_and_query(&body_spec("3.1.0", schemas, body_schema));
+        assert_eq!(
+            body,
+            json!({
+                "allOf": [ {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "unevaluatedProperties": false
+                } ],
+                "description": "nearer",
+                "minProperties": 1,
+                "unevaluatedProperties": { "type": "string" },
+                "x-label": "kept"
+            })
+        );
+    }
+
+    #[test]
+    fn data_keywords_are_copied_as_written_not_resolved() {
+        let data = json!({ "$ref": "#/components/schemas/S" });
+        let schemas = json!({
+            "S": { "type": "string" },
+            "Item": { "type": "object" }
+        });
+        let body_schema = json!({
+            "type": "object",
+            "default": data,
+            "example": data,
+            "examples": [ data ],
+            "properties": {
+                // A property *named* like a data keyword is still a schema.
+                "default": { "$ref": "#/components/schemas/S" },
+                "choice": { "enum": [ data, "x" ] },
+                "fixed": { "const": data },
+                "item": { "$ref": "#/components/schemas/Item",
+                          "default": data, "example": data,
+                          "enum": [ data ], "const": data }
+            }
+        });
+        for version in ["3.0.3", "3.1.0"] {
+            let (body, _) =
+                body_and_query(&body_spec(version, schemas.clone(), body_schema.clone()));
+            assert_eq!(body["default"], data, "{version}");
+            assert_eq!(body["example"], data, "{version}");
+            assert_eq!(body["examples"], json!([data]), "{version}");
+            let props = &body["properties"];
+            assert_eq!(props["default"], json!({ "type": "string" }), "{version}");
+            assert_eq!(
+                props["choice"],
+                json!({ "enum": [ data, "x" ] }),
+                "{version}"
+            );
+            assert_eq!(props["fixed"], json!({ "const": data }), "{version}");
+            let mut item = json!({ "type": "object", "default": data, "example": data });
+            if version == "3.1.0" {
+                item["allOf"] = json!([ { "enum": [ data ], "const": data } ]);
+            }
+            assert_eq!(props["item"], item, "{version}");
+        }
+    }
+
     #[test]
     fn skips_operations_without_a_json_body_variant() {
         let spec = json!({

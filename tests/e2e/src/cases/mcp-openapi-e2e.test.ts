@@ -436,6 +436,22 @@ describe("mcp openapi e2e: tools/list input schemas follow the document", () => 
           requestBody: { content: { "application/json": { schema: true } } },
         },
       },
+      "/closed": {
+        post: {
+          operationId: "closedItem",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  $ref: "#/components/schemas/Item",
+                  unevaluatedProperties: false,
+                  summary: "Closed item",
+                },
+              },
+            },
+          },
+        },
+      },
     },
   };
 
@@ -543,6 +559,14 @@ describe("mcp openapi e2e: tools/list input schemas follow the document", () => 
     expect(bodyOf("oas30__createitem")).toEqual({
       ...item,
       description: "The item to create",
+    });
+    // `unevaluatedProperties` must see the target's properties, so it sits
+    // on the copy itself rather than in an allOf entry; `summary` is an
+    // annotation and replaces rather than constrains.
+    expect(bodyOf("oas31__closeditem")).toEqual({
+      ...item,
+      summary: "Closed item",
+      unevaluatedProperties: false,
     });
   });
 });
