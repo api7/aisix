@@ -129,7 +129,7 @@ pub enum ConnectError {
     /// gateway. A forgotten token is cured by the one thing the gateway
     /// has not done since it started: authenticate again. See
     /// [`LazyEtcdClient::call`].
-    #[error("etcd rejected the connection's auth token: {0}")]
+    #[error("etcd refused the connection as unauthenticated: {0}")]
     Unauthenticated(String),
 }
 
