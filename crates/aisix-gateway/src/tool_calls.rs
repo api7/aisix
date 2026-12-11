@@ -412,15 +412,21 @@ pub fn split_signed_id(id: &str) -> (&str, Option<&str>, Option<&str>) {
     let Some((head, signature)) = id.split_once(THOUGHT_SIGNATURE_SEPARATOR) else {
         return (id, None, None);
     };
+    let signature = Some(signature);
     let tagged = head
         .len()
         .checked_sub(ORIGIN_MARKER.len() + ORIGIN_LEN)
         .filter(|&at| head.is_char_boundary(at))
         .and_then(|at| head[at..].strip_prefix(ORIGIN_MARKER).map(|tag| (at, tag)));
     match tagged {
-        Some((at, tag)) if at > 0 => (&head[..at], Some(tag), Some(signature)),
-        _ => (head, None, Some(signature)),
+        Some((at, tag)) if at > 0 => (&head[..at], Some(tag), signature),
+        _ => (head, None, signature),
     }
+}
+
+/// Whether `id` carries a signature.
+fn is_signed_id(id: &str) -> bool {
+    id.contains(THOUGHT_SIGNATURE_SEPARATOR)
 }
 
 /// `id` split into its base id and the thought signature appended to it.
@@ -497,28 +503,25 @@ fn google_signature(call: &Value) -> Option<&str> {
 /// reached through `target_provider_key` (its id): one the client sent
 /// in `extra_content.google.thought_signature`, or in a
 /// `provider_specific_fields.thought_signature` on the call or on its
-/// function, else the one embedded in its id — unless the id records that
-/// another provider key issued it. Every Gemini route reads replayed
-/// history through this.
+/// function, else the one embedded in its id — none at all when the id
+/// records that another provider key issued it. Every Gemini route reads
+/// replayed history through this.
 pub fn replayed_thought_signature(call: &Value, target_provider_key: &str) -> Option<String> {
     fn explicit(v: Option<&Value>) -> Option<&str> {
         v.and_then(|v| v.pointer("/provider_specific_fields/thought_signature"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     }
+    let (_, origin, carried) =
+        split_signed_id(call.get("id").and_then(Value::as_str).unwrap_or(""));
+    if origin.is_some_and(|o| thought_signature_origin(target_provider_key).as_deref() != Some(o)) {
+        return None;
+    }
     google_signature(call)
         .or_else(|| explicit(Some(call)))
         .or_else(|| explicit(call.get("function")))
         .map(str::to_string)
-        .or_else(|| {
-            let (_, origin, signature) = split_signed_id(call.get("id")?.as_str()?);
-            if origin.is_some_and(|o| {
-                thought_signature_origin(target_provider_key).as_deref() != Some(o)
-            }) {
-                return None;
-            }
-            signature.filter(|s| !s.is_empty()).map(decode_signature)
-        })
+        .or_else(|| carried.filter(|s| !s.is_empty()).map(decode_signature))
 }
 
 /// Append the `extra_content.google.thought_signature` an OpenAI-shaped
@@ -554,9 +557,7 @@ pub fn chat_with_google_thought_signatures<'a>(
                 && (position == 0 || replayed_thought_signature(call, provider_key).is_some()))
     };
     let rewrite = req.messages.iter().any(|m| {
-        m.tool_call_id
-            .as_deref()
-            .is_some_and(|id| id.contains(THOUGHT_SIGNATURE_SEPARATOR))
+        m.tool_call_id.as_deref().is_some_and(is_signed_id)
             || m.extra
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -583,8 +584,14 @@ pub fn chat_with_google_thought_signatures<'a>(
             let signature = replayed_thought_signature(call, provider_key)
                 .or_else(|| (position == 0).then(|| PLACEHOLDER_THOUGHT_SIGNATURE.to_string()));
             strip_in_place(call.get_mut("id"));
-            if let Some(signature) = signature.filter(|_| google_signature(call).is_none()) {
-                set_google_signature(call, signature);
+            match signature {
+                Some(signature) => set_google_signature(call, signature),
+                // Another key issued the signature the client sent along.
+                None => {
+                    if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
+                        google.remove("thought_signature");
+                    }
+                }
             }
         }
     }
@@ -607,8 +614,7 @@ fn set_google_signature(call: &mut Value, signature: String) {
 }
 
 fn has_signature(v: Option<&Value>) -> bool {
-    v.and_then(Value::as_str)
-        .is_some_and(|id| id.contains(THOUGHT_SIGNATURE_SEPARATOR))
+    v.and_then(Value::as_str).is_some_and(is_signed_id)
 }
 
 fn strip_in_place(v: Option<&mut Value>) {
@@ -624,9 +630,7 @@ fn strip_in_place(v: Option<&mut Value>) {
 /// Gemini model.
 pub fn chat_without_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
     let signed = req.messages.iter().any(|m| {
-        m.tool_call_id
-            .as_deref()
-            .is_some_and(|id| id.contains(THOUGHT_SIGNATURE_SEPARATOR))
+        m.tool_call_id.as_deref().is_some_and(is_signed_id)
             || m.extra
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -1248,6 +1252,24 @@ mod tests {
         assert_eq!(signature(&other, 1), None);
         assert_eq!(other.messages[0].extra["tool_calls"][1]["id"], "call_2");
         assert_eq!(other.messages[1].tool_call_id.as_deref(), Some("call_1"));
+
+        // A signature the client also sent in `extra_content` is judged by
+        // the id's origin all the same.
+        let mut explicit = req.clone();
+        for call in explicit.messages[0].extra["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+        {
+            set_google_signature(call, "Y2xpZW50".into());
+        }
+        let other = chat_with_google_thought_signatures(Cow::Borrowed(&explicit), "another-key");
+        assert_eq!(
+            signature(&other, 0),
+            Some(json!(PLACEHOLDER_THOUGHT_SIGNATURE))
+        );
+        assert_eq!(signature(&other, 1), None);
+        let same = chat_with_google_thought_signatures(Cow::Borrowed(&explicit), "ai-studio");
+        assert_eq!(signature(&same, 0), Some(json!("Y2xpZW50")));
 
         let mut stripped = req.clone();
         stripped = chat_without_thought_signatures(Cow::Owned(stripped)).into_owned();

@@ -367,6 +367,30 @@ describe("Gemini thought signatures through Google's OpenAI-compatible endpoint"
       expectPlaceholder(replayedCalls(), "call_from_another_model");
     });
 
+    test("a message replayed whole goes to another Google key with the placeholder", async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const first = JSON.parse(
+        await post("/v1/chat/completions", { model: GOOGLE, tools, messages: [{ role: "user", content: PROMPT }] }),
+      );
+      const message = first.choices[0].message;
+      expect(message.tool_calls[0].extra_content).toEqual({ google: { thought_signature: SIGNATURE } });
+      // The whole assistant message, `extra_content` included, as Google
+      // tells OpenAI SDK clients to send it back.
+      const replay = (model: string) => ({
+        model,
+        tools,
+        messages: [
+          { role: "user", content: PROMPT },
+          message,
+          { role: "tool", tool_call_id: message.tool_calls[0].id, content: "sunny" },
+        ],
+      });
+      await post("/v1/chat/completions", replay(GOOGLE_OTHER_KEY));
+      expectPlaceholder(replayedCalls(), UPSTREAM_CALL_ID);
+      await post("/v1/chat/completions", replay(GOOGLE));
+      expectSigned(replayedCalls());
+    });
+
     test("another OpenAI-compatible target gets the plain id", async (ctx) => {
       if (!etcdReachable || !app) return ctx.skip();
       const first = JSON.parse(

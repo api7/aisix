@@ -133,8 +133,9 @@ pub fn responses_request_to_chat(
     if let Some(body) = body.as_object() {
         chat.extra.extend(
             body.iter()
-                .filter(|(key, _)| {
-                    !TRANSLATED_FIELDS.contains(&key.as_str())
+                .filter(|(key, value)| {
+                    !value.is_null()
+                        && !TRANSLATED_FIELDS.contains(&key.as_str())
                         && !UNTRANSLATABLE_FIELDS.contains(&key.as_str())
                 })
                 .map(|(key, value)| (key.clone(), value.clone())),
@@ -3769,6 +3770,7 @@ mod tests {
             "prompt_cache_key": "conv-1",
             "safety_identifier": "user-1",
             "service_tier": "flex",
+            "user": null,
             "messages": [{"role": "user", "content": "not the conversation"}],
         });
         let responses_only = [
