@@ -112,7 +112,7 @@ pub struct AisixSnapshot {
     /// — a singleton row the control plane writes only while its switch is
     /// on. Read through [`AisixSnapshot::excludes_estimated_usage`].
     pub usage_accounting: ResourceTable<UsageAccounting>,
-    /// The secret ids on the files, batches and fine-tuning surface are
+    /// The secret ids on the files, batches, fine-tuning and videos surfaces are
     /// signed with: `/aisix/<env>/id_signing_key/<env-id>` — a singleton
     /// row.
     pub id_signing_key: ResourceTable<IdSigningKey>,

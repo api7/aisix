@@ -1727,7 +1727,8 @@ pub(crate) async fn create_ft_job(
                     .is_some_and(|pk| {
                         let (a, b) = (&pk.value, &target.pk_entry.value);
                         pk.id == target.pk_entry.id
-                            || (a.adapter == b.adapter
+                            || (a.provider == b.provider
+                                && a.adapter == b.adapter
                                 && a.api_base == b.api_base
                                 && a.api_key == b.api_key)
                     });

@@ -41,6 +41,18 @@ type IdPayload = (String, String, String, Option<String>, Option<CreatorJwt>);
 /// `[model, key_id, team_id, jwt]`.
 type OwnerPayload = (String, String, Option<String>, Option<CreatorJwt>);
 
+/// The first `n` elements of a payload array as `T`. Elements past them are
+/// ignored, so a later release can append a field without the ids it signs
+/// turning into 404s on a gateway still running this one.
+fn leading<T: serde::de::DeserializeOwned>(payload: &[u8], n: usize) -> Option<T> {
+    let mut fields: Vec<serde_json::Value> = serde_json::from_slice(payload).ok()?;
+    if fields.len() < n {
+        return None;
+    }
+    fields.truncate(n);
+    serde_json::from_value(serde_json::Value::Array(fields)).ok()
+}
+
 /// Bytes of the HMAC-SHA256 output kept as the tag.
 const TAG_LEN: usize = 16;
 
@@ -157,8 +169,8 @@ impl IdSigner {
             _ => {
                 tracing::warn!(
                     rows = rows.len(),
-                    "multiple id_signing_key rows in snapshot; files, batches and fine-tuning \
-                     stay unavailable until exactly one remains",
+                    "multiple id_signing_key rows in snapshot; files, batches, fine-tuning and \
+                     videos stay unavailable until exactly one remains",
                 );
                 Err(ProxyError::IdSigningKeyUnavailable)
             }
@@ -208,8 +220,7 @@ impl IdSigner {
     pub(crate) fn open_id(&self, id: &str) -> Option<OwnedId> {
         let sealed = id.strip_prefix(ID_PREFIX)?;
         let payload = self.verified_payload(ID_DOMAIN, sealed)?;
-        let (raw, model, key_id, team_id, jwt): IdPayload =
-            serde_json::from_slice(&payload).ok()?;
+        let (raw, model, key_id, team_id, jwt): IdPayload = leading(&payload, 5)?;
         (!raw.is_empty() && !model.is_empty() && !key_id.is_empty()).then_some(OwnedId {
             raw,
             model,
@@ -276,7 +287,7 @@ impl IdSigner {
         if let Some(sealed) = after.strip_prefix(CURSOR_PREFIX) {
             let opened = self
                 .verified_payload(CURSOR_DOMAIN, sealed)
-                .and_then(|p| serde_json::from_slice::<(String, String)>(&p).ok());
+                .and_then(|p| leading::<(String, String)>(&p, 2));
             return match opened {
                 Some((raw, key_id)) if key_id == auth.entry.id && !raw.is_empty() => Ok(raw),
                 _ => Err(ProxyError::JobObjectNotFound(after.to_string())),
@@ -321,7 +332,7 @@ impl IdSigner {
             String,
             String,
             Option<String>,
-        ) = serde_json::from_slice(&payload).ok()?;
+        ) = leading(&payload, 5)?;
         let owner = Owner {
             key_id,
             team_id,
@@ -336,7 +347,7 @@ impl IdSigner {
 
     pub(crate) fn open_owner(&self, token: &str) -> Option<(String, Owner)> {
         let payload = self.verified_payload(OWNER_DOMAIN, token)?;
-        let (model, key_id, team_id, jwt): OwnerPayload = serde_json::from_slice(&payload).ok()?;
+        let (model, key_id, team_id, jwt): OwnerPayload = leading(&payload, 4)?;
         (!model.is_empty() && !key_id.is_empty()).then_some((
             model,
             Owner {
@@ -473,6 +484,17 @@ mod tests {
         assert_eq!(
             IdSigner::new(b"another-secret-another-secret-xx").open_video(&id),
             None
+        );
+    }
+
+    #[test]
+    fn a_field_appended_by_a_later_release_is_ignored() {
+        let signer = IdSigner::new(SECRET);
+        let payload = serde_json::json!(["file-1", "m", "k1", null, null, "from-the-future"]);
+        let id = format!("{ID_PREFIX}{}", signer.seal(ID_DOMAIN, &payload));
+        assert_eq!(
+            signer.open_id(&id).map(|o| o.raw),
+            Some("file-1".to_string())
         );
     }
 

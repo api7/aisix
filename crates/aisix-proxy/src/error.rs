@@ -267,10 +267,10 @@ pub enum ProxyError {
     #[error("{0}")]
     JobListForbidden(&'static str),
     /// No `id_signing_key` is configured, so the files / batches /
-    /// fine-tuning surface cannot mint or verify an id.
+    /// fine-tuning / videos surfaces cannot mint or verify an id.
     #[error(
-        "files, batches and fine-tuning are unavailable: no id signing key is configured \
-         for this gateway"
+        "files, batches, fine-tuning and videos are unavailable: no id signing key is \
+         configured for this gateway"
     )]
     IdSigningKeyUnavailable,
     #[error("API key is not allowed to use model {0:?}")]

@@ -1,13 +1,14 @@
 //! `IdSigningKey` — the environment's secret for signing the resource ids
-//! the gateway hands out on the files, batches and fine-tuning surface.
+//! the gateway hands out on the files, batches, fine-tuning and videos
+//! surfaces.
 
 use serde::{Deserialize, Serialize};
 
 use super::oidc_provider::{HmacSecret, HMAC_SECRET_MIN_BYTES};
 use crate::resource::Resource;
 
-/// The secret the gateway signs the ids of files, batches and
-/// fine-tuning jobs with, so that an id names the API key that created
+/// The secret the gateway signs the ids of files, batches, fine-tuning
+/// jobs and videos with, so that an id names the API key that created
 /// the object and only that key, or another key of the same team, can use
 /// it.
 ///
@@ -15,8 +16,8 @@ use crate::resource::Resource;
 /// id, and every gateway of the environment must read the same one: an id
 /// signed by one gateway is verified by whichever gateway serves the next
 /// request. Without it the gateway falls back to its startup
-/// `id_signing_key`, and with neither the files, batches and fine-tuning
-/// endpoints answer 503. Replacing the secret invalidates every id signed
+/// `id_signing_key`, and with neither the files, batches, fine-tuning and
+/// videos endpoints answer 503. Replacing the secret invalidates every id signed
 /// with the old one.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct IdSigningKey {

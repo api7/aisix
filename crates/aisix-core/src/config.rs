@@ -110,13 +110,13 @@ pub struct Config {
     /// config-rs via the `AISIX_` prefix.
     #[serde(default)]
     pub bedrock_endpoint_url: Option<String>,
-    /// Secret the ids of files, batches and fine-tuning jobs are signed
-    /// with, so an id only works for the API key that created the object
+    /// Secret the ids of files, batches, fine-tuning jobs and videos are
+    /// signed with, so an id only works for the API key that created the object
     /// (or a key of the same team). Read when the configuration source
     /// carries no `id_signing_key` resource, which is how a gateway without
     /// a control plane gets one. At least 32 bytes, identical on every
     /// gateway serving the same callers. Unset, and without that resource,
-    /// the files, batches and fine-tuning endpoints answer 503. A secret:
+    /// the files, batches, fine-tuning and videos endpoints answer 503. A secret:
     /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
