@@ -6,6 +6,7 @@ use crate::content_part::{
     display_uri, parse_part, translate_user_parts, ContentPart, Media, MediaKind, MediaSource,
 };
 use crate::media_fetch::FetchedMedia;
+use crate::reasoning_state::{RawWire, ReasoningBlock};
 use crate::structured_output::json_schema_from_response_format;
 use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
@@ -291,6 +292,50 @@ fn gemini_replayed_image_parts(
         .collect()
 }
 
+/// The turn's answer text as one part, signed with `signature` when one
+/// covers it; none for an empty text, unless only a signature remains.
+fn answer_text_part(m: &ChatMessage, signature: Option<&str>) -> Vec<GeminiPart> {
+    let text = m.text().filter(|text| !text.is_empty());
+    match (text, signature) {
+        (None, None) => Vec::new(),
+        (text, None) => vec![GeminiPart::text(text.unwrap_or_default())],
+        (text, Some(signature)) => vec![GeminiPart::Raw(serde_json::json!({
+            "text": text.unwrap_or_default(),
+            "thoughtSignature": signature,
+        }))],
+    }
+}
+
+/// The text parts of an assistant turn whose restored reasoning state holds
+/// native Gemini parts: those parts as the model returned them (thoughts and
+/// kinds the gateway does not model), then the answer text, carrying the
+/// signature an answer part had. `None` when the turn holds no such part.
+/// The parts come back only to the provider key that produced them
+/// ([`crate::reasoning_envelope`]).
+fn replayed_state_parts(m: &ChatMessage) -> Option<Vec<GeminiPart>> {
+    let mut parts = Vec::new();
+    let mut answer_signature: Option<&str> = None;
+    let mut any = false;
+    for item in &m.reasoning_blocks {
+        let ReasoningBlock::Raw {
+            wire: RawWire::Gemini,
+            block,
+        } = &item.block
+        else {
+            continue;
+        };
+        any = true;
+        match crate::gemini::response::answer_signature(block) {
+            Some(signature) => answer_signature = Some(signature),
+            None => parts.push(GeminiPart::Raw(block.clone())),
+        }
+    }
+    any.then(|| {
+        parts.extend(answer_text_part(m, answer_signature));
+        parts
+    })
+}
+
 /// Gemini reads `gs://` and `https://` URLs itself, but only with a media
 /// type; an `http://` URL, or an `https://` one whose type neither the
 /// caller nor the extension gives, is downloaded by the gateway.
@@ -455,14 +500,13 @@ fn build_gemini_request_with(
                     .get("tool_calls")
                     .and_then(serde_json::Value::as_array)
                     .filter(|calls| !calls.is_empty());
+                let state = replayed_state_parts(m);
                 let parts = match tool_calls {
-                    None if replayed_images.is_empty() => {
+                    None if replayed_images.is_empty() && state.is_none() => {
                         vec![GeminiPart::text(m.content_str())]
                     }
-                    None => m
-                        .text()
-                        .filter(|text| !text.is_empty())
-                        .map(GeminiPart::text)
+                    None => state
+                        .unwrap_or_else(|| answer_text_part(m, None))
                         .into_iter()
                         .chain(replayed_images)
                         .collect(),
@@ -470,9 +514,8 @@ fn build_gemini_request_with(
                         prior_tool_calls.extend(calls);
                         // A pure tool-call turn has `content: null` and
                         // no text part.
-                        m.text()
-                            .filter(|text| !text.is_empty())
-                            .map(GeminiPart::text)
+                        state
+                            .unwrap_or_else(|| answer_text_part(m, None))
                             .into_iter()
                             .chain(replayed_images)
                             .chain(function_call_parts(calls)?.into_iter().map(GeminiPart::Raw))

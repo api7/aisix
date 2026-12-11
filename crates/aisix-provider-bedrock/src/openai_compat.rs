@@ -18,7 +18,7 @@ use aisix_gateway::{
     SseEvent,
 };
 use aisix_provider_openai::wire::{
-    build_request, messages_with_system_policy, response_into_chat_response,
+    build_request, messages_with_system_policy, response_into_chat_response_from,
     stream_chunk_into_chat_chunks, translated_chat_has_mid_instruction, with_system_placement_hint,
     DeveloperRoleMode, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
@@ -428,7 +428,7 @@ pub(crate) async fn chat(
         aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
     })
     .await?;
-    let mut chat = response_into_chat_response(parsed);
+    let mut chat = response_into_chat_response_from(parsed, &ctx.provider_key_id);
     if chat.id.is_empty() {
         chat.id = request_id;
     }

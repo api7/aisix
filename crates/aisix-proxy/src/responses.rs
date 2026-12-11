@@ -897,10 +897,12 @@ async fn dispatch(
                     &target.model,
                     declares_additional_tools,
                 ) {
+                    let native_body =
+                        crate::responses_affinity::strip_state_envelopes(attempt_body);
                     responses_to_target(
                         state,
                         snapshot,
-                        attempt_body,
+                        native_body.as_ref().unwrap_or(attempt_body),
                         mark,
                         &target.model,
                         &target.id,
@@ -2477,8 +2479,11 @@ async fn responses_cross_provider_to_target(
     // operator-facing name so the bridge re-resolves the upstream id via
     // `ctx.model.upstream_model()` exactly like chat.rs.
     let outbound_body = crate::effort_mapping::responses_request(body, model);
-    let mut chat =
-        crate::responses_bridge::responses_request_to_chat(requested_model, outbound_body.as_ref());
+    let mut chat = crate::responses_bridge::responses_request_to_chat(
+        requested_model,
+        outbound_body.as_ref(),
+        &provider_key_id,
+    );
     chat.thoughts_requested =
         aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
     // A rewritten body is a whole-request copy; the translation above is
@@ -2539,7 +2544,7 @@ async fn responses_cross_provider_to_target(
             })?;
         // Serialized once the upstream has answered, not before: a copy made
         // up front would be alive for the whole upstream wait.
-        let captured_prompt = content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());
+        let captured_prompt = content_cap.map(|_| captured_request(body));
         // #554: peek the first chunk so a slow/erroring first token fails
         // over before the 200 is committed (when a stream budget is set);
         // the wrapper keeps enforcing the per-chunk read timeout either way.
@@ -2588,7 +2593,8 @@ async fn responses_cross_provider_to_target(
             requested_model,
             created_at,
             reply,
-        );
+        )
+        .with_provider_key(&provider_key_id);
         // Only an output-hook guardrail needs the streamed response text.
         // When attached with a hold-back policy (Window/BufferFull — any
         // block-capable chain), the bridge buffers the SSE and scans before
@@ -2826,7 +2832,7 @@ async fn responses_cross_provider_to_target(
         })?;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());
+    let captured_prompt = content_cap.map(|_| captured_request(body));
     state.health.record_success(&model.display_name);
     state.runtime_status.mark_healthy(model_id);
 
@@ -2991,6 +2997,7 @@ async fn responses_cross_provider_to_target(
         requested_model,
         created_at,
         &reply,
+        &provider_key_id,
     );
     crate::attribution::note_responses_result(&json_body);
     // Content capture (AISIX-Cloud#947): the client-visible Responses JSON
@@ -3029,6 +3036,14 @@ async fn responses_cross_provider_to_target(
         output_monitor_hits,
         captured_content,
     })
+}
+
+/// The request a bridged attempt captures for content export: the client's
+/// body without the carried-state envelopes it replays, which are opaque
+/// state rather than prompt.
+fn captured_request(body: &Value) -> String {
+    let stripped = crate::responses_affinity::strip_state_envelopes(body);
+    serde_json::to_string(stripped.as_ref().unwrap_or(body)).unwrap_or_default()
 }
 
 /// Pull the usage counters out of a Responses-API response object. `None`

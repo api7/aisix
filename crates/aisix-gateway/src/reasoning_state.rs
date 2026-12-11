@@ -131,6 +131,13 @@ impl ReasoningItem {
         if self.origin.publisher != Publisher::Claude {
             return None;
         }
+        self.signed_block()
+    }
+
+    /// A `thinking` with a non-empty signature or a `redacted_thinking` with
+    /// data, whoever produced it. Unsigned thinking is readable text, not
+    /// state: it travels as the turn's reasoning text instead.
+    pub fn signed_block(&self) -> Option<ClaudeBlock<'_>> {
         match &self.block {
             ReasoningBlock::Thinking { text, signature } => {
                 non_empty(signature).map(|signature| ClaudeBlock::Thinking { text, signature })
@@ -161,6 +168,32 @@ impl ClaudeBlock<'_> {
                 serde_json::json!({"type": "redacted_thinking", "data": data})
             }
         }
+    }
+}
+
+/// Fold one streamed fragment into the turn's items: fragments sharing an
+/// index are one item, whose `Thinking` text concatenates and whose last
+/// non-empty signature completes it; any other fragment sets the item.
+pub fn fold_delta(items: &mut Vec<ReasoningItem>, delta: &ReasoningDelta) {
+    let index = delta.index as usize;
+    let Some(existing) = items.get_mut(index) else {
+        items.push(delta.item.clone());
+        return;
+    };
+    match (&mut existing.block, &delta.item.block) {
+        (
+            ReasoningBlock::Thinking { text, signature },
+            ReasoningBlock::Thinking {
+                text: more,
+                signature: sig,
+            },
+        ) => {
+            text.push_str(more);
+            if non_empty(sig).is_some() {
+                signature.clone_from(sig);
+            }
+        }
+        _ => *existing = delta.item.clone(),
     }
 }
 

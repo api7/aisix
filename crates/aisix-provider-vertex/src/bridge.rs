@@ -70,7 +70,7 @@ use aisix_provider_anthropic::wire::{
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
     build_request as build_openai_request, messages_with_system_policy,
-    response_into_chat_response as openai_response_into_chat_response,
+    response_into_chat_response_from as openai_response_into_chat_response_from,
     stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
@@ -1438,7 +1438,10 @@ impl VertexBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
                     .await?;
-            Ok(openai_response_into_chat_response(parsed).with_fallback_service_tier(header_tier))
+            Ok(
+                openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
+                    .with_fallback_service_tier(header_tier),
+            )
         })
         .await
     }
@@ -1664,7 +1667,10 @@ impl VertexBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
                     .await?;
-            Ok(openai_response_into_chat_response(parsed).with_fallback_service_tier(header_tier))
+            Ok(
+                openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
+                    .with_fallback_service_tier(header_tier),
+            )
         })
         .await
     }

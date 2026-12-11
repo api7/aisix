@@ -531,6 +531,36 @@ impl<'de> Deserialize<'de> for GeminiPartWithRaw {
     }
 }
 
+/// The signature of a signed answer part — a non-thought part holding
+/// nothing but (possibly) text and its `thoughtSignature`. Its text is the
+/// turn's answer, which a replayed turn carries itself.
+pub fn answer_signature(part: &serde_json::Value) -> Option<&str> {
+    let fields = part.as_object()?;
+    let signature = fields
+        .get("thoughtSignature")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let only_answer = fields.iter().all(|(key, value)| match key.as_str() {
+        "thoughtSignature" => true,
+        "text" => value.is_string(),
+        "thought" => value == &serde_json::Value::Bool(false),
+        _ => false,
+    });
+    only_answer.then_some(signature)
+}
+
+/// A signed answer part without its text (see [`answer_signature`]); any
+/// other part unchanged.
+pub fn without_answer_text(part: &serde_json::Value) -> serde_json::Value {
+    let mut part = part.clone();
+    if answer_signature(&part).is_some() {
+        if let Some(fields) = part.as_object_mut() {
+            fields.remove("text");
+        }
+    }
+    part
+}
+
 #[derive(Debug, Deserialize)]
 struct GeminiResponsePart {
     #[serde(default)]

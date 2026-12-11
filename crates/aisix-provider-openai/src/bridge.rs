@@ -44,7 +44,7 @@ use crate::overrides::{
 };
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_system_policy, response_into_chat_response, stream_chunk_into_chat_chunks,
+    messages_with_system_policy, response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
@@ -652,7 +652,10 @@ impl Bridge for OpenAiBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
                     .await?;
-            Ok(response_into_chat_response(parsed).with_fallback_service_tier(header_tier))
+            Ok(
+                response_into_chat_response_from(parsed, &ctx.provider_key_id)
+                    .with_fallback_service_tier(header_tier),
+            )
         })
         .await
     }

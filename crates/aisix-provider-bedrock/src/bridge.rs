@@ -2784,17 +2784,17 @@ fn assistant_content_blocks(
         .get("tool_calls")
         .and_then(|v| v.as_array())
         .filter(|calls| !calls.is_empty());
-    // A Claude model takes back the Claude thinking the turn carries,
-    // leading the turn as it produced it.
-    let mut blocks: Vec<ContentBlock> = if claude {
-        msg.reasoning_blocks
-            .iter()
-            .filter_map(ReasoningItem::claude_block)
-            .map(converse_reasoning_block)
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
+    // A Claude model takes back the Claude thinking the turn carries, any
+    // other model the signed reasoning its own provider key returned (the
+    // restore already dropped another key's), leading the turn as it was
+    // produced.
+    let mut blocks: Vec<ContentBlock> = msg
+        .reasoning_blocks
+        .iter()
+        .filter(|item| (item.origin.publisher == Publisher::Claude) == claude)
+        .filter_map(ReasoningItem::signed_block)
+        .map(converse_reasoning_block)
+        .collect::<Result<_, _>>()?;
     match marked_text_parts(msg, cache) {
         Some(parts) => {
             for part in parts {

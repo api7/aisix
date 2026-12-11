@@ -352,10 +352,53 @@ fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
     parts.iter().any(|part| part["type"] != "text")
 }
 
+/// The signed reasoning parts a restored turn holds, ahead of its own
+/// content: the order the upstream returned them in. Parts the content
+/// already carries are not repeated. `None` when the turn holds none; the
+/// restore already dropped parts another provider key returned
+/// ([`aisix_gateway::reasoning_envelope`]).
+fn restored_reasoning_content(message: &ChatMessage) -> Option<OpenAiContent<'static>> {
+    let own = message.content_blocks.as_deref().unwrap_or_default();
+    let mut parts: Vec<serde_json::Value> = message
+        .reasoning_blocks
+        .iter()
+        .filter_map(|item| match &item.block {
+            aisix_gateway::reasoning_state::ReasoningBlock::Raw {
+                wire: aisix_gateway::reasoning_state::RawWire::OpenAi,
+                block,
+            } if !own.contains(block) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    match (
+        message.content_blocks.as_deref(),
+        message.content.as_deref(),
+    ) {
+        (Some(blocks), _) => parts.extend(blocks.iter().cloned()),
+        (None, Some(text)) if !text.is_empty() => {
+            parts.push(serde_json::json!({"type": "text", "text": text}))
+        }
+        _ => {}
+    }
+    Some(OpenAiContent::OwnedBlocks(parts))
+}
+
 fn message_from(
     message: &ChatMessage,
     developer_role_mode: DeveloperRoleMode,
 ) -> OpenAiMessage<'_> {
+    if let Some(content) = restored_reasoning_content(message) {
+        return OpenAiMessage {
+            role: role_str(message.role, developer_role_mode),
+            content: Some(content),
+            name: message.name.as_deref(),
+            tool_call_id: message.tool_call_id.as_deref(),
+            extra: &message.extra,
+        };
+    }
     OpenAiMessage {
         role: role_str(message.role, developer_role_mode),
         content: match (
@@ -560,11 +603,38 @@ pub struct OpenAiCompletionDetails {
 }
 
 pub fn response_into_chat_response(raw: OpenAiResponse) -> ChatResponse {
-    let mut choices = raw
-        .choices
-        .into_iter()
-        .enumerate()
-        .map(|(position, c)| choice_into_parts(position, c));
+    response_into_chat_response_from(raw, "")
+}
+
+/// [`response_into_chat_response`] for an answer from `provider_key`: the
+/// reasoning parts a signature covers are also kept, as sent, as each
+/// message's reasoning state from that key. The parts stay in the content.
+pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str) -> ChatResponse {
+    let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+        aisix_gateway::reasoning_state::Publisher::Other,
+        provider_key,
+    );
+    let mut choices = raw.choices.into_iter().enumerate().map(|(position, c)| {
+        let (index, mut message, finish, logprobs) = choice_into_parts(position, c);
+        message.reasoning_blocks = message
+            .content_blocks
+            .iter()
+            .flatten()
+            .filter(|part| {
+                aisix_gateway::chat::reasoning_part_slots(part)
+                    .iter()
+                    .any(|slot| slot.signed)
+            })
+            .map(|part| {
+                aisix_gateway::reasoning_state::ReasoningItem::raw(
+                    origin.clone(),
+                    aisix_gateway::reasoning_state::RawWire::OpenAi,
+                    part.clone(),
+                )
+            })
+            .collect();
+        (index, message, finish, logprobs)
+    });
     let (message, finish, logprobs) = match choices.next() {
         Some((_, message, finish, logprobs)) => (message, finish, logprobs),
         None => (ChatMessage::assistant(""), FinishReason::Stop, None),

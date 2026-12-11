@@ -237,17 +237,25 @@ fn is_thinking_block(block: &serde_json::Value) -> bool {
     )
 }
 
-/// The replayable Claude thinking of an assistant turn, as Anthropic
-/// content blocks; empty unless `claude` (the target is an official Claude
-/// publisher).
+/// The replayable reasoning state of an assistant turn, as Anthropic
+/// content blocks. `claude`: the target is an official Claude publisher,
+/// which takes back signed Claude thinking and nothing another publisher
+/// produced. Any other target takes back signed thinking and redacted
+/// thinking from the upstream that produced them. A raw Anthropic block
+/// goes back to its own kind of target. Items another provider key
+/// produced were already removed when the state was restored
+/// ([`aisix_gateway::reasoning_envelope`]).
 pub fn claude_reasoning_blocks(m: &ChatMessage, claude: bool) -> Vec<serde_json::Value> {
-    if !claude {
-        return Vec::new();
-    }
     m.reasoning_blocks
         .iter()
-        .filter_map(ReasoningItem::claude_block)
-        .map(|b| b.anthropic_json())
+        .filter(|item| (item.origin.publisher == Publisher::Claude) == claude)
+        .filter_map(|item| match &item.block {
+            ReasoningBlock::Raw {
+                wire: RawWire::Anthropic,
+                block,
+            } => Some(block.clone()),
+            _ => item.signed_block().map(|b| b.anthropic_json()),
+        })
         .collect()
 }
 
