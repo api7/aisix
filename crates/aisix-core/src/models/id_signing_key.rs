@@ -14,8 +14,10 @@ use crate::resource::Resource;
 /// At most one document exists per environment, keyed by the environment
 /// id, and every gateway of the environment must read the same one: an id
 /// signed by one gateway is verified by whichever gateway serves the next
-/// request. Without it the files, batches and fine-tuning endpoints answer
-/// 503. Replacing the secret invalidates every id signed with the old one.
+/// request. Without it the gateway falls back to its startup
+/// `id_signing_key`, and with neither the files, batches and fine-tuning
+/// endpoints answer 503. Replacing the secret invalidates every id signed
+/// with the old one.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct IdSigningKey {
     /// The signing secret, used as raw bytes (no base64 decoding). At

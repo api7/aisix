@@ -1712,11 +1712,29 @@ pub(crate) async fn create_ft_job(
             Some(vf) => {
                 let validation = signer.open_for(vf, &auth)?;
                 require_safe_upstream_id(&validation.raw)?;
-                Some(validation.raw)
+                Some(validation)
             }
             None => None,
         };
         let target = resolve_target(&snapshot, &auth, Some(&training.model), &client)?;
+        // Both files go to the training file's upstream account, which only
+        // knows the validation file if it was uploaded there too.
+        let validation = match validation {
+            Some(v) => {
+                let same_account = crate::model_resolve::resolve_model(&snapshot, &v.model)
+                    .and_then(|m| m.value.provider_key_id.clone())
+                    .is_some_and(|pk| pk == target.pk_entry.id);
+                if !same_account {
+                    return Err(ProxyError::InvalidRequest(format!(
+                        "`validation_file` was uploaded through model {:?}, whose provider \
+                         account differs from that of `training_file` (model {:?})",
+                        v.model, training.model
+                    )));
+                }
+                Some(v.raw)
+            }
+            None => None,
+        };
         let owner = Owner::of(&auth);
 
         if let Some(obj) = req_json.as_object_mut() {
@@ -2056,18 +2074,19 @@ async fn list_owned(
                 if !owner.admits(&auth) {
                     continue;
                 }
+                if kept.len() == limit {
+                    has_more = true;
+                    continue;
+                }
                 // Settled for the entries the caller is shown — the ones it
-                // can go on to download — never for the rest of the account.
+                // can go on to download — so one request starts at most
+                // `limit` settlements, never one per batch in the account.
                 if surface == crate::operation::BATCHES {
                     if let Some(billing) = BillingTarget::resolve(&snapshot, &model) {
                         maybe_attribute_batch(
                             &state, &snapshot, &owner, &client, billing, &raw, &entry,
                         );
                     }
-                }
-                if kept.len() == limit {
-                    has_more = true;
-                    continue;
                 }
                 rewrite_response_ids(
                     &mut entry,
@@ -2358,7 +2377,11 @@ impl BillingTarget {
         if m.is_routing() || m.is_ensemble() || m.is_semantic() {
             return None;
         }
-        let pk_entry = crate::dispatch::resolve_provider_key(snapshot, m).ok()?;
+        // Read straight from the snapshot: `dispatch::resolve_provider_key`
+        // records the request's target, and this batch is not it.
+        let pk_entry = snapshot
+            .provider_keys
+            .get_by_id(m.provider_key_id.as_deref()?)?;
         let adapter = supported_adapter(&pk_entry.value)?;
         let secret = crate::dispatch::require_api_key(&pk_entry.value, m)
             .ok()?
@@ -3538,6 +3561,13 @@ mod tests {
                 )
                 .mount(&upstream)
                 .await;
+            Mock::given(wm_method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"object": "list", "data": [], "has_more": false}),
+                ))
+                .mount(&upstream)
+                .await;
         }
         let snap = AisixSnapshot::new();
         snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
@@ -3619,8 +3649,17 @@ mod tests {
                     .await
                     .unwrap();
                 if carried {
-                    // Listing reaches the upstream (unmocked here, so 404).
-                    assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{model_name} {list}");
+                    assert_eq!(resp.status(), StatusCode::OK, "{model_name} {list}");
+                    let received = upstream.received_requests().await.unwrap();
+                    assert_eq!(received.len(), before + 2, "{model_name} {list}");
+                    assert!(
+                        received[before + 1]
+                            .url
+                            .path()
+                            .ends_with(list.trim_start_matches("/v1")),
+                        "{model_name} {list}: {}",
+                        received[before + 1].url
+                    );
                 } else {
                     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{model_name} {list}");
                     assert_eq!(
@@ -3706,6 +3745,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A fine-tuning job's files must live on one provider account.
+    #[tokio::test]
+    async fn a_validation_file_from_another_account_is_refused() {
+        let upstream = MockServer::builder().start().await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
+        snap.provider_keys.insert(openai_pk(PK_B, &upstream.uri()));
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.models.insert(model("m-b", "jobs-b", PK_B));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let app = build_app(snap);
+        let body = serde_json::json!({
+            "model": "gpt-4o-mini-2024-07-18",
+            "training_file": signed("file-train", "jobs-a"),
+            "validation_file": signed("file-val", "jobs-b"),
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/fine_tuning/jobs")
+                    .header("authorization", "Bearer sk-caller")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
     }
 
     /// The owner token takes a metadata slot: a create already using every

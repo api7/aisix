@@ -257,17 +257,13 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       keyIds[who] = key.id;
     }
 
-    // Ready once the last key authenticates AND the signing key is loaded:
-    // an upload answers 503 until then.
+    // Key `e` is seeded last: once it authenticates, every row above
+    // (the signing key included) is in the snapshot.
     await waitConfigPropagation(async () => {
-      const form = new FormData();
-      form.set("model", "owner-m");
-      form.set("file", new Blob(["{}\n"]), "probe.jsonl");
-      const res = await fetch(`${app!.proxyUrl}/v1/files`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${CALLERS.d.plaintext}` },
-        body: form,
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
+        headers: { authorization: `Bearer ${CALLERS.e.plaintext}` },
       });
+      await res.arrayBuffer();
       return res.status === 200;
     });
   });
