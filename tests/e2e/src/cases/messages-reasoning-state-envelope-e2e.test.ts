@@ -54,7 +54,6 @@ const GEMINI_B = "msg-envelope-gemini-b";
 const THIRD_A = "msg-envelope-third-a";
 const THIRD_B = "msg-envelope-third-b";
 const CLAUDE = "msg-envelope-claude";
-const SIGNED_PARTS = "msg-envelope-signed-parts";
 
 const PROMPT = "What's the weather in Paris?";
 const TOOL_ID = "call_msg_envelope_1";
@@ -128,16 +127,6 @@ const OPENAI_STREAM = sseOf([
   }),
   // Message-level state the upstream sends only with its last frame.
   chunk({ encrypted_content: QWEN_CIPHERTEXT, x_future_field: FUTURE_FIELD }, "tool_calls"),
-  usageFrame,
-]);
-
-// A streamed signed reasoning part that carries no readable text: state
-// only, which a Chat Completions caller is never shown.
-const SIGNED_PART_STREAM = sseOf([
-  chunk({ role: "assistant", content: "" }),
-  chunk({ content: [{ type: "thinking", thinking: "", signature: "MISTRAL_PART_SIG" }] }),
-  chunk({ content: "Sunny." }),
-  chunk({}, "stop"),
   usageFrame,
 ]);
 
@@ -267,9 +256,7 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.end(body);
         };
-        if (path.startsWith(`/${SIGNED_PARTS}/`)) {
-          events(SIGNED_PART_STREAM);
-        } else if (path.endsWith("/chat/completions")) {
+        if (path.endsWith("/chat/completions")) {
           if (streamed) events(OPENAI_STREAM);
           else json(OPENAI_REPLY);
         } else if (path.includes(":streamGenerateContent")) {
@@ -296,7 +283,7 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
     keyless = await spawnApp({ idSigningKey: null });
     for (const gateway of [app, keyless]) {
       const seed = new SeedClient(etcd, gateway.etcdPrefix);
-      for (const alias of [OR_A, OR_B, SIGNED_PARTS]) {
+      for (const alias of [OR_A, OR_B]) {
         const pk = await seed.createProviderKey({
           display_name: `${alias}-pk`,
           provider: "openrouter",
@@ -584,10 +571,12 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
     }
   });
 
+  // A third-party endpoint's signature and redacted thinking stream in
+  // events of their own, which a Chat Completions caller is never shown.
   test("a chat stream has no frame for reasoning state alone", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const text = await post("/v1/chat/completions", {
-      model: SIGNED_PARTS,
+      model: THIRD_A,
       stream: true,
       messages: [{ role: "user", content: PROMPT }],
     });
@@ -595,7 +584,8 @@ describe("reasoning state rides a /v1/messages turn sealed", () => {
       .split("\n")
       .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
       .map((l) => JSON.parse(l.slice("data: ".length)));
-    expect(frames.map((f) => f.choices?.[0]?.delta?.content).join("")).toBe("Sunny.");
+    expect(frames.map((f) => f.choices?.[0]?.delta?.reasoning_content ?? "").join("")).toBe(THIRD_THINKING);
+    expect(frames.some((f) => f.choices?.[0]?.delta?.tool_calls)).toBe(true);
     for (const f of frames) {
       for (const choice of f.choices ?? []) {
         const empty = Object.keys(choice.delta ?? {}).length === 0 && choice.finish_reason == null;
