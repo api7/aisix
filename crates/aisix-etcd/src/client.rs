@@ -116,13 +116,20 @@ pub enum ConnectError {
     /// regenerated at startup, a member brought up on an empty data
     /// directory.
     ///
+    /// A connection with no username carries no token, and there this is
+    /// a refusal of the client certificate instead: the control plane
+    /// answers a managed gateway's revoked certificate with
+    /// `Unauthenticated`. Reconnecting cannot cure that one; it is
+    /// reported as [`crate::ProviderError::Unauthenticated`] after the
+    /// one retry, like a token that stays refused.
+    ///
     /// Kept apart from [`Self::Rejected`] because the two need opposite
     /// handling. A refused credential never becomes a good one, so
     /// waiting on it is what turns a typo into a permanently empty
     /// gateway. A forgotten token is cured by the one thing the gateway
     /// has not done since it started: authenticate again. See
     /// [`LazyEtcdClient::call`].
-    #[error("etcd rejected the connection's auth token: {0}")]
+    #[error("etcd refused the connection as unauthenticated: {0}")]
     Unauthenticated(String),
 }
 
@@ -260,7 +267,10 @@ pub(crate) fn classify(err: &EtcdError) -> ConnectError {
             // etcd knows the call arrived with a token it no longer
             // holds — the TTL elapsed, or its token store was cleared.
             // The configured credentials are not what it is complaining
-            // about, so this one heals by authenticating again.
+            // about, so this one heals by authenticating again. On a
+            // connection with no username there is no token, and the
+            // refusal is of the client certificate, which does not heal;
+            // it gets the same one retry and is then reported.
             GRPC_UNAUTHENTICATED => ConnectError::Unauthenticated(detail),
             // The two `InvalidArgument` answers that mean the same
             // thing. See [`STALE_TOKEN_MESSAGES`] for why they are
@@ -534,8 +544,9 @@ impl LazyEtcdClient {
     }
 
     /// Run one etcd call on the shared connection, authenticating again
-    /// and retrying it **once** if etcd rejects the connection's auth
-    /// token.
+    /// and retrying it **once** if etcd answers `Unauthenticated` — a
+    /// rejected auth token, or, on a connection with no username, a
+    /// refused client certificate, which the retry cannot cure.
     ///
     /// This is how a gateway survives an elapsed `--auth-token-ttl`, or
     /// an etcd that has stopped holding its token at all:
@@ -606,8 +617,8 @@ impl LazyEtcdClient {
                 ConnectError::Unauthenticated(detail) if !reauthenticated => {
                     tracing::info!(
                         error = %detail,
-                        "etcd no longer accepts this connection's auth token — \
-                         authenticating again and retrying",
+                        "etcd refused this connection as unauthenticated — reconnecting \
+                         (authenticating again if a username is configured) and retrying once",
                     );
                     self.invalidate(generation);
                     reauthenticated = true;
