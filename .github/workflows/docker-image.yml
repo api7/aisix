@@ -34,9 +34,10 @@ name: docker-image
 # under emulation. Each leg compiles `aisix` on the runner itself
 # (scripts/build-image-binary.sh, with a persistent cargo cache) and the
 # Dockerfile only packages that binary. Each leg pushes an untagged,
-# arch-specific image addressed by digest, once it has passed a vulnerability
-# scan; the `merge` job assembles the tag set from those digests, one manifest
-# list per registry, and signs it. Nothing is tagged until both legs succeed.
+# arch-specific image addressed by digest, which the `scan` job checks for
+# vulnerabilities; the `merge` job assembles the tag set from those digests,
+# one manifest list per registry, and signs it. Nothing is tagged until both
+# legs build and pass the scan.
 # The Admin API OpenAPI document is published by its own `openapi` job, which
 # never logs in to a registry: it compiles the workspace, and so runs every
 # dependency's build script, with no registry credential on the runner.
@@ -322,21 +323,6 @@ jobs:
           test -n "$SHORT_SHA"
           grep -qxF "aisix dev+sha-${SHORT_SHA}" /tmp/aisix-version
 
-      # Nothing is tagged from a leg that fails here. Gates on CRITICAL and
-      # HIGH findings that have a fixed package version; one with no fix yet
-      # (typically in the base image) is not actionable here and would
-      # otherwise block every build until upstream ships one.
-      - name: Scan the image for fixable vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-          scanners: vuln
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
-          format: table
-
       # Fail-closed release gate (#967): every image built with PGO=on must
       # carry the proof marker the build script stages only after the
       # profile-optimized build succeeds. An absent marker, a short shape
@@ -542,13 +528,58 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Each leg's image, scanned before anything is tagged. A job of its own
+  # that never logs in to a registry (the package is public), so the
+  # scanner and the vulnerability database it downloads run with no
+  # registry credential on the runner. Gates on CRITICAL and HIGH findings
+  # that have a fixed package version; one with no fix yet (typically in the
+  # base image) is not actionable here and would otherwise block every build
+  # until upstream ships one.
+  scan:
+    name: scan (${{ matrix.arch }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    permissions:
+      contents: read
+    steps:
+      - name: Download digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+
+      - name: Resolve the image reference
+        id: image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -eu
+          set -- *
+          test "$#" -eq 1
+          echo "ref=${REGISTRY}/${IMAGE_NAME}@sha256:$1" >> "$GITHUB_OUTPUT"
+
+      - name: Scan the image for fixable vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.ref }}
+          scanners: vuln
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
   # Tagging happens here and nowhere else: one manifest list per registry,
   # carrying the full tag set, assembled from the per-architecture digests
   # both legs pushed. Signing moved here with it — it is per-image, not
   # per-architecture, and must sign the manifest list customers actually pull.
   merge:
     name: merge manifests
-    needs: build
+    needs: [build, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
