@@ -1,0 +1,13 @@
+# Reviewed exceptions to the image vulnerability scan in
+# .github/workflows/docker-image.yml (`scan` job), which fails on a CRITICAL
+# or HIGH finding that has a fixed version.
+#
+# Add an entry only after checking that the finding does not affect the
+# gateway or cannot be fixed by rebuilding the image, in a pull request
+# reviewed like any other change. Each entry is the vulnerability id with
+# a comment line above it saying why it is accepted, and an `exp:` date
+# (YYYY-MM-DD) after which the scan fails on it again, e.g.
+#
+#   # Only reachable through <path the gateway never takes>; remove once
+#   # the base image carries <fixed version>.
+#   CVE-2026-00000 exp:2027-01-31

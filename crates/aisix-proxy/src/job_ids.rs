@@ -1,26 +1,34 @@
 //! Owner-bound ids of the files / batches / fine-tuning surface.
 //!
-//! Every id the gateway hands out there is `aisix-<payload>.<tag>`. The
+//! Every id the gateway hands out there is `aisix-<sealed>`. The sealed
 //! payload names the provider's own id, the Model the object routes
-//! through, and the API key that created the object with that key's team;
-//! the tag is an HMAC-SHA256 over it under the environment's signing secret
-//! (`id_signing_key`). Nothing is stored: the id itself proves who may use
-//! it, so every gateway of the environment verifies what any other minted.
+//! through, and the API key that created the object with that key's team
+//! (and, for a JWT caller, the token identity), encrypted and authenticated
+//! with ChaCha20-Poly1305 under a key derived from the environment's secret
+//! (`id_signing_key`). The holder of an id learns nothing from it, and
+//! nobody without the secret can mint or alter one. Nothing is stored: the
+//! id itself proves who may use it, so every gateway of the environment
+//! opens what any other minted.
+//!
+//! Sealing is deterministic — the nonce is a keyed hash of the payload — so
+//! the same object always gets the same id, as callers that compare ids
+//! across responses expect. Two ids are equal exactly when their payloads
+//! are, and that is all a sealed id reveals.
 //!
 //! A caller may use an id when it is the creating key, or when both keys
 //! belong to the same team. Anything else — another key's id, a tampered
-//! one, a provider's raw id, an id minted before ids were signed — is
-//! answered as an object that does not exist.
+//! one, a provider's raw id, an id of an earlier format — is answered as an
+//! object that does not exist.
 //!
 //! Lists cannot carry the proof in an id the caller already holds, so a
 //! batch or fine-tuning job is created with an owner token in its
-//! `metadata` ([`OWNER_METADATA_KEY`]), signed the same way under a
+//! `metadata` ([`OWNER_METADATA_KEY`]), sealed the same way under a
 //! separate domain so a token can never pass as an id or the reverse.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+use ring::{hkdf, hmac};
 
 use crate::auth::AuthenticatedKey;
 use crate::error::ProxyError;
@@ -53,8 +61,10 @@ fn leading<T: serde::de::DeserializeOwned>(payload: &[u8], n: usize) -> Option<T
     serde_json::from_value(serde_json::Value::Array(fields)).ok()
 }
 
-/// Bytes of the HMAC-SHA256 output kept as the tag.
-const TAG_LEN: usize = 16;
+/// HKDF salt and per-purpose labels of the keys derived from the secret.
+const KDF_SALT: &[u8] = b"aisix/id-signing-key";
+const AEAD_KEY_LABEL: &[u8] = b"aisix/ids/aead-key/v1";
+const NONCE_KEY_LABEL: &[u8] = b"aisix/ids/nonce-key/v1";
 
 const ID_DOMAIN: &[u8] = b"aisix/jobs/id\0";
 const OWNER_DOMAIN: &[u8] = b"aisix/jobs/owner\0";
@@ -143,10 +153,11 @@ pub(crate) struct OwnedId {
     pub owner: Owner,
 }
 
-/// Mints and verifies ids under one environment's secret.
+/// Mints and opens ids under one environment's secret.
 #[derive(Clone)]
 pub(crate) struct IdSigner {
-    mac: Hmac<Sha256>,
+    aead: LessSafeKey,
+    nonce_key: hmac::Key,
 }
 
 impl IdSigner {
@@ -178,36 +189,57 @@ impl IdSigner {
     }
 
     pub(crate) fn new(secret: &[u8]) -> Self {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, KDF_SALT).extract(secret);
+        let aead: UnboundKey = prk
+            .expand(&[AEAD_KEY_LABEL], &CHACHA20_POLY1305)
+            .expect("one AEAD key is within HKDF's output bound")
+            .into();
+        let nonce_key: hmac::Key = prk
+            .expand(&[NONCE_KEY_LABEL], hmac::HMAC_SHA256)
+            .expect("one HMAC key is within HKDF's output bound")
+            .into();
         Self {
-            mac: Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length"),
+            aead: LessSafeKey::new(aead),
+            nonce_key,
         }
     }
 
-    fn tag(&self, domain: &[u8], payload: &str) -> String {
-        let mut mac = self.mac.clone();
-        mac.update(domain);
-        mac.update(payload.as_bytes());
-        URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..TAG_LEN])
+    /// `base64url(nonce || ciphertext || tag)` of `payload`, with `domain`
+    /// as the associated data. The nonce is the payload's keyed hash, so
+    /// equal payloads seal alike and distinct ones never share a nonce.
+    fn seal(&self, domain: &[u8], payload: &serde_json::Value) -> String {
+        let mut sealed = payload.to_string().into_bytes();
+        let mut ctx = hmac::Context::with_key(&self.nonce_key);
+        ctx.update(domain);
+        ctx.update(&sealed);
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&ctx.sign().as_ref()[..NONCE_LEN]);
+        self.aead
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(domain),
+                &mut sealed,
+            )
+            .expect("an id payload is far below the AEAD's length limit");
+        let mut out = nonce.to_vec();
+        out.append(&mut sealed);
+        URL_SAFE_NO_PAD.encode(out)
     }
 
-    /// The payload of `signed` (`<payload>.<tag>`) when its tag verifies.
-    fn verified_payload(&self, domain: &[u8], signed: &str) -> Option<Vec<u8>> {
-        let (payload, tag) = signed.rsplit_once('.')?;
-        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-        if tag.len() != TAG_LEN {
+    /// The payload of `sealed` when it opens under `domain`.
+    fn opened_payload(&self, domain: &[u8], sealed: &str) -> Option<Vec<u8>> {
+        let bytes = URL_SAFE_NO_PAD.decode(sealed).ok()?;
+        if bytes.len() < NONCE_LEN {
             return None;
         }
-        let mut mac = self.mac.clone();
-        mac.update(domain);
-        mac.update(payload.as_bytes());
-        mac.verify_truncated_left(&tag).ok()?;
-        URL_SAFE_NO_PAD.decode(payload).ok()
-    }
-
-    fn seal(&self, domain: &[u8], payload: &serde_json::Value) -> String {
-        let payload = URL_SAFE_NO_PAD.encode(payload.to_string());
-        let tag = self.tag(domain, &payload);
-        format!("{payload}.{tag}")
+        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let mut buf = ciphertext.to_vec();
+        let plaintext = self
+            .aead
+            .open_in_place(nonce, Aad::from(domain), &mut buf)
+            .ok()?;
+        Some(plaintext.to_vec())
     }
 
     /// The id handed to the caller for provider id `raw`.
@@ -216,10 +248,10 @@ impl IdSigner {
         format!("{ID_PREFIX}{}", self.seal(ID_DOMAIN, &payload))
     }
 
-    /// Verify an id's signature, whoever asks.
+    /// Open an id, whoever asks.
     pub(crate) fn open_id(&self, id: &str) -> Option<OwnedId> {
         let sealed = id.strip_prefix(ID_PREFIX)?;
-        let payload = self.verified_payload(ID_DOMAIN, sealed)?;
+        let payload = self.opened_payload(ID_DOMAIN, sealed)?;
         let (raw, model, key_id, team_id, jwt): IdPayload = leading(&payload, 5)?;
         (!raw.is_empty() && !model.is_empty() && !key_id.is_empty()).then_some(OwnedId {
             raw,
@@ -248,24 +280,36 @@ impl IdSigner {
     /// The owner token a batch or fine-tuning job carries in its metadata:
     /// the Model it routes through and its owner.
     ///
-    /// Providers cap a metadata value at 512 characters. A JWT identity too
-    /// long to fit is left out of the token (the object's id still carries
-    /// it), so the create is never refused for it.
+    /// Providers cap a metadata value at 512 characters, so the create is
+    /// never refused for the token: what does not fit is left out, the JWT
+    /// identity first and then the Model name (both stay in the object's
+    /// id). Without the Model a list still shows the object to its owner
+    /// and team, but leaves billing a completed batch to a retrieve by id.
     pub(crate) fn sign_owner(&self, model: &str, owner: &Owner) -> String {
-        let seal = |owner: &Owner| {
+        let seal = |model: &str, owner: &Owner| {
             let payload = serde_json::json!([model, owner.key_id, owner.team_id, owner.jwt]);
             self.seal(OWNER_DOMAIN, &payload)
         };
-        let token = seal(owner);
-        if token.len() <= MAX_METADATA_VALUE_CHARS || owner.jwt.is_none() {
+        let token = seal(model, owner);
+        if token.len() <= MAX_METADATA_VALUE_CHARS {
+            return token;
+        }
+        let owner = owner.without_jwt();
+        let token = seal(model, &owner);
+        if token.len() <= MAX_METADATA_VALUE_CHARS {
+            tracing::warn!(
+                api_key_id = %owner.key_id,
+                "JWT identity too long for the owner token; a list-settled batch is attributed \
+                 to the key alone",
+            );
             return token;
         }
         tracing::warn!(
             api_key_id = %owner.key_id,
-            "JWT identity too long for the owner token; a list-settled batch is attributed \
-             to the key alone",
+            "Model name too long for the owner token; a completed batch is billed when it is \
+             retrieved by id rather than when it is listed",
         );
-        seal(&owner.without_jwt())
+        seal("", &owner)
     }
 
     /// A list position the caller can resume from when a page ran out of
@@ -286,7 +330,7 @@ impl IdSigner {
     ) -> Result<String, ProxyError> {
         if let Some(sealed) = after.strip_prefix(CURSOR_PREFIX) {
             let opened = self
-                .verified_payload(CURSOR_DOMAIN, sealed)
+                .opened_payload(CURSOR_DOMAIN, sealed)
                 .and_then(|p| leading::<(String, String)>(&p, 2));
             return match opened {
                 Some((raw, key_id)) if key_id == auth.entry.id && !raw.is_empty() => Ok(raw),
@@ -298,7 +342,7 @@ impl IdSigner {
 
     /// A `/v1/videos` id: the Model entry that accepted the task, the model
     /// name the caller addressed, the provider's task id, and the owner.
-    /// Signed under its own domain, so it never passes as a jobs id or the
+    /// Sealed under its own domain, so it never passes as a jobs id or the
     /// reverse. Videos are billed at submit, so no token identity rides in
     /// it.
     pub(crate) fn sign_video_id(
@@ -323,9 +367,9 @@ impl IdSigner {
         owner.admits(auth).then_some((entry_id, alias, task_id))
     }
 
-    /// Verify a video id's signature, whoever asks.
+    /// Open a video id, whoever asks.
     pub(crate) fn open_video(&self, id: &str) -> Option<(String, String, String, Owner)> {
-        let payload = self.verified_payload(VIDEO_DOMAIN, id)?;
+        let payload = self.opened_payload(VIDEO_DOMAIN, id)?;
         let (entry_id, alias, task_id, key_id, team_id): (
             String,
             String,
@@ -345,11 +389,12 @@ impl IdSigner {
         .then_some((entry_id, alias, task_id, owner))
     }
 
-    pub(crate) fn open_owner(&self, token: &str) -> Option<(String, Owner)> {
-        let payload = self.verified_payload(OWNER_DOMAIN, token)?;
+    /// The Model (when the token had room for it) and the owner.
+    pub(crate) fn open_owner(&self, token: &str) -> Option<(Option<String>, Owner)> {
+        let payload = self.opened_payload(OWNER_DOMAIN, token)?;
         let (model, key_id, team_id, jwt): OwnerPayload = leading(&payload, 4)?;
-        (!model.is_empty() && !key_id.is_empty()).then_some((
-            model,
+        (!key_id.is_empty()).then_some((
+            (!model.is_empty()).then_some(model),
             Owner {
                 key_id,
                 team_id,
@@ -385,6 +430,76 @@ mod tests {
         }
     }
 
+    /// What an id or a token decodes to, for a holder without the secret.
+    fn decoded(sealed: &str) -> String {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(sealed.strip_prefix(ID_PREFIX).unwrap_or(sealed))
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn a_sealed_id_or_token_reveals_nothing_of_its_owner() {
+        let signer = IdSigner::new(SECRET);
+        let creator = Owner {
+            key_id: "key-of-alice".into(),
+            team_id: Some("team-of-alice".into()),
+            ..jwt_owner("alice@example.com")
+        };
+        let sealed = [
+            signer.sign_id("batch_1", "jobs-a", &creator),
+            signer.sign_owner("jobs-a", &creator),
+            signer.sign_video_id("m-1", "my-video", "task-1", &creator),
+            signer.seal(
+                CURSOR_DOMAIN,
+                &serde_json::json!(["batch_1", "key-of-alice"]),
+            ),
+        ];
+        for s in &sealed {
+            let plain = decoded(s);
+            for secret in [
+                "alice",
+                "corp-sso",
+                "by-group",
+                "cost_center",
+                "batch_1",
+                "jobs-a",
+                "task-1",
+            ] {
+                assert!(!plain.contains(secret), "{s} decodes to {secret:?}");
+            }
+        }
+    }
+
+    /// The e2e harness seals ids itself (`tests/e2e/src/harness/job-ids.ts`);
+    /// these are its outputs, so the two cannot drift apart unnoticed.
+    #[test]
+    fn ids_match_the_e2e_harness() {
+        let signer = IdSigner::new(SECRET);
+        assert_eq!(
+            signer.sign_id("file-abc", "jobs-a", &owner("k1", Some("t1"))),
+            "aisix-0gljyWBjVfJvDptzNlCl7c4lz2DDDHpvgT4LflOECZFh-Er6gN2LvzQM5uyh613V3xeGn-xWYPB_Qljcb9P9XQ"
+        );
+        assert_eq!(
+            signer.sign_video_id("m-1", "my-video", "task-1", &owner("k1", None)),
+            "dzOYURTR5rJHpU8F5qMVglSO2QbUJRS-yfW0p9wPHZp8B1d3M9Vg25X07hOxMofzjRzAqcGm3kOSW4jrpidq0g0"
+        );
+    }
+
+    #[test]
+    fn the_same_object_always_gets_the_same_id() {
+        let signer = IdSigner::new(SECRET);
+        let creator = owner("k1", Some("t1"));
+        assert_eq!(
+            signer.sign_id("file-1", "m", &creator),
+            IdSigner::new(SECRET).sign_id("file-1", "m", &creator)
+        );
+        assert_ne!(
+            signer.sign_id("file-1", "m", &creator),
+            signer.sign_id("file-2", "m", &creator)
+        );
+    }
+
     #[test]
     fn a_jwt_creator_rides_in_the_id_and_the_token() {
         let signer = IdSigner::new(SECRET);
@@ -393,6 +508,31 @@ mod tests {
         assert_eq!(signer.open_id(&id).unwrap().owner, creator);
         let token = signer.sign_owner("jobs-a", &creator);
         assert_eq!(signer.open_owner(&token).unwrap().1, creator);
+    }
+
+    #[test]
+    fn an_owner_token_never_exceeds_the_metadata_limit() {
+        let signer = IdSigner::new(SECRET);
+        // 120 characters, the longest name the control plane accepts, of
+        // three bytes each.
+        let model = "模".repeat(120);
+        let creator = Owner {
+            key_id: "c3a5f1de-2b7e-4c1a-9a0e-5d4b2f8e6a71".into(),
+            team_id: Some("0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b".into()),
+            ..jwt_owner(&"s".repeat(200))
+        };
+        let token = signer.sign_owner(&model, &creator);
+        assert!(token.len() <= MAX_METADATA_VALUE_CHARS, "{}", token.len());
+        let (opened_model, opened_owner) = signer.open_owner(&token).unwrap();
+        assert_eq!(opened_model, None);
+        assert_eq!(opened_owner, creator.without_jwt());
+        // A name that fits is kept once the JWT identity is dropped.
+        let token = signer.sign_owner("jobs-a", &creator);
+        assert!(token.len() <= MAX_METADATA_VALUE_CHARS);
+        assert_eq!(
+            signer.open_owner(&token).unwrap().0.as_deref(),
+            Some("jobs-a")
+        );
     }
 
     #[test]
@@ -435,13 +575,23 @@ mod tests {
             IdSigner::new(b"another-secret-another-secret-xx").open_id(&id),
             None
         );
-        // Payload swapped for another key's, tag kept.
-        let (_, tag) = id.rsplit_once('.').unwrap();
-        let forged = format!(
-            "{ID_PREFIX}{}.{tag}",
-            URL_SAFE_NO_PAD.encode(r#"["file-abc","jobs-a","k2",null,null]"#)
+        // Any flipped byte — nonce, ciphertext or tag.
+        let bytes = URL_SAFE_NO_PAD
+            .decode(id.strip_prefix(ID_PREFIX).unwrap())
+            .unwrap();
+        for i in [0, NONCE_LEN, bytes.len() - 1] {
+            let mut forged = bytes.clone();
+            forged[i] ^= 1;
+            let forged = format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(forged));
+            assert_eq!(signer.open_id(&forged), None, "byte {i} flipped");
+        }
+        // The readable, HMAC-tagged shape an earlier build issued.
+        let readable = format!(
+            "{ID_PREFIX}{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"["file-abc","jobs-a","k1",null,null]"#),
+            URL_SAFE_NO_PAD.encode([0u8; 16])
         );
-        assert_eq!(signer.open_id(&forged), None);
+        assert_eq!(signer.open_id(&readable), None);
         // The unsigned shape ids had before they carried an owner.
         let legacy = format!(
             "{ID_PREFIX}{}",
@@ -504,7 +654,7 @@ mod tests {
         let token = signer.sign_owner("jobs-a", &owner("k1", Some("t1")));
         assert_eq!(
             signer.open_owner(&token),
-            Some(("jobs-a".to_string(), owner("k1", Some("t1"))))
+            Some((Some("jobs-a".to_string()), owner("k1", Some("t1"))))
         );
         assert_eq!(signer.open_owner("garbage"), None);
     }
