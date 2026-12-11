@@ -960,7 +960,7 @@ mod tests {
 
     #[test]
     fn openapi_30_schema_ref_siblings_keep_annotations_and_drop_the_rest() {
-        for version in ["3.0.3", "not-a-version"] {
+        for version in ["3.0.3", "not-a-version", "3.+1.0"] {
             let (body, _) = body_and_query(&labeled_spec(version));
             assert_eq!(
                 body["properties"]["item"],

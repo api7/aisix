@@ -407,11 +407,12 @@ fn is_openapi_31_or_later(root: &Value) -> bool {
     let Some(version) = root.get("openapi").and_then(Value::as_str) else {
         return false;
     };
+    let number = |part: Option<&str>| {
+        part.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u64>().ok())
+    };
     let mut parts = version.split('.');
-    let (Some(Ok(major)), Some(Ok(minor))) = (
-        parts.next().map(str::parse::<u64>),
-        parts.next().map(str::parse::<u64>),
-    ) else {
+    let (Some(major), Some(minor)) = (number(parts.next()), number(parts.next())) else {
         return false;
     };
     (major, minor) >= (3, 1)
