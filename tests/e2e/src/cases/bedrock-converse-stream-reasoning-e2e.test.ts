@@ -337,12 +337,12 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     const completed = sseData(raw).find((e) => e.type === "response.completed");
     expect(completed, raw).toBeDefined();
     expect(reasoningIn(completed.response.output)).toContain(encoded);
-    // Claude's signature and redacted block travel only inside the opaque
-    // envelope the reasoning item carries for the caller to replay; nowhere
-    // else in the stream.
+    // Claude's signature and redacted block travel only sealed inside the
+    // envelope the reasoning item carries for the caller to replay, so they
+    // are readable nowhere in the stream.
     const reasoning = completed.response.output.find((i: any) => i.type === "reasoning");
-    expect(reasoning.encrypted_content).toMatch(/^aisix_state_v1:/);
-    expectNoOpaqueReasoning(raw.replace(/"aisix_state_v1:[^"]*"/g, '""'));
+    expect(reasoning.encrypted_content.startsWith("aisix_enc_v1:state_v1."), reasoning.encrypted_content).toBe(true);
+    expectNoOpaqueReasoning(raw);
   });
 
   // A non-Anthropic publisher answers through Converse both ways, so its
