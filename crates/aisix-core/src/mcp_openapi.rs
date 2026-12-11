@@ -380,7 +380,7 @@ fn present_schema(schema: Value) -> Value {
 /// referenced schema's own instead of constraining alongside it: they
 /// describe the instance rather than validate it. `x-*` extensions are
 /// treated the same way.
-const REF_SIBLING_ANNOTATIONS: [&str; 14] = [
+const REF_SIBLING_ANNOTATIONS: [&str; 15] = [
     "$comment",
     "allowEmptyValue",
     "default",
@@ -392,6 +392,7 @@ const REF_SIBLING_ANNOTATIONS: [&str; 14] = [
     "externalDocs",
     "nullable",
     "readOnly",
+    "summary",
     "title",
     "writeOnly",
     "xml",
@@ -399,6 +400,53 @@ const REF_SIBLING_ANNOTATIONS: [&str; 14] = [
 
 fn is_ref_sibling_annotation(key: &str) -> bool {
     key.starts_with("x-") || REF_SIBLING_ANNOTATIONS.contains(&key)
+}
+
+/// Schema keywords whose value is instance data, not a schema: copied as
+/// written, so a `$ref`-shaped example or enum member stays data.
+const DATA_KEYWORDS: [&str; 5] = ["const", "default", "enum", "example", "examples"];
+
+/// Schema keywords whose value maps names to schemas. Their keys are names,
+/// so a property called `default` is still a schema.
+const SCHEMA_MAP_KEYWORDS: [&str; 6] = [
+    "$defs",
+    "definitions",
+    "dependencies",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+
+/// Keywords that only see properties or items evaluated by subschemas
+/// applied in place to the same instance, so they cannot sit in an `allOf`
+/// entry beside the copied target.
+const UNEVALUATED_KEYWORDS: [&str; 2] = ["unevaluatedItems", "unevaluatedProperties"];
+
+/// What the walker is looking at: a Schema Object, a name-to-schema map
+/// inside one, or anything else in the document.
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    Other,
+    Schema,
+    SchemaMap,
+}
+
+impl Position {
+    fn of(schema: bool) -> Self {
+        if schema {
+            Self::Schema
+        } else {
+            Self::Other
+        }
+    }
+
+    fn child(self, key: &str) -> Self {
+        match self {
+            Self::Schema if SCHEMA_MAP_KEYWORDS.contains(&key) => Self::SchemaMap,
+            Self::Other if key != "schema" => Self::Other,
+            _ => Self::Schema,
+        }
+    }
 }
 
 /// Whether the document's `openapi` field names 3.1 or later. Absent or
@@ -429,7 +477,8 @@ fn is_openapi_31_or_later(root: &Value) -> bool {
 /// a Schema Object (a Parameter, a RequestBody…) they overlay the resolved
 /// target. A Schema Object `$ref` — anything under a `schema` key, and
 /// everything nested in or referenced from one — follows
-/// [`Self::apply_schema_ref_siblings`].
+/// [`Self::apply_schema_ref_siblings`]. Inside a Schema Object the values
+/// of [`DATA_KEYWORDS`] are instance data and are copied as written.
 struct RefResolver<'a> {
     root: &'a Value,
     openapi_31: bool,
@@ -446,9 +495,14 @@ impl<'a> RefResolver<'a> {
     }
 
     fn resolve(&mut self, node: &Value, depth: usize, schema: bool) -> Value {
+        self.resolve_at(node, depth, Position::of(schema))
+    }
+
+    fn resolve_at(&mut self, node: &Value, depth: usize, position: Position) -> Value {
         match node {
             Value::Object(map) => {
                 if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    let schema = position != Position::Other;
                     let resolved = self.resolve_ref(reference, depth, schema);
                     if map.len() == 1 {
                         return resolved;
@@ -469,21 +523,38 @@ impl<'a> RefResolver<'a> {
                 }
                 Value::Object(
                     map.iter()
-                        .map(|(k, v)| {
-                            let schema = schema || k == "schema";
-                            (k.clone(), self.resolve(v, depth, schema))
-                        })
+                        .map(|(k, v)| (k.clone(), self.resolve_keyword(k, v, depth, position)))
                         .collect(),
                 )
             }
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|v| self.resolve(v, depth, schema))
-                    .collect(),
-            ),
+            Value::Array(items) => {
+                let position = match position {
+                    Position::Other => Position::Other,
+                    _ => Position::Schema,
+                };
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|v| self.resolve_at(v, depth, position))
+                        .collect(),
+                )
+            }
             other => other.clone(),
         }
+    }
+
+    /// Resolve the value under `key` of an object at `position`.
+    fn resolve_keyword(
+        &mut self,
+        key: &str,
+        value: &Value,
+        depth: usize,
+        position: Position,
+    ) -> Value {
+        if position == Position::Schema && DATA_KEYWORDS.contains(&key) {
+            return value.clone();
+        }
+        self.resolve_at(value, depth, position.child(key))
     }
 
     /// Apply the siblings of a Schema Object `$ref` to its resolved target.
@@ -494,6 +565,14 @@ impl<'a> RefResolver<'a> {
     /// object; under 3.1 they apply alongside the target, so they are
     /// gathered into one schema appended as the last `allOf` entry rather
     /// than overwriting the target's own constraints.
+    ///
+    /// `unevaluatedProperties` / `unevaluatedItems` cannot see the target
+    /// from an `allOf` entry, so they go on the copy's top level instead.
+    /// A target that declares either keyword itself must not see the
+    /// siblings' evaluations, so when it has any assertion sibling the node
+    /// becomes the plain equivalent of the `$ref`: the target as the first
+    /// `allOf` entry (followed by a sibling `allOf`'s entries), every other
+    /// sibling beside it.
     fn apply_schema_ref_siblings(
         &mut self,
         resolved: Value,
@@ -508,7 +587,7 @@ impl<'a> RefResolver<'a> {
             }
             // A dropped sibling is still resolved so the expansion budget
             // is spent in the same order whichever version applies.
-            let resolved_sibling = self.resolve(v, depth, true);
+            let resolved_sibling = self.resolve_keyword(k, v, depth, Position::Schema);
             if is_ref_sibling_annotation(k) {
                 annotations.insert(k.clone(), resolved_sibling);
             } else if self.openapi_31 {
@@ -518,11 +597,28 @@ impl<'a> RefResolver<'a> {
         if annotations.is_empty() && assertions.is_empty() {
             return resolved;
         }
-        let mut base = match present_schema(resolved) {
+        let mut base = match present_schema(resolved.clone()) {
             Value::Object(m) => m,
             _ => Map::new(),
         };
+        if !assertions.is_empty() && UNEVALUATED_KEYWORDS.iter().any(|k| base.contains_key(*k)) {
+            let mut all_of = vec![resolved];
+            if let Some(Value::Array(sibling)) = assertions.remove("allOf") {
+                all_of.extend(sibling);
+            }
+            let mut wrapper = annotations;
+            wrapper.extend(assertions);
+            wrapper.insert("allOf".to_string(), Value::Array(all_of));
+            return Value::Object(wrapper);
+        }
+        let mut unevaluated = Map::new();
+        for key in UNEVALUATED_KEYWORDS {
+            if let Some(value) = assertions.remove(key) {
+                unevaluated.insert(key.to_string(), value);
+            }
+        }
         base.extend(annotations);
+        base.extend(unevaluated);
         if !assertions.is_empty() {
             let conjunct = Value::Object(assertions);
             match base.get_mut("allOf") {
