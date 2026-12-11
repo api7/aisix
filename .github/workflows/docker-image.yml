@@ -536,7 +536,10 @@ jobs:
   # registry credential on the runner. Gates on CRITICAL and HIGH findings
   # that have a fixed package version; one with no fix yet (typically in the
   # base image) is not actionable here and would otherwise block every build
-  # until upstream ships one.
+  # until upstream ships one. A reviewed exception goes in `.trivyignore`,
+  # which says how. Being its own job, a failed scan (a vulnerability
+  # database that would not download, say) is re-run alone with "Re-run
+  # failed jobs", without rebuilding the images.
   scan:
     name: scan (${{ matrix.arch }})
     needs: build
@@ -549,6 +552,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      # For `.trivyignore`, the reviewed exceptions to the gate.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Download digest
         uses: actions/download-artifact@v8
         with:
@@ -574,6 +582,7 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
           format: table
+          trivyignores: .trivyignore
 
   # Tagging happens here and nowhere else: one manifest list per registry,
   # carrying the full tag set, assembled from the per-architecture digests

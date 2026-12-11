@@ -39,7 +39,11 @@ FROM debian:trixie-slim AS runtime
 # match the server name in server.json.
 LABEL io.modelcontextprotocol.server.name="io.github.api7/aisix"
 
+# The upgrade carries the security fixes Debian has published since the
+# base image was last rebuilt; the release workflow's vulnerability scan
+# fails on a fixable one that is still installed.
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin aisix \
