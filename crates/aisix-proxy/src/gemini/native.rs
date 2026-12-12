@@ -462,79 +462,126 @@ fn finish(candidate: &Value, has_calls: bool) -> FinishReason {
     }
 }
 
+const SIGNATURE_KEYS: [&str; 2] = ["thoughtSignature", "thought_signature"];
+
 /// The thought signatures a client hands back, resolved for
-/// `provider_key`, the key an attempt dispatches to: a value this ingress tagged
-/// ([`tag_signatures`]) goes back as the original signature to the key
-/// that issued it. Another key refuses that signature, so there the first
-/// `functionCall` part of a turn gets Google's placeholder and every other
-/// part loses it. An untagged signature goes as it is.
+/// `provider_key`, the key an attempt dispatches to: a value this ingress
+/// tagged ([`tag_signatures`]) goes back as the original signature to the
+/// key that issued it. Another key refuses that signature, so there the
+/// first `functionCall` part of a turn gets Google's placeholder and every
+/// other part loses it. An untagged signature goes as it is.
 pub(crate) fn with_signatures_for<'a>(body: &'a Value, provider_key: &str) -> Cow<'a, Value> {
-    use aisix_gateway::tool_calls::{replayed_tagged_signature, ReplayedSignature};
-    const KEYS: [&str; 2] = ["thoughtSignature", "thought_signature"];
-    let tagged = |part: &Value| {
-        KEYS.iter().any(|k| {
-            part.get(*k).and_then(Value::as_str).is_some_and(|s| {
-                replayed_tagged_signature(s, provider_key) != ReplayedSignature::Untagged
-            })
-        })
-    };
-    if !super::request::contents(body)
-        .iter()
-        .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
-        .any(tagged)
-    {
+    if !has_tagged_signature(body) {
         return Cow::Borrowed(body);
     }
     let mut body = body.clone();
-    let turns = match body.get_mut("contents") {
-        Some(Value::Array(turns)) => turns.iter_mut().collect(),
-        Some(turn) => vec![turn],
-        None => Vec::new(),
-    };
-    for turn in turns {
-        let mut calls = 0;
-        for part in turn
-            .get_mut("parts")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            let first_call = if part
-                .get("functionCall")
-                .or(part.get("function_call"))
-                .is_some()
-            {
-                calls += 1;
-                calls == 1
+    resolve_tagged_signatures(&mut body, provider_key);
+    Cow::Owned(body)
+}
+
+/// A request body a configured passthrough route relays, with the tagged
+/// thought signatures in it resolved for the route's provider key (`""`
+/// when the caller's own credential stands in for it) as
+/// [`with_signatures_for`] does: in every list of Gemini `parts`, and in
+/// every list of Chat Completions `tool_calls`. `None` when it carries
+/// none, so the body keeps its bytes.
+pub(crate) fn passthrough_body(body: &[u8], provider_key: &str) -> Option<Vec<u8>> {
+    let marker = aisix_gateway::tool_calls::TAGGED_THOUGHT_SIGNATURE_PREFIX.as_bytes();
+    if !body.windows(marker.len()).any(|w| w == marker) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    resolve_tagged_signatures(&mut value, provider_key)
+        .then(|| serde_json::to_vec(&value).ok())
+        .flatten()
+}
+
+fn has_tagged_signature(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj.iter().any(|(key, v)| {
+            if SIGNATURE_KEYS.contains(&key.as_str()) {
+                v.as_str().is_some_and(|s| {
+                    aisix_gateway::tool_calls::untag_thought_signature(s).is_some()
+                })
             } else {
-                false
-            };
-            let Some(part) = part.as_object_mut() else {
-                continue;
-            };
-            for key in KEYS {
-                let Some(value) = part.get(key).and_then(Value::as_str) else {
-                    continue;
-                };
-                match replayed_tagged_signature(value, provider_key) {
-                    ReplayedSignature::Untagged => {}
-                    ReplayedSignature::Restored(signature) => {
-                        part.insert(key.into(), signature.into());
-                    }
-                    ReplayedSignature::Foreign if first_call => {
-                        part.insert(
-                            key.into(),
-                            aisix_gateway::tool_calls::PLACEHOLDER_THOUGHT_SIGNATURE.into(),
-                        );
-                    }
-                    ReplayedSignature::Foreign => {
-                        part.remove(key);
-                    }
-                }
+                has_tagged_signature(v)
+            }
+        }),
+        Value::Array(items) => items.iter().any(has_tagged_signature),
+        _ => false,
+    }
+}
+
+/// Resolve every tagged signature under `value`; whether anything changed.
+fn resolve_tagged_signatures(value: &mut Value, provider_key: &str) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Object(obj) => {
+            if let Some(Value::Array(parts)) = obj.get_mut("parts") {
+                changed |= resolve_parts(parts, provider_key);
+            }
+            if let Some(Value::Array(calls)) = obj.get_mut("tool_calls") {
+                changed |= aisix_gateway::tool_calls::resolve_tagged_thought_signatures_in_calls(
+                    calls,
+                    provider_key,
+                );
+            }
+            for child in obj.values_mut() {
+                changed |= resolve_tagged_signatures(child, provider_key);
             }
         }
+        Value::Array(items) => {
+            for item in items {
+                changed |= resolve_tagged_signatures(item, provider_key);
+            }
+        }
+        _ => {}
     }
-    Cow::Owned(body)
+    changed
+}
+
+/// One turn's parts.
+fn resolve_parts(parts: &mut [Value], provider_key: &str) -> bool {
+    use aisix_gateway::tool_calls::{replayed_tagged_signature, ReplayedSignature};
+    let mut changed = false;
+    let mut calls = 0;
+    for part in parts {
+        let first_call = if part
+            .get("functionCall")
+            .or(part.get("function_call"))
+            .is_some()
+        {
+            calls += 1;
+            calls == 1
+        } else {
+            false
+        };
+        let Some(part) = part.as_object_mut() else {
+            continue;
+        };
+        for key in SIGNATURE_KEYS {
+            let Some(value) = part.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            match replayed_tagged_signature(value, provider_key) {
+                ReplayedSignature::Untagged => continue,
+                ReplayedSignature::Restored(signature) => {
+                    part.insert(key.into(), signature.into());
+                }
+                ReplayedSignature::Foreign if first_call => {
+                    part.insert(
+                        key.into(),
+                        aisix_gateway::tool_calls::PLACEHOLDER_THOUGHT_SIGNATURE.into(),
+                    );
+                }
+                ReplayedSignature::Foreign => {
+                    part.remove(key);
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Every `thoughtSignature` in a candidate, tagged with the provider key

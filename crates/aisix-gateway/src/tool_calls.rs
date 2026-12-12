@@ -492,6 +492,10 @@ pub fn decode_signature(encoded: &str) -> String {
 /// ([`tag_thought_signature`]).
 const TAGGED_SIGNATURE_MAGIC: &[u8] = b"aisix:thought-signature-origin:v1:";
 
+/// How every tagged thought signature begins once encoded (the base64 of
+/// `aisix:`), so a raw body can be skipped without parsing it.
+pub const TAGGED_THOUGHT_SIGNATURE_PREFIX: &str = "YWlzaXg6";
+
 fn lenient_base64(alphabet: &base64::alphabet::Alphabet) -> base64::engine::GeneralPurpose {
     base64::engine::GeneralPurpose::new(
         alphabet,
@@ -616,33 +620,45 @@ pub fn chat_with_tagged_thought_signatures_resolved<'a>(
     }
     let mut req = req.into_owned();
     for m in &mut req.messages {
-        let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for (position, call) in calls.iter_mut().enumerate() {
-            for (parent, key) in REPLAYED_SIGNATURE_SLOTS {
-                let Some(Value::Object(slot)) = call.pointer_mut(parent) else {
-                    continue;
-                };
-                let Some(value) = slot.get(key).and_then(Value::as_str) else {
-                    continue;
-                };
-                match replayed_tagged_signature(value, target_provider_key) {
-                    ReplayedSignature::Untagged => {}
-                    ReplayedSignature::Restored(signature) => {
-                        slot.insert(key.into(), signature.into());
-                    }
-                    ReplayedSignature::Foreign if position == 0 => {
-                        slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
-                    }
-                    ReplayedSignature::Foreign => {
-                        slot.remove(key);
-                    }
-                }
-            }
+        if let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            resolve_tagged_thought_signatures_in_calls(calls, target_provider_key);
         }
     }
     Cow::Owned(req)
+}
+
+/// One assistant turn's tool calls with their tagged thought signatures
+/// resolved, as [`chat_with_tagged_thought_signatures_resolved`] does.
+/// Whether anything changed.
+pub fn resolve_tagged_thought_signatures_in_calls(
+    calls: &mut [Value],
+    target_provider_key: &str,
+) -> bool {
+    let mut changed = false;
+    for (position, call) in calls.iter_mut().enumerate() {
+        for (parent, key) in REPLAYED_SIGNATURE_SLOTS {
+            let Some(Value::Object(slot)) = call.pointer_mut(parent) else {
+                continue;
+            };
+            let Some(value) = slot.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            match replayed_tagged_signature(value, target_provider_key) {
+                ReplayedSignature::Untagged => continue,
+                ReplayedSignature::Restored(signature) => {
+                    slot.insert(key.into(), signature.into());
+                }
+                ReplayedSignature::Foreign if position == 0 => {
+                    slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
+                }
+                ReplayedSignature::Foreign => {
+                    slot.remove(key);
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Where Google's OpenAI-compatible endpoint puts a tool call's thought
@@ -1369,6 +1385,7 @@ mod tests {
         use base64::Engine as _;
         let signature = "CiQBjz1rX+/aAA==";
         let tagged = tag_thought_signature(signature, "ai-studio").unwrap();
+        assert!(tagged.starts_with(TAGGED_THOUGHT_SIGNATURE_PREFIX));
         // Valid standard base64, so SDKs that decode it into bytes keep it.
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&tagged)

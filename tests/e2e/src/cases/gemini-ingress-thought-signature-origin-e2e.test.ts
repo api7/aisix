@@ -64,6 +64,11 @@ describe("Gemini ingress thought-signature origin", () => {
         res.end(JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "try another key" } }));
         return;
       }
+      if (path.includes(":countTokens")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ totalTokens: 7 }));
+        return;
+      }
       if (path.startsWith("/native/")) {
         const answered = body.contents.some((t: any) => t.parts.some((p: any) => p.functionResponse));
         const parts = answered ? [{ text: "Sunny." }] : NATIVE_PARTS;
@@ -120,12 +125,16 @@ describe("Gemini ingress thought-signature origin", () => {
           : { api_base: `${base}/${root}/v1` }),
       });
       keyIds[alias] = pk.id;
+      if (alias === "native-a" || alias === "native-a2") {
+        await seed.createPassthroughRoute({ name: `${alias}-route`, path_prefix: `/${alias}-route`,
+          target_url: `${base}/native/v1beta`, provider_key_id: pk.id });
+      }
       await seed.createModel({ display_name: alias, provider: "openai", provider_key_id: pk.id, model_name: "gemini-upstream" });
     }
     await seed.createModel({ display_name: "failover",
       routing: { strategy: "failover", targets: [{ model: "native-down" }, { model: "native-a" }] } });
     await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: [...Object.keys(keyIds), "failover"] });
+      allowed_models: [...Object.keys(keyIds), "failover"], allowed_routes: ["*"] });
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
@@ -240,6 +249,39 @@ describe("Gemini ingress thought-signature origin", () => {
       { path: "fail", signatures: [undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined] },
       { path: "native", signatures: [THOUGHT_SIG, TEXT_SIG, CALL_SIG, undefined] },
     ]);
+  });
+
+  async function countTokens(route: string, body: string) {
+    const res = await fetch(`${app!.proxyUrl}/${route}/models/gemini-upstream:countTokens`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER}` }, body,
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(received.at(-1)!.path).toBe("/native/v1beta/models/gemini-upstream:countTokens");
+    return received.at(-1)!;
+  }
+
+  test("a passthrough route resolves tagged signatures for its own provider key", async (ctx) => {
+    if (!app) return ctx.skip();
+    const parts = await generate("native-a", [ASK]);
+    const history = [ASK, { role: "model", parts }, RESULTS];
+    const modelTurn = (body: any) => body.contents.find((t: any) => t.role === "model").parts;
+
+    const same = await countTokens("native-a-route", JSON.stringify({ contents: history }));
+    expect(signatures(modelTurn(same.body))).toEqual([THOUGHT_SIG, TEXT_SIG, CALL_SIG, undefined]);
+
+    const other = await countTokens("native-a2-route", JSON.stringify({ contents: history }));
+    expect(signatures(modelTurn(other.body))).toEqual([undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined]);
+
+    const nested = await countTokens("native-a2-route",
+      JSON.stringify({ generateContentRequest: { model: "models/gemini-upstream", contents: history } }));
+    expect(signatures(modelTurn(nested.body.generateContentRequest)))
+      .toEqual([undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined]);
+  });
+
+  test("a passthrough route relays a body without tagged signatures byte for byte", async (ctx) => {
+    if (!app) return ctx.skip();
+    const body = `{ "contents" : [ ${JSON.stringify(ASK)}, {"role":"model","parts":[{"text":"x","thoughtSignature":"${UNTAGGED_SIG}"}]} ] }`;
+    expect((await countTokens("native-a2-route", body)).raw).toBe(body);
   });
 
   test("an untagged signature is replayed as it is to every key", async (ctx) => {

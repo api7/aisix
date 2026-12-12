@@ -762,6 +762,16 @@ async fn dispatch(
         }
         _ => body_bytes,
     };
+    // A thought signature the Gemini ingress tagged goes back only as the
+    // upstream that issued it can read it.
+    let body_bytes = crate::gemini::native::passthrough_body(
+        &body_bytes,
+        pk_entry
+            .as_ref()
+            .filter(|_| !caller_credential)
+            .map_or("", |pk| pk.id.as_str()),
+    )
+    .map_or(body_bytes, Bytes::from);
     crate::usage_attr::note_failure_request(snapshot, || {
         String::from_utf8_lossy(&body_bytes).into_owned()
     });
