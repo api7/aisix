@@ -139,9 +139,17 @@ pub(crate) fn caller_additional_fields(req: &ChatFormat, model_id: &str) -> Map<
         Some(Value::Object(m)) => m.clone(),
         _ => Map::new(),
     };
+    aisix_gateway::conversation_fields::drop_conversation_fields(
+        &mut fields,
+        aisix_gateway::conversation_fields::Wire::Converse,
+    );
     for (key, value) in &req.extra {
         let key = key.as_str();
-        let forward = if TRANSLATED.contains(&key) {
+        let forward = if TRANSLATED.contains(&key)
+            || aisix_gateway::conversation_fields::is_conversation_field(
+                aisix_gateway::conversation_fields::Wire::Converse,
+                key,
+            ) {
             false
         } else if OPENAI_UNTRANSLATED.contains(&key) {
             passes_through(key, req, &id)

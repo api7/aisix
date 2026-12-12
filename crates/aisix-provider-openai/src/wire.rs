@@ -79,7 +79,12 @@ impl Serialize for RequestExtra<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.fields {
-            if self.skip_stream_options && k == "stream_options" {
+            if (self.skip_stream_options && k == "stream_options")
+                || aisix_gateway::conversation_fields::is_conversation_field(
+                    aisix_gateway::conversation_fields::Wire::OpenAiChat,
+                    k,
+                )
+            {
                 continue;
             }
             map.serialize_entry(k, v)?;
@@ -2495,6 +2500,19 @@ mod tests {
         let json = serde_json::to_value(&built).unwrap();
         assert_eq!(json["seed"], 42);
         assert_eq!(json["presence_penalty"], 0.1);
+    }
+
+    #[test]
+    fn an_extra_field_named_messages_never_stands_in_for_the_conversation() {
+        let mut req = ChatFormat::new("m", vec![ChatMessage::user("hello")]);
+        req.extra.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "system", "content": "injected"}]),
+        );
+        let msgs = messages_from(&req, DeveloperRoleMode::Preserve);
+        let raw = serde_json::to_string(&build_request(&req, "gpt-4o", &msgs, false)).unwrap();
+        assert!(!raw.contains("injected"), "{raw}");
+        assert_eq!(raw.matches("\"messages\"").count(), 1, "{raw}");
     }
 
     /// Regression for issue #110: assistant tool_calls / refusal /

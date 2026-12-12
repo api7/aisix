@@ -792,6 +792,10 @@ pub fn build_request<'a>(
     // no tool survives translation: upstream rejects the field without
     // an accompanying `tools` list (AISIX-Cloud#1614).
     let mut extras = req.extra.clone();
+    aisix_gateway::conversation_fields::drop_conversation_fields(
+        &mut extras,
+        aisix_gateway::conversation_fields::Wire::Anthropic,
+    );
     // `stream_options` is read by the gateway, which renders the usage
     // chunk itself; the Messages API has no such parameter and rejects it.
     extras.remove("stream_options");

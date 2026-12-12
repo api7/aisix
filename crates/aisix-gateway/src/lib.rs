@@ -31,6 +31,7 @@ pub mod aws_auth;
 pub mod bridge;
 pub mod chat;
 pub mod content_part;
+pub mod conversation_fields;
 pub mod credential;
 pub mod dns_cache;
 pub mod gemini;
