@@ -224,7 +224,8 @@ pub enum ApiSurface {
 ///   other, and `adapter: openai` is not evidence either way. Leaving it
 ///   out is how an operator says "this endpoint has no `/v1/responses`" and
 ///   gets the request translated to chat completions instead of 404'd
-///   upstream.
+///   upstream. An `azure-openai` key is the exception: it always serves
+///   `/v1/responses` natively on Azure's v1 Responses API.
 ///
 /// - `chat_completions` can override the OpenAI Chat Completions base URL
 ///   or disable that surface for a key using the OpenAI protocol family.
@@ -232,9 +233,8 @@ pub enum ApiSurface {
 ///   Without this entry, the gateway translates those requests to chat.
 ///
 /// With no map at all, the gateway infers `/v1/messages` from the vendor id or the
-/// `anthropic` adapter, `/v1/responses` from the vendor id alone. An
-/// `azure-openai` key always serves `/v1/responses` on Azure's v1 Responses
-/// API and no other surface natively, whatever this map says.
+/// `anthropic` adapter, `/v1/responses` from the vendor id alone, except on an
+/// `azure-openai` key as noted above.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ProviderApis {
     /// OpenAI-wire `/v1/responses`.
