@@ -178,7 +178,7 @@ pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str
     .find(|&(key, child)| part.get(key).and_then(|v| v.get(child)).is_some())
 }
 
-fn contents(body: &Value) -> &[Value] {
+pub(super) fn contents(body: &Value) -> &[Value] {
     body.get("contents").map_or(&[], |v| {
         v.as_array()
             .map(Vec::as_slice)

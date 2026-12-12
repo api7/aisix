@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { EtcdClient, ProxyClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp } from "../harness/index.js";
+import { EtcdClient, ProxyClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp, taggedThoughtSignature } from "../harness/index.js";
 
 const key = "sk-gemini-client";
 const providerKey = "sk-chat-upstream";
@@ -31,6 +31,7 @@ describe("Gemini generation through a Chat Completions provider", () => {
   let upstream: Server;
   let release: (() => void) | undefined;
   let etcdReady = false;
+  let providerKeyId = "";
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
@@ -72,6 +73,7 @@ describe("Gemini generation through a Chat Completions provider", () => {
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({ display_name: "agent-key", provider: "openai", adapter: "openai",
       api_base: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`, api_key: providerKey });
+    providerKeyId = pk.id;
     for (const name of [model, "forbidden-model"]) await seed.createModel({ display_name: name, provider: "openai", model_name: remoteModel, provider_key_id: pk.id });
     await seed.createApiKey({ key_hash: createHash("sha256").update(key).digest("hex"), allowed_models: [model] });
     const probe = new ProxyClient(app.proxyUrl, key);
@@ -109,7 +111,8 @@ describe("Gemini generation through a Chat Completions provider", () => {
     }
     const frames = wire.split("\n").filter(l => l.startsWith("data:")).map(l => JSON.parse(l.slice(5)));
     const toolParts = frames.flatMap(f => f.candidates.flatMap((c:any) => c.content.parts)).filter(p => p.functionCall);
-    expect(toolParts).toEqual([{ functionCall: { id: "up-1", name: "read_file", args: { path: "README" } }, thoughtSignature: "YWJj" }]);
+    expect(toolParts).toEqual([{ functionCall: { id: "up-1", name: "read_file", args: { path: "README" } },
+      thoughtSignature: taggedThoughtSignature("YWJj", providerKeyId) }]);
     expect(frames.at(-1)).toMatchObject({ candidates: [{ finishReason: "STOP" }], usageMetadata: {
       promptTokenCount: 11, candidatesTokenCount: 5, thoughtsTokenCount: 2, totalTokenCount: 18 } });
     expect(received.at(-1)).toMatchObject({ url: "/v1/chat/completions", auth: `Bearer ${providerKey}`, body: {
@@ -141,7 +144,8 @@ describe("Gemini generation through a Chat Completions provider", () => {
     if (!etcdReady) return ctx.skip();
     const ok = await post(short + ":generateContent", agent, { "x-goog-api-key": key });
     expect(await ok.json()).toMatchObject({ candidates: [{ content: { parts: [
-      { functionCall: { name: "read_file", args: { path: "README" }, id: "up-1" }, thoughtSignature: "YWJj" },
+      { functionCall: { name: "read_file", args: { path: "README" }, id: "up-1" },
+        thoughtSignature: taggedThoughtSignature("YWJj", providerKeyId) },
     ] } }] });
     const before = received.length;
     for (const [path, auth, status] of [

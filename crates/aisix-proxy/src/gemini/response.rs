@@ -184,8 +184,9 @@ impl FunctionCall {
             return None;
         }
         let mut part = json!({"functionCall":{"name":self.name,"args":args}});
-        // The signature goes in `thoughtSignature`, not in the id.
-        let (id, from_id) = aisix_gateway::tool_calls::split_thought_signature(&self.id);
+        // The signature goes in `thoughtSignature`, not in the id, tagged
+        // with the origin the id records.
+        let (id, origin, from_id) = aisix_gateway::tool_calls::split_signed_id(&self.id);
         if !id.is_empty() {
             part["functionCall"]["id"] = id.into();
         }
@@ -195,7 +196,12 @@ impl FunctionCall {
                 .map(|s| aisix_gateway::tool_calls::decode_signature(s).into())
         });
         if let Some(s) = signature {
-            part["thoughtSignature"] = s;
+            part["thoughtSignature"] = origin
+                .zip(s.as_str())
+                .and_then(|(origin, s)| {
+                    aisix_gateway::tool_calls::tag_thought_signature_with_origin(s, origin)
+                })
+                .map_or(s, Value::from);
         }
         Some(part)
     }

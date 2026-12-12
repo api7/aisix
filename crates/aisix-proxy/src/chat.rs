@@ -126,11 +126,7 @@ impl<'a> ChatTarget<'a> {
             Self::Bridge(_) if req.messages.is_empty() => Err(BridgeError::InvalidRequest(
                 "contents has no messages representable in Chat Completions".into(),
             )),
-            Self::Bridge(bridge) => {
-                bridge
-                    .chat_cow(crate::effort_mapping::chat_request(req, &ctx.model), ctx)
-                    .await
-            }
+            Self::Bridge(bridge) => bridge.chat_cow(upstream_chat_request(req, ctx), ctx).await,
         }
     }
 
@@ -148,10 +144,29 @@ impl<'a> ChatTarget<'a> {
             )),
             Self::Bridge(bridge) => {
                 bridge
-                    .chat_stream_cow(crate::effort_mapping::chat_request(req, &ctx.model), ctx)
+                    .chat_stream_cow(upstream_chat_request(req, ctx), ctx)
                     .await
             }
         }
+    }
+}
+
+/// `req` as one attempt sends it to a bridge: tagged thought signatures
+/// resolved for the attempt's provider key, then the model's effort mapping.
+pub(crate) fn upstream_chat_request<'a>(
+    req: &'a ChatFormat,
+    ctx: &aisix_gateway::BridgeContext,
+) -> std::borrow::Cow<'a, ChatFormat> {
+    use std::borrow::Cow;
+    match aisix_gateway::tool_calls::chat_with_tagged_thought_signatures_resolved(
+        Cow::Borrowed(req),
+        &ctx.provider_key_id,
+    ) {
+        Cow::Borrowed(req) => crate::effort_mapping::chat_request(req, &ctx.model),
+        Cow::Owned(resolved) => match crate::effort_mapping::chat_request(&resolved, &ctx.model) {
+            Cow::Owned(mapped) => Cow::Owned(mapped),
+            Cow::Borrowed(_) => Cow::Owned(resolved),
+        },
     }
 }
 

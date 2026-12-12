@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  EtcdClient, ProxyClient, SeedClient, spawnApp, startOpenAiUpstream, waitConfigPropagation,
+  EtcdClient, ProxyClient, SeedClient, spawnApp, startOpenAiUpstream, taggedThoughtSignature, waitConfigPropagation,
   type OpenAiUpstream, type SpawnedApp,
 } from "../harness/index.js";
 
@@ -28,6 +28,7 @@ describe("Gemini generation content", () => {
   const ups: Record<string, OpenAiUpstream> = {};
   let moderation: OpenAiUpstream | undefined;
   let app: SpawnedApp | undefined;
+  const keyIds: Record<string, string> = {};
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -57,6 +58,7 @@ describe("Gemini generation content", () => {
         provider, adapter: provider === "azure" ? "azure-openai" : "openai", api_base: up.baseUrl, apis: isNative ? { gemini: {} } : {},
         request: isNative ? { param_constraints: { temperature_max: 0.5 } }
           : { default_body_fields: { audio: { format: "mp3", voice: "alloy" } } } });
+      keyIds[alias] = pk.id;
       const model = await seed.createModel({ display_name: alias, model_name: "report", provider, provider_key_id: pk.id });
       await seed.attachGuardrailToModel(mask.id, model.id);
       if (alias === "native") await seed.attachGuardrailToModel(review.id, model.id);
@@ -91,7 +93,10 @@ describe("Gemini generation content", () => {
 
   test.for(["native", "nativesse"])("masks ordered code and results in %s responses", async (alias, ctx) => {
     if (!app) return ctx.skip();
-    expect(await parts(await post(alias))).toEqual(execution("[REPORT_REDACTED]"));
+    const [code, ...rest] = execution("[REPORT_REDACTED]");
+    expect(await parts(await post(alias))).toEqual([
+      { ...code, thoughtSignature: taggedThoughtSignature(code.thoughtSignature!, keyIds[alias]) }, ...rest,
+    ]);
   });
 
   test("projects and rewrites native code and results on input", async ctx => {

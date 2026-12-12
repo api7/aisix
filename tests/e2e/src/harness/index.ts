@@ -72,3 +72,4 @@ export {
   whoami,
 } from "./mcp-oauth-client.js";
 export { droppedRows, fileId, keyHash } from "./resources-file.js";
+export { PLACEHOLDER_THOUGHT_SIGNATURE, TAGGED_THOUGHT_SIGNATURE_PREFIX, taggedThoughtSignature } from "./thought-signatures.js";
