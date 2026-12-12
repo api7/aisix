@@ -463,6 +463,9 @@ fn finish(candidate: &Value, has_calls: bool) -> FinishReason {
 }
 
 const SIGNATURE_KEYS: [&str; 2] = ["thoughtSignature", "thought_signature"];
+/// A call's arguments and a tool's result: the caller's data, never read
+/// for signatures whatever keys they hold.
+const PAYLOAD_KEYS: [&str; 3] = ["args", "response", "arguments"];
 
 /// The thought signatures a client hands back, resolved for
 /// `provider_key`, the key an attempt dispatches to: a value this ingress
@@ -504,7 +507,7 @@ fn has_tagged_signature(value: &Value) -> bool {
                     aisix_gateway::tool_calls::untag_thought_signature(s).is_some()
                 })
             } else {
-                has_tagged_signature(v)
+                !PAYLOAD_KEYS.contains(&key.as_str()) && has_tagged_signature(v)
             }
         }),
         Value::Array(items) => items.iter().any(has_tagged_signature),
@@ -526,8 +529,10 @@ fn resolve_tagged_signatures(value: &mut Value, provider_key: &str) -> bool {
                     provider_key,
                 );
             }
-            for child in obj.values_mut() {
-                changed |= resolve_tagged_signatures(child, provider_key);
+            for (key, child) in obj.iter_mut() {
+                if !PAYLOAD_KEYS.contains(&key.as_str()) {
+                    changed |= resolve_tagged_signatures(child, provider_key);
+                }
             }
         }
         Value::Array(items) => {
@@ -832,6 +837,20 @@ impl ChunkRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_result_payload_keeps_a_signature_like_field() {
+        let tagged = aisix_gateway::tool_calls::tag_thought_signature("c2ln", "pk").unwrap();
+        let body = json!({"contents": [{"role": "user", "parts": [{"functionResponse": {
+            "name": "f",
+            "response": {"parts": [{"text": "x", "thoughtSignature": tagged}]}
+        }}]}]});
+        assert!(matches!(
+            with_signatures_for(&body, "other"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(passthrough_body(body.to_string().as_bytes(), "other"), None);
+    }
 
     #[test]
     fn invalid_native_usage_metadata_retains_only_the_parse_reason() {
