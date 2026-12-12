@@ -462,16 +462,174 @@ fn finish(candidate: &Value, has_calls: bool) -> FinishReason {
     }
 }
 
-pub(crate) async fn chat(ctx: &BridgeContext, body: &Value) -> Result<ChatResponse, BridgeError> {
-    let resp = send(ctx, Cow::Borrowed(body), Generation::Once).await?;
-    let header_tier = gemini_header_service_tier(resp.headers());
-    let raw: Value = aisix_gateway::upstream_json(resp).await?;
-    response(raw).map(|r| r.with_fallback_service_tier(header_tier))
+const SIGNATURE_KEYS: [&str; 2] = ["thoughtSignature", "thought_signature"];
+/// A call's arguments and a tool's result: the caller's data, never read
+/// for signatures whatever keys they hold.
+const PAYLOAD_KEYS: [&str; 3] = ["args", "response", "arguments"];
+
+/// The thought signatures a client hands back, resolved for
+/// `provider_key`, the key an attempt dispatches to: a value this ingress
+/// tagged ([`tag_signatures`]) goes back as the original signature to the
+/// key that issued it. Another key refuses that signature, so there the
+/// first `functionCall` part of a turn gets Google's placeholder and every
+/// other part loses it. An untagged signature goes as it is.
+pub(crate) fn with_signatures_for<'a>(body: &'a Value, provider_key: &str) -> Cow<'a, Value> {
+    if !has_tagged_signature(body) {
+        return Cow::Borrowed(body);
+    }
+    let mut body = body.clone();
+    resolve_tagged_signatures(&mut body, provider_key);
+    Cow::Owned(body)
 }
 
-fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
+/// A request body a configured passthrough route relays, with the tagged
+/// thought signatures in it resolved for the route's provider key (`""`
+/// when the caller's own credential stands in for it) as
+/// [`with_signatures_for`] does: in every list of Gemini `parts`, and in
+/// every list of Chat Completions `tool_calls`. `None` when it carries
+/// none, so the body keeps its bytes.
+pub(crate) fn passthrough_body(body: &[u8], provider_key: &str) -> Option<Vec<u8>> {
+    let marker = aisix_gateway::tool_calls::TAGGED_THOUGHT_SIGNATURE_PREFIX.as_bytes();
+    if !body.windows(marker.len()).any(|w| w == marker) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    resolve_tagged_signatures(&mut value, provider_key)
+        .then(|| serde_json::to_vec(&value).ok())
+        .flatten()
+}
+
+fn has_tagged_signature(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj.iter().any(|(key, v)| {
+            if SIGNATURE_KEYS.contains(&key.as_str()) {
+                v.as_str().is_some_and(|s| {
+                    aisix_gateway::tool_calls::untag_thought_signature(s).is_some()
+                })
+            } else {
+                !PAYLOAD_KEYS.contains(&key.as_str()) && has_tagged_signature(v)
+            }
+        }),
+        Value::Array(items) => items.iter().any(has_tagged_signature),
+        _ => false,
+    }
+}
+
+/// Resolve every tagged signature under `value`; whether anything changed.
+fn resolve_tagged_signatures(value: &mut Value, provider_key: &str) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Object(obj) => {
+            if let Some(Value::Array(parts)) = obj.get_mut("parts") {
+                changed |= resolve_parts(parts, provider_key);
+            }
+            if let Some(Value::Array(calls)) = obj.get_mut("tool_calls") {
+                changed |= aisix_gateway::tool_calls::resolve_tagged_thought_signatures_in_calls(
+                    calls,
+                    provider_key,
+                );
+            }
+            for (key, child) in obj.iter_mut() {
+                if !PAYLOAD_KEYS.contains(&key.as_str()) {
+                    changed |= resolve_tagged_signatures(child, provider_key);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                changed |= resolve_tagged_signatures(item, provider_key);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// One turn's parts.
+fn resolve_parts(parts: &mut [Value], provider_key: &str) -> bool {
+    use aisix_gateway::tool_calls::{replayed_tagged_signature, ReplayedSignature};
+    let mut changed = false;
+    let mut calls = 0;
+    for part in parts {
+        let first_call = if part
+            .get("functionCall")
+            .or(part.get("function_call"))
+            .is_some()
+        {
+            calls += 1;
+            calls == 1
+        } else {
+            false
+        };
+        let Some(part) = part.as_object_mut() else {
+            continue;
+        };
+        for key in SIGNATURE_KEYS {
+            let Some(value) = part.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            match replayed_tagged_signature(value, provider_key) {
+                ReplayedSignature::Untagged => continue,
+                ReplayedSignature::Restored(signature) => {
+                    part.insert(key.into(), signature.into());
+                }
+                ReplayedSignature::Foreign if first_call => {
+                    part.insert(
+                        key.into(),
+                        aisix_gateway::tool_calls::PLACEHOLDER_THOUGHT_SIGNATURE.into(),
+                    );
+                }
+                ReplayedSignature::Foreign => {
+                    part.remove(key);
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Every `thoughtSignature` in a candidate, tagged with the provider key
+/// that issued it, so a replay can tell which key's upstream will accept
+/// it ([`with_signatures_for`]).
+fn tag_signatures(candidate: &mut Value, provider_key: &str) {
+    let Some(origin) = aisix_gateway::tool_calls::thought_signature_origin(provider_key) else {
+        return;
+    };
+    let parts = candidate
+        .pointer_mut("/content/parts")
+        .and_then(Value::as_array_mut);
+    for part in parts.into_iter().flatten() {
+        if let Some(Value::String(signature)) = part.get_mut("thoughtSignature") {
+            if let Some(tagged) =
+                aisix_gateway::tool_calls::tag_thought_signature_with_origin(signature, &origin)
+            {
+                *signature = tagged;
+            }
+        }
+    }
+}
+
+pub(crate) async fn chat(ctx: &BridgeContext, body: &Value) -> Result<ChatResponse, BridgeError> {
+    let resp = send(
+        ctx,
+        with_signatures_for(body, &ctx.provider_key_id),
+        Generation::Once,
+    )
+    .await?;
+    let header_tier = gemini_header_service_tier(resp.headers());
+    let raw: Value = aisix_gateway::upstream_json(resp).await?;
+    response(raw, &ctx.provider_key_id).map(|r| r.with_fallback_service_tier(header_tier))
+}
+
+fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeError> {
     if let Some(e) = in_band_error(&mut raw) {
         return Err(e);
+    }
+    if let Some(candidates) = raw.get_mut("candidates").and_then(Value::as_array_mut) {
+        for candidate in candidates {
+            tag_signatures(candidate, provider_key);
+        }
     }
     let (usage, service_tier) = usage(&raw)?;
     let mut choices = raw
@@ -545,7 +703,13 @@ pub(crate) async fn chat_stream(
     ctx: &BridgeContext,
     body: &Value,
 ) -> Result<ChatChunkStream, BridgeError> {
-    let resp = send(ctx, Cow::Borrowed(body), Generation::NativeStream).await?;
+    let resp = send(
+        ctx,
+        with_signatures_for(body, &ctx.provider_key_id),
+        Generation::NativeStream,
+    )
+    .await?;
+    let provider_key = ctx.provider_key_id.clone();
     let tier = gemini_header_service_tier(resp.headers());
     let mut bytes = aisix_gateway::upstream_sse_stream(resp);
     let stream = async_stream::try_stream! {
@@ -562,7 +726,7 @@ pub(crate) async fn chat_stream(
                 let SseEvent::Data(data) = event else {continue};
                 let raw: Value = serde_json::from_str(&data)
                     .map_err(|e| BridgeError::UpstreamDecode(format!("Gemini SSE data: {e}")))?;
-                for chunk in chunks(raw, &mut next_tool)? {
+                for chunk in chunks(raw, &mut next_tool, &provider_key)? {
                     yield chunk.with_fallback_service_tier(&tier);
                 }
             }
@@ -575,6 +739,7 @@ pub(crate) async fn chat_stream(
 fn chunks(
     mut frame: Value,
     next_tool: &mut HashMap<u32, (u64, bool)>,
+    provider_key: &str,
 ) -> Result<Vec<ChatChunk>, BridgeError> {
     if let Some(err) = in_band_error(&mut frame) {
         return Err(err);
@@ -597,6 +762,7 @@ fn chunks(
     let mut out = Vec::new();
     if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {
         for (position, mut candidate) in std::mem::take(candidates).into_iter().enumerate() {
+            tag_signatures(&mut candidate, provider_key);
             let mut chunk = base.clone();
             chunk.choice_index = candidate["index"].as_u64().unwrap_or(position as u64) as u32;
             let mut msg = project(&mut candidate);
@@ -671,6 +837,20 @@ impl ChunkRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_result_payload_keeps_a_signature_like_field() {
+        let tagged = aisix_gateway::tool_calls::tag_thought_signature("c2ln", "pk").unwrap();
+        let body = json!({"contents": [{"role": "user", "parts": [{"functionResponse": {
+            "name": "f",
+            "response": {"parts": [{"text": "x", "thoughtSignature": tagged}]}
+        }}]}]});
+        assert!(matches!(
+            with_signatures_for(&body, "other"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(passthrough_body(body.to_string().as_bytes(), "other"), None);
+    }
 
     #[test]
     fn invalid_native_usage_metadata_retains_only_the_parse_reason() {

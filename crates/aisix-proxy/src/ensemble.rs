@@ -317,7 +317,7 @@ impl ModelCaller for ProxyModelCaller<'_> {
                     Err(error) => return Ok(Err((initial, error))),
                 };
                 let attempt_req = req();
-                let upstream_req = match crate::effort_mapping::chat_request(&attempt_req, model) {
+                let upstream_req = match crate::chat::upstream_chat_request(&attempt_req, ctx) {
                     Cow::Owned(mapped) => mapped,
                     Cow::Borrowed(_) => attempt_req,
                 };

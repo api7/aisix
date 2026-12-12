@@ -16,8 +16,12 @@
 //! guardrail text extraction, content capture and usage extraction for both
 //! the request and the response (buffered or streamed). Detection never
 //! affects the relay itself — bodies are forwarded verbatim regardless,
-//! except that a Responses body loses the gateway's own context markers
-//! (`responses_affinity::passthrough_body`) —
+//! except that the gateway's own markers never reach the upstream: a
+//! Responses body loses its context markers
+//! (`responses_affinity::passthrough_body`), a Messages body its
+//! reasoning-state envelopes, and any body the thought signatures the
+//! Gemini ingress tagged (`gemini::native::passthrough_body`); a body that
+//! carries none keeps its bytes —
 //! and every extraction degrades to the whole lossy-UTF-8 body when the
 //! detected shape yields no text, so a mis-detected envelope loses no audit
 //! coverage. SSE upstream responses are always relayed incrementally;
@@ -725,9 +729,8 @@ async fn dispatch(
         incoming_headers.contains_key(slot) && forwards(slot)
     });
 
-    // The one rewrite of a relayed body: a Responses body loses the
-    // gateway's own markers, which no upstream can read, before anything
-    // else reads it.
+    // The rewrites of a relayed body: the gateway's own markers, which no
+    // upstream can read, go before anything else reads it.
     let body_bytes = match protocol {
         PassthroughProtocol::OpenaiResponses => crate::responses_affinity::passthrough_body(
             snapshot,
@@ -762,6 +765,16 @@ async fn dispatch(
         }
         _ => body_bytes,
     };
+    // A thought signature the Gemini ingress tagged goes back only as the
+    // upstream that issued it can read it.
+    let body_bytes = crate::gemini::native::passthrough_body(
+        &body_bytes,
+        pk_entry
+            .as_ref()
+            .filter(|_| !caller_credential)
+            .map_or("", |pk| pk.id.as_str()),
+    )
+    .map_or(body_bytes, Bytes::from);
     crate::usage_attr::note_failure_request(snapshot, || {
         String::from_utf8_lossy(&body_bytes).into_owned()
     });

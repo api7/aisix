@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient, ProxyClient, SeedClient, slsLogsFor, spawnApp, startMockSls, startOpenAiUpstream,
-  waitConfigPropagation, waitForSlsLog, type MockSls, type OpenAiUpstream, type SpawnedApp,
+  taggedThoughtSignature, waitConfigPropagation, waitForSlsLog, type MockSls, type OpenAiUpstream, type SpawnedApp,
 } from "../harness/index.js";
 
 const CALLER = "native-gemini-caller";
@@ -67,6 +67,13 @@ const GOOGLE_ERROR = {
     ] }],
   },
 };
+
+const keyIds: Record<string, string> = {};
+/** `value` with every `thoughtSignature` as the gateway tags it for `alias`'s provider key. */
+function tagged<T>(value: T, alias: string): T {
+  return JSON.parse(JSON.stringify(value), (name, v) =>
+    name === "thoughtSignature" && typeof v === "string" ? taggedThoughtSignature(v, keyIds[alias]) : v);
+}
 
 describe("native Gemini generation", () => {
   let app: SpawnedApp | undefined;
@@ -160,6 +167,7 @@ describe("native Gemini generation", () => {
           ...(alias === "mask" ? { param_constraints: { temperature_max: 0.5 } } : {}),
         },
       });
+      keyIds[alias] = pk.id;
       const model = await seed.createModel({
         display_name: alias, provider: "openai", provider_key_id: pk.id,
         model_name: "gemini-upstream",
@@ -216,7 +224,7 @@ describe("native Gemini generation", () => {
     for (const [request, expected] of [[ASK, ANSWER], [TOOL_RESULT, FINAL]] as const) {
       const res = await call("tools", "generateContent", request);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual(expected);
+      expect(await res.json()).toEqual(tagged(expected, "tools"));
       const sent = upstreams.tools.receivedRequests.at(-1)!;
       expect(sent.method).toBe("POST");
       expect(sent.path).toBe("/v1beta/models/gemini-upstream:generateContent");
@@ -244,7 +252,7 @@ describe("native Gemini generation", () => {
         expect(done).toBe(false);
         wire += value;
       }
-      expect(JSON.parse(wire.match(/^data:([^\n]*)/m)![1])).toEqual(STREAM[0]);
+      expect(JSON.parse(wire.match(/^data:([^\n]*)/m)![1])).toEqual(tagged(STREAM[0], "stream"));
     } finally {
       releaseFirstEvent();
     }
@@ -255,7 +263,7 @@ describe("native Gemini generation", () => {
     }
     const frames = wire.split(/\r?\n/).filter((l) => l.startsWith("data:"))
       .map((line) => JSON.parse(line.slice(5)));
-    expect(frames).toEqual(STREAM);
+    expect(frames).toEqual(tagged(STREAM, "stream"));
     const [sent] = upstreams.stream.receivedRequests;
     expect(sent.headers["x-goog-api-key"]).toBe(UPSTREAM_KEY);
     expect(sent.headers.authorization).toBeUndefined();
@@ -368,7 +376,8 @@ describe("native Gemini generation", () => {
     const body = await res.json();
     expect(body.candidates[0].content.parts).toEqual([
       { text: "[EMAIL_REDACTED]" },
-      { functionCall: { name: "notify", args: { to: "[EMAIL_REDACTED]" } }, thoughtSignature: "c2lnbmF0dXJl" },
+      { functionCall: { name: "notify", args: { to: "[EMAIL_REDACTED]" } },
+        thoughtSignature: taggedThoughtSignature("c2lnbmF0dXJl", keyIds.mask) },
     ]);
     const sent = JSON.parse(upstreams.mask.receivedRequests[0].body);
     expect(sent.contents[0].parts[0].text).toBe("Write to [EMAIL_REDACTED]");
@@ -379,7 +388,7 @@ describe("native Gemini generation", () => {
     if (!app) return ctx.skip();
     const res = await call("nativeonly", "generateContent", ASK);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual(ANSWER);
+    expect(await res.json()).toEqual(tagged(ANSWER, "nativeonly"));
   });
 
   test.for(["nativeonly", "undeclared", "azure"])("%s preserves named function choices on its wire", async (alias, ctx) => {
@@ -462,7 +471,7 @@ describe("native Gemini generation", () => {
     expect(res.status).toBe(200);
     const frames = (await res.text()).split(/\r?\n/).filter((line) => line.startsWith("data:"))
       .map((line) => JSON.parse(line.slice(5)));
-    expect(frames).toEqual([STREAM[0], GOOGLE_ERROR]);
+    expect(frames).toEqual([tagged(STREAM[0], "streamerror"), GOOGLE_ERROR]);
   });
 
   test("keeps the Google service error's HTTP status consistent with its JSON body", async (ctx) => {

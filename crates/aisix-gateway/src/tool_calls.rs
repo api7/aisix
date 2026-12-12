@@ -488,6 +488,179 @@ pub fn decode_signature(encoded: &str) -> String {
     signature
 }
 
+/// Leads the bytes of a thought signature tagged with its origin
+/// ([`tag_thought_signature`]).
+const TAGGED_SIGNATURE_MAGIC: &[u8] = b"aisix:thought-signature-origin:v1:";
+
+/// How every tagged thought signature begins once encoded (the base64 of
+/// `aisix:`), so a raw body can be skipped without parsing it.
+pub const TAGGED_THOUGHT_SIGNATURE_PREFIX: &str = "YWlzaXg6";
+
+fn lenient_base64(alphabet: &base64::alphabet::Alphabet) -> base64::engine::GeneralPurpose {
+    base64::engine::GeneralPurpose::new(
+        alphabet,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    )
+}
+
+/// A Gemini thought signature (standard base64) carried as a value that
+/// also records `origin`, an origin tag ([`thought_signature_origin`]):
+/// the standard, padded base64 of the magic bytes, the tag and the
+/// signature's own bytes. It stays valid base64 because Google's client
+/// SDKs decode a part's `thoughtSignature` into bytes and encode it again
+/// when they send it back (in either alphabet). An already tagged value
+/// (from a gateway behind this one) is wrapped again, so each gateway
+/// unwraps its own layer. `None` when the signature is not canonical
+/// standard base64, which could not be restored byte for byte.
+pub fn tag_thought_signature_with_origin(signature: &str, origin: &str) -> Option<String> {
+    use base64::Engine as _;
+    let standard = base64::engine::general_purpose::STANDARD;
+    let bytes = standard.decode(signature).ok()?;
+    if standard.encode(&bytes) != signature || origin.len() != ORIGIN_LEN {
+        return None;
+    }
+    let mut tagged = TAGGED_SIGNATURE_MAGIC.to_vec();
+    tagged.extend_from_slice(origin.as_bytes());
+    tagged.extend_from_slice(&bytes);
+    Some(standard.encode(tagged))
+}
+
+/// [`tag_thought_signature_with_origin`] for a signature issued through
+/// `provider_key` (its id).
+pub fn tag_thought_signature(signature: &str, provider_key: &str) -> Option<String> {
+    tag_thought_signature_with_origin(signature, &thought_signature_origin(provider_key)?)
+}
+
+/// A tagged thought signature's origin tag and the original signature, or
+/// `None` for any other value (a signature as Google issued it).
+pub fn untag_thought_signature(value: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let decode = |s: &str| {
+        [base64::alphabet::STANDARD, base64::alphabet::URL_SAFE]
+            .iter()
+            .find_map(|alphabet| lenient_base64(alphabet).decode(s).ok())
+    };
+    // Look at the marker before decoding a signature of several kilobytes.
+    let head = value.get(..48).unwrap_or(value);
+    if !decode(head)?.starts_with(TAGGED_SIGNATURE_MAGIC) {
+        return None;
+    }
+    let bytes = decode(value)?;
+    let rest = bytes.strip_prefix(TAGGED_SIGNATURE_MAGIC)?;
+    let (origin, signature) = rest.split_at_checked(ORIGIN_LEN)?;
+    Some((
+        String::from_utf8(origin.to_vec()).ok()?,
+        base64::engine::general_purpose::STANDARD.encode(signature),
+    ))
+}
+
+/// What a replayed thought-signature value becomes for an upstream reached
+/// through `target_provider_key`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplayedSignature {
+    /// Not tagged: replayed as it is, as before tags existed.
+    Untagged,
+    /// Tagged by the target's own provider key: the original signature.
+    Restored(String),
+    /// Tagged by another provider key, whose signature the target refuses.
+    Foreign,
+}
+
+/// Judge one replayed thought-signature value for `target_provider_key`.
+pub fn replayed_tagged_signature(value: &str, target_provider_key: &str) -> ReplayedSignature {
+    match untag_thought_signature(value) {
+        None => ReplayedSignature::Untagged,
+        Some((origin, signature))
+            if thought_signature_origin(target_provider_key).as_deref() == Some(&origin) =>
+        {
+            ReplayedSignature::Restored(signature)
+        }
+        Some(_) => ReplayedSignature::Foreign,
+    }
+}
+
+/// Where a replayed tool call may carry its thought signature: the slot
+/// Google's OpenAI-compatible endpoint uses, and the
+/// `provider_specific_fields` on the call or its function that
+/// [`replayed_thought_signature`] also reads.
+const REPLAYED_SIGNATURE_SLOTS: [(&str, &str); 3] = [
+    ("/extra_content/google", "thought_signature"),
+    ("/provider_specific_fields", "thought_signature"),
+    ("/function/provider_specific_fields", "thought_signature"),
+];
+
+/// `req` with every tagged thought signature in an assistant tool call
+/// ([`REPLAYED_SIGNATURE_SLOTS`]) resolved for `target_provider_key`: the
+/// original signature when that key issued it; otherwise Google's
+/// placeholder on the turn's first call and nothing on the others. Only a
+/// gateway hands tagged values out (the Gemini `generateContent` ingress),
+/// and no upstream reads one. Borrowed back unchanged when nothing is
+/// tagged.
+pub fn chat_with_tagged_thought_signatures_resolved<'a>(
+    req: Cow<'a, ChatFormat>,
+    target_provider_key: &str,
+) -> Cow<'a, ChatFormat> {
+    let tagged = |call: &Value| {
+        REPLAYED_SIGNATURE_SLOTS.iter().any(|(parent, key)| {
+            call.pointer(parent)
+                .and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .is_some_and(|s| untag_thought_signature(s).is_some())
+        })
+    };
+    let any = req.messages.iter().any(|m| {
+        m.extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| calls.iter().any(tagged))
+    });
+    if !any {
+        return req;
+    }
+    let mut req = req.into_owned();
+    for m in &mut req.messages {
+        if let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            resolve_tagged_thought_signatures_in_calls(calls, target_provider_key);
+        }
+    }
+    Cow::Owned(req)
+}
+
+/// One assistant turn's tool calls with their tagged thought signatures
+/// resolved, as [`chat_with_tagged_thought_signatures_resolved`] does.
+/// Whether anything changed.
+pub fn resolve_tagged_thought_signatures_in_calls(
+    calls: &mut [Value],
+    target_provider_key: &str,
+) -> bool {
+    let mut changed = false;
+    for (position, call) in calls.iter_mut().enumerate() {
+        for (parent, key) in REPLAYED_SIGNATURE_SLOTS {
+            let Some(Value::Object(slot)) = call.pointer_mut(parent) else {
+                continue;
+            };
+            let Some(value) = slot.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            match replayed_tagged_signature(value, target_provider_key) {
+                ReplayedSignature::Untagged => continue,
+                ReplayedSignature::Restored(signature) => {
+                    slot.insert(key.into(), signature.into());
+                }
+                ReplayedSignature::Foreign if position == 0 => {
+                    slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
+                }
+                ReplayedSignature::Foreign => {
+                    slot.remove(key);
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Where Google's OpenAI-compatible endpoint puts a tool call's thought
 /// signature, on the response and on the replayed history alike.
 /// <https://ai.google.dev/gemini-api/docs/thought-signatures>
@@ -1205,6 +1378,73 @@ mod tests {
             chat_with_google_thought_signatures(Cow::Borrowed(&out), "pk"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn a_tagged_signature_survives_an_sdk_round_trip_and_goes_back_to_its_own_key() {
+        use base64::Engine as _;
+        let signature = "CiQBjz1rX+/aAA==";
+        let tagged = tag_thought_signature(signature, "ai-studio").unwrap();
+        assert!(tagged.starts_with(TAGGED_THOUGHT_SIGNATURE_PREFIX));
+        // Valid standard base64, so SDKs that decode it into bytes keep it.
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&tagged)
+            .unwrap();
+        assert_ne!(tagged, signature);
+        // An SDK may send the bytes back URL-safe.
+        let url_safe = base64::engine::general_purpose::URL_SAFE.encode(&bytes);
+        for value in [&tagged, &url_safe] {
+            assert_eq!(
+                replayed_tagged_signature(value, "ai-studio"),
+                ReplayedSignature::Restored(signature.into())
+            );
+            assert_eq!(
+                replayed_tagged_signature(value, "vertex"),
+                ReplayedSignature::Foreign
+            );
+        }
+        assert_eq!(
+            replayed_tagged_signature(signature, "ai-studio"),
+            ReplayedSignature::Untagged
+        );
+        // Not canonical base64: left untagged rather than altered.
+        assert_eq!(tag_thought_signature("abc", "ai-studio"), None);
+        let req: ChatFormat = serde_json::from_value(json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "provider_specific_fields": {"thought_signature": tagged},
+                 "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function",
+                 "function": {"name": "f", "arguments": "{}", "provider_specific_fields": {"thought_signature": tagged}}}
+            ]}]}))
+        .unwrap();
+        let calls = |key: &str| {
+            chat_with_tagged_thought_signatures_resolved(Cow::Borrowed(&req), key).messages[0].extra
+                ["tool_calls"]
+                .clone()
+        };
+        let same = calls("ai-studio");
+        assert_eq!(
+            same[0]["provider_specific_fields"]["thought_signature"],
+            signature
+        );
+        assert_eq!(
+            same[1]["function"]["provider_specific_fields"]["thought_signature"],
+            signature
+        );
+        let other = calls("vertex");
+        assert_eq!(
+            other[0]["provider_specific_fields"]["thought_signature"],
+            PLACEHOLDER_THOUGHT_SIGNATURE
+        );
+        assert!(other[1]["function"]["provider_specific_fields"]
+            .get("thought_signature")
+            .is_none());
+        // A gateway behind this one tagged it: wrapped again, unwrapped one layer.
+        let outer = tag_thought_signature(&tagged, "front").unwrap();
+        assert_eq!(
+            replayed_tagged_signature(&outer, "front"),
+            ReplayedSignature::Restored(tagged.clone())
+        );
     }
 
     #[test]
