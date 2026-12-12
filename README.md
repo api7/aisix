@@ -20,8 +20,7 @@ forever.
 [**Start free**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=ai-gateway) ·
 [**Documentation**](https://docs.api7.ai/ai-gateway/) ·
 [**Quickstart**](https://docs.api7.ai/ai-gateway/getting-started/gateway-quickstart) ·
-[**AISIX Enterprise and AISIX Cloud**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud) ·
-[**Roadmap**](ROADMAP.md)
+[**AISIX Enterprise and AISIX Cloud**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud)
 
 <br>
 
@@ -302,20 +301,6 @@ crates/
 ├── aisix-obs            tracing, metrics, access log, exporters
 └── aisix-server         the `aisix` binary — bootstrap + CLI
 ```
-
-## 🗺️ Roadmap
-
-Highlights on the [roadmap](ROADMAP.md); tracked live in
-[issues](https://github.com/api7/aisix/issues):
-
-- Semantic (embedding-similarity) response caching
-- More observability sinks — Langsmith, Helicone, Slack alerts
-- Prompt templates managed as gateway resources
-- Llama-Guard as a guardrail provider
-
-Shipped since this list was last written: the MCP gateway, the A2A agent gateway,
-OIDC/JWT inbound auth, Redis-backed distributed rate limiting, and the Lakera, Presidio,
-PII, and OpenAI Moderation guardrails — see **Features** above.
 
 ## 🛠️ Development
 

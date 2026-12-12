@@ -12,7 +12,6 @@ bug reports, feature requests, docs fixes, and code.
 - **Questions & ideas** — ask on
   [Discord](https://discord.gg/dUmRZ7Rvf); rough ideas are welcome there
   before they harden into an issue.
-- **Roadmap** — see [ROADMAP.md](ROADMAP.md) for where the project is headed.
 
 ## Development setup
 
