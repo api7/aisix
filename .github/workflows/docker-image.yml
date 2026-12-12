@@ -177,9 +177,7 @@ jobs:
           fi
           echo "scratch=$scratch" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
 
       - uses: ./.github/actions/setup-protoc
 
@@ -798,9 +796,7 @@ jobs:
             echo "::notice::OpenAPI publishing skipped because S3/CloudFront secrets are not configured."
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
         if: steps.openapi-secrets.outputs.enabled == 'true'
 
       - uses: ./.github/actions/setup-protoc

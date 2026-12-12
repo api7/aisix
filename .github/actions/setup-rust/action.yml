@@ -1,0 +1,25 @@
+name: setup-rust
+description: >-
+  Install the stable Rust toolchain with the runner's own rustup and make it
+  the default. Cargo invoked inside the repository still resolves the toolchain
+  pinned by rust-toolchain.toml.
+inputs:
+  components:
+    description: Space-separated rustup components to add to stable.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: rustup toolchain install stable
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        flags=()
+        for c in $COMPONENTS; do flags+=(--component "$c"); done
+        rustup toolchain install stable --profile minimal --no-self-update "${flags[@]}"
+        rustup default stable
+        if [ -z "${CARGO_INCREMENTAL+set}" ]; then echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"; fi
+        if [ -z "${CARGO_TERM_COLOR+set}" ]; then echo CARGO_TERM_COLOR=always >> "$GITHUB_ENV"; fi
+        rustc +stable --version --verbose

@@ -55,9 +55,7 @@ jobs:
             echo "::error::AISIX_E2E_OPENAI_API_KEY is absent from the real-provider-e2e environment."
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
       - name: build gateway for the smoke
