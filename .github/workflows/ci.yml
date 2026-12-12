@@ -33,12 +33,12 @@ jobs:
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
         run: scripts/is-latest-release-test.sh
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-deny
       - name: cargo deny check advisories
@@ -68,11 +68,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: regenerate schemas
         run: |
           # The dump only ever writes, so a file it STOPPED emitting (a
@@ -100,11 +100,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: generate Admin API OpenAPI
         run: |
           cargo run -p aisix-admin --bin dump-openapi > /tmp/admin-api.openapi.json
@@ -231,14 +231,14 @@ jobs:
       ETCD_AUTH_TTL_TEST_SECS: 5
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: install cargo-llvm-cov
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-llvm-cov
       - name: Start the authenticated etcds
@@ -374,12 +374,12 @@ jobs:
       AISIX_BUILD_VERSION: 0.0.0-ci
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: build
         run: cargo build -p aisix-server --bin aisix
       - uses: actions/upload-artifact@v7
@@ -484,7 +484,7 @@ jobs:
           # ERR_UNKNOWN_BUILTIN_MODULE. GitHub is also deprecating Node 20
           # on its runners.
           node-version: 22
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: pnpm/action-setup@v6.1.1
         with:
           # CI pins pnpm 11 (lockfile format v9); generate
           # tests/e2e/pnpm-lock.yaml with a pnpm that keeps that format.
@@ -591,11 +591,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2.9.3
       - uses: actions/setup-node@v6
         with:
           node-version: 22
