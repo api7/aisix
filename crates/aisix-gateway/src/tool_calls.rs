@@ -576,19 +576,35 @@ pub fn replayed_tagged_signature(value: &str, target_provider_key: &str) -> Repl
     }
 }
 
-/// `req` with every tagged thought signature in an assistant tool call's
-/// `extra_content.google.thought_signature` resolved for
-/// `target_provider_key`: the original signature when that key issued it;
-/// otherwise Google's placeholder on the turn's first call and nothing on
-/// the others. Only a gateway hands tagged values out (the Gemini
-/// `generateContent` ingress), and no upstream reads one. Borrowed back
-/// unchanged when nothing is tagged.
+/// Where a replayed tool call may carry its thought signature: the slot
+/// Google's OpenAI-compatible endpoint uses, and the
+/// `provider_specific_fields` on the call or its function that
+/// [`replayed_thought_signature`] also reads.
+const REPLAYED_SIGNATURE_SLOTS: [(&str, &str); 3] = [
+    ("/extra_content/google", "thought_signature"),
+    ("/provider_specific_fields", "thought_signature"),
+    ("/function/provider_specific_fields", "thought_signature"),
+];
+
+/// `req` with every tagged thought signature in an assistant tool call
+/// ([`REPLAYED_SIGNATURE_SLOTS`]) resolved for `target_provider_key`: the
+/// original signature when that key issued it; otherwise Google's
+/// placeholder on the turn's first call and nothing on the others. Only a
+/// gateway hands tagged values out (the Gemini `generateContent` ingress),
+/// and no upstream reads one. Borrowed back unchanged when nothing is
+/// tagged.
 pub fn chat_with_tagged_thought_signatures_resolved<'a>(
     req: Cow<'a, ChatFormat>,
     target_provider_key: &str,
 ) -> Cow<'a, ChatFormat> {
-    let tagged =
-        |call: &Value| google_signature(call).is_some_and(|s| untag_thought_signature(s).is_some());
+    let tagged = |call: &Value| {
+        REPLAYED_SIGNATURE_SLOTS.iter().any(|(parent, key)| {
+            call.pointer(parent)
+                .and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .is_some_and(|s| untag_thought_signature(s).is_some())
+        })
+    };
     let any = req.messages.iter().any(|m| {
         m.extra
             .get("tool_calls")
@@ -604,18 +620,23 @@ pub fn chat_with_tagged_thought_signatures_resolved<'a>(
             continue;
         };
         for (position, call) in calls.iter_mut().enumerate() {
-            let Some(value) = google_signature(call) else {
-                continue;
-            };
-            match replayed_tagged_signature(value, target_provider_key) {
-                ReplayedSignature::Untagged => {}
-                ReplayedSignature::Restored(signature) => set_google_signature(call, signature),
-                ReplayedSignature::Foreign if position == 0 => {
-                    set_google_signature(call, PLACEHOLDER_THOUGHT_SIGNATURE.to_string())
-                }
-                ReplayedSignature::Foreign => {
-                    if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                        google.remove("thought_signature");
+            for (parent, key) in REPLAYED_SIGNATURE_SLOTS {
+                let Some(Value::Object(slot)) = call.pointer_mut(parent) else {
+                    continue;
+                };
+                let Some(value) = slot.get(key).and_then(Value::as_str) else {
+                    continue;
+                };
+                match replayed_tagged_signature(value, target_provider_key) {
+                    ReplayedSignature::Untagged => {}
+                    ReplayedSignature::Restored(signature) => {
+                        slot.insert(key.into(), signature.into());
+                    }
+                    ReplayedSignature::Foreign if position == 0 => {
+                        slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
+                    }
+                    ReplayedSignature::Foreign => {
+                        slot.remove(key);
                     }
                 }
             }
@@ -1371,6 +1392,36 @@ mod tests {
         );
         // Not canonical base64: left untagged rather than altered.
         assert_eq!(tag_thought_signature("abc", "ai-studio"), None);
+        let req: ChatFormat = serde_json::from_value(json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "provider_specific_fields": {"thought_signature": tagged},
+                 "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function",
+                 "function": {"name": "f", "arguments": "{}", "provider_specific_fields": {"thought_signature": tagged}}}
+            ]}]}))
+        .unwrap();
+        let calls = |key: &str| {
+            chat_with_tagged_thought_signatures_resolved(Cow::Borrowed(&req), key).messages[0].extra
+                ["tool_calls"]
+                .clone()
+        };
+        let same = calls("ai-studio");
+        assert_eq!(
+            same[0]["provider_specific_fields"]["thought_signature"],
+            signature
+        );
+        assert_eq!(
+            same[1]["function"]["provider_specific_fields"]["thought_signature"],
+            signature
+        );
+        let other = calls("vertex");
+        assert_eq!(
+            other[0]["provider_specific_fields"]["thought_signature"],
+            PLACEHOLDER_THOUGHT_SIGNATURE
+        );
+        assert!(other[1]["function"]["provider_specific_fields"]
+            .get("thought_signature")
+            .is_none());
         // A gateway behind this one tagged it: wrapped again, unwrapped one layer.
         let outer = tag_thought_signature(&tagged, "front").unwrap();
         assert_eq!(

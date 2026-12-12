@@ -2187,7 +2187,7 @@ async fn dispatch(
                             },
                         );
                         won = Some(StreamWin {
-                            wire: target.wire(client).with_chat_audio(&ctx),
+                            wire: target.wire(client).for_attempt(&ctx),
                             model: model.clone(),
                             target_id: attempt.id.clone(),
                             provider_lc: provider.to_ascii_lowercase(),
@@ -3383,7 +3383,7 @@ async fn dispatch(
                         },
                     );
                     won_member_reservation = member_reservation;
-                    winner_wire = target.wire(client).with_chat_audio(&ctx);
+                    winner_wire = target.wire(client).for_attempt(&ctx);
                     upstream = Some(resp);
                     break;
                 }

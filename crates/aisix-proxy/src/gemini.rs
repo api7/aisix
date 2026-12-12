@@ -201,7 +201,12 @@ pub(crate) fn native_error(err: &BridgeError) -> Option<&Value> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
     OpenAi,
-    Converted { audio_mime: Option<&'static str> },
+    Converted {
+        audio_mime: Option<&'static str>,
+        /// The origin tag of the provider key that answered: the
+        /// signatures it issued are tagged with it.
+        origin: Option<[u8; 8]>,
+    },
     Native,
 }
 
@@ -212,14 +217,19 @@ impl Wire {
         } else if native {
             Self::Native
         } else {
-            Self::Converted { audio_mime: None }
+            Self::Converted {
+                audio_mime: None,
+                origin: None,
+            }
         }
     }
 
-    pub(crate) fn with_chat_audio(self, ctx: &aisix_gateway::BridgeContext) -> Self {
+    pub(crate) fn for_attempt(self, ctx: &aisix_gateway::BridgeContext) -> Self {
         match self {
             Self::Converted { .. } => Self::Converted {
                 audio_mime: ctx.chat_audio_mime.get().copied(),
+                origin: aisix_gateway::tool_calls::thought_signature_origin(&ctx.provider_key_id)
+                    .and_then(|o| o.into_bytes().try_into().ok()),
             },
             wire => wire,
         }
@@ -251,11 +261,12 @@ impl Wire {
                 );
             }
             Self::Native => native::render_response(&resp),
-            Self::Converted { audio_mime } => {
+            Self::Converted { audio_mime, origin } => {
                 let openai = crate::render::render_response(now, resp, &req.model);
                 response::unary(
                     serde_json::to_value(openai).expect("serializable chat completion"),
                     audio_mime,
+                    origin,
                 )
             }
         };
@@ -291,7 +302,7 @@ impl Encoder {
                 .map(|v| Event::default().data(v.to_string()));
         }
         let openai = crate::render::render_chunk(now, chunk, alias);
-        let Wire::Converted { audio_mime } = wire else {
+        let Wire::Converted { audio_mime, origin } = wire else {
             return Some(
                 Event::default()
                     .json_data(openai)
@@ -302,6 +313,7 @@ impl Encoder {
             .chunk(
                 serde_json::to_value(openai).expect("serializable chat chunk"),
                 audio_mime,
+                origin,
             )
             .map(|v| Event::default().data(v.to_string()))
     }

@@ -171,7 +171,9 @@ impl FunctionCall {
         }
     }
 
-    fn part(self) -> Option<Value> {
+    /// `origin`: the answering provider key's tag; when unknown (a cached
+    /// answer), the one the call's id records.
+    fn part(self, origin: Option<[u8; 8]>) -> Option<Value> {
         if self.name.is_empty() {
             return None;
         }
@@ -185,8 +187,12 @@ impl FunctionCall {
         }
         let mut part = json!({"functionCall":{"name":self.name,"args":args}});
         // The signature goes in `thoughtSignature`, not in the id, tagged
-        // with the origin the id records.
-        let (id, origin, from_id) = aisix_gateway::tool_calls::split_signed_id(&self.id);
+        // with its origin.
+        let (id, id_origin, from_id) = aisix_gateway::tool_calls::split_signed_id(&self.id);
+        let origin = origin
+            .as_ref()
+            .and_then(|o| std::str::from_utf8(o).ok())
+            .or(id_origin);
         if !id.is_empty() {
             part["functionCall"]["id"] = id.into();
         }
@@ -207,7 +213,7 @@ impl FunctionCall {
     }
 }
 
-pub(super) fn unary(chat: Value, audio_mime: Option<&str>) -> Value {
+pub(super) fn unary(chat: Value, audio_mime: Option<&str>, origin: Option<[u8; 8]>) -> Value {
     let mut candidates = Vec::new();
     for choice in chat["choices"].as_array().into_iter().flatten() {
         let msg = &choice["message"];
@@ -216,7 +222,7 @@ pub(super) fn unary(chat: Value, audio_mime: Option<&str>) -> Value {
         for call in msg["tool_calls"].as_array().into_iter().flatten() {
             let mut function = FunctionCall::default();
             function.append(call);
-            match function.part() {
+            match function.part(origin) {
                 Some(part) => parts.push(part),
                 None => malformed = true,
             }
@@ -233,7 +239,12 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub(super) fn chunk(&mut self, chat: Value, audio_mime: Option<&str>) -> Option<Value> {
+    pub(super) fn chunk(
+        &mut self,
+        chat: Value,
+        audio_mime: Option<&str>,
+        origin: Option<[u8; 8]>,
+    ) -> Option<Value> {
         let mut candidates = Vec::new();
         for choice in chat["choices"].as_array().into_iter().flatten() {
             let delta = &choice["delta"];
@@ -249,7 +260,7 @@ impl Stream {
             let mut malformed = false;
             if choice["finish_reason"].is_string() {
                 for (_, call) in self.calls.remove(&index).unwrap_or_default() {
-                    match call.part() {
+                    match call.part(origin) {
                         Some(p) => parts.push(p),
                         None => malformed = true,
                     }
@@ -297,7 +308,7 @@ mod tests {
              "function": {"name": "f", "arguments": "{}"},
              "extra_content": {"google": {"thought_signature": "kept"}}}
         ]}}]});
-        let out = unary(chat, None);
+        let out = unary(chat, None, None);
         let parts = &out["candidates"][0]["content"]["parts"];
         assert_eq!(parts[0]["functionCall"]["id"], "call_a");
         assert_eq!(parts[0]["thoughtSignature"], "ab+c/d==");

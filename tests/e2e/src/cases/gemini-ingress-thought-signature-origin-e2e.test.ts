@@ -37,6 +37,10 @@ const RESULTS = { role: "user", parts: [
 const CHAT_CALL = { id: "up-1", type: "function", function: { name: "weather", arguments: '{"city":"Paris"}' },
   extra_content: { google: { thought_signature: CHAT_SIG } } };
 
+const RELAYED_CALL = { id: `up-1__thought__${Buffer.from("chat-call").toString("base64url")}`, type: "function",
+  function: { name: "weather", arguments: '{"city":"Paris"}' },
+  provider_specific_fields: { thought_signature: CHAT_SIG } };
+
 type Received = { path: string; raw: string; body: any };
 
 describe("Gemini ingress thought-signature origin", () => {
@@ -55,6 +59,11 @@ describe("Gemini ingress thought-signature origin", () => {
       const body = JSON.parse(raw);
       const path = req.url!;
       received.push({ path, raw, body });
+      if (path.startsWith("/fail/")) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "try another key" } }));
+        return;
+      }
       if (path.startsWith("/native/")) {
         const answered = body.contents.some((t: any) => t.parts.some((p: any) => p.functionResponse));
         const parts = answered ? [{ text: "Sunny." }] : NATIVE_PARTS;
@@ -75,6 +84,8 @@ describe("Gemini ingress thought-signature origin", () => {
         return;
       }
       const answered = body.messages.some((m: any) => m.role === "tool");
+      // An upstream that already carries the signature in its call id.
+      const call = path.startsWith("/relay/") ? RELAYED_CALL : CHAT_CALL;
       const meta = { id: "chatcmpl-1", model: "gemini-upstream", created: 1 };
       if (body.stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -83,7 +94,7 @@ describe("Gemini ingress thought-signature origin", () => {
         if (answered) {
           event({ role: "assistant", content: "Sunny." }, "stop");
         } else {
-          event({ role: "assistant", tool_calls: [{ ...CHAT_CALL, index: 0 }] });
+          event({ role: "assistant", tool_calls: [{ ...call, index: 0 }] });
           event({}, "tool_calls");
         }
         res.end("data: [DONE]\n\n");
@@ -92,25 +103,29 @@ describe("Gemini ingress thought-signature origin", () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ...meta, object: "chat.completion", choices: [{ index: 0,
         message: answered ? { role: "assistant", content: "Sunny." }
-          : { role: "assistant", content: null, tool_calls: [CHAT_CALL] },
+          : { role: "assistant", content: null, tool_calls: [call] },
         finish_reason: answered ? "stop" : "tool_calls" }] }));
     });
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
-    for (const alias of ["native-a", "native-a2", "chat-b", "chat-b2"]) {
+    for (const alias of ["native-a", "native-a2", "native-down", "chat-b", "chat-b2", "relay"]) {
       const native = alias.startsWith("native");
+      const root = alias === "native-down" ? "fail" : native ? "native" : alias === "relay" ? "relay" : "chat";
       const pk = await seed.createProviderKey({
         display_name: alias, api_key: "upstream-key",
         ...(native
-          ? { api_base: `${base}/native/v1beta`, apis: { gemini: {} } }
-          : { api_base: `${base}/chat/v1` }),
+          ? { api_base: `${base}/${root}/v1beta`, apis: { gemini: {} } }
+          : { api_base: `${base}/${root}/v1` }),
       });
       keyIds[alias] = pk.id;
       await seed.createModel({ display_name: alias, provider: "openai", provider_key_id: pk.id, model_name: "gemini-upstream" });
     }
-    await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: Object.keys(keyIds) });
+    await seed.createModel({ display_name: "failover",
+      routing: { strategy: "failover", targets: [{ model: "native-down" }, { model: "native-a" }] } });
+    await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"),
+      allowed_models: [...Object.keys(keyIds), "failover"] });
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
@@ -150,7 +165,7 @@ describe("Gemini ingress thought-signature origin", () => {
   /** The assistant tool calls the Chat Completions upstream received last. */
   function lastChatCalls(): any[] {
     const last = received.at(-1)!;
-    expect(last.path).toBe("/chat/v1/chat/completions");
+    expect(last.path).toMatch(/^\/(chat|relay)\/v1\/chat\/completions$/);
     return last.body.messages.find((m: any) => m.tool_calls).tool_calls;
   }
 
@@ -197,6 +212,35 @@ describe("Gemini ingress thought-signature origin", () => {
       expect(signatures(lastNativeTurn())).toEqual([PLACEHOLDER_THOUGHT_SIGNATURE]);
     });
   }
+
+  for (const stream of [false, true]) {
+    test(`bridged ${stream ? "streamed" : "unary"}: a signature the upstream carried in its call id is tagged with the answering key`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const parts = (await generate("relay", [ASK], stream)).filter((p) => p.functionCall);
+      expect(parts).toEqual([{
+        functionCall: { id: "up-1", name: "weather", args: { city: "Paris" } },
+        thoughtSignature: taggedThoughtSignature(CHAT_SIG, keyIds.relay),
+      }]);
+      const history = [ASK, { role: "model", parts }, { role: "user", parts: [RESULTS.parts[0]] }];
+      await generate("relay", history, stream);
+      expect(lastChatCalls()[0].extra_content).toEqual({ google: { thought_signature: CHAT_SIG } });
+    });
+  }
+
+  test("each failover attempt gets what its own key accepts", async (ctx) => {
+    if (!app) return ctx.skip();
+    const parts = await generate("native-a", [ASK]);
+    const before = received.length;
+    await generate("failover", [ASK, { role: "model", parts }, RESULTS]);
+    const attempts = received.slice(before).map((r) => ({
+      path: r.path.split("/")[1],
+      signatures: signatures(r.body.contents.find((t: any) => t.role === "model").parts),
+    }));
+    expect(attempts).toEqual([
+      { path: "fail", signatures: [undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined] },
+      { path: "native", signatures: [THOUGHT_SIG, TEXT_SIG, CALL_SIG, undefined] },
+    ]);
+  });
 
   test("an untagged signature is replayed as it is to every key", async (ctx) => {
     if (!app) return ctx.skip();
