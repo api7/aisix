@@ -153,7 +153,7 @@ Deliberate exceptions, each for its own reason:
 - The Claude Code billing-header line is stripped from `system`: it is client billing metadata no model reads, and left in it costs the upstream's prompt cache.
 - An ensemble judge's sampling parameters are the gateway's own, not the caller's.
 - A single empty-string `stop` is skipped on Converse, which rejects it.
-- The Responses → Chat Completions bridge carries the fields Codex sends; the rest of the Responses API is out of its scope.
+- The Responses → Chat Completions bridge drops every Responses field it does not translate (`RESPONSES_FIELDS` in `responses_bridge.rs`) rather than refusing it; only a top-level field the Responses API does not define goes into the chat request as on the chat ingress.
 
 Two shared mechanics carry the rule across bridges. A bridge whose upstream takes tools but not the legacy `functions` / `function_call` runs the request through `aisix_gateway::tool_calls::legacy_functions_as_tools` and renders the answer back with the `LegacyFunctionCalling` it returns. A multi-choice answer is `ChatResponse::message` plus `more_choices`, and a stream keys each chunk by `ChatChunk::choice_index`; a renderer whose protocol holds one answer reads a chunk through `ChatChunk::first_choice_only`.
 

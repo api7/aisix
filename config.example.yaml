@@ -687,8 +687,11 @@ shutdown:
 # key of the same team. At least 32 bytes, and the same on every gateway
 # serving the same callers. Read when the resource source carries no
 # `id_signing_key` resource; without either, the files, batches,
-# fine-tuning and videos endpoints answer 503. Changing it invalidates every id handed
-# out under the old one. A secret — set it through the environment rather
+# fine-tuning and videos endpoints answer 503. The same secret seals the
+# reasoning state a translated `/v1/responses` turn hands the client to
+# replay; without it that state is not carried. Changing it invalidates every
+# id handed out under the old one, and the state carried by ongoing
+# conversations. A secret — set it through the environment rather
 # than this file:
 #   AISIX_ID_SIGNING_KEY="$(openssl rand -base64 32)"
 # id_signing_key: "<at least 32 bytes>"

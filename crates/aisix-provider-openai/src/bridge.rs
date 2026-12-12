@@ -44,7 +44,7 @@ use crate::overrides::{
 };
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_system_policy, response_into_chat_response, stream_chunk_into_chat_chunks,
+    messages_with_system_policy, response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
@@ -72,6 +72,26 @@ fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
         DeveloperRoleMode::Preserve
     } else {
         DeveloperRoleMode::MapToSystem
+    }
+}
+
+/// The request with its tool-call thought signatures shaped for the target.
+/// Google's OpenAI-compatible endpoint (a key of the `google` provider)
+/// takes them in `extra_content.google.thought_signature`; every other
+/// target sees base ids only.
+fn with_thought_signatures_for_target<'a>(
+    req: std::borrow::Cow<'a, ChatFormat>,
+    ctx: &BridgeContext,
+) -> std::borrow::Cow<'a, ChatFormat> {
+    if ctx
+        .provider_key
+        .provider
+        .trim()
+        .eq_ignore_ascii_case("google")
+    {
+        aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
+    } else {
+        aisix_gateway::tool_calls::chat_without_thought_signatures(req)
     }
 }
 
@@ -578,7 +598,7 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -632,7 +652,10 @@ impl Bridge for OpenAiBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
                     .await?;
-            Ok(response_into_chat_response(parsed).with_fallback_service_tier(header_tier))
+            Ok(
+                response_into_chat_response_from(parsed, &ctx.provider_key_id)
+                    .with_fallback_service_tier(header_tier),
+            )
         })
         .await
     }
@@ -839,7 +862,7 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -902,7 +925,8 @@ impl Bridge for OpenAiBridge {
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier);
+        let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -911,13 +935,13 @@ fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
     header_tier: Option<aisix_gateway::ServiceTier>,
+    mut tool_call_indexer: ToolCallIndexer,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
         'outer: while let Some(next) = stream.next().await {
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;

@@ -1,7 +1,7 @@
 //! Google Gemini response fields shared by Vertex AI and the Gemini API.
 
 mod request;
-mod response;
+pub(crate) mod response;
 mod tools;
 
 /// Translation between Chat and Gemini GenerateContent.

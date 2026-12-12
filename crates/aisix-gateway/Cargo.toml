@@ -26,6 +26,8 @@ http.workspace = true
 dashmap.workspace = true
 tracing.workspace = true
 base64.workspace = true
+# Sealing the reasoning-state envelope (`reasoning_envelope`).
+ring.workspace = true
 url.workspace = true
 # The environment-proxy matcher reqwest itself uses, so `ssrf` knows which
 # caller-supplied URLs a proxy will take, and the CONNECT tunnel reqwest

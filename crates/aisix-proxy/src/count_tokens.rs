@@ -809,7 +809,12 @@ async fn count_tokens_to_target(
     let attempt_started = Instant::now();
     let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
-    if let Some(bridge) = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model) {
+    let platform = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model);
+    // Counted for the history `/v1/messages` would send this target.
+    let replayed =
+        crate::dispatch::replay_native_envelopes(state, snapshot, model, platform.is_some(), body);
+    let body = replayed.as_ref();
+    if let Some(bridge) = platform {
         return platform_count_tokens(
             state,
             bridge,

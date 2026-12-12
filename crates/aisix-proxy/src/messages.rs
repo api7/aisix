@@ -1079,6 +1079,16 @@ async fn dispatch_to_target(
     // Claude on Bedrock or Vertex AI is both: it is not Anthropic's API, and
     // it verifies thinking signatures exactly as Anthropic's API does.
     let platform = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model);
+    let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
+    // A natively forwarded history gets back the reasoning state its own
+    // key sealed, and never an envelope; a translated one is unpacked by
+    // the parse in `cross_provider_dispatch`.
+    let replayed = if speaks_anthropic {
+        crate::dispatch::replay_native_envelopes(state, snapshot, model, platform.is_some(), body)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    let body = replayed.as_ref();
     let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
         aisix_provider_anthropic::strip_unsigned_thinking_blocks(body)
     } else if platform.is_some() {
@@ -1093,7 +1103,6 @@ async fn dispatch_to_target(
     } else {
         aisix_provider_anthropic::strip_billing_header_attribution(body)
     };
-    let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
     let (mapped, mapped_effort) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
     // One owned-or-borrowed body for this target: a rewrite either step
     // made is the copy the passthrough edits in place, rather than a copy
@@ -1200,6 +1209,7 @@ async fn anthropic_passthrough_dispatch(
     input_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Result<DispatchOutcome, ProxyError> {
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
+    let platform_is_some = platform.is_some();
 
     // The outbound body exists only as its wire bytes past this block: they
     // are what reqwest holds for the upstream wait, next to the caller's
@@ -1626,6 +1636,7 @@ async fn anthropic_passthrough_dispatch(
             model_name.to_string(),
             content_cap,
             Some(estimator),
+            ReasoningSealer::for_target(state, snapshot, model, platform_is_some, pk_id),
             move |usage| {
                 // Streaming responses that got this far are 200 — the
                 // !status.is_success() guard above returned early on
@@ -1946,6 +1957,15 @@ async fn anthropic_passthrough_dispatch(
         // than the one it was asked for (a dated snapshot, a server-side
         // remap), and the caller still addressed the alias.
         crate::model_echo::restamp_body(&mut json_body, model_name);
+        if let Some(sealer) =
+            ReasoningSealer::for_target(state, snapshot, model, platform_is_some, pk_id)
+        {
+            aisix_provider_anthropic::seal_reasoning_blocks(
+                &mut json_body,
+                &sealer.key,
+                &sealer.provider_key,
+            );
+        }
 
         // #932: mask-action PII rules rewrite the passthrough response body
         // (text blocks + tool_use input) AFTER the block check passes.
@@ -2343,8 +2363,9 @@ async fn cross_provider_dispatch(
 ) -> Result<DispatchOutcome, ProxyError> {
     use aisix_gateway::Bridge;
     use aisix_provider_anthropic::{
-        chat_response_into_anthropic_json, wire::parse_inbound_request_with,
-        wire::translate_extras_to_openai_shape_with, wire::CacheMarkers, AnthropicSseEncoder,
+        chat_response_into_anthropic_json_with, messages_turn_envelope,
+        parse_inbound_request_replaying, wire::translate_extras_to_openai_shape_with,
+        wire::CacheMarkers, AnthropicSseEncoder, EnvelopeReplay,
     };
     use std::sync::Arc;
 
@@ -2406,8 +2427,19 @@ async fn cross_provider_dispatch(
     } else {
         CacheMarkers::Drop
     };
-    let mut chat = parse_inbound_request_with(body, markers)
-        .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
+    // Reasoning state a turn carries back in an envelope goes to this
+    // attempt only as far as its provider key can read it.
+    let envelope_key = crate::job_ids::envelope_key(state, snapshot);
+    let state_provider_key = provider_key_id.to_owned();
+    let mut chat = parse_inbound_request_replaying(
+        body,
+        markers,
+        EnvelopeReplay {
+            key: envelope_key.as_ref(),
+            provider_key: &state_provider_key,
+        },
+    )
+    .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
     // Force the bridge dispatch to use the operator's display name
     // (`model_name`) so the bridge can re-resolve the upstream id
     // through `ctx.model.upstream_model()` exactly like chat.rs does.
@@ -2495,7 +2527,8 @@ async fn cross_provider_dispatch(
         state.runtime_status.mark_healthy(model_id);
 
         let message_id = format!("msg_{}", Uuid::new_v4().simple());
-        let encoder = AnthropicSseEncoder::new(message_id, model_name, 0);
+        let encoder = AnthropicSseEncoder::new(message_id, model_name, 0)
+            .with_state_carrier(envelope_key.clone(), &state_provider_key);
         let state_for_telem = state.clone();
         let request_id_for_telem = request_id.to_string();
         let model_id_for_telem = model_id.to_string();
@@ -2841,7 +2874,9 @@ async fn cross_provider_dispatch(
     // Capture the prompt (the Anthropic request body) + assembled assistant
     // text for content-capturing exporters (gated); threaded to `fan_out` via
     // `DispatchOutcome`, never to the CP sink.
-    let mut json = chat_response_into_anthropic_json(&resp, model_name);
+    let envelope =
+        messages_turn_envelope(&resp.message, &state_provider_key, envelope_key.as_ref());
+    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref());
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
@@ -4253,6 +4288,7 @@ pub(crate) fn anthropic_stream_usage_stats(event: &Value) -> Option<aisix_gatewa
 /// unit — every conforming parser buffers to the blank-line terminator
 /// anyway — so holding a partial one back is not observable to a client,
 /// and `buf` retains only that partial tail.
+#[cfg(test)]
 fn drain_anthropic_sse_frames(
     buf: &mut Vec<u8>,
     acc: &mut AnthropicStreamUsage,
@@ -4260,6 +4296,56 @@ fn drain_anthropic_sse_frames(
     first_token_seen: &mut bool,
     client_facing_model: &str,
     out: &mut Vec<u8>,
+) -> bool {
+    drain_anthropic_sse_frames_sealed(
+        buf,
+        acc,
+        attempt_started,
+        first_token_seen,
+        client_facing_model,
+        out,
+        None,
+    )
+}
+
+/// The key and provider key a non-Claude Messages endpoint's reasoning
+/// signatures are sealed for ([`aisix_provider_anthropic::seal_reasoning_blocks`]).
+pub(crate) struct ReasoningSealer {
+    key: aisix_gateway::reasoning_envelope::EnvelopeKey,
+    provider_key: String,
+}
+
+impl ReasoningSealer {
+    /// `None` for a Claude target and without a key: then the endpoint's
+    /// own signatures reach the client as it sent them.
+    fn for_target(
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+        model: &aisix_core::Model,
+        platform: bool,
+        provider_key: &str,
+    ) -> Option<Self> {
+        if crate::dispatch::messages_reach_claude(snapshot, model, platform) {
+            return None;
+        }
+        Some(Self {
+            key: crate::job_ids::envelope_key(state, snapshot)?,
+            provider_key: provider_key.to_owned(),
+        })
+    }
+}
+
+/// [`drain_anthropic_sse_frames`] that also seals the reasoning signatures
+/// and redacted data of the frames it forwards when `sealer` is set.
+#[allow(clippy::too_many_arguments)]
+fn drain_anthropic_sse_frames_sealed(
+    buf: &mut Vec<u8>,
+    acc: &mut AnthropicStreamUsage,
+    attempt_started: Instant,
+    first_token_seen: &mut bool,
+    client_facing_model: &str,
+    out: &mut Vec<u8>,
+    sealer: Option<&ReasoningSealer>,
 ) -> bool {
     let mut message_stop = false;
     while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
@@ -4269,9 +4355,34 @@ fn drain_anthropic_sse_frames(
         // guardrail scans, and a payload split over several `data:` lines
         // parses only once they are joined (#1100).
         if let Some(payload) = crate::redact::frame_payload(&frame) {
-            if let Ok(json) = serde_json::from_str::<Value>(payload.trim()) {
+            if let Ok(mut json) = serde_json::from_str::<Value>(payload.trim()) {
                 message_stop |= json.get("type").and_then(Value::as_str) == Some("message_stop");
                 update_anthropic_usage(acc, &json, attempt_started, first_token_seen);
+                let sealed = sealer
+                    .filter(|s| {
+                        aisix_provider_anthropic::seal_reasoning_event(
+                            &mut json,
+                            &s.key,
+                            &s.provider_key,
+                        )
+                    })
+                    .and_then(|_| {
+                        let data = serde_json::to_string(&json).ok()?;
+                        // A payload the upstream split over several `data:`
+                        // lines is rewritten as one frame of its own rather
+                        // than relayed unsealed.
+                        crate::model_echo::splice_sse_frame(&frame, |_| {
+                            Some(data.clone().into_bytes())
+                        })
+                        .or_else(|| {
+                            let event = json.get("type").and_then(Value::as_str)?;
+                            Some(format!("event: {event}\ndata: {data}\n\n").into_bytes())
+                        })
+                    });
+                if let Some(sealed) = sealed {
+                    out.extend_from_slice(&sealed);
+                    continue;
+                }
             }
         }
         match crate::model_echo::restamp_sse_frame(
@@ -4439,6 +4550,9 @@ fn build_anthropic_passthrough_stream<S, F>(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `AnthropicStreamGuard::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    // Set for a non-Claude endpoint: its thinking signatures and redacted
+    // data reach the client sealed for this provider key.
+    sealer: Option<ReasoningSealer>,
     on_complete: F,
 ) -> AnthropicDeliveryCounter<reqwest::Result<Bytes>>
 where
@@ -4499,13 +4613,14 @@ where
                 // trailing remainder until its terminator arrives.
                 buf.extend_from_slice(bytes);
                 let mut forward: Vec<u8> = Vec::new();
-                message_stop_seen |= drain_anthropic_sse_frames(
+                message_stop_seen |= drain_anthropic_sse_frames_sealed(
                     &mut buf,
                     guard.usage(),
                     attempt_started,
                     &mut first_token_seen,
                     &model_label,
                     &mut forward,
+                    sealer.as_ref(),
                 );
                 // Bound the frame buffer (PR #436 audit MEDIUM-2). The
                 // happy path drains complete frames above, so `buf`
@@ -5083,6 +5198,7 @@ mod tests {
             Instant::now(),
             None,
             "model".into(),
+            None,
             None,
             None,
             move |usage| {

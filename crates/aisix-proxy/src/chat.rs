@@ -6712,6 +6712,11 @@ where
                     if reported && chunk.finish_reason.is_none() && chunk.has_no_payload() {
                         continue;
                     }
+                    // Another publisher's reasoning state has no place on
+                    // this wire; a chunk carrying only that is not a frame.
+                    if chunk.carries_only_internal_state() {
+                        continue;
+                    }
                     Some(chunk)
                 }
                 Err(err) => {
@@ -7681,6 +7686,7 @@ mod complete_on_drop_tests {
         let req = aisix_gateway::chat::ChatFormat::new(
             "relay-model",
             vec![aisix_gateway::chat::ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: aisix_gateway::chat::Role::User,
                 content: Some("Hello".into()),
                 content_blocks: None,
@@ -8011,6 +8017,7 @@ mod complete_on_drop_tests {
             id: "id".into(),
             model: "relay-model".into(),
             message: aisix_gateway::chat::ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: aisix_gateway::chat::Role::Assistant,
                 content: Some(text.into()),
                 content_blocks: None,
@@ -8028,6 +8035,7 @@ mod complete_on_drop_tests {
         aisix_gateway::chat::ChatFormat::new(
             "relay-model",
             vec![aisix_gateway::chat::ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: aisix_gateway::chat::Role::User,
                 content: Some(user.into()),
                 content_blocks: None,

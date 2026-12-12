@@ -92,12 +92,20 @@ impl RenderedMessage {
             (None, Some(parts)) => Some(RenderedContent::Parts(parts)),
             (None, None) => None,
         };
+        let mut extra = message.extra;
+        // Claude's thinking, signature and redacted thinking, which the
+        // caller hands back on its next turn.
+        if let Some(blocks) =
+            aisix_gateway::reasoning_state::thinking_blocks(&message.reasoning_blocks)
+        {
+            extra.insert("thinking_blocks".into(), blocks);
+        }
         Self {
             role: role_to_str(message.role),
             content,
             // Forward bridge-populated fields (`tool_calls`, `refusal`,
             // `annotations`, `audio`, …) through to the caller.
-            extra: message.extra,
+            extra,
         }
     }
 }
@@ -292,6 +300,10 @@ pub struct RenderedDelta {
     /// OpenAI's `delta.audio`, as the upstream streamed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<serde_json::Value>,
+    /// The streamed fragments of Claude's thinking blocks, each with the
+    /// block's index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_blocks: Option<Vec<serde_json::Value>>,
     /// Every other delta field the upstream streamed (`refusal`, the
     /// legacy `function_call`, …).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -380,6 +392,15 @@ pub fn render_chunk(
                 tool_calls: chunk.delta.tool_calls,
                 reasoning_content: chunk.delta.reasoning_content,
                 audio: chunk.delta.audio,
+                thinking_blocks: Some(
+                    chunk
+                        .delta
+                        .reasoning_blocks
+                        .iter()
+                        .filter_map(aisix_gateway::reasoning_state::thinking_block_delta)
+                        .collect::<Vec<_>>(),
+                )
+                .filter(|blocks| !blocks.is_empty()),
                 extra: chunk.delta.extra,
             },
             finish_reason: chunk
@@ -582,6 +603,7 @@ mod tests {
             }]),
         );
         let message = ChatMessage {
+            reasoning_blocks: Vec::new(),
             role: Role::Assistant,
             content: None,
             content_blocks: None,
@@ -710,6 +732,7 @@ mod tests {
             id: "c".into(),
             model: "m".into(),
             delta: aisix_gateway::ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: None,
@@ -762,6 +785,7 @@ mod tests {
             id: "c".into(),
             model: "m".into(),
             delta: aisix_gateway::ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: Some("hi".into()),
@@ -793,6 +817,7 @@ mod tests {
             id: "c".into(),
             model: "gpt-4o".into(),
             delta: aisix_gateway::ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: Some("hi".into()),

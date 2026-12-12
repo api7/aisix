@@ -10,19 +10,22 @@
 //! — non-streaming JSON and streaming SSE. This mirrors the cross-provider
 //! path of `/v1/messages` (`messages::cross_provider_dispatch`).
 //!
-//! Only the Responses fields that map cleanly onto chat completions are
-//! carried (`instructions`, `input` — including its image / file / audio
-//! content parts —, `tools`, `tool_choice`, `temperature`, `top_p`,
-//! `max_output_tokens`, `stream`, `reasoning.effort`, and `text.format` as
-//! `response_format`). Other OpenAI-only knobs (`store`,
-//! `previous_response_id`, `text.verbosity`, …) are dropped rather than
-//! forwarded — the downstream provider bridges flatten unknown `extra`
-//! fields onto the upstream wire, where an OpenAI-only key would 400 (e.g.
-//! Anthropic).
+//! The Responses fields that map onto chat completions are translated
+//! (`instructions`, `input` — including its image / file / audio content
+//! parts —, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`,
+//! `top_p`, `max_output_tokens`, `stream`, `reasoning.effort`, and
+//! `text.format` as `response_format`). Every other field the Responses API
+//! defines ([`RESPONSES_FIELDS`]) is dropped, `store`, `include`,
+//! `previous_response_id`, `prompt_cache_key` and `service_tier` among
+//! them. A top-level field the Responses API does not define — a provider's
+//! own parameter such as `anthropic_beta` or `thinking`, or a vendor field —
+//! goes into the chat request as the chat ingress would take it, and the
+//! provider bridge handles it by its platform's contract.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use aisix_gateway::reasoning_envelope::{CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::tool_calls::{
     client_tool_search_arguments, client_tool_search_function, client_tool_search_item_call_id,
     client_tool_search_output_text, is_client_tool_search, CLIENT_TOOL_SEARCH_NAME,
@@ -36,12 +39,74 @@ use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
 
+/// Every top-level field of the Responses create request, and the Codex
+/// CLI's own `client_metadata`. The translation reads some of them
+/// (`input`, `instructions`, `tools`, …); the rest have no faithful place in
+/// a chat request — server-side state, hosted features, fields whose chat
+/// namesake means something else or that an upstream behind the bridge
+/// rejects (`prompt_cache_key` on Google's OpenAI-compatible endpoint) —
+/// and are dropped.
+/// <https://platform.openai.com/docs/api-reference/responses/create>
+const RESPONSES_FIELDS: &[&str] = &[
+    "access_programs",
+    "background",
+    "background_options",
+    "client_metadata",
+    "context_management",
+    "conversation",
+    "image",
+    "include",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "model",
+    "moderation",
+    "parallel_tool_calls",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
+    "storage_routing",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "text",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+];
+
+/// Fields outside the Responses API the translation still reads or that
+/// name a chat request member: `max_tokens` (taken as the cap) and
+/// `messages`.
+const CHAT_MEMBER_FIELDS: &[&str] = &["max_tokens", "messages"];
+
 /// Translate a `/v1/responses` request body into the gateway's canonical
 /// [`ChatFormat`]. Unlike `responses::responses_input_to_chat` (which is a
 /// lossy, text-only projection used solely for input-guardrail scanning),
 /// this is the faithful transform actually dispatched upstream: it carries
 /// roles, tool calls, tool results, tools, and sampling params.
-pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
+///
+/// `target_provider_key` is the provider key of the attempt this request is
+/// for: the reasoning state a replayed turn carries is restored only as far
+/// as that target can read it (see
+/// [`aisix_gateway::reasoning_envelope::TurnState::restore_onto`]).
+pub fn responses_request_to_chat(
+    model: &str,
+    body: &Value,
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) -> ChatFormat {
     let mut messages: Vec<ChatMessage> = Vec::new();
 
     // Top-level `instructions` is the Responses-API system prompt.
@@ -59,7 +124,7 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
         }
         Some(Value::Array(items)) => {
             for item in items {
-                append_input_item(&mut messages, item);
+                append_input_item(&mut messages, item, target_provider_key, envelope_key);
             }
             messages = attach_replayed_reasoning(messages);
         }
@@ -68,6 +133,17 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
 
     let mut chat = ChatFormat::new(model, messages);
     chat.translated_from_other_api = true;
+    if let Some(body) = body.as_object() {
+        chat.extra.extend(
+            body.iter()
+                .filter(|(key, value)| {
+                    !value.is_null()
+                        && !RESPONSES_FIELDS.contains(&key.as_str())
+                        && !CHAT_MEMBER_FIELDS.contains(&key.as_str())
+                })
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
     chat.temperature = body.get("temperature").and_then(|v| v.as_f64());
     chat.top_p = body.get("top_p").and_then(|v| v.as_f64());
     // Responses calls the cap `max_output_tokens`; tolerate `max_tokens`
@@ -132,7 +208,12 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
 }
 
 /// Append one Responses-API `input` array element as chat message(s).
-fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
+fn append_input_item(
+    messages: &mut Vec<ChatMessage>,
+    item: &Value,
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) {
     // A bare-string element is user text.
     if let Some(text) = item.as_str() {
         if !text.is_empty() {
@@ -189,6 +270,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
         Some("tool_search_output") => {
             if let Some(call_id) = client_tool_search_item_call_id(item, "tool_search_output") {
                 messages.push(ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some(client_tool_search_output_text(item)),
                     content_blocks: None,
@@ -243,6 +325,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
                     blocks: None,
                 });
             let mut message = ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some(output.text),
                 content_blocks: output.blocks,
@@ -254,23 +337,37 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
             messages.push(message);
         }
         // The model's own earlier chain-of-thought. It becomes an assistant
-        // message carrying nothing but `reasoning_content`, which
-        // [`attach_replayed_reasoning`] then folds onto the assistant turn it
-        // belongs to. An item with no readable text (only
-        // `encrypted_content`, which is another provider's ciphertext)
-        // replays nothing.
+        // message carrying nothing but `reasoning_content` and the reasoning
+        // state the gateway packed into `encrypted_content` on an earlier
+        // converted turn, as far as this target can read it;
+        // [`attach_replayed_reasoning`] then folds it onto the assistant turn
+        // it belongs to. Any other `encrypted_content` is another provider's
+        // ciphertext and replays nothing.
         Some("reasoning") => {
+            let mut message = ChatMessage {
+                reasoning_blocks: Vec::new(),
+                role: Role::Assistant,
+                content: None,
+                content_blocks: None,
+                name: None,
+                tool_call_id: None,
+                extra: Map::new(),
+            };
             if let Some(text) = replayed_reasoning_text(item) {
-                let mut extra = Map::new();
-                extra.insert(REASONING_CONTENT.to_string(), Value::String(text));
-                messages.push(ChatMessage {
-                    role: Role::Assistant,
-                    content: None,
-                    content_blocks: None,
-                    name: None,
-                    tool_call_id: None,
-                    extra,
-                });
+                message
+                    .extra
+                    .insert(REASONING_CONTENT.to_string(), Value::String(text));
+            }
+            if let Some(state) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .zip(envelope_key)
+                .and_then(|(value, key)| TurnState::open(value, key))
+            {
+                state.restore_onto(&mut message, target_provider_key);
+            }
+            if is_replayed_reasoning(&message) {
+                messages.push(message);
             }
         }
         // A `message` item (or an untyped `{role, content}` element).
@@ -342,6 +439,7 @@ fn push_tool_call(messages: &mut Vec<ChatMessage>, tc: Value) {
     let mut extra = Map::new();
     extra.insert("tool_calls".to_string(), Value::Array(vec![tc]));
     messages.push(ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: Role::Assistant,
         content: None,
         content_blocks: None,
@@ -398,46 +496,56 @@ fn replayed_reasoning_text(item: &Value) -> Option<String> {
 /// a tool result, or the end of the input) stays a message of its own so it
 /// is still passed back rather than dropped.
 fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    fn flush_standalone(pending: &mut Vec<String>, out: &mut Vec<ChatMessage>) {
-        for text in pending.drain(..) {
-            let mut extra = Map::new();
-            extra.insert(REASONING_CONTENT.to_string(), Value::String(text));
+    fn flush_standalone(pending: &mut Vec<ChatMessage>, out: &mut Vec<ChatMessage>) {
+        for mut m in pending.drain(..) {
             // `""`, not `null`: a turn with no tool call and no text still
             // states an (empty) answer.
-            out.push(ChatMessage {
-                role: Role::Assistant,
-                content: Some(String::new()),
-                content_blocks: None,
-                name: None,
-                tool_call_id: None,
-                extra,
-            });
+            m.content = Some(String::new());
+            out.push(m);
         }
     }
 
     let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<ChatMessage> = Vec::new();
     for mut m in messages {
-        if m.is_reasoning_only() {
-            if let Some(Value::String(text)) = m.extra.remove(REASONING_CONTENT) {
-                pending.push(text);
-            }
+        if is_replayed_reasoning(&m) {
+            pending.push(m);
             continue;
         }
         if !pending.is_empty() {
             if matches!(m.role, Role::Assistant) {
-                let existing = m
-                    .extra
-                    .get(REASONING_CONTENT)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                pending.extend(existing);
-                m.extra.insert(
-                    REASONING_CONTENT.to_string(),
-                    Value::String(pending.join("\n")),
+                let mut texts: Vec<String> = Vec::new();
+                let mut blocks = Vec::new();
+                // One turn's carried fields, which a stream may have sealed
+                // in parts across its reasoning items, fold back into one.
+                let mut carried = Map::new();
+                for mut r in pending.drain(..) {
+                    if let Some(Value::String(text)) = r.extra.remove(REASONING_CONTENT) {
+                        texts.push(text);
+                    }
+                    blocks.append(&mut r.reasoning_blocks);
+                    for (key, value) in r.extra {
+                        CarriedFields::merge_streamed(&mut carried, &key, &value);
+                    }
+                }
+                for (key, value) in carried {
+                    m.extra.entry(key).or_insert(value);
+                }
+                texts.extend(
+                    m.extra
+                        .get(REASONING_CONTENT)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                 );
-                pending.clear();
+                if !texts.is_empty() {
+                    m.extra.insert(
+                        REASONING_CONTENT.to_string(),
+                        Value::String(texts.join("\n")),
+                    );
+                }
+                blocks.append(&mut m.reasoning_blocks);
+                m.reasoning_blocks = blocks;
             } else {
                 flush_standalone(&mut pending, &mut out);
             }
@@ -446,6 +554,17 @@ fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     }
     flush_standalone(&mut pending, &mut out);
     out
+}
+
+/// An assistant message built from a replayed `reasoning` item: no text,
+/// no content blocks and no tool call, only readable reasoning, reasoning
+/// state or carried message fields.
+fn is_replayed_reasoning(m: &ChatMessage) -> bool {
+    matches!(m.role, Role::Assistant)
+        && m.text().is_none_or(|t| t.is_empty())
+        && m.content_blocks.is_none()
+        && !m.extra.contains_key("tool_calls")
+        && (!m.extra.is_empty() || !m.reasoning_blocks.is_empty())
 }
 
 /// A Responses-API content slot rendered for a chat message: the
@@ -466,6 +585,7 @@ struct ChatContent {
 impl ChatContent {
     fn into_message(self, role: Role) -> ChatMessage {
         let mut message = ChatMessage {
+            reasoning_blocks: Vec::new(),
             role,
             content: Some(self.text),
             content_blocks: self.blocks,
@@ -1152,15 +1272,20 @@ fn responses_tool_choice_to_chat(tc: &Value) -> Option<Value> {
 /// [`ChatResponse`]. `requested_model` is echoed back (not the upstream
 /// id). `created_at` is a unix timestamp stamped by the caller. `reply`
 /// carries what the request declared (see [`ResponsesReplyContext`]).
+/// `provider_key` is the provider key whose upstream answered, recorded as
+/// the origin of the carried message fields.
 pub fn chat_response_to_responses_json(
     resp: &ChatResponse,
     requested_model: &str,
     created_at: i64,
     reply: &ResponsesReplyContext,
+    provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
 ) -> Value {
     let (status, incomplete_reason) = responses_status(&resp.finish_reason);
     let output = build_output_items(
         resp.message.reasoning_text().as_deref(),
+        turn_envelope(&resp.message, provider_key, envelope_key).as_deref(),
         resp.message.text().as_deref(),
         resp.message
             .extra
@@ -1401,13 +1526,43 @@ fn responses_status(fr: &FinishReason) -> (&'static str, Option<&'static str>) {
 /// human-readable reasoning a client is allowed to render (its `content`
 /// parts are the provider's own opaque/`reasoning_text` material, which a
 /// chat upstream does not give us).
-fn reasoning_item_json(item_id: &str, text: &str) -> Value {
-    json!({
+fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Value {
+    let mut item = json!({
         "type": "reasoning",
         "id": item_id,
         "status": "completed",
-        "summary": [{"type": "summary_text", "text": text}],
-    })
+        "summary": if text.is_empty() {
+            json!([])
+        } else {
+            json!([{"type": "summary_text", "text": text}])
+        },
+    });
+    if let Some(envelope) = envelope {
+        item["encrypted_content"] = envelope.into();
+    }
+    item
+}
+
+/// The fields of a chat message this ingress renders itself, and the
+/// generated media (`images`, `audio`) it discards; whatever else an
+/// upstream put on the message is carried in the turn's envelope.
+const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT, "images", "audio"];
+
+/// The envelope a response's assistant turn carries its reasoning state in
+/// (see [`aisix_gateway::reasoning_envelope`]): its reasoning items and the
+/// message fields this ingress does not render, as returned by
+/// `provider_key`'s upstream, sealed under `envelope_key`. `None` when there
+/// is none, or no key to seal it with.
+fn turn_envelope(
+    message: &ChatMessage,
+    provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) -> Option<String> {
+    TurnState {
+        items: message.reasoning_blocks.clone(),
+        fields: CarriedFields::unrendered(&message.extra, RENDERED_MESSAGE_FIELDS, provider_key),
+    }
+    .seal(envelope_key?)
 }
 
 /// A completed assistant `message` item carrying `text`.
@@ -1429,6 +1584,7 @@ fn message_item_json(item_id: &str, text: &str) -> Value {
 /// [`ResponsesReplyContext`]).
 fn build_output_items(
     reasoning: Option<&str>,
+    envelope: Option<&str>,
     text: Option<&str>,
     tool_calls: Option<&Vec<Value>>,
     reply: &ResponsesReplyContext,
@@ -1437,10 +1593,12 @@ fn build_output_items(
     // Reasoning leads the output array, as it does on a native Responses
     // upstream: a client renders the items in order, and the thinking that
     // produced an answer belongs before it.
-    if let Some(reasoning) = reasoning {
+    // State with no readable reasoning still needs an item to ride in.
+    if reasoning.is_some() || envelope.is_some() {
         output.push(reasoning_item_json(
             &format!("rs_{}", Uuid::new_v4().simple()),
-            reasoning,
+            reasoning.unwrap_or_default(),
+            envelope,
         ));
     }
     if let Some(text) = text.filter(|s| !s.is_empty()) {
@@ -1685,6 +1843,8 @@ struct ReasoningState {
     item_id: String,
     output_index: u32,
     text: String,
+    /// The envelope the item went out with, if it carried one.
+    envelope: Option<String>,
 }
 
 /// Per-tool-call streaming state.
@@ -1812,6 +1972,29 @@ pub struct ResponsesSseEncoder {
     cache_read_tokens: u32,
     /// The last tier an OpenAI-shape upstream reported on this stream.
     service_tier: Option<String>,
+    /// The provider key whose upstream is streaming, the origin of the
+    /// carried message fields.
+    provider_key: String,
+    /// The turn's reasoning state so far, folded from the stream.
+    state_items: Vec<aisix_gateway::reasoning_state::ReasoningItem>,
+    /// Every delta field this ingress does not render, folded.
+    state_fields: Map<String, Value>,
+    /// The turn's first reasoning item when state had arrived by its close:
+    /// its `output_item.done` is held until the other items close, so it
+    /// carries the envelope the whole stream built.
+    carrier: Option<ReasoningState>,
+    /// A reasoning item opened at the close only to carry state no
+    /// reasoning item was there to hold: `(item id, envelope, anchor)`, the
+    /// anchor being the `output_index` of the first item still open when it
+    /// went out, which its `output_item.done` preceded.
+    late_carrier: Option<(String, String, Option<u32>)>,
+    /// How many of `state_items` an envelope already went out with. A turn
+    /// whose reasoning resumes after its text carries the later state on a
+    /// later item; `state_fields` holds only fields not yet sent.
+    items_sent: usize,
+    /// What envelopes are sealed under; without one the turn carries no
+    /// state.
+    envelope_key: Option<EnvelopeKey>,
 }
 
 impl ResponsesSseEncoder {
@@ -1854,7 +2037,113 @@ impl ResponsesSseEncoder {
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             service_tier: None,
+            provider_key: String::new(),
+            state_items: Vec::new(),
+            state_fields: Map::new(),
+            carrier: None,
+            late_carrier: None,
+            items_sent: 0,
+            envelope_key: None,
         }
+    }
+
+    /// Record the provider key whose upstream is streaming, so the message
+    /// fields the turn's envelope carries name their origin.
+    pub fn with_provider_key(mut self, provider_key: &str) -> Self {
+        self.provider_key = provider_key.to_owned();
+        self
+    }
+
+    /// Seal the turn's reasoning state under `key`; without a key the
+    /// stream carries none.
+    pub fn with_envelope_key(mut self, key: Option<EnvelopeKey>) -> Self {
+        self.envelope_key = key;
+        self
+    }
+
+    fn has_state(&self) -> bool {
+        self.envelope_key.is_some()
+            && (self.state_items.len() > self.items_sent
+                || (!self.state_fields.is_empty() && !self.provider_key.is_empty()))
+    }
+
+    /// The envelope for the state not yet sent, marking it sent.
+    fn take_envelope(&mut self) -> Option<String> {
+        let envelope = self.envelope();
+        self.items_sent = self.state_items.len();
+        self.state_fields.clear();
+        envelope
+    }
+
+    fn envelope(&self) -> Option<String> {
+        TurnState {
+            items: self.state_items[self.items_sent.min(self.state_items.len())..].to_vec(),
+            fields: (!self.state_fields.is_empty() && !self.provider_key.is_empty()).then(|| {
+                CarriedFields {
+                    provider_key: self.provider_key.clone(),
+                    fields: self.state_fields.clone(),
+                }
+            }),
+        }
+        .seal(self.envelope_key.as_ref()?)
+    }
+
+    /// The held reasoning item's `output_item.done`, carrying the envelope
+    /// built so far. Empty when no item is held.
+    fn release_carrier(&mut self) -> Vec<ResponsesSseEvent> {
+        let Some(r) = self.carrier.take() else {
+            return Vec::new();
+        };
+        let envelope = self.take_envelope();
+        let item = reasoning_item_json(&r.item_id, &r.text, envelope.as_deref());
+        let output_index = r.output_index;
+        self.reasoning_done.push(ReasoningState { envelope, ..r });
+        vec![self.event(
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item}),
+        )]
+    }
+
+    /// At the close, a reasoning item for state that arrived after every
+    /// reasoning item had closed, or on a turn with no readable reasoning.
+    fn late_carrier_events(&mut self) -> Vec<ResponsesSseEvent> {
+        if !self.has_state() {
+            return Vec::new();
+        }
+        let Some(envelope) = self.take_envelope() else {
+            return Vec::new();
+        };
+        let item_id = format!("rs_{}", Uuid::new_v4().simple());
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let added = self.event(
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": {"type": "reasoning", "id": item_id, "status": "in_progress", "summary": []},
+            }),
+        );
+        let done = self.event(
+            "response.output_item.done",
+            json!({
+                "output_index": output_index,
+                "item": reasoning_item_json(&item_id, "", Some(&envelope)),
+            }),
+        );
+        let anchor = self
+            .text_item_id
+            .as_ref()
+            .map(|_| self.text_output_index)
+            .into_iter()
+            .chain(
+                self.tool_calls
+                    .values()
+                    .filter(|tc| tc.item_added)
+                    .map(|tc| tc.output_index),
+            )
+            .min();
+        self.late_carrier = Some((item_id, envelope, anchor));
+        vec![added, done]
     }
 
     /// Take the next `sequence_number` for an event this relay emits
@@ -2049,8 +2338,16 @@ impl ResponsesSseEncoder {
     /// Rebuild the completed `output` array from accumulated state.
     fn final_output_items(&self) -> Vec<Value> {
         let mut items: Vec<(u32, Value)> = Vec::new();
-        for r in self.reasoning_done.iter().chain(self.reasoning_open.iter()) {
-            items.push((r.output_index, reasoning_item_json(&r.item_id, &r.text)));
+        for r in self
+            .reasoning_done
+            .iter()
+            .chain(self.reasoning_open.iter())
+            .chain(self.carrier.iter())
+        {
+            items.push((
+                r.output_index,
+                reasoning_item_json(&r.item_id, &r.text, r.envelope.as_deref()),
+            ));
         }
         let open_text = self
             .text_item_id
@@ -2067,8 +2364,19 @@ impl ResponsesSseEncoder {
         for tc in self.tool_calls.values() {
             items.push((tc.output_index, tc.done_item()));
         }
-        items.sort_by_key(|(idx, _)| *idx);
-        items.into_iter().map(|(_, v)| v).collect()
+        // The late carrier was announced last but went out ahead of the
+        // items still open at the close; a client replaying this output must
+        // find it there too, ahead of the part of the turn it belongs to.
+        let mut keyed: Vec<((u32, u8), Value)> =
+            items.into_iter().map(|(idx, v)| ((idx, 1), v)).collect();
+        if let Some((item_id, envelope, anchor)) = &self.late_carrier {
+            keyed.push((
+                (anchor.unwrap_or(u32::MAX), 0),
+                reasoning_item_json(item_id, "", Some(envelope)),
+            ));
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, v)| v).collect()
     }
 
     /// Translate one chunk into the SSE events to emit (possibly empty).
@@ -2128,7 +2436,9 @@ impl ResponsesSseEncoder {
             if self.reasoning_open.is_none() {
                 // Reasoning that follows text ends its message item, so the
                 // text after it opens a new one and the items keep the
-                // order the model produced them in.
+                // order the model produced them in. A held reasoning item
+                // goes out first, keeping that order too.
+                events.extend(self.release_carrier());
                 events.extend(self.close_text());
                 let item_id = format!("rs_{}", Uuid::new_v4().simple());
                 let output_index = self.next_output_index;
@@ -2137,6 +2447,7 @@ impl ResponsesSseEncoder {
                     item_id: item_id.clone(),
                     output_index,
                     text: String::new(),
+                    envelope: None,
                 });
                 events.push(self.event(
                     "response.output_item.added",
@@ -2169,6 +2480,17 @@ impl ResponsesSseEncoder {
                     "delta": delta,
                 }),
             ));
+        }
+
+        // Folded after a held item that this chunk's reasoning run releases
+        // went out, so that item carries only the state that preceded it.
+        for delta in &chunk.delta.reasoning_blocks {
+            aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
+        }
+        for (key, value) in &chunk.delta.extra {
+            if !RENDERED_MESSAGE_FIELDS.contains(&key.as_str()) {
+                CarriedFields::merge_streamed(&mut self.state_fields, key, value);
+            }
         }
 
         // The first content or tool-call delta after a reasoning run ends it,
@@ -2337,8 +2659,15 @@ impl ResponsesSseEncoder {
             return Vec::new();
         };
         let (item_id, output_index, text) = (r.item_id.clone(), r.output_index, r.text.clone());
-        self.reasoning_done.push(r);
-        vec![
+        // A reasoning item closing with state not yet sent is held open to
+        // carry it: more state can still arrive with the answer.
+        let hold = self.carrier.is_none() && self.has_state();
+        if hold {
+            self.carrier = Some(r);
+        } else {
+            self.reasoning_done.push(r);
+        }
+        let mut events = vec![
             self.event(
                 "response.reasoning_summary_text.done",
                 json!({
@@ -2357,14 +2686,17 @@ impl ResponsesSseEncoder {
                     "part": {"type": "summary_text", "text": text},
                 }),
             ),
-            self.event(
+        ];
+        if !hold {
+            events.push(self.event(
                 "response.output_item.done",
                 json!({
                     "output_index": output_index,
-                    "item": reasoning_item_json(&item_id, &text),
+                    "item": reasoning_item_json(&item_id, &text, None),
                 }),
-            ),
-        ]
+            ));
+        }
+        events
     }
 
     /// Close the open message item, if any: its text, then its part, then
@@ -2415,6 +2747,8 @@ impl ResponsesSseEncoder {
         // A stream that ended inside its reasoning run (nothing but thinking,
         // or a truncation) still owes the item's closing events.
         let mut events = self.close_reasoning();
+        events.extend(self.release_carrier());
+        events.extend(self.late_carrier_events());
         events.extend(self.close_text());
         let pending: Vec<u64> = self
             .tool_calls
@@ -3381,6 +3715,35 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREFIX_FOR_TEST: &str = aisix_gateway::reasoning_envelope::PREFIX;
+
+    /// The rendering of a response no provider key answered.
+    fn chat_response_to_responses_json(
+        resp: &ChatResponse,
+        requested_model: &str,
+        created_at: i64,
+        reply: &ResponsesReplyContext,
+    ) -> Value {
+        super::chat_response_to_responses_json(
+            resp,
+            requested_model,
+            created_at,
+            reply,
+            "",
+            Some(&test_key()),
+        )
+    }
+
+    /// The environment key the tests seal envelopes under.
+    fn test_key() -> EnvelopeKey {
+        EnvelopeKey::derive(b"test-environment-secret")
+    }
+
+    /// The translation for an attempt on provider key `pk-test`.
+    fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
+        super::responses_request_to_chat(model, body, "pk-test", Some(&test_key()))
+    }
     use aisix_gateway::{ChatDelta, Role};
     use std::collections::BTreeSet;
 
@@ -3399,6 +3762,50 @@ mod tests {
     }
 
     // ── Request translation ──────────────────────────────────────
+
+    #[test]
+    fn only_fields_the_responses_api_does_not_define_go_into_the_chat_request() {
+        let mut body = json!({
+            "model": "m",
+            "input": "hi",
+            "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "x_vendor_knob": {"a": 1},
+            "x_unset": null,
+            "messages": [{"role": "user", "content": "not the conversation"}],
+        });
+        // Responses fields the translation does not read, Codex's six
+        // included: Google's OpenAI-compatible endpoint rejects several.
+        let dropped = [
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "service_tier",
+            "stream_options",
+            "user",
+            "store",
+            "include",
+            "previous_response_id",
+            "metadata",
+            "client_metadata",
+            "truncation",
+            "background",
+            "conversation",
+            "prompt",
+        ];
+        for field in dropped {
+            body[field] = json!("x");
+        }
+        let chat = responses_request_to_chat("m", &body);
+        let extra: BTreeSet<&str> = chat.extra.keys().map(String::as_str).collect();
+        assert_eq!(
+            extra,
+            BTreeSet::from(["anthropic_beta", "thinking", "x_vendor_knob"])
+        );
+        assert_eq!(chat.extra["x_vendor_knob"], json!({"a": 1}));
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].content_str(), "hi");
+    }
 
     #[test]
     fn instructions_become_system_and_input_string_becomes_user() {
@@ -4172,6 +4579,7 @@ mod tests {
             id: "id".into(),
             model: "m".into(),
             message: ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Assistant,
                 content: text.map(|s| s.to_string()),
                 content_blocks: None,
@@ -5009,6 +5417,101 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }
+    }
+
+    fn signed_thinking_chunk(index: u32, text: &str, signature: &str) -> ChatChunk {
+        let mut chunk = reasoning_chunk(text);
+        chunk.delta.reasoning_blocks = vec![aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::thinking(
+                aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                    aisix_gateway::reasoning_state::Publisher::Claude,
+                    "pk",
+                ),
+                text.into(),
+                Some(signature.into()),
+            ),
+        }];
+        chunk
+    }
+
+    fn envelope_items(item: &Value) -> Vec<aisix_gateway::reasoning_state::ReasoningItem> {
+        item["encrypted_content"]
+            .as_str()
+            .and_then(|v| TurnState::open(v, &test_key()))
+            .map(|s| s.items)
+            .unwrap_or_default()
+    }
+
+    /// Reasoning that resumes after the answer's text carries its own state
+    /// on its own item; the first item keeps the state that preceded the
+    /// text, each item ahead of the text it led to.
+    #[test]
+    fn streaming_state_after_text_rides_the_later_reasoning_item() {
+        let mut enc = ResponsesSseEncoder::new("resp_1", "m", 1, no_custom_tools())
+            .with_provider_key("pk")
+            .with_envelope_key(Some(test_key()));
+        let mut all = enc.next_events(&signed_thinking_chunk(0, "first", "S1"));
+        all.extend(enc.next_events(&content_chunk("text one")));
+        all.extend(enc.next_events(&signed_thinking_chunk(1, "second", "S2")));
+        all.extend(enc.next_events(&content_chunk("text two")));
+        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::default()))));
+        let done: Vec<&Value> = all
+            .iter()
+            .filter(|e| e.event_type == "response.output_item.done")
+            .map(|e| &e.data["item"])
+            .collect();
+        let kinds: Vec<&str> = done.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["reasoning", "message", "reasoning", "message"]);
+        let texts = |item: &Value| -> Vec<String> {
+            envelope_items(item)
+                .into_iter()
+                .map(|i| match i.block {
+                    aisix_gateway::reasoning_state::ReasoningBlock::Thinking { text, .. } => text,
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        assert_eq!(texts(done[0]), ["first"]);
+        assert_eq!(texts(done[2]), ["second"]);
+    }
+
+    /// Fields an upstream writes on every message whatever it returned
+    /// (`refusal: null`, `annotations: []`) are not state: an answer that
+    /// carries nothing else gets no reasoning item.
+    #[test]
+    fn empty_message_fields_are_not_state() {
+        let mut resp = chat_response_with(Some("hi"), None, FinishReason::Stop);
+        resp.message.extra.insert("refusal".into(), Value::Null);
+        resp.message.extra.insert("annotations".into(), json!([]));
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
+        assert!(out["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["type"] != "reasoning"));
+        resp.message
+            .extra
+            .insert("reasoning_details".into(), json!([{"k": 1}]));
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
+        assert!(out["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(PREFIX_FOR_TEST));
     }
 
     fn finish_chunk(usage: Option<UsageStats>) -> ChatChunk {

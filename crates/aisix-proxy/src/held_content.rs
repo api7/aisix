@@ -1011,6 +1011,7 @@ mod tests {
     #[test]
     fn chat_delta_counts_text_reasoning_and_tool_arguments_only() {
         let delta = ChatDelta {
+            reasoning_blocks: Vec::new(),
             extra: Default::default(),
             role: None,
             content: Some("abc".into()),

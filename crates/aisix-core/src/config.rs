@@ -116,7 +116,9 @@ pub struct Config {
     /// carries no `id_signing_key` resource, which is how a gateway without
     /// a control plane gets one. At least 32 bytes, identical on every
     /// gateway serving the same callers. Unset, and without that resource,
-    /// the files, batches, fine-tuning and videos endpoints answer 503. A secret:
+    /// the files, batches, fine-tuning and videos endpoints answer 503. It also
+    /// seals the reasoning state a translated `/v1/responses` turn hands the
+    /// client to replay; without it that state is not carried. A secret:
     /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,

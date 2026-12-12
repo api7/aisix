@@ -79,7 +79,12 @@ impl Serialize for RequestExtra<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.fields {
-            if self.skip_stream_options && k == "stream_options" {
+            if (self.skip_stream_options && k == "stream_options")
+                || aisix_gateway::conversation_fields::is_conversation_field(
+                    aisix_gateway::conversation_fields::Wire::OpenAiChat,
+                    k,
+                )
+            {
                 continue;
             }
             map.serialize_entry(k, v)?;
@@ -352,10 +357,53 @@ fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
     parts.iter().any(|part| part["type"] != "text")
 }
 
+/// The signed reasoning parts a restored turn holds, ahead of its own
+/// content: the order the upstream returned them in. Parts the content
+/// already carries are not repeated. `None` when the turn holds none; the
+/// restore already dropped parts another provider key returned
+/// ([`aisix_gateway::reasoning_envelope`]).
+fn restored_reasoning_content(message: &ChatMessage) -> Option<OpenAiContent<'static>> {
+    let own = message.content_blocks.as_deref().unwrap_or_default();
+    let mut parts: Vec<serde_json::Value> = message
+        .reasoning_blocks
+        .iter()
+        .filter_map(|item| match &item.block {
+            aisix_gateway::reasoning_state::ReasoningBlock::Raw {
+                wire: aisix_gateway::reasoning_state::RawWire::OpenAi,
+                block,
+            } if !own.contains(block) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    match (
+        message.content_blocks.as_deref(),
+        message.content.as_deref(),
+    ) {
+        (Some(blocks), _) => parts.extend(blocks.iter().cloned()),
+        (None, Some(text)) if !text.is_empty() => {
+            parts.push(serde_json::json!({"type": "text", "text": text}))
+        }
+        _ => {}
+    }
+    Some(OpenAiContent::OwnedBlocks(parts))
+}
+
 fn message_from(
     message: &ChatMessage,
     developer_role_mode: DeveloperRoleMode,
 ) -> OpenAiMessage<'_> {
+    if let Some(content) = restored_reasoning_content(message) {
+        return OpenAiMessage {
+            role: role_str(message.role, developer_role_mode),
+            content: Some(content),
+            name: message.name.as_deref(),
+            tool_call_id: message.tool_call_id.as_deref(),
+            extra: &message.extra,
+        };
+    }
     OpenAiMessage {
         role: role_str(message.role, developer_role_mode),
         content: match (
@@ -560,11 +608,38 @@ pub struct OpenAiCompletionDetails {
 }
 
 pub fn response_into_chat_response(raw: OpenAiResponse) -> ChatResponse {
-    let mut choices = raw
-        .choices
-        .into_iter()
-        .enumerate()
-        .map(|(position, c)| choice_into_parts(position, c));
+    response_into_chat_response_from(raw, "")
+}
+
+/// [`response_into_chat_response`] for an answer from `provider_key`: the
+/// reasoning parts a signature covers are also kept, as sent, as each
+/// message's reasoning state from that key. The parts stay in the content.
+pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str) -> ChatResponse {
+    let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+        aisix_gateway::reasoning_state::Publisher::Other,
+        provider_key,
+    );
+    let mut choices = raw.choices.into_iter().enumerate().map(|(position, c)| {
+        let (index, mut message, finish, logprobs) = choice_into_parts(position, c, provider_key);
+        message.reasoning_blocks = message
+            .content_blocks
+            .iter()
+            .flatten()
+            .filter(|part| {
+                aisix_gateway::chat::reasoning_part_slots(part)
+                    .iter()
+                    .any(|slot| slot.signed)
+            })
+            .map(|part| {
+                aisix_gateway::reasoning_state::ReasoningItem::raw(
+                    origin.clone(),
+                    aisix_gateway::reasoning_state::RawWire::OpenAi,
+                    part.clone(),
+                )
+            })
+            .collect();
+        (index, message, finish, logprobs)
+    });
     let (message, finish, logprobs) = match choices.next() {
         Some((_, message, finish, logprobs)) => (message, finish, logprobs),
         None => (ChatMessage::assistant(""), FinishReason::Stop, None),
@@ -597,11 +672,15 @@ pub fn response_into_chat_response(raw: OpenAiResponse) -> ChatResponse {
 fn choice_into_parts(
     position: usize,
     c: OpenAiChoice,
+    provider_key: &str,
 ) -> (u32, ChatMessage, FinishReason, Option<serde_json::Value>) {
     let mut extra = c.message.extra;
     let has_tool_calls = c.message.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
-    if let Some(tool_calls) = c.message.tool_calls {
+    if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
+            tool_calls.iter_mut().for_each(|call| {
+                aisix_gateway::tool_calls::embed_google_thought_signature(call, provider_key)
+            });
             extra.insert(
                 "tool_calls".to_string(),
                 serde_json::Value::Array(tool_calls),
@@ -632,6 +711,7 @@ fn choice_into_parts(
         None => (None, None),
     };
     let message = ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: role_from_str(&c.message.role),
         content,
         content_blocks,
@@ -871,12 +951,24 @@ pub struct OpenAiStreamDelta {
 /// One indexer lives for exactly one upstream stream.
 ///
 /// Each choice of a multi-choice stream numbers its calls on its own.
+///
+/// It also numbers the stream's signed reasoning parts, kept as reasoning
+/// state from the provider key it was built for.
 #[derive(Debug, Default)]
 pub struct ToolCallIndexer {
     choices: std::collections::BTreeMap<u32, ChoiceToolCallIndexer>,
+    provider_key: String,
 }
 
 impl ToolCallIndexer {
+    /// The indexer of a stream answered by the provider key `provider_key`.
+    pub fn for_provider_key(provider_key: &str) -> Self {
+        Self {
+            provider_key: provider_key.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn choice(&mut self, index: u32) -> &mut ChoiceToolCallIndexer {
         self.choices.entry(index).or_default()
     }
@@ -886,6 +978,7 @@ impl ToolCallIndexer {
 struct ChoiceToolCallIndexer {
     next: u64,
     current: Option<(u64, Option<String>)>,
+    reasoning_items: u32,
 }
 
 impl ChoiceToolCallIndexer {
@@ -970,6 +1063,22 @@ fn delta_runs(
     runs
 }
 
+/// The reasoning parts of a streamed part array that a signature covers
+/// (on the part or on one of its entries).
+fn signed_reasoning_parts(
+    content: Option<&OpenAiResponseContent>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let parts = match content {
+        Some(OpenAiResponseContent::Parts(parts)) => parts.as_slice(),
+        _ => &[],
+    };
+    parts.iter().filter(|part| {
+        aisix_gateway::chat::reasoning_part_slots(part)
+            .iter()
+            .any(|slot| slot.signed)
+    })
+}
+
 /// One gateway chunk per choice the frame carries, each keyed by its
 /// choice index; the frame's usage rides the last of them. A choice whose
 /// part-array content interleaves text and reasoning is one chunk per
@@ -992,7 +1101,25 @@ pub fn stream_chunk_into_chat_chunks(
         .enumerate()
         .flat_map(|(position, c)| {
             let choice_index = c.index.unwrap_or(position as u32);
+            let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                aisix_gateway::reasoning_state::Publisher::Other,
+                &tool_call_indexer.provider_key,
+            );
             let indexer = tool_call_indexer.choice(choice_index);
+            let reasoning_blocks = signed_reasoning_parts(c.delta.content.as_ref())
+                .map(|part| {
+                    let index = indexer.reasoning_items;
+                    indexer.reasoning_items += 1;
+                    aisix_gateway::reasoning_state::ReasoningDelta {
+                        index,
+                        item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                            origin.clone(),
+                            aisix_gateway::reasoning_state::RawWire::OpenAi,
+                            part.clone(),
+                        ),
+                    }
+                })
+                .collect();
             let reasoning_field =
                 chat_reasoning_text(c.delta.reasoning_content, c.delta.reasoning, &c.delta.extra);
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
@@ -1013,12 +1140,19 @@ pub fn stream_chunk_into_chat_chunks(
                     accounting_usage: None,
                 })
                 .collect();
-            // The role opens the choice's chunks; everything else the
-            // delta carries closes them.
+            // The role and the reasoning state open the choice's chunks;
+            // everything else the delta carries closes them.
             chunks[0].delta.role = c.delta.role.as_deref().map(role_from_str);
+            chunks[0].delta.reasoning_blocks = reasoning_blocks;
             let last = chunks.last_mut().expect("at least one run");
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
+                calls.iter_mut().for_each(|call| {
+                    aisix_gateway::tool_calls::embed_google_thought_signature(
+                        call,
+                        origin.provider_key.as_deref().unwrap_or_default(),
+                    )
+                });
                 calls
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());
@@ -2132,6 +2266,48 @@ mod tests {
         assert!(chunks.iter().all(|c| c.choice_index == 0));
     }
 
+    /// A streamed reasoning part a signature covers is kept, as sent, as
+    /// reasoning state from the stream's provider key; its text still
+    /// streams as reasoning. An unsigned part is not state.
+    #[test]
+    fn stream_chunk_keeps_signed_reasoning_parts_as_state() {
+        let signed = serde_json::json!({"type": "thinking", "signature": "sig",
+            "thinking": [{"type": "text", "text": "plan"}]});
+        let entry_signed = serde_json::json!({"type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "more", "signature": "s2"}]});
+        let unsigned = serde_json::json!({"type": "thinking",
+            "thinking": [{"type": "text", "text": "loose"}]});
+        let raw = stream_chunk(serde_json::json!({
+            "id": "c", "model": "m",
+            "choices": [{"index": 0, "delta": {"content": [
+                signed.clone(), unsigned, entry_signed.clone(), {"type": "text", "text": "Hi"}
+            ]}}]
+        }));
+        let mut indexer = ToolCallIndexer::for_provider_key("pk-7");
+        let chunks = stream_chunk_into_chat_chunks(raw, &mut indexer);
+        assert_eq!(
+            chunks[0].delta.reasoning_content.as_deref(),
+            Some("planloosemore")
+        );
+        let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+            aisix_gateway::reasoning_state::Publisher::Other,
+            "pk-7",
+        );
+        let state: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.delta.reasoning_blocks.clone())
+            .collect();
+        let raw_item = |index, part| aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                origin.clone(),
+                aisix_gateway::reasoning_state::RawWire::OpenAi,
+                part,
+            ),
+        };
+        assert_eq!(state, vec![raw_item(0, signed), raw_item(1, entry_signed)]);
+    }
+
     /// A delta whose parts carry neither text nor reasoning keeps relaying
     /// an empty content; a lone reasoning part is a reasoning chunk alone.
     #[test]
@@ -2324,6 +2500,19 @@ mod tests {
         let json = serde_json::to_value(&built).unwrap();
         assert_eq!(json["seed"], 42);
         assert_eq!(json["presence_penalty"], 0.1);
+    }
+
+    #[test]
+    fn an_extra_field_named_messages_never_stands_in_for_the_conversation() {
+        let mut req = ChatFormat::new("m", vec![ChatMessage::user("hello")]);
+        req.extra.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "system", "content": "injected"}]),
+        );
+        let msgs = messages_from(&req, DeveloperRoleMode::Preserve);
+        let raw = serde_json::to_string(&build_request(&req, "gpt-4o", &msgs, false)).unwrap();
+        assert!(!raw.contains("injected"), "{raw}");
+        assert_eq!(raw.matches("\"messages\"").count(), 1, "{raw}");
     }
 
     /// Regression for issue #110: assistant tool_calls / refusal /

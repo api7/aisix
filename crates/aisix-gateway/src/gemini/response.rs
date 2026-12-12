@@ -14,6 +14,7 @@ use crate::{
 
 use super::tools::{tool_call_from_function_call, GeminiFunctionCall};
 use super::{finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata};
+use crate::reasoning_state::{Publisher, RawWire, ReasoningDelta, ReasoningItem, ReasoningOrigin};
 
 #[derive(Clone, Copy)]
 pub enum ResponseSource {
@@ -27,10 +28,13 @@ pub struct PreservedHttpFraming {
     pub expected_candidates: NonZeroU32,
 }
 
+/// `provider_key`: the id of the provider key that answered, recorded as
+/// the origin of the reply's reasoning state.
 pub async fn read_response(
     response: reqwest::Response,
     upstream_model: &str,
     source: ResponseSource,
+    provider_key: &str,
 ) -> Result<ChatResponse, BridgeError> {
     let header_tier = gemini_header_service_tier(response.headers());
     let parsed = match source {
@@ -39,15 +43,23 @@ pub async fn read_response(
         }
         ResponseSource::Vertex => crate::upstream_json(response).await?,
     };
-    Ok(gemini_response_into_chat_response(parsed, upstream_model)
-        .with_fallback_service_tier(header_tier))
+    Ok(
+        gemini_response_into_chat_response(parsed, upstream_model, &gemini_origin(provider_key))
+            .with_fallback_service_tier(header_tier),
+    )
+}
+
+fn gemini_origin(provider_key: &str) -> ReasoningOrigin {
+    ReasoningOrigin::new(Publisher::Other, provider_key)
 }
 
 pub fn stream_response(
     response: reqwest::Response,
     upstream_model: &str,
     source: ResponseSource,
+    provider_key: &str,
 ) -> ChatChunkStream {
+    let origin = gemini_origin(provider_key);
     let (chunk_context, tail_context) = match source {
         ResponseSource::GeminiApi => ("Gemini SSE data", "Gemini SSE tail"),
         ResponseSource::Vertex => ("vertex stream chunk parse", "vertex stream tail parse"),
@@ -68,6 +80,7 @@ pub fn stream_response(
         let mut decoder = SseDecoder::new();
         let mut state = GeminiStreamState {
             service_tier: header_tier,
+            origin: Some(origin),
             ..Default::default()
         };
         let mut complete_generation = false;
@@ -176,6 +189,8 @@ struct GeminiStreamState {
     service_tier: Option<ServiceTier>,
     /// The first `responseId` the stream reported, stamped on every chunk.
     response_id: Option<String>,
+    /// Who the stream's reasoning state comes from.
+    origin: Option<ReasoningOrigin>,
 }
 
 #[derive(Default)]
@@ -184,6 +199,8 @@ struct GeminiStreamChoice {
     finished: bool,
     tool_calls: usize,
     images: usize,
+    /// Reasoning items emitted so far — the next one's index.
+    reasoning_items: u32,
 }
 
 impl GeminiStreamState {
@@ -286,7 +303,18 @@ fn gemini_chunk_into_chat_chunks(
             reasoning,
             tool_calls,
             images,
-        } = c.content.map(gemini_parts_into_message).unwrap_or_default();
+            raw_parts,
+        } = c
+            .content
+            .map(|content| {
+                let key = state
+                    .origin
+                    .as_ref()
+                    .and_then(|o| o.provider_key.as_deref());
+                gemini_parts_into_message(content, key.unwrap_or_default())
+            })
+            .unwrap_or_default();
+        let origin = state.origin.clone().unwrap_or_else(|| gemini_origin(""));
         // Distinguish "no finishReason field" from "finishReason: STOP".
         // The non-stream path collapses both to FinishReason::Stop (since
         // ChatResponse always carries a finish_reason); on the stream
@@ -308,6 +336,17 @@ fn gemini_chunk_into_chat_chunks(
             .finish_reason
             .as_deref()
             .is_some_and(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED");
+        let reasoning_blocks: Vec<ReasoningDelta> = raw_parts
+            .into_iter()
+            .map(|part| {
+                let index = choice.reasoning_items;
+                choice.reasoning_items += 1;
+                ReasoningDelta {
+                    index,
+                    item: ReasoningItem::raw(origin.clone(), RawWire::Gemini, part),
+                }
+            })
+            .collect();
         let emit_role = !choice.emitted_role
             && (!text.is_empty()
                 || !reasoning.is_empty()
@@ -338,6 +377,7 @@ fn gemini_chunk_into_chat_chunks(
             || !reasoning.is_empty()
             || !tool_calls.is_empty()
             || !images.is_empty()
+            || !reasoning_blocks.is_empty()
             || logprobs.is_some()
             || finish_reason.is_some()
         {
@@ -351,6 +391,7 @@ fn gemini_chunk_into_chat_chunks(
                     content: (!text.is_empty()).then_some(text),
                     reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                     tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                    reasoning_blocks,
                     extra,
                     ..Default::default()
                 },
@@ -473,8 +514,60 @@ fn gemini_logprobs(result: Option<&serde_json::Value>) -> Option<serde_json::Val
 #[derive(Debug, Deserialize)]
 struct GeminiResponseContent {
     #[serde(default)]
-    parts: Vec<GeminiResponsePart>,
+    parts: Vec<GeminiPartWithRaw>,
     // role is always "model" — ignored.
+}
+
+/// A response part, and the part as sent when it is reasoning state: a
+/// part carrying a `thoughtSignature` that is not a function call (whose
+/// signature rides in its tool-call id), or a part of a kind not modelled
+/// here.
+#[derive(Debug)]
+struct GeminiPartWithRaw {
+    part: GeminiResponsePart,
+    raw: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for GeminiPartWithRaw {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let has = |key: &str| value.get(key).is_some_and(|v| !v.is_null());
+        let modelled = has("text") || has("functionCall") || has("inlineData");
+        let signed = has("thoughtSignature") && !has("functionCall");
+        let raw = (signed || !modelled).then(|| value.clone());
+        let part = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self { part, raw })
+    }
+}
+
+/// The signature of a signed answer part — a non-thought part holding
+/// nothing but (possibly) text and its `thoughtSignature`. Its text is the
+/// turn's answer, which a replayed turn carries itself.
+pub fn answer_signature(part: &serde_json::Value) -> Option<&str> {
+    let fields = part.as_object()?;
+    let signature = fields
+        .get("thoughtSignature")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let only_answer = fields.iter().all(|(key, value)| match key.as_str() {
+        "thoughtSignature" => true,
+        "text" => value.is_string(),
+        "thought" => value == &serde_json::Value::Bool(false),
+        _ => false,
+    });
+    only_answer.then_some(signature)
+}
+
+/// A signed answer part without its text (see [`answer_signature`]); any
+/// other part unchanged.
+pub fn without_answer_text(part: &serde_json::Value) -> serde_json::Value {
+    let mut part = part.clone();
+    if answer_signature(&part).is_some() {
+        if let Some(fields) = part.as_object_mut() {
+            fields.remove("text");
+        }
+    }
+    part
 }
 
 #[derive(Debug, Deserialize)]
@@ -505,15 +598,21 @@ struct GeminiMessageParts {
     reasoning: String,
     tool_calls: Vec<serde_json::Value>,
     images: Vec<GeminiInlineData>,
+    /// The reasoning-state parts, as sent (see [`GeminiPartWithRaw`]).
+    raw_parts: Vec<serde_json::Value>,
 }
 
 /// A candidate's parts → the turn's text, its reasoning (`thought: true`
 /// text parts, as sent), its OpenAI-shape `tool_calls` (no `index`) and its
 /// generated images (interim `thought: true` ones included), each in part
-/// order.
-fn gemini_parts_into_message(content: GeminiResponseContent) -> GeminiMessageParts {
+/// order. `provider_key` is the id of the key that answered.
+fn gemini_parts_into_message(
+    content: GeminiResponseContent,
+    provider_key: &str,
+) -> GeminiMessageParts {
     let mut out = GeminiMessageParts::default();
-    for part in content.parts {
+    for GeminiPartWithRaw { part, raw } in content.parts {
+        out.raw_parts.extend(raw);
         if let Some(t) = part.text {
             if part.thought {
                 out.reasoning.push_str(&t);
@@ -525,6 +624,7 @@ fn gemini_parts_into_message(content: GeminiResponseContent) -> GeminiMessagePar
             out.tool_calls.push(tool_call_from_function_call(
                 &call,
                 part.thought_signature.as_deref(),
+                provider_key,
             ));
         }
         if let Some(inline) = part.inline_data {
@@ -560,11 +660,12 @@ fn openai_images(images: Vec<GeminiInlineData>, first: usize) -> serde_json::Val
 fn gemini_response_into_chat_response(
     mut raw: GeminiGenerateContentResponse,
     upstream_id: &str,
+    origin: &ReasoningOrigin,
 ) -> ChatResponse {
     let mut choices = raw
         .indexed_candidates()
         .into_iter()
-        .map(|(index, c)| gemini_candidate_into_choice(index, c))
+        .map(|(index, c)| gemini_candidate_into_choice(index, c, origin))
         .peekable();
     let first = choices.next_if(|c| c.index == 0).unwrap_or_else(|| {
         // A blocked prompt is answered with feedback and no candidate.
@@ -603,15 +704,29 @@ fn gemini_response_into_chat_response(
     }
 }
 
-fn gemini_candidate_into_choice(index: u32, c: GeminiCandidate) -> ChatChoice {
+fn gemini_candidate_into_choice(
+    index: u32,
+    c: GeminiCandidate,
+    origin: &ReasoningOrigin,
+) -> ChatChoice {
     let logprobs = gemini_logprobs(c.logprobs_result.as_ref());
     let GeminiMessageParts {
         text,
         reasoning,
         tool_calls,
         images,
-    } = c.content.map(gemini_parts_into_message).unwrap_or_default();
+        raw_parts,
+    } = c
+        .content
+        .map(|content| {
+            gemini_parts_into_message(content, origin.provider_key.as_deref().unwrap_or_default())
+        })
+        .unwrap_or_default();
     let mut message = ChatMessage::assistant(text);
+    message.reasoning_blocks = raw_parts
+        .into_iter()
+        .map(|part| ReasoningItem::raw(origin.clone(), RawWire::Gemini, part))
+        .collect();
     if !images.is_empty() {
         message
             .extra
@@ -665,7 +780,8 @@ mod tests {
             "usageMetadata": {"promptTokenCount": 8, "totalTokenCount": 8},
         }))
         .unwrap();
-        let resp = gemini_response_into_chat_response(raw, "gemini-2.5-flash");
+        let resp =
+            gemini_response_into_chat_response(raw, "gemini-2.5-flash", &gemini_origin("pk"));
         assert_eq!(resp.finish_reason, FinishReason::ContentFilter);
         assert_eq!(resp.message.content, None);
         assert_eq!(resp.usage.prompt_tokens, 8);
@@ -715,7 +831,8 @@ mod tests {
             "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5},
         }))
         .unwrap();
-        let resp = gemini_response_into_chat_response(raw, "gemini-2.5-flash");
+        let resp =
+            gemini_response_into_chat_response(raw, "gemini-2.5-flash", &gemini_origin("pk"));
         assert_eq!(resp.message.content.as_deref(), Some("A"));
         assert_eq!(resp.finish_reason, FinishReason::Stop);
         assert_eq!(resp.logprobs, Some(openai_logprobs("A")));
@@ -733,7 +850,8 @@ mod tests {
                             "logprobsResult": {"chosenCandidates": [{"token": "B"}]}}],
         }))
         .unwrap();
-        let resp = gemini_response_into_chat_response(raw, "gemini-2.5-flash");
+        let resp =
+            gemini_response_into_chat_response(raw, "gemini-2.5-flash", &gemini_origin("pk"));
         assert_eq!(resp.message.content.as_deref(), Some(""));
         assert_eq!(resp.more_choices.len(), 1);
         assert_eq!(resp.more_choices[0].index, 1);
@@ -823,6 +941,55 @@ mod tests {
     // ─── Gemini response translation ───────────────────────────────────
 
     #[test]
+    fn signed_and_unmodelled_parts_are_kept_as_reasoning_state() {
+        let parts = serde_json::json!([
+            {"text": "thinking", "thought": true, "thoughtSignature": "t-sig"},
+            {"text": "answer", "thoughtSignature": "a-sig"},
+            {"text": "plain"},
+            {"functionCall": {"name": "f", "args": {}}, "thoughtSignature": "f-sig"},
+            {"executableCode": {"language": "PYTHON", "code": "1"}},
+        ]);
+        let raw: GeminiGenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": parts.clone()},
+                "finishReason": "STOP"}]
+        }))
+        .unwrap();
+        let chat = gemini_response_into_chat_response(raw, "gemini", &gemini_origin("pk"));
+        let kept: Vec<_> = chat
+            .message
+            .reasoning_blocks
+            .iter()
+            .map(|item| {
+                assert_eq!(item.origin, gemini_origin("pk"));
+                match &item.block {
+                    crate::reasoning_state::ReasoningBlock::Raw {
+                        wire: RawWire::Gemini,
+                        block,
+                    } => block.clone(),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![parts[0].clone(), parts[1].clone(), parts[4].clone()]
+        );
+        assert_eq!(chat.message.content_str(), "answerplain");
+
+        let frame: GeminiGenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [parts[1].clone()]}}]
+        }))
+        .unwrap();
+        let mut state = GeminiStreamState::default();
+        let chunks = gemini_chunk_into_chat_chunks(frame, "gemini", &mut state);
+        let streamed: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.delta.reasoning_blocks.iter().map(|d| d.index))
+            .collect();
+        assert_eq!(streamed, [0]);
+    }
+
+    #[test]
     fn gemini_response_translates_text_into_chat_response() {
         let raw: GeminiGenerateContentResponse = serde_json::from_str(
             r#"{
@@ -838,7 +1005,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
         assert_eq!(chat.message.content_str(), "hello");
         assert_eq!(chat.message.role, Role::Assistant);
         assert_eq!(chat.finish_reason, FinishReason::Stop);
@@ -867,7 +1034,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
         assert_eq!(chat.usage.cached_prompt_tokens, 80);
         assert_eq!(chat.usage.prompt_tokens, 100);
         assert_eq!(chat.usage.total_tokens, 110);
@@ -888,7 +1055,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
         assert_eq!(chat.usage.cached_prompt_tokens, 0);
     }
 
@@ -898,7 +1065,7 @@ mod tests {
             r#"{"candidates": [{"content": {"parts": [{"text": "truncated"}]}, "finishReason": "MAX_TOKENS"}]}"#,
         )
         .unwrap();
-        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
         assert_eq!(chat.finish_reason, FinishReason::Length);
     }
 
@@ -921,7 +1088,8 @@ mod tests {
                 r#"{{"candidates": [{{"content": {{"parts": [{{"text": ""}}]}}, "finishReason": {r:?}}}]}}"#
             );
             let raw: GeminiGenerateContentResponse = serde_json::from_str(&body).unwrap();
-            let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+            let chat =
+                gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
             assert_eq!(
                 chat.finish_reason,
                 FinishReason::ContentFilter,
@@ -936,7 +1104,7 @@ mod tests {
             r#"{"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}"#,
         )
         .unwrap();
-        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro");
+        let chat = gemini_response_into_chat_response(raw, "gemini-1.5-pro", &gemini_origin("pk"));
         assert_eq!(chat.usage.total_tokens, 0);
     }
 
@@ -1088,6 +1256,7 @@ mod tests {
                     "usageMetadata": {"promptTokenCount": 1, "serviceTier": t}
                 })),
                 "gemini-2.5-flash",
+                &gemini_origin("pk"),
             )
             .service_tier
         };
@@ -1135,6 +1304,7 @@ mod tests {
                 ]}, "finishReason": "STOP"}]
             })),
             "gemini-2.5-flash",
+            &gemini_origin("pk"),
         );
         assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
         assert_eq!(resp.message.content, None);
@@ -1188,6 +1358,7 @@ mod tests {
                         {"functionCall": {"name": "f", "args": {}}}]}, "finishReason": reason}]
                 })),
                 "gemini-2.5-flash",
+                &gemini_origin("pk"),
             )
             .finish_reason
         };

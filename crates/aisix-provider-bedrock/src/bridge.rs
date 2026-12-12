@@ -20,6 +20,9 @@
 
 use aisix_gateway::aws_auth::{AssumeRole, AwsAuth, AwsAuthMode, AwsAuthSpec};
 use aisix_gateway::instructions;
+use aisix_gateway::reasoning_state::{
+    Publisher, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
+};
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
     ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
@@ -39,9 +42,10 @@ use aws_sdk_bedrockruntime::types::{
     DocumentBlock, DocumentFormat, DocumentSource, ImageBlock, ImageFormat, ImageSource,
     InferenceConfiguration, JsonSchemaDefinition, Message as BedrockMessage, OutputConfig,
     OutputFormat, OutputFormatStructure, OutputFormatType, ReasoningContentBlock,
-    ReasoningContentBlockDelta, SpecificToolChoice, StopReason as SdkStopReason,
-    SystemContentBlock, Tool, ToolChoice, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-    ToolResultContentBlock, ToolSpecification, ToolUseBlock, VideoBlock, VideoFormat, VideoSource,
+    ReasoningContentBlockDelta, ReasoningTextBlock, SpecificToolChoice,
+    StopReason as SdkStopReason, SystemContentBlock, Tool, ToolChoice, ToolConfiguration,
+    ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification, ToolUseBlock,
+    VideoBlock, VideoFormat, VideoSource,
 };
 use aws_sdk_bedrockruntime::Client as BedrockClient;
 use aws_smithy_json::deserialize::{
@@ -59,7 +63,7 @@ use std::time::Instant;
 
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
-    claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response,
+    claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
     retain_cache_control_fields, split_system_with, structured_output_schema,
     tool_message_cache_control, translate_reasoning_effort_to_anthropic, write_thinking_budget,
     AnthropicResponse, MediaUrls,
@@ -1630,7 +1634,7 @@ impl BedrockBridge {
         let positional_system;
         let body_bytes = {
             let (system, messages) =
-                split_system_with(&req, keeps_mid_system(&ctx.model), urls, &fetched)
+                split_system_with(&req, true, keeps_mid_system(&ctx.model), urls, &fetched)
                     .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             positional_system = aisix_provider_anthropic::wire::has_positional_system(&messages);
             // The `model` field is stripped below: /invoke keys the model
@@ -1710,7 +1714,10 @@ impl BedrockBridge {
 
         let parsed: AnthropicResponse = serde_json::from_slice(resp.body().as_ref())
             .map_err(|e| BridgeError::upstream_json_decode("Bedrock Anthropic response", &e))?;
-        let mut chat = response_into_chat_response(parsed);
+        let mut chat = response_into_chat_response_from(
+            parsed,
+            &reasoning_origin(Some(BedrockPublisher::Anthropic), ctx),
+        );
         if chat.id.is_empty() {
             chat.id = request_id;
         }
@@ -1881,7 +1888,8 @@ impl BedrockBridge {
         let request_id = aws_sdk_bedrockruntime::operation::RequestId::request_id(&resp)
             .unwrap_or_default()
             .to_string();
-        let mut chat = converse_output_into_chat_response(resp, upstream_id);
+        let mut chat =
+            converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
         Ok(chat)
     }
@@ -1976,10 +1984,14 @@ impl BedrockBridge {
             .to_string();
 
         let upstream_id_owned = upstream_id.to_string();
+        let origin = reasoning_origin(publisher, ctx);
         let error_capture =
             aisix_gateway::tap_upstream_body(true, aisix_gateway::UpstreamBodyFormat::Text);
         let stream = async_stream::try_stream! {
-            let mut state = ConverseStreamState::default();
+            let mut state = ConverseStreamState {
+                origin: Some(origin),
+                ..ConverseStreamState::default()
+            };
             loop {
                 match resp.stream.recv().await {
                     Ok(Some(event)) => {
@@ -2210,7 +2222,7 @@ fn build_converse_inputs(
                 messages.push(build_message(ConversationRole::User, blocks)?);
             }
             Role::Assistant => {
-                let mut blocks = assistant_content_blocks(msg, cache)?;
+                let mut blocks = assistant_content_blocks(msg, cache, claude)?;
                 mark_end_of_turn(&mut blocks, cache, msg);
                 messages.push(build_message(ConversationRole::Assistant, blocks)?);
             }
@@ -2765,13 +2777,24 @@ fn build_message(
 fn assistant_content_blocks(
     msg: &ChatMessage,
     cache: CachePoints,
+    claude: bool,
 ) -> Result<Vec<ContentBlock>, BridgeError> {
     let tool_calls = msg
         .extra
         .get("tool_calls")
         .and_then(|v| v.as_array())
         .filter(|calls| !calls.is_empty());
-    let mut blocks: Vec<ContentBlock> = Vec::new();
+    // A Claude model takes back the Claude thinking the turn carries, any
+    // other model the signed reasoning its own provider key returned (the
+    // restore already dropped another key's), leading the turn as it was
+    // produced.
+    let mut blocks: Vec<ContentBlock> = msg
+        .reasoning_blocks
+        .iter()
+        .filter(|item| (item.origin.publisher == Publisher::Claude) == claude)
+        .filter_map(ReasoningItem::signed_block)
+        .map(converse_reasoning_block)
+        .collect::<Result<_, _>>()?;
     match marked_text_parts(msg, cache) {
         Some(parts) => {
             for part in parts {
@@ -2787,7 +2810,8 @@ fn assistant_content_blocks(
         }
         // No tool calls: preserve the original single-text-block shape.
         None if tool_calls.is_none() => {
-            return Ok(vec![ContentBlock::Text(msg.content_str().to_string())]);
+            blocks.push(ContentBlock::Text(msg.content_str().to_string()));
+            return Ok(blocks);
         }
         None => {
             let text = msg.content_str();
@@ -2838,29 +2862,44 @@ fn assistant_content_blocks(
 fn converse_output_into_chat_response(
     resp: aws_sdk_bedrockruntime::operation::converse::ConverseOutput,
     upstream_id: &str,
+    origin: ReasoningOrigin,
 ) -> ChatResponse {
     let (message, finish) = match resp.output() {
         Some(aws_sdk_bedrockruntime::types::ConverseOutput::Message(msg)) => {
             let mut text = String::new();
             let mut tool_calls: Vec<serde_json::Value> = Vec::new();
             let mut reasoning: Vec<&str> = Vec::new();
+            let mut reasoning_blocks = Vec::new();
             for block in msg.content() {
                 match block {
                     ContentBlock::Text(t) => text.push_str(t),
                     // #560: translate Converse `toolUse` → OpenAI `tool_calls`.
                     ContentBlock::ToolUse(tu) => tool_calls.push(tool_use_to_openai(tu)),
-                    // Same shape as the Claude `/invoke` path: the text only,
-                    // blocks joined by a newline; the signature and redacted
-                    // ciphertext are dropped.
-                    ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(r))
-                        if !r.text().is_empty() =>
-                    {
-                        reasoning.push(r.text())
+                    // Same shape as the Claude `/invoke` path: the text,
+                    // blocks joined by a newline, is the reasoning; text,
+                    // signature and redacted ciphertext are kept as the
+                    // turn's reasoning state.
+                    ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(r)) => {
+                        if !r.text().is_empty() {
+                            reasoning.push(r.text());
+                        }
+                        reasoning_blocks.push(ReasoningItem::thinking(
+                            origin.clone(),
+                            r.text().to_owned(),
+                            r.signature().map(str::to_owned),
+                        ));
                     }
+                    ContentBlock::ReasoningContent(ReasoningContentBlock::RedactedContent(
+                        blob,
+                    )) => reasoning_blocks.extend(
+                        redacted_data(blob)
+                            .map(|data| ReasoningItem::redacted(origin.clone(), data)),
+                    ),
                     _ => {}
                 }
             }
             let mut message = build_assistant_message(text, tool_calls);
+            message.reasoning_blocks = reasoning_blocks;
             if !reasoning.is_empty() {
                 message.extra.insert(
                     "reasoning_content".to_string(),
@@ -2977,6 +3016,46 @@ fn map_stop_reason(stop: &SdkStopReason) -> FinishReason {
     }
 }
 
+/// Who the reasoning state a Bedrock model returns comes from: Claude for
+/// an Anthropic model (an inference profile or ARN included), anyone else
+/// otherwise.
+fn reasoning_origin(publisher: Option<BedrockPublisher>, ctx: &BridgeContext) -> ReasoningOrigin {
+    let publisher = if publisher == Some(BedrockPublisher::Anthropic) {
+        Publisher::Claude
+    } else {
+        Publisher::Other
+    };
+    ReasoningOrigin::new(publisher, &ctx.provider_key_id)
+}
+
+/// Converse carries Claude's `redacted_thinking.data` string as the bytes
+/// of `redactedContent`. Bytes that are not that string could not be
+/// written back as they came, so they are not kept.
+fn redacted_data(blob: &Blob) -> Option<String> {
+    std::str::from_utf8(blob.as_ref()).ok().map(str::to_owned)
+}
+
+/// The Converse reasoning block for a Claude thinking item.
+fn converse_reasoning_block(
+    block: aisix_gateway::reasoning_state::ClaudeBlock<'_>,
+) -> Result<ContentBlock, BridgeError> {
+    use aisix_gateway::reasoning_state::ClaudeBlock;
+    Ok(ContentBlock::ReasoningContent(match block {
+        ClaudeBlock::Thinking { text, signature } => ReasoningContentBlock::ReasoningText(
+            ReasoningTextBlock::builder()
+                .text(text)
+                .signature(signature)
+                .build()
+                .map_err(|e| {
+                    BridgeError::Config(format!("bedrock converse: build reasoning: {e}"))
+                })?,
+        ),
+        ClaudeBlock::Redacted { data } => {
+            ReasoningContentBlock::RedactedContent(Blob::new(data.as_bytes()))
+        }
+    }))
+}
+
 /// Per-stream state for [`emit_converse_chunk`].
 #[derive(Default)]
 struct ConverseStreamState {
@@ -2990,6 +3069,56 @@ struct ConverseStreamState {
     /// text, so a second block starts on a new line — the non-streaming
     /// Claude path joins thinking blocks with `\n`.
     reasoning_block: Option<i32>,
+    /// Who the stream's reasoning state comes from; `None` reads as a
+    /// publisher other than Claude with no provider key.
+    origin: Option<ReasoningOrigin>,
+    /// The `contentBlockIndex` of each reasoning item in arrival order; a
+    /// position here is the item's [`ReasoningDelta::index`].
+    reasoning_items: Vec<i32>,
+}
+
+impl ConverseStreamState {
+    fn reasoning_delta(&mut self, block_index: i32, block: ReasoningBlock) -> Vec<ReasoningDelta> {
+        let index = match self.reasoning_items.iter().position(|&i| i == block_index) {
+            Some(index) => index,
+            None => {
+                self.reasoning_items.push(block_index);
+                self.reasoning_items.len() - 1
+            }
+        };
+        vec![ReasoningDelta {
+            index: index as u32,
+            item: ReasoningItem {
+                origin: self
+                    .origin
+                    .clone()
+                    .unwrap_or_else(|| ReasoningOrigin::new(Publisher::Other, "")),
+                block,
+            },
+        }]
+    }
+
+    fn reasoning_chunk(
+        &mut self,
+        upstream_id: &str,
+        block_index: i32,
+        block: ReasoningBlock,
+    ) -> ChatChunk {
+        ChatChunk {
+            choice_index: 0,
+            logprobs: None,
+            id: String::new(),
+            model: upstream_id.to_string(),
+            delta: ChatDelta {
+                reasoning_blocks: self.reasoning_delta(block_index, block),
+                ..Default::default()
+            },
+            finish_reason: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        }
+    }
 }
 
 /// Translate one Converse stream event into zero, one, or two
@@ -3089,6 +3218,13 @@ fn emit_converse_chunk(
                         .reasoning_block
                         .is_some_and(|last| last != block_index);
                     state.reasoning_block = Some(block_index);
+                    let reasoning_blocks = state.reasoning_delta(
+                        block_index,
+                        ReasoningBlock::Thinking {
+                            text: text.clone(),
+                            signature: None,
+                        },
+                    );
                     out.push(ChatChunk {
                         choice_index: 0,
                         logprobs: None,
@@ -3100,6 +3236,7 @@ fn emit_converse_chunk(
                             } else {
                                 text
                             }),
+                            reasoning_blocks,
                             ..Default::default()
                         },
                         finish_reason: None,
@@ -3108,6 +3245,25 @@ fn emit_converse_chunk(
                         accounting_usage: None,
                     });
                 }
+                Some(ContentBlockDelta::ReasoningContent(
+                    ReasoningContentBlockDelta::Signature(signature),
+                )) if !signature.is_empty() => out.push(state.reasoning_chunk(
+                    upstream_id,
+                    block_index,
+                    ReasoningBlock::Thinking {
+                        text: String::new(),
+                        signature: Some(signature),
+                    },
+                )),
+                Some(ContentBlockDelta::ReasoningContent(
+                    ReasoningContentBlockDelta::RedactedContent(blob),
+                )) => out.extend(redacted_data(&blob).map(|data| {
+                    state.reasoning_chunk(
+                        upstream_id,
+                        block_index,
+                        ReasoningBlock::Redacted { data },
+                    )
+                })),
                 _ => {}
             }
         }
@@ -6478,9 +6634,12 @@ mod tests {
     }
 
     #[test]
-    fn emit_converse_chunk_streams_reasoning_text_and_drops_the_opaque_parts() {
+    fn emit_converse_chunk_streams_reasoning_text_and_keeps_the_opaque_parts_as_state() {
         use aws_sdk_bedrockruntime::types::ContentBlockDeltaEvent;
-        let mut state = ConverseStreamState::default();
+        let mut state = ConverseStreamState {
+            origin: Some(ReasoningOrigin::new(Publisher::Claude, "pk")),
+            ..ConverseStreamState::default()
+        };
         let mut reasoning = |index: i32, delta: ReasoningContentBlockDelta| {
             let event = ConverseStreamOutput::ContentBlockDelta(
                 ContentBlockDeltaEvent::builder()
@@ -6491,25 +6650,55 @@ mod tests {
             );
             emit_converse_chunk(event, "m", &mut state)
                 .into_iter()
-                .map(|c| c.delta.reasoning_content.unwrap())
+                .map(|c| (c.delta.reasoning_content, c.delta.reasoning_blocks))
                 .collect::<Vec<_>>()
+        };
+        let thinking = |text: &str, signature: Option<&str>| ReasoningBlock::Thinking {
+            text: text.into(),
+            signature: signature.map(Into::into),
+        };
+        let item = |index: u32, block: ReasoningBlock| ReasoningDelta {
+            index,
+            item: ReasoningItem {
+                origin: ReasoningOrigin::new(Publisher::Claude, "pk"),
+                block,
+            },
         };
         assert_eq!(
             reasoning(0, ReasoningContentBlockDelta::Text("17 * 23".into())),
-            ["17 * 23"]
+            [(
+                Some("17 * 23".into()),
+                vec![item(0, thinking("17 * 23", None))]
+            )]
         );
         assert!(reasoning(0, ReasoningContentBlockDelta::Text(String::new())).is_empty());
-        assert!(reasoning(0, ReasoningContentBlockDelta::Signature("sig".into())).is_empty());
-        assert!(reasoning(
-            1,
-            ReasoningContentBlockDelta::RedactedContent(Blob::new(b"opaque".to_vec()))
-        )
-        .is_empty());
+        assert_eq!(
+            reasoning(0, ReasoningContentBlockDelta::Signature("sig".into())),
+            [(None, vec![item(0, thinking("", Some("sig")))])]
+        );
+        assert_eq!(
+            reasoning(
+                1,
+                ReasoningContentBlockDelta::RedactedContent(Blob::new(b"opaque".to_vec()))
+            ),
+            [(
+                None,
+                vec![item(
+                    1,
+                    ReasoningBlock::Redacted {
+                        data: "opaque".into()
+                    }
+                )]
+            )]
+        );
         // A second reasoning block starts on its own line, as the blocks
-        // of a non-streamed reply are joined.
+        // of a non-streamed reply are joined; its state keeps the text.
         assert_eq!(
             reasoning(2, ReasoningContentBlockDelta::Text("again".into())),
-            ["\nagain"]
+            [(
+                Some("\nagain".into()),
+                vec![item(2, thinking("again", None))]
+            )]
         );
     }
 

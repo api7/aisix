@@ -6,6 +6,7 @@ use crate::content_part::{
     display_uri, parse_part, translate_user_parts, ContentPart, Media, MediaKind, MediaSource,
 };
 use crate::media_fetch::FetchedMedia;
+use crate::reasoning_state::{RawWire, ReasoningBlock};
 use crate::structured_output::json_schema_from_response_format;
 use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
@@ -15,11 +16,13 @@ use super::tools::{
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
+/// `provider_key` is the id of the key the request goes out through.
 pub fn build_request(
     req: &ChatFormat,
     fetched: &FetchedMedia,
+    provider_key: &str,
 ) -> Result<serde_json::Value, BridgeError> {
-    let body = build_gemini_request_with(req, fetched)?;
+    let body = build_gemini_request_with(req, fetched, provider_key)?;
     serde_json::to_value(body)
         .map_err(|e| BridgeError::Config(format!("serialize Gemini request body: {e}")))
 }
@@ -291,6 +294,50 @@ fn gemini_replayed_image_parts(
         .collect()
 }
 
+/// The turn's answer text as one part, signed with `signature` when one
+/// covers it; none for an empty text, unless only a signature remains.
+fn answer_text_part(m: &ChatMessage, signature: Option<&str>) -> Vec<GeminiPart> {
+    let text = m.text().filter(|text| !text.is_empty());
+    match (text, signature) {
+        (None, None) => Vec::new(),
+        (text, None) => vec![GeminiPart::text(text.unwrap_or_default())],
+        (text, Some(signature)) => vec![GeminiPart::Raw(serde_json::json!({
+            "text": text.unwrap_or_default(),
+            "thoughtSignature": signature,
+        }))],
+    }
+}
+
+/// The text parts of an assistant turn whose restored reasoning state holds
+/// native Gemini parts: those parts as the model returned them (thoughts and
+/// kinds the gateway does not model), then the answer text, carrying the
+/// signature an answer part had. `None` when the turn holds no such part.
+/// The parts come back only to the provider key that produced them
+/// ([`crate::reasoning_envelope`]).
+fn replayed_state_parts(m: &ChatMessage) -> Option<Vec<GeminiPart>> {
+    let mut parts = Vec::new();
+    let mut answer_signature: Option<&str> = None;
+    let mut any = false;
+    for item in &m.reasoning_blocks {
+        let ReasoningBlock::Raw {
+            wire: RawWire::Gemini,
+            block,
+        } = &item.block
+        else {
+            continue;
+        };
+        any = true;
+        match crate::gemini::response::answer_signature(block) {
+            Some(signature) => answer_signature = Some(signature),
+            None => parts.push(GeminiPart::Raw(block.clone())),
+        }
+    }
+    any.then(|| {
+        parts.extend(answer_text_part(m, answer_signature));
+        parts
+    })
+}
+
 /// Gemini reads `gs://` and `https://` URLs itself, but only with a media
 /// type; an `http://` URL, or an `https://` one whose type neither the
 /// caller nor the extension gives, is downloaded by the gateway.
@@ -354,7 +401,7 @@ fn gemini_media_part(
 
 #[cfg(test)]
 fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    build_gemini_request_with(req, &FetchedMedia::default())
+    build_gemini_request_with(req, &FetchedMedia::default(), "pk")
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -389,10 +436,13 @@ fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest
 /// and on what this translation cannot express: a hosted tool, a tool
 /// result with no call to answer, or call arguments that are not JSON.
 ///
-/// `fetched` holds the media URLs the gateway downloaded for Gemini.
+/// `fetched` holds the media URLs the gateway downloaded for Gemini, and
+/// `provider_key` is the id of the key the request goes out through: a
+/// replayed thought signature another key issued is not sent.
 fn build_gemini_request_with(
     req: &ChatFormat,
     fetched: &FetchedMedia,
+    provider_key: &str,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
     let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut contents: Vec<GeminiContent> = Vec::new();
@@ -455,14 +505,25 @@ fn build_gemini_request_with(
                     .get("tool_calls")
                     .and_then(serde_json::Value::as_array)
                     .filter(|calls| !calls.is_empty());
+                let state = replayed_state_parts(m);
+                // A signed image part the state holds is also in `images`;
+                // each image goes back once, a signed one as the model sent it.
+                let image_data = |part: &GeminiPart| match part {
+                    GeminiPart::Raw(part) => part.pointer("/inlineData/data").cloned(),
+                    GeminiPart::Text { .. } => None,
+                };
+                let restored: Vec<serde_json::Value> =
+                    state.iter().flatten().filter_map(image_data).collect();
+                let replayed_images: Vec<GeminiPart> = replayed_images
+                    .into_iter()
+                    .filter(|part| image_data(part).is_none_or(|data| !restored.contains(&data)))
+                    .collect();
                 let parts = match tool_calls {
-                    None if replayed_images.is_empty() => {
+                    None if replayed_images.is_empty() && state.is_none() => {
                         vec![GeminiPart::text(m.content_str())]
                     }
-                    None => m
-                        .text()
-                        .filter(|text| !text.is_empty())
-                        .map(GeminiPart::text)
+                    None => state
+                        .unwrap_or_else(|| answer_text_part(m, None))
                         .into_iter()
                         .chain(replayed_images)
                         .collect(),
@@ -470,12 +531,15 @@ fn build_gemini_request_with(
                         prior_tool_calls.extend(calls);
                         // A pure tool-call turn has `content: null` and
                         // no text part.
-                        m.text()
-                            .filter(|text| !text.is_empty())
-                            .map(GeminiPart::text)
+                        state
+                            .unwrap_or_else(|| answer_text_part(m, None))
                             .into_iter()
                             .chain(replayed_images)
-                            .chain(function_call_parts(calls)?.into_iter().map(GeminiPart::Raw))
+                            .chain(
+                                function_call_parts(calls, provider_key)?
+                                    .into_iter()
+                                    .map(GeminiPart::Raw),
+                            )
                             .collect()
                     }
                 };
@@ -628,6 +692,45 @@ mod tests {
                     {"fileData": {"mimeType": "application/pdf", "fileUri": "https://x.example/r.pdf"}},
                 ],
             }}]})
+        );
+    }
+
+    /// Restored native parts go back as the model sent them: thoughts first,
+    /// the answer text carrying its part's signature, and each image once —
+    /// a signed one from the state, an unsigned one from `images`.
+    #[test]
+    fn restored_gemini_parts_lead_the_turn_and_each_image_goes_back_once() {
+        use crate::reasoning_state::{Publisher, ReasoningItem, ReasoningOrigin};
+        let origin = ReasoningOrigin::new(Publisher::Other, "pk");
+        let mut turn = ChatMessage::assistant("answer");
+        turn.extra.insert(
+            "images".into(),
+            serde_json::json!([
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,SIGNED"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,PLAIN"}},
+            ]),
+        );
+        let signed_image = serde_json::json!({"inlineData": {"mimeType": "image/png", "data": "SIGNED"}, "thoughtSignature": "i"});
+        let thought = serde_json::json!({"text": "why", "thought": true, "thoughtSignature": "t"});
+        turn.reasoning_blocks = vec![
+            ReasoningItem::raw(origin.clone(), RawWire::Gemini, thought.clone()),
+            ReasoningItem::raw(origin.clone(), RawWire::Gemini, signed_image.clone()),
+            ReasoningItem::raw(
+                origin,
+                RawWire::Gemini,
+                serde_json::json!({"thoughtSignature": "a"}),
+            ),
+        ];
+        let req = ChatFormat::new("g", vec![ChatMessage::user("hi"), turn]);
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
+        assert_eq!(
+            body["contents"][1]["parts"],
+            serde_json::json!([
+                thought,
+                signed_image,
+                {"text": "answer", "thoughtSignature": "a"},
+                {"inlineData": {"mimeType": "image/png", "data": "PLAIN"}},
+            ])
         );
     }
 
