@@ -301,7 +301,12 @@ mod tests {
 
     #[test]
     fn responses_takes_the_v1_route_whatever_the_api_version() {
-        for v in [None, Some("2024-10-21"), Some("2025-04-01-preview"), Some("v1")] {
+        for v in [
+            None,
+            Some("2024-10-21"),
+            Some("2025-04-01-preview"),
+            Some("v1"),
+        ] {
             let key = pk("https://acme.openai.azure.com/", v);
             assert_eq!(
                 build_url(&key, "dep", AzureOperation::Responses).unwrap(),

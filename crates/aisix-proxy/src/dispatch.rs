@@ -1446,9 +1446,15 @@ mod tests {
                 ),
             );
             let m = model_on(vendor, "pk-1");
-            assert!(serves_natively(&snap, &m, ApiSurface::Responses), "{vendor}");
+            assert!(
+                serves_natively(&snap, &m, ApiSurface::Responses),
+                "{vendor}"
+            );
             assert!(responses_served_natively(&snap, &m, true), "{vendor}");
-            assert!(!serves_natively(&snap, &m, ApiSurface::Messages), "{vendor}");
+            assert!(
+                !serves_natively(&snap, &m, ApiSurface::Messages),
+                "{vendor}"
+            );
         }
     }
 

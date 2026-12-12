@@ -14,10 +14,10 @@ import {
 // E2E: an Azure deployment name may contain dots, as real Azure deployment
 // names commonly do (`gpt-4.1`, `gpt-5.6-sol`). A model whose `model_name`
 // is such a deployment reaches the upstream on chat completions,
-// `/v1/responses` and `/v1/messages` (both bridged onto Azure chat
-// completions), embeddings, image generations and audio speech: on the
-// deployment route the dotted name is
-// the path segment, on the `v1` route it is the body's `model`.
+// `/v1/messages` (bridged onto Azure chat completions), `/v1/responses`
+// (always on the v1 Responses API), embeddings, image generations and audio
+// speech: on the deployment route the dotted name is the path segment, on
+// the `v1` route it is the body's `model`.
 //
 // A deployment name made only of dots would resolve as a `.`/`..` path
 // segment and rewrite the URL, so the gateway refuses it without calling
@@ -173,7 +173,9 @@ describe("azure-openai deployment names with dots", () => {
   test.each(versions)("/v1/responses on a dotted deployment (%s)", async (version) => {
     if (!etcdReachable || !app || !chat) return;
     const sent = await sentBy(chat, () => postJson("/v1/responses", { model: chatModel(version), input: "hi" }));
-    expectChatOnDeployment(sent, version);
+    expect(sent.path).toBe("/openai/v1/responses");
+    expect(sent.headers["api-key"]).toBe(SECRET);
+    expect(JSON.parse(sent.body)).toEqual({ model: DEPLOYMENT, input: "hi" });
   });
 
   test.each(versions)("/v1/messages on a dotted deployment (%s)", async (version) => {

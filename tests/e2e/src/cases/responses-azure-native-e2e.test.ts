@@ -264,7 +264,7 @@ describe("/v1/responses on an azure-openai key uses Azure's v1 Responses API", (
     return rest.slice(rest.indexOf(";") + 1);
   }
 
-  test.each(Object.keys(KEYS) as ModelName[])("a Codex-shaped request reaches Azure verbatim (%s)", async (model, ctx) => {
+  test.for(Object.keys(KEYS) as ModelName[])("a Codex-shaped request reaches Azure verbatim (%s)", async (model, ctx) => {
     if (!etcdReachable || !app) return void ctx.skip();
     const request = codexRequest(model);
     const { res, text, sent } = await sentFor(model, () => post("/v1/responses", request));
@@ -322,7 +322,7 @@ describe("/v1/responses on an azure-openai key uses Azure's v1 Responses API", (
       role: "developer",
       tools: [{ type: "namespace", name: "functions", description: "Agent tools.", tools: [SHELL_TOOL] }],
     };
-    const request = codexRequest("az-unset", { input: [additionalTools, USER_TURN], tools: undefined });
+    const request = codexRequest("az-unset", { input: [additionalTools, USER_TURN] });
     delete request.tools;
     const { res, text, sent } = await sentFor("az-unset", () => post("/v1/responses", request));
     expect(res.status, text).toBe(200);
