@@ -165,7 +165,11 @@ impl CredentialSurface {
             Self::Responses { additional_tools }
                 if responses_served_natively_with(model, Some(key), additional_tools) =>
             {
-                Some("authorization")
+                Some(if is_azure_key(key) {
+                    azure_slot()
+                } else {
+                    "authorization"
+                })
             }
             Self::Gemini if serves_natively_with(model, Some(key), ApiSurface::Gemini) => {
                 Some("x-goog-api-key")
@@ -409,6 +413,7 @@ pub(crate) fn replay_native_envelopes<'a>(
 /// itself is assumed to serve it — and once the map exists it is the
 /// answer, so an operator whose OpenAI-compatible endpoint has no
 /// `/v1/responses` gets the request translated rather than 404'd upstream.
+/// An `azure-openai` key always serves it, on Azure's v1 Responses API.
 pub(crate) fn serves_natively(
     snapshot: &AisixSnapshot,
     model: &Model,
@@ -426,12 +431,14 @@ pub(crate) fn serves_natively_with(
     pk: Option<&ProviderKey>,
     surface: ApiSurface,
 ) -> bool {
-    // A platform adapter reaches every surface translated — its own
+    // A platform adapter reaches every other surface translated — its own
     // routes are Bedrock's `/model/{id}/converse`, Vertex's
     // `:generateContent` and Azure's deployment-scoped paths, none of
     // which these entries can name — and its credential is a JSON tuple
     // the verbatim paths would send as a bearer token to a URL that does
-    // not exist.
+    // not exist. The one native surface a platform serves is Azure's v1
+    // Responses API, which the `/v1/responses` passthrough addresses with
+    // the Azure route and credential itself.
     //
     // This gates the whole answer rather than just the declaration.
     // cp-api pairs an adapter with a vendor id from its own catalog, but
@@ -450,7 +457,8 @@ pub(crate) fn serves_natively_with(
         Some(aisix_core::Adapter::Openai) | Some(aisix_core::Adapter::Anthropic) | None => false,
     });
     if platform {
-        return false;
+        return surface == ApiSurface::Responses
+            && pk.is_some_and(|p| p.adapter == Some(aisix_core::Adapter::AzureOpenai));
     }
     let declared = pk.and_then(|p| p.apis.as_ref());
     match surface {
@@ -1399,7 +1407,8 @@ mod tests {
 
     /// A platform adapter never takes a native path, declaration or not:
     /// its own routes are not these paths, and its credential is a JSON
-    /// tuple the verbatim dispatch would send as a bearer token.
+    /// tuple the verbatim dispatch would send as a bearer token. Azure's
+    /// v1 Responses API is the one exception, covered below.
     #[test]
     fn a_platform_adapter_never_serves_a_declared_surface() {
         for adapter in ["bedrock", "vertex", "azure-openai"] {
@@ -1415,11 +1424,37 @@ mod tests {
                 ApiSurface::Messages,
                 ApiSurface::Gemini,
             ] {
-                assert!(
-                    !serves_natively(&snap, &m, surface),
-                    "{adapter} must not dispatch {surface:?} natively"
+                assert_eq!(
+                    serves_natively(&snap, &m, surface),
+                    adapter == "azure-openai" && surface == ApiSurface::Responses,
+                    "{adapter} on {surface:?}"
                 );
             }
+        }
+    }
+
+    /// An `azure-openai` key serves `/v1/responses` natively whatever its
+    /// vendor id, and keeps Codex's `additional_tools` requests native on
+    /// the vendor ids the control plane pairs with that adapter.
+    #[test]
+    fn an_azure_key_serves_responses_natively() {
+        for vendor in ["azure", "byo"] {
+            let snap = snapshot_with_pk_json(
+                "pk-1",
+                &format!(
+                    r#"{{"display_name":"p","api_key":"k","api_base":"https://acme.openai.azure.com","provider":"{vendor}","adapter":"azure-openai"}}"#
+                ),
+            );
+            let m = model_on(vendor, "pk-1");
+            assert!(
+                serves_natively(&snap, &m, ApiSurface::Responses),
+                "{vendor}"
+            );
+            assert!(responses_served_natively(&snap, &m, true), "{vendor}");
+            assert!(
+                !serves_natively(&snap, &m, ApiSurface::Messages),
+                "{vendor}"
+            );
         }
     }
 
@@ -1432,7 +1467,7 @@ mod tests {
     #[test]
     fn a_platform_adapter_is_not_rescued_by_the_vendor_fallback() {
         for (adapter, vendor, surface) in [
-            ("azure-openai", "openai", ApiSurface::Responses),
+            ("azure-openai", "anthropic", ApiSurface::Messages),
             ("bedrock", "openai", ApiSurface::Responses),
             ("vertex", "anthropic", ApiSurface::Messages),
         ] {

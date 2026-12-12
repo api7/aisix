@@ -732,15 +732,19 @@ describe("system and developer instruction placement across protocols", () => {
   test.for([
     ["dev-compat", false, "system"],
     ["dev-compat-as-user", true, "user"],
+    // Azure serves Responses natively, so its policy is exercised here.
+    ["dev-azure", true, "system"],
+    ["dev-azure-as-user", false, "user"],
   ] as const)("the Messages bridge applies %s's policy on the shared Chat endpoint (stream=%s)", async ([model, stream, role], ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const { body } = await capture(compat!, {
+    const { path, body } = await capture(compat!, {
       model,
       stream,
       system: [textBlock("stable context"), textBlock("stable instructions")],
       max_tokens: 64,
       messages: MESSAGES_HISTORY,
     }, "/v1/messages");
+    expect(path.endsWith("/chat/completions")).toBe(true);
     expect(body.messages).toEqual([
       { role: "system", content: "stable context\nstable instructions" },
       { role: "user", content: "Question" },
@@ -786,13 +790,12 @@ describe("system and developer instruction placement across protocols", () => {
   });
 
   test.for([
-    { model: "dev-azure", initialRole: "system", suffix: "/chat/completions" },
     { model: "dev-bedrock-gpt", initialRole: "developer", suffix: "/openai/v1/chat/completions" },
     { model: "dev-vertex-shim", initialRole: "system", suffix: "/endpoints/openapi/chat/completions" },
     { model: "dev-vertex-partner", initialRole: "system", suffix: "/mistral-large-2411:streamRawPredict" },
   ])("$model uses its selected policy on the OpenAI-compatible wire", async ({ model, initialRole, suffix }, ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const upstream = model === "dev-azure" ? compat! : model === "dev-bedrock-gpt" ? bedrock! : gemini!;
+    const upstream = model === "dev-bedrock-gpt" ? bedrock! : gemini!;
     for (const asUser of [false, true]) {
       const { path, body } = await capture(upstream, {
         model: asUser ? `${model}-as-user` : model,

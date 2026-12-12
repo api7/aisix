@@ -80,11 +80,13 @@ pub struct ProviderKey {
     /// applies to every operation sent with this key, so it must be one
     /// that each operation in use supports (realtime sessions, for
     /// example, are not in every dated version); use a separate key per
-    /// version when they differ.
+    /// version when they differ. Responses requests are the exception:
+    /// they always use the v1 API, `/openai/v1/responses`, with no
+    /// `api-version` query, whatever this value.
     ///
     /// When omitted, each operation uses its own default dated version:
-    /// `2024-10-21` for chat completions (and the Responses and Messages
-    /// requests translated to it), embeddings, audio transcriptions, audio
+    /// `2024-10-21` for chat completions (and the Messages requests
+    /// translated to it), embeddings, audio transcriptions, audio
     /// translations, files, batches and fine-tuning; `2025-04-01-preview` for
     /// audio speech, image generations and image edits; `2024-10-01-preview`
     /// for realtime sessions.
@@ -222,7 +224,8 @@ pub enum ApiSurface {
 ///   other, and `adapter: openai` is not evidence either way. Leaving it
 ///   out is how an operator says "this endpoint has no `/v1/responses`" and
 ///   gets the request translated to chat completions instead of 404'd
-///   upstream.
+///   upstream. An `azure-openai` key is the exception: it always serves
+///   `/v1/responses` natively on Azure's v1 Responses API.
 ///
 /// - `chat_completions` can override the OpenAI Chat Completions base URL
 ///   or disable that surface for a key using the OpenAI protocol family.
@@ -230,7 +233,8 @@ pub enum ApiSurface {
 ///   Without this entry, the gateway translates those requests to chat.
 ///
 /// With no map at all, the gateway infers `/v1/messages` from the vendor id or the
-/// `anthropic` adapter, `/v1/responses` from the vendor id alone.
+/// `anthropic` adapter, `/v1/responses` from the vendor id alone, except on an
+/// `azure-openai` key as noted above.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ProviderApis {
     /// OpenAI-wire `/v1/responses`.

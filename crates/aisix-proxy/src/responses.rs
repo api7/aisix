@@ -1362,25 +1362,49 @@ async fn responses_to_target(
         }
     };
 
-    let url = aisix_gateway::url_cache::cached_endpoint_url(
-        &pk_entry.id,
-        "proxy/responses",
-        // Every resolve_base_url_for input (#1017) via the shared constructor.
-        &crate::dispatch::pk_surface_url_fingerprint(
-            &pk_entry.value,
-            aisix_core::ApiSurface::Responses,
-        ),
-        || {
-            let base = crate::dispatch::resolve_base_url_for(
+    let azure = crate::dispatch::is_azure_key(&pk_entry.value);
+    let (url, (auth_name, auth_hv)) = if azure {
+        crate::dispatch::azure_upstream(
+            &pk_entry,
+            &upstream_model,
+            aisix_provider_azure_openai::AzureOperation::Responses,
+        )
+        .await
+        .map_err(|e| {
+            ProxyError::Bridge(crate::cooldown::note_failure(
+                &state.runtime_status,
+                model_id,
+                model.cooldown.as_ref(),
+                e,
+            ))
+        })?
+    } else {
+        let url = aisix_gateway::url_cache::cached_endpoint_url(
+            &pk_entry.id,
+            "proxy/responses",
+            // Every resolve_base_url_for input (#1017) via the shared constructor.
+            &crate::dispatch::pk_surface_url_fingerprint(
                 &pk_entry.value,
                 aisix_core::ApiSurface::Responses,
-            )?;
-            Ok::<_, crate::error::ProxyError>(crate::dispatch::build_openai_url(
-                &base,
-                "/responses",
-            ))
-        },
-    )?;
+            ),
+            || {
+                let base = crate::dispatch::resolve_base_url_for(
+                    &pk_entry.value,
+                    aisix_core::ApiSurface::Responses,
+                )?;
+                Ok::<_, crate::error::ProxyError>(crate::dispatch::build_openai_url(
+                    &base,
+                    "/responses",
+                ))
+            },
+        )?;
+        let auth_hv = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
+            ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
+                "api key contains invalid header chars: {e}"
+            )))
+        })?;
+        (url, (axum::http::header::AUTHORIZATION, auth_hv))
+    };
 
     // Build headers explicitly so the PK's `request.default_headers` and
     // `request.forward_client_headers` can inject operator/client headers.
@@ -1388,12 +1412,7 @@ async fn responses_to_target(
     // already-present keys + the reserved auth blacklist, so neither can
     // clobber auth.
     let mut headers = axum::http::HeaderMap::new();
-    let auth_hv = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
-        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-            "api key contains invalid header chars: {e}"
-        )))
-    })?;
-    headers.insert(axum::http::header::AUTHORIZATION, auth_hv);
+    headers.insert(auth_name.clone(), auth_hv);
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -1414,7 +1433,7 @@ async fn responses_to_target(
             client_ctx,
         ),
     )
-    .note_auth_source("authorization");
+    .note_auth_source(auth_name.as_str());
 
     let client = crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
     let mut req = url
@@ -1466,11 +1485,9 @@ async fn responses_to_target(
     let status = upstream_resp.status();
 
     if !status.is_success() {
-        let err = aisix_gateway::upstream_error_within(
-            connect_deadline,
-            upstream_resp,
-            aisix_provider_openai::held_route_http_error,
-        )
+        let err = aisix_gateway::upstream_error_within(connect_deadline, upstream_resp, |resp| {
+            crate::dispatch::held_route_http_error(azure, resp)
+        })
         .await;
         if let Some((ttl, reason)) = crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
         {
