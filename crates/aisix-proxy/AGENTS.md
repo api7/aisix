@@ -294,7 +294,8 @@ the guard can see that it already spoke.
 
 ## A passthrough route meters an identified protocol with the typed endpoint's parser
 
-`passthrough_route.rs` relays bytes verbatim, but it *identifies* the
+`passthrough_route.rs` relays bytes verbatim (only the gateway's own
+markers are removed or resolved first), but it *identifies* the
 protocol of the exchange and extracts from it — there is no bridge behind it
 to fill anything in. Its usage is read by the typed endpoint's own parser for
 that protocol (`completions::completion_usage_stats`,
