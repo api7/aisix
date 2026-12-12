@@ -13,9 +13,11 @@ import {
 // E2E: a `/v1/responses` request served by translating to another protocol
 // keeps the top-level fields the translation does not read, as a
 // `/v1/chat/completions` request would: a provider's own parameter (Claude's
-// `anthropic_beta`) and a field nobody has named yet reach the upstream. The
-// Responses fields chat completions cannot carry (server-side state,
-// `include`, `metadata`, …) still do not.
+// `anthropic_beta`) and a field nobody has named yet reach the upstream. A
+// field the Responses API itself defines and the translation does not read
+// (server-side state, `include`, and the ones Codex sends on every turn such
+// as `prompt_cache_key`, which Google's OpenAI-compatible endpoint rejects)
+// still does not.
 
 const CALLER_PLAINTEXT = "sk-responses-bridge-unknown-fields";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -41,8 +43,14 @@ const CHAT_COMPLETION = {
 
 const BETA = ["interleaved-thinking-2025-05-14"];
 const UNKNOWN = { vendor_knob: { level: 3 } };
-// Fields of the Responses API that chat completions has no place for.
+// Fields of the Responses API the translation does not read.
 const RESPONSES_ONLY = {
+  prompt_cache_key: "conversation-1",
+  prompt_cache_retention: "24h",
+  safety_identifier: "user-1",
+  service_tier: "priority",
+  stream_options: { include_obfuscation: false },
+  user: "end-user",
   store: false,
   include: ["reasoning.encrypted_content"],
   metadata: { run: "e2e" },
@@ -107,6 +115,19 @@ describe("/v1/responses translated to another protocol keeps the fields it does 
       api_key: "sk-chat-mock",
       api_base: chat.baseUrl,
     });
+    const googlePk = await seed.createProviderKey({
+      display_name: "unknown-fields-google-pk",
+      provider: "google",
+      adapter: "openai",
+      api_key: "sk-google-mock",
+      api_base: chat.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "unknown-fields-google",
+      provider: "google",
+      model_name: "gemini-3.5-flash-lite",
+      provider_key_id: googlePk.id,
+    });
     await seed.createModel({
       display_name: "unknown-fields-chat",
       provider: "deepseek",
@@ -152,7 +173,6 @@ describe("/v1/responses translated to another protocol keeps the fields it does 
       input: "hello",
       anthropic_beta: BETA,
       ...UNKNOWN,
-      prompt_cache_key: "conversation-1",
       ...RESPONSES_ONLY,
     };
   }
@@ -178,12 +198,27 @@ describe("/v1/responses translated to another protocol keeps the fields it does 
     expectNoResponsesOnlyField(body);
   });
 
-  test("an OpenAI-compatible upstream receives both, and a field both APIs share", async (ctx) => {
+  test("an OpenAI-compatible upstream receives both and none of the Responses-only fields", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const body = await sent(chat!, request("unknown-fields-chat"));
     expect(body.anthropic_beta).toEqual(BETA);
     expect(body.vendor_knob).toEqual(UNKNOWN.vendor_knob);
-    expect(body.prompt_cache_key).toBe("conversation-1");
     expectNoResponsesOnlyField(body);
+  });
+
+  test("a Codex request reaches Google's OpenAI-compatible endpoint without the fields it rejects", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const body = await sent(chat!, {
+      model: "unknown-fields-google",
+      input: "hello",
+      store: false,
+      include: ["reasoning.encrypted_content"],
+      prompt_cache_key: "conversation-1",
+      stream_options: { include_obfuscation: false },
+      client_metadata: { session: "s-1" },
+    });
+    for (const field of ["store", "include", "prompt_cache_key", "stream_options", "client_metadata"]) {
+      expect(body, field).not.toHaveProperty(field);
+    }
   });
 });

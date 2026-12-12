@@ -14,14 +14,13 @@
 //! (`instructions`, `input` — including its image / file / audio content
 //! parts —, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`,
 //! `top_p`, `max_output_tokens`, `stream`, `reasoning.effort`, and
-//! `text.format` as `response_format`). The Responses fields chat
-//! completions has no place for ([`UNTRANSLATABLE_FIELDS`]) are dropped.
-//! Every other top-level field goes into the chat request as the chat
-//! ingress would take it — a field both APIs define the same way
-//! (`prompt_cache_key`, `safety_identifier`, `service_tier`, …) and a field
-//! the Responses API does not define (`anthropic_beta`, a provider's own
-//! parameter) alike — and the provider bridge handles it by its platform's
-//! contract.
+//! `text.format` as `response_format`). Every other field the Responses API
+//! defines ([`RESPONSES_FIELDS`]) is dropped, `store`, `include`,
+//! `previous_response_id`, `prompt_cache_key` and `service_tier` among
+//! them. A top-level field the Responses API does not define — a provider's
+//! own parameter such as `anthropic_beta` or `thinking`, or a vendor field —
+//! goes into the chat request as the chat ingress would take it, and the
+//! provider bridge handles it by its platform's contract.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,34 +39,15 @@ use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
 
-/// The fields of the Responses create request this translation reads (and
-/// the chat request's own members, which no body field may stand in for).
-const TRANSLATED_FIELDS: &[&str] = &[
-    "input",
-    "instructions",
-    "max_output_tokens",
-    "max_tokens",
-    "messages",
-    "model",
-    "parallel_tool_calls",
-    "reasoning",
-    "stream",
-    "temperature",
-    "text",
-    "tool_choice",
-    "tools",
-    "top_p",
-];
-
-/// The Responses create request's fields that chat completions cannot
-/// carry: server-side state and conversation management, hosted features,
-/// and fields whose chat namesake means something else (`store` keeps a
-/// completion for evaluation, chat `metadata` is accepted only alongside
-/// it, and chat `top_logprobs` needs the logprobs this translation does not
-/// render back). They are dropped. `client_metadata` is the Codex CLI's own
-/// request telemetry.
+/// Every top-level field of the Responses create request, and the Codex
+/// CLI's own `client_metadata`. The translation reads some of them
+/// (`input`, `instructions`, `tools`, …); the rest have no faithful place in
+/// a chat request — server-side state, hosted features, fields whose chat
+/// namesake means something else or that an upstream behind the bridge
+/// rejects (`prompt_cache_key` on Google's OpenAI-compatible endpoint) —
+/// and are dropped.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
-const UNTRANSLATABLE_FIELDS: &[&str] = &[
+const RESPONSES_FIELDS: &[&str] = &[
     "access_programs",
     "background",
     "background_options",
@@ -76,17 +56,40 @@ const UNTRANSLATABLE_FIELDS: &[&str] = &[
     "conversation",
     "image",
     "include",
+    "input",
+    "instructions",
+    "max_output_tokens",
     "max_tool_calls",
     "metadata",
+    "model",
     "moderation",
+    "parallel_tool_calls",
     "previous_response_id",
     "prompt",
+    "prompt_cache_key",
     "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
     "storage_routing",
     "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "text",
+    "tool_choice",
+    "tools",
     "top_logprobs",
+    "top_p",
     "truncation",
+    "user",
 ];
+
+/// Fields outside the Responses API the translation still reads or that
+/// name a chat request member: `max_tokens` (taken as the cap) and
+/// `messages`.
+const CHAT_MEMBER_FIELDS: &[&str] = &["max_tokens", "messages"];
 
 /// Translate a `/v1/responses` request body into the gateway's canonical
 /// [`ChatFormat`]. Unlike `responses::responses_input_to_chat` (which is a
@@ -135,8 +138,8 @@ pub fn responses_request_to_chat(
             body.iter()
                 .filter(|(key, value)| {
                     !value.is_null()
-                        && !TRANSLATED_FIELDS.contains(&key.as_str())
-                        && !UNTRANSLATABLE_FIELDS.contains(&key.as_str())
+                        && !RESPONSES_FIELDS.contains(&key.as_str())
+                        && !CHAT_MEMBER_FIELDS.contains(&key.as_str())
                 })
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
@@ -3761,19 +3764,25 @@ mod tests {
     // ── Request translation ──────────────────────────────────────
 
     #[test]
-    fn fields_the_translation_does_not_read_go_into_the_chat_request() {
+    fn only_fields_the_responses_api_does_not_define_go_into_the_chat_request() {
         let mut body = json!({
             "model": "m",
             "input": "hi",
             "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
             "x_vendor_knob": {"a": 1},
-            "prompt_cache_key": "conv-1",
-            "safety_identifier": "user-1",
-            "service_tier": "flex",
-            "user": null,
+            "x_unset": null,
             "messages": [{"role": "user", "content": "not the conversation"}],
         });
-        let responses_only = [
+        // Responses fields the translation does not read, Codex's six
+        // included: Google's OpenAI-compatible endpoint rejects several.
+        let dropped = [
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "service_tier",
+            "stream_options",
+            "user",
             "store",
             "include",
             "previous_response_id",
@@ -3784,24 +3793,14 @@ mod tests {
             "conversation",
             "prompt",
         ];
-        for field in responses_only.iter().chain(UNTRANSLATABLE_FIELDS) {
-            body[*field] = json!(true);
+        for field in dropped {
+            body[field] = json!("x");
         }
         let chat = responses_request_to_chat("m", &body);
         let extra: BTreeSet<&str> = chat.extra.keys().map(String::as_str).collect();
         assert_eq!(
             extra,
-            BTreeSet::from([
-                "anthropic_beta",
-                "prompt_cache_key",
-                "safety_identifier",
-                "service_tier",
-                "x_vendor_knob",
-            ])
-        );
-        assert_eq!(
-            chat.extra["anthropic_beta"],
-            json!(["interleaved-thinking-2025-05-14"])
+            BTreeSet::from(["anthropic_beta", "thinking", "x_vendor_knob"])
         );
         assert_eq!(chat.extra["x_vendor_knob"], json!({"a": 1}));
         assert_eq!(chat.messages.len(), 1);
