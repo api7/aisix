@@ -1,7 +1,7 @@
 //! The Azure OpenAI URL, route and auth header for every operation the
 //! gateway dispatches to an `azure-openai` Provider Key — chat completions
-//! and embeddings from the bridge, images and audio from the proxy
-//! handlers. One builder for the whole family, so the routes cannot drift
+//! and embeddings from the bridge, images, audio and Responses from the
+//! proxy handlers. One builder for the whole family, so the routes cannot drift
 //! apart.
 //!
 //! Two routes, chosen by the key's `api_version`
@@ -11,6 +11,11 @@
 //!   `{base}/openai/deployments/{deployment}/{path}?api-version={version}`;
 //! - `v1`, `preview` or `latest`: the v1 route `{base}/openai/v1/{path}`,
 //!   with no `api-version` query, which routes by the body's `model`.
+//!
+//! Responses is served on the v1 route whatever the key's `api_version`:
+//! the v1 API is where Azure documents it as generally available, with no
+//! `api-version` query
+//! (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle>).
 
 use aisix_core::ProviderKey;
 use aisix_gateway::url_cache::{cached_endpoint_url, cached_model_endpoint_url, EndpointUrl};
@@ -29,6 +34,7 @@ pub enum AzureOperation {
     AudioSpeech,
     ImageGenerations,
     ImageEdits,
+    Responses,
 }
 
 /// An operation on the native Cohere API in Microsoft Foundry.
@@ -89,18 +95,23 @@ impl AzureOperation {
             Self::AudioSpeech => "audio/speech",
             Self::ImageGenerations => "images/generations",
             Self::ImageEdits => "images/edits",
+            Self::Responses => "responses",
         }
     }
 
-    /// The dated version used when the key configures none. Speech and
-    /// the image operations are not in the `2024-10-21` GA surface.
-    pub const fn default_api_version(self) -> &'static str {
+    /// The dated version used when the key configures none, or `None` for
+    /// an operation served only on the v1 route. Speech and the image
+    /// operations are not in the `2024-10-21` GA surface.
+    pub const fn default_api_version(self) -> Option<&'static str> {
         match self {
             Self::ChatCompletions
             | Self::Embeddings
             | Self::AudioTranscriptions
-            | Self::AudioTranslations => AzureUpstreamRef::DEFAULT_API_VERSION,
-            Self::AudioSpeech | Self::ImageGenerations | Self::ImageEdits => "2025-04-01-preview",
+            | Self::AudioTranslations => Some(AzureUpstreamRef::DEFAULT_API_VERSION),
+            Self::AudioSpeech | Self::ImageGenerations | Self::ImageEdits => {
+                Some("2025-04-01-preview")
+            }
+            Self::Responses => None,
         }
     }
 
@@ -113,6 +124,7 @@ impl AzureOperation {
             Self::AudioSpeech => "azure/audio/speech",
             Self::ImageGenerations => "azure/images/generations",
             Self::ImageEdits => "azure/images/edits",
+            Self::Responses => "azure/responses",
         }
     }
 
@@ -172,13 +184,12 @@ fn build_url(
     let upstream = AzureUpstreamRef::resolve(deployment, provider_key.api_base.as_deref())?;
     let base = upstream.base_url();
     let path = operation.path();
-    if uses_v1_route(provider_key) {
-        return Ok(format!("{base}/openai/v1/{path}"));
-    }
-    let version = provider_key
-        .api_version
-        .as_deref()
-        .unwrap_or(operation.default_api_version());
+    let version = match operation.default_api_version() {
+        Some(default) if !uses_v1_route(provider_key) => {
+            provider_key.api_version.as_deref().unwrap_or(default)
+        }
+        _ => return Ok(format!("{base}/openai/v1/{path}")),
+    };
     Ok(format!(
         "{base}/openai/deployments/{deployment}/{path}?api-version={version}"
     ))
@@ -285,6 +296,19 @@ mod tests {
                 "https://acme.openai.azure.com/openai/v1/images/edits"
             );
             assert!(AzureOperation::ImageGenerations.sends_body_model(&key));
+        }
+    }
+
+    #[test]
+    fn responses_takes_the_v1_route_whatever_the_api_version() {
+        for v in [None, Some("2024-10-21"), Some("2025-04-01-preview"), Some("v1")] {
+            let key = pk("https://acme.openai.azure.com/", v);
+            assert_eq!(
+                build_url(&key, "dep", AzureOperation::Responses).unwrap(),
+                "https://acme.openai.azure.com/openai/v1/responses",
+                "api_version {v:?}"
+            );
+            assert!(AzureOperation::Responses.sends_body_model(&key));
         }
     }
 
