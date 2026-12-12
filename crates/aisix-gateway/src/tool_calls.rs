@@ -505,17 +505,15 @@ fn lenient_base64(alphabet: &base64::alphabet::Alphabet) -> base64::engine::Gene
 /// the standard, padded base64 of the magic bytes, the tag and the
 /// signature's own bytes. It stays valid base64 because Google's client
 /// SDKs decode a part's `thoughtSignature` into bytes and encode it again
-/// when they send it back (in either alphabet). `None` when the signature
-/// is not canonical standard base64, which could not be restored byte for
-/// byte, or is already tagged.
+/// when they send it back (in either alphabet). An already tagged value
+/// (from a gateway behind this one) is wrapped again, so each gateway
+/// unwraps its own layer. `None` when the signature is not canonical
+/// standard base64, which could not be restored byte for byte.
 pub fn tag_thought_signature_with_origin(signature: &str, origin: &str) -> Option<String> {
     use base64::Engine as _;
     let standard = base64::engine::general_purpose::STANDARD;
     let bytes = standard.decode(signature).ok()?;
-    if standard.encode(&bytes) != signature
-        || bytes.starts_with(TAGGED_SIGNATURE_MAGIC)
-        || origin.len() != ORIGIN_LEN
-    {
+    if standard.encode(&bytes) != signature || origin.len() != ORIGIN_LEN {
         return None;
     }
     let mut tagged = TAGGED_SIGNATURE_MAGIC.to_vec();
@@ -534,9 +532,17 @@ pub fn tag_thought_signature(signature: &str, provider_key: &str) -> Option<Stri
 /// `None` for any other value (a signature as Google issued it).
 pub fn untag_thought_signature(value: &str) -> Option<(String, String)> {
     use base64::Engine as _;
-    let bytes = [base64::alphabet::STANDARD, base64::alphabet::URL_SAFE]
-        .iter()
-        .find_map(|alphabet| lenient_base64(alphabet).decode(value).ok())?;
+    let decode = |s: &str| {
+        [base64::alphabet::STANDARD, base64::alphabet::URL_SAFE]
+            .iter()
+            .find_map(|alphabet| lenient_base64(alphabet).decode(s).ok())
+    };
+    // Look at the marker before decoding a signature of several kilobytes.
+    let head = value.get(..48).unwrap_or(value);
+    if !decode(head)?.starts_with(TAGGED_SIGNATURE_MAGIC) {
+        return None;
+    }
+    let bytes = decode(value)?;
     let rest = bytes.strip_prefix(TAGGED_SIGNATURE_MAGIC)?;
     let (origin, signature) = rest.split_at_checked(ORIGIN_LEN)?;
     Some((
@@ -1365,7 +1371,12 @@ mod tests {
         );
         // Not canonical base64: left untagged rather than altered.
         assert_eq!(tag_thought_signature("abc", "ai-studio"), None);
-        assert_eq!(tag_thought_signature(&tagged, "ai-studio"), None);
+        // A gateway behind this one tagged it: wrapped again, unwrapped one layer.
+        let outer = tag_thought_signature(&tagged, "front").unwrap();
+        assert_eq!(
+            replayed_tagged_signature(&outer, "front"),
+            ReplayedSignature::Restored(tagged.clone())
+        );
     }
 
     #[test]
