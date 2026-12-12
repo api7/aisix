@@ -60,7 +60,7 @@ base64.workspace = true
 # server to downstream agents — so both the `client` and `server` halves are
 # production dependencies.
 [dependencies.rmcp]
-version = "=3.11.0"
+version = "=3.12.1"
 default-features = false
 features = [
     "client",
