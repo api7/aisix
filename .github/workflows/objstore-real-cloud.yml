@@ -90,6 +90,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Report which providers are configured
         run: |
           s3=0; gcs=0; azure=0

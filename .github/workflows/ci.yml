@@ -38,6 +38,8 @@ jobs:
           components: rustfmt clippy
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -69,7 +71,11 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
+      # Restores the cache openapi-generate saves; see there.
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: false
       - name: regenerate schemas
         run: |
           # The dump only ever writes, so a file it STOPPED emitting (a
@@ -99,7 +105,15 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
+      # One cache for the plain dev builds of the workspace's tools: this
+      # job, schema-drift, mcp-conformance and docker-image.yml's OpenAPI
+      # publish build overlapping dependency sets, and the admin binary
+      # here is the largest of them, so it is the one saved. The key is
+      # this job's own default one, which the caches already on main use.
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: generate Admin API OpenAPI
         run: |
           cargo run -p aisix-admin --bin dump-openapi > /tmp/admin-api.openapi.json
@@ -231,6 +245,8 @@ jobs:
           components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install cargo-llvm-cov
         uses: taiki-e/install-action@v2.90.19
         with:
@@ -373,6 +389,8 @@ jobs:
           components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: cargo build -p aisix-server --bin aisix
       - uses: actions/upload-artifact@v7
@@ -586,7 +604,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
+      # Restores the cache openapi-generate saves; see there.
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
