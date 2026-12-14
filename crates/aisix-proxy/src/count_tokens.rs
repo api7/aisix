@@ -512,15 +512,6 @@ async fn dispatch(
     // request it sizes would be sent to.
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::CountTokens);
-    // The member `/v1/messages` would pin the request to.
-    let pin = crate::context_pin::may_route(&model_entry.value)
-        .then(|| {
-            crate::context_pin::messages(
-                body,
-                crate::job_ids::envelope_key(state, snapshot).as_ref(),
-            )
-        })
-        .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -534,7 +525,11 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            context_origin: pin.as_ref(),
+            // No context pin: it names the member whose upstream issued
+            // the state, often one that cannot count (Gemini, an
+            // OpenAI-compatible endpoint), and would push a member that can
+            // out of the attempt cut.
+            context_origin: None,
             target_filter: None,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,

@@ -56,6 +56,10 @@ describe("context affinity on every chat ingress", () => {
         json(503, { error: { code: 503, message: "unavailable", status: "UNAVAILABLE" } });
         return;
       }
+      if (path.endsWith("/v1/messages/count_tokens")) {
+        json(200, { input_tokens: 7 });
+        return;
+      }
       if (path.endsWith(":rawPredict")) {
         const answered = body.messages.some((m: any) =>
           Array.isArray(m.content) && m.content.some((b: any) => b.type === "tool_result"));
@@ -134,6 +138,12 @@ describe("context affinity on every chat ingress", () => {
       await seed.createModel({ display_name: member, provider: "openrouter", model_name: "openai/gpt-5",
         provider_key_id: pk.id });
     }
+    const anthropic = await seed.createProviderKey({
+      display_name: "anth-a-pk", provider: "anthropic", adapter: "anthropic",
+      api_key: "sk-ant-affinity", api_base: `${base}/anth-a`,
+    });
+    await seed.createModel({ display_name: "anth-a", provider: "anthropic", model_name: "claude-haiku-4-5",
+      provider_key_id: anthropic.id });
     for (const member of ["claude-a", "claude-b"]) {
       const pk = await seed.createProviderKey({
         display_name: `${member}-pk`, provider: "google", adapter: "vertex", api_base: base,
@@ -152,6 +162,9 @@ describe("context affinity on every chat ingress", () => {
     await group("claude-group", ["claude-a", "claude-b"]);
     await group("or-group", ["or-a", "or-b"]);
     await group("mixed-group", ["gem-a", "claude-a"]);
+    // One attempt only: a member that cannot count must not take it.
+    await seed.createModel({ display_name: "count-group",
+      routing: { strategy: "failover", max_fallbacks: 0, targets: [{ model: "anth-a" }, { model: "gem-a" }] } });
     await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: ["*"] });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
@@ -337,6 +350,18 @@ describe("context affinity on every chat ingress", () => {
     const sent = received.length;
     for (let i = 0; i < FOLLOW_UPS; i++) await post("/v1/messages", followUp);
     expect(new Set(received.slice(sent).map((r) => r.member))).toEqual(new Set(["gem-a", "claude-a"]));
+  });
+
+  test("count_tokens counts on a member that can count, whatever key issued the history's state", async (ctx) => {
+    if (!app) return ctx.skip();
+    const messages = INGRESSES["/v1/messages"];
+    const gemini = await post("/v1/messages", messages.first("gem-a"));
+    const body = messages.followUp("count-group", gemini) as Record<string, unknown>;
+    delete body.max_tokens;
+    const sent = received.length;
+    const counted = await post("/v1/messages/count_tokens", body);
+    expect(counted.input_tokens).toBe(7);
+    expect(received.slice(sent).map((r) => r.member)).toEqual(["anth-a"]);
   });
 
   test("reasoning a Claude publisher issued does not hold the conversation on one member", async (ctx) => {
