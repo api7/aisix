@@ -306,8 +306,23 @@ jobs:
       RUSTFLAGS: "-C instrument-coverage"
       LLVM_PROFILE_FILE: "coverage/aisix-%p-%m.profraw"
       AISIX_BUILD_VERSION: 0.0.0-ci
+    outputs:
+      e2e-timings: ${{ steps.e2e-timings.outputs.cache-matched-key }}
     steps:
       - uses: actions/checkout@v6
+      # The e2e shards split the suite by the durations the latest main run
+      # recorded (e2e-gate saves them). Looked up once, here, so every shard
+      # of this run reads the same entry even if main saves a newer one
+      # meanwhile: shards planning from different timings would run some
+      # files twice and others never.
+      - name: find the e2e shard timings
+        id: e2e-timings
+        uses: actions/cache/restore@v6
+        with:
+          path: tests/e2e/.shard-timings
+          key: e2e-shard-timings-${{ github.run_id }}
+          restore-keys: e2e-shard-timings-
+          lookup-only: true
       - uses: ./.github/actions/setup-rust
         with:
           components: llvm-tools-preview
@@ -326,7 +341,7 @@ jobs:
           retention-days: 1
 
   e2e:
-    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}/${{ matrix.shard_total }}) + coverage
+    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
     needs: [build-bin]
     runs-on: ubuntu-latest
     # Explicit, so the job's token stays read-only regardless of the
@@ -345,10 +360,10 @@ jobs:
         serving: [thread-per-core, work-stealing]
         # Each serving mode's suite is split across four jobs with
         # `vitest --shard`; every shard keeps the full per-job setup below
-        # (four etcds, four forks). `shard_total` must equal the length of
-        # `shard`, or part of the suite runs in no job.
+        # (four etcds, four forks). "run e2e" derives the shard count from
+        # the matrix size, and e2e-gate fails the run unless every case
+        # file ran in exactly one shard of each mode.
         shard: [1, 2, 3, 4]
-        shard_total: [4]
         include:
           # The Linux default, and so the one production runs.
           - serving: thread-per-core
@@ -436,6 +451,13 @@ jobs:
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
       # The type check runs once, in the lint job.
+      - name: restore the e2e shard timings
+        if: needs.build-bin.outputs.e2e-timings != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: tests/e2e/.shard-timings
+          key: ${{ needs.build-bin.outputs.e2e-timings }}
+          fail-on-cache-miss: true
       - name: run e2e
         working-directory: tests/e2e
         # Read by the harness, which writes it into every spawned
@@ -451,7 +473,20 @@ jobs:
           # from this list (see tests/e2e/vitest.config.ts), and
           # harness/etcd.ts hands each fork its own entry.
           AISIX_E2E_ETCD_ENDPOINTS: http://127.0.0.1:2379,http://127.0.0.1:2380,http://127.0.0.1:2381,http://127.0.0.1:2382
-        run: pnpm test --shard=${{ matrix.shard }}/${{ matrix.shard_total }}
+          # Read by the shard sequencer (src/harness/shard-plan.ts). Without
+          # timings it falls back to vitest's own split.
+          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && format('.shard-timings/{0}.json', matrix.serving) || '' }}
+          E2E_SHARD_REPORT: shard-report/${{ matrix.serving }}/${{ matrix.shard }}.json
+        run: |
+          # The matrix is serving-major, so each mode's shards are a run of
+          # consecutive job indexes; there are two modes.
+          total=$(( ${{ strategy.job-total }} / 2 ))
+          index=$(( ${{ strategy.job-index }} % total + 1 ))
+          if [ "$index" != "${{ matrix.shard }}" ]; then
+            echo "::error::job ${{ strategy.job-index }} of ${{ strategy.job-total }} computed shard $index/$total, but is matrix shard ${{ matrix.shard }}"
+            exit 1
+          fi
+          pnpm test --shard="$index/$total"
       - name: tag coverage by leg
         # The gate downloads every leg with `merge-multiple: true`, which
         # flattens same-named files to one — the legs must upload distinct
@@ -470,6 +505,15 @@ jobs:
           path: tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info
           if-no-files-found: ignore
           retention-days: 7
+      # What this shard was given and ran, for e2e-gate's coverage check. A
+      # shard that wrote none fails here rather than shrink the check.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2e-shard-report-${{ matrix.serving }}-${{ matrix.shard }}
+          path: tests/e2e/shard-report/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   e2e-gate:
     # `main` requires the status check named literally `e2e (vitest) +
@@ -502,6 +546,26 @@ jobs:
             echo "::error::mcp conformance result: ${{ needs.mcp-conformance.result }}"
             exit 1
           fi
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/e2e-shard-check.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: e2e-shard-report-*
+          path: shard-report
+          merge-multiple: true
+      # Each shard plans the split on its own, so a green matrix does not by
+      # itself prove the suite ran whole. On main, the durations become the
+      # timings the next runs shard by.
+      - name: assert every e2e file ran in exactly one shard
+        run: node scripts/e2e-shard-check.mjs shard-report ${{ github.event_name == 'push' && 'tests/e2e/.shard-timings' || '' }}
+      - name: save the e2e shard timings
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: tests/e2e/.shard-timings
+          key: e2e-shard-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
   mcp-conformance:
     # The OFFICIAL MCP conformance suite against the shipped /mcp chain

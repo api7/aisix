@@ -1,6 +1,19 @@
 import { defineConfig } from "vitest/config";
 
 import { forkBudget } from "./src/harness/forks.js";
+import { DurationSequencer, ShardReporter } from "./src/harness/shard-plan.js";
+
+// CI asks for a shard report (see ShardReporter); naming any reporter drops
+// vitest's defaults, so they are listed again alongside it.
+const reporters = process.env.E2E_SHARD_REPORT
+  ? {
+      reporters: [
+        "default",
+        ...(process.env.GITHUB_ACTIONS === "true" ? ["github-actions"] : []),
+        new ShardReporter(),
+      ],
+    }
+  : {};
 
 export default defineConfig({
   test: {
@@ -43,6 +56,9 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     globals: false,
+    // `--shard` splits by recorded duration when CI supplies timings.
+    sequence: { sequencer: DurationSequencer },
+    ...reporters,
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],

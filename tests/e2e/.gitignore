@@ -2,3 +2,5 @@ node_modules/
 coverage/
 *.tsbuildinfo
 package-lock.json
+shard-report/
+.shard-timings/
