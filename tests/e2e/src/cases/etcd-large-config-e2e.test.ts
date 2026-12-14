@@ -9,6 +9,7 @@ import {
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { waitForReady } from "../harness/app.js";
 
 // A gateway whose configuration set does not fit in one gRPC message must
 // still boot on it. The data plane reads its whole prefix in a single
@@ -103,7 +104,11 @@ describe("etcd bootstrap: a configuration set larger than one gRPC message", () 
       allowed_models: [SERVING_MODEL],
     });
 
-    app = await spawnApp({ etcdPrefix: prefix });
+    // The proxy listener binds only once this whole set is applied, so the
+    // spawn gate would put the load under the harness's 10s boot budget and
+    // fail as a bare `/livez` timeout. The first test's deadline owns the
+    // wait instead, and names the reason when the load never finishes.
+    app = await spawnApp({ etcdPrefix: prefix, awaitProxyListener: false });
   }, 300_000);
 
   afterAll(async () => {
@@ -147,6 +152,8 @@ describe("etcd bootstrap: a configuration set larger than one gRPC message", () 
       return;
     }
 
+    // Applying the set and binding the listener are separate steps.
+    await waitForReady(`${app.proxyUrl}/livez`, 10_000);
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     const chat = await proxy.chat({
       model: SERVING_MODEL,
