@@ -504,14 +504,17 @@ async fn dispatch(
     // drop at return releases the concurrency slots.
     let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
 
-    // Resolve the attempt list (routing-aware). Only targets that can
-    // count take part: they are dropped before the group's strategy and
-    // its `max_fallbacks` cut, so a group whose countable member sits
-    // behind one that cannot still counts. A direct model resolves to
-    // itself (#471). A semantic router decides exactly as /v1/messages
-    // does, its decision call included, among the targets that can count.
-    prepare_candidates(state, snapshot, &model_entry.value).await;
-    let counts = |model: &aisix_core::Model| counts_anthropic_tokens(state, snapshot, model);
+    // Resolve the attempt list (routing-aware). A target that cannot count
+    // is dropped before the group's strategy and its `max_fallbacks` cut,
+    // so a group whose countable member sits behind one that cannot still
+    // counts; one not yet known (an unresolved application inference
+    // profile) stays, and is judged once prepared in the loop below. A
+    // direct model resolves to itself (#471). A semantic router decides as
+    // /v1/messages does, its decision call included, among the targets
+    // that can count.
+    let may_count = |model: &aisix_core::Model| {
+        counts_anthropic_tokens(state, snapshot, model) != Counting::Cannot
+    };
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::CountTokens);
     let plan = crate::dispatch_plan::plan(
@@ -533,7 +536,7 @@ async fn dispatch(
             // out of the attempt cut.
             context_origin: None,
             target_filter: Some(crate::routing::TargetFilter::CountTokens {
-                counts: &counts,
+                counts: &may_count,
                 model_name: &model_name,
             }),
             budget: Some(&budget_gate),
@@ -559,12 +562,20 @@ async fn dispatch(
     *routing = crate::attempt::RoutingTelemetry::for_request(&model_entry.value.display_name)
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
+    let mut any_anthropic = false;
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&model_entry),
         &model_name,
         crate::dispatch::CredentialSurface::CountTokens,
     );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
+        // Only a target not yet known when the list was cut can fail this
+        // now: an application inference profile that names no Claude model.
+        if counts_anthropic_tokens(state, snapshot, &target.model) != Counting::Counts {
+            continue;
+        }
+        any_anthropic = true;
         let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
             .unwrap_or_default();
@@ -584,7 +595,14 @@ async fn dispatch(
         // group-capable endpoints. This loop had fail-over only: a
         // transient 502 on the sole Anthropic target failed the request
         // outright even with a retry budget configured.
-        let has_usable_fallback = target_idx + 1 < attempt_models.len();
+        //
+        // "Another target queued" counts only targets known to count: an
+        // unresolved application inference profile behind this one may name
+        // no Claude model, and treating it as a fallback would suppress the
+        // default budget on the only target that can actually serve.
+        let has_usable_fallback = attempt_models[target_idx + 1..]
+            .iter()
+            .any(|t| counts_anthropic_tokens(state, snapshot, &t.model) == Counting::Counts);
         let budget = crate::routing::effective_retries(
             &target.model,
             plan.group_retries(&model_entry.value),
@@ -716,7 +734,13 @@ async fn dispatch(
                             &target.model,
                         )
                         .is_some()
-                        && has_usable_fallback
+                        && (has_usable_fallback
+                            || prepared_fallback(
+                                state,
+                                snapshot,
+                                &attempt_models[target_idx + 1..],
+                            )
+                            .await)
                     {
                         break;
                     }
@@ -731,13 +755,17 @@ async fn dispatch(
         }
     }
 
+    // No Anthropic target to serve count_tokens. Reject at the boundary
+    // with a 400 (parallel to /v1/rerank's provider gate) rather than
+    // dispatching to an upstream that would 404.
     target_gate.refund_unserved(&mut reservation).await;
+    if !any_anthropic {
+        return Err(not_countable(&model_name));
+    }
     Err(last_err.unwrap_or(ProxyError::ProviderUnavailable))
 }
 
-/// The refusal when nothing behind `model_name` can count: a 400 at the
-/// boundary (parallel to /v1/rerank's provider gate) rather than a dispatch
-/// to an upstream that would 404.
+/// The refusal when nothing behind `model_name` can count.
 pub(crate) fn not_countable(model_name: &str) -> ProxyError {
     ProxyError::InvalidRequest(format!(
         "model `{model_name}` is not backed by an Anthropic-protocol upstream; \
@@ -747,38 +775,29 @@ pub(crate) fn not_countable(model_name: &str) -> ProxyError {
     ))
 }
 
-/// Let every model `entry` may dispatch to learn what its upstream model id
-/// names (an application inference profile resolved), so the attempt filter
-/// reads each one through [`counts_anthropic_tokens`] as dispatch would:
-/// the entry itself, a group's members, and a semantic router's targets
-/// with the members of a group among them.
-async fn prepare_candidates(
+/// Whether one of `rest` answers this route once its model is prepared (an
+/// application inference profile resolved). Asked only when a target has
+/// refused, so a request its first target answers looks up no fallback.
+async fn prepared_fallback(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    entry: &aisix_core::Model,
-) {
-    let lookup = |alias: &str| snapshot.models.get_by_name(alias);
-    let mut targets = Vec::new();
-    if let Some(semantic) = &entry.semantic {
-        targets.extend(
-            semantic
-                .routes
-                .iter()
-                .filter_map(|r| lookup(&r.target_ref(snapshot))),
-        );
-        targets.extend(lookup(&semantic.default_ref(snapshot)));
+    rest: &[crate::routing::AttemptModel],
+) -> bool {
+    for t in rest {
+        crate::dispatch::prepare_target_model(&state.hub, snapshot, &t.model).await;
+        if counts_anthropic_tokens(state, snapshot, &t.model) == Counting::Counts {
+            return true;
+        }
     }
-    let members: Vec<_> = std::iter::once(entry)
-        .chain(targets.iter().map(|t| &t.value))
-        .filter_map(|model| model.routing.as_ref())
-        .flat_map(|routing| &routing.targets)
-        .filter_map(|member| lookup(&member.model_ref(snapshot)))
-        .collect();
-    let models = std::iter::once(entry).chain(targets.iter().chain(&members).map(|e| &e.value));
-    futures::future::join_all(
-        models.map(|model| crate::dispatch::prepare_target_model(&state.hub, snapshot, model)),
-    )
-    .await;
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counting {
+    Counts,
+    Cannot,
+    /// The target's model id names no model until it is prepared.
+    Unknown,
 }
 
 /// Whether a target answers this route: an Anthropic-protocol upstream, or
@@ -787,9 +806,16 @@ fn counts_anthropic_tokens(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     model: &aisix_core::Model,
-) -> bool {
-    crate::dispatch::speaks_anthropic(snapshot, model)
+) -> Counting {
+    if crate::dispatch::speaks_anthropic(snapshot, model)
         || crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model).is_some()
+    {
+        Counting::Counts
+    } else if crate::dispatch::awaits_preparation(&state.hub, snapshot, model) {
+        Counting::Unknown
+    } else {
+        Counting::Cannot
+    }
 }
 
 /// Dispatch one concrete target's count_tokens passthrough. The route is

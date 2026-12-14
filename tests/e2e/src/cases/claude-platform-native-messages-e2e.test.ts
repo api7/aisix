@@ -61,6 +61,9 @@ const COUNT_PROFILE_GROUP = "nm-count-profile-group";
 const COUNT_PROFILE_UNUSED_GROUP = "nm-count-profile-unused-group";
 const BEDROCK_PROFILE = "nm-bedrock-profile";
 const BEDROCK_PROFILE_UNUSED = "nm-bedrock-profile-unused";
+// A group led by a profile not resolved yet, with no fallback allowed.
+const COUNT_PROFILE_FIRST_GROUP = "nm-count-profile-first-group";
+const BEDROCK_PROFILE_FIRST = "nm-bedrock-profile-first";
 const profileArn = (id: string) => `arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/${id}`;
 const NO_COUNT_ID = "us.anthropic.claude-nocount-4-5-v1:0";
 const BEDROCK_MANTLE_ONLY = "nm-bedrock-mantle-only";
@@ -432,6 +435,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       [ANTHROPIC, anthropicPk, "anthropic", "claude-sonnet-4-5"],
       [BEDROCK_PROFILE, bedrockPk, "bedrock", profileArn("countprofile")],
       [BEDROCK_PROFILE_UNUSED, bedrockPk, "bedrock", profileArn("unusedprofile")],
+      [BEDROCK_PROFILE_FIRST, bedrockPk, "bedrock", profileArn("firstprofile")],
     ] as const) {
       models[display_name] = await seed.createModel({
         display_name,
@@ -446,6 +450,14 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
         strategy: "failover",
         targets: [{ model: BEDROCK_NO_COUNT }, { model: ANTHROPIC }],
         max_fallbacks: 1,
+      },
+    });
+    await seed.createModel({
+      display_name: COUNT_PROFILE_FIRST_GROUP,
+      routing: {
+        strategy: "failover",
+        targets: [{ model: BEDROCK_PROFILE_FIRST }, { model: ANTHROPIC }],
+        max_fallbacks: 0,
       },
     });
     for (const [display_name, first, fallback] of [
@@ -973,6 +985,23 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     const answered = await count(COUNT_PROFILE_UNUSED_GROUP);
     expect(answered.status, answered.text).toBe(200);
     expect(answered.paths).toEqual(["/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens"]);
+  });
+
+  test("count_tokens keeps a group's unresolved application inference profile among the targets it may try", async (ctx) => {
+    if (skip(ctx)) return;
+    const before = upstream!.received.length;
+    const res = await fetch(`${app!.proxyUrl}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: COUNT_PROFILE_FIRST_GROUP, messages: [{ role: "user", content: "hello" }] }),
+    });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(JSON.parse(text)).toEqual({ input_tokens: 42 });
+    expect(upstream!.received.slice(before).map((r) => r.path)).toEqual([
+      "/inference-profiles/firstprofile",
+      "/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens",
+    ]);
   });
 
   test("Vertex AI rawPredict gets the caller's body, adapted, and answers natively", async (ctx) => {

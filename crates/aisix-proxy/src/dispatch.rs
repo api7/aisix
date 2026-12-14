@@ -306,6 +306,23 @@ pub(crate) async fn prepare_target_model(hub: &Hub, snapshot: &AisixSnapshot, mo
     bridge.prepare_model(&pk.value, name).await;
 }
 
+/// Whether the target's upstream model id names no model until
+/// [`prepare_target_model`] runs, so [`anthropic_platform_bridge`] cannot
+/// answer for it yet ([`aisix_gateway::Bridge::awaits_preparation`]).
+pub(crate) fn awaits_preparation(hub: &Hub, snapshot: &AisixSnapshot, model: &Model) -> bool {
+    let Some(pk) = model
+        .provider_key_id
+        .as_deref()
+        .and_then(|id| snapshot.provider_keys.get_by_id(id))
+    else {
+        return false;
+    };
+    match (resolve_bridge(hub, &pk.value), model.model_name.as_deref()) {
+        (Some(bridge), Some(name)) => bridge.awaits_preparation(name),
+        _ => false,
+    }
+}
+
 /// The platform bridge that serves `/v1/messages` (and its
 /// `count_tokens` sub-route) for this target on the platform's own Claude
 /// Messages routes — Claude on Amazon Bedrock or on Vertex AI. The caller's
