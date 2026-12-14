@@ -634,13 +634,18 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     }
   } catch (err) {
     const detail = exitErr ?? "still running";
-    await terminate(child);
-    // `exit` can precede the final pipe data. Assertions need the full
-    // diagnostic, including an error between startup logs and a backtrace.
-    await closed;
+    let killErr = "";
+    try {
+      await terminate(child);
+      // `exit` can precede the final pipe data. Assertions need the full
+      // diagnostic, including an error between startup logs and a backtrace.
+      await closed;
+    } catch (e) {
+      killErr = `\n  ${(e as Error).message}`;
+    }
     await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
     throw new Error(
-      `${(err as Error).message}\n  binary state: ${detail}\n  stderr:\n${stderrBuf}`,
+      `${(err as Error).message}\n  binary state: ${detail}${killErr}\n  stderr:\n${stderrBuf}`,
     );
   }
 
@@ -689,8 +694,11 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       });
     },
     async exit() {
-      await terminate(child);
-      await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
+      try {
+        await terminate(child);
+      } finally {
+        await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
+      }
     },
     async stop() {
       await terminate(child);

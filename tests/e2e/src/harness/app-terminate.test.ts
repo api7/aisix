@@ -7,6 +7,7 @@ const dirs: string[] = [];
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   vi.resetModules();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -29,13 +30,20 @@ async function fakeGateway(source: string) {
 // exitCode alone re-signals it and waits for an `exit` event that already
 // fired — an afterAll that never returns.
 test.each([
-  ["ignores SIGTERM and is SIGKILLed", 'process.on("SIGTERM", () => {});'],
-  ["dies to SIGTERM", ""],
-])("exit() after stop() returns when the gateway %s", async (_, handler) => {
-  const app = await fakeGateway(`${handler}\nsetInterval(() => {}, 1000);`);
+  ["ignores SIGTERM and is SIGKILLed", 'process.on("SIGTERM", () => {});', "SIGKILL"],
+  ["dies to SIGTERM", "", "SIGTERM"],
+])("exit() after stop() returns when the gateway %s", async (_, handler, endedBy) => {
+  const app = await fakeGateway(
+    `${handler}\nrequire("node:fs").writeFileSync(2, "ready\\n");\nsetInterval(() => {}, 1000);`,
+  );
+  // SIGTERM sent before the fake has installed its handler would kill it
+  // by default and never reach the SIGKILL path.
+  await vi.waitFor(() => expect(app.output()).toContain("ready"), { timeout: 5_000 });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   await app.stop();
   const started = Date.now();
   await app.exit();
   await app.waitForExit(100);
   expect(Date.now() - started).toBeLessThan(1_000);
+  expect(warn.mock.calls.some(([m]) => String(m).includes("sending SIGKILL"))).toBe(endedBy === "SIGKILL");
 }, 15_000);

@@ -293,7 +293,9 @@ export class EtcdClient {
    * (Unavailable: "request timed out", "leader changed") — the CI etcd
    * container stalling, not anything a gateway did. Every write here names
    * its keys and values outright, so repeating one whose outcome etcd could
-   * not report converges on the same state. Any other status fails at once.
+   * not report leaves the same keys and values — though if the first attempt
+   * did commit, the repeat adds one more revision and watch event. Any other
+   * status fails at once.
    */
   private async write(path: string, body: unknown, what: string): Promise<void> {
     const delaysMs = [1_000, 2_000, 4_000];

@@ -46,7 +46,11 @@ interface StatusConfig {
  * verdict. The body is consumed either way.
  */
 async function getStatusConfig(app: SpawnedApp): Promise<StatusConfig | undefined> {
-  const res = await fetch(`${app.metricsUrl}/status/config`);
+  // The listener answered before the load began, so a refused request means
+  // the gateway died loading — and its output is what says why.
+  const res = await fetch(`${app.metricsUrl}/status/config`).catch((err: unknown) => {
+    throw new Error(`GET /status/config failed: ${String(err)}\n  gateway output:\n${app.output()}`);
+  });
   if (res.status !== 200) {
     await res.text();
     return undefined;
