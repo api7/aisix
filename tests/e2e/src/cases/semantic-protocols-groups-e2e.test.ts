@@ -313,6 +313,7 @@ describe("semantic routing on every protocol, with model-group targets", () => {
     await router("ct-router", "ct-legal", "ct-default");
     await router("ct-group-router", "ct-legal-group", "ct-default");
     await router("ct-cut-router", "ct-cut-group", "ct-default");
+    await router("ct-direct-router", "sp-member-up", "ct-default");
     await router("sp-capped-router", "sp-capped-group", "sp-default");
     await router("sp-full-router", "sp-full-group", "sp-default");
     // An embedding model that does not exist: every decision fails, and
@@ -601,6 +602,15 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       expect(r.json).toEqual({ input_tokens: 33 });
       expect(r.route).toBe("legal");
       expect(anthropicMocks["ct-member-up"]!.receivedRequests.length).toBe(counted + 1);
+      expect(chatMocks["sp-member-up"]!.hits).toBe(chatHits);
+    });
+
+    test("/v1/messages/count_tokens counts on the default when the route's direct target cannot count", async (ctx) => {
+      if (!ready()) return ctx.skip();
+      const chatHits = chatMocks["sp-member-up"]!.hits;
+      const r = await countTokens("ct-direct-router", [{ role: "user", content: LEGAL_ASK }]);
+      expect(r.status, r.text).toBe(200);
+      expect(r.json).toEqual({ input_tokens: 22 });
       expect(chatMocks["sp-member-up"]!.hits).toBe(chatHits);
     });
 

@@ -532,8 +532,7 @@ async fn dispatch(
             source_ip: &client.source_ip,
             // No context pin: it names the member whose upstream issued
             // the state, often one that cannot count (Gemini, an
-            // OpenAI-compatible endpoint), and would push a member that can
-            // out of the attempt cut.
+            // OpenAI-compatible endpoint).
             context_origin: None,
             target_filter: Some(crate::routing::TargetFilter::CountTokens {
                 counts: &may_count,
