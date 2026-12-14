@@ -158,21 +158,14 @@ export class EtcdClient {
    * written under `<prefix>/<kind>/<id>` so the DP loader picks them up.
    */
   async put(key: string, value: string): Promise<void> {
-    const res = await harnessRequest(`${this.endpoint}/v3/kv/put`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    await this.write(
+      "/v3/kv/put",
+      {
         key: Buffer.from(key, "utf8").toString("base64"),
         value: Buffer.from(value, "utf8").toString("base64"),
-      }),
-    });
-    if (res.statusCode >= 300) {
-      const body = await res.body.text();
-      throw new Error(`etcd put failed (${res.statusCode}): ${body}`);
-    }
-    // An unread body holds its connection; a spec that writes in a loop
-    // would run the pool dry.
-    await res.body.dump();
+      },
+      "put",
+    );
   }
 
   /**
@@ -194,16 +187,7 @@ export class EtcdClient {
           value: Buffer.from(value, "utf8").toString("base64"),
         },
       }));
-      const res = await harnessRequest(`${this.endpoint}/v3/kv/txn`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ success: ops }),
-      });
-      if (res.statusCode >= 300) {
-        const body = await res.body.text();
-        throw new Error(`etcd txn failed (${res.statusCode}): ${body}`);
-      }
-      await res.body.dump();
+      await this.write("/v3/kv/txn", { success: ops }, "txn");
     }
   }
 
@@ -231,18 +215,11 @@ export class EtcdClient {
    * — the single-key form of the same RPC `deletePrefix` uses.
    */
   async delete(key: string): Promise<void> {
-    const res = await harnessRequest(`${this.endpoint}/v3/kv/deleterange`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ key: Buffer.from(key, "utf8").toString("base64") }),
-    });
-    if (res.statusCode >= 300) {
-      const body = await res.body.text();
-      throw new Error(`etcd deleterange failed (${res.statusCode}): ${body}`);
-    }
-    // An unread body holds its connection; a spec that writes in a loop
-    // would run the pool dry.
-    await res.body.dump();
+    await this.write(
+      "/v3/kv/deleterange",
+      { key: Buffer.from(key, "utf8").toString("base64") },
+      "deleterange",
+    );
   }
 
   /** The revision `key` was last written at; undefined when absent. */
@@ -308,18 +285,45 @@ export class EtcdClient {
   async deletePrefix(prefix: string): Promise<void> {
     const key = Buffer.from(prefix, "utf8").toString("base64");
     const rangeEnd = prefixRangeEnd(prefix).toString("base64");
-    const res = await harnessRequest(`${this.endpoint}/v3/kv/deleterange`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ key, range_end: rangeEnd }),
-    });
-    if (res.statusCode >= 300) {
-      const body = await res.body.text();
-      throw new Error(`etcd deleterange failed (${res.statusCode}): ${body}`);
+    await this.write("/v3/kv/deleterange", { key, range_end: rangeEnd }, "deleterange");
+  }
+
+  /**
+   * POST one write, retrying while etcd answers 503 with gRPC code 14
+   * (Unavailable: "request timed out", "leader changed") — the CI etcd
+   * container stalling, not anything a gateway did. Every write here names
+   * its keys and values outright, so repeating one whose outcome etcd could
+   * not report converges on the same state. Any other status fails at once.
+   */
+  private async write(path: string, body: unknown, what: string): Promise<void> {
+    const delaysMs = [1_000, 2_000, 4_000];
+    for (let attempt = 0; ; attempt++) {
+      const res = await harnessRequest(`${this.endpoint}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (res.statusCode < 300) {
+        // An unread body holds its connection; a spec that writes in a loop
+        // would run the pool dry.
+        await res.body.dump();
+        return;
+      }
+      const text = await res.body.text();
+      if (res.statusCode !== 503 || !isUnavailable(text) || attempt >= delaysMs.length) {
+        throw new Error(`etcd ${what} failed (${res.statusCode}): ${text}`);
+      }
+      console.warn(`etcd ${what} answered 503 (${text.trim()}); retrying in ${delaysMs[attempt]}ms`);
+      await new Promise((r) => setTimeout(r, delaysMs[attempt]));
     }
-    // An unread body holds its connection; a spec that writes in a loop
-    // would run the pool dry.
-    await res.body.dump();
+  }
+}
+
+function isUnavailable(body: string): boolean {
+  try {
+    return (JSON.parse(body) as { code?: number }).code === 14;
+  } catch {
+    return false;
   }
 }
 
