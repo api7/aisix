@@ -1447,14 +1447,22 @@ pub(crate) fn filter_attempt_models(
 pub(crate) enum TargetFilter<'a> {
     Chat,
     Messages,
-    Responses { additional_tools: bool },
+    Responses {
+        additional_tools: bool,
+    },
     Gemini(&'a (dyn Fn(&Model) -> bool + Sync)),
+    /// `/v1/messages/count_tokens`: admits a target the handler can count
+    /// on, and with none left refuses with its 400 naming `model_name`.
+    CountTokens {
+        counts: &'a (dyn Fn(&Model) -> bool + Sync),
+        model_name: &'a str,
+    },
 }
 
 impl TargetFilter<'_> {
     pub(crate) fn admits(self, snapshot: &AisixSnapshot, model: &Model) -> bool {
         use crate::dispatch::{self, ChatUpstream};
-        if let Self::Gemini(admits) = self {
+        if let Self::Gemini(admits) | Self::CountTokens { counts: admits, .. } = self {
             return admits(model);
         }
         let key = model
@@ -1475,13 +1483,14 @@ impl TargetFilter<'_> {
             Self::Responses { additional_tools } => {
                 dispatch::responses_served_natively_with(model, Some(&key.value), additional_tools)
             }
-            Self::Chat | Self::Gemini(_) => false,
+            Self::Chat | Self::Gemini(_) | Self::CountTokens { .. } => false,
         }
     }
 
     pub(crate) fn unavailable(self) -> ProxyError {
         match self {
             Self::Gemini(_) => crate::gemini::unsupported_target(),
+            Self::CountTokens { model_name, .. } => crate::count_tokens::not_countable(model_name),
             _ => ProxyError::ProviderUnavailable,
         }
     }
