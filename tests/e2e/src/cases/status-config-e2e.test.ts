@@ -597,7 +597,9 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
   // from /status/ready still means the listener is up).
   const deadline = Date.now() + 10_000;
   for (;;) {
-    if (child.exitCode !== null) throw new Error(`aisix exited early code=${child.exitCode}`);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`aisix exited early code=${child.exitCode} signal=${child.signalCode}`);
+    }
     try {
       const res = await fetch(`${metricsUrl}/status/ready`);
       await res.text();
@@ -611,12 +613,13 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
   return {
     metricsUrl,
     async stop() {
-      if (child.exitCode === null) child.kill("SIGTERM");
-      await Promise.race([
-        new Promise<void>((r) => child.once("exit", () => r())),
-        new Promise<void>((r) => setTimeout(r, 3000)),
-      ]);
-      if (child.exitCode === null) child.kill("SIGKILL");
+      const running = () => child.exitCode === null && child.signalCode === null;
+      if (running()) {
+        const exited = new Promise<void>((r) => child.once("exit", () => r()));
+        child.kill("SIGTERM");
+        await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 3000))]);
+      }
+      if (running()) child.kill("SIGKILL");
       await rm(dir, { recursive: true, force: true });
     },
   };
