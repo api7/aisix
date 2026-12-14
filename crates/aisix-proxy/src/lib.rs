@@ -35,6 +35,7 @@ mod cancel;
 mod chat;
 mod client_ip;
 mod completions;
+mod context_pin;
 pub(crate) mod cooldown;
 mod count_tokens;
 mod decisions;

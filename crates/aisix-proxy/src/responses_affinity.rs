@@ -403,13 +403,33 @@ impl ContextAffinity {
         affinity
     }
 
-    /// The target that produced this conversation's context, if a tag named
-    /// one: the stored `previous_response_id` first, else the latest tagged
-    /// ciphertext in `input[]`.
-    pub(crate) fn origin(&self) -> Option<&Origin> {
-        self.previous_origin
-            .as_ref()
-            .or_else(|| self.encrypted.last().map(|(_, o)| o))
+    /// What this request pins routing to ([`crate::context_pin`]): the
+    /// stored `previous_response_id`'s origin first, else the latest input
+    /// item naming one — a tagged ciphertext's origin, an envelope's
+    /// provider key, or a thought signature's. `body` is the request with
+    /// its tags removed ([`Self::unwrap_request`]).
+    pub(crate) fn pin(
+        &self,
+        body: &Value,
+        envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
+    ) -> Option<crate::context_pin::PinOrigin> {
+        use crate::context_pin::PinOrigin;
+        if let Some(origin) = &self.previous_origin {
+            return Some(PinOrigin::Target(origin.clone()));
+        }
+        let tagged = self.encrypted.last();
+        let after = tagged.map_or(0, |(idx, _)| idx + 1);
+        body.get("input")
+            .and_then(Value::as_array)
+            .and_then(|input| {
+                input
+                    .iter()
+                    .enumerate()
+                    .skip(after)
+                    .rev()
+                    .find_map(|(_, item)| crate::context_pin::responses_item(item, envelope_key))
+            })
+            .or_else(|| tagged.map(|(_, origin)| PinOrigin::Target(origin.clone())))
     }
 
     /// The body one attempt sends: `None` when every tagged
@@ -863,7 +883,10 @@ mod tests {
         assert_eq!(body["previous_response_id"], "resp_up");
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(body["input"][1]["encrypted_content"], "CT");
-        assert_eq!(a.origin(), Some(&Origin::model("m-1")));
+        assert_eq!(
+            a.pin(&body, None),
+            Some(crate::context_pin::PinOrigin::Target(Origin::model("m-1")))
+        );
         assert_eq!(
             a.encrypted,
             vec![(

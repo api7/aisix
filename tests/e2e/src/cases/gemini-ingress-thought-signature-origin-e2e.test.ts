@@ -238,15 +238,22 @@ describe("Gemini ingress thought-signature origin", () => {
 
   test("each failover attempt gets what its own key accepts", async (ctx) => {
     if (!app) return ctx.skip();
-    const parts = await generate("native-a", [ASK]);
-    const before = received.length;
-    await generate("failover", [ASK, { role: "model", parts }, RESULTS]);
-    const attempts = received.slice(before).map((r) => ({
-      path: r.path.split("/")[1],
-      signatures: signatures(r.body.contents.find((t: any) => t.role === "model").parts),
-    }));
-    expect(attempts).toEqual([
+    const attemptsFor = async (issuer: string) => {
+      const parts = await generate(issuer, [ASK]);
+      const before = received.length;
+      await generate("failover", [ASK, { role: "model", parts }, RESULTS]);
+      return received.slice(before).map((r) => ({
+        path: r.path.split("/")[1],
+        signatures: signatures(r.body.contents.find((t: any) => t.role === "model").parts),
+      }));
+    };
+    // Issued by a key outside the group: every attempt gets the placeholder.
+    expect(await attemptsFor("native-a2")).toEqual([
       { path: "fail", signatures: [undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined] },
+      { path: "native", signatures: [undefined, undefined, PLACEHOLDER_THOUGHT_SIGNATURE, undefined] },
+    ]);
+    // Issued by a member's key: that member is tried first, with the originals.
+    expect(await attemptsFor("native-a")).toEqual([
       { path: "native", signatures: [THOUGHT_SIG, TEXT_SIG, CALL_SIG, undefined] },
     ]);
   });

@@ -661,6 +661,23 @@ pub fn resolve_tagged_thought_signatures_in_calls(
     changed
 }
 
+/// The origin tag ([`thought_signature_origin`]) of the provider key that
+/// issued a replayed assistant tool call's thought signature: from a
+/// tagged signature in one of its signature slots, else from its id's
+/// suffix. `None` when the call records none.
+pub fn tool_call_origin_tag(call: &Value) -> Option<String> {
+    REPLAYED_SIGNATURE_SLOTS
+        .iter()
+        .find_map(|(parent, key)| {
+            let value = call.pointer(parent)?.get(key)?.as_str()?;
+            untag_thought_signature(value).map(|(origin, _)| origin)
+        })
+        .or_else(|| {
+            let id = call.get("id")?.as_str()?;
+            split_signed_id(id).1.map(str::to_owned)
+        })
+}
+
 /// Where Google's OpenAI-compatible endpoint puts a tool call's thought
 /// signature, on the response and on the replayed history alike.
 /// <https://ai.google.dev/gemini-api/docs/thought-signatures>

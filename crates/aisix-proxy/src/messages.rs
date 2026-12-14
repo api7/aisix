@@ -732,6 +732,8 @@ async fn dispatch(
     // text), shared with /v1/chat/completions.
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
+    let pin =
+        crate::context_pin::messages(body, crate::job_ids::envelope_key(state, snapshot).as_ref());
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -745,7 +747,7 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            context_origin: None,
+            context_origin: pin.as_ref(),
             target_filter: Some(crate::routing::TargetFilter::Messages),
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
