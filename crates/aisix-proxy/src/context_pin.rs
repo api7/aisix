@@ -17,9 +17,10 @@
 //!   id or signature, or on a Gemini `generateContent` part: a digest of
 //!   the provider key that issued it, matched against each candidate's key.
 //!
-//! A signed block an official Claude publisher issued is no pin: it goes
-//! back to any Claude target. When a request carries several, the most recent in the
-//! conversation wins; a tagged `previous_response_id` wins over all.
+//! When a request carries several, the most recent in the conversation
+//! decides; a tagged `previous_response_id` wins over all. A signed block
+//! an official Claude publisher issued goes back to any Claude target, so
+//! when it is the most recent the request is not pinned at all.
 //! Nothing here changes what an attempt sends.
 
 use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
@@ -78,14 +79,38 @@ pub(crate) fn may_route(entry: &aisix_core::Model) -> bool {
     entry.is_routing() || entry.is_semantic()
 }
 
-/// The provider key an envelope's state came from: its latest item other
-/// than a signed Claude block (which any Claude target reads back), else
-/// the fields it carries.
-fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
+/// What one block of a turn says about the reasoning state it carries.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Found {
+    /// State only the targets this origin names can read.
+    Pin(PinOrigin),
+    /// A signed Claude block, which any Claude target reads back: the turn
+    /// carries state, and it pins nothing.
+    Claude,
+}
+
+impl Found {
+    pub(crate) fn pin(self) -> Option<PinOrigin> {
+        match self {
+            Self::Pin(pin) => Some(pin),
+            Self::Claude => None,
+        }
+    }
+}
+
+fn tag(tag: impl Into<String>) -> Found {
+    Found::Pin(PinOrigin::ProviderKeyTag(tag.into()))
+}
+
+/// What an envelope carries: the provider key of its latest item other
+/// than a signed Claude block, else of the fields it carries; else, when
+/// it holds signed Claude blocks only, [`Found::Claude`].
+fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<Found> {
     if !is_envelope(value) {
         return None;
     }
     let state = TurnState::open(value, key?)?;
+    let claude = state.items.iter().any(|item| item.claude_block().is_some());
     state
         .items
         .iter()
@@ -94,11 +119,13 @@ fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
         .find_map(|item| item.origin.provider_key.clone())
         .or_else(|| state.fields.map(|f| f.provider_key))
         .filter(|k| !k.is_empty())
-        .map(PinOrigin::ProviderKey)
+        .map(|k| Found::Pin(PinOrigin::ProviderKey(k)))
+        .or(claude.then_some(Found::Claude))
 }
 
-/// `/v1/chat/completions`: the latest assistant tool call recording the
-/// provider key that issued its thought signature.
+/// `/v1/chat/completions`: decided by the latest assistant turn carrying
+/// reasoning state — a tool call recording the provider key that issued
+/// its thought signature, or Claude's `thinking_blocks`.
 pub(crate) fn chat(req: &ChatFormat) -> Option<PinOrigin> {
     req.messages
         .iter()
@@ -106,13 +133,18 @@ pub(crate) fn chat(req: &ChatFormat) -> Option<PinOrigin> {
         .filter(|m| m.role == aisix_gateway::chat::Role::Assistant)
         .find_map(|m| {
             m.extra
-                .get("tool_calls")?
-                .as_array()?
-                .iter()
-                .rev()
-                .find_map(tool_call_origin_tag)
-        })
-        .map(PinOrigin::ProviderKeyTag)
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .and_then(|calls| calls.iter().rev().find_map(tool_call_origin_tag))
+                .map(tag)
+                .or_else(|| {
+                    m.reasoning_blocks
+                        .iter()
+                        .any(|item| item.claude_block().is_some())
+                        .then_some(Found::Claude)
+                })
+        })?
+        .pin()
 }
 
 /// Gemini `generateContent`: the latest `model` part whose thought
@@ -144,36 +176,38 @@ pub(crate) fn gemini_contents(body: &Value) -> Option<PinOrigin> {
         .map(PinOrigin::ProviderKeyTag)
 }
 
-/// `/v1/messages`: the latest assistant block that names where its state
-/// came from — a `tool_use` id carrying a thought signature, or a
-/// `thinking` signature / `redacted_thinking` data holding an envelope.
+/// `/v1/messages`: decided by the latest assistant block carrying reasoning
+/// state — a `tool_use` id carrying a thought signature, a `thinking`
+/// signature / `redacted_thinking` data holding an envelope, or one of
+/// Claude's own.
 pub(crate) fn messages(body: &Value, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
-    let block_pin = |block: &Value| match block.get("type").and_then(Value::as_str)? {
-        "tool_use" => split_signed_id(block.get("id")?.as_str()?)
-            .1
-            .map(|tag| PinOrigin::ProviderKeyTag(tag.to_owned())),
-        "thinking" => envelope(block.get("signature")?.as_str()?, key),
-        "redacted_thinking" => envelope(block.get("data")?.as_str()?, key),
-        _ => None,
+    let block = |block: &Value| {
+        let field = match block.get("type").and_then(Value::as_str)? {
+            "tool_use" => return split_signed_id(block.get("id")?.as_str()?).1.map(tag),
+            "thinking" => "signature",
+            "redacted_thinking" => "data",
+            _ => return None,
+        };
+        let value = block.get(field)?.as_str().filter(|v| !v.is_empty())?;
+        if is_envelope(value) {
+            envelope(value, key)
+        } else {
+            Some(Found::Claude)
+        }
     };
     body.get("messages")?
         .as_array()?
         .iter()
         .rev()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-        .find_map(|m| {
-            m.get("content")?
-                .as_array()?
-                .iter()
-                .rev()
-                .find_map(block_pin)
-        })
+        .find_map(|m| m.get("content")?.as_array()?.iter().rev().find_map(block))?
+        .pin()
 }
 
-/// One `/v1/responses` input item's pin, beside the Responses tags: a
-/// tool call item whose `call_id` carries a thought signature, or an item
-/// whose `encrypted_content` is an envelope.
-pub(crate) fn responses_item(item: &Value, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
+/// One `/v1/responses` input item's reasoning state, beside the Responses
+/// tags: a tool call item whose `call_id` carries a thought signature, or
+/// an item whose `encrypted_content` is an envelope.
+pub(crate) fn responses_item(item: &Value, key: Option<&EnvelopeKey>) -> Option<Found> {
     if let Some(value) = item.get("encrypted_content").and_then(Value::as_str) {
         return envelope(value, key);
     }
@@ -181,8 +215,7 @@ pub(crate) fn responses_item(item: &Value, key: Option<&EnvelopeKey>) -> Option<
         item.get("type").and_then(Value::as_str),
         Some("function_call" | "custom_tool_call" | "tool_search_call")
     ) {
-        let tag = split_signed_id(item.get("call_id")?.as_str()?).1?;
-        return Some(PinOrigin::ProviderKeyTag(tag.to_owned()));
+        return split_signed_id(item.get("call_id")?.as_str()?).1.map(tag);
     }
     None
 }
@@ -195,7 +228,7 @@ mod tests {
     use aisix_gateway::tool_calls::{signed_id, tag_thought_signature, thought_signature_origin};
     use serde_json::json;
 
-    fn tag(key: &str) -> Option<PinOrigin> {
+    fn tag_of(key: &str) -> Option<PinOrigin> {
         Some(PinOrigin::ProviderKeyTag(
             thought_signature_origin(key).unwrap(),
         ))
@@ -226,7 +259,7 @@ mod tests {
             {"role": "user", "content": "go"}
         ]}))
         .unwrap();
-        assert_eq!(chat(&req), tag("pk-new"));
+        assert_eq!(chat(&req), tag_of("pk-new"));
         let plain: ChatFormat = serde_json::from_value(
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
         )
@@ -243,7 +276,7 @@ mod tests {
                 {"functionCall": {"name": "f", "args": {}}, "thoughtSignature": tag_thought_signature("c2ln", "pk-new").unwrap()},
                 {"functionCall": {"name": "f", "args": {}}}]},
         ]});
-        assert_eq!(gemini_contents(&body), tag("pk-new"));
+        assert_eq!(gemini_contents(&body), tag_of("pk-new"));
         assert_eq!(
             gemini_contents(
                 &json!({"contents": [{"role": "model", "parts": [{"text": "x", "thoughtSignature": "c2ln"}]}]})
@@ -318,7 +351,56 @@ mod tests {
             {"type": "thinking", "thinking": "t", "signature": env},
             {"type": "tool_use", "id": signed_id("t1", "c2ln", "pk-b"), "name": "f", "input": {}}
         ]));
-        assert_eq!(messages(&body, Some(&key)), tag("pk-b"));
+        assert_eq!(messages(&body, Some(&key)), tag_of("pk-b"));
+    }
+
+    /// The latest turn carrying reasoning state decides: a newer signed
+    /// Claude turn leaves the request unpinned rather than handing it to
+    /// an older Gemini turn's key, and an older Claude turn does not stop
+    /// a newer Gemini one.
+    #[test]
+    fn a_newer_claude_turn_leaves_the_request_unpinned() {
+        let gemini_use = json!({"type": "tool_use", "id": signed_id("t1", "c2ln", "pk-g"), "name": "f", "input": {}});
+        let claude_thinking =
+            json!({"type": "thinking", "thinking": "t", "signature": "claude-sig"});
+        let turn = |content: Value| json!({"role": "assistant", "content": content});
+        let body = |turns: Vec<Value>| json!({"messages": turns});
+        assert_eq!(
+            messages(
+                &body(vec![
+                    turn(json!([gemini_use])),
+                    turn(json!([claude_thinking, {"type": "text", "text": "x"}]))
+                ]),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            messages(
+                &body(vec![
+                    turn(json!([claude_thinking])),
+                    turn(json!([gemini_use]))
+                ]),
+                None
+            ),
+            tag_of("pk-g")
+        );
+
+        let gemini_call = json!({"id": signed_id("a", "c2ln", "pk-g"), "type": "function",
+            "function": {"name": "f", "arguments": "{}"}});
+        let chat_req = |claude_last: bool| -> ChatFormat {
+            let gemini = json!({"role": "assistant", "content": null, "tool_calls": [gemini_call]});
+            let claude = json!({"role": "assistant", "content": "x",
+                "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "claude-sig"}]});
+            let turns = if claude_last {
+                vec![gemini, claude]
+            } else {
+                vec![claude, gemini]
+            };
+            serde_json::from_value(json!({"model": "m", "messages": turns})).unwrap()
+        };
+        assert_eq!(chat(&chat_req(true)), None);
+        assert_eq!(chat(&chat_req(false)), tag_of("pk-g"));
     }
 
     #[test]
@@ -329,16 +411,28 @@ mod tests {
             responses_item(
                 &json!({"type": "reasoning", "encrypted_content": env}),
                 Some(&key)
-            ),
+            )
+            .and_then(Found::pin),
             Some(PinOrigin::ProviderKey("pk-a".into()))
         );
         assert_eq!(
             responses_item(
                 &json!({"type": "function_call", "call_id": signed_id("c", "c2ln", "pk-b"), "name": "f", "arguments": "{}"}),
                 Some(&key)
-            ),
-            tag("pk-b")
+            )
+            .and_then(Found::pin),
+            tag_of("pk-b")
         );
+        for kind in ["custom_tool_call", "tool_search_call"] {
+            assert_eq!(
+                responses_item(
+                    &json!({"type": kind, "call_id": signed_id("c", "c2ln", "pk-c")}),
+                    Some(&key)
+                )
+                .and_then(Found::pin),
+                tag_of("pk-c")
+            );
+        }
         assert_eq!(
             responses_item(
                 &json!({"type": "reasoning", "encrypted_content": "gAAAA"}),

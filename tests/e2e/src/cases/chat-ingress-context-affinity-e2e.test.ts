@@ -151,6 +151,7 @@ describe("context affinity on every chat ingress", () => {
     }
     await group("claude-group", ["claude-a", "claude-b"]);
     await group("or-group", ["or-a", "or-b"]);
+    await group("mixed-group", ["gem-a", "claude-a"]);
     await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: ["*"] });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
@@ -313,6 +314,30 @@ describe("context affinity on every chat ingress", () => {
       }
     });
   }
+
+  test("a newer Claude turn leaves a follow-up unpinned instead of returning it to an older Gemini turn's key", async (ctx) => {
+    if (!app) return ctx.skip();
+    const messages = INGRESSES["/v1/messages"];
+    // Turn 1 on Gemini, turn 2 on Claude, then the conversation continues on a group of both.
+    const gemini = await post("/v1/messages", messages.first("gem-a"));
+    const geminiCall = gemini.content.find((b: any) => b.type === "tool_use");
+    const history = [
+      { role: "user", content: PROMPT },
+      { role: "assistant", content: gemini.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: geminiCall.id, content: "sunny" }] },
+    ];
+    const claudeTurn = await post("/v1/messages", { model: "claude-a", max_tokens: 256,
+      tools: [{ name: "get_weather", input_schema: WEATHER_PARAMS }], messages: [{ role: "user", content: PROMPT }] });
+    expect(claudeTurn.content.find((b: any) => b.type === "thinking")?.signature).toBe("claude-signature-claude-a");
+    const claudeCall = claudeTurn.content.find((b: any) => b.type === "tool_use");
+    const followUp = { model: "mixed-group", max_tokens: 256,
+      tools: [{ name: "get_weather", input_schema: WEATHER_PARAMS }],
+      messages: [...history, { role: "assistant", content: claudeTurn.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: claudeCall.id, content: "sunny" }] }] };
+    const sent = received.length;
+    for (let i = 0; i < FOLLOW_UPS; i++) await post("/v1/messages", followUp);
+    expect(new Set(received.slice(sent).map((r) => r.member))).toEqual(new Set(["gem-a", "claude-a"]));
+  });
 
   test("reasoning a Claude publisher issued does not hold the conversation on one member", async (ctx) => {
     if (!app) return ctx.skip();

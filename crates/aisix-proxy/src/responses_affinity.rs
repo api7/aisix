@@ -404,10 +404,12 @@ impl ContextAffinity {
     }
 
     /// What this request pins routing to ([`crate::context_pin`]): the
-    /// stored `previous_response_id`'s origin first, else the latest input
-    /// item naming one — a tagged ciphertext's origin, an envelope's
-    /// provider key, or a thought signature's. `body` is the request with
-    /// its tags removed ([`Self::unwrap_request`]).
+    /// stored `previous_response_id`'s origin first, else whatever the
+    /// latest input item carrying reasoning state names — a tagged
+    /// ciphertext's origin (at any depth of the item), an envelope's
+    /// provider key, or a thought signature's; nothing when that item's
+    /// state is a signed Claude block. `body` is the request with its tags
+    /// removed ([`Self::unwrap_request`]).
     pub(crate) fn pin(
         &self,
         body: &Value,
@@ -417,19 +419,27 @@ impl ContextAffinity {
         if let Some(origin) = &self.previous_origin {
             return Some(PinOrigin::Target(origin.clone()));
         }
-        let tagged = self.encrypted.last();
+        let tagged = self
+            .encrypted
+            .iter()
+            .map(|(idx, origin)| (*idx, origin))
+            .chain(self.nested.iter().map(|(idx, _, origin)| (*idx, origin)))
+            .max_by_key(|(idx, _)| *idx);
         let after = tagged.map_or(0, |(idx, _)| idx + 1);
-        body.get("input")
+        let newer = body
+            .get("input")
             .and_then(Value::as_array)
             .and_then(|input| {
                 input
                     .iter()
-                    .enumerate()
                     .skip(after)
                     .rev()
-                    .find_map(|(_, item)| crate::context_pin::responses_item(item, envelope_key))
-            })
-            .or_else(|| tagged.map(|(_, origin)| PinOrigin::Target(origin.clone())))
+                    .find_map(|item| crate::context_pin::responses_item(item, envelope_key))
+            });
+        match newer {
+            Some(found) => found.pin(),
+            None => tagged.map(|(_, origin)| PinOrigin::Target(origin.clone())),
+        }
     }
 
     /// The body one attempt sends: `None` when every tagged
@@ -949,6 +959,51 @@ mod tests {
                 }
             )]
         );
+    }
+
+    /// Codex nests ciphertext in `function_call_output.output[]` and
+    /// `agent_message.content[]`; a newer one there decides over an older
+    /// turn's envelope or signed call.
+    #[test]
+    fn a_newer_nested_ciphertext_pins_over_an_older_envelope_or_signed_call() {
+        use crate::context_pin::PinOrigin;
+        let key = aisix_gateway::reasoning_envelope::EnvelopeKey::derive(b"secret");
+        let envelope = aisix_gateway::reasoning_envelope::TurnState {
+            items: Vec::new(),
+            fields: Some(aisix_gateway::reasoning_envelope::CarriedFields {
+                provider_key: "pk-env".into(),
+                fields: serde_json::Map::from_iter([("x".into(), json!(1))]),
+            }),
+        }
+        .seal(&key)
+        .unwrap();
+        let part = |ct: &str| json!({"type": "encrypted_content", "encrypted_content": ct});
+        let nested = mark_encrypted_content("m-nested", Some("pk-nested"), "CT");
+        let older = [
+            json!({"type": "reasoning", "summary": [], "encrypted_content": envelope}),
+            json!({"type": "function_call", "name": "f", "arguments": "{}",
+                   "call_id": aisix_gateway::tool_calls::signed_id("c", "c2ln", "pk-gemini")}),
+        ];
+        let newer = [
+            json!({"type": "function_call_output", "call_id": "c",
+                   "output": [{"type": "input_text", "text": "ok"}, part(&nested)]}),
+            json!({"type": "agent_message", "author": "a", "recipient": "b",
+                   "content": [part(&nested)]}),
+        ];
+        for old in &older {
+            for new in &newer {
+                let mut body = json!({"input": [old, new, {"role": "user", "content": "go"}]});
+                let affinity = ContextAffinity::unwrap_request(&mut body);
+                assert_eq!(
+                    affinity.pin(&body, Some(&key)),
+                    Some(PinOrigin::Target(Origin {
+                        model_id: "m-nested".into(),
+                        key: Some("pk-nested".into()),
+                    })),
+                    "{old} then {new}"
+                );
+            }
+        }
     }
 
     #[test]
