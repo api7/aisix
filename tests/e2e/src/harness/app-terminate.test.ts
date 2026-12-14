@@ -11,9 +11,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
   const exits = await Promise.allSettled(apps.splice(0).map((app) => app.exit()));
   vi.resetModules();
-  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-  const failed = exits.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-  if (failed.length > 0) throw new AggregateError(failed, "a fake gateway did not exit");
+  const removals = await Promise.allSettled(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  const failed = [...exits, ...removals].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+  if (failed.length > 0) throw new AggregateError(failed, "teardown failed");
 });
 
 async function fakeGateway(source: string) {
