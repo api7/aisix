@@ -31,9 +31,12 @@
 #
 # GitHub's package API answers a 5xx now and then. Every listing and DELETE is
 # retried up to GH_ATTEMPTS times with doubling backoff on a 5xx or a
-# connection error; a listing restarts from its first page. A retried DELETE
-# answered 404 counts as done: an earlier attempt can have removed the version
-# server-side. A 404 on the first attempt still fails the run.
+# connection error; a listing restarts from its first page. A listing is also
+# retried on a 404: the API has answered "Package not found" for a package
+# that exists, and one that is really missing still fails once the attempts
+# run out. A retried DELETE answered 404 counts as done: an earlier attempt
+# can have removed the version server-side. A DELETE answered 404 on its first
+# attempt still fails the run.
 #
 # Usage: GH_TOKEN=... scripts/ghcr-retention.sh [--dry-run]
 set -euo pipefail
@@ -73,7 +76,8 @@ gh_read() {
   local attempt=1 delay=$GH_RETRY_DELAY what
   for what; do [ "${what#-}" = "$what" ] && break; done
   until gh api "$@" > "$work/gh.out" 2> "$work/gh.err"; do
-    if [ "$attempt" -ge "$GH_ATTEMPTS" ] || ! retryable "$(cat "$work/gh.err")"; then
+    if [ "$attempt" -ge "$GH_ATTEMPTS" ] \
+      || ! { retryable "$(cat "$work/gh.err")" || grep -qE 'HTTP 404\b' "$work/gh.err"; }; then
       cat "$work/gh.err" >&2
       return 1
     fi
