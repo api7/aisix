@@ -9,9 +9,11 @@ const apps: Array<{ exit(): Promise<void> }> = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
-  await Promise.allSettled(apps.splice(0).map((app) => app.exit()));
+  const exits = await Promise.allSettled(apps.splice(0).map((app) => app.exit()));
   vi.resetModules();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  const failed = exits.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+  if (failed.length > 0) throw new AggregateError(failed, "a fake gateway did not exit");
 });
 
 async function fakeGateway(source: string) {
