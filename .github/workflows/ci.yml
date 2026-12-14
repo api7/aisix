@@ -33,6 +33,22 @@ jobs:
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
         run: scripts/is-latest-release-test.sh
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11
+      - name: e2e install
+        working-directory: tests/e2e
+        run: pnpm install --frozen-lockfile
+      # vitest strips types without checking them, so a type error in a
+      # case (e.g. a `test.each` callback expecting a context vitest never
+      # passes) would otherwise only surface when that branch runs. Checked
+      # once here rather than in every e2e shard.
+      - name: e2e typecheck
+        working-directory: tests/e2e
+        run: pnpm exec tsc --noEmit
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt clippy
@@ -419,12 +435,7 @@ jobs:
       - name: e2e install
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
-      # vitest strips types without checking them, so a type error in a
-      # case (e.g. a `test.each` callback expecting a context vitest never
-      # passes) would otherwise only surface when that branch runs.
-      - name: e2e typecheck
-        working-directory: tests/e2e
-        run: pnpm exec tsc --noEmit
+      # The type check runs once, in the lint job.
       - name: run e2e
         working-directory: tests/e2e
         # Read by the harness, which writes it into every spawned
