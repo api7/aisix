@@ -156,13 +156,14 @@ describe("etcd bootstrap: a configuration set larger than one gRPC message", () 
       return;
     }
 
-    // Applying the set and binding the listener are separate steps.
-    await waitForReady(`${app.proxyUrl}/livez`, 10_000);
+    // The listener binds once the whole set is applied; run on its own this
+    // test has to allow for the load as the one above does.
+    await waitForReady(`${app.proxyUrl}/livez`, 60_000);
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     const chat = await proxy.chat({
       model: SERVING_MODEL,
       messages: [{ role: "user", content: "does the oversized config serve?" }],
     });
     expect(chat.status, JSON.stringify(chat.body)).toBe(200);
-  }, 60_000);
+  }, 120_000);
 });

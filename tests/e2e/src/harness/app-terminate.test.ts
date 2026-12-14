@@ -4,10 +4,12 @@ import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 
 const dirs: string[] = [];
+const apps: Array<{ exit(): Promise<void> }> = [];
 
 afterEach(async () => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  await Promise.allSettled(apps.splice(0).map((app) => app.exit()));
   vi.resetModules();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -22,7 +24,9 @@ async function fakeGateway(source: string) {
   vi.resetModules();
   const { spawnApp } = await import("./app.js");
   // No listener to wait for: the fake only has to be a running process.
-  return spawnApp({ resourcesFile: '_format_version: "2"\n', awaitListeners: false });
+  const app = await spawnApp({ resourcesFile: '_format_version: "2"\n', awaitListeners: false });
+  apps.push(app);
+  return app;
 }
 
 // A restart spec stop()s a gateway and later exit()s it to reclaim its tmp
