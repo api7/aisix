@@ -1579,6 +1579,13 @@ pub trait Bridge: Send + Sync + 'static {
     /// bridge whose ids always name their model keeps the default no-op.
     async fn prepare_model(&self, _provider_key: &ProviderKey, _upstream_model: &str) {}
 
+    /// Whether `upstream_model` names no model until [`Bridge::prepare_model`]
+    /// has resolved it, so a decision keyed on it cannot be made yet. A
+    /// preparation that failed and is not retried yet awaits nothing.
+    fn awaits_preparation(&self, _provider_key: &ProviderKey, _upstream_model: &str) -> bool {
+        false
+    }
+
     /// Whether `upstream_model` is a Claude model this platform serves on
     /// its own Anthropic Messages routes, so `/v1/messages` reaches it
     /// through [`Bridge::anthropic_messages`] rather than the chat

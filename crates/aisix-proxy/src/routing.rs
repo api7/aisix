@@ -1447,14 +1447,22 @@ pub(crate) fn filter_attempt_models(
 pub(crate) enum TargetFilter<'a> {
     Chat,
     Messages,
-    Responses { additional_tools: bool },
+    Responses {
+        additional_tools: bool,
+    },
     Gemini(&'a (dyn Fn(&Model) -> bool + Sync)),
+    /// `/v1/messages/count_tokens`: admits a target the handler can count
+    /// on, and with none left refuses with its 400 naming `model_name`.
+    CountTokens {
+        counts: &'a (dyn Fn(&Model) -> bool + Sync),
+        model_name: &'a str,
+    },
 }
 
 impl TargetFilter<'_> {
     pub(crate) fn admits(self, snapshot: &AisixSnapshot, model: &Model) -> bool {
         use crate::dispatch::{self, ChatUpstream};
-        if let Self::Gemini(admits) = self {
+        if let Self::Gemini(admits) | Self::CountTokens { counts: admits, .. } = self {
             return admits(model);
         }
         let key = model
@@ -1475,13 +1483,14 @@ impl TargetFilter<'_> {
             Self::Responses { additional_tools } => {
                 dispatch::responses_served_natively_with(model, Some(&key.value), additional_tools)
             }
-            Self::Chat | Self::Gemini(_) => false,
+            Self::Chat | Self::Gemini(_) | Self::CountTokens { .. } => false,
         }
     }
 
     pub(crate) fn unavailable(self) -> ProxyError {
         match self {
             Self::Gemini(_) => crate::gemini::unsupported_target(),
+            Self::CountTokens { model_name, .. } => crate::count_tokens::not_countable(model_name),
             _ => ProxyError::ProviderUnavailable,
         }
     }
@@ -1733,7 +1742,18 @@ pub(crate) fn resolve_attempt_models(
     } else {
         String::new()
     };
-    let names = routing_registry.pick_targets(virtual_name, routing, &hash_key);
+    // The balancing state is reset whenever a group's member set changes,
+    // and count_tokens sees only the members that can count — a narrower
+    // set than every other endpoint sees in a mixed group. Kept apart, so
+    // a client interleaving counts with real requests does not reset the
+    // rotation those requests are balanced by.
+    let balancing_key = match req.target_filter {
+        Some(TargetFilter::CountTokens { .. }) => {
+            std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
+        }
+        _ => std::borrow::Cow::Borrowed(virtual_name),
+    };
+    let names = routing_registry.pick_targets(&balancing_key, routing, &hash_key);
     if names.is_empty() {
         return Err(ProxyError::InvalidRequest(
             "routing model has no targets".into(),
@@ -2375,6 +2395,58 @@ mod tests {
             models: table,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn count_tokens_does_not_reset_the_rotation_other_endpoints_balance_by() {
+        let snap = ip_snapshot(&[("a", None), ("b", None), ("c", None)]);
+        let mut group: Model = serde_json::from_value(serde_json::json!({
+            "display_name": "group",
+            "routing": {"strategy": "round_robin", "targets": []},
+        }))
+        .unwrap();
+        group.routing = Some(r(
+            RoutingStrategy::RoundRobin,
+            vec![
+                RoutingTarget::new("a"),
+                RoutingTarget::new("b"),
+                RoutingTarget::new("c"),
+            ],
+            Some(0),
+        ));
+        let registry = RoutingRegistry::new();
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let pricing = LivePricingIndex::new();
+        let counts = |m: &Model| m.display_name != "a";
+        let resolve = |target_filter| {
+            resolve_attempt_models(
+                &registry,
+                &status,
+                &pricing,
+                &snap,
+                "group",
+                "g-1",
+                &group,
+                RoutingRequest {
+                    target_filter,
+                    ..RoutingRequest::default()
+                },
+            )
+            .unwrap()[0]
+                .model
+                .display_name
+                .clone()
+        };
+        let count_tokens = Some(TargetFilter::CountTokens {
+            counts: &counts,
+            model_name: "group",
+        });
+        let mut firsts = Vec::new();
+        for _ in 0..3 {
+            firsts.push(resolve(None));
+            resolve(count_tokens);
+        }
+        assert_eq!(firsts, vec!["a", "b", "c"]);
     }
 
     #[test]
