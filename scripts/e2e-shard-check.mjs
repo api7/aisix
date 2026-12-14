@@ -10,7 +10,7 @@
 // <report-dir> holds <mode>/<shard>.json. With <timings-dir>, each mode's
 // recorded durations are written to <timings-dir>/<mode>.json, the file the
 // next runs shard by.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [reportDir, timingsDir] = process.argv.slice(2);
@@ -20,7 +20,7 @@ if (!reportDir) {
 }
 
 const errors = [];
-const modes = readdirSync(reportDir, { withFileTypes: true })
+const modes = (existsSync(reportDir) ? readdirSync(reportDir, { withFileTypes: true }) : [])
   .filter((d) => d.isDirectory())
   .map((d) => d.name)
   .sort();
@@ -30,6 +30,10 @@ for (const mode of modes) {
   const reports = readdirSync(join(reportDir, mode))
     .filter((f) => f.endsWith(".json"))
     .map((f) => JSON.parse(readFileSync(join(reportDir, mode, f), "utf8")));
+  if (reports.length === 0) {
+    errors.push(`${mode}: no shard reports`);
+    continue;
+  }
   const count = reports[0].count;
   const indices = reports.map((r) => r.index).sort((a, b) => a - b);
   const expected = Array.from({ length: count }, (_, i) => i + 1);

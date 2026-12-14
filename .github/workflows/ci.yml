@@ -282,8 +282,12 @@ jobs:
             sleep 1
           done
           cat /tmp/rust-unit-services.log
-          [ "$(cat /tmp/rust-unit-services.rc 2>/dev/null)" = 0 ] \
-            || { echo "::error::scripts/rust-unit-services.sh did not finish cleanly"; exit 1; }
+          if [ "$(cat /tmp/rust-unit-services.rc 2>/dev/null)" != 0 ]; then
+            # Still running, or failed: show how far each topology got.
+            cat /tmp/rust-unit-etcd.log /tmp/rust-unit-redis.log 2>/dev/null || true
+            echo "::error::scripts/rust-unit-services.sh did not finish cleanly"
+            exit 1
+          fi
       - name: unit tests with coverage
         run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov-unit.info
       - uses: actions/upload-artifact@v7
