@@ -1506,7 +1506,11 @@ pub(crate) struct RoutingRequest<'a> {
     pub source_ip: &'a str,
     /// Where the reasoning state a follow-up turn carries came from
     /// ([`crate::context_pin`]). When set, the targets that can read that
-    /// state are attempted first, ahead of the strategy's order.
+    /// state are attempted first, ahead of the strategy's order. Keyed on
+    /// each dispatched target (its id and provider key), so only a routing
+    /// group orders by it — addressed directly or picked by a semantic
+    /// router; a direct model, a semantic router's direct-model target and
+    /// an ensemble's members are not reordered.
     pub context_origin: Option<&'a crate::context_pin::PinOrigin>,
     /// Only compatible targets participate in balancing and consume fallback slots.
     pub target_filter: Option<TargetFilter<'a>>,

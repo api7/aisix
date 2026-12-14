@@ -732,8 +732,14 @@ async fn dispatch(
     // text), shared with /v1/chat/completions.
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
-    let pin =
-        crate::context_pin::messages(body, crate::job_ids::envelope_key(state, snapshot).as_ref());
+    let pin = crate::context_pin::may_route(&model_entry.value)
+        .then(|| {
+            crate::context_pin::messages(
+                body,
+                crate::job_ids::envelope_key(state, snapshot).as_ref(),
+            )
+        })
+        .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,

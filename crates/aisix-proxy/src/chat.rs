@@ -1827,9 +1827,12 @@ async fn dispatch(
         }
         target.is_some()
     };
-    let pin = match native_body.as_ref() {
-        Some(raw) => crate::context_pin::gemini_contents(raw),
-        None => crate::context_pin::chat(req),
+    let pin = if !crate::context_pin::may_route(&virtual_entry.value) {
+        None
+    } else if let Some(raw) = native_body.as_ref() {
+        crate::context_pin::gemini_contents(raw)
+    } else {
+        crate::context_pin::chat(req)
     };
     let plan = crate::dispatch_plan::plan(
         state,

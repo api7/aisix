@@ -17,13 +17,12 @@
 //!   id or signature, or on a Gemini `generateContent` part: a digest of
 //!   the provider key that issued it, matched against each candidate's key.
 //!
-//! An official Claude publisher's state is no pin: it goes back to any
-//! Claude target. When a request carries several, the most recent in the
+//! A signed block an official Claude publisher issued is no pin: it goes
+//! back to any Claude target. When a request carries several, the most recent in the
 //! conversation wins; a tagged `previous_response_id` wins over all.
 //! Nothing here changes what an attempt sends.
 
 use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
-use aisix_gateway::reasoning_state::Publisher;
 use aisix_gateway::tool_calls::{split_signed_id, tool_call_origin_tag, untag_thought_signature};
 use aisix_gateway::ChatFormat;
 use serde_json::Value;
@@ -72,8 +71,16 @@ impl PinBoundary {
     }
 }
 
-/// The provider key an envelope's state came from: its latest item not
-/// issued by a Claude publisher, else the fields it carries.
+/// Whether a request addressing `entry` can be reordered by a pin: a
+/// routing group, or a semantic router that may pick one. Skips reading
+/// the history for every other kind.
+pub(crate) fn may_route(entry: &aisix_core::Model) -> bool {
+    entry.is_routing() || entry.is_semantic()
+}
+
+/// The provider key an envelope's state came from: its latest item other
+/// than a signed Claude block (which any Claude target reads back), else
+/// the fields it carries.
 fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
     if !is_envelope(value) {
         return None;
@@ -83,7 +90,7 @@ fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
         .items
         .iter()
         .rev()
-        .filter(|item| item.origin.publisher != Publisher::Claude)
+        .filter(|item| item.claude_block().is_none())
         .find_map(|item| item.origin.provider_key.clone())
         .or_else(|| state.fields.map(|f| f.provider_key))
         .filter(|k| !k.is_empty())
@@ -164,13 +171,16 @@ pub(crate) fn messages(body: &Value, key: Option<&EnvelopeKey>) -> Option<PinOri
 }
 
 /// One `/v1/responses` input item's pin, beside the Responses tags: a
-/// `function_call` whose `call_id` carries a thought signature, or an item
+/// tool call item whose `call_id` carries a thought signature, or an item
 /// whose `encrypted_content` is an envelope.
 pub(crate) fn responses_item(item: &Value, key: Option<&EnvelopeKey>) -> Option<PinOrigin> {
     if let Some(value) = item.get("encrypted_content").and_then(Value::as_str) {
         return envelope(value, key);
     }
-    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+    if matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call" | "tool_search_call")
+    ) {
         let tag = split_signed_id(item.get("call_id")?.as_str()?).1?;
         return Some(PinOrigin::ProviderKeyTag(tag.to_owned()));
     }
@@ -181,7 +191,7 @@ pub(crate) fn responses_item(item: &Value, key: Option<&EnvelopeKey>) -> Option<
 mod tests {
     use super::*;
     use aisix_gateway::reasoning_envelope::CarriedFields;
-    use aisix_gateway::reasoning_state::{RawWire, ReasoningItem, ReasoningOrigin};
+    use aisix_gateway::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
     use aisix_gateway::tool_calls::{signed_id, tag_thought_signature, thought_signature_origin};
     use serde_json::json;
 
@@ -270,6 +280,23 @@ mod tests {
         assert_eq!(messages(&body, None), None);
 
         let only_claude = sealed(vec![claude.clone()], None, &key);
+        // An unsigned Claude block goes back only to its own key.
+        let raw_claude = sealed(
+            vec![ReasoningItem::raw(
+                ReasoningOrigin::new(Publisher::Claude, "pk-raw"),
+                RawWire::Anthropic,
+                json!({"type": "x"}),
+            )],
+            None,
+            &key,
+        );
+        assert_eq!(
+            messages(
+                &turn(json!([{"type": "redacted_thinking", "data": raw_claude}])),
+                Some(&key)
+            ),
+            Some(PinOrigin::ProviderKey("pk-raw".into()))
+        );
         assert_eq!(
             messages(
                 &turn(json!([{"type": "redacted_thinking", "data": only_claude}])),

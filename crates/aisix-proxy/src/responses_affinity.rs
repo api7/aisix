@@ -868,6 +868,58 @@ mod tests {
     }
 
     #[test]
+    fn the_latest_context_item_pins_and_a_tagged_response_id_wins() {
+        use crate::context_pin::PinOrigin;
+        let key = aisix_gateway::reasoning_envelope::EnvelopeKey::derive(b"secret");
+        let envelope = aisix_gateway::reasoning_envelope::TurnState {
+            items: Vec::new(),
+            fields: Some(aisix_gateway::reasoning_envelope::CarriedFields {
+                provider_key: "pk-b".into(),
+                fields: serde_json::Map::from_iter([("x".into(), json!(1))]),
+            }),
+        }
+        .seal(&key)
+        .unwrap();
+        let call = json!({"type": "function_call", "name": "f", "arguments": "{}",
+            "call_id": aisix_gateway::tool_calls::signed_id("c", "c2ln", "pk-a")});
+        let tagged = json!({"type": "reasoning", "summary": [],
+            "encrypted_content": mark_encrypted_content("m-t", Some("pk-t"), "CT")});
+        let carried = json!({"type": "reasoning", "summary": [], "encrypted_content": envelope});
+        let pin = |input: Vec<Value>, previous: bool| {
+            let mut body = json!({"input": input});
+            if previous {
+                body["previous_response_id"] = json!(mark_response_id("m-p", "resp_up"));
+            }
+            let a = ContextAffinity::unwrap_request(&mut body);
+            a.pin(&body, Some(&key))
+        };
+        let target = |id: &str, key: Option<&str>| {
+            Some(PinOrigin::Target(Origin {
+                model_id: id.into(),
+                key: key.map(str::to_string),
+            }))
+        };
+        assert_eq!(
+            pin(vec![call.clone(), tagged.clone(), carried.clone()], false),
+            Some(PinOrigin::ProviderKey("pk-b".into()))
+        );
+        assert_eq!(
+            pin(vec![call.clone(), tagged.clone()], false),
+            target("m-t", Some("pk-t"))
+        );
+        assert_eq!(
+            pin(vec![tagged.clone(), call.clone()], false),
+            Some(PinOrigin::ProviderKeyTag(
+                aisix_gateway::tool_calls::thought_signature_origin("pk-a").unwrap()
+            ))
+        );
+        assert_eq!(
+            pin(vec![call, tagged, carried], true),
+            Some(PinOrigin::Target(Origin::model("m-p")))
+        );
+    }
+
+    #[test]
     fn unwrap_restores_tags_and_strips_undecodable_ciphertext() {
         let mut body = json!({
             "previous_response_id": mark_response_id("m-1", "resp_up"),
