@@ -1207,9 +1207,14 @@ impl Bridge for BedrockBridge {
         crate::profile::resolve(&self.http, provider_key, upstream_model).await;
     }
 
-    fn awaits_preparation(&self, upstream_model: &str) -> bool {
+    fn awaits_preparation(
+        &self,
+        provider_key: &aisix_core::ProviderKey,
+        upstream_model: &str,
+    ) -> bool {
         crate::profile::is_application_profile(upstream_model)
             && crate::profile::resolved(upstream_model).is_none()
+            && !crate::profile::held_back(provider_key, upstream_model)
     }
 
     fn serves_anthropic_messages(&self, upstream_model: &str) -> bool {

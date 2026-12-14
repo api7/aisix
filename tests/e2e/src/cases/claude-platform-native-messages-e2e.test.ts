@@ -64,6 +64,9 @@ const BEDROCK_PROFILE_UNUSED = "nm-bedrock-profile-unused";
 // A group led by a profile not resolved yet, with no fallback allowed.
 const COUNT_PROFILE_FIRST_GROUP = "nm-count-profile-first-group";
 const BEDROCK_PROFILE_FIRST = "nm-bedrock-profile-first";
+// A group led by a profile whose lookup is refused, with no fallback allowed.
+const COUNT_PROFILE_FAILING_GROUP = "nm-count-profile-failing-group";
+const BEDROCK_PROFILE_FAILING = "nm-bedrock-profile-failing";
 const profileArn = (id: string) => `arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/${id}`;
 const NO_COUNT_ID = "us.anthropic.claude-nocount-4-5-v1:0";
 const BEDROCK_MANTLE_ONLY = "nm-bedrock-mantle-only";
@@ -174,6 +177,11 @@ async function startUpstream(): Promise<Upstream> {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(body));
       };
+      if (path === "/inference-profiles/failprofile") {
+        res.writeHead(403, { "content-type": "application/json", "x-amzn-errortype": "AccessDeniedException" });
+        res.end(JSON.stringify({ message: "not authorized to perform: bedrock:GetInferenceProfile" }));
+        return;
+      }
       if (path.startsWith("/inference-profiles/")) {
         return json({
           models: [{ modelArn: "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0" }],
@@ -436,6 +444,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       [BEDROCK_PROFILE, bedrockPk, "bedrock", profileArn("countprofile")],
       [BEDROCK_PROFILE_UNUSED, bedrockPk, "bedrock", profileArn("unusedprofile")],
       [BEDROCK_PROFILE_FIRST, bedrockPk, "bedrock", profileArn("firstprofile")],
+      [BEDROCK_PROFILE_FAILING, bedrockPk, "bedrock", profileArn("failprofile")],
     ] as const) {
       models[display_name] = await seed.createModel({
         display_name,
@@ -457,6 +466,14 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       routing: {
         strategy: "failover",
         targets: [{ model: BEDROCK_PROFILE_FIRST }, { model: ANTHROPIC }],
+        max_fallbacks: 0,
+      },
+    });
+    await seed.createModel({
+      display_name: COUNT_PROFILE_FAILING_GROUP,
+      routing: {
+        strategy: "failover",
+        targets: [{ model: BEDROCK_PROFILE_FAILING }, { model: ANTHROPIC }],
         max_fallbacks: 0,
       },
     });
@@ -1002,6 +1019,27 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "/inference-profiles/firstprofile",
       "/model/anthropic.claude-sonnet-4-5-20250929-v1:0/count-tokens",
     ]);
+  });
+
+  test("count_tokens passes over a profile whose lookup just failed, while that failure is held back", async (ctx) => {
+    if (skip(ctx)) return;
+    const count = async () => {
+      const before = upstream!.received.length;
+      const res = await fetch(`${app!.proxyUrl}/v1/messages/count_tokens`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: COUNT_PROFILE_FAILING_GROUP, messages: [{ role: "user", content: "hello" }] }),
+      });
+      return { status: res.status, text: await res.text(), paths: upstream!.received.slice(before).map((r) => r.path) };
+    };
+    // The first request is the one that learns the lookup fails.
+    const first = await count();
+    expect(first.paths).toContain("/inference-profiles/failprofile");
+
+    const next = await count();
+    expect(next.status, next.text).toBe(200);
+    expect(JSON.parse(next.text)).toEqual({ input_tokens: 99 });
+    expect(next.paths).toEqual(["/v1/messages/count_tokens"]);
   });
 
   test("Vertex AI rawPredict gets the caller's body, adapted, and answers natively", async (ctx) => {

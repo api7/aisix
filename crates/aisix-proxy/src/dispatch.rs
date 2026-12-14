@@ -318,7 +318,7 @@ pub(crate) fn awaits_preparation(hub: &Hub, snapshot: &AisixSnapshot, model: &Mo
         return false;
     };
     match (resolve_bridge(hub, &pk.value), model.model_name.as_deref()) {
-        (Some(bridge), Some(name)) => bridge.awaits_preparation(name),
+        (Some(bridge), Some(name)) => bridge.awaits_preparation(&pk.value, name),
         _ => false,
     }
 }

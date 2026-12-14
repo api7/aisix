@@ -1580,8 +1580,9 @@ pub trait Bridge: Send + Sync + 'static {
     async fn prepare_model(&self, _provider_key: &ProviderKey, _upstream_model: &str) {}
 
     /// Whether `upstream_model` names no model until [`Bridge::prepare_model`]
-    /// has resolved it, so a decision keyed on it cannot be made yet.
-    fn awaits_preparation(&self, _upstream_model: &str) -> bool {
+    /// has resolved it, so a decision keyed on it cannot be made yet. A
+    /// preparation that failed and is not retried yet awaits nothing.
+    fn awaits_preparation(&self, _provider_key: &ProviderKey, _upstream_model: &str) -> bool {
         false
     }
 
