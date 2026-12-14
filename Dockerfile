@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7
-#
 # Runtime image for the AISIX gateway.
 #
 # The `aisix` binary is built OUTSIDE Docker, on the host, and this file only

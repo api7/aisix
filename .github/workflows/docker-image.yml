@@ -771,6 +771,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v6
         with:
@@ -802,8 +804,14 @@ jobs:
       - uses: ./.github/actions/setup-protoc
         if: steps.openapi-secrets.outputs.enabled == 'true'
 
+      # The same build as ci.yml's openapi-generate, which saves the cache
+      # this restores. The key hashes the job's RUST*/CARGO* environment,
+      # hence RUST_BACKTRACE below, matching ci.yml's.
       - uses: Swatinem/rust-cache@v2.9.3
         if: steps.openapi-secrets.outputs.enabled == 'true'
+        with:
+          shared-key: openapi-generate
+          save-if: false
 
       - name: Build Admin API OpenAPI
         if: steps.openapi-secrets.outputs.enabled == 'true'

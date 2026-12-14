@@ -58,6 +58,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build gateway for the smoke
         run: cargo build -p aisix-server --bin aisix
       - uses: actions/setup-node@v6

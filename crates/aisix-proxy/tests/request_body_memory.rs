@@ -16,7 +16,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aisix_core::resource::ResourceEntry;
@@ -363,12 +363,26 @@ fn router(api_base: &str, capture_content: bool) -> Router {
 }
 
 /// Base64 text of `len` bytes that no allocator or parser can share with
-/// another image: every image differs.
+/// another image: every image differs. Each blob is a rotation of one random
+/// pool, so it is built by copying rather than character by character.
 fn base64_blob(len: usize, seed: usize) -> String {
+    static POOL: OnceLock<String> = OnceLock::new();
+    let pool = POOL.get_or_init(|| random_base64(LARGE.1));
+    // Prime stride: distinct offsets, so distinct blobs, for every seed a
+    // request uses.
+    let mut start = seed * 7919 % pool.len();
+    let mut blob = String::with_capacity(len);
+    while blob.len() < len {
+        let take = (len - blob.len()).min(pool.len() - start);
+        blob.push_str(&pool[start..start + take]);
+        start = 0;
+    }
+    blob
+}
+
+fn random_base64(len: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut x = (seed as u64)
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
     (0..len)
         .map(|_| {
             x ^= x << 13;
@@ -377,6 +391,33 @@ fn base64_blob(len: usize, seed: usize) -> String {
             ALPHABET[(x % 64) as usize] as char
         })
         .collect()
+}
+
+/// Stands in a body template for one blob; `fill` replaces each with its own.
+const SLOT: &str = "<blob>";
+
+/// Serializes `template`, then replaces each `SLOT` in turn with the next of
+/// `bulk`. Base64 needs no JSON escaping, so the bulk is copied instead of
+/// serialized, which an unoptimised test build takes seconds over per 21 MB
+/// request. Built up piece by piece from an empty string, like
+/// `Value::to_string`, so the body's spare capacity — which the gateway
+/// keeps with the bytes it is handed, and the bounds count — is the same.
+fn fill(template: serde_json::Value, bulk: impl IntoIterator<Item = String>) -> String {
+    let template = template.to_string();
+    let mut bulk = bulk.into_iter();
+    let mut body = String::new();
+    for (n, piece) in template.split(SLOT).enumerate() {
+        if n > 0 {
+            body.push_str(&bulk.next().expect("a blob for every slot"));
+        }
+        body.push_str(piece);
+    }
+    body
+}
+
+/// `count` distinct blobs of `bytes` each.
+fn blobs(count: usize, bytes: usize) -> impl Iterator<Item = String> {
+    (0..count).map(move |i| base64_blob(bytes, i))
 }
 
 /// Builds a request body of `(blocks, bytes per block)`.
@@ -396,10 +437,12 @@ fn chat_body(size: (usize, usize)) -> String {
 /// also a separate string beside them.
 fn chat_text_blocks_body((blocks, block_bytes): (usize, usize)) -> String {
     let content: Vec<_> = (0..blocks)
-        .map(|i| serde_json::json!({"type": "text", "text": base64_blob(block_bytes, i)}))
+        .map(|_| serde_json::json!({"type": "text", "text": SLOT}))
         .collect();
-    serde_json::json!({"model": "vision", "messages": [{"role": "user", "content": content}]})
-        .to_string()
+    fill(
+        serde_json::json!({"model": "vision", "messages": [{"role": "user", "content": content}]}),
+        blobs(blocks, block_bytes),
+    )
 }
 
 /// A streaming request to the ensemble: the panel answers buffered, then
@@ -407,14 +450,16 @@ fn chat_text_blocks_body((blocks, block_bytes): (usize, usize)) -> String {
 /// caller's messages as text.
 fn streaming_ensemble_body((blocks, block_bytes): (usize, usize)) -> String {
     let content: Vec<_> = (0..blocks)
-        .map(|i| serde_json::json!({"type": "text", "text": base64_blob(block_bytes, i)}))
+        .map(|_| serde_json::json!({"type": "text", "text": SLOT}))
         .collect();
-    serde_json::json!({
-        "model": "panel",
-        "stream": true,
-        "messages": [{"role": "user", "content": content}]
-    })
-    .to_string()
+    fill(
+        serde_json::json!({
+            "model": "panel",
+            "stream": true,
+            "messages": [{"role": "user", "content": content}]
+        }),
+        blobs(blocks, block_bytes),
+    )
 }
 
 fn effort_mapped_chat_body(size: (usize, usize)) -> String {
@@ -436,46 +481,53 @@ fn messages_to_openai_body(size: (usize, usize)) -> String {
 /// bridge does not carry images across, so the bulk here is text.
 fn responses_to_anthropic_body((parts, part_bytes): (usize, usize)) -> String {
     let content: Vec<_> = (0..parts)
-        .map(|i| serde_json::json!({"type": "input_text", "text": base64_blob(part_bytes, i)}))
+        .map(|_| serde_json::json!({"type": "input_text", "text": SLOT}))
         .collect();
-    serde_json::json!({
-        "model": "claude",
-        "max_output_tokens": 64,
-        "input": [{"role": "user", "content": content}]
-    })
-    .to_string()
+    fill(
+        serde_json::json!({
+            "model": "claude",
+            "max_output_tokens": 64,
+            "input": [{"role": "user", "content": content}]
+        }),
+        blobs(parts, part_bytes),
+    )
 }
 
 /// An OpenAI-shape request addressed to the Anthropic model, so the
 /// Anthropic bridge translates it into an owned Anthropic request. That
 /// bridge does not carry images across, so the bulk here is text, sent as
 /// plain string messages.
-fn chat_to_anthropic_body((messages, message_bytes): (usize, usize)) -> String {
-    let messages: Vec<_> = (0..messages)
+fn chat_to_anthropic_body((count, message_bytes): (usize, usize)) -> String {
+    let messages: Vec<_> = (0..count)
         .map(|i| {
             let role = if i % 2 == 0 { "user" } else { "assistant" };
-            serde_json::json!({"role": role, "content": base64_blob(message_bytes, i)})
+            serde_json::json!({"role": role, "content": SLOT})
         })
         .chain(std::iter::once(
             serde_json::json!({"role": "user", "content": "Summarise the above."}),
         ))
         .collect();
-    serde_json::json!({"model": "claude", "max_tokens": 64, "messages": messages}).to_string()
+    fill(
+        serde_json::json!({"model": "claude", "max_tokens": 64, "messages": messages}),
+        blobs(count, message_bytes),
+    )
 }
 
 fn chat_body_for(model: &str, (images, image_bytes): (usize, usize)) -> String {
     let mut content = vec![serde_json::json!({"type": "text", "text": "Describe these images."})];
-    for i in 0..images {
+    for _ in 0..images {
         content.push(serde_json::json!({
             "type": "image_url",
-            "image_url": {"url": format!("data:image/jpeg;base64,{}", base64_blob(image_bytes, i))}
+            "image_url": {"url": format!("data:image/jpeg;base64,{SLOT}")}
         }));
     }
-    serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": content}]
-    })
-    .to_string()
+    fill(
+        serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": content}]
+        }),
+        blobs(images, image_bytes),
+    )
 }
 
 fn messages_body(size: (usize, usize)) -> String {
@@ -484,52 +536,62 @@ fn messages_body(size: (usize, usize)) -> String {
 
 fn messages_body_for(model: &str, (images, image_bytes): (usize, usize)) -> String {
     let mut content = vec![serde_json::json!({"type": "text", "text": "Describe these images."})];
-    for i in 0..images {
+    for _ in 0..images {
         content.push(serde_json::json!({
             "type": "image",
-            "source": {"type": "base64", "media_type": "image/jpeg", "data": base64_blob(image_bytes, i)}
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": SLOT}
         }));
     }
-    serde_json::json!({
-        "model": model,
-        "max_tokens": 64,
-        "messages": [{"role": "user", "content": content}]
-    })
-    .to_string()
+    fill(
+        serde_json::json!({
+            "model": model,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": content}]
+        }),
+        blobs(images, image_bytes),
+    )
 }
 
 fn responses_body((images, image_bytes): (usize, usize)) -> String {
     let mut content =
         vec![serde_json::json!({"type": "input_text", "text": "Describe these images."})];
-    for i in 0..images {
+    for _ in 0..images {
         content.push(serde_json::json!({
             "type": "input_image",
-            "image_url": format!("data:image/jpeg;base64,{}", base64_blob(image_bytes, i))
+            "image_url": format!("data:image/jpeg;base64,{SLOT}")
         }));
     }
-    serde_json::json!({
-        "model": "vision",
-        "input": [{"role": "user", "content": content}]
-    })
-    .to_string()
+    fill(
+        serde_json::json!({
+            "model": "vision",
+            "input": [{"role": "user", "content": content}]
+        }),
+        blobs(images, image_bytes),
+    )
 }
 
 fn rerank_body((documents, document_bytes): (usize, usize)) -> String {
-    let documents: Vec<String> = (0..documents)
-        .map(|i| base64_blob(document_bytes, i))
-        .collect();
-    serde_json::json!({"model": "reranker", "query": "which one?", "documents": documents})
-        .to_string()
+    fill(
+        serde_json::json!({"model": "reranker", "query": "which one?", "documents": vec![SLOT; documents]}),
+        blobs(documents, document_bytes),
+    )
 }
 
 fn speech_body((parts, part_bytes): (usize, usize)) -> String {
-    let input: String = (0..parts).map(|i| base64_blob(part_bytes, i)).collect();
-    serde_json::json!({"model": "speaker", "input": input, "voice": "alloy"}).to_string()
+    // One string, written into the body whole: what the speech bounds
+    // below are worked out for.
+    let input: String = blobs(parts, part_bytes).collect();
+    fill(
+        serde_json::json!({"model": "speaker", "input": SLOT, "voice": "alloy"}),
+        [input],
+    )
 }
 
 fn embeddings_body((images, image_bytes): (usize, usize)) -> String {
-    let input: Vec<String> = (0..images).map(|i| base64_blob(image_bytes, i)).collect();
-    serde_json::json!({"model": "embedder", "input": input}).to_string()
+    fill(
+        serde_json::json!({"model": "embedder", "input": vec![SLOT; images]}),
+        blobs(images, image_bytes),
+    )
 }
 
 /// Send `body` to `path` and, once `requests` upstream calls have arrived

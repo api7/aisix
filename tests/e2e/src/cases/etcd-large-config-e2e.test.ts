@@ -9,6 +9,7 @@ import {
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { waitForReady } from "../harness/app.js";
 
 // A gateway whose configuration set does not fit in one gRPC message must
 // still boot on it. The data plane reads its whole prefix in a single
@@ -45,7 +46,11 @@ interface StatusConfig {
  * verdict. The body is consumed either way.
  */
 async function getStatusConfig(app: SpawnedApp): Promise<StatusConfig | undefined> {
-  const res = await fetch(`${app.metricsUrl}/status/config`);
+  // The listener answered before the load began, so a refused request means
+  // the gateway died loading — and its output is what says why.
+  const res = await fetch(`${app.metricsUrl}/status/config`).catch((err: unknown) => {
+    throw new Error(`GET /status/config failed: ${String(err)}\n  gateway output:\n${app.output()}`);
+  });
   if (res.status !== 200) {
     await res.text();
     return undefined;
@@ -103,7 +108,11 @@ describe("etcd bootstrap: a configuration set larger than one gRPC message", () 
       allowed_models: [SERVING_MODEL],
     });
 
-    app = await spawnApp({ etcdPrefix: prefix });
+    // The proxy listener binds only once this whole set is applied, so the
+    // spawn gate would put the load under the harness's 10s boot budget and
+    // fail as a bare `/livez` timeout. The first test's deadline owns the
+    // wait instead, and names the reason when the load never finishes.
+    app = await spawnApp({ etcdPrefix: prefix, awaitProxyListener: false });
   }, 300_000);
 
   afterAll(async () => {
@@ -147,11 +156,14 @@ describe("etcd bootstrap: a configuration set larger than one gRPC message", () 
       return;
     }
 
+    // The listener binds once the whole set is applied; run on its own this
+    // test has to allow for the load as the one above does.
+    await waitForReady(`${app.proxyUrl}/livez`, 60_000);
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     const chat = await proxy.chat({
       model: SERVING_MODEL,
       messages: [{ role: "user", content: "does the oversized config serve?" }],
     });
     expect(chat.status, JSON.stringify(chat.body)).toBe(200);
-  }, 60_000);
+  }, 120_000);
 });

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Runs ghcr-retention.sh against stubbed `gh` and `curl` to check how it
 # survives GitHub API failures: a 5xx or connection error on a listing or a
-# DELETE is retried, a retried DELETE answered 404 counts as done, anything
-# else (a first-attempt 404, or a 5xx that outlasts the attempts) fails the run.
+# DELETE is retried, so is a 404 on a listing, a retried DELETE answered 404
+# counts as done, anything else (a DELETE's first-attempt 404, or an error that
+# outlasts the attempts) fails the run.
 #
 # Fixture: ghcr.io/t/img holds five main builds (MAIN_KEEP=3 deletes the two
 # oldest, ids 1 and 2), ghcr.io/t/notary holds a signature for each of them
@@ -119,8 +120,10 @@ grep -q 'signatures 2; 4 of 4 DELETEs' "$root/baseline/out" || { echo "FAIL base
 run list-502-then-ok 0 "$all" list-notary=502
 grep -q 'signatures 2; 4 of 4 DELETEs' "$root/list-502-then-ok/out" || { echo "FAIL list-502-then-ok: a restarted listing changed the plan"; fail=1; }
 run list-conn-then-ok 0 "$all" list-img=conn
-run list-404-not-retried 1 - list-notary=404
-[ "$(grep -c '^list-notary$' "$root/list-404-not-retried/calls")" = 1 ] || { echo "FAIL list-404-not-retried: listing was retried"; fail=1; }
+run list-404-then-ok 0 "$all" list-notary=404
+grep -q 'signatures 2; 4 of 4 DELETEs' "$root/list-404-then-ok/out" || { echo "FAIL list-404-then-ok: a restarted listing changed the plan"; fail=1; }
+run list-404-exhausted 1 - list-notary="404 404 404"
+[ "$(grep -c '^list-notary$' "$root/list-404-exhausted/calls")" = 3 ] || { echo "FAIL list-404-exhausted: listing not tried GH_ATTEMPTS times"; fail=1; }
 run list-502-exhausted 1 - list-img="502 503 504"
 run delete-502-then-ok 0 "101 1 1 102 2" delete-1=502
 run delete-502-then-404 0 "101 101 1 102 2" delete-101="502 404"
