@@ -723,6 +723,9 @@ async fn dispatch(
     };
     let budget_gate =
         crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
+    let pin = crate::context_pin::may_route(&model_entry.value)
+        .then(|| affinity.pin(body, crate::job_ids::envelope_key(state, snapshot).as_ref()))
+        .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -736,7 +739,7 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            context_origin: affinity.origin(),
+            context_origin: pin.as_ref(),
             target_filter: Some(crate::routing::TargetFilter::Responses {
                 additional_tools: declares_additional_tools,
             }),

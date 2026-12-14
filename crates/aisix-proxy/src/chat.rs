@@ -1827,6 +1827,13 @@ async fn dispatch(
         }
         target.is_some()
     };
+    let pin = if !crate::context_pin::may_route(&virtual_entry.value) {
+        None
+    } else if let Some(raw) = native_body.as_ref() {
+        crate::context_pin::gemini_contents(raw)
+    } else {
+        crate::context_pin::chat(req)
+    };
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -1840,7 +1847,7 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            context_origin: None,
+            context_origin: pin.as_ref(),
             target_filter: Some(if native_body.is_some() {
                 crate::routing::TargetFilter::Gemini(&gemini_target)
             } else {

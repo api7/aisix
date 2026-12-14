@@ -525,6 +525,10 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
+            // No context pin: it names the member whose upstream issued
+            // the state, often one that cannot count (Gemini, an
+            // OpenAI-compatible endpoint), and would push a member that can
+            // out of the attempt cut.
             context_origin: None,
             target_filter: None,
             budget: Some(&budget_gate),

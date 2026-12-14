@@ -1504,11 +1504,14 @@ pub(crate) struct RoutingRequest<'a> {
     pub headers: Option<&'a HeaderMap>,
     pub api_key_id: &'a str,
     pub source_ip: &'a str,
-    /// The target that produced the context a `/v1/responses` follow-up
-    /// carries ([`crate::responses_affinity`]). When set, the targets that
-    /// can read that context are attempted first, ahead of the strategy's
-    /// order. `None` everywhere else.
-    pub context_origin: Option<&'a crate::responses_affinity::Origin>,
+    /// Where the reasoning state a follow-up turn carries came from
+    /// ([`crate::context_pin`]). When set, the targets that can read that
+    /// state are attempted first, ahead of the strategy's order. Keyed on
+    /// each dispatched target (its id and provider key), so only a routing
+    /// group orders by it — addressed directly or picked by a semantic
+    /// router; a direct model, a semantic router's direct-model target and
+    /// an ensemble's members are not reordered.
+    pub context_origin: Option<&'a crate::context_pin::PinOrigin>,
     /// Only compatible targets participate in balancing and consume fallback slots.
     pub target_filter: Option<TargetFilter<'a>>,
     /// The request's budget gate. A target whose provider key's budget is
@@ -1776,9 +1779,9 @@ pub(crate) fn resolve_attempt_models(
         resolved = pin_context_origin(snapshot, runtime_status, routing, resolved, origin);
         tracing::debug!(
             virtual_model = %virtual_name,
-            origin = %origin.model_id,
+            origin = ?origin,
             first = resolved.first().map(|a| a.model.display_name.as_str()),
-            "responses context affinity reordered routing candidates",
+            "context affinity reordered routing candidates",
         );
     }
     resolved.truncate(routing.max_fallbacks_or_default() + 1);
@@ -1811,7 +1814,7 @@ pub(crate) fn resolve_attempt_models(
 
 /// Put the targets that can read a conversation's context first: the origin
 /// target whenever it is a candidate, then the other targets inside the
-/// [`crate::responses_affinity::Boundary`] in the strategy's order, then the
+/// [`crate::context_pin::PinBoundary`] in the strategy's order, then the
 /// rest. Targets the strategy left out of `resolved` (its
 /// `max_fallbacks` cut) are brought back behind the ones it ordered, since
 /// the pinned order can push those out and the cut is applied again after
@@ -1825,9 +1828,9 @@ fn pin_context_origin(
     runtime_status: &crate::ModelRuntimeStatusTracker,
     routing: &Routing,
     resolved: Vec<AttemptModel>,
-    origin: &crate::responses_affinity::Origin,
+    origin: &crate::context_pin::PinOrigin,
 ) -> Vec<AttemptModel> {
-    let boundary = crate::responses_affinity::Boundary::of(snapshot, origin);
+    let boundary = crate::context_pin::PinBoundary::of(snapshot, origin);
     let mut candidates = resolved;
     for t in &routing.targets {
         let Some(entry) = snapshot.models.get_by_name(&t.model) else {
@@ -2219,7 +2222,7 @@ mod tests {
         strategy: RoutingStrategy,
         targets: &[&str],
         max_fallbacks: Option<u32>,
-        origin: &crate::responses_affinity::Origin,
+        origin: &crate::context_pin::PinOrigin,
     ) -> Vec<String> {
         let mut group: Model = serde_json::from_value(serde_json::json!({
             "display_name": "group",
@@ -2250,6 +2253,42 @@ mod tests {
         .collect()
     }
 
+    fn target(origin: crate::responses_affinity::Origin) -> crate::context_pin::PinOrigin {
+        crate::context_pin::PinOrigin::Target(origin)
+    }
+
+    #[test]
+    fn a_provider_key_origin_puts_its_members_first_in_the_group_order() {
+        let snap = pk_snapshot(&[("c", "pk-2"), ("a", "pk-1"), ("b", "pk-3"), ("a2", "pk-1")]);
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let tag = crate::context_pin::PinOrigin::ProviderKeyTag(
+            aisix_gateway::tool_calls::thought_signature_origin("pk-1").unwrap(),
+        );
+        let order = |origin: &crate::context_pin::PinOrigin| {
+            pinned_order(
+                &snap,
+                &status,
+                RoutingStrategy::Failover,
+                &["c", "a", "b", "a2"],
+                None,
+                origin,
+            )
+        };
+        assert_eq!(order(&tag), ["a", "a2", "c", "b"]);
+        assert_eq!(
+            order(&crate::context_pin::PinOrigin::ProviderKey("pk-1".into())),
+            ["a", "a2", "c", "b"]
+        );
+        // A tag no candidate's key matches pins nothing.
+        let unknown = crate::context_pin::PinOrigin::ProviderKeyTag(
+            aisix_gateway::tool_calls::thought_signature_origin("pk-9").unwrap(),
+        );
+        assert_eq!(order(&unknown), ["c", "a", "b", "a2"]);
+        // A cooling member gives way to its available peer.
+        status.mark_cooldown("id-a", Duration::from_secs(60), "test");
+        assert_eq!(order(&tag), ["a2", "c", "b"]);
+    }
+
     #[test]
     fn context_origin_goes_first_then_its_provider_key_peers() {
         let snap = pk_snapshot(&[("c", "pk-2"), ("a", "pk-1"), ("b", "pk-3"), ("a2", "pk-1")]);
@@ -2261,7 +2300,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "a", "b", "a2"],
                 None,
-                &crate::responses_affinity::Origin::model("id-a2")
+                &target(crate::responses_affinity::Origin::model("id-a2"))
             ),
             ["a2", "a", "c", "b"],
         );
@@ -2273,7 +2312,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "b", "a2"],
                 Some(1),
-                &crate::responses_affinity::Origin::model("id-a")
+                &target(crate::responses_affinity::Origin::model("id-a"))
             ),
             ["a2", "c"],
         );
@@ -2291,10 +2330,10 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "b", "a", "a2"],
                 None,
-                &crate::responses_affinity::Origin {
+                &target(crate::responses_affinity::Origin {
                     model_id: "id-a".into(),
                     key: Some("pk-1".into()),
-                }
+                })
             ),
             ["a", "b", "a2", "c"],
         );
@@ -2313,7 +2352,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["a", "a2", "c"],
                 Some(1),
-                &crate::responses_affinity::Origin::model("id-a")
+                &target(crate::responses_affinity::Origin::model("id-a"))
             ),
             ["c"],
         );

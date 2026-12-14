@@ -403,13 +403,43 @@ impl ContextAffinity {
         affinity
     }
 
-    /// The target that produced this conversation's context, if a tag named
-    /// one: the stored `previous_response_id` first, else the latest tagged
-    /// ciphertext in `input[]`.
-    pub(crate) fn origin(&self) -> Option<&Origin> {
-        self.previous_origin
-            .as_ref()
-            .or_else(|| self.encrypted.last().map(|(_, o)| o))
+    /// What this request pins routing to ([`crate::context_pin`]): the
+    /// stored `previous_response_id`'s origin first, else whatever the
+    /// latest input item carrying reasoning state names — a tagged
+    /// ciphertext's origin (at any depth of the item), an envelope's
+    /// provider key, or a thought signature's; nothing when that item's
+    /// state is a signed Claude block. `body` is the request with its tags
+    /// removed ([`Self::unwrap_request`]).
+    pub(crate) fn pin(
+        &self,
+        body: &Value,
+        envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
+    ) -> Option<crate::context_pin::PinOrigin> {
+        use crate::context_pin::PinOrigin;
+        if let Some(origin) = &self.previous_origin {
+            return Some(PinOrigin::Target(origin.clone()));
+        }
+        let tagged = self
+            .encrypted
+            .iter()
+            .map(|(idx, origin)| (*idx, origin))
+            .chain(self.nested.iter().map(|(idx, _, origin)| (*idx, origin)))
+            .max_by_key(|(idx, _)| *idx);
+        let after = tagged.map_or(0, |(idx, _)| idx + 1);
+        let newer = body
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|input| {
+                input
+                    .iter()
+                    .skip(after)
+                    .rev()
+                    .find_map(|item| crate::context_pin::responses_item(item, envelope_key))
+            });
+        match newer {
+            Some(found) => found.pin(),
+            None => tagged.map(|(_, origin)| PinOrigin::Target(origin.clone())),
+        }
     }
 
     /// The body one attempt sends: `None` when every tagged
@@ -848,6 +878,58 @@ mod tests {
     }
 
     #[test]
+    fn the_latest_context_item_pins_and_a_tagged_response_id_wins() {
+        use crate::context_pin::PinOrigin;
+        let key = aisix_gateway::reasoning_envelope::EnvelopeKey::derive(b"secret");
+        let envelope = aisix_gateway::reasoning_envelope::TurnState {
+            items: Vec::new(),
+            fields: Some(aisix_gateway::reasoning_envelope::CarriedFields {
+                provider_key: "pk-b".into(),
+                fields: serde_json::Map::from_iter([("x".into(), json!(1))]),
+            }),
+        }
+        .seal(&key)
+        .unwrap();
+        let call = json!({"type": "function_call", "name": "f", "arguments": "{}",
+            "call_id": aisix_gateway::tool_calls::signed_id("c", "c2ln", "pk-a")});
+        let tagged = json!({"type": "reasoning", "summary": [],
+            "encrypted_content": mark_encrypted_content("m-t", Some("pk-t"), "CT")});
+        let carried = json!({"type": "reasoning", "summary": [], "encrypted_content": envelope});
+        let pin = |input: Vec<Value>, previous: bool| {
+            let mut body = json!({"input": input});
+            if previous {
+                body["previous_response_id"] = json!(mark_response_id("m-p", "resp_up"));
+            }
+            let a = ContextAffinity::unwrap_request(&mut body);
+            a.pin(&body, Some(&key))
+        };
+        let target = |id: &str, key: Option<&str>| {
+            Some(PinOrigin::Target(Origin {
+                model_id: id.into(),
+                key: key.map(str::to_string),
+            }))
+        };
+        assert_eq!(
+            pin(vec![call.clone(), tagged.clone(), carried.clone()], false),
+            Some(PinOrigin::ProviderKey("pk-b".into()))
+        );
+        assert_eq!(
+            pin(vec![call.clone(), tagged.clone()], false),
+            target("m-t", Some("pk-t"))
+        );
+        assert_eq!(
+            pin(vec![tagged.clone(), call.clone()], false),
+            Some(PinOrigin::ProviderKeyTag(
+                aisix_gateway::tool_calls::thought_signature_origin("pk-a").unwrap()
+            ))
+        );
+        assert_eq!(
+            pin(vec![call, tagged, carried], true),
+            Some(PinOrigin::Target(Origin::model("m-p")))
+        );
+    }
+
+    #[test]
     fn unwrap_restores_tags_and_strips_undecodable_ciphertext() {
         let mut body = json!({
             "previous_response_id": mark_response_id("m-1", "resp_up"),
@@ -863,7 +945,10 @@ mod tests {
         assert_eq!(body["previous_response_id"], "resp_up");
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(body["input"][1]["encrypted_content"], "CT");
-        assert_eq!(a.origin(), Some(&Origin::model("m-1")));
+        assert_eq!(
+            a.pin(&body, None),
+            Some(crate::context_pin::PinOrigin::Target(Origin::model("m-1")))
+        );
         assert_eq!(
             a.encrypted,
             vec![(
@@ -874,6 +959,51 @@ mod tests {
                 }
             )]
         );
+    }
+
+    /// Codex nests ciphertext in `function_call_output.output[]` and
+    /// `agent_message.content[]`; a newer one there decides over an older
+    /// turn's envelope or signed call.
+    #[test]
+    fn a_newer_nested_ciphertext_pins_over_an_older_envelope_or_signed_call() {
+        use crate::context_pin::PinOrigin;
+        let key = aisix_gateway::reasoning_envelope::EnvelopeKey::derive(b"secret");
+        let envelope = aisix_gateway::reasoning_envelope::TurnState {
+            items: Vec::new(),
+            fields: Some(aisix_gateway::reasoning_envelope::CarriedFields {
+                provider_key: "pk-env".into(),
+                fields: serde_json::Map::from_iter([("x".into(), json!(1))]),
+            }),
+        }
+        .seal(&key)
+        .unwrap();
+        let part = |ct: &str| json!({"type": "encrypted_content", "encrypted_content": ct});
+        let nested = mark_encrypted_content("m-nested", Some("pk-nested"), "CT");
+        let older = [
+            json!({"type": "reasoning", "summary": [], "encrypted_content": envelope}),
+            json!({"type": "function_call", "name": "f", "arguments": "{}",
+                   "call_id": aisix_gateway::tool_calls::signed_id("c", "c2ln", "pk-gemini")}),
+        ];
+        let newer = [
+            json!({"type": "function_call_output", "call_id": "c",
+                   "output": [{"type": "input_text", "text": "ok"}, part(&nested)]}),
+            json!({"type": "agent_message", "author": "a", "recipient": "b",
+                   "content": [part(&nested)]}),
+        ];
+        for old in &older {
+            for new in &newer {
+                let mut body = json!({"input": [old, new, {"role": "user", "content": "go"}]});
+                let affinity = ContextAffinity::unwrap_request(&mut body);
+                assert_eq!(
+                    affinity.pin(&body, Some(&key)),
+                    Some(PinOrigin::Target(Origin {
+                        model_id: "m-nested".into(),
+                        key: Some("pk-nested".into()),
+                    })),
+                    "{old} then {new}"
+                );
+            }
+        }
     }
 
     #[test]
