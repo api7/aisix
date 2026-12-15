@@ -809,17 +809,13 @@ fn response_into_chat(
 ) -> Result<ChatResponse, BridgeError> {
     match raw.get("status").and_then(Value::as_str) {
         Some("failed") => return Err(reported_error(raw.get("error"), wire)),
-        // A background run answers before it has any output.
+        // A background run answers before it has any output. Refused as
+        // the caller's request, so no retry or failover starts another run.
         Some(status @ ("queued" | "in_progress")) => {
-            return Err(BridgeError::UpstreamInBand {
-                status: None,
-                message: format!(
-                    "the upstream answered with a response still {status}; \
-                     a chat request cannot wait for a background run"
-                ),
-                parsed: None,
-                wire,
-            });
+            return Err(BridgeError::InvalidRequest(format!(
+                "the upstream started a background run (status `{status}`); \
+                 a chat request cannot wait for it, so do not send `background`"
+            )));
         }
         _ => {}
     }
@@ -1508,7 +1504,10 @@ mod tests {
     #[test]
     fn a_background_run_is_not_an_answer() {
         let raw = json!({"status": "queued", "output": []});
-        assert!(response_into_chat(raw, "pk", UpstreamWire::OpenAI).is_err());
+        assert!(matches!(
+            response_into_chat(raw, "pk", UpstreamWire::OpenAI),
+            Err(BridgeError::InvalidRequest(_))
+        ));
     }
 
     #[test]
