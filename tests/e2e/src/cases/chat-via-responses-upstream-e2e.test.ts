@@ -107,6 +107,13 @@ class ResponsesUpstream {
     if (text.includes("rate limit me")) {
       return { status: 429, body: { error: { message: "Slow down.", type: "rate_limit_error", code: "rate_limit" } } };
     }
+    if (typeof body.user === "string" && body.user.length > 64) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'user': string too long. Expected a string with maximum length 64.",
+          type: "invalid_request_error", param: "user", code: "string_above_max_length" } },
+      };
+    }
     for (const item of body.input ?? []) {
       if (item?.type !== "reasoning") continue;
       if (item.id !== undefined && !this.stored.get(resource)!.has(item.id)) {
@@ -129,7 +136,8 @@ class ResponsesUpstream {
     const answered = (body.input ?? []).some((item: any) => item?.type === "function_call_output");
     const reasoning = {
       type: "reasoning", id: `rs_${n}`,
-      summary: [{ type: "summary_text", text: answered ? "Read the listing." : "Need the listing." }],
+      summary: text.includes("no summary") ? []
+        : [{ type: "summary_text", text: answered ? "Read the listing." : "Need the listing." }],
       ...((body.include ?? []).includes("reasoning.encrypted_content") ? { encrypted_content: `enc:${resource}:${n}` } : {}),
     };
     this.stored.get(resource)!.add(reasoning.id);
@@ -155,11 +163,14 @@ class ResponsesUpstream {
     ];
     output.forEach((item, output_index) => {
       if (item.type === "reasoning") {
+        const [summary] = (item as typeof reasoning).summary;
         frames.push(
           { type: "response.output_item.added", output_index, item: { ...item, summary: [] } },
-          { type: "response.reasoning_summary_part.added", output_index, item_id: item.id, summary_index: 0 },
-          { type: "response.reasoning_summary_text.delta", output_index, item_id: item.id, summary_index: 0,
-            delta: (item as typeof reasoning).summary[0].text },
+          ...(summary ? [
+            { type: "response.reasoning_summary_part.added", output_index, item_id: item.id, summary_index: 0 },
+            { type: "response.reasoning_summary_text.delta", output_index, item_id: item.id, summary_index: 0,
+              delta: summary.text },
+          ] : []),
           { type: "response.output_item.done", output_index, item },
         );
       } else if (item.type === "function_call") {
@@ -524,6 +535,72 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
           : JSON.parse(second.text).content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
         expect(answer).toBe("Two files.");
       });
+    }
+  }
+
+  // The Responses API refuses a `user` longer than 64 characters, which
+  // Chat Completions accepts and Claude Code's `metadata.user_id` exceeds.
+  test("cuts a user identifier longer than the Responses API takes to its first 64 characters", async (ctx) => {
+    if (!app) return ctx.skip();
+    const long = `{"device_id":"${"d".repeat(64)}","session_id":"${"s".repeat(36)}"}`;
+    const chat = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses", user: long, messages: [{ role: "user", content: "Say hello." }],
+    }));
+    expect(chat.response.status, chat.text).toBe(200);
+    expect(chat.sent[0].body.user).toBe(long.slice(0, 64));
+    const messages = await sent(() => post("/v1/messages", {
+      model: "az-responses", max_tokens: 64, metadata: { user_id: long },
+      messages: [{ role: "user", content: "Say hello." }],
+    }));
+    expect(messages.response.status, messages.text).toBe(200);
+    expect(messages.sent[0].body.user).toBe(long.slice(0, 64));
+  });
+
+  // A reasoning item without a summary has no readable text to sign, so its
+  // state rides a `redacted_thinking` block. That block goes ahead of the
+  // answer it preceded, as Claude orders a turn: a client that reads the
+  // turn's last block as its answer (Claude Code's `-p`) otherwise prints
+  // nothing.
+  for (const model of Object.keys(MODELS) as ModelName[]) {
+    for (const stream of [false, true]) {
+      for (const tools of [false, true]) {
+        test(`${model}: Messages with stream=${stream}, tools=${tools} puts unreadable reasoning ahead of the answer`, async (ctx) => {
+          if (!app) return ctx.skip();
+          const ask = { role: "user", content: "What files are there? (no summary)" };
+          const first = await sent(() => post("/v1/messages", {
+            model, max_tokens: 256, messages: [ask], stream, thinking: { type: "enabled", budget_tokens: 1024 },
+            ...(tools ? { tools: [ANTHROPIC_TOOL] } : {}),
+          }));
+          expect(first.response.status, first.text).toBe(200);
+          const turn = stream ? foldMessages(first.text) : (() => {
+            const m = JSON.parse(first.text);
+            return { content: m.content, stop: m.stop_reason };
+          })();
+          expect(turn.content).toEqual([
+            { type: "redacted_thinking", data: expect.stringMatching(/^aisix_enc_v1:/) },
+            tools
+              ? { type: "tool_use", id: expect.stringMatching(/^call_/), name: "list_files", input: {} }
+              : { type: "text", text: "Hello there." },
+          ]);
+
+          const second = await sent(() => post("/v1/messages", {
+            model, max_tokens: 256, stream, ...(tools ? { tools: [ANTHROPIC_TOOL] } : {}),
+            messages: [
+              ask,
+              { role: "assistant", content: turn.content },
+              tools
+                ? { role: "user", content: [{ type: "tool_result", tool_use_id: turn.content[1].id, content: "a.txt" }] }
+                : { role: "user", content: "Thanks. (no summary)" },
+            ],
+          }));
+          expect(second.response.status, second.text).toBe(200);
+          const input = second.sent[0].body.input;
+          expect(input.map((item: any) => item.type)).toEqual(
+            ["message", "reasoning", tools ? "function_call" : "message", tools ? "function_call_output" : "message"],
+          );
+          expect(input[1]).toEqual({ type: "reasoning", id: expect.stringMatching(/^rs_/), summary: [] });
+        });
+      }
     }
   }
 

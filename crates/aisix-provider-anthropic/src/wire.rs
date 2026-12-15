@@ -4244,6 +4244,12 @@ impl StateCarrier {
         }
     }
 
+    fn has_unsent_items(&self) -> bool {
+        self.items[self.items_sent.min(self.items.len())..]
+            .iter()
+            .any(|item| item.origin.publisher != Publisher::Claude)
+    }
+
     /// The envelope for the state not sealed yet, marking it sent.
     fn take(&mut self) -> Option<String> {
         let items = self.items[self.items_sent.min(self.items.len())..]
@@ -4486,6 +4492,18 @@ impl AnthropicSseEncoder {
         }
         if has_content || has_tool_calls {
             self.close_thinking_block(&mut events);
+            // State that came without readable reasoning goes ahead of the
+            // content block it preceded, where Claude puts thinking: a
+            // client reads the turn's last block as its answer.
+            if self.text_block_index.is_none()
+                && !tool_block_open
+                && self
+                    .carrier
+                    .as_ref()
+                    .is_some_and(StateCarrier::has_unsent_items)
+            {
+                self.flush_carrier(&mut events);
+            }
         }
 
         // ── Text content block ──
