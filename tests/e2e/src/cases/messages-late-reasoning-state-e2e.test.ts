@@ -61,11 +61,11 @@ const OR_ANSWER_SIGNATURE = "OPENROUTER_GEMINI_ANSWER_SIGNATURE";
 const OR_CALL_SIGNATURE = "OPENROUTER_GEMINI_CALL_SIGNATURE";
 const CALL_ID = "call_late_state_1";
 const CITATION = { url: "https://example.com/rust", title: "Rust", start_index: 0, end_index: 5 };
-const geminiDetail = (data: string, id: string | null) => ({
+const geminiDetail = (data: string, id?: string | null) => ({
   type: "reasoning.encrypted",
   format: "google-gemini-v1",
   index: 0,
-  id,
+  ...(id === undefined ? {} : { id }),
   data,
 });
 
@@ -114,7 +114,7 @@ const STREAMS: Record<string, string> = {
   [OR_GEMINI]: sseOf([
     chunk({ role: "assistant", content: ANSWER.join("") }),
     chunk({ content: "", reasoning_details: [geminiDetail(OR_ANSWER_SIGNATURE, null)] }),
-    chunk({}, "stop"),
+    chunk({ reasoning_details: [geminiDetail(`${OR_ANSWER_SIGNATURE}_NO_ID`)] }, "stop"),
     usageFrame,
   ]),
   // A function call's signature names its call.
@@ -384,6 +384,16 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
     const redacted = first.filter((b) => b.type === "redacted_thinking");
     expect(redacted, JSON.stringify(first)).toHaveLength(1);
     expect(openEnvelope(redacted[0].data)).toContain(OR_CALL_SIGNATURE);
+
+    const call = first.find((b) => b.type === "tool_use");
+    await turn(OR_GEMINI_TOOL, [
+      { role: "assistant", content: first },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "sunny" }] },
+    ]);
+    const replayed = captured.at(-1)!.body.messages.find((m: any) => m.role === "assistant");
+    expect(replayed.reasoning_details).toContainEqual(
+      expect.objectContaining({ data: OR_CALL_SIGNATURE, id: CALL_ID }),
+    );
   });
 
   for (const model of [ANNOTATED, RESPONSES]) {
