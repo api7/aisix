@@ -176,6 +176,18 @@ describe("Provider Key request.drop_params", () => {
       api_base: base,
       request: { default_body_fields: { normalize: false }, drop_params: ["dimensions", "truncate"] },
     });
+    const bedrockChatCompletions = await seed.createProviderKey({
+      display_name: "drop-params-bedrock-cc-pk",
+      provider: "bedrock",
+      adapter: "bedrock",
+      api_key: JSON.stringify({
+        access_key_id: "AKIA-drop-params-cc",
+        secret_access_key: "sk-drop-params-cc",
+        region: "us-east-1",
+      }),
+      api_base: base,
+      request: { default_body_fields: { max_tokens: 4096 }, drop_params: ["reasoning_effort"] },
+    });
     const openai = await seed.createProviderKey({
       display_name: "drop-params-openai-pk",
       provider: "openai",
@@ -191,6 +203,7 @@ describe("Provider Key request.drop_params", () => {
       ["drop-openai", "openai", "gpt-5", openai.id],
       ["drop-bedrock-titan", "bedrock", "amazon.titan-embed-text-v2:0", bedrockEmbed.id],
       ["drop-bedrock-cohere", "bedrock", "cohere.embed-english-v3", bedrockEmbed.id],
+      ["drop-bedrock-grok", "bedrock", "us.xai.grok-4.6", bedrockChatCompletions.id],
     ] as const) {
       await seed.createModel({ display_name: alias, provider, model_name: name, provider_key_id: pk });
     }
@@ -315,6 +328,19 @@ describe("Provider Key request.drop_params", () => {
     expect(sent.body.texts).toEqual(["hello"]);
     expect(sent.body.normalize).toBe(false);
     expect(sent.body.truncate).toBeUndefined();
+  });
+
+  test("chat to Bedrock's Chat Completions endpoint applies overrides and sends one token cap", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const defaulted = await send("/v1/chat/completions", chatBody("drop-bedrock-grok", { max_tokens: undefined }));
+    expect(defaulted.path).toBe("/openai/v1/chat/completions");
+    expect(defaulted.body.reasoning_effort).toBeUndefined();
+    expect(defaulted.body.max_completion_tokens).toBe(4096);
+    expect(defaulted.body.max_tokens).toBeUndefined();
+
+    const capped = await send("/v1/chat/completions", chatBody("drop-bedrock-grok", { max_tokens: 256 }));
+    expect(capped.body.max_completion_tokens).toBe(256);
+    expect(capped.body.max_tokens).toBeUndefined();
   });
 
   test("chat to an OpenAI upstream drops a top-level and a nested field", async (ctx) => {

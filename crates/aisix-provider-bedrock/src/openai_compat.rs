@@ -348,7 +348,16 @@ async fn send(
             if let Some(constraints) = &r.param_constraints {
                 o::apply_param_constraints(&mut body, constraints);
             }
+            // A default `max_tokens` fills a cap the caller did not send, so
+            // it is converted as `shape_body` converted the caller's own.
+            let had_max_tokens = body.get("max_tokens").is_some();
             o::apply_default_body_fields(&mut body, &r.default_body_fields);
+            if !had_max_tokens {
+                aisix_provider_openai::reasoning::apply_default_token_cap(
+                    &mut body,
+                    &r.param_renames,
+                );
+            }
             o::apply_drop_params(&mut body, &r.drop_params);
         }
         let bytes = bytes::Bytes::from(
