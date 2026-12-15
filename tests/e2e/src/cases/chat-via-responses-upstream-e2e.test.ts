@@ -11,11 +11,13 @@ import { startMockSls, waitForSlsLog, type MockSls } from "../harness/sls-mock.j
 // `azure-openai` key with `apis.chat_completions.enabled: false`, on Azure's
 // v1 Responses API.
 //
-// Reasoning continues statelessly: every request sends `store: false` and
-// asks for `reasoning.encrypted_content`; each `reasoning` output item comes
-// back to the caller sealed (Chat: `thinking_blocks`, Messages: the thinking
-// block's `signature`) and returns, verbatim and ahead of its function call,
-// to the key that produced it — and to no other key.
+// Reasoning continues the way the upstream stores it: `store` and `include`
+// go only as the caller set them; each `reasoning` output item comes back to
+// the caller sealed (Chat: `thinking_blocks`, Messages: the thinking block's
+// `signature`) and returns by its id, ahead of its function call, to the key
+// that produced it — and to no other key. An id from a `store: false` turn
+// resolves to nothing upstream, so such a turn hands back only encrypted
+// reasoning it asked for.
 //
 // Responses API reference:
 // https://platform.openai.com/docs/api-reference/responses/create
@@ -56,6 +58,9 @@ interface Received {
 class ResponsesUpstream {
   readonly received: Received[] = [];
   private seq = 0;
+  // Reasoning item ids each resource stored, as the Responses API keeps a
+  // response unless `store` is false.
+  private readonly stored = new Map<string, Set<string>>([["oa", new Set()], ["az", new Set()]]);
   private constructor(private readonly server: Server) {}
 
   static async start(): Promise<ResponsesUpstream> {
@@ -106,7 +111,15 @@ class ResponsesUpstream {
       return { status: 429, body: { error: { message: "Slow down.", type: "rate_limit_error", code: "rate_limit" } } };
     }
     for (const item of body.input ?? []) {
-      if (item?.type === "reasoning" && !String(item.encrypted_content).startsWith(`enc:${resource}:`)) {
+      if (item?.type !== "reasoning") continue;
+      if (item.id !== undefined && !this.stored.get(resource)!.has(item.id)) {
+        return {
+          status: 404,
+          body: { error: { message: `Item with id '${item.id}' not found.`, type: "invalid_request_error",
+            param: "input", code: null } },
+        };
+      }
+      if (item.encrypted_content !== undefined && !String(item.encrypted_content).startsWith(`enc:${resource}:`)) {
         return {
           status: 400,
           body: { error: { message: "The encrypted content could not be verified.", type: "invalid_request_error",
@@ -120,8 +133,9 @@ class ResponsesUpstream {
     const reasoning = {
       type: "reasoning", id: `rs_${n}`,
       summary: [{ type: "summary_text", text: answered ? "Read the listing." : "Need the listing." }],
-      encrypted_content: `enc:${resource}:${n}`,
+      ...((body.include ?? []).includes("reasoning.encrypted_content") ? { encrypted_content: `enc:${resource}:${n}` } : {}),
     };
+    if (body.store !== false) this.stored.get(resource)!.add(reasoning.id);
     const call = {
       type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "list_files", arguments: "{}",
       status: "completed",
@@ -341,8 +355,9 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       max_output_tokens: 64, temperature: 0.2, top_p: 0.9, reasoning: { effort: "low" },
       text: { format: { type: "json_schema", name: "greeting", schema: { type: "object" } } },
       user: "u-1", metadata: { team: "a" }, parallel_tool_calls: false,
-      store: false, include: ["reasoning.encrypted_content"],
     });
+    expect(received.body.store).toBeUndefined();
+    expect(received.body.include).toBeUndefined();
     const body = JSON.parse(text);
     expect(body).toMatchObject({
       object: "chat.completion", model: "oa-responses",
@@ -365,15 +380,36 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
     });
   });
 
-  test("forwards a caller's store setting and extends its include list", async (ctx) => {
+  test("hands back no reasoning id from a store: false turn, only the encrypted reasoning it asked for", async (ctx) => {
     if (!app) return ctx.skip();
-    const { response, sent: [received] } = await sent(() => post("/v1/chat/completions", {
-      model: "oa-responses", messages: [{ role: "user", content: "Say hello." }],
-      store: true, include: ["message.output_text.logprobs"],
+    const ask = { role: "user", content: "What files are there?" };
+    const unstored = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses", messages: [ask], tools: [WEATHER_TOOL], store: false,
     }));
-    expect(response.status).toBe(200);
-    expect(received.body).toMatchObject({
-      store: true, include: ["message.output_text.logprobs", "reasoning.encrypted_content"],
+    expect(unstored.response.status, unstored.text).toBe(200);
+    expect(unstored.sent[0].body).toMatchObject({ store: false });
+    expect(unstored.sent[0].body.include).toBeUndefined();
+    const plain = JSON.parse(unstored.text).choices[0].message;
+    expect(plain.reasoning_content).toBe("Need the listing.");
+    expect(plain.thinking_blocks).toBeUndefined();
+
+    const encrypted = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses", messages: [ask], tools: [WEATHER_TOOL], store: false, include: ["reasoning.encrypted_content"],
+    }));
+    const message = JSON.parse(encrypted.text).choices[0].message;
+    expect(message.thinking_blocks).toHaveLength(1);
+    const second = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses", tools: [WEATHER_TOOL], store: false, include: ["reasoning.encrypted_content"],
+      messages: [
+        ask,
+        { role: "assistant", content: null, tool_calls: message.tool_calls, thinking_blocks: message.thinking_blocks },
+        { role: "tool", tool_call_id: message.tool_calls[0].id, content: "a.txt" },
+      ],
+    }));
+    expect(second.response.status, second.text).toBe(200);
+    expect(second.sent[0].body.input[1]).toEqual({
+      type: "reasoning", summary: [{ type: "summary_text", text: "Need the listing." }],
+      encrypted_content: expect.stringMatching(/^enc:oa:/),
     });
   });
 
@@ -385,7 +421,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       }));
       expect(response.status, text).toBe(200);
       expect(received.body).toMatchObject({
-        top_logprobs: 2, include: ["message.output_text.logprobs", "reasoning.encrypted_content"],
+        top_logprobs: 2, include: ["message.output_text.logprobs"],
       });
       expect(received.body.logprobs).toBeUndefined();
       const logprobs = stream
@@ -408,7 +444,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(first.sent).toHaveLength(1);
         expectAuth(model, first.sent[0]);
         expect(first.sent[0].body).toMatchObject({
-          model: UPSTREAM_MODEL, store: false, include: ["reasoning.encrypted_content"],
+          model: UPSTREAM_MODEL,
           tools: [{ type: "function", name: "list_files", description: "Lists files.", parameters: { type: "object", properties: {} },
             strict: false }],
           ...(stream ? { stream: true } : {}),
@@ -432,7 +468,6 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(turn.usage).toMatchObject({ prompt_tokens: 20, completion_tokens: 7,
           completion_tokens_details: { reasoning_tokens: 3 } });
         const { index: _index, ...thinkingBlock } = turn.thinking[0];
-        const firstReasoning = first.sent[0].resource;
 
         const second = await sent(() => post("/v1/chat/completions", {
           model, stream, tools: [WEATHER_TOOL],
@@ -446,12 +481,11 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         const input = second.sent[0].body.input;
         expect(input).toEqual([
           { type: "message", role: "user", content: "What files are there?" },
-          { type: "reasoning", id: expect.any(String), encrypted_content: expect.stringMatching(new RegExp(`^enc:${firstReasoning}:`)),
-            summary: [] },
+          { type: "reasoning", id: expect.stringMatching(/^rs_\d+$/), summary: [{ type: "summary_text", text: "Need the listing." }] },
           { type: "function_call", call_id: turn.calls[0].id, name: "list_files", arguments: "{}" },
           { type: "function_call_output", call_id: turn.calls[0].id, output: "a.txt b.txt" },
         ]);
-        expect(second.sent[0].body.store).toBe(false);
+        expect(second.sent[0].body.store).toBeUndefined();
         const answer = stream ? foldChat(sseData(second.text)).content : JSON.parse(second.text).choices[0].message.content;
         expect(answer).toBe("Two files.");
       });
@@ -466,7 +500,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(first.response.status, first.text).toBe(200);
         expectAuth(model, first.sent[0]);
         const body = first.sent[0].body;
-        expect(body).toMatchObject({ max_output_tokens: 256, user: "u-2", store: false });
+        expect(body).toMatchObject({ max_output_tokens: 256, user: "u-2" });
+        expect(body.store).toBeUndefined();
         expect(body.stop).toBeUndefined();
         expect(body.top_k).toBeUndefined();
         const turn = stream ? foldMessages(first.text) : (() => {
@@ -491,7 +526,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(second.response.status, second.text).toBe(200);
         const input = second.sent[0].body.input;
         expect(input.map((item: any) => item.type)).toEqual(["message", "reasoning", "function_call", "function_call_output"]);
-        expect(input[1].encrypted_content).toMatch(new RegExp(`^enc:${first.sent[0].resource}:`));
+        expect(input[1]).toEqual({ type: "reasoning", id: expect.stringMatching(/^rs_/),
+          summary: [{ type: "summary_text", text: "Need the listing." }] });
         expect(input[2]).toMatchObject({ call_id: callId, name: "list_files" });
         const answer = stream
           ? foldMessages(second.text).content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("")
