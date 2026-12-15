@@ -92,6 +92,7 @@ mod rerank;
 mod responses;
 mod responses_affinity;
 mod responses_bridge;
+mod responses_upstream;
 mod rewrite;
 mod routing;
 mod semantic;

@@ -120,9 +120,17 @@ async fn check_direct_model(
     let pk_entry = dispatch::resolve_provider_key(snapshot, model)
         .map_err(|e| BridgeError::Config(e.to_string()))?;
     // A Chat probe cannot determine the health of a key serving only other APIs.
-    if dispatch::chat_upstream(&pk_entry.value) == dispatch::ChatUpstream::Unavailable {
+    let upstream = dispatch::chat_upstream(&pk_entry.value);
+    if upstream == dispatch::ChatUpstream::Unavailable {
         return Ok(());
     }
+    // The Responses API refuses a `max_output_tokens` below 16, which would
+    // fail every probe on the default cap.
+    let max_tokens = if upstream == dispatch::ChatUpstream::Responses {
+        cfg.max_tokens.max(16)
+    } else {
+        cfg.max_tokens
+    };
     let bridge = dispatch::resolve_chat_bridge(hub, &pk_entry.value).ok_or_else(|| {
         BridgeError::Config(format!(
             "no bridge registered for provider_key provider={:?} adapter={:?}",
@@ -133,7 +141,7 @@ async fn check_direct_model(
     let req = ChatFormat {
         model: model.display_name.clone(),
         messages: vec![ChatMessage::user(cfg.prompt.clone())],
-        max_tokens: Some(cfg.max_tokens),
+        max_tokens: Some(max_tokens),
         ..ChatFormat::new(model.display_name.clone(), vec![])
     };
     let ctx = dispatch::bridge_ctx(
@@ -317,6 +325,47 @@ mod tests {
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Healthy);
         assert_eq!(status.last_check_status, Some(503));
+    }
+
+    #[tokio::test]
+    async fn a_responses_key_is_probed_at_the_responses_minimum_cap() {
+        let upstream = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"max_output_tokens": 16}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "resp_1", "object": "response", "status": "completed",
+                "model": "gpt-4o-mini",
+                "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK", "annotations": []}]}],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            })))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let hub = Arc::new(Hub::new());
+        let snapshot = Arc::new(AisixSnapshot::new());
+        let mut key = provider_key_entry("pk-1", &upstream.uri());
+        key.value.apis = Some(
+            serde_json::from_value(serde_json::json!({
+                "chat_completions": {"enabled": false},
+                "responses": {},
+            }))
+            .unwrap(),
+        );
+        snapshot.provider_keys.insert(key);
+        snapshot
+            .models
+            .insert(direct_model_entry("m-1", "bg-model", "pk-1", true, &[]));
+        let tracker = Arc::new(ModelRuntimeStatusTracker::new());
+
+        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-1").await;
+
+        let status = tracker.status("m-1");
+        assert_eq!(status.status, crate::RuntimeStatus::Healthy, "{status:?}");
     }
 
     #[tokio::test]

@@ -555,6 +555,15 @@ pub struct ChatFormat {
     /// The gateway decoded this request from another API protocol.
     #[serde(skip)]
     pub translated_from_other_api: bool,
+    /// The `store` a `/v1/responses` caller set, kept off the chat wire.
+    /// Only a Responses-API chat upstream sends it; Chat has no `store`
+    /// with that meaning, so every other bridge ignores it.
+    #[serde(skip)]
+    pub responses_store: Option<bool>,
+    /// The `reasoning.summary` a `/v1/responses` caller set, kept off the
+    /// chat wire the same way; only a Responses-API chat upstream sends it.
+    #[serde(skip)]
+    pub responses_reasoning_summary: Option<serde_json::Value>,
 }
 
 /// Whether a `reasoning_effort` or `reasoning.effort` value, as the caller
@@ -580,6 +589,8 @@ impl ChatFormat {
             thinking_budget_tokens: None,
             thoughts_requested: false,
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
         }
     }
 
@@ -2126,6 +2137,8 @@ mod tests {
     fn chat_format_round_trips_through_json() {
         let f = ChatFormat {
             translated_from_other_api: true,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,

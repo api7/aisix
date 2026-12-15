@@ -2355,6 +2355,8 @@ mod tests {
     fn build_request_sets_stream_flag_and_propagates_params() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2389,6 +2391,8 @@ mod tests {
     fn build_request_injects_include_usage_on_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2433,6 +2437,8 @@ mod tests {
             extra.insert("stream_options".into(), client.clone());
             let req = ChatFormat {
                 translated_from_other_api: false,
+                responses_store: None,
+                responses_reasoning_summary: None,
                 gateway_strict_schema: false,
                 top_k: None,
                 thinking_budget_tokens: None,
@@ -2459,6 +2465,8 @@ mod tests {
     fn build_request_omits_stream_options_when_not_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2483,6 +2491,8 @@ mod tests {
         extra.insert("presence_penalty".into(), serde_json::json!(0.1));
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2533,6 +2543,8 @@ mod tests {
         let messages: Vec<ChatMessage> = serde_json::from_str(history_json).unwrap();
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,

@@ -229,6 +229,8 @@ pub enum ApiSurface {
 ///
 /// - `chat_completions` can override the OpenAI Chat Completions base URL
 ///   or disable that surface for a key using the OpenAI protocol family.
+///   Disabled, chat requests go to `gemini` when declared, else to
+///   `responses` when declared.
 /// - `gemini` enables native Google Gemini generation for Gemini requests.
 ///   Without this entry, the gateway translates those requests to chat.
 ///
@@ -290,9 +292,13 @@ pub struct ApiEndpoint {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ChatCompletionsEndpoint {
     /// Whether the gateway can send OpenAI Chat Completions requests to
-    /// this key. Set to `false` to translate them to Gemini when `gemini`
-    /// is declared. Without a Gemini entry, this key cannot serve requests
-    /// that require the Chat Completions surface.
+    /// this key. Set to `false` to translate them to another API the key
+    /// declares: Gemini when `gemini` is declared, otherwise the Responses
+    /// API when `responses` is declared. Without either entry, this key
+    /// cannot serve requests that require the Chat Completions surface. On
+    /// an `azure-openai` key, `false` translates them to the Azure OpenAI
+    /// v1 Responses API, and this is the only setting the key reads from
+    /// `apis`.
     #[serde(default = "default_chat_completions_enabled")]
     pub enabled: bool,
 

@@ -616,13 +616,14 @@ fn sample_salt() -> u64 {
 /// Per-request sampling decision for an `otlp_http` exporter. `rate` is the
 /// exporter's `sample_rate` (`None` = 1.0, the pre-knob default).
 ///
-/// No clock: the request's `request_id` is hashed (FNV-1a 64) together with a
-/// per-process salt into a bucket in `0..SAMPLE_PRECISION`, and the request is
-/// sampled when the bucket falls below `rate × SAMPLE_PRECISION`. Within a
-/// process the same id always gets the same decision, so the per-attempt
-/// events of one request (#655, which share `request_id`) are exported
-/// all-or-nothing — they are emitted by the process that served the request,
-/// which is the only place that guarantee is needed.
+/// No clock: the request's `request_id` is hashed (FNV-1a 64, then a
+/// splitmix64 finalizer) together with a per-process salt into a bucket in
+/// `0..SAMPLE_PRECISION`, and the request is sampled when the bucket falls
+/// below `rate × SAMPLE_PRECISION`. Within a process the same id always gets
+/// the same decision, so the per-attempt events of one request (#655, which
+/// share `request_id`) are exported all-or-nothing — they are emitted by the
+/// process that served the request, which is the only place that guarantee
+/// is needed.
 ///
 /// Replicas therefore sample different subsets, and a restart reshuffles.
 /// That is the deliberate cost of the salt (see [`SAMPLE_SALT`]); the property
@@ -655,7 +656,13 @@ fn salted_request_hash(request_id: &str) -> u64 {
     let mut salted = [0u8; 8].to_vec();
     salted.copy_from_slice(&sample_salt().to_le_bytes());
     salted.extend_from_slice(request_id.as_bytes());
-    fnv1a_64(&salted)
+    // FNV-1a leaves a prefixed salt weakly mixed into the bucket: for some
+    // salts most ids still land where the unsalted hash puts them. The
+    // splitmix64 finalizer spreads every bit of the state over the result.
+    let mut z = fnv1a_64(&salted);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// FNV-1a 64-bit — implemented inline (a fold over two constants) so the

@@ -1,0 +1,1704 @@
+//! A chat upstream on the OpenAI Responses API, for a provider key that
+//! serves `/responses` and not Chat Completions
+//! ([`crate::dispatch::ChatUpstream::Responses`]). Every path that resolves
+//! a chat upstream reaches it: `/v1/chat/completions`, `/v1/messages`
+//! through its chat translation, the Gemini ingress, and the gateway's own
+//! chat calls.
+//!
+//! The request is translated field by field into the Responses wire
+//! (<https://platform.openai.com/docs/api-reference/responses/create>), the
+//! answer and its event stream
+//! (<https://platform.openai.com/docs/api-reference/responses-streaming>)
+//! back into the chat form. A field the Responses API has no place for is
+//! dropped.
+//!
+//! Reasoning continues across turns the way the upstream stores it: each
+//! `reasoning` output item is kept as the turn's reasoning state
+//! ([`RawWire::Responses`], see [`replayable`]) and goes back by its id,
+//! ahead of the turn's function calls, only to the provider key that
+//! returned it. `store` and `include` are sent only as the caller set them. On `/v1/chat/completions` the state travels sealed in
+//! `thinking_blocks` ([`seal_message`], [`open_replayed`]).
+
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use aisix_core::ApiSurface;
+use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
+use aisix_gateway::reasoning_state::{
+    Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
+};
+use aisix_gateway::tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling};
+use aisix_gateway::{
+    Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, FinishReason, Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
+    UsageStats,
+};
+use async_trait::async_trait;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use futures::StreamExt;
+use serde_json::{json, Map, Value};
+
+pub(crate) fn bridge(azure: bool) -> Arc<dyn Bridge> {
+    static OPENAI: LazyLock<Arc<dyn Bridge>> =
+        LazyLock::new(|| Arc::new(ResponsesChatBridge { azure: false }));
+    static AZURE: LazyLock<Arc<dyn Bridge>> =
+        LazyLock::new(|| Arc::new(ResponsesChatBridge { azure: true }));
+    Arc::clone(if azure { &AZURE } else { &OPENAI })
+}
+
+struct ResponsesChatBridge {
+    azure: bool,
+}
+
+impl ResponsesChatBridge {
+    fn wire(&self) -> UpstreamWire {
+        if self.azure {
+            UpstreamWire::AzureOpenAI
+        } else {
+            UpstreamWire::OpenAI
+        }
+    }
+}
+
+#[async_trait]
+impl Bridge for ResponsesChatBridge {
+    fn name(&self) -> &'static str {
+        self.wire_protocol()
+    }
+
+    /// The key's adapter, as the native `/v1/responses` passthrough labels
+    /// the same upstream.
+    fn wire_protocol(&self) -> &'static str {
+        if self.azure {
+            aisix_core::Adapter::AzureOpenai.wire_protocol()
+        } else {
+            aisix_core::Adapter::Openai.wire_protocol()
+        }
+    }
+
+    async fn chat(
+        &self,
+        req: &ChatFormat,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError> {
+        self.chat_cow(Cow::Borrowed(req), ctx).await
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatFormat,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError> {
+        self.chat_stream_cow(Cow::Borrowed(req), ctx).await
+    }
+
+    async fn chat_cow(
+        &self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError> {
+        let (resp, legacy) = self.send(req, ctx, false).await?;
+        let resp = aisix_gateway::tap_upstream_response(resp);
+        let body: Value = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
+        Ok(legacy.reply(response))
+    }
+
+    async fn chat_stream_cow(
+        &self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError> {
+        let (resp, legacy) = self.send(req, ctx, true).await?;
+        let resp = aisix_gateway::tap_upstream_response(resp);
+        let stream = event_stream(
+            aisix_gateway::upstream_sse_stream(resp),
+            ctx.provider_key_id.clone(),
+            self.wire(),
+        );
+        Ok(legacy.reply_stream(Box::pin(stream)))
+    }
+}
+
+impl ResponsesChatBridge {
+    async fn send(
+        &self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+        streaming: bool,
+    ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
+        let pk = &ctx.provider_key;
+        let model = ctx
+            .model
+            .upstream_model()
+            .ok_or_else(|| BridgeError::InvalidUpstreamConfig("model.model_name missing".into()))?;
+        let (req, legacy) = legacy_functions_as_tools(req)?;
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
+        drop(req);
+        if let Some(r) = pk.request.as_ref() {
+            use aisix_provider_openai::overrides as o;
+            o::apply_param_renames(&mut body, &r.param_renames);
+            if let Some(constraints) = &r.param_constraints {
+                o::apply_param_constraints(&mut body, constraints);
+            }
+            o::apply_default_body_fields(&mut body, &r.default_body_fields);
+        }
+        let bytes =
+            aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
+        drop(body);
+
+        let (url, (auth_name, auth_value)) = if self.azure {
+            let url = aisix_provider_azure_openai::endpoint_url(
+                &ctx.provider_key_id,
+                pk,
+                model,
+                aisix_provider_azure_openai::AzureOperation::Responses,
+            )?;
+            let credential = aisix_provider_azure_openai::resolve_credential(&pk.api_key).await?;
+            (url, aisix_provider_azure_openai::auth_header(&credential)?)
+        } else {
+            let url = aisix_gateway::url_cache::cached_endpoint_url(
+                &ctx.provider_key_id,
+                "proxy/responses",
+                &crate::dispatch::pk_surface_url_fingerprint(pk, ApiSurface::Responses),
+                || {
+                    let base = crate::dispatch::resolve_base_url_for(pk, ApiSurface::Responses)
+                        .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
+                    Ok::<_, BridgeError>(crate::dispatch::build_openai_url(&base, "/responses"))
+                },
+            )?;
+            let key = crate::dispatch::require_api_key(pk, &ctx.model)
+                .map_err(|e| BridgeError::InvalidUpstreamCredentials(e.to_string()))?;
+            let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+                BridgeError::InvalidUpstreamCredentials(
+                    "provider_key.api_key contains invalid header characters".into(),
+                )
+            })?;
+            auth.set_sensitive(true);
+            (url, (header::AUTHORIZATION, auth))
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(auth_name.clone(), auth_value);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-aisix-request-id"),
+            HeaderValue::from_str(&ctx.request_id)
+                .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
+        );
+        if streaming {
+            headers.insert(
+                header::ACCEPT,
+                HeaderValue::from_static("text/event-stream"),
+            );
+        }
+        aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
+            .note_auth_source(auth_name.as_str());
+
+        let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
+        let mut request = url.post_on(&client).headers(headers).body(bytes);
+        if !streaming {
+            if let Some(deadline) = ctx.deadline {
+                request = request.timeout(deadline);
+            }
+        }
+        let prepared = aisix_gateway::headroom::prepare(
+            request,
+            aisix_gateway::headroom::Wire::Responses,
+            model,
+        )
+        .await?;
+        let connect = if streaming { ctx.deadline } else { None };
+        let resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
+        if resp.status().is_success() {
+            return Ok((resp, legacy));
+        }
+        let azure = self.azure;
+        Err(aisix_gateway::upstream_error_within(connect, resp, |resp| {
+            crate::dispatch::held_route_http_error(azure, resp)
+        })
+        .await)
+    }
+}
+
+// ─── Request ────────────────────────────────────────────────────────────────
+
+/// Chat request fields the Responses API has no place for.
+const DROPPED_FIELDS: &[&str] = &[
+    "n",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "logit_bias",
+    "modalities",
+    "audio",
+    "prediction",
+    "stream_options",
+    "functions",
+    "function_call",
+];
+
+/// Chat request fields written into a Responses field of another name or
+/// shape by [`build_request`].
+const MAPPED_FIELDS: &[&str] = &[
+    "max_completion_tokens",
+    "reasoning_effort",
+    "response_format",
+    "verbosity",
+    "tools",
+    "tool_choice",
+    "web_search_options",
+    "logprobs",
+    "top_logprobs",
+    "include",
+    "reasoning",
+    "text",
+];
+
+/// The Responses request body for `req`, sent to `model` through the key
+/// `provider_key`.
+fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: bool) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), model.into());
+    body.insert(
+        "input".into(),
+        input_items(&req.messages, provider_key).into(),
+    );
+    if streaming {
+        body.insert("stream".into(), true.into());
+    }
+    let extra = &req.extra;
+    // A cap set to `null` is no cap.
+    let cap = extra
+        .get("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| req.max_tokens.map(Value::from));
+    if let Some(cap) = cap {
+        body.insert("max_output_tokens".into(), cap);
+    }
+    if let Some(t) = req.temperature {
+        body.insert("temperature".into(), t.into());
+    }
+    if let Some(p) = req.top_p {
+        body.insert("top_p".into(), p.into());
+    }
+
+    let mut tools: Vec<Value> = extra
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| tools.iter().map(tool).collect())
+        .unwrap_or_default();
+    if let Some(options) = extra.get("web_search_options").filter(|v| !v.is_null()) {
+        let mut web_search = json!({"type": "web_search"});
+        if let (Some(target), Some(options)) = (web_search.as_object_mut(), options.as_object()) {
+            target.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // Chat nests an approximate location one level deeper.
+            if let Some(location) = target
+                .get_mut("user_location")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(Value::Object(approximate)) = location.remove("approximate") {
+                    location.extend(approximate);
+                }
+            }
+        }
+        tools.push(web_search);
+    }
+    if !tools.is_empty() {
+        body.insert("tools".into(), tools.into());
+    }
+    if let Some(choice) = extra.get("tool_choice").filter(|v| !v.is_null()) {
+        body.insert("tool_choice".into(), tool_choice(choice));
+    }
+
+    let mut reasoning = extra
+        .get("reasoning")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(effort) = extra.get("reasoning_effort").filter(|v| !v.is_null()) {
+        reasoning.insert("effort".into(), effort.clone());
+    }
+    if let Some(summary) = &req.responses_reasoning_summary {
+        reasoning
+            .entry("summary")
+            .or_insert_with(|| summary.clone());
+    }
+    // The Responses API returns reasoning text only when a summary is asked
+    // for, so a caller that asked to see its reasoning gets one.
+    let asked = req.thoughts_requested
+        || aisix_gateway::chat::effort_asks_for_thoughts(
+            extra.get("reasoning").and_then(|r| r.get("effort")),
+        );
+    if asked
+        && !reasoning.contains_key("summary")
+        && reasoning.get("effort").and_then(Value::as_str) != Some("none")
+    {
+        reasoning.insert("summary".into(), "auto".into());
+    }
+    if !reasoning.is_empty() {
+        body.insert("reasoning".into(), reasoning.into());
+    }
+
+    let mut text = extra
+        .get("text")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(format) = extra
+        .get("response_format")
+        .and_then(|f| text_format(f, req.gateway_strict_schema))
+    {
+        text.insert("format".into(), format);
+    }
+    if let Some(verbosity) = extra.get("verbosity").filter(|v| !v.is_null()) {
+        text.insert("verbosity".into(), verbosity.clone());
+    }
+    if !text.is_empty() {
+        body.insert("text".into(), text.into());
+    }
+
+    let mut include: Vec<Value> = extra
+        .get("include")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if extra.get("logprobs") == Some(&Value::Bool(true)) {
+        include.push("message.output_text.logprobs".into());
+    }
+    if let Some(top) = extra.get("top_logprobs").filter(|v| !v.is_null()) {
+        body.insert("top_logprobs".into(), top.clone());
+    }
+    let mut seen = Vec::with_capacity(include.len());
+    include.retain(|v| {
+        let new = !seen.contains(v);
+        seen.push(v.clone());
+        new
+    });
+    if !include.is_empty() {
+        body.insert("include".into(), include.into());
+    }
+
+    for (key, value) in extra {
+        if !DROPPED_FIELDS.contains(&key.as_str())
+            && !MAPPED_FIELDS.contains(&key.as_str())
+            && !body.contains_key(key)
+        {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(store) = req.responses_store {
+        body.entry("store").or_insert(store.into());
+    }
+    Value::Object(body)
+}
+
+/// The conversation as Responses input items. An assistant turn becomes
+/// the reasoning items it carries from `provider_key`'s upstream, its text
+/// as an assistant message, then its tool calls.
+fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
+    let custom_calls: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .filter_map(|m| m.extra.get("tool_calls").and_then(Value::as_array))
+        .flatten()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("custom"))
+        .filter_map(|c| c.get("id").and_then(Value::as_str))
+        .collect();
+    let mut items = Vec::new();
+    for m in messages {
+        match m.role {
+            Role::Assistant => {
+                items.extend(restored_reasoning(m, provider_key));
+                if let Some(text) = m.text().filter(|t| !t.is_empty()) {
+                    items.push(json!({"type": "message", "role": "assistant", "content": text}));
+                }
+                for call in m
+                    .extra
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    items.push(function_call_item(call));
+                }
+            }
+            Role::Tool | Role::Function => {
+                let call_id = m.tool_call_id.clone().unwrap_or_default();
+                let output = match &m.content_blocks {
+                    Some(parts) if m.content.is_none() => Value::Array(
+                        parts
+                            .iter()
+                            .filter_map(|p| content_part(p, Role::User))
+                            .collect(),
+                    ),
+                    _ => m.content_str().into_owned().into(),
+                };
+                let kind = if custom_calls.contains(&call_id.as_str()) {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                };
+                items.push(json!({"type": kind, "call_id": call_id, "output": output}));
+            }
+            role => {
+                let role = match role {
+                    Role::System => "system",
+                    Role::Developer => "developer",
+                    _ => "user",
+                };
+                let content = match &m.content_blocks {
+                    Some(parts) if m.content.is_none() => Value::Array(
+                        parts
+                            .iter()
+                            .filter_map(|p| content_part(p, m.role))
+                            .collect(),
+                    ),
+                    _ => m.content_str().into_owned().into(),
+                };
+                items.push(json!({"type": "message", "role": role, "content": content}));
+            }
+        }
+    }
+    items
+}
+
+/// The `reasoning` items `provider_key`'s upstream returned on this turn.
+fn restored_reasoning<'a>(
+    m: &'a ChatMessage,
+    provider_key: &'a str,
+) -> impl Iterator<Item = Value> + 'a {
+    m.reasoning_blocks
+        .iter()
+        .filter_map(move |item| match &item.block {
+            ReasoningBlock::Raw {
+                wire: RawWire::Responses,
+                block,
+            } if !provider_key.is_empty()
+                && item.origin.provider_key.as_deref() == Some(provider_key) =>
+            {
+                Some(block.clone())
+            }
+            _ => None,
+        })
+}
+
+fn function_call_item(call: &Value) -> Value {
+    let id = call.get("id").cloned().unwrap_or_default();
+    if call.get("type").and_then(Value::as_str) == Some("custom") {
+        let custom = call.get("custom");
+        return json!({
+            "type": "custom_tool_call",
+            "call_id": id,
+            "name": custom.and_then(|c| c.get("name")).cloned().unwrap_or_default(),
+            "input": custom.and_then(|c| c.get("input")).cloned().unwrap_or_default(),
+        });
+    }
+    let function = call.get("function");
+    json!({
+        "type": "function_call",
+        "call_id": id,
+        "name": function.and_then(|f| f.get("name")).cloned().unwrap_or_default(),
+        "arguments": function.and_then(|f| f.get("arguments")).cloned().unwrap_or_default(),
+    })
+}
+
+/// One chat content part as a Responses input content part. A reasoning
+/// part has no input slot (the turn's reasoning state travels as reasoning
+/// items); a part this translation does not know is sent as it is.
+fn content_part(part: &Value, role: Role) -> Option<Value> {
+    match part.get("type").and_then(Value::as_str).unwrap_or_default() {
+        "text" => Some(json!({
+            "type": "input_text",
+            "text": part.get("text").cloned().unwrap_or_default(),
+        })),
+        "image_url" => {
+            let (url, detail) = match part.get("image_url") {
+                Some(Value::String(url)) => (Some(Value::from(url.as_str())), None),
+                Some(obj) => (obj.get("url").cloned(), obj.get("detail").cloned()),
+                None => (None, None),
+            };
+            let mut image = json!({"type": "input_image", "image_url": url.unwrap_or_default()});
+            if let Some(detail) = detail.filter(|d| !d.is_null()) {
+                image["detail"] = detail;
+            }
+            Some(image)
+        }
+        // Responses reads inline audio as a `data:` URL.
+        "input_audio" => {
+            let audio = part.get("input_audio");
+            let field = |key| audio.and_then(|a| a.get(key)).and_then(Value::as_str);
+            let media = match field("format").unwrap_or("wav") {
+                "mp3" => "mpeg",
+                format => format,
+            };
+            Some(json!({
+                "type": "input_audio",
+                "audio_url": format!("data:audio/{media};base64,{}", field("data").unwrap_or_default()),
+            }))
+        }
+        "file" => {
+            let mut file = json!({"type": "input_file"});
+            let source = part.get("file").and_then(Value::as_object);
+            for (key, value) in source.into_iter().flatten() {
+                match key.as_str() {
+                    // A translated document names its URL here.
+                    "file_id" if value.as_str().is_some_and(|id| id.contains("://")) => {
+                        file["file_url"] = value.clone();
+                    }
+                    "file_id" | "file_data" | "filename" => file[key] = value.clone(),
+                    _ => {}
+                }
+            }
+            Some(file)
+        }
+        _ if aisix_gateway::chat::is_reasoning_part(part) => None,
+        _ if role == Role::Assistant => None,
+        _ => Some(part.clone()),
+    }
+}
+
+fn tool(t: &Value) -> Value {
+    match t.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            let Some(function) = t.get("function").and_then(Value::as_object) else {
+                return t.clone();
+            };
+            let mut out = Map::from_iter([("type".into(), "function".into())]);
+            for key in ["name", "description", "parameters"] {
+                if let Some(v) = function.get(key) {
+                    out.insert(key.into(), v.clone());
+                }
+            }
+            // Responses treats a function without `strict` as strict and
+            // rewrites its schema; Chat Completions does not.
+            let strict = function.get("strict").filter(|v| !v.is_null());
+            out.insert("strict".into(), strict.cloned().unwrap_or(false.into()));
+            Value::Object(out)
+        }
+        Some("custom") => {
+            let Some(custom) = t.get("custom").and_then(Value::as_object) else {
+                return t.clone();
+            };
+            let mut out = Map::from_iter([("type".into(), "custom".into())]);
+            for key in ["name", "description"] {
+                if let Some(v) = custom.get(key) {
+                    out.insert(key.into(), v.clone());
+                }
+            }
+            if let Some(format) = custom.get("format") {
+                // Chat nests a grammar's definition one level deeper.
+                let flat = match format.get("grammar").and_then(Value::as_object) {
+                    Some(grammar)
+                        if format.get("type").and_then(Value::as_str) == Some("grammar") =>
+                    {
+                        let mut flat = grammar.clone();
+                        flat.insert("type".into(), "grammar".into());
+                        Value::Object(flat)
+                    }
+                    _ => format.clone(),
+                };
+                out.insert("format".into(), flat);
+            }
+            Value::Object(out)
+        }
+        _ => t.clone(),
+    }
+}
+
+/// Chat names the chosen tool under `function` / `custom`; Responses names
+/// it at the top level.
+fn tool_choice(choice: &Value) -> Value {
+    let named = |kind: &str, entry: &Value| {
+        entry
+            .get(kind)
+            .and_then(|e| e.get("name"))
+            .cloned()
+            .map(|name| json!({"type": kind, "name": name}))
+    };
+    match choice.get("type").and_then(Value::as_str) {
+        Some(kind @ ("function" | "custom")) => {
+            named(kind, choice).unwrap_or_else(|| choice.clone())
+        }
+        Some("allowed_tools") => {
+            let Some(allowed) = choice.get("allowed_tools") else {
+                return choice.clone();
+            };
+            let tools: Vec<Value> = allowed
+                .get("tools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|t| match t.get("type").and_then(Value::as_str) {
+                    Some(kind @ ("function" | "custom")) => {
+                        named(kind, t).unwrap_or_else(|| t.clone())
+                    }
+                    _ => t.clone(),
+                })
+                .collect();
+            json!({
+                "type": "allowed_tools",
+                "mode": allowed.get("mode").cloned().unwrap_or("auto".into()),
+                "tools": tools,
+            })
+        }
+        _ => choice.clone(),
+    }
+}
+
+/// `response_format` as `text.format`: a JSON schema's members move up one
+/// level. `None` for a value that is not an object.
+fn text_format(format: &Value, gateway_strict_schema: bool) -> Option<Value> {
+    let format = format.as_object()?;
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return Some(Value::Object(format.clone()));
+    }
+    let mut out = format
+        .get("json_schema")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    out.insert("type".into(), "json_schema".into());
+    if gateway_strict_schema && out.get("strict").and_then(Value::as_bool) == Some(true) {
+        if let Some(schema) = out.get_mut("schema") {
+            aisix_gateway::structured_output::close_object_schemas(schema);
+        }
+    }
+    Some(Value::Object(out))
+}
+
+// ─── Response ───────────────────────────────────────────────────────────────
+
+/// The input item a returned `reasoning` item goes back as on a later turn:
+/// its id, which the upstream resolves, its summary, and its
+/// `encrypted_content` when the upstream returned one. An item with
+/// neither an id nor encrypted content is not replayed.
+fn replayable(item: &Value) -> Option<Value> {
+    let encrypted = item
+        .get("encrypted_content")
+        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    let id = item.get("id");
+    if id.is_none() && encrypted.is_none() {
+        return None;
+    }
+    let mut out = Map::from_iter([("type".into(), "reasoning".into())]);
+    if let Some(id) = id {
+        out.insert("id".into(), id.clone());
+    }
+    out.insert(
+        "summary".into(),
+        item.get("summary").cloned().unwrap_or_else(|| json!([])),
+    );
+    if let Some(encrypted) = encrypted {
+        out.insert("encrypted_content".into(), encrypted.clone());
+    }
+    Some(Value::Object(out))
+}
+
+fn origin(provider_key: &str) -> ReasoningOrigin {
+    ReasoningOrigin::new(Publisher::Other, provider_key)
+}
+
+/// The readable text of a `reasoning` item: its summary, else its raw
+/// reasoning text.
+fn reasoning_item_text(item: &Value) -> String {
+    let texts = |key: &str| -> Vec<&str> {
+        item.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    let summary = texts("summary");
+    if summary.is_empty() {
+        texts("content").join(REASONING_SEPARATOR)
+    } else {
+        summary.join(REASONING_SEPARATOR)
+    }
+}
+
+const REASONING_SEPARATOR: &str = "\n\n";
+
+/// The token log probabilities on an `output_text` part or delta event,
+/// which share the Chat Completions entry shape (`token`, `logprob`,
+/// `bytes`, `top_logprobs`).
+fn token_logprobs(value: &Value) -> impl Iterator<Item = Value> + '_ {
+    value
+        .get("logprobs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .cloned()
+}
+
+/// A choice's `logprobs` in the Chat Completions shape; `None` when the
+/// upstream returned none.
+fn chat_logprobs(content: Vec<Value>) -> Option<Value> {
+    (!content.is_empty()).then(|| json!({"content": content, "refusal": null}))
+}
+
+/// A Responses `url_citation` annotation in the Chat Completions shape.
+fn chat_annotation(annotation: &Value) -> Option<Value> {
+    if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return None;
+    }
+    let mut citation = annotation.as_object()?.clone();
+    citation.remove("type");
+    Some(json!({"type": "url_citation", "url_citation": citation}))
+}
+
+fn chat_tool_call(item: &Value) -> Option<Value> {
+    match item.get("type").and_then(Value::as_str)? {
+        "function_call" => Some(json!({
+            "id": item.get("call_id").cloned().unwrap_or_default(),
+            "type": "function",
+            "function": {
+                "name": item.get("name").cloned().unwrap_or_default(),
+                "arguments": item.get("arguments").cloned().unwrap_or("".into()),
+            },
+        })),
+        "custom_tool_call" => Some(json!({
+            "id": item.get("call_id").cloned().unwrap_or_default(),
+            "type": "custom",
+            "custom": {
+                "name": item.get("name").cloned().unwrap_or_default(),
+                "input": item.get("input").cloned().unwrap_or("".into()),
+            },
+        })),
+        _ => None,
+    }
+}
+
+/// `status` + `incomplete_details.reason` as a chat finish reason.
+fn finish_reason(response: &Value, called_tools: bool) -> FinishReason {
+    match response.get("status").and_then(Value::as_str) {
+        Some("incomplete") => match response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+        {
+            Some("content_filter") => FinishReason::ContentFilter,
+            _ => FinishReason::Length,
+        },
+        _ if called_tools => FinishReason::ToolCalls,
+        _ => FinishReason::Stop,
+    }
+}
+
+/// The Responses usage object in the gateway's accounting: input and
+/// output map to prompt and completion, their details to the same
+/// OpenAI-shape subsets.
+fn usage(raw: &Value) -> Result<Option<UsageStats>, BridgeError> {
+    let Some(u) = raw.get("usage").filter(|u| u.is_object()) else {
+        return Ok(None);
+    };
+    let field = |key: &str| u.get(key).cloned().unwrap_or(Value::Null);
+    let chat_shape = json!({
+        "prompt_tokens": field("input_tokens"),
+        "completion_tokens": field("output_tokens"),
+        "total_tokens": u.get("total_tokens").filter(|v| v.is_u64()).cloned().unwrap_or(0.into()),
+        "prompt_tokens_details": field("input_tokens_details"),
+        "completion_tokens_details": field("output_tokens_details"),
+    });
+    let usage: aisix_provider_openai::wire::OpenAiUsage = serde_json::from_value(chat_shape)
+        .map_err(|e| BridgeError::upstream_json_decode("Responses usage", &e))?;
+    Ok(Some(aisix_provider_openai::wire::into_usage(usage)))
+}
+
+fn service_tier(response: &Value) -> Option<ServiceTier> {
+    ServiceTier::openai(
+        response
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    )
+}
+
+/// The error a `failed` response, or an `error` stream event, reports.
+fn reported_error(error: Option<&Value>, wire: UpstreamWire) -> BridgeError {
+    let error = error
+        .cloned()
+        .unwrap_or_else(|| json!({"message": "response failed"}));
+    aisix_gateway::capture_in_band_error_value(&json!({"error": error}), wire).unwrap_or_else(
+        || BridgeError::UpstreamInBand {
+            status: None,
+            message: "the upstream reported the response failed".into(),
+            parsed: None,
+            wire,
+        },
+    )
+}
+
+fn response_into_chat(
+    raw: Value,
+    provider_key: &str,
+    wire: UpstreamWire,
+) -> Result<ChatResponse, BridgeError> {
+    match raw.get("status").and_then(Value::as_str) {
+        Some("failed") => return Err(reported_error(raw.get("error"), wire)),
+        // A background run answers before it has any output. Refused as
+        // the caller's request, so no retry or failover starts another run.
+        Some(status @ ("queued" | "in_progress")) => {
+            return Err(BridgeError::InvalidRequest(format!(
+                "the upstream started a background run (status `{status}`); \
+                 a chat request cannot wait for it, so do not send `background`"
+            )));
+        }
+        _ => {}
+    }
+    let mut text = String::new();
+    let mut logprobs = Vec::new();
+    let mut refusal = String::new();
+    let mut annotations = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut calls = Vec::new();
+    let mut items = Vec::new();
+    for item in raw
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("output_text") => {
+                            text.push_str(
+                                part.get("text").and_then(Value::as_str).unwrap_or_default(),
+                            );
+                            logprobs.extend(token_logprobs(part));
+                            annotations.extend(
+                                part.get("annotations")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(chat_annotation),
+                            );
+                        }
+                        Some("refusal") => refusal.push_str(
+                            part.get("refusal")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            Some("reasoning") => {
+                let t = reasoning_item_text(item);
+                if !t.is_empty() {
+                    reasoning.push(t);
+                }
+                items.extend(replayable(item).map(|item| {
+                    ReasoningItem::raw(origin(provider_key), RawWire::Responses, item)
+                }));
+            }
+            _ => calls.extend(chat_tool_call(item)),
+        }
+    }
+    let mut message = ChatMessage::assistant("");
+    message.content = (!text.is_empty() || calls.is_empty()).then_some(text);
+    if !reasoning.is_empty() {
+        message.extra.insert(
+            "reasoning_content".into(),
+            reasoning.join(REASONING_SEPARATOR).into(),
+        );
+    }
+    if !refusal.is_empty() {
+        message.extra.insert("refusal".into(), refusal.into());
+    }
+    if !annotations.is_empty() {
+        message
+            .extra
+            .insert("annotations".into(), annotations.into());
+    }
+    let finish_reason = finish_reason(&raw, !calls.is_empty());
+    if !calls.is_empty() {
+        message.extra.insert("tool_calls".into(), calls.into());
+    }
+    message.reasoning_blocks = items;
+    let usage = usage(&raw)?.unwrap_or_default();
+    Ok(ChatResponse {
+        id: raw
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        model: raw
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        message,
+        finish_reason,
+        logprobs: chat_logprobs(logprobs),
+        more_choices: Vec::new(),
+        usage,
+        service_tier: service_tier(&raw),
+    })
+}
+
+// ─── Stream ─────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct StreamState {
+    id: String,
+    model: String,
+    service_tier: Option<ServiceTier>,
+    provider_key: String,
+    /// Output item id → (tool call index, whether arguments streamed).
+    calls: Vec<(String, u32, bool)>,
+    reasoning_items: u32,
+    reasoning_streamed: bool,
+    pending_separator: bool,
+    /// A terminal `response.completed` / `response.incomplete` arrived.
+    finished: bool,
+}
+
+impl StreamState {
+    fn chunk(&self, delta: ChatDelta) -> ChatChunk {
+        ChatChunk {
+            id: self.id.clone(),
+            model: self.model.clone(),
+            choice_index: 0,
+            delta,
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: self.service_tier.clone(),
+            accounting_usage: None,
+        }
+    }
+
+    fn call(&self, item_id: &str) -> Option<&(String, u32, bool)> {
+        self.calls.iter().find(|(id, ..)| id == item_id)
+    }
+
+    fn tool_call_chunk(&self, call: Value) -> ChatChunk {
+        self.chunk(ChatDelta {
+            tool_calls: Some(vec![call]),
+            ..Default::default()
+        })
+    }
+
+    fn reasoning_chunk(&mut self, text: &str) -> Option<ChatChunk> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if std::mem::take(&mut self.pending_separator) && self.reasoning_streamed {
+            out.push_str(REASONING_SEPARATOR);
+        }
+        out.push_str(text);
+        self.reasoning_streamed = true;
+        Some(self.chunk(ChatDelta {
+            reasoning_content: Some(out),
+            ..Default::default()
+        }))
+    }
+
+    /// The chunks one stream event becomes.
+    fn on_event(
+        &mut self,
+        event: &Value,
+        wire: UpstreamWire,
+    ) -> Result<Vec<ChatChunk>, BridgeError> {
+        let str_of = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or_default();
+        let mut out = Vec::new();
+        match str_of("type") {
+            "response.created" => {
+                let response = event.get("response").unwrap_or(&Value::Null);
+                self.id = response
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into();
+                self.model = response
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into();
+                self.service_tier = service_tier(response);
+                out.push(self.chunk(ChatDelta {
+                    role: Some(Role::Assistant),
+                    ..Default::default()
+                }));
+            }
+            "response.output_item.added" => {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                if let Some(mut call) = chat_tool_call(item) {
+                    let index = self.calls.len() as u32;
+                    self.calls.push((
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .into(),
+                        index,
+                        false,
+                    ));
+                    call["index"] = index.into();
+                    // Arguments follow as deltas.
+                    for slot in ["/function/arguments", "/custom/input"] {
+                        if let Some(v) = call.pointer_mut(slot) {
+                            *v = "".into();
+                        }
+                    }
+                    out.push(self.tool_call_chunk(call));
+                }
+            }
+            kind @ ("response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta") => {
+                let delta = str_of("delta");
+                if let Some(entry) = self
+                    .calls
+                    .iter_mut()
+                    .find(|(id, ..)| id == str_of("item_id"))
+                {
+                    entry.2 |= !delta.is_empty();
+                    let index = entry.1;
+                    let call = if kind == "response.function_call_arguments.delta" {
+                        json!({"index": index, "function": {"arguments": delta}})
+                    } else {
+                        json!({"index": index, "custom": {"input": delta}})
+                    };
+                    out.push(self.tool_call_chunk(call));
+                }
+            }
+            "response.output_item.done" => {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                match item.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => {
+                        if let Some(item) = replayable(item) {
+                            let index = self.reasoning_items;
+                            self.reasoning_items += 1;
+                            let item = ReasoningItem::raw(
+                                origin(&self.provider_key),
+                                RawWire::Responses,
+                                item,
+                            );
+                            out.push(self.chunk(ChatDelta {
+                                reasoning_blocks: vec![ReasoningDelta { index, item }],
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                    Some("function_call" | "custom_tool_call") => {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                        match self.call(id) {
+                            // Arguments that never streamed arrive whole here.
+                            Some((_, index, false)) => {
+                                let index = *index;
+                                if let Some(mut call) = chat_tool_call(item) {
+                                    call["index"] = index.into();
+                                    if let Some(c) = call.as_object_mut() {
+                                        c.remove("id");
+                                        c.remove("type");
+                                    }
+                                    for slot in ["/function/name", "/custom/name"] {
+                                        if let Some(name) = call.pointer_mut(slot) {
+                                            *name = Value::Null;
+                                        }
+                                    }
+                                    strip_nulls(&mut call);
+                                    out.push(self.tool_call_chunk(call));
+                                }
+                            }
+                            Some(_) => {}
+                            None => {
+                                if let Some(mut call) = chat_tool_call(item) {
+                                    let index = self.calls.len() as u32;
+                                    self.calls.push((id.into(), index, true));
+                                    call["index"] = index.into();
+                                    out.push(self.tool_call_chunk(call));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "response.reasoning_summary_part.added" => self.pending_separator = true,
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                out.extend(self.reasoning_chunk(str_of("delta")));
+            }
+            "response.output_text.delta" => {
+                let delta = str_of("delta");
+                let logprobs = chat_logprobs(token_logprobs(event).collect());
+                if !delta.is_empty() || logprobs.is_some() {
+                    let mut chunk = self.chunk(ChatDelta {
+                        content: (!delta.is_empty()).then(|| delta.into()),
+                        ..Default::default()
+                    });
+                    chunk.logprobs = logprobs;
+                    out.push(chunk);
+                }
+            }
+            "response.refusal.delta" => {
+                let delta = str_of("delta");
+                if !delta.is_empty() {
+                    out.push(self.chunk(ChatDelta {
+                        extra: Map::from_iter([("refusal".into(), delta.into())]),
+                        ..Default::default()
+                    }));
+                }
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(annotation) = event.get("annotation").and_then(chat_annotation) {
+                    out.push(self.chunk(ChatDelta {
+                        extra: Map::from_iter([("annotations".into(), json!([annotation]))]),
+                        ..Default::default()
+                    }));
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                let response = event.get("response").unwrap_or(&Value::Null);
+                if let Some(tier) = service_tier(response) {
+                    self.service_tier = Some(tier);
+                }
+                self.finished = true;
+                let mut last = self.chunk(ChatDelta::default());
+                last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
+                last.usage = usage(response)?;
+                out.push(last);
+            }
+            "response.failed" => {
+                return Err(reported_error(
+                    event.pointer("/response/error").filter(|e| !e.is_null()),
+                    wire,
+                ));
+            }
+            "error" => {
+                let mut error = event.clone();
+                if let Some(e) = error.as_object_mut() {
+                    e.remove("type");
+                    e.remove("sequence_number");
+                }
+                return Err(reported_error(Some(&error), wire));
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+}
+
+fn strip_nulls(value: &mut Value) {
+    if let Value::Object(map) = value {
+        map.retain(|_, v| !v.is_null());
+        map.values_mut().for_each(strip_nulls);
+    }
+}
+
+fn event_stream<S>(
+    byte_stream: S,
+    provider_key: String,
+    wire: UpstreamWire,
+) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
+where
+    S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+{
+    async_stream::try_stream! {
+        let mut state = StreamState { provider_key, ..Default::default() };
+        let mut decoder = SseDecoder::new();
+        let mut stream = Box::pin(byte_stream);
+        let parse = |payload: &str| {
+            serde_json::from_str::<Value>(payload)
+                .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
+        };
+        while let Some(next) = stream.next().await {
+            let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
+            let events = decoder
+                .feed(bytes.as_ref())
+                .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+            for event in events {
+                if let SseEvent::Data(payload) = event {
+                    for chunk in state.on_event(&parse(&payload)?, wire)? {
+                        yield chunk;
+                    }
+                }
+            }
+        }
+        if let Some(SseEvent::Data(payload)) = decoder
+            .finish()
+            .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?
+        {
+            for chunk in state.on_event(&parse(&payload)?, wire)? {
+                yield chunk;
+            }
+        }
+        if !state.finished {
+            Err(BridgeError::StreamAborted)?;
+        }
+    }
+}
+
+// ─── The /v1/chat/completions carrier ───────────────────────────────────────
+
+fn is_responses_item(item: &ReasoningItem) -> bool {
+    matches!(
+        item.block,
+        ReasoningBlock::Raw {
+            wire: RawWire::Responses,
+            ..
+        }
+    )
+}
+
+/// The `thinking_blocks` element carrying `envelope`: a `thinking` block
+/// holding the readable reasoning, or a `redacted_thinking` block when
+/// there is none — the block shapes `/v1/messages` carries an envelope in.
+fn carrier_block(envelope: String, reasoning: Option<&str>) -> Value {
+    match reasoning.filter(|t| !t.is_empty()) {
+        Some(text) => json!({"type": "thinking", "thinking": text, "signature": envelope}),
+        None => json!({"type": "redacted_thinking", "data": envelope}),
+    }
+}
+
+fn seal(items: Vec<ReasoningItem>, key: &EnvelopeKey) -> Option<String> {
+    TurnState {
+        items,
+        fields: None,
+    }
+    .seal(key)
+}
+
+/// Move a `/v1/chat/completions` answer's Responses reasoning state into
+/// one sealed `thinking_blocks` element for the caller to hand back. The
+/// state is dropped without a key to seal it with.
+pub(crate) fn seal_message(message: &mut ChatMessage, key: Option<&EnvelopeKey>) {
+    if !message.reasoning_blocks.iter().any(is_responses_item) {
+        return;
+    }
+    let (items, rest) = std::mem::take(&mut message.reasoning_blocks)
+        .into_iter()
+        .partition(is_responses_item);
+    message.reasoning_blocks = rest;
+    if let Some(envelope) = key.and_then(|key| seal(items, key)) {
+        let block = carrier_block(envelope, message.reasoning_text().as_deref());
+        message
+            .extra
+            .insert("thinking_blocks".into(), json!([block]));
+    }
+}
+
+/// [`seal_message`] for a response stream: each reasoning item, as it
+/// completes, becomes a `delta.thinking_blocks` element carrying its
+/// envelope, with the item's readable reasoning streamed so far.
+pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> ChatChunkStream {
+    let mut reasoning = String::new();
+    Box::pin(stream.map(move |chunk| {
+        let mut chunk = chunk?;
+        if let Some(text) = &chunk.delta.reasoning_content {
+            reasoning.push_str(text);
+        }
+        if !chunk
+            .delta
+            .reasoning_blocks
+            .iter()
+            .any(|d| is_responses_item(&d.item))
+        {
+            return Ok(chunk);
+        }
+        let (items, rest): (Vec<ReasoningDelta>, _) =
+            std::mem::take(&mut chunk.delta.reasoning_blocks)
+                .into_iter()
+                .partition(|d| is_responses_item(&d.item));
+        chunk.delta.reasoning_blocks = rest;
+        let Some(key) = &key else {
+            return Ok(chunk);
+        };
+        let blocks: Vec<Value> = items
+            .into_iter()
+            .filter_map(|d| {
+                let envelope = seal(vec![d.item], key)?;
+                let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
+                block["index"] = d.index.into();
+                Some(block)
+            })
+            .collect();
+        if !blocks.is_empty() {
+            chunk
+                .delta
+                .extra
+                .insert("thinking_blocks".into(), blocks.into());
+        }
+        Ok(chunk)
+    }))
+}
+
+/// Open the envelopes a `/v1/chat/completions` caller hands back in an
+/// assistant turn's `thinking_blocks`. Each comes off the Claude state it
+/// was parsed as — an envelope is never a signature a Claude target
+/// reads — and the Responses reasoning items it holds take its place,
+/// each recording the provider key whose upstream returned it, which is
+/// the only target [`build_request`] sends one to. An envelope that does
+/// not open carries nothing.
+pub(crate) fn open_replayed(req: &mut ChatFormat, key: Option<&EnvelopeKey>) {
+    let carries_envelope = |item: &ReasoningItem| match &item.block {
+        ReasoningBlock::Thinking {
+            signature: Some(s), ..
+        } => is_envelope(s),
+        ReasoningBlock::Redacted { data } => is_envelope(data),
+        _ => false,
+    };
+    for m in &mut req.messages {
+        if m.role != Role::Assistant || !m.reasoning_blocks.iter().any(carries_envelope) {
+            continue;
+        }
+        let blocks = std::mem::take(&mut m.reasoning_blocks);
+        for item in blocks {
+            if !carries_envelope(&item) {
+                m.reasoning_blocks.push(item);
+                continue;
+            }
+            let envelope = match &item.block {
+                ReasoningBlock::Thinking {
+                    signature: Some(s), ..
+                } => s,
+                ReasoningBlock::Redacted { data } => data,
+                _ => continue,
+            };
+            if let Some(state) = key.and_then(|key| TurnState::open(envelope, key)) {
+                m.reasoning_blocks
+                    .extend(state.items.into_iter().filter(is_responses_item));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(body: Value) -> ChatFormat {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_chat_request_maps_onto_the_responses_fields() {
+        let req = chat(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "developer", "content": "dev"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "https://x/y.png", "detail": "low"}},
+                    {"type": "file", "file": {"file_data": "data:application/pdf;base64,AA==", "filename": "a.pdf"}},
+                ]},
+                {"role": "assistant", "content": "calling", "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+            ],
+            "max_tokens": 10,
+            "max_completion_tokens": 20,
+            "temperature": 0.5,
+            "top_p": 0.9,
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}, "strict": true}},
+            "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "function", "function": {"name": "f"}},
+            "parallel_tool_calls": false,
+            "user": "u",
+            "metadata": {"k": "v"},
+            "stop": ["x"], "n": 2, "logprobs": true, "presence_penalty": 1, "frequency_penalty": 1, "seed": 7,
+            "stream_options": {"include_usage": true},
+        }));
+        let body = build_request(&req, "gpt-x", "pk", true);
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-x",
+                "stream": true,
+                "input": [
+                    {"type": "message", "role": "system", "content": "be brief"},
+                    {"type": "message", "role": "developer", "content": "dev"},
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "https://x/y.png", "detail": "low"},
+                        {"type": "input_file", "file_data": "data:application/pdf;base64,AA==", "filename": "a.pdf"},
+                    ]},
+                    {"type": "message", "role": "assistant", "content": "calling"},
+                    {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{\"a\":1}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+                ],
+                "max_output_tokens": 20,
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "reasoning": {"effort": "low"},
+                "text": {"format": {"type": "json_schema", "name": "s", "schema": {"type": "object"}, "strict": true}},
+                "tools": [{"type": "function", "name": "f", "description": "d", "parameters": {"type": "object"}, "strict": false}],
+                "tool_choice": {"type": "function", "name": "f"},
+                "parallel_tool_calls": false,
+                "user": "u",
+                "metadata": {"k": "v"},
+                "include": ["message.output_text.logprobs"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_store_set_on_the_responses_ingress_goes_back_up() {
+        let mut req = chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}));
+        req.responses_store = Some(false);
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["store"],
+            json!(false)
+        );
+        assert!(serde_json::to_value(&req).unwrap().get("store").is_none());
+    }
+
+    #[test]
+    fn a_caller_asking_for_reasoning_gets_a_summary() {
+        let summary = |extra: Value, asked: bool| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut req = chat(body);
+            req.thoughts_requested = asked;
+            build_request(&req, "gpt-x", "pk", false)["reasoning"].clone()
+        };
+        assert_eq!(
+            summary(json!({"reasoning_effort": "high"}), true),
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert_eq!(
+            summary(json!({"reasoning": {"effort": "low"}}), false),
+            json!({"effort": "low", "summary": "auto"})
+        );
+        assert_eq!(
+            summary(
+                json!({"reasoning": {"effort": "low", "summary": "concise"}}),
+                true
+            ),
+            json!({"effort": "low", "summary": "concise"})
+        );
+        // An effort an operator mapping wrote, not the caller.
+        assert_eq!(
+            summary(json!({"reasoning_effort": "high"}), false),
+            json!({"effort": "high"})
+        );
+        assert_eq!(
+            summary(json!({"reasoning_effort": "none"}), true),
+            json!({"effort": "none"})
+        );
+        assert_eq!(summary(json!({}), false), Value::Null);
+
+        let mut req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high"}),
+        );
+        req.thoughts_requested = true;
+        req.responses_reasoning_summary = Some(json!("detailed"));
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["reasoning"],
+            json!({"effort": "high", "summary": "detailed"})
+        );
+    }
+
+    #[test]
+    fn store_and_include_go_only_as_the_caller_set_them() {
+        let plain = chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}));
+        let body = build_request(&plain, "gpt-x", "pk", false);
+        assert!(body.get("store").is_none() && body.get("include").is_none());
+        let req = chat(json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "logprobs": true,
+            "store": false, "include": ["reasoning.encrypted_content", "message.output_text.logprobs"],
+        }));
+        let body = build_request(&req, "gpt-x", "pk", false);
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(
+            body["include"],
+            json!([
+                "reasoning.encrypted_content",
+                "message.output_text.logprobs"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_reasoning_item_goes_back_by_id_with_what_it_carries() {
+        let item = json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "t"}],
+            "status": "completed"});
+        assert_eq!(
+            replayable(&item),
+            Some(
+                json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "t"}]})
+            )
+        );
+        let encrypted =
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"});
+        assert_eq!(replayable(&encrypted), Some(encrypted.clone()));
+        assert_eq!(
+            replayable(&json!({"type": "reasoning", "summary": []})),
+            None
+        );
+    }
+
+    #[test]
+    fn reasoning_goes_back_only_to_its_own_key_ahead_of_the_calls() {
+        let mut req = chat(json!({"model": "m", "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "r"},
+        ]}));
+        let item =
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"});
+        req.messages[1].reasoning_blocks = vec![ReasoningItem::raw(
+            origin("pk-a"),
+            RawWire::Responses,
+            item.clone(),
+        )];
+        let same = build_request(&req, "g", "pk-a", false);
+        assert_eq!(
+            same["input"][1],
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"})
+        );
+        assert_eq!(same["input"][2]["type"], json!("function_call"));
+        let other = build_request(&req, "g", "pk-b", false);
+        assert_eq!(other["input"][1]["type"], json!("function_call"));
+    }
+
+    #[test]
+    fn a_response_maps_onto_a_chat_answer() {
+        let raw = json!({
+            "id": "resp_1", "model": "gpt-x", "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "think"}], "encrypted_content": "enc"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi", "annotations": []}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            ],
+            "usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4},
+                      "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3}, "total_tokens": 17},
+        });
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        assert_eq!(resp.message.content.as_deref(), Some("hi"));
+        assert_eq!(resp.message.extra["reasoning_content"], json!("think"));
+        assert_eq!(
+            resp.message.extra["tool_calls"],
+            json!([{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}])
+        );
+        assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(resp.message.reasoning_blocks.len(), 1);
+        assert_eq!(resp.usage.prompt_tokens, 10);
+        assert_eq!(resp.usage.cached_prompt_tokens, 4);
+        assert_eq!(resp.usage.completion_tokens, 7);
+        assert_eq!(resp.usage.reasoning_tokens, 3);
+        assert_eq!(resp.usage.upstream_total_tokens, 17);
+    }
+
+    #[test]
+    fn a_chat_location_moves_up_into_the_web_search_tool() {
+        let req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "web_search_options": {"search_context_size": "low",
+                "user_location": {"type": "approximate", "approximate": {"country": "US", "city": "Austin"}}}}),
+        );
+        assert_eq!(
+            build_request(&req, "g", "pk", false)["tools"],
+            json!([{"type": "web_search", "search_context_size": "low",
+                "user_location": {"type": "approximate", "country": "US", "city": "Austin"}}])
+        );
+    }
+
+    #[test]
+    fn inline_audio_goes_up_as_a_data_url() {
+        let req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}]}]}),
+        );
+        assert_eq!(
+            build_request(&req, "g", "pk", false)["input"][0]["content"],
+            json!([{"type": "input_audio", "audio_url": "data:audio/mpeg;base64,AAA="}])
+        );
+    }
+
+    #[test]
+    fn a_background_run_is_not_an_answer() {
+        let raw = json!({"status": "queued", "output": []});
+        assert!(matches!(
+            response_into_chat(raw, "pk", UpstreamWire::OpenAI),
+            Err(BridgeError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn output_text_logprobs_come_back_on_the_choice() {
+        let entry =
+            json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
+        let raw = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]}]}]});
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        assert_eq!(
+            resp.logprobs,
+            Some(json!({"content": [entry], "refusal": null}))
+        );
+        let plain = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": []}]}]});
+        assert_eq!(
+            response_into_chat(plain, "pk", UpstreamWire::OpenAI)
+                .unwrap()
+                .logprobs,
+            None
+        );
+    }
+
+    #[test]
+    fn an_incomplete_response_finishes_on_length() {
+        let raw = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []});
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        assert_eq!(resp.finish_reason, FinishReason::Length);
+    }
+
+    #[test]
+    fn a_sealed_turn_opens_back_to_its_items() {
+        let key = EnvelopeKey::derive(b"secret");
+        let item = ReasoningItem::raw(
+            origin("pk"),
+            RawWire::Responses,
+            json!({"type": "reasoning"}),
+        );
+        let mut answer = ChatMessage::assistant("a");
+        answer
+            .extra
+            .insert("reasoning_content".into(), "why".into());
+        answer.reasoning_blocks = vec![item.clone()];
+        seal_message(&mut answer, Some(&key));
+        assert!(answer.reasoning_blocks.is_empty());
+        let block = answer.extra["thinking_blocks"][0].clone();
+        assert_eq!(block["type"], json!("thinking"));
+        assert_eq!(block["thinking"], json!("why"));
+
+        let mut req = chat(json!({"model": "m", "messages": [
+            {"role": "assistant", "content": "a", "thinking_blocks": [block]}]}));
+        // Parsed as Claude state until opened.
+        assert!(req.messages[0].reasoning_blocks[0].claude_block().is_some());
+        open_replayed(&mut req, Some(&key));
+        assert_eq!(req.messages[0].reasoning_blocks, vec![item]);
+
+        let mut foreign = req.clone();
+        foreign.messages[0].reasoning_blocks =
+            aisix_gateway::reasoning_state::from_thinking_blocks(&json!([
+                answer.extra["thinking_blocks"][0]
+            ]));
+        open_replayed(&mut foreign, Some(&EnvelopeKey::derive(b"other")));
+        assert!(foreign.messages[0].reasoning_blocks.is_empty());
+    }
+}

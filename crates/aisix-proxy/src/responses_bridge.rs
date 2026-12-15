@@ -156,6 +156,11 @@ pub fn responses_request_to_chat(
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
     chat.stream = body.get("stream").and_then(|v| v.as_bool());
+    chat.responses_store = body.get("store").and_then(Value::as_bool);
+    chat.responses_reasoning_summary = body
+        .pointer("/reasoning/summary")
+        .filter(|v| !v.is_null())
+        .cloned();
 
     // Tools/tool_choice ride `extra` in OpenAI chat shape; every provider
     // bridge translates that shape to its own (Anthropic, Gemini, …), so
@@ -708,8 +713,24 @@ fn input_file_block(part: &Value) -> Option<Value> {
 
 /// `input_audio` → the chat `input_audio` part (`data` + `format`).
 fn input_audio_block(part: &Value) -> Option<Value> {
-    // The Responses part nests the pair under `input_audio`; tolerate the
-    // flattened spelling some clients send.
+    // The Responses API reads inline audio as a `data:` URL in `audio_url`.
+    if let Some((media, data)) = part
+        .get("audio_url")
+        .and_then(Value::as_str)
+        .and_then(|url| url.strip_prefix("data:audio/"))
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        let format = match media {
+            "mpeg" | "mp3" => "mp3",
+            "x-wav" | "wave" => "wav",
+            other => other,
+        };
+        return Some(
+            json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}),
+        );
+    }
+    // The SDK's typed part nests the pair under `input_audio`; tolerate
+    // the flattened spelling some clients send.
     let src = part.get("input_audio").unwrap_or(part);
     let mut audio = Map::new();
     for key in ["data", "format"] {
@@ -920,6 +941,9 @@ fn function_chat_tool(t: &Value, rename: Option<(String, Option<String>)>) -> Op
     }
     if let Some(p) = t.get("parameters") {
         func.insert("parameters".to_string(), p.clone());
+    }
+    if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {
+        func.insert("strict".to_string(), strict.clone());
     }
     Some(json!({"type": "function", "function": Value::Object(func)}))
 }
@@ -3716,6 +3740,22 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_data_url_audio_part_becomes_chat_input_audio() {
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,AAA="})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}))
+        );
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}}))
+        );
+    }
+
     const PREFIX_FOR_TEST: &str = aisix_gateway::reasoning_envelope::PREFIX;
 
     /// The rendering of a response no provider key answered.
@@ -4171,7 +4211,10 @@ mod tests {
             "max_output_tokens": 256,
             "temperature": 0.5,
             "stream": true,
-            "tools": [{"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}}],
+            "tools": [
+                {"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}},
+                {"type": "function", "name": "strict_one", "parameters": {"type": "object"}, "strict": true},
+            ],
             "tool_choice": {"type": "function", "name": "get_weather"},
             // Only the portable effort value is translated; the Responses
             // carrier object itself must not leak to another protocol.
@@ -4185,6 +4228,8 @@ mod tests {
         let tools = chat.extra.get("tools").unwrap().as_array().unwrap();
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["name"], "get_weather");
+        assert!(tools[0]["function"].get("strict").is_none());
+        assert_eq!(tools[1]["function"]["strict"], true);
         assert_eq!(
             chat.extra.get("tool_choice").unwrap()["function"]["name"],
             "get_weather"
