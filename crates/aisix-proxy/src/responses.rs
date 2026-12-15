@@ -1342,20 +1342,9 @@ async fn responses_to_target(
             // OpenAI bridge's chat() path and the /v1/messages passthrough. The
             // verbatim /v1/responses path builds the request directly (bypassing the
             // Hub), so without this the override pipeline silently no-ops for Codex
-            // traffic (AISIX-Cloud#867 follow-up). Apply order: renames → constraints
-            // → defaults; each is a no-op when its configured map is empty.
+            // traffic (AISIX-Cloud#867 follow-up).
             if let Some(r) = pk_entry.value.request.as_ref() {
-                aisix_provider_openai::overrides::apply_param_renames(&mut body, &r.param_renames);
-                if let Some(constraints) = &r.param_constraints {
-                    aisix_provider_openai::overrides::apply_param_constraints(
-                        &mut body,
-                        constraints,
-                    );
-                }
-                aisix_provider_openai::overrides::apply_default_body_fields(
-                    &mut body,
-                    &r.default_body_fields,
-                );
+                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
             }
             let is_stream = body
                 .get("stream")

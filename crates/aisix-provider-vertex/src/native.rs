@@ -144,6 +144,10 @@ impl VertexBridge {
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(platform::header_betas(Some(&headers)));
         let betas = platform::shape_request(&mut body, Platform::Vertex, betas);
+        // After the shaping, which can add fields of its own.
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let beta_header = HeaderName::from_static("anthropic-beta");
         headers.remove(&beta_header);
         if !betas.is_empty() {
@@ -194,7 +198,10 @@ impl VertexBridge {
         // (`claude-sonnet-4-6@default`).
         let upstream_id = upstream_model(ctx)?;
         let model = upstream_id.split('@').next().unwrap_or(upstream_id);
-        let body = platform::vertex_count_tokens_body(&body, model);
+        let mut body = platform::vertex_count_tokens_body(&body, model);
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let url =
             self.anthropic_url(ctx, &creds, "count-tokens", "vertex/anthropic-count-tokens")?;
         let access_token = creds.resolve_access_token(&self.token_minter).await?;

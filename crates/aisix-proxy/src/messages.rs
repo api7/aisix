@@ -1264,21 +1264,8 @@ async fn anthropic_passthrough_dispatch(
             // the request directly here — without this block the override
             // pipeline silently no-ops on `/v1/messages` (issue #302 §5
             // contract; tracked as ai-gateway#335 for the gap-as-shipped).
-            //
-            // Apply order matches §5: renames → constraints → defaults. Each
-            // primitive is a no-op when its configured map is empty.
             if let Some(r) = pk_value.request.as_ref() {
-                aisix_provider_openai::overrides::apply_param_renames(&mut body, &r.param_renames);
-                if let Some(constraints) = &r.param_constraints {
-                    aisix_provider_openai::overrides::apply_param_constraints(
-                        &mut body,
-                        constraints,
-                    );
-                }
-                aisix_provider_openai::overrides::apply_default_body_fields(
-                    &mut body,
-                    &r.default_body_fields,
-                );
+                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
             }
             // Check if the request wants streaming.
             let is_stream = body

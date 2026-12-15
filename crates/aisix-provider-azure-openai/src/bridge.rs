@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking, extract_reasoning_field,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
 use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
@@ -658,6 +658,9 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
     }
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(&mut body);
+    }
+    if let Some(r) = request {
+        apply_drop_params(&mut body, &r.drop_params);
     }
     Ok((body, messages_field))
 }

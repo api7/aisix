@@ -28,6 +28,7 @@
 
 #[cfg(feature = "aws")]
 pub mod aws_auth;
+pub mod body_overrides;
 pub mod bridge;
 pub mod chat;
 pub mod content_part;

@@ -77,8 +77,8 @@ use aisix_provider_anthropic::wire::{
 // signature is computed.
 use aisix_core::ParamConstraints;
 use aisix_provider_openai::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames,
 };
 use aws_sdk_bedrockruntime::config::interceptors::{
     AfterDeserializationInterceptorContextRef, BeforeDeserializationInterceptorContextRef,
@@ -841,6 +841,8 @@ fn fold_betas(obj: &mut serde_json::Map<String, serde_json::Value>, betas: Vec<S
 /// on. (`param_constraints`'s temperature clamp IS still re-applied on the
 /// Converse path via `build_inference_config` — see #463 — but `param_renames`
 /// / `default_body_fields` / `content_list_to_string` have no Converse target.)
+/// `drop_params` is not applied here: the InvokeModel caller applies it after
+/// its own shaping, and Converse in [`StableJsonBodyInterceptor`].
 pub(crate) fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
     if let Some(r) = ctx.provider_key.request.as_ref() {
         apply_param_renames(body, &r.param_renames);
@@ -857,6 +859,27 @@ pub(crate) fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeCon
     {
         apply_content_list_to_string(body);
     }
+}
+
+/// The InvokeModel body of an embedding request, with the Provider Key's
+/// `request.*` body overrides applied. A key that rewrites nothing keeps
+/// the typed serialization.
+fn embed_body<T: serde::Serialize>(body: &T, ctx: &BridgeContext) -> Result<Vec<u8>, BridgeError> {
+    let serialized = match ctx
+        .provider_key
+        .request
+        .as_ref()
+        .filter(|r| r.rewrites_body())
+    {
+        None => aisix_gateway::json_body(body),
+        Some(overrides) => serde_json::to_value(body).and_then(|mut value| {
+            aisix_gateway::body_overrides::apply_request_body_overrides(&mut value, overrides);
+            aisix_gateway::json_body(&value)
+        }),
+    };
+    serialized
+        .map(Vec::from)
+        .map_err(|e| BridgeError::Config(format!("serialize embedding request body: {e}")))
 }
 
 /// Injects `request.default_headers` into the outbound Bedrock request at
@@ -914,9 +937,28 @@ impl Intercept for DefaultHeadersInterceptor {
 /// It also writes the caller's `temperature` / `top_p` into
 /// `inferenceConfig` exactly: the SDK types those slots as `f32`, which
 /// would send a client's `0.7` as `0.699999988079071`.
-#[derive(Debug, Default, Clone, Copy)]
+///
+/// And it removes the Provider Key's `request.drop_params`, the one body
+/// override Converse honours: this is the only point where the body the SDK
+/// built exists as JSON.
+#[derive(Debug, Default, Clone)]
 struct StableJsonBodyInterceptor {
     sampling: ExactSampling,
+    drop_params: Vec<String>,
+}
+
+impl StableJsonBodyInterceptor {
+    fn new(sampling: ExactSampling, ctx: &BridgeContext) -> Self {
+        Self {
+            sampling,
+            drop_params: ctx
+                .provider_key
+                .request
+                .as_ref()
+                .map(|r| r.drop_params.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// The `inferenceConfig` sampling values as the caller sent them.
@@ -941,7 +983,7 @@ impl Intercept for StableJsonBodyInterceptor {
         let Some(body) = request
             .body()
             .bytes()
-            .and_then(|b| stable_json_with(b, &self.sampling))
+            .and_then(|b| stable_json_with(b, &self.sampling, &self.drop_params))
         else {
             return Ok(());
         };
@@ -959,18 +1001,31 @@ impl Intercept for StableJsonBodyInterceptor {
 /// materialized.
 #[cfg(test)]
 fn stable_json(body: &[u8]) -> Option<Vec<u8>> {
-    stable_json_with(body, &ExactSampling::default())
+    stable_json_with(body, &ExactSampling::default(), &[])
 }
 
 /// [`stable_json`], with `inferenceConfig.temperature` / `topP` written
-/// from `sampling` where it holds a value.
-fn stable_json_with(body: &[u8], sampling: &ExactSampling) -> Option<Vec<u8>> {
+/// from `sampling` where it holds a value, and each `drop_params` path
+/// removed from the body and from its `additionalModelRequestFields`.
+fn stable_json_with(
+    body: &[u8],
+    sampling: &ExactSampling,
+    drop_params: &[String],
+) -> Option<Vec<u8>> {
     // Leave room for the SDK envelope around nested caller JSON.
     const MAX_NESTING: usize = 256;
     let mut tokens = json_token_iter(body);
-    let root = JsonValue::read(tokens.next()?.ok()?, &mut tokens, body, MAX_NESTING)?;
+    let mut root = JsonValue::read(tokens.next()?.ok()?, &mut tokens, body, MAX_NESTING)?;
     if tokens.next().is_some() {
         return None;
+    }
+    for path in drop_params {
+        root.drop_path(path);
+        if let JsonValue::Object(members) = &mut root {
+            if let Some(native) = members.get_mut("additionalModelRequestFields") {
+                native.drop_path(path);
+            }
+        }
     }
     let mut out = Vec::with_capacity(body.len());
     write_sorted(root, &mut out, Slot::Root(sampling)).ok()?;
@@ -1033,6 +1088,26 @@ impl<'a> JsonValue<'a> {
             Token::ValueNull { .. } => Self::Scalar(b"null"),
             _ => return None,
         })
+    }
+
+    /// Remove the member a dot-separated key path names, as
+    /// `apply_drop_params` does on a `serde_json::Value`.
+    fn drop_path(&mut self, path: &str) {
+        let mut keys = path.split('.');
+        let Some(mut last) = keys.next() else {
+            return;
+        };
+        let mut node = Some(self);
+        for key in keys {
+            node = node.and_then(|n| match n {
+                Self::Object(members) => members.get_mut(last),
+                _ => None,
+            });
+            last = key;
+        }
+        if let Some(Self::Object(members)) = node {
+            members.remove(last);
+        }
     }
 }
 
@@ -1380,8 +1455,7 @@ impl Bridge for BedrockBridge {
                         body["dimensions"] = dims.into();
                     }
                 }
-                let body_bytes = serde_json::to_vec(&body)
-                    .map_err(|e| BridgeError::Config(format!("serialize Titan embed body: {e}")))?;
+                let body_bytes = embed_body(&body, ctx)?;
                 let resp = client
                     .invoke_model()
                     .model_id(upstream_id)
@@ -1438,8 +1512,8 @@ impl Bridge for BedrockBridge {
                     serde_json::json!([f])
                 })
             });
-            let body_bytes = Vec::from(
-                aisix_gateway::json_body(&CohereEmbedRequest {
+            let body_bytes = embed_body(
+                &CohereEmbedRequest {
                     texts: &req.input,
                     // The caller's purpose; `search_document` when it gave none.
                     input_type: req.input_type.as_deref().unwrap_or("search_document"),
@@ -1448,9 +1522,9 @@ impl Bridge for BedrockBridge {
                     output_dimension: req.dimensions.filter(|_| embed_v4),
                     truncate: req.extra.get("truncate"),
                     max_tokens: req.extra.get("max_tokens").filter(|_| embed_v4),
-                })
-                .map_err(|e| BridgeError::Config(format!("serialize Cohere embed body: {e}")))?,
-            );
+                },
+                ctx,
+            )?;
             let resp = client
                 .invoke_model()
                 .model_id(upstream_id)
@@ -1671,6 +1745,11 @@ impl BedrockBridge {
                     serde_json::Value::String(BEDROCK_ANTHROPIC_VERSION.to_string()),
                 );
             }
+            // After the shaping, which merges the caller's
+            // `additionalModelRequestFields` into the body.
+            if let Some(r) = ctx.provider_key.request.as_ref() {
+                apply_drop_params(&mut body_value, &r.drop_params);
+            }
             aisix_gateway::json_body(&body_value).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body bytes: {e}"))
             })?
@@ -1845,9 +1924,7 @@ impl BedrockBridge {
 
         let started = Instant::now();
         let deadline = ctx.deadline;
-        let interceptor = StableJsonBodyInterceptor {
-            sampling: parts.sampling,
-        };
+        let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
         let mut call = client.converse().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -1939,9 +2016,7 @@ impl BedrockBridge {
 
         let started = Instant::now();
         let deadline = ctx.deadline;
-        let interceptor = StableJsonBodyInterceptor {
-            sampling: parts.sampling,
-        };
+        let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
         let mut call = client.converse_stream().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -3846,7 +3921,7 @@ mod tests {
             r#""properties":{"$serde_json::private::RawValue":{"type":"string"}},"type":"object"}}}}]}}"#,
         );
         assert_eq!(
-            stable_json_with(body, &sampling).as_deref(),
+            stable_json_with(body, &sampling, &[]).as_deref(),
             Some(expected.as_bytes())
         );
     }

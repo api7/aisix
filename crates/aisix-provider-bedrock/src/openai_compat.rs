@@ -340,13 +340,33 @@ async fn send(
         ))
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         shape_body(&mut body);
+        let mut messages_field = Some("messages");
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            use aisix_gateway::body_overrides as o;
+            messages_field =
+                o::apply_param_renames_tracking(&mut body, &r.param_renames, messages_field);
+            if let Some(constraints) = &r.param_constraints {
+                o::apply_param_constraints(&mut body, constraints);
+            }
+            // A default `max_tokens` fills a cap the caller did not send, so
+            // it is converted as `shape_body` converted the caller's own.
+            let had_max_tokens = body.get("max_tokens").is_some();
+            o::apply_default_body_fields(&mut body, &r.default_body_fields);
+            if !had_max_tokens {
+                aisix_provider_openai::reasoning::apply_default_token_cap(
+                    &mut body,
+                    &r.param_renames,
+                );
+            }
+            o::apply_drop_params(&mut body, &r.drop_params);
+        }
         let bytes = bytes::Bytes::from(
             serde_json::to_vec(&body)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
         );
         (
             bytes,
-            translated_chat_has_mid_instruction(&req, &body, Some("messages")),
+            translated_chat_has_mid_instruction(&req, &body, messages_field),
         )
     };
     drop(req);

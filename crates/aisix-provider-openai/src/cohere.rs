@@ -15,7 +15,9 @@
 use aisix_core::RequestOverrides;
 use serde_json::Value;
 
-use crate::overrides::{apply_default_body_fields, apply_param_constraints, apply_param_renames};
+use crate::overrides::{
+    apply_default_body_fields, apply_drop_params, apply_param_constraints, apply_param_renames,
+};
 
 /// Path of Cohere's OpenAI-compatible surface under the host root.
 pub const COMPATIBILITY_PATH: &str = "/compatibility/v1";
@@ -70,6 +72,9 @@ pub fn native_rerank_body(request: &Value, overrides: Option<&RequestOverrides>)
         if let Some(value) = request.get(field) {
             params.insert(field.to_owned(), value.clone());
         }
+    }
+    if let Some(overrides) = overrides {
+        apply_drop_params(&mut body, &overrides.drop_params);
     }
     body
 }

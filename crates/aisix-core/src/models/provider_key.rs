@@ -588,7 +588,8 @@ pub struct TelemetryTags {
 
 /// Per-`ProviderKey` request-shape overrides. Use these fields to rename
 /// request body parameters, clamp supported numeric parameters, add fallback
-/// outbound headers, or add fallback outbound body fields.
+/// outbound headers, add fallback outbound body fields, or remove outbound
+/// body fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct RequestOverrides {
     /// `apply_param_renames` input. Top-level body keys named on the left are renamed to the right. Leave empty to preserve request parameter names.
@@ -677,6 +678,26 @@ pub struct RequestOverrides {
     /// insertion order on serialize, matching the etcd round-trip.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub default_body_fields: Map<String, Value>,
+
+    /// Fields removed from the outbound request body, each written as a
+    /// dot-separated path of object keys (`"output_config.effort"`; a bare
+    /// name such as `"top_k"` removes a top-level field). Paths address
+    /// the body in the upstream's own protocol, after any translation, and
+    /// are applied after every other request override, so a listed field
+    /// never reaches the upstream. A path the request does not contain is
+    /// ignored, and removing a nested field leaves its parent object in
+    /// place. Array elements cannot be addressed.
+    ///
+    /// On Amazon Bedrock's Converse API each path is applied both to the
+    /// request body and inside its `additionalModelRequestFields`, where a
+    /// model's native fields travel, so one path covers a Bedrock model
+    /// whichever Bedrock API serves the request.
+    ///
+    /// Use this when a client that cannot be changed sends a parameter the
+    /// upstream rejects. Empty, the default, removes nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(regex(pattern = r"^[^.]+(\.[^.]+)*$")))]
+    pub drop_params: Vec<String>,
 }
 
 impl RequestOverrides {
@@ -686,6 +707,7 @@ impl RequestOverrides {
         !self.param_renames.is_empty()
             || self.param_constraints.is_some()
             || !self.default_body_fields.is_empty()
+            || !self.drop_params.is_empty()
     }
 }
 
