@@ -530,10 +530,19 @@ fn content_part(part: &Value, role: Role) -> Option<Value> {
             }
             Some(image)
         }
-        "input_audio" => Some(json!({
-            "type": "input_audio",
-            "input_audio": part.get("input_audio").cloned().unwrap_or_default(),
-        })),
+        // Responses reads inline audio as a `data:` URL.
+        "input_audio" => {
+            let audio = part.get("input_audio");
+            let field = |key| audio.and_then(|a| a.get(key)).and_then(Value::as_str);
+            let media = match field("format").unwrap_or("wav") {
+                "mp3" => "mpeg",
+                format => format,
+            };
+            Some(json!({
+                "type": "input_audio",
+                "audio_url": format!("data:audio/{media};base64,{}", field("data").unwrap_or_default()),
+            }))
+        }
         "file" => {
             let mut file = json!({"type": "input_file"});
             let source = part.get("file").and_then(Value::as_object);
@@ -1498,6 +1507,18 @@ mod tests {
             build_request(&req, "g", "pk", false)["tools"],
             json!([{"type": "web_search", "search_context_size": "low",
                 "user_location": {"type": "approximate", "country": "US", "city": "Austin"}}])
+        );
+    }
+
+    #[test]
+    fn inline_audio_goes_up_as_a_data_url() {
+        let req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}]}]}),
+        );
+        assert_eq!(
+            build_request(&req, "g", "pk", false)["input"][0]["content"],
+            json!([{"type": "input_audio", "audio_url": "data:audio/mpeg;base64,AAA="}])
         );
     }
 
