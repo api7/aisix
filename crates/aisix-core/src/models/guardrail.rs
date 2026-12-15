@@ -201,7 +201,7 @@ pub enum BedrockLatencyMode {
 /// injection attacks.
 ///
 /// The control plane delivers `api_key` to the gateway decrypted, so the
-/// DP always holds plaintext in memory. The key is never logged.
+/// gateway always holds plaintext in memory. The key is never logged.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AzureContentSafetyConfig {
     /// Azure Cognitive Services resource endpoint, e.g.
@@ -365,8 +365,8 @@ fn default_acs_on_buffer_exceeded() -> String {
 /// returned level reaches `risk_level_threshold`.
 ///
 /// Only `access_key_secret` is a secret (the control plane delivers it to the
-/// gateway decrypted. It is plaintext in DP memory only and never logged). Every other
-/// field travels in the clear.
+/// gateway decrypted. It is plaintext in gateway memory only and never logged).
+/// Every other field travels in the clear.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AliyunTextModerationConfig {
     /// Aliyun region the guardrail lives in, e.g. `cn-shanghai`. The gateway
@@ -450,8 +450,8 @@ fn default_aliyun_risk_level_threshold() -> String {
 /// detail lands in logs/telemetry).
 ///
 /// Only `access_key_secret` is a secret (the control plane delivers it to the
-/// gateway decrypted. It is plaintext in DP memory only and never logged). Every
-/// other field travels in the clear.
+/// gateway decrypted. It is plaintext in gateway memory only and never logged).
+/// Every other field travels in the clear.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AliyunAiGuardrailConfig {
     /// Aliyun region the guardrail lives in, e.g. `cn-shanghai`. The gateway
