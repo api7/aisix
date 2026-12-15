@@ -414,8 +414,8 @@ fn build_one_inner(
         }
         #[cfg(feature = "bedrock")]
         GuardrailKind::Bedrock(cfg) => {
-            // Phase 2: build the AWS-SDK-backed dispatcher. cp-api
-            // already decrypted the secret at projection time, so
+            // Phase 2: build the AWS-SDK-backed dispatcher. The control plane
+            // delivers the secret decrypted, so
             // the BedrockConfig in the snapshot carries plaintext
             // credentials. The endpoint URL is forwarded from
             // bootstrap config (Config.bedrock_endpoint_url).
@@ -437,8 +437,8 @@ fn build_one_inner(
         }
         #[cfg(feature = "azure-content-safety")]
         GuardrailKind::AzureContentSafety(cfg) => {
-            // P1: HTTP-based Prompt Shield dispatcher. cp-api already
-            // decrypted the api_key at projection time; the config carries
+            // P1: HTTP-based Prompt Shield dispatcher. The control plane delivers
+            // the api_key decrypted; the config carries
             // plaintext. No deployment-wide endpoint override needed —
             // the endpoint is per-row (each customer has their own Azure CS
             // resource).
@@ -457,8 +457,8 @@ fn build_one_inner(
         }
         #[cfg(feature = "azure-content-safety")]
         GuardrailKind::AzureContentSafetyTextModeration(cfg) => {
-            // P2: HTTP-based text:analyze dispatcher. cp-api already
-            // decrypted the api_key at projection time; the config carries
+            // P2: HTTP-based text:analyze dispatcher. The control plane delivers
+            // the api_key decrypted; the config carries
             // plaintext. Endpoint is per-row (each customer's own resource).
             let g = crate::text_moderation::TextModerationGuardrail::new(
                 row.name.clone(),
@@ -474,8 +474,8 @@ fn build_one_inner(
         }
         #[cfg(feature = "aliyun-text-moderation")]
         GuardrailKind::AliyunTextModeration(cfg) => {
-            // #603: HTTP-based TextModerationPlus dispatcher. cp-api already
-            // decrypted the access_key_secret at projection time; the config
+            // #603: HTTP-based TextModerationPlus dispatcher. The control
+            // plane delivers the access_key_secret decrypted; the config
             // carries plaintext. Endpoint is per-row (derived from the row's
             // region, or an explicit override for tests/dev).
             let g = crate::aliyun::AliyunTextModerationGuardrail::new(
@@ -494,8 +494,8 @@ fn build_one_inner(
         GuardrailKind::AliyunAiGuardrail(cfg) => {
             // #1070: MultiModalGuard dispatcher (Aliyun AI Guardrails — a
             // different product from TextModerationPlus above, same signing
-            // scheme). cp-api already decrypted the access_key_secret at
-            // projection time; the config carries plaintext.
+            // scheme). The control plane delivers the access_key_secret
+            // decrypted; the config carries plaintext.
             let g = crate::aliyun_ai_guardrail::AliyunAiGuardrail::new(
                 row.name.clone(),
                 cfg,
@@ -510,8 +510,8 @@ fn build_one_inner(
         }
         #[cfg(feature = "lakera")]
         GuardrailKind::Lakera(cfg) => {
-            // #52: HTTP-based /v2/guard dispatcher. cp-api already decrypted
-            // the api_key at projection time; the config carries plaintext.
+            // #52: HTTP-based /v2/guard dispatcher. The control plane delivers the
+            // api_key decrypted; the config carries plaintext.
             // Endpoint is per-row (default api.lakera.ai, overridable for
             // regional/self-hosted deployments and tests).
             let g = crate::lakera::LakeraGuardrail::new(
@@ -526,8 +526,8 @@ fn build_one_inner(
         GuardrailKind::Lakera(_) => Err(BuildError::FeatureDisabled("lakera")),
         #[cfg(feature = "openai-moderation")]
         GuardrailKind::OpenaiModeration(cfg) => {
-            // #52: HTTP-based /moderations dispatcher. cp-api already
-            // decrypted the api_key at projection time; the config carries
+            // #52: HTTP-based /moderations dispatcher. The control plane delivers
+            // the api_key decrypted; the config carries
             // plaintext. Endpoint is per-row (default api.openai.com/v1).
             // Moderation scores are 0..=1; a threshold outside that range
             // can never (or always) fire, so reject the row rather than

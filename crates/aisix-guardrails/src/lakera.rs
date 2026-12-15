@@ -29,8 +29,8 @@
 //! - `flagged=true` with any non-PII detector (prompt injection,
 //!   jailbreak, moderated content) → Block.
 //!
-//! The cp-api decrypts the envelope-encrypted `api_key` at kine-projection
-//! time so this module only handles plaintext keys. The key is never
+//! The control plane delivers the `api_key` to the gateway decrypted, so
+//! this module only handles plaintext keys. The key is never
 //! logged; block reasons carry detector NAMES only, never matched content
 //! (#153).
 //!
@@ -76,7 +76,7 @@ pub struct LakeraGuardrail {
     row_name: String,
     /// Endpoint with trailing slash stripped.
     endpoint: String,
-    /// Plaintext Bearer key (decrypted by cp-api before kine write).
+    /// Plaintext Bearer key, delivered to the gateway decrypted.
     api_key: String,
     project_id: Option<String>,
     hook_point: GuardrailHookPoint,

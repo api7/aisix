@@ -2,8 +2,8 @@
 //! `ApplyGuardrail` API on every chat request and translates the
 //! response into a [`GuardrailVerdict`].
 //!
-//! PRD-09c §6 Phase 2. The cp-api side ships the
-//! envelope-encrypted secret; cp-api decrypts at projection time
+//! PRD-09c §6 Phase 2. The control plane stores the secret
+//! envelope-encrypted and delivers it to the gateway decrypted,
 //! so this module only handles plaintext credentials. We never log
 //! the secret.
 //!
