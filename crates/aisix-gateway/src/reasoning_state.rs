@@ -137,6 +137,13 @@ impl ReasoningItem {
         self.signed_block()
     }
 
+    /// A Gemini part holding the signature of the turn's answer text (see
+    /// `gemini::response::answer_signature`).
+    pub fn is_gemini_answer_signature(&self) -> bool {
+        matches!(&self.block, ReasoningBlock::Raw { wire: RawWire::Gemini, block }
+            if crate::gemini::response::answer_signature(block).is_some())
+    }
+
     /// A `thinking` with a non-empty signature or a `redacted_thinking` with
     /// data, whoever produced it. Unsigned thinking is readable text, not
     /// state: it travels as the turn's reasoning text instead.
