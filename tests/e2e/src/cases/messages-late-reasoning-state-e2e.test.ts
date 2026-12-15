@@ -21,7 +21,11 @@ import {
 // - A Gemini answer signature that arrives only after the answer started
 //   (native Gemini's closing signed empty part; the OpenAI-compatible
 //   endpoint's `extra_content` on its last frame) is not carried: the next
-//   turn replays the answer text without it, which Gemini accepts.
+//   turn replays the answer text without it, which Gemini accepts. The same
+//   holds for OpenRouter's `reasoning_details` entry in Gemini's format that
+//   names no tool call; one naming a tool call is still carried.
+// - Annotations (URL citations from a Chat Completions or a Responses
+//   upstream) arrive after the answer started and are not carried either.
 
 const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
 
@@ -43,12 +47,27 @@ const VERTEX = "late-state-vertex";
 const COMPAT_LATE = "late-state-compat-late";
 const COMPAT_EARLY = "late-state-compat-early";
 const OPENROUTER = "late-state-openrouter";
+const OR_GEMINI = "late-state-openrouter-gemini";
+const OR_GEMINI_TOOL = "late-state-openrouter-gemini-tool";
+const ANNOTATED = "late-state-annotated";
+const RESPONSES = "late-state-responses";
 
 const PROMPT = "Say hello.";
 const ANSWER = ["Hello", ", world."];
 const LATE_SIGNATURE = "GEMINI_LATE_ANSWER_SIGNATURE";
 const EARLY_SIGNATURE = "GEMINI_EARLY_ANSWER_SIGNATURE";
 const EARLY_CIPHERTEXT = "MESSAGE_FIELD_STATE_BEFORE_THE_ANSWER";
+const OR_ANSWER_SIGNATURE = "OPENROUTER_GEMINI_ANSWER_SIGNATURE";
+const OR_CALL_SIGNATURE = "OPENROUTER_GEMINI_CALL_SIGNATURE";
+const CALL_ID = "call_late_state_1";
+const CITATION = { url: "https://example.com/rust", title: "Rust", start_index: 0, end_index: 5 };
+const geminiDetail = (data: string, id: string | null) => ({
+  type: "reasoning.encrypted",
+  format: "google-gemini-v1",
+  index: 0,
+  id,
+  data,
+});
 
 const GEMINI_USAGE = { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 };
 const geminiFrame = (parts: unknown[], finish = false) => ({
@@ -91,6 +110,29 @@ const STREAMS: Record<string, string> = {
     chunk({ content: ANSWER[1] }, "stop"),
     usageFrame,
   ]),
+  // OpenRouter sends a Gemini answer's signature after the answer's text.
+  [OR_GEMINI]: sseOf([
+    chunk({ role: "assistant", content: ANSWER.join("") }),
+    chunk({ content: "", reasoning_details: [geminiDetail(OR_ANSWER_SIGNATURE, null)] }),
+    chunk({}, "stop"),
+    usageFrame,
+  ]),
+  // A function call's signature names its call.
+  [OR_GEMINI_TOOL]: sseOf([
+    chunk({ role: "assistant", content: ANSWER[0] }),
+    chunk({ content: "", reasoning_details: [geminiDetail(OR_CALL_SIGNATURE, CALL_ID)] }),
+    chunk({
+      tool_calls: [{ index: 0, id: CALL_ID, type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } }],
+    }),
+    chunk({}, "tool_calls"),
+    usageFrame,
+  ]),
+  // A search model's citations come with the last frame.
+  [ANNOTATED]: sseOf([
+    chunk({ role: "assistant", content: ANSWER.join("") }),
+    chunk({ annotations: [{ type: "url_citation", url_citation: CITATION }] }, "stop"),
+    usageFrame,
+  ]),
   // Message-level state ahead of the answer, with no readable reasoning.
   [OPENROUTER]: sseOf([
     chunk({ role: "assistant", encrypted_content: EARLY_CIPHERTEXT }),
@@ -99,6 +141,36 @@ const STREAMS: Record<string, string> = {
     usageFrame,
   ]),
 };
+
+const RESPONSES_USAGE = { input_tokens: 4, output_tokens: 3, total_tokens: 7 };
+const RESPONSES_MESSAGE = {
+  type: "message",
+  id: "msg_late_state",
+  role: "assistant",
+  status: "completed",
+  content: [{ type: "output_text", text: ANSWER.join(""), annotations: [{ type: "url_citation", ...CITATION }] }],
+};
+const RESPONSES_STREAM = [
+  { type: "response.created", response: { id: "resp_late_state", object: "response", status: "in_progress", output: [] } },
+  { type: "response.output_item.added", output_index: 0, item: { ...RESPONSES_MESSAGE, content: [] } },
+  { type: "response.output_text.delta", output_index: 0, item_id: RESPONSES_MESSAGE.id, content_index: 0, delta: ANSWER[0] },
+  { type: "response.output_text.delta", output_index: 0, item_id: RESPONSES_MESSAGE.id, content_index: 0, delta: ANSWER[1] },
+  {
+    type: "response.output_text.annotation.added",
+    output_index: 0,
+    item_id: RESPONSES_MESSAGE.id,
+    content_index: 0,
+    annotation_index: 0,
+    annotation: { type: "url_citation", ...CITATION },
+  },
+  { type: "response.output_item.done", output_index: 0, item: RESPONSES_MESSAGE },
+  {
+    type: "response.completed",
+    response: { id: "resp_late_state", object: "response", status: "completed", output: [RESPONSES_MESSAGE], usage: RESPONSES_USAGE },
+  },
+]
+  .map((f) => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`)
+  .join("");
 
 /// The content blocks a streaming Messages client records, assembled the
 /// way the Anthropic SDK does.
@@ -146,6 +218,9 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
         if (path.includes(":streamGenerateContent")) {
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.end(VERTEX_STREAM);
+        } else if (path.endsWith("/responses") && alias === RESPONSES && body?.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(RESPONSES_STREAM);
         } else if (path.endsWith("/chat/completions") && STREAMS[alias] && body?.stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.end(STREAMS[alias]);
@@ -174,6 +249,9 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
       [COMPAT_LATE, "google"],
       [COMPAT_EARLY, "google"],
       [OPENROUTER, "openrouter"],
+      [OR_GEMINI, "openrouter"],
+      [OR_GEMINI_TOOL, "openrouter"],
+      [ANNOTATED, "openai"],
     ]) {
       const pk = await seed.createProviderKey({
         display_name: `${alias}-pk`,
@@ -184,6 +262,14 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
       });
       await seed.createModel({ display_name: alias, provider, model_name: "m", provider_key_id: pk.id });
     }
+    const responses = await seed.createProviderKey({
+      display_name: `${RESPONSES}-pk`,
+      provider: "byo",
+      api_key: "sk-late-state",
+      api_base: `${base}/${RESPONSES}/v1`,
+      apis: { chat_completions: { enabled: false }, responses: {} },
+    });
+    await seed.createModel({ display_name: RESPONSES, provider: "byo", model_name: "m", provider_key_id: responses.id });
     // Seeded last, so this key authenticating implies the whole seed set
     // has reached the gateway's snapshot.
     await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
@@ -203,11 +289,21 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
     captured = [];
   });
 
+  const TOOLS = [
+    { name: "get_weather", input_schema: { type: "object", properties: { city: { type: "string" } } } },
+  ];
+
   async function turn(model: string, history: any[] = []): Promise<any[]> {
     const res = await fetch(`${app!.proxyUrl}/v1/messages`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, stream: true, max_tokens: 256, messages: [{ role: "user", content: PROMPT }, ...history] }),
+      body: JSON.stringify({
+        model,
+        stream: true,
+        max_tokens: 256,
+        tools: TOOLS,
+        messages: [{ role: "user", content: PROMPT }, ...history],
+      }),
     });
     const text = await res.text();
     expect(res.status, text).toBe(200);
@@ -269,4 +365,33 @@ describe("a streamed /v1/messages turn ends with its answer", () => {
     const replayed = captured.at(-1)!.body.messages.find((m: any) => m.role === "assistant");
     expect(replayed.encrypted_content).toBe(EARLY_CIPHERTEXT);
   });
+
+  test("an OpenRouter Gemini answer signature after the answer is not carried", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const first = await turn(OR_GEMINI);
+    answerIsLast(first);
+    expect(first.map((b) => b.type)).toEqual(["text"]);
+
+    await turn(OR_GEMINI, followUp(first));
+    const replayed = captured.at(-1)!.body.messages.find((m: any) => m.role === "assistant");
+    expect(replayed.content).toBe(ANSWER.join(""));
+    expect(JSON.stringify(replayed)).not.toContain(OR_ANSWER_SIGNATURE);
+  });
+
+  test("an OpenRouter Gemini function-call signature is still carried", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const first = await turn(OR_GEMINI_TOOL);
+    const redacted = first.filter((b) => b.type === "redacted_thinking");
+    expect(redacted, JSON.stringify(first)).toHaveLength(1);
+    expect(openEnvelope(redacted[0].data)).toContain(OR_CALL_SIGNATURE);
+  });
+
+  for (const model of [ANNOTATED, RESPONSES]) {
+    test(`annotations arriving with the answer are not carried after it (${model})`, async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const first = await turn(model);
+      answerIsLast(first);
+      expect(first.map((b) => b.type)).toEqual(["text"]);
+    });
+  }
 });

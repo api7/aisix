@@ -4238,9 +4238,10 @@ struct StateCarrier {
 
 impl StateCarrier {
     /// `content_started`: a text or tool_use block has been written. A
-    /// Gemini answer signature arriving after that is dropped: it could only
-    /// be sealed after the answer, and a client reads the turn's last block
-    /// as its answer. Gemini accepts the answer replayed without it.
+    /// Gemini answer signature or an annotation arriving after that is
+    /// dropped: it could only be sealed after the answer, and a client reads
+    /// the turn's last block as its answer. Gemini accepts the answer
+    /// replayed without its signature.
     fn fold(&mut self, delta: &ChatDelta, content_started: bool) {
         for item in &delta.reasoning_blocks {
             let position = (item.index as usize).min(self.items.len());
@@ -4253,8 +4254,8 @@ impl StateCarrier {
             if MESSAGES_RENDERED_FIELDS.contains(&key.as_str()) {
                 continue;
             }
-            if content_started && key == "extra_content" {
-                let value = without_google_thought_signature(value);
+            if content_started {
+                let value = without_late_answer_state(key, value);
                 CarriedFields::merge_streamed(&mut self.fields, key, &value);
             } else {
                 CarriedFields::merge_streamed(&mut self.fields, key, value);
@@ -4290,14 +4291,32 @@ impl StateCarrier {
     }
 }
 
-/// Google's `extra_content` without the answer's `thought_signature`.
-fn without_google_thought_signature(value: &serde_json::Value) -> serde_json::Value {
+/// A message field arriving after the answer started, without the Gemini
+/// answer signature it carries — in Google's `extra_content`, or as an
+/// OpenRouter `reasoning_details` entry in Gemini's format that names no
+/// tool call — and without annotations.
+fn without_late_answer_state(key: &str, value: &serde_json::Value) -> serde_json::Value {
     let mut value = value.clone();
-    if let Some(google) = value.get_mut("google").and_then(|g| g.as_object_mut()) {
-        google.remove("thought_signature");
-        if google.is_empty() {
-            value.as_object_mut().map(|v| v.remove("google"));
+    match key {
+        "annotations" => return serde_json::Value::Null,
+        "extra_content" => {
+            if let Some(google) = value.get_mut("google").and_then(|g| g.as_object_mut()) {
+                google.remove("thought_signature");
+                if google.is_empty() {
+                    value.as_object_mut().map(|v| v.remove("google"));
+                }
+            }
         }
+        "reasoning_details" => {
+            if let Some(details) = value.as_array_mut() {
+                details.retain(|detail| {
+                    !(detail["type"] == "reasoning.encrypted"
+                        && detail["format"] == "google-gemini-v1"
+                        && detail.get("id").is_none_or(serde_json::Value::is_null))
+                });
+            }
+        }
+        _ => {}
     }
     value
 }
