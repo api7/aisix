@@ -942,6 +942,9 @@ fn function_chat_tool(t: &Value, rename: Option<(String, Option<String>)>) -> Op
     if let Some(p) = t.get("parameters") {
         func.insert("parameters".to_string(), p.clone());
     }
+    if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {
+        func.insert("strict".to_string(), strict.clone());
+    }
     Some(json!({"type": "function", "function": Value::Object(func)}))
 }
 
@@ -4208,7 +4211,10 @@ mod tests {
             "max_output_tokens": 256,
             "temperature": 0.5,
             "stream": true,
-            "tools": [{"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}}],
+            "tools": [
+                {"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}},
+                {"type": "function", "name": "strict_one", "parameters": {"type": "object"}, "strict": true},
+            ],
             "tool_choice": {"type": "function", "name": "get_weather"},
             // Only the portable effort value is translated; the Responses
             // carrier object itself must not leak to another protocol.
@@ -4222,6 +4228,8 @@ mod tests {
         let tools = chat.extra.get("tools").unwrap().as_array().unwrap();
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["name"], "get_weather");
+        assert!(tools[0]["function"].get("strict").is_none());
+        assert_eq!(tools[1]["function"]["strict"], true);
         assert_eq!(
             chat.extra.get("tool_choice").unwrap()["function"]["name"],
             "get_weather"
