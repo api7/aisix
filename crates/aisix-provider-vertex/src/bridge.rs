@@ -85,8 +85,8 @@ use aisix_provider_openai::wire::{
 // OpenAI-style top-level keys the request transforms look for).
 use aisix_gateway::{apply_request_headers, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames_tracking,
 };
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
@@ -2045,7 +2045,8 @@ fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError>
 /// already-serialized outbound body, mirroring
 /// `OpenAiBridge::prepare_outbound_body` step-for-step:
 /// `param_renames` → `param_constraints` → `default_body_fields` →
-/// (`content_list_to_string`, when the response override sets it).
+/// (`content_list_to_string`, when the response override sets it) →
+/// `drop_params`.
 ///
 /// Called on every publisher rail immediately after the wire body is
 /// serialized to a [`serde_json::Value`] and **before** any Vertex-specific
@@ -2071,6 +2072,9 @@ fn apply_body_overrides<'a>(
         .is_some_and(|r| r.content_list_to_string)
     {
         apply_content_list_to_string(body);
+    }
+    if let Some(r) = ctx.provider_key.request.as_ref() {
+        apply_drop_params(body, &r.drop_params);
     }
     messages_field
 }

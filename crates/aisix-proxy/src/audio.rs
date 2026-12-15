@@ -2314,17 +2314,7 @@ async fn speech_dispatch(
                 // bridge's chat() path — /v1/audio/speech is a JSON passthrough that builds
                 // the request directly (AISIX-Cloud#867 follow-up). No-op when none set.
                 if let Some(r) = pk_entry.value.request.as_ref() {
-                    aisix_provider_openai::overrides::apply_param_renames(body, &r.param_renames);
-                    if let Some(constraints) = &r.param_constraints {
-                        aisix_provider_openai::overrides::apply_param_constraints(
-                            body,
-                            constraints,
-                        );
-                    }
-                    aisix_provider_openai::overrides::apply_default_body_fields(
-                        body,
-                        &r.default_body_fields,
-                    );
+                    aisix_provider_openai::overrides::apply_request_body_overrides(body, r);
                 }
                 crate::util::outbound_json(body)?
             };

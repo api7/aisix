@@ -735,11 +735,7 @@ pub(crate) fn apply_body_overrides(
             "re-read request body: {e}"
         )))
     })?;
-    aisix_provider_openai::overrides::apply_param_renames(&mut body, &r.param_renames);
-    if let Some(constraints) = &r.param_constraints {
-        aisix_provider_openai::overrides::apply_param_constraints(&mut body, constraints);
-    }
-    aisix_provider_openai::overrides::apply_default_body_fields(&mut body, &r.default_body_fields);
+    aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
     crate::util::outbound_json(&body)
 }
 

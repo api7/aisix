@@ -138,12 +138,7 @@ impl ResponsesChatBridge {
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
         drop(req);
         if let Some(r) = pk.request.as_ref() {
-            use aisix_provider_openai::overrides as o;
-            o::apply_param_renames(&mut body, &r.param_renames);
-            if let Some(constraints) = &r.param_constraints {
-                o::apply_param_constraints(&mut body, constraints);
-            }
-            o::apply_default_body_fields(&mut body, &r.default_body_fields);
+            aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
         let bytes =
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;

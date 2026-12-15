@@ -910,21 +910,9 @@ async fn count_tokens_to_target(
             // Apply the PK's `request.*` override block to the outbound body,
             // identically to the /v1/messages passthrough — count_tokens shares
             // the same Anthropic ProviderKey, so operator-configured renames /
-            // constraints / defaults must reach this sibling route too. Apply
-            // order matches §5: renames → constraints → defaults; each is a
-            // no-op when its configured map is empty.
+            // constraints / defaults / drops must reach this sibling route too.
             if let Some(r) = pk_entry.value.request.as_ref() {
-                aisix_provider_openai::overrides::apply_param_renames(&mut body, &r.param_renames);
-                if let Some(constraints) = &r.param_constraints {
-                    aisix_provider_openai::overrides::apply_param_constraints(
-                        &mut body,
-                        constraints,
-                    );
-                }
-                aisix_provider_openai::overrides::apply_default_body_fields(
-                    &mut body,
-                    &r.default_body_fields,
-                );
+                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
             }
 
             crate::util::outbound_json(&body)?

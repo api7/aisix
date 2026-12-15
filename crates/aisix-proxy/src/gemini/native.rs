@@ -19,7 +19,7 @@ use aisix_gateway::{
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
-    apply_default_body_fields, apply_param_renames, apply_temperature_constraint,
+    apply_default_body_fields, apply_drop_params, apply_param_renames, apply_temperature_constraint,
 };
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -170,6 +170,7 @@ async fn send(
             }
         }
         apply_default_body_fields(body, &overrides.default_body_fields);
+        apply_drop_params(body, &overrides.drop_params);
     }
     let preserve_framing = matches!(generation, Generation::ChatStream)
         && matches!(&url, EndpointUrl::Parsed(url) if url.scheme() == "https")

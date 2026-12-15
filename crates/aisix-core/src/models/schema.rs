@@ -5806,6 +5806,25 @@ mod tests {
     }
 
     #[test]
+    fn provider_key_drop_params_takes_dot_separated_key_paths() {
+        let with = |paths: Value| json!({ "display_name": "x", "api_key": "k", "request": { "drop_params": paths } });
+        let ok = with(json!(["output_config.effort", "top_k", "top_k"]));
+        validate_provider_key(&ok).unwrap();
+        validate_provider_key_lenient(&ok).unwrap();
+        for bad in ["", ".effort", "output_config.", "output_config..effort"] {
+            let doc = with(json!([bad]));
+            assert!(
+                validate_provider_key(&doc).is_err(),
+                "strict accepted {bad:?}"
+            );
+            assert!(
+                validate_provider_key_lenient(&doc).is_err(),
+                "lenient accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn provider_key_request_param_constraints_rejects_unknown_field() {
         // `param_constraints` is closed (`additionalProperties: false`)
         // so a stray `top_p_max` from a future schema iteration can't

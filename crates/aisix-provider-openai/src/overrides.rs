@@ -15,7 +15,7 @@
 //! then the public API is exercised by unit tests against
 //! `serde_json::Value` / `http::HeaderMap` inputs.
 //!
-//! The closed schema type [`ParamConstraints`] lives in `aisix-core` so
+//! The closed schema type [`aisix_core::ParamConstraints`] lives in `aisix-core` so
 //! cp-api can write it straight into etcd payloads; this module re-uses
 //! it for its apply-function signatures so cp-api and the DP agree on a
 //! single wire shape.
@@ -27,117 +27,12 @@
 //! - DeepSeek reasoning shape (`delta.reasoning_content`) —
 //!   <https://api-docs.deepseek.com/guides/reasoning_model>
 
-use std::collections::HashMap;
+use serde_json::Value;
 
-use aisix_core::ParamConstraints;
-use serde_json::{Map, Value};
-
-/// Apply `request.param_renames` to a JSON request body.
-///
-/// Rewrites every present top-level key whose name matches a key in
-/// `renames` to the renames-map's value. Absent source keys are
-/// no-ops.
-///
-/// **Collision semantics: source wins.** When both source and target
-/// are present in the body, the source value overwrites the target.
-/// Matches the established source-wins convention used by widely-deployed
-/// OpenAI-compatible gateways — for the canonical
-/// `max_completion_tokens → max_tokens` case the newer (source) value
-/// is what the caller intended; an accidentally-leftover deprecated
-/// `max_tokens` value should not shadow it.
-///
-/// Non-object bodies are no-ops by construction; the function does
-/// not panic on `null` / array / scalar inputs.
-pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) {
-    apply_param_renames_tracking(body, renames, None);
-}
-
-/// Track the original value of a field through renames and collisions.
-pub fn apply_param_renames_tracking<'a>(
-    body: &mut Value,
-    renames: &'a HashMap<String, String>,
-    field: Option<&'a str>,
-) -> Option<&'a str> {
-    let obj = body.as_object_mut()?;
-    let mut field = field.filter(|key| obj.contains_key(*key));
-    for (from, to) in renames {
-        if from == to {
-            continue;
-        }
-        let Some(value) = obj.remove(from) else {
-            continue;
-        };
-        if field == Some(from.as_str()) {
-            field = Some(to);
-        } else if field == Some(to.as_str()) {
-            field = None;
-        }
-        // Source wins: overwrite any pre-existing target value.
-        obj.insert(to.clone(), value);
-    }
-    field
-}
-
-/// Apply `request.param_constraints` to a JSON request body.
-///
-/// Phase A handles `temperature` only — other parameter clamps are
-/// added when a real upstream needs them. If the body has no
-/// `temperature` field, or its value is not a number, the function
-/// is a no-op (the upstream itself will surface invalid types).
-pub fn apply_param_constraints(body: &mut Value, constraints: &ParamConstraints) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    let Some(temp) = obj.get_mut("temperature") else {
-        return;
-    };
-    let Some(current) = temp.as_f64() else {
-        return;
-    };
-    apply_temperature_constraint(temp, current, constraints);
-}
-
-/// Clamp a temperature already decoded from the incoming wire. Leave its
-/// original JSON representation intact when it lies within the configured range.
-pub fn apply_temperature_constraint(
-    temp: &mut Value,
-    current: f64,
-    constraints: &ParamConstraints,
-) {
-    let mut next = current;
-    if let Some(max) = constraints.temperature_max {
-        if next > max {
-            next = max;
-        }
-    }
-    if let Some(min) = constraints.temperature_min {
-        if next < min {
-            next = min;
-        }
-    }
-    if next != current {
-        // serde_json::Number::from_f64 returns None for NaN/Inf —
-        // those aren't valid JSON anyway, so leaving the field
-        // unchanged on the conversion failure is correct.
-        if let Some(num) = serde_json::Number::from_f64(next) {
-            *temp = Value::Number(num);
-        }
-    }
-}
-
-/// Apply `request.default_body_fields` to a JSON request body.
-///
-/// Adds each entry of `defaults` to the body when the key is absent.
-/// Existing keys are left untouched (caller wins). Non-object bodies
-/// are a no-op.
-pub fn apply_default_body_fields(body: &mut Value, defaults: &Map<String, Value>) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    for (key, value) in defaults {
-        obj.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-}
+pub use aisix_gateway::body_overrides::{
+    apply_default_body_fields, apply_drop_params, apply_param_constraints, apply_param_renames,
+    apply_param_renames_tracking, apply_request_body_overrides, apply_temperature_constraint,
+};
 
 /// Apply `response.content_list_to_string` to a chat-completions
 /// request body.
@@ -275,7 +170,47 @@ pub fn extract_reasoning_field(chunk: &mut Value, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use aisix_core::ParamConstraints;
+    use serde_json::{json, Map};
+    use std::collections::HashMap;
+
+    // --- apply_drop_params ----------------------------------------
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn drop_params_removes_a_nested_key_and_keeps_its_parent() {
+        let mut body = json!({
+            "output_config": { "effort": "medium", "format": { "type": "json_schema" } },
+            "top_k": 5,
+            "max_tokens": 10
+        });
+        apply_drop_params(&mut body, &paths(&["output_config.effort", "top_k"]));
+        assert_eq!(
+            body,
+            json!({ "output_config": { "format": { "type": "json_schema" } }, "max_tokens": 10 })
+        );
+    }
+
+    #[test]
+    fn drop_params_leaves_an_emptied_parent_in_place() {
+        let mut body = json!({ "output_config": { "effort": "medium" } });
+        apply_drop_params(&mut body, &paths(&["output_config.effort"]));
+        assert_eq!(body, json!({ "output_config": {} }));
+    }
+
+    #[test]
+    fn drop_params_ignores_paths_the_body_does_not_contain() {
+        let original = json!({ "a": { "b": 1 }, "list": [{ "c": 1 }], "s": "x" });
+        let mut body = original.clone();
+        apply_drop_params(
+            &mut body,
+            &paths(&["missing", "a.missing", "a.b.c", "list.c", "s.x"]),
+        );
+        assert_eq!(body, original);
+    }
 
     // --- apply_param_renames --------------------------------------
 

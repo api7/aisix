@@ -572,20 +572,7 @@ async fn dispatch(
                     // /v1/rerank path builds the request directly, so without this the override
                     // pipeline silently no-ops here. No-op when the PK carries none.
                     if let Some(r) = pk_entry.value.request.as_ref() {
-                        aisix_provider_openai::overrides::apply_param_renames(
-                            body,
-                            &r.param_renames,
-                        );
-                        if let Some(constraints) = &r.param_constraints {
-                            aisix_provider_openai::overrides::apply_param_constraints(
-                                body,
-                                constraints,
-                            );
-                        }
-                        aisix_provider_openai::overrides::apply_default_body_fields(
-                            body,
-                            &r.default_body_fields,
-                        );
+                        aisix_provider_openai::overrides::apply_request_body_overrides(body, r);
                     }
                     crate::util::outbound_json(body)?
                 };

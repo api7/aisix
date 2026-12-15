@@ -39,8 +39,8 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking, extract_reasoning_field,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
@@ -479,6 +479,9 @@ fn apply_outbound_overrides<'a>(
     }
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(body);
+    }
+    if let Some(r) = request {
+        apply_drop_params(body, &r.drop_params);
     }
     messages_field
 }

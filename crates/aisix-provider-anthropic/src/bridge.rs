@@ -385,6 +385,26 @@ fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeE
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))
 }
 
+/// [`outbound_bytes`] with the Provider Key's `request.*` body overrides
+/// applied. A key that rewrites nothing keeps the typed serialization.
+fn outbound_bytes_with_overrides<T: serde::Serialize>(
+    body: &T,
+    ctx: &BridgeContext,
+) -> Result<bytes::Bytes, BridgeError> {
+    let Some(overrides) = ctx
+        .provider_key
+        .request
+        .as_ref()
+        .filter(|r| r.rewrites_body())
+    else {
+        return outbound_bytes(body);
+    };
+    let mut body = serde_json::to_value(body)
+        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    aisix_gateway::body_overrides::apply_request_body_overrides(&mut body, overrides);
+    outbound_bytes(&body)
+}
+
 #[async_trait]
 impl Bridge for AnthropicBridge {
     fn name(&self) -> &'static str {
@@ -437,7 +457,10 @@ impl Bridge for AnthropicBridge {
             let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, false)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            (outbound_bytes(&body)?, positional_system)
+            (
+                outbound_bytes_with_overrides(&body, ctx)?,
+                positional_system,
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -513,7 +536,10 @@ impl Bridge for AnthropicBridge {
             let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, true)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            (outbound_bytes(&body)?, positional_system)
+            (
+                outbound_bytes_with_overrides(&body, ctx)?,
+                positional_system,
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);

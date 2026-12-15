@@ -340,13 +340,24 @@ async fn send(
         ))
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         shape_body(&mut body);
+        let mut messages_field = Some("messages");
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            use aisix_gateway::body_overrides as o;
+            messages_field =
+                o::apply_param_renames_tracking(&mut body, &r.param_renames, messages_field);
+            if let Some(constraints) = &r.param_constraints {
+                o::apply_param_constraints(&mut body, constraints);
+            }
+            o::apply_default_body_fields(&mut body, &r.default_body_fields);
+            o::apply_drop_params(&mut body, &r.drop_params);
+        }
         let bytes = bytes::Bytes::from(
             serde_json::to_vec(&body)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
         );
         (
             bytes,
-            translated_chat_has_mid_instruction(&req, &body, Some("messages")),
+            translated_chat_has_mid_instruction(&req, &body, messages_field),
         )
     };
     drop(req);
