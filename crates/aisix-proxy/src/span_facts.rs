@@ -179,6 +179,9 @@ fn upstream_base(
             ChatUpstream::Gemini => {
                 return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Gemini));
             }
+            ChatUpstream::Responses => {
+                return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Responses));
+            }
             ChatUpstream::Unavailable => return None,
             ChatUpstream::DefaultBridge => {
                 if let Some(base) = pk.openai_chat_endpoint().and_then(|api| api.enabled_base()) {

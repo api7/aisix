@@ -94,11 +94,15 @@ impl RenderedMessage {
         };
         let mut extra = message.extra;
         // Claude's thinking, signature and redacted thinking, which the
-        // caller hands back on its next turn.
-        if let Some(blocks) =
+        // caller hands back on its next turn, ahead of the sealed state
+        // already placed there ([`crate::responses_upstream::seal_message`]).
+        if let Some(serde_json::Value::Array(mut blocks)) =
             aisix_gateway::reasoning_state::thinking_blocks(&message.reasoning_blocks)
         {
-            extra.insert("thinking_blocks".into(), blocks);
+            if let Some(serde_json::Value::Array(sealed)) = extra.remove("thinking_blocks") {
+                blocks.extend(sealed);
+            }
+            extra.insert("thinking_blocks".into(), blocks.into());
         }
         Self {
             role: role_to_str(message.role),
@@ -384,6 +388,11 @@ pub fn render_chunk(
     let choices = if usage_only {
         Vec::new()
     } else {
+        let mut extra = chunk.delta.extra;
+        let sealed = match extra.remove("thinking_blocks") {
+            Some(serde_json::Value::Array(sealed)) => sealed,
+            _ => Vec::new(),
+        };
         vec![StreamChoice {
             index: chunk.choice_index,
             delta: RenderedDelta {
@@ -398,10 +407,11 @@ pub fn render_chunk(
                         .reasoning_blocks
                         .iter()
                         .filter_map(aisix_gateway::reasoning_state::thinking_block_delta)
+                        .chain(sealed)
                         .collect::<Vec<_>>(),
                 )
                 .filter(|blocks| !blocks.is_empty()),
-                extra: chunk.delta.extra,
+                extra,
             },
             finish_reason: chunk
                 .finish_reason

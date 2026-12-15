@@ -125,7 +125,10 @@ fn envelope(value: &str, key: Option<&EnvelopeKey>) -> Option<Found> {
 
 /// `/v1/chat/completions`: decided by the latest assistant turn carrying
 /// reasoning state — a tool call recording the provider key that issued
-/// its thought signature, or Claude's `thinking_blocks`.
+/// its thought signature, reasoning items a Responses upstream returned
+/// (opened from the turn's `thinking_blocks` by
+/// [`crate::responses_upstream::open_replayed`]), or Claude's
+/// `thinking_blocks`.
 pub(crate) fn chat(req: &ChatFormat) -> Option<PinOrigin> {
     req.messages
         .iter()
@@ -137,6 +140,14 @@ pub(crate) fn chat(req: &ChatFormat) -> Option<PinOrigin> {
                 .and_then(Value::as_array)
                 .and_then(|calls| calls.iter().rev().find_map(tool_call_origin_tag))
                 .map(tag)
+                .or_else(|| {
+                    m.reasoning_blocks
+                        .iter()
+                        .rev()
+                        .filter(|item| item.claude_block().is_none())
+                        .find_map(|item| item.origin.provider_key.clone())
+                        .map(|key| Found::Pin(PinOrigin::ProviderKey(key)))
+                })
                 .or_else(|| {
                     m.reasoning_blocks
                         .iter()

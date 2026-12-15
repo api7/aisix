@@ -1607,6 +1607,11 @@ async fn dispatch(
     // `Arc<dyn Guardrail>`, which carries neither `applied()` nor the log.
     audit_out: &mut crate::usage_attr::GuardrailAudit,
 ) -> Result<Success, DispatchFailure> {
+    // Reasoning state a Responses upstream returned, sealed into a replayed
+    // turn's `thinking_blocks`, comes off the Claude state it parsed as
+    // before routing, caching or any target reads it.
+    let envelope_key = crate::job_ids::envelope_key(state, snapshot);
+    crate::responses_upstream::open_replayed(req, envelope_key.as_ref());
     if req.messages.is_empty() && !native_body.as_ref().is_some_and(gemini::has_execution) {
         // Refused ahead of model resolution, but a resolvable name still
         // reports the model it addressed, like every later refusal.
@@ -2426,6 +2431,11 @@ async fn dispatch(
                 crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
             }),
         );
+        let upstream = if wire == Wire::OpenAi {
+            crate::responses_upstream::seal_stream(upstream, envelope_key.clone())
+        } else {
+            upstream
+        };
         let sse_stream = build_sse_stream(
             wire,
             upstream,
@@ -3091,8 +3101,14 @@ async fn dispatch(
                         completion.min(u64::from(u32::MAX)) as u32,
                     );
                 }
-                let (mut response, captured_content) =
-                    Wire::for_target(client, false).unary(now, cached, req, content_cap);
+                let wire = Wire::for_target(client, false);
+                if wire == Wire::OpenAi {
+                    crate::responses_upstream::seal_message(
+                        &mut cached.message,
+                        envelope_key.as_ref(),
+                    );
+                }
+                let (mut response, captured_content) = wire.unary(now, cached, req, content_cap);
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -3759,6 +3775,9 @@ async fn dispatch(
             prompt_tokens_u32,
             completion_tokens_u32,
         );
+    }
+    if winner_wire == Wire::OpenAi {
+        crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
     let (mut response, captured_content) = winner_wire.unary(now, upstream, req, content_cap);
     // Header only when the gate was open — policy-disabled requests have

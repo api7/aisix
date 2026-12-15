@@ -61,6 +61,9 @@ pub enum RawWire {
     Gemini,
     /// A signed reasoning content part of a Chat Completions stream.
     OpenAi,
+    /// An OpenAI Responses API `reasoning` output item, whole: its
+    /// `encrypted_content` is what the upstream reads back on a later turn.
+    Responses,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

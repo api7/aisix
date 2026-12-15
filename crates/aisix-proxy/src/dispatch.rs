@@ -72,15 +72,42 @@ pub(crate) fn resolve_bridge(hub: &Hub, provider_key: &ProviderKey) -> Option<Ar
 pub(crate) enum ChatUpstream {
     DefaultBridge,
     Gemini,
+    /// The key's OpenAI Responses API, through
+    /// [`crate::responses_upstream`].
+    Responses,
     Unavailable,
 }
 
 /// Decide from the key of the concrete target, including every fallback attempt.
+///
+/// A key with Chat Completions disabled serves chat through Gemini when it
+/// declares `gemini`, else through the Responses API when it declares
+/// `responses`. An `azure-openai` key reads only
+/// `apis.chat_completions.enabled`: disabled, it serves chat through Azure's
+/// v1 Responses API, which it always serves.
 pub(crate) fn chat_upstream(key: &ProviderKey) -> ChatUpstream {
+    if is_azure_key(key) {
+        let disabled = key
+            .apis
+            .as_ref()
+            .and_then(|apis| apis.chat_completions.as_ref())
+            .is_some_and(|api| !api.enabled);
+        return if disabled {
+            ChatUpstream::Responses
+        } else {
+            ChatUpstream::DefaultBridge
+        };
+    }
     if key.openai_chat_endpoint().is_none_or(|api| api.enabled) {
         ChatUpstream::DefaultBridge
     } else if key.apis.as_ref().is_some_and(|apis| apis.gemini.is_some()) {
         ChatUpstream::Gemini
+    } else if key
+        .apis
+        .as_ref()
+        .is_some_and(|apis| apis.responses.is_some())
+    {
+        ChatUpstream::Responses
     } else {
         ChatUpstream::Unavailable
     }
@@ -92,6 +119,7 @@ pub(crate) fn resolve_chat_bridge(hub: &Hub, key: &ProviderKey) -> Option<Arc<dy
     match chat_upstream(key) {
         ChatUpstream::DefaultBridge => resolve_bridge(hub, key),
         ChatUpstream::Gemini => Some(Arc::clone(&GEMINI)),
+        ChatUpstream::Responses => Some(crate::responses_upstream::bridge(is_azure_key(key))),
         ChatUpstream::Unavailable => None,
     }
 }
