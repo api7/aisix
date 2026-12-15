@@ -822,11 +822,14 @@ fn anthropic_latest_turn_start(messages: &[Value]) -> usize {
 }
 
 /// Anthropic `content` is either a bare string or an array of typed
-/// blocks. Rewrites `text` blocks, `tool_result` nested content, and
-/// `tool_use` input objects; leaves image/document blocks alone.
+/// blocks. Rewrites `text` blocks, `tool_result` nested content,
+/// `tool_use` input objects, and, on the request, the text of an unsigned
+/// `thinking` block, which no upstream verifies; leaves image/document
+/// blocks alone.
 ///
 /// **Deliberate exception to "no write-back channel means block".** A
-/// `thinking` / `redacted_thinking` block is signed by the provider, so it
+/// signed `thinking` block (a non-empty `signature`) or a
+/// `redacted_thinking` block is signed by the provider, so it
 /// can be neither rewritten (the signature would no longer verify and the
 /// upstream rejects the replayed turn) nor, per the ruling on #1104,
 /// blocked. A mask-action hit inside one is FORWARDED UNCHANGED, for every
@@ -868,6 +871,12 @@ fn redact_anthropic_content(
                         offer_tool_name(chain, dir, block.get("name"));
                         if let Some(input) = block.get_mut("input") {
                             redact_value_strings(chain, dir, input, counts);
+                        }
+                    }
+                    // Generated reasoning is out of the output scope.
+                    Some("thinking") if dir.is_input() && !is_signed_thinking(block) => {
+                        if let Some(text) = block.get_mut("thinking") {
+                            apply_to_value_string(chain, dir, text, counts);
                         }
                     }
                     _ => {}
@@ -918,6 +927,15 @@ pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// Whether an Anthropic `thinking` block carries a provider signature, so
+/// the upstream verifies its text and it must be forwarded byte-identical.
+fn is_signed_thinking(block: &Value) -> bool {
+    block
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
 /// The plaintext of every signed reasoning block in an Anthropic request,
 /// for SCAN-ONLY submission to the segment pass
 /// ([`moderate_body_scanning`]).
@@ -942,6 +960,7 @@ pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
                 .filter_map(|m| m.get("content").and_then(Value::as_array))
                 .flatten()
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|b| is_signed_thinking(b))
                 .filter_map(|b| b.get("thinking").and_then(Value::as_str))
                 .filter(|t| !t.is_empty())
                 .map(|t| (t.to_owned(), false))

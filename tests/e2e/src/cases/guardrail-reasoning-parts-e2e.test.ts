@@ -23,11 +23,14 @@ import {
 //   - a mask rule rewrites an unsigned part before dispatch, and forwards a
 //     signed one byte-identical (rewriting signed reasoning would break the
 //     signature the upstream verifies);
-//   - a passthrough route scans both parts too.
+//   - a passthrough route scans both parts too;
+//   - on `/v1/messages`, a mask rule rewrites an unsigned `thinking` block
+//     and forwards a signed one byte-identical.
 
 const CALLER = "sk-reasoning-parts-e2e";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
 const MODEL = "reasoning-parts-model";
+const MESSAGES_MODEL = "reasoning-parts-messages-model";
 const BLOCKWORD = "reasoningpartforbidden";
 const LATEST_TURN_BLOCKWORD = "latestturnreasoningforbidden";
 const SEGMENT_BLOCKWORD = "segmentreasoningforbidden";
@@ -60,6 +63,7 @@ const historyWith = (parts: unknown[]) => [
 describe("input guardrails read replayed reasoning content parts", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let messagesUpstream: OpenAiUpstream | undefined;
   let proxy: ProxyClient | undefined;
   let etcdReachable = false;
 
@@ -69,6 +73,13 @@ describe("input guardrails read replayed reasoning content parts", () => {
     if (!etcdReachable) return;
 
     upstream = await startOpenAiUpstream();
+    messagesUpstream = await startOpenAiUpstream({
+      nonStreamBody: {
+        id: "msg_1", type: "message", role: "assistant", model: "relay-compat-x",
+        content: [{ type: "text", text: "Sunny." }], stop_reason: "end_turn", stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 1 },
+      },
+    });
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
 
@@ -82,6 +93,22 @@ describe("input guardrails read replayed reasoning content parts", () => {
       provider: "openai",
       model_name: "gpt-4o-mini",
       provider_key_id: pk.id,
+    });
+    // An Anthropic-compatible key (not Anthropic's own API, which drops
+    // unsigned thinking before dispatch), so `/v1/messages` is forwarded
+    // natively with every thinking block in it.
+    const messagesPk = await seed.createProviderKey({
+      display_name: "reasoning-parts-messages-pk",
+      provider: "byo",
+      adapter: "anthropic",
+      api_key: "sk-mock",
+      api_base: messagesUpstream.baseUrl,
+    });
+    await seed.createModel({
+      display_name: MESSAGES_MODEL,
+      provider: "byo",
+      model_name: "relay-compat-x",
+      provider_key_id: messagesPk.id,
     });
     await seed.createPassthroughRoute({
       name: "reasoning-parts-tunnel",
@@ -132,7 +159,7 @@ describe("input guardrails read replayed reasoning content parts", () => {
     // above is in the gateway's snapshot.
     await seed.createApiKey({
       key_hash: CALLER_HASH,
-      allowed_models: [MODEL],
+      allowed_models: [MODEL, MESSAGES_MODEL],
       allowed_routes: ["*"],
     });
 
@@ -143,6 +170,7 @@ describe("input guardrails read replayed reasoning content parts", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await messagesUpstream?.close();
   });
 
   async function expectBlocked(parts: unknown[]): Promise<void> {
@@ -187,6 +215,29 @@ describe("input guardrails read replayed reasoning content parts", () => {
     ]);
     expect(content[0]).toEqual(anthropicPart(`email ${MASKED} later`));
     expect(content[1]).toEqual(signed);
+  });
+
+  test("a mask rule rewrites an unsigned Messages thinking block and forwards a signed one unchanged", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const signed = anthropicPart(`signed note for ${EMAIL}`, "sig-anthropic");
+    const redacted = { type: "redacted_thinking", data: `opaque ${EMAIL}` };
+    const before = messagesUpstream!.receivedRequests.length;
+    const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json",
+        "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: MESSAGES_MODEL, max_tokens: 32,
+        messages: historyWith([anthropicPart(`email ${EMAIL} later`), signed, redacted]),
+      }),
+    });
+    expect(res.status, await res.text()).toBe(200);
+    expect(messagesUpstream!.receivedRequests.length).toBe(before + 1);
+    const sent = JSON.parse(messagesUpstream!.receivedRequests[before]!.body) as {
+      messages: Array<{ role: string; content: unknown[] }>;
+    };
+    const content = sent.messages.find((m) => m.role === "assistant")!.content;
+    expect(content.slice(0, 3)).toEqual([anthropicPart(`email ${MASKED} later`), signed, redacted]);
   });
 
   test("a segment-moderating block rule fires on signed reasoning parts", async (ctx) => {
