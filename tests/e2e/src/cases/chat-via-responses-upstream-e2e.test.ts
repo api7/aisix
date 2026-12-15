@@ -349,7 +349,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         { type: "message", role: "system", content: "Be brief." },
         { type: "message", role: "user", content: "Say hello." },
       ],
-      max_output_tokens: 64, temperature: 0.2, top_p: 0.9, reasoning: { effort: "low" },
+      max_output_tokens: 64, temperature: 0.2, top_p: 0.9, reasoning: { effort: "low", summary: "auto" },
       text: { format: { type: "json_schema", name: "greeting", schema: { type: "object" } } },
       user: "u-1", metadata: { team: "a" }, parallel_tool_calls: false,
     });

@@ -326,6 +326,18 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     if let Some(effort) = extra.get("reasoning_effort").filter(|v| !v.is_null()) {
         reasoning.insert("effort".into(), effort.clone());
     }
+    // The Responses API returns reasoning text only when a summary is asked
+    // for, so a caller that asked to see its reasoning gets one.
+    let asked = req.thoughts_requested
+        || aisix_gateway::chat::effort_asks_for_thoughts(
+            extra.get("reasoning").and_then(|r| r.get("effort")),
+        );
+    if asked
+        && !reasoning.contains_key("summary")
+        && reasoning.get("effort").and_then(Value::as_str) != Some("none")
+    {
+        reasoning.insert("summary".into(), "auto".into());
+    }
     if !reasoning.is_empty() {
         body.insert("reasoning".into(), reasoning.into());
     }
@@ -1444,6 +1456,44 @@ mod tests {
             json!(false)
         );
         assert!(serde_json::to_value(&req).unwrap().get("store").is_none());
+    }
+
+    #[test]
+    fn a_caller_asking_for_reasoning_gets_a_summary() {
+        let summary = |extra: Value, asked: bool| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut req = chat(body);
+            req.thoughts_requested = asked;
+            build_request(&req, "gpt-x", "pk", false)["reasoning"].clone()
+        };
+        assert_eq!(
+            summary(json!({"reasoning_effort": "high"}), true),
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert_eq!(
+            summary(json!({"reasoning": {"effort": "low"}}), false),
+            json!({"effort": "low", "summary": "auto"})
+        );
+        assert_eq!(
+            summary(
+                json!({"reasoning": {"effort": "low", "summary": "concise"}}),
+                true
+            ),
+            json!({"effort": "low", "summary": "concise"})
+        );
+        // An effort an operator mapping wrote, not the caller.
+        assert_eq!(
+            summary(json!({"reasoning_effort": "high"}), false),
+            json!({"effort": "high"})
+        );
+        assert_eq!(
+            summary(json!({"reasoning_effort": "none"}), true),
+            json!({"effort": "none"})
+        );
+        assert_eq!(summary(json!({}), false), Value::Null);
     }
 
     #[test]
