@@ -338,7 +338,7 @@ describe("the Provider Key Chat Completions surface", () => {
   test("sends additional tools as ordinary tools to a target whose Chat fallback is its Responses API", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
-    const response = await post(RESPONSES, { model: "compatible-only", input: [
+    const response = await post(RESPONSES, { model: "compatible-only", store: false, input: [
       { type: "additional_tools", role: "developer", tools: [
         { type: "function", name: "get_weather", parameters: { type: "object", properties: {} } },
       ] },
@@ -351,7 +351,23 @@ describe("the Provider Key Chat Completions surface", () => {
     expect(sent[0].body).toMatchObject({
       input: [{ type: "message", role: "user", content: ASK.content }],
       tools: [{ type: "function", name: "get_weather", parameters: { type: "object", properties: {} } }],
+      store: false,
     });
+  });
+
+  test("keeps a Responses caller's store off a Chat Completions upstream", async (ctx) => {
+    if (!app) return ctx.skip();
+    const offset = seen.length;
+    const response = await post(RESPONSES, { model: "legacy", store: false, input: [
+      { type: "additional_tools", role: "developer", tools: [
+        { type: "function", name: "get_weather", parameters: { type: "object", properties: {} } },
+      ] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: ASK.content }] },
+    ] });
+    expect(response.status).toBe(200);
+    const sent = seen.slice(offset);
+    expect(sent.map(({ url }) => url)).toEqual([DEFAULT_CHAT]);
+    expect(sent[0].body).not.toHaveProperty("store");
   });
 
   for (const stream of [false, true]) {

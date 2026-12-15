@@ -377,6 +377,9 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
             body.insert(key.clone(), value.clone());
         }
     }
+    if let Some(store) = req.responses_store {
+        body.entry("store").or_insert(store.into());
+    }
     Value::Object(body)
 }
 
@@ -1430,6 +1433,17 @@ mod tests {
                 "include": ["message.output_text.logprobs"],
             })
         );
+    }
+
+    #[test]
+    fn a_store_set_on_the_responses_ingress_goes_back_up() {
+        let mut req = chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}));
+        req.responses_store = Some(false);
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["store"],
+            json!(false)
+        );
+        assert!(serde_json::to_value(&req).unwrap().get("store").is_none());
     }
 
     #[test]
