@@ -76,11 +76,15 @@ describe("Provider Key request.drop_params", () => {
   const received: Array<{ path: string; body: any }> = [];
   let etcdReachable = false;
 
-  async function send(endpoint: string, body: unknown): Promise<{ path: string; body: any }> {
+  async function send(
+    endpoint: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<{ path: string; body: any }> {
     const before = received.length;
     const res = await fetch(`${app!.proxyUrl}${endpoint}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
     const text = await res.text();
@@ -103,6 +107,9 @@ describe("Provider Key request.drop_params", () => {
         if (path.endsWith("/converse-stream")) {
           res.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
           res.end(CONVERSE_STREAM);
+        } else if (path.endsWith("/count-tokens")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ inputTokens: 11 }));
         } else if (path.endsWith("/chat/completions")) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify(OPENAI_REPLY));
@@ -149,7 +156,7 @@ describe("Provider Key request.drop_params", () => {
         region: "us-east-1",
       }),
       api_base: base,
-      request: { drop_params: ["output_config.effort"] },
+      request: { drop_params: ["output_config.effort", "anthropic_beta"] },
     });
     const openai = await seed.createProviderKey({
       display_name: "drop-params-openai-pk",
@@ -239,6 +246,37 @@ describe("Provider Key request.drop_params", () => {
     // Structured output still reaches Converse.
     expect(JSON.stringify(sent.body)).toContain("person");
     expect(sent.body.messages[0].content[0].text).toBe("Name a person.");
+  });
+
+  test("/v1/messages to Claude on Bedrock drops a field the platform adds from the caller's headers", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await send(
+      "/v1/messages",
+      {
+        model: "drop-bedrock-claude",
+        max_tokens: 64,
+        output_config: { effort: "high" },
+        messages: [{ role: "user", content: "Hi" }],
+      },
+      { "anthropic-beta": "context-1m-2025-08-07" },
+    );
+    expect(sent.path).toMatch(/\/invoke$/);
+    expect(sent.body.anthropic_version).toBeDefined();
+    expect(sent.body.anthropic_beta).toBeUndefined();
+    expect(sent.body.output_config).toEqual({});
+  });
+
+  test("/v1/messages/count_tokens to Claude on Bedrock drops the path from the counted body", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await send("/v1/messages/count_tokens", {
+      model: "drop-bedrock-claude",
+      output_config: { effort: "high" },
+      messages: [{ role: "user", content: "Hi" }],
+    });
+    expect(sent.path).toMatch(/\/count-tokens$/);
+    const counted = JSON.parse(Buffer.from(sent.body.input.invokeModel.body, "base64").toString("utf8"));
+    expect(counted.messages).toBeDefined();
+    expect(counted.output_config).toEqual({});
   });
 
   test("chat to an OpenAI upstream drops a top-level and a nested field", async (ctx) => {

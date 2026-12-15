@@ -57,6 +57,10 @@ impl BedrockBridge {
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
         platform::shape_request(&mut body, Platform::Bedrock, betas);
+        // After the shaping, which can add fields of its own.
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
@@ -163,7 +167,10 @@ impl BedrockBridge {
         // ARN path, the model an application inference profile routes to.
         let capability = capability_id(upstream_id);
         let model_id = strip_region_prefix(&capability);
-        let invoke = platform::bedrock_count_tokens_invoke_body(&body);
+        let mut invoke = platform::bedrock_count_tokens_invoke_body(&body);
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut invoke, &r.drop_params);
+        }
         let bytes = Vec::from(
             aisix_gateway::json_body(&invoke)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,

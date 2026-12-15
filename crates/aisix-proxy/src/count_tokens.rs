@@ -1107,6 +1107,10 @@ async fn platform_count_tokens(
     if let Some(messages) = outbound.get_mut("messages") {
         aisix_gateway::tool_calls::strip_thought_signatures_in_body(messages);
     }
+    // The platform bridge applies `drop_params` again after its own shaping.
+    if let Some(r) = pk_entry.value.request.as_ref() {
+        aisix_provider_openai::overrides::apply_request_body_overrides(&mut outbound, r);
+    }
     let mut ctx = crate::dispatch::bridge_ctx(
         request_id,
         model_id,
