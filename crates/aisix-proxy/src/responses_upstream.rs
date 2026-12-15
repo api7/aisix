@@ -98,11 +98,10 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let stored = stores_response(&req);
         let (resp, legacy) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let body: Value = aisix_gateway::decode_success_body(resp, self.wire()).await?;
-        let response = response_into_chat(body, &ctx.provider_key_id, stored, self.wire())?;
+        let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
     }
 
@@ -111,13 +110,11 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let stored = stores_response(&req);
         let (resp, legacy) = self.send(req, ctx, true).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let stream = event_stream(
             aisix_gateway::upstream_sse_stream(resp),
             ctx.provider_key_id.clone(),
-            stored,
             self.wire(),
         );
         Ok(legacy.reply_stream(Box::pin(stream)))
@@ -659,22 +656,15 @@ fn text_format(format: &Value, gateway_strict_schema: bool) -> Option<Value> {
 
 // ─── Response ───────────────────────────────────────────────────────────────
 
-/// Whether the upstream keeps this response: the Responses API stores it
-/// unless the caller sends `store: false`.
-fn stores_response(req: &ChatFormat) -> bool {
-    req.extra.get("store") != Some(&Value::Bool(false))
-}
-
 /// The input item a returned `reasoning` item goes back as on a later turn:
-/// its id, which the upstream resolves to the stored item, its summary,
-/// and its `encrypted_content` when the upstream returned one. An id from
-/// an unstored response resolves to nothing, so it is left out, and an
-/// item with nothing else to resolve it by is not replayed at all.
-fn replayable(item: &Value, stored: bool) -> Option<Value> {
+/// its id, which the upstream resolves, its summary, and its
+/// `encrypted_content` when the upstream returned one. An item with
+/// neither an id nor encrypted content is not replayed.
+fn replayable(item: &Value) -> Option<Value> {
     let encrypted = item
         .get("encrypted_content")
         .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-    let id = item.get("id").filter(|_| stored);
+    let id = item.get("id");
     if id.is_none() && encrypted.is_none() {
         return None;
     }
@@ -831,7 +821,6 @@ fn reported_error(error: Option<&Value>, wire: UpstreamWire) -> BridgeError {
 fn response_into_chat(
     raw: Value,
     provider_key: &str,
-    stored: bool,
     wire: UpstreamWire,
 ) -> Result<ChatResponse, BridgeError> {
     match raw.get("status").and_then(Value::as_str) {
@@ -895,7 +884,7 @@ fn response_into_chat(
                 if !t.is_empty() {
                     reasoning.push(t);
                 }
-                items.extend(replayable(item, stored).map(|item| {
+                items.extend(replayable(item).map(|item| {
                     ReasoningItem::raw(origin(provider_key), RawWire::Responses, item)
                 }));
             }
@@ -957,8 +946,6 @@ struct StreamState {
     reasoning_items: u32,
     reasoning_streamed: bool,
     pending_separator: bool,
-    /// The upstream stores the response, so its reasoning item ids resolve.
-    stored: bool,
     /// A terminal `response.completed` / `response.incomplete` arrived.
     finished: bool,
 }
@@ -1076,7 +1063,7 @@ impl StreamState {
                 let item = event.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        if let Some(item) = replayable(item, self.stored) {
+                        if let Some(item) = replayable(item) {
                             let index = self.reasoning_items;
                             self.reasoning_items += 1;
                             let item = ReasoningItem::raw(
@@ -1199,14 +1186,13 @@ fn strip_nulls(value: &mut Value) {
 fn event_stream<S>(
     byte_stream: S,
     provider_key: String,
-    stored: bool,
     wire: UpstreamWire,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
-        let mut state = StreamState { provider_key, stored, ..Default::default() };
+        let mut state = StreamState { provider_key, ..Default::default() };
         let mut decoder = SseDecoder::new();
         let mut stream = Box::pin(byte_stream);
         let parse = |payload: &str| {
@@ -1467,21 +1453,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unstored_reasoning_id_is_not_replayed() {
+    fn a_reasoning_item_goes_back_by_id_with_what_it_carries() {
         let item = json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "t"}],
             "status": "completed"});
         assert_eq!(
-            replayable(&item, true),
+            replayable(&item),
             Some(
                 json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "t"}]})
             )
         );
-        assert_eq!(replayable(&item, false), None);
         let encrypted =
             json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"});
+        assert_eq!(replayable(&encrypted), Some(encrypted.clone()));
         assert_eq!(
-            replayable(&encrypted, false),
-            Some(json!({"type": "reasoning", "summary": [], "encrypted_content": "enc"}))
+            replayable(&json!({"type": "reasoning", "summary": []})),
+            None
         );
     }
 
@@ -1522,7 +1508,7 @@ mod tests {
             "usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4},
                       "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3}, "total_tokens": 17},
         });
-        let resp = response_into_chat(raw, "pk", true, UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.message.content.as_deref(), Some("hi"));
         assert_eq!(resp.message.extra["reasoning_content"], json!("think"));
         assert_eq!(
@@ -1568,7 +1554,7 @@ mod tests {
     fn a_background_run_is_not_an_answer() {
         let raw = json!({"status": "queued", "output": []});
         assert!(matches!(
-            response_into_chat(raw, "pk", true, UpstreamWire::OpenAI),
+            response_into_chat(raw, "pk", UpstreamWire::OpenAI),
             Err(BridgeError::InvalidRequest(_))
         ));
     }
@@ -1579,7 +1565,7 @@ mod tests {
             json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
         let raw = json!({"status": "completed", "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]}]}]});
-        let resp = response_into_chat(raw, "pk", true, UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(
             resp.logprobs,
             Some(json!({"content": [entry], "refusal": null}))
@@ -1587,7 +1573,7 @@ mod tests {
         let plain = json!({"status": "completed", "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": []}]}]});
         assert_eq!(
-            response_into_chat(plain, "pk", true, UpstreamWire::OpenAI)
+            response_into_chat(plain, "pk", UpstreamWire::OpenAI)
                 .unwrap()
                 .logprobs,
             None
@@ -1597,7 +1583,7 @@ mod tests {
     #[test]
     fn an_incomplete_response_finishes_on_length() {
         let raw = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []});
-        let resp = response_into_chat(raw, "pk", true, UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.finish_reason, FinishReason::Length);
     }
 

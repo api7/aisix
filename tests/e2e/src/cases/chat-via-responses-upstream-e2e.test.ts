@@ -15,9 +15,7 @@ import { startMockSls, waitForSlsLog, type MockSls } from "../harness/sls-mock.j
 // go only as the caller set them; each `reasoning` output item comes back to
 // the caller sealed (Chat: `thinking_blocks`, Messages: the thinking block's
 // `signature`) and returns by its id, ahead of its function call, to the key
-// that produced it — and to no other key. An id from a `store: false` turn
-// resolves to nothing upstream, so such a turn hands back only encrypted
-// reasoning it asked for.
+// that produced it — and to no other key.
 //
 // Responses API reference:
 // https://platform.openai.com/docs/api-reference/responses/create
@@ -58,8 +56,7 @@ interface Received {
 class ResponsesUpstream {
   readonly received: Received[] = [];
   private seq = 0;
-  // Reasoning item ids each resource stored, as the Responses API keeps a
-  // response unless `store` is false.
+  // Reasoning item ids each resource minted; an id it never minted is a 404.
   private readonly stored = new Map<string, Set<string>>([["oa", new Set()], ["az", new Set()]]);
   private constructor(private readonly server: Server) {}
 
@@ -135,7 +132,7 @@ class ResponsesUpstream {
       summary: [{ type: "summary_text", text: answered ? "Read the listing." : "Need the listing." }],
       ...((body.include ?? []).includes("reasoning.encrypted_content") ? { encrypted_content: `enc:${resource}:${n}` } : {}),
     };
-    if (body.store !== false) this.stored.get(resource)!.add(reasoning.id);
+    this.stored.get(resource)!.add(reasoning.id);
     const call = {
       type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "list_files", arguments: "{}",
       status: "completed",
@@ -380,23 +377,15 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
     });
   });
 
-  test("hands back no reasoning id from a store: false turn, only the encrypted reasoning it asked for", async (ctx) => {
+  test("replays a store: false turn's reasoning by id, with the encrypted content it asked for", async (ctx) => {
     if (!app) return ctx.skip();
     const ask = { role: "user", content: "What files are there?" };
-    const unstored = await sent(() => post("/v1/chat/completions", {
-      model: "oa-responses", messages: [ask], tools: [WEATHER_TOOL], store: false,
-    }));
-    expect(unstored.response.status, unstored.text).toBe(200);
-    expect(unstored.sent[0].body).toMatchObject({ store: false });
-    expect(unstored.sent[0].body.include).toBeUndefined();
-    const plain = JSON.parse(unstored.text).choices[0].message;
-    expect(plain.reasoning_content).toBe("Need the listing.");
-    expect(plain.thinking_blocks).toBeUndefined();
-
-    const encrypted = await sent(() => post("/v1/chat/completions", {
+    const first = await sent(() => post("/v1/chat/completions", {
       model: "oa-responses", messages: [ask], tools: [WEATHER_TOOL], store: false, include: ["reasoning.encrypted_content"],
     }));
-    const message = JSON.parse(encrypted.text).choices[0].message;
+    expect(first.response.status, first.text).toBe(200);
+    expect(first.sent[0].body).toMatchObject({ store: false, include: ["reasoning.encrypted_content"] });
+    const message = JSON.parse(first.text).choices[0].message;
     expect(message.thinking_blocks).toHaveLength(1);
     const second = await sent(() => post("/v1/chat/completions", {
       model: "oa-responses", tools: [WEATHER_TOOL], store: false, include: ["reasoning.encrypted_content"],
@@ -408,7 +397,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
     }));
     expect(second.response.status, second.text).toBe(200);
     expect(second.sent[0].body.input[1]).toEqual({
-      type: "reasoning", summary: [{ type: "summary_text", text: "Need the listing." }],
+      type: "reasoning", id: expect.stringMatching(/^rs_\d+$/),
+      summary: [{ type: "summary_text", text: "Need the listing." }],
       encrypted_content: expect.stringMatching(/^enc:oa:/),
     });
   });
