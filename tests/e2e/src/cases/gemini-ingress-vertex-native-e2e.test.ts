@@ -78,6 +78,7 @@ describe("Gemini ingress: Gemini on Vertex AI", () => {
   let sls: MockSls | undefined;
   const upstreams: Record<string, OpenAiUpstream> = {};
   const keyIds: Record<string, string> = {};
+  let releaseFirstEvent: () => void = () => {};
 
   /** `value` with every `thoughtSignature` as the gateway tags it for `alias`'s provider key. */
   function tagged<T>(value: T, alias: string): T {
@@ -100,7 +101,10 @@ describe("Gemini ingress: Gemini on Vertex AI", () => {
     upstreams.tools = await startOpenAiUpstream({
       scriptedResponses: [{ nonStreamBody: ANSWER }, { nonStreamBody: FINAL }],
     });
-    upstreams.stream = await startOpenAiUpstream({ streamEvents: STREAM.map((f) => JSON.stringify(f)) });
+    upstreams.stream = await startOpenAiUpstream({
+      streamEvents: STREAM.map((f) => JSON.stringify(f)),
+      afterFirstEvent: new Promise<void>((resolve) => { releaseFirstEvent = resolve; }),
+    });
     upstreams.error = await startOpenAiUpstream({ status: 400, errorBody: VERTEX_ERROR });
     upstreams.claude = await startOpenAiUpstream({});
     upstreams.enterprise = await startOpenAiUpstream({ nonStreamBody: FINAL });
@@ -131,6 +135,7 @@ describe("Gemini ingress: Gemini on Vertex AI", () => {
   });
 
   afterAll(async () => {
+    releaseFirstEvent();
     await app?.exit();
     await Promise.all(Object.values(upstreams).map((u) => u.close()));
     await sls?.close();
@@ -187,7 +192,25 @@ describe("Gemini ingress: Gemini on Vertex AI", () => {
     const res = await call("/v1beta/models/vertex-stream:streamGenerateContent?alt=sse", ASK);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toMatch(/text\/event-stream/);
-    const frames = (await res.text()).split(/\r?\n/).filter((l) => l.startsWith("data:"))
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let wire = "";
+    try {
+      // Vertex holds its second frame until the first one reached the client.
+      while (!/^data:[^\n]*\r?\n\r?\n/m.test(wire)) {
+        const { done, value } = await reader.read();
+        expect(done).toBe(false);
+        wire += value;
+      }
+      expect(JSON.parse(wire.match(/^data:([^\n]*)/m)![1])).toEqual(tagged(STREAM[0], "stream"));
+    } finally {
+      releaseFirstEvent();
+    }
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      wire += value;
+    }
+    const frames = wire.split(/\r?\n/).filter((l) => l.startsWith("data:"))
       .map((l) => JSON.parse(l.slice(5)));
     expect(frames).toEqual(tagged(STREAM, "stream"));
     const [sent] = upstreams.stream.receivedRequests;
