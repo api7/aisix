@@ -4497,7 +4497,10 @@ impl AnthropicSseEncoder {
             // client reads the turn's last block as its answer.
             if self.text_block_index.is_none()
                 && !tool_block_open
-                && self.carrier.as_ref().is_some_and(StateCarrier::has_unsent_items)
+                && self
+                    .carrier
+                    .as_ref()
+                    .is_some_and(StateCarrier::has_unsent_items)
             {
                 self.flush_carrier(&mut events);
             }
