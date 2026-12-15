@@ -88,7 +88,12 @@ use crate::cooldown::decide_cooldown;
 
 enum ChatTarget<'a> {
     Bridge(Arc<dyn aisix_gateway::Bridge>),
-    Gemini(&'a serde_json::Value),
+    /// The Gemini ingress body, forwarded natively: to the key's Gemini API
+    /// when `platform` is `None`, else to that bridge's own Gemini routes.
+    Gemini {
+        raw: &'a serde_json::Value,
+        platform: Option<Arc<dyn aisix_gateway::Bridge>>,
+    },
 }
 
 impl<'a> ChatTarget<'a> {
@@ -101,17 +106,31 @@ impl<'a> ChatTarget<'a> {
         if let Some(raw) = gemini_body.filter(|_| {
             crate::dispatch::serves_natively_with(model, Some(key), aisix_core::ApiSurface::Gemini)
         }) {
-            return Some(Self::Gemini(raw));
+            return Some(Self::Gemini {
+                raw,
+                platform: None,
+            });
         }
         let bridge = crate::dispatch::resolve_chat_bridge(&state.hub, key)?;
-        if gemini_body.is_some() && !matches!(bridge.wire_protocol(), "openai" | "azure-openai") {
-            return None;
+        if let Some(raw) = gemini_body {
+            if model
+                .upstream_model()
+                .is_some_and(|m| bridge.serves_gemini_generate_content(m))
+            {
+                return Some(Self::Gemini {
+                    raw,
+                    platform: Some(bridge),
+                });
+            }
+            if !matches!(bridge.wire_protocol(), "openai" | "azure-openai") {
+                return None;
+            }
         }
         Some(Self::Bridge(bridge))
     }
 
     fn wire(&self, client: &ClientContext) -> Wire {
-        Wire::for_target(client, matches!(self, Self::Gemini(_)))
+        Wire::for_target(client, matches!(self, Self::Gemini { .. }))
     }
 
     async fn chat(
@@ -120,8 +139,13 @@ impl<'a> ChatTarget<'a> {
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
         match self {
-            Self::Gemini(raw) => {
-                gemini::native::chat(ctx, &gemini::with_model_effort(raw, &ctx.model)).await
+            Self::Gemini { raw, platform } => {
+                gemini::native::chat(
+                    ctx,
+                    &gemini::with_model_effort(raw, &ctx.model),
+                    platform.as_deref(),
+                )
+                .await
             }
             Self::Bridge(_) if req.messages.is_empty() => Err(BridgeError::InvalidRequest(
                 "contents has no messages representable in Chat Completions".into(),
@@ -136,8 +160,13 @@ impl<'a> ChatTarget<'a> {
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<aisix_gateway::ChatChunkStream, BridgeError> {
         match self {
-            Self::Gemini(raw) => {
-                gemini::native::chat_stream(ctx, &gemini::with_model_effort(raw, &ctx.model)).await
+            Self::Gemini { raw, platform } => {
+                gemini::native::chat_stream(
+                    ctx,
+                    &gemini::with_model_effort(raw, &ctx.model),
+                    platform.as_deref(),
+                )
+                .await
             }
             Self::Bridge(_) if req.messages.is_empty() => Err(BridgeError::InvalidRequest(
                 "contents has no messages representable in Chat Completions".into(),

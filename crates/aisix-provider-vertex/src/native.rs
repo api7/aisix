@@ -4,6 +4,10 @@
 //! caller's body reaches Claude as it was sent, apart from what
 //! [`aisix_provider_anthropic::platform::shape_request`] adapts, and the
 //! response — JSON or Anthropic SSE — comes back as Vertex AI sent it.
+//!
+//! The Gemini ingress reaches Gemini on Vertex AI the same way, on the
+//! `google` publisher's `:generateContent` / `:streamGenerateContent`
+//! routes; this module only names the route and its credentials.
 
 use std::time::Instant;
 
@@ -21,6 +25,10 @@ use super::{
 
 pub(super) fn serves_anthropic_messages(upstream_id: &str) -> bool {
     VertexPublisher::from_upstream_id(upstream_id) == Some(VertexPublisher::Anthropic)
+}
+
+pub(super) fn serves_gemini_generate_content(upstream_id: &str) -> bool {
+    VertexPublisher::from_upstream_id(upstream_id) == Some(VertexPublisher::Google)
 }
 
 impl VertexBridge {
@@ -57,6 +65,50 @@ impl VertexBridge {
                 ))
             },
         )
+    }
+
+    /// The same URLs [`Self::chat_gemini`] and [`Self::chat_gemini_stream`]
+    /// post to, under the same cache rows.
+    pub(super) async fn gemini_route(
+        &self,
+        ctx: &BridgeContext,
+        streaming: bool,
+    ) -> Result<(aisix_gateway::url_cache::EndpointUrl, http::HeaderMap), BridgeError> {
+        let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
+        let model = upstream_model(ctx)?;
+        validate_url_token("project", &creds.project)?;
+        validate_url_token("region", &creds.region)?;
+        validate_url_token("upstream_id", model)?;
+        let (action, method) = if streaming {
+            (
+                "vertex/gemini-stream-generate",
+                "streamGenerateContent?alt=sse",
+            )
+        } else {
+            ("vertex/gemini-generate", "generateContent")
+        };
+        let url = aisix_gateway::url_cache::cached_model_endpoint_url(
+            self.url_cache_key(ctx),
+            action,
+            model,
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &creds.project,
+                &creds.region,
+            ],
+            || {
+                let base =
+                    self.resolve_api_base(&creds.region, ctx.provider_key.api_base.as_deref())?;
+                Ok::<_, BridgeError>(format!(
+                    "{base}/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:{method}",
+                    project = creds.project,
+                    region = creds.region,
+                ))
+            },
+        )?;
+        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
+        Ok((url, headers))
     }
 
     pub(super) async fn native_messages(

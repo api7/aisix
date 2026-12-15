@@ -722,6 +722,18 @@ impl Bridge for VertexBridge {
         self.native_count_tokens(body, ctx).await
     }
 
+    fn serves_gemini_generate_content(&self, upstream_model: &str) -> bool {
+        native::serves_gemini_generate_content(upstream_model)
+    }
+
+    async fn gemini_generate_content_route(
+        &self,
+        ctx: &BridgeContext,
+        streaming: bool,
+    ) -> Result<(aisix_gateway::url_cache::EndpointUrl, HeaderMap), BridgeError> {
+        self.gemini_route(ctx, streaming).await
+    }
+
     async fn chat_cow(
         &self,
         req: std::borrow::Cow<'_, ChatFormat>,

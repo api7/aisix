@@ -1,4 +1,5 @@
-//! Google AI Studio's generateContent wire, also used by streamGenerateContent.
+//! Google AI Studio's generateContent wire, also used by streamGenerateContent,
+//! and the same wire on a platform's own Gemini routes (Gemini on Vertex AI).
 //! <https://ai.google.dev/api/generate-content>
 
 use std::{borrow::Cow, collections::HashMap, time::Instant};
@@ -105,7 +106,11 @@ pub(crate) fn request_headers(
             .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
     );
     aisix_gateway::apply_request_headers(&mut headers, ctx).note_auth_source("x-goog-api-key");
+    forward_client_headers(&mut headers, ctx);
+    Ok(headers)
+}
 
+fn forward_client_headers(headers: &mut HeaderMap, ctx: &UpstreamHeaderContext<'_>) {
     if let Some(inbound) = ctx.client_headers {
         for name in ["user-agent", "x-goog-api-client"] {
             if let Some(value) = inbound.get(name) {
@@ -113,7 +118,6 @@ pub(crate) fn request_headers(
             }
         }
     }
-    Ok(headers)
 }
 
 enum Generation {
@@ -122,15 +126,34 @@ enum Generation {
     ChatStream,
 }
 
+/// `platform` is the bridge that serves the model on its own Gemini routes
+/// (Gemini on Vertex AI); `None` sends to the provider key's Gemini API base.
 async fn send(
     ctx: &BridgeContext,
     mut body: Cow<'_, Value>,
     generation: Generation,
+    platform: Option<&dyn Bridge>,
 ) -> Result<reqwest::Response, BridgeError> {
     let pk = &ctx.provider_key;
-    let key = crate::dispatch::require_api_key(pk, &ctx.model)
-        .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
-    let mut headers = request_headers(key, &ctx.request_id, &ctx.header_ctx())?;
+    let model = upstream_model(ctx)?;
+    let streaming = !matches!(generation, Generation::Once);
+    let (url, mut headers) = match platform {
+        Some(platform) => {
+            let (url, mut headers) = platform
+                .gemini_generate_content_route(ctx, streaming)
+                .await?;
+            forward_client_headers(&mut headers, &ctx.header_ctx());
+            (url, headers)
+        }
+        None => {
+            let key = crate::dispatch::require_api_key(pk, &ctx.model)
+                .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
+            (
+                EndpointUrl::Parsed(endpoint(pk, model, streaming)?),
+                request_headers(key, &ctx.request_id, &ctx.header_ctx())?,
+            )
+        }
+    };
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
         apply_param_renames(body, &overrides.param_renames);
@@ -148,11 +171,8 @@ async fn send(
         }
         apply_default_body_fields(body, &overrides.default_body_fields);
     }
-    let model = upstream_model(ctx)?;
-    let streaming = !matches!(generation, Generation::Once);
-    let url = endpoint(pk, model, streaming)?;
     let preserve_framing = matches!(generation, Generation::ChatStream)
-        && url.scheme() == "https"
+        && matches!(&url, EndpointUrl::Parsed(url) if url.scheme() == "https")
         && headers.get(header::ACCEPT_ENCODING).is_none_or(|value| {
             value
                 .as_bytes()
@@ -178,10 +198,7 @@ async fn send(
     } else {
         crate::http_client::client_for(conn.as_ref())
     };
-    let mut request = EndpointUrl::Parsed(url)
-        .post_on(&client)
-        .headers(headers)
-        .body(bytes);
+    let mut request = url.post_on(&client).headers(headers).body(bytes);
     if !streaming {
         if let Some(deadline) = ctx.deadline {
             request = request.timeout(deadline);
@@ -307,7 +324,7 @@ async fn send_chat(
     } else {
         Generation::Once
     };
-    let response = send(&charged, Cow::Owned(body), generation).await?;
+    let response = send(&charged, Cow::Owned(body), generation, None).await?;
     Ok((response, legacy))
 }
 
@@ -610,11 +627,16 @@ fn tag_signatures(candidate: &mut Value, provider_key: &str) {
     }
 }
 
-pub(crate) async fn chat(ctx: &BridgeContext, body: &Value) -> Result<ChatResponse, BridgeError> {
+pub(crate) async fn chat(
+    ctx: &BridgeContext,
+    body: &Value,
+    platform: Option<&dyn Bridge>,
+) -> Result<ChatResponse, BridgeError> {
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
         Generation::Once,
+        platform,
     )
     .await?;
     let header_tier = gemini_header_service_tier(resp.headers());
@@ -702,11 +724,13 @@ pub(crate) fn render_response(resp: &ChatResponse) -> Value {
 pub(crate) async fn chat_stream(
     ctx: &BridgeContext,
     body: &Value,
+    platform: Option<&dyn Bridge>,
 ) -> Result<ChatChunkStream, BridgeError> {
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
         Generation::NativeStream,
+        platform,
     )
     .await?;
     let provider_key = ctx.provider_key_id.clone();
