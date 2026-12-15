@@ -708,8 +708,24 @@ fn input_file_block(part: &Value) -> Option<Value> {
 
 /// `input_audio` → the chat `input_audio` part (`data` + `format`).
 fn input_audio_block(part: &Value) -> Option<Value> {
-    // The Responses part nests the pair under `input_audio`; tolerate the
-    // flattened spelling some clients send.
+    // The Responses API reads inline audio as a `data:` URL in `audio_url`.
+    if let Some((media, data)) = part
+        .get("audio_url")
+        .and_then(Value::as_str)
+        .and_then(|url| url.strip_prefix("data:audio/"))
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        let format = match media {
+            "mpeg" | "mp3" => "mp3",
+            "x-wav" | "wave" => "wav",
+            other => other,
+        };
+        return Some(
+            json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}),
+        );
+    }
+    // The SDK's typed part nests the pair under `input_audio`; tolerate
+    // the flattened spelling some clients send.
     let src = part.get("input_audio").unwrap_or(part);
     let mut audio = Map::new();
     for key in ["data", "format"] {
@@ -3715,6 +3731,22 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_url_audio_part_becomes_chat_input_audio() {
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,AAA="})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}))
+        );
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}}))
+        );
+    }
 
     const PREFIX_FOR_TEST: &str = aisix_gateway::reasoning_envelope::PREFIX;
 
