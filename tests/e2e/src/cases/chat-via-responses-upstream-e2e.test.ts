@@ -62,6 +62,9 @@ class ResponsesUpstream {
       void self!.handle(req).then(({ status, body, sse }) => {
         res.writeHead(status, { "content-type": sse ? "text/event-stream" : "application/json" });
         res.end(sse ?? JSON.stringify(body));
+      }, (error: unknown) => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `mock upstream failed: ${String(error)}` } }));
       });
     });
     self = new ResponsesUpstream(server);
@@ -159,7 +162,9 @@ class ResponsesUpstream {
         );
       }
     });
-    if (text.includes("fail mid-stream")) {
+    if (text.includes("cut off mid-stream")) {
+      // The body ends with no terminal event.
+    } else if (text.includes("fail mid-stream")) {
       frames.push({ type: "response.failed", response: { ...response, status: "failed", output: [],
         error: { code: "server_error", message: "The model failed." } } });
     } else {
@@ -420,7 +425,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(input).toEqual([
           { type: "message", role: "user", content: "What files are there?" },
           { type: "reasoning", id: expect.any(String), encrypted_content: expect.stringMatching(new RegExp(`^enc:${firstReasoning}:`)),
-            summary: [{ type: "summary_text", text: "Need the listing." }] },
+            summary: [] },
           { type: "function_call", call_id: turn.calls[0].id, name: "list_files", arguments: "{}" },
           { type: "function_call_output", call_id: turn.calls[0].id, output: "a.txt b.txt" },
         ]);
@@ -535,6 +540,21 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
     expect(text).toContain("The model failed.");
     expect(text).not.toContain("data: [DONE]");
   });
+
+  for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+    test(`reports a ${path} stream the upstream cut off as aborted`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const response = await post(path, {
+        model: "oa-responses", stream: true, max_tokens: 64, messages: [{ role: "user", content: "cut off mid-stream" }],
+      });
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).toContain("Hello there.");
+      expect(text).toContain("event: error");
+      expect(text).not.toContain("data: [DONE]");
+      expect(text).not.toContain("event: message_stop");
+    });
+  }
 
   test("keeps Chat Completions for a key that declares no APIs, and refuses a chat-off key without Responses", async (ctx) => {
     if (!app) return ctx.skip();

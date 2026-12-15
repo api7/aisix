@@ -301,6 +301,15 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
         let mut web_search = json!({"type": "web_search"});
         if let (Some(target), Some(options)) = (web_search.as_object_mut(), options.as_object()) {
             target.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // Chat nests an approximate location one level deeper.
+            if let Some(location) = target
+                .get_mut("user_location")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(Value::Object(approximate)) = location.remove("approximate") {
+                    location.extend(approximate);
+                }
+            }
         }
         tools.push(web_search);
     }
@@ -457,7 +466,15 @@ fn restored_reasoning<'a>(
             } if !provider_key.is_empty()
                 && item.origin.provider_key.as_deref() == Some(provider_key) =>
             {
-                Some(block.clone())
+                // `encrypted_content` carries the state; the readable text
+                // goes back to no upstream, so no input guardrail has to
+                // read it.
+                let mut block = block.clone();
+                if let Some(item) = block.as_object_mut() {
+                    item.insert("summary".into(), json!([]));
+                    item.remove("content");
+                }
+                Some(block)
             }
             _ => None,
         })
@@ -763,8 +780,21 @@ fn response_into_chat(
     provider_key: &str,
     wire: UpstreamWire,
 ) -> Result<ChatResponse, BridgeError> {
-    if raw.get("status").and_then(Value::as_str) == Some("failed") {
-        return Err(reported_error(raw.get("error"), wire));
+    match raw.get("status").and_then(Value::as_str) {
+        Some("failed") => return Err(reported_error(raw.get("error"), wire)),
+        // A background run answers before it has any output.
+        Some(status @ ("queued" | "in_progress")) => {
+            return Err(BridgeError::UpstreamInBand {
+                status: None,
+                message: format!(
+                    "the upstream answered with a response still {status}; \
+                     a chat request cannot wait for a background run"
+                ),
+                parsed: None,
+                wire,
+            });
+        }
+        _ => {}
     }
     let mut text = String::new();
     let mut refusal = String::new();
@@ -877,6 +907,8 @@ struct StreamState {
     reasoning_items: u32,
     reasoning_streamed: bool,
     pending_separator: bool,
+    /// A terminal `response.completed` / `response.incomplete` arrived.
+    finished: bool,
 }
 
 impl StreamState {
@@ -1074,6 +1106,7 @@ impl StreamState {
                 if let Some(tier) = service_tier(response) {
                     self.service_tier = Some(tier);
                 }
+                self.finished = true;
                 let mut last = self.chunk(ChatDelta::default());
                 last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
                 last.usage = usage(response)?;
@@ -1142,6 +1175,9 @@ where
             for chunk in state.on_event(&parse(&payload)?, wire)? {
                 yield chunk;
             }
+        }
+        if !state.finished {
+            Err(BridgeError::StreamAborted)?;
         }
     }
 }
@@ -1386,7 +1422,10 @@ mod tests {
             item.clone(),
         )];
         let same = build_request(&req, "g", "pk-a", false);
-        assert_eq!(same["input"][1], item);
+        assert_eq!(
+            same["input"][1],
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"})
+        );
         assert_eq!(same["input"][2]["type"], json!("function_call"));
         let other = build_request(&req, "g", "pk-b", false);
         assert_eq!(other["input"][1]["type"], json!("function_call"));
@@ -1418,6 +1457,26 @@ mod tests {
         assert_eq!(resp.usage.completion_tokens, 7);
         assert_eq!(resp.usage.reasoning_tokens, 3);
         assert_eq!(resp.usage.upstream_total_tokens, 17);
+    }
+
+    #[test]
+    fn a_chat_location_moves_up_into_the_web_search_tool() {
+        let req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "web_search_options": {"search_context_size": "low",
+                "user_location": {"type": "approximate", "approximate": {"country": "US", "city": "Austin"}}}}),
+        );
+        assert_eq!(
+            build_request(&req, "g", "pk", false)["tools"],
+            json!([{"type": "web_search", "search_context_size": "low",
+                "user_location": {"type": "approximate", "country": "US", "city": "Austin"}}])
+        );
+    }
+
+    #[test]
+    fn a_background_run_is_not_an_answer() {
+        let raw = json!({"status": "queued", "output": []});
+        assert!(response_into_chat(raw, "pk", UpstreamWire::OpenAI).is_err());
     }
 
     #[test]

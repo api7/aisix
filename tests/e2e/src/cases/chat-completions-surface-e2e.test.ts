@@ -320,7 +320,8 @@ describe("the Provider Key Chat Completions surface", () => {
     ]);
   });
   for (const [path, content, expectedUrl] of [
-    [CHAT, { messages: [ASK] }, GEMINI + ":generateContent"],
+    // Chat disabled, Responses declared: chat goes to its Responses API.
+    [CHAT, { messages: [ASK] }, NATIVE_RESPONSES],
     [MESSAGES, { messages: [ASK], max_tokens: 32 }, NATIVE_MESSAGES],
     [RESPONSES, { input: ASK.content }, NATIVE_RESPONSES],
   ] as const) {
@@ -334,7 +335,7 @@ describe("the Provider Key Chat Completions surface", () => {
     });
   }
 
-  test("skips native Responses when the target cannot read additional tools or use the Chat fallback", async (ctx) => {
+  test("sends additional tools as ordinary tools to a target whose Chat fallback is its Responses API", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
     const response = await post(RESPONSES, { model: "compatible-only", input: [
@@ -344,8 +345,13 @@ describe("the Provider Key Chat Completions surface", () => {
       { type: "message", role: "user", content: [{ type: "input_text", text: ASK.content }] },
     ] });
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ output: [{ content: [{ text: GEMINI_ANSWER }] }] });
-    expect(seen.slice(offset).map(({ url }) => url)).toEqual([GEMINI + ":generateContent"]);
+    expect(await response.json()).toMatchObject({ output: [{ content: [{ text: "Native Responses." }] }] });
+    const sent = seen.slice(offset);
+    expect(sent.map(({ url }) => url)).toEqual([NATIVE_RESPONSES]);
+    expect(sent[0].body).toMatchObject({
+      input: [{ type: "message", role: "user", content: ASK.content }],
+      tools: [{ type: "function", name: "get_weather", parameters: { type: "object", properties: {} } }],
+    });
   });
 
   for (const stream of [false, true]) {
