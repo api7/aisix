@@ -262,6 +262,8 @@ an API7-hosted commercial control plane.
   <em>The AISIX Enterprise and AISIX Cloud dashboard — overview metrics, multi-provider models, guardrails, budgets, and observability exporters across all your gateways.</em>
   <br><br>
   <a href="https://aisix.api7.cloud/signup"><b>Sign up for an AISIX Cloud trial</b></a>
+  <br>
+  You need an invite code to create an organization. <a href="https://api7.ai/contact">Contact API7.ai</a> to request one.
 </p>
 
 | | AISIX OSS (this repo) | AISIX Enterprise | [AISIX Cloud](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud) |
