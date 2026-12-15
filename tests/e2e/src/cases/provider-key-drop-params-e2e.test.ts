@@ -110,6 +110,9 @@ describe("Provider Key request.drop_params", () => {
         } else if (path.includes("titan-embed")) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ embedding: [0.1, 0.2], inputTextTokenCount: 2 }));
+        } else if (path.includes("cohere.embed")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "e", embeddings: [[0.1, 0.2]], texts: ["hello"], response_type: "embeddings_floats" }));
         } else if (path.endsWith("/count-tokens")) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ inputTokens: 11 }));
@@ -171,7 +174,7 @@ describe("Provider Key request.drop_params", () => {
         region: "us-east-1",
       }),
       api_base: base,
-      request: { default_body_fields: { normalize: false }, drop_params: ["dimensions"] },
+      request: { default_body_fields: { normalize: false }, drop_params: ["dimensions", "truncate"] },
     });
     const openai = await seed.createProviderKey({
       display_name: "drop-params-openai-pk",
@@ -187,6 +190,7 @@ describe("Provider Key request.drop_params", () => {
       ["drop-bedrock-claude", "bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0", bedrock.id],
       ["drop-openai", "openai", "gpt-5", openai.id],
       ["drop-bedrock-titan", "bedrock", "amazon.titan-embed-text-v2:0", bedrockEmbed.id],
+      ["drop-bedrock-cohere", "bedrock", "cohere.embed-english-v3", bedrockEmbed.id],
     ] as const) {
       await seed.createModel({ display_name: alias, provider, model_name: name, provider_key_id: pk });
     }
@@ -302,6 +306,15 @@ describe("Provider Key request.drop_params", () => {
     expect(sent.body.inputText).toBe("hello");
     expect(sent.body.normalize).toBe(false);
     expect(sent.body.dimensions).toBeUndefined();
+  });
+
+  test("embeddings to Cohere on Bedrock apply default_body_fields and drop_params", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await send("/v1/embeddings", { model: "drop-bedrock-cohere", input: ["hello"], truncate: "END" });
+    expect(sent.path).toMatch(/cohere\.embed-english-v3\/invoke$/);
+    expect(sent.body.texts).toEqual(["hello"]);
+    expect(sent.body.normalize).toBe(false);
+    expect(sent.body.truncate).toBeUndefined();
   });
 
   test("chat to an OpenAI upstream drops a top-level and a nested field", async (ctx) => {
