@@ -233,8 +233,6 @@ impl ResponsesChatBridge {
 const DROPPED_FIELDS: &[&str] = &[
     "n",
     "stop",
-    "logprobs",
-    "top_logprobs",
     "presence_penalty",
     "frequency_penalty",
     "seed",
@@ -257,6 +255,8 @@ const MAPPED_FIELDS: &[&str] = &[
     "tools",
     "tool_choice",
     "web_search_options",
+    "logprobs",
+    "top_logprobs",
     "store",
     "include",
     "reasoning",
@@ -365,10 +365,19 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let encrypted = Value::from("reasoning.encrypted_content");
-    if !include.contains(&encrypted) {
-        include.push(encrypted);
+    if extra.get("logprobs") == Some(&Value::Bool(true)) {
+        include.push("message.output_text.logprobs".into());
     }
+    if let Some(top) = extra.get("top_logprobs").filter(|v| !v.is_null()) {
+        body.insert("top_logprobs".into(), top.clone());
+    }
+    include.push("reasoning.encrypted_content".into());
+    let mut seen = Vec::with_capacity(include.len());
+    include.retain(|v| {
+        let new = !seen.contains(v);
+        seen.push(v.clone());
+        new
+    });
     body.insert("include".into(), include.into());
 
     for (key, value) in extra {
@@ -683,6 +692,24 @@ fn reasoning_item_text(item: &Value) -> String {
 
 const REASONING_SEPARATOR: &str = "\n\n";
 
+/// The token log probabilities on an `output_text` part or delta event,
+/// which share the Chat Completions entry shape (`token`, `logprob`,
+/// `bytes`, `top_logprobs`).
+fn token_logprobs(value: &Value) -> impl Iterator<Item = Value> + '_ {
+    value
+        .get("logprobs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .cloned()
+}
+
+/// A choice's `logprobs` in the Chat Completions shape; `None` when the
+/// upstream returned none.
+fn chat_logprobs(content: Vec<Value>) -> Option<Value> {
+    (!content.is_empty()).then(|| json!({"content": content, "refusal": null}))
+}
+
 /// A Responses `url_citation` annotation in the Chat Completions shape.
 fn chat_annotation(annotation: &Value) -> Option<Value> {
     if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
@@ -797,6 +824,7 @@ fn response_into_chat(
         _ => {}
     }
     let mut text = String::new();
+    let mut logprobs = Vec::new();
     let mut refusal = String::new();
     let mut annotations = Vec::new();
     let mut reasoning = Vec::new();
@@ -821,6 +849,7 @@ fn response_into_chat(
                             text.push_str(
                                 part.get("text").and_then(Value::as_str).unwrap_or_default(),
                             );
+                            logprobs.extend(token_logprobs(part));
                             annotations.extend(
                                 part.get("annotations")
                                     .and_then(Value::as_array)
@@ -887,7 +916,7 @@ fn response_into_chat(
             .to_owned(),
         message,
         finish_reason,
-        logprobs: None,
+        logprobs: chat_logprobs(logprobs),
         more_choices: Vec::new(),
         usage,
         service_tier: service_tier(&raw),
@@ -1077,11 +1106,14 @@ impl StreamState {
             }
             "response.output_text.delta" => {
                 let delta = str_of("delta");
-                if !delta.is_empty() {
-                    out.push(self.chunk(ChatDelta {
-                        content: Some(delta.into()),
+                let logprobs = chat_logprobs(token_logprobs(event).collect());
+                if !delta.is_empty() || logprobs.is_some() {
+                    let mut chunk = self.chunk(ChatDelta {
+                        content: (!delta.is_empty()).then(|| delta.into()),
                         ..Default::default()
-                    }));
+                    });
+                    chunk.logprobs = logprobs;
+                    out.push(chunk);
                 }
             }
             "response.refusal.delta" => {
@@ -1384,7 +1416,7 @@ mod tests {
                 "user": "u",
                 "metadata": {"k": "v"},
                 "store": false,
-                "include": ["reasoning.encrypted_content"],
+                "include": ["message.output_text.logprobs", "reasoning.encrypted_content"],
             })
         );
     }
@@ -1477,6 +1509,27 @@ mod tests {
     fn a_background_run_is_not_an_answer() {
         let raw = json!({"status": "queued", "output": []});
         assert!(response_into_chat(raw, "pk", UpstreamWire::OpenAI).is_err());
+    }
+
+    #[test]
+    fn output_text_logprobs_come_back_on_the_choice() {
+        let entry =
+            json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
+        let raw = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]}]}]});
+        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        assert_eq!(
+            resp.logprobs,
+            Some(json!({"content": [entry], "refusal": null}))
+        );
+        let plain = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": []}]}]});
+        assert_eq!(
+            response_into_chat(plain, "pk", UpstreamWire::OpenAI)
+                .unwrap()
+                .logprobs,
+            None
+        );
     }
 
     #[test]

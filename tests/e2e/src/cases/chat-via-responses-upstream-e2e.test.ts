@@ -31,6 +31,8 @@ const WEATHER_TOOL = {
   function: { name: "list_files", description: "Lists files.", parameters: { type: "object", properties: {} } },
 };
 const ANTHROPIC_TOOL = { name: "list_files", description: "Lists files.", input_schema: { type: "object", properties: {} } };
+const LOGPROBS = [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111],
+  top_logprobs: [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111] }, { token: "Hi", logprob: -2.4, bytes: [72, 105] }] }];
 const USAGE = {
   input_tokens: 20,
   input_tokens_details: { cached_tokens: 8 },
@@ -124,9 +126,11 @@ class ResponsesUpstream {
       type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "list_files", arguments: "{}",
       status: "completed",
     };
+    const withLogprobs = (body.include ?? []).includes("message.output_text.logprobs");
     const message = {
       type: "message", id: `msg_${n}`, role: "assistant", status: "completed",
-      content: [{ type: "output_text", text: answered ? "Two files." : "Hello there.", annotations: [] }],
+      content: [{ type: "output_text", text: answered ? "Two files." : "Hello there.", annotations: [],
+        ...(withLogprobs ? { logprobs: LOGPROBS } : {}) }],
     };
     const output = answered || !body.tools ? [reasoning, message] : [reasoning, call];
     const response = {
@@ -157,7 +161,7 @@ class ResponsesUpstream {
         frames.push(
           { type: "response.output_item.added", output_index, item: { ...item, content: [] } },
           { type: "response.output_text.delta", output_index, item_id: item.id, content_index: 0,
-            delta: (item as typeof message).content[0].text },
+            delta: (item as typeof message).content[0].text, ...(withLogprobs ? { logprobs: LOGPROBS } : {}) },
           { type: "response.output_item.done", output_index, item },
         );
       }
@@ -372,6 +376,24 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       store: true, include: ["message.output_text.logprobs", "reasoning.encrypted_content"],
     });
   });
+
+  for (const stream of [false, true]) {
+    test(`maps Chat logprobs onto the Responses request and back with stream=${stream}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const { response, text, sent: [received] } = await sent(() => post("/v1/chat/completions", {
+        model: "oa-responses", stream, messages: [{ role: "user", content: "Say hello." }], logprobs: true, top_logprobs: 2,
+      }));
+      expect(response.status, text).toBe(200);
+      expect(received.body).toMatchObject({
+        top_logprobs: 2, include: ["message.output_text.logprobs", "reasoning.encrypted_content"],
+      });
+      expect(received.body.logprobs).toBeUndefined();
+      const logprobs = stream
+        ? sseData(text).flatMap((frame) => frame.choices?.flatMap((c: any) => c.logprobs?.content ?? []) ?? [])
+        : JSON.parse(text).choices[0].logprobs.content;
+      expect(logprobs).toEqual(LOGPROBS);
+    });
+  }
 
   for (const model of Object.keys(MODELS) as ModelName[]) {
     for (const stream of [false, true]) {
