@@ -4180,6 +4180,8 @@ pub struct AnthropicSseEncoder {
     thinking_item: Option<u32>,
     /// Index of the open text content block (if any).
     text_block_index: Option<usize>,
+    /// A text or tool_use block has been opened.
+    content_started: bool,
     finished: bool,
     /// Next content-block index to assign (shared across thinking, text
     /// and tool_use blocks).
@@ -4229,34 +4231,56 @@ struct StateCarrier {
     provider_key: String,
     items: Vec<ReasoningItem>,
     items_sent: usize,
+    /// Positions in `items` that are never sealed.
+    dropped: Vec<usize>,
     fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl StateCarrier {
-    fn fold(&mut self, delta: &ChatDelta) {
+    /// `content_started`: a text or tool_use block has been written. A
+    /// Gemini answer signature or an annotation arriving after that is
+    /// dropped: it could only be sealed after the answer, and a client reads
+    /// the turn's last block as its answer. Gemini accepts the answer
+    /// replayed without its signature.
+    fn fold(&mut self, delta: &ChatDelta, content_started: bool) {
         for item in &delta.reasoning_blocks {
+            let position = (item.index as usize).min(self.items.len());
             aisix_gateway::reasoning_state::fold_delta(&mut self.items, item);
+            if content_started && item.item.is_gemini_answer_signature() {
+                self.dropped.push(position);
+            }
         }
         for (key, value) in &delta.extra {
-            if !MESSAGES_RENDERED_FIELDS.contains(&key.as_str()) {
+            if MESSAGES_RENDERED_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            if content_started {
+                let value = without_late_answer_state(key, value);
+                CarriedFields::merge_streamed(&mut self.fields, key, &value);
+            } else {
                 CarriedFields::merge_streamed(&mut self.fields, key, value);
             }
         }
     }
 
-    fn has_unsent_items(&self) -> bool {
-        self.items[self.items_sent.min(self.items.len())..]
+    fn unsent_items(&self) -> impl Iterator<Item = &ReasoningItem> {
+        self.items
             .iter()
-            .any(|item| item.origin.publisher != Publisher::Claude)
+            .enumerate()
+            .skip(self.items_sent)
+            .filter(|(position, item)| {
+                item.origin.publisher != Publisher::Claude && !self.dropped.contains(position)
+            })
+            .map(|(_, item)| item)
+    }
+
+    fn has_unsent_state(&self) -> bool {
+        self.unsent_items().next().is_some() || !self.fields.is_empty()
     }
 
     /// The envelope for the state not sealed yet, marking it sent.
     fn take(&mut self) -> Option<String> {
-        let items = self.items[self.items_sent.min(self.items.len())..]
-            .iter()
-            .filter(|item| item.origin.publisher != Publisher::Claude)
-            .cloned()
-            .collect();
+        let items = self.unsent_items().cloned().collect();
         self.items_sent = self.items.len();
         let fields = std::mem::take(&mut self.fields);
         TurnState {
@@ -4265,6 +4289,36 @@ impl StateCarrier {
         }
         .seal(&self.key)
     }
+}
+
+/// A message field arriving after the answer started, without the Gemini
+/// answer signature it carries — in Google's `extra_content`, or as an
+/// OpenRouter `reasoning_details` entry in Gemini's format that names no
+/// tool call — and without annotations.
+fn without_late_answer_state(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let mut value = value.clone();
+    match key {
+        "annotations" => return serde_json::Value::Null,
+        "extra_content" => {
+            if let Some(google) = value.get_mut("google").and_then(|g| g.as_object_mut()) {
+                google.remove("thought_signature");
+                if google.is_empty() {
+                    value.as_object_mut().map(|v| v.remove("google"));
+                }
+            }
+        }
+        "reasoning_details" => {
+            if let Some(details) = value.as_array_mut() {
+                details.retain(|detail| {
+                    !(detail["type"] == "reasoning.encrypted"
+                        && detail["format"] == "google-gemini-v1"
+                        && detail.get("id").is_none_or(serde_json::Value::is_null))
+                });
+            }
+        }
+        _ => {}
+    }
+    value
 }
 
 impl AnthropicSseEncoder {
@@ -4286,6 +4340,7 @@ impl AnthropicSseEncoder {
             thinking_block_index: None,
             thinking_item: None,
             text_block_index: None,
+            content_started: false,
             finished: false,
             next_block_index: 0,
             tool_calls: std::collections::BTreeMap::new(),
@@ -4315,6 +4370,7 @@ impl AnthropicSseEncoder {
             provider_key: provider_key.to_owned(),
             items: Vec::new(),
             items_sent: 0,
+            dropped: Vec::new(),
             fields: serde_json::Map::new(),
         });
         self
@@ -4355,7 +4411,7 @@ impl AnthropicSseEncoder {
 
         let mut events = Vec::new();
         if let Some(carrier) = self.carrier.as_mut() {
-            carrier.fold(&chunk.delta);
+            carrier.fold(&chunk.delta, self.content_started);
         }
 
         // Claude's own thinking streams from its reasoning state, whose
@@ -4500,7 +4556,7 @@ impl AnthropicSseEncoder {
                 && self
                     .carrier
                     .as_ref()
-                    .is_some_and(StateCarrier::has_unsent_items)
+                    .is_some_and(StateCarrier::has_unsent_state)
             {
                 self.flush_carrier(&mut events);
             }
@@ -4511,6 +4567,7 @@ impl AnthropicSseEncoder {
             let idx = self.next_block_index;
             self.next_block_index += 1;
             self.text_block_index = Some(idx);
+            self.content_started = true;
             events.push(content_block_start_event(idx));
         }
 
@@ -4569,6 +4626,7 @@ impl AnthropicSseEncoder {
                 // so a thinking block opening in between keeps them in order.
                 if !state.started && !state.id.is_empty() && !state.name.is_empty() {
                     state.started = true;
+                    self.content_started = true;
                     state.content_block_index = self.next_block_index;
                     self.next_block_index += 1;
                     events.push(AnthropicSseEvent {
