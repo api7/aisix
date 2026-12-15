@@ -314,6 +314,9 @@ pub enum BridgeCapability {
     AnthropicMessages,
     /// Audio output from Chat Completions.
     ChatAudioOutput,
+    /// [`Bridge::gemini_generate_content_route`] — the Gemini
+    /// `generateContent` wire served on the platform's own Gemini routes.
+    GeminiGenerateContent,
 }
 
 impl BridgeCapability {
@@ -326,6 +329,7 @@ impl BridgeCapability {
             Self::ImageGeneration => "image generation",
             Self::AnthropicMessages => "Anthropic messages",
             Self::ChatAudioOutput => "Chat Completions audio output",
+            Self::GeminiGenerateContent => "Gemini generateContent",
         }
     }
 }
@@ -1617,6 +1621,29 @@ pub trait Bridge: Send + Sync + 'static {
     ) -> Result<serde_json::Value, BridgeError> {
         Err(BridgeError::UnsupportedCapability(
             BridgeCapability::AnthropicMessages,
+        ))
+    }
+
+    /// Whether `upstream_model` is a Gemini model this platform serves on
+    /// its own `generateContent` routes, so the Gemini ingress forwards the
+    /// caller's body there through [`Bridge::gemini_generate_content_route`]
+    /// rather than the chat translation.
+    fn serves_gemini_generate_content(&self, _upstream_model: &str) -> bool {
+        false
+    }
+
+    /// The platform's own `generateContent` URL for this attempt
+    /// (`streamGenerateContent?alt=sse` when `streaming`) and the headers it
+    /// takes: credentials, content type, request id and the provider key's
+    /// header overrides. The caller sends the Gemini body and reads the
+    /// Gemini answer.
+    async fn gemini_generate_content_route(
+        &self,
+        _ctx: &BridgeContext,
+        _streaming: bool,
+    ) -> Result<(crate::url_cache::EndpointUrl, HeaderMap), BridgeError> {
+        Err(BridgeError::UnsupportedCapability(
+            BridgeCapability::GeminiGenerateContent,
         ))
     }
 }
