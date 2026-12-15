@@ -261,7 +261,7 @@ an API7-hosted commercial control plane.
 <p align="center">
   <em>The AISIX Enterprise and AISIX Cloud dashboard — overview metrics, multi-provider models, guardrails, budgets, and observability exporters across all your gateways.</em>
   <br><br>
-  <a href="https://aisix-demo.api7.ai/"><b>▶ Try the live dashboard demo — aisix-demo.api7.ai</b></a>
+  <a href="https://aisix.api7.cloud/signup"><b>Sign up for an AISIX Cloud trial</b></a>
 </p>
 
 | | AISIX OSS (this repo) | AISIX Enterprise | [AISIX Cloud](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud) |
@@ -277,7 +277,7 @@ an API7-hosted commercial control plane.
 
 → **Want centralized governance, budgets, and a dashboard?**
 **[Talk to API7](https://api7.ai/contact?utm_source=github&utm_medium=readme&utm_campaign=cloud)** about
-AISIX Enterprise or AISIX Cloud, or **[book a demo](https://api7.ai/contact?utm_source=github&utm_medium=readme&utm_campaign=demo)**.
+AISIX Enterprise or AISIX Cloud.
 
 ## 🏗️ Architecture
 
