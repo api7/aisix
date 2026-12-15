@@ -338,7 +338,7 @@ describe("the Provider Key Chat Completions surface", () => {
   test("sends additional tools as ordinary tools to a target whose Chat fallback is its Responses API", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
-    const response = await post(RESPONSES, { model: "compatible-only", store: false, input: [
+    const response = await post(RESPONSES, { model: "compatible-only", store: false, reasoning: { summary: "detailed" }, input: [
       { type: "additional_tools", role: "developer", tools: [
         { type: "function", name: "get_weather", parameters: { type: "object", properties: {} } },
       ] },
@@ -352,6 +352,7 @@ describe("the Provider Key Chat Completions surface", () => {
       input: [{ type: "message", role: "user", content: ASK.content }],
       tools: [{ type: "function", name: "get_weather", parameters: { type: "object", properties: {} } }],
       store: false,
+      reasoning: { summary: "detailed" },
     });
   });
 

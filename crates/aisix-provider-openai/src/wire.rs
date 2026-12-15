@@ -2356,6 +2356,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2391,6 +2392,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2436,6 +2438,7 @@ mod tests {
             let req = ChatFormat {
                 translated_from_other_api: false,
                 responses_store: None,
+                responses_reasoning_summary: None,
                 gateway_strict_schema: false,
                 top_k: None,
                 thinking_budget_tokens: None,
@@ -2463,6 +2466,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2488,6 +2492,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2539,6 +2544,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,

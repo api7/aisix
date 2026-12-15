@@ -326,6 +326,11 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     if let Some(effort) = extra.get("reasoning_effort").filter(|v| !v.is_null()) {
         reasoning.insert("effort".into(), effort.clone());
     }
+    if let Some(summary) = &req.responses_reasoning_summary {
+        reasoning
+            .entry("summary")
+            .or_insert_with(|| summary.clone());
+    }
     // The Responses API returns reasoning text only when a summary is asked
     // for, so a caller that asked to see its reasoning gets one.
     let asked = req.thoughts_requested
@@ -1494,6 +1499,17 @@ mod tests {
             json!({"effort": "none"})
         );
         assert_eq!(summary(json!({}), false), Value::Null);
+
+        let mut req = chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high"}),
+        );
+        req.thoughts_requested = true;
+        req.responses_reasoning_summary = Some(json!("detailed"));
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["reasoning"],
+            json!({"effort": "high", "summary": "detailed"})
+        );
     }
 
     #[test]

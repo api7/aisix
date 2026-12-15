@@ -157,6 +157,10 @@ pub fn responses_request_to_chat(
         .and_then(|n| u32::try_from(n).ok());
     chat.stream = body.get("stream").and_then(|v| v.as_bool());
     chat.responses_store = body.get("store").and_then(Value::as_bool);
+    chat.responses_reasoning_summary = body
+        .pointer("/reasoning/summary")
+        .filter(|v| !v.is_null())
+        .cloned();
 
     // Tools/tool_choice ride `extra` in OpenAI chat shape; every provider
     // bridge translates that shape to its own (Anthropic, Gemini, …), so
