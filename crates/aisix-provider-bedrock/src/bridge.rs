@@ -861,6 +861,27 @@ pub(crate) fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeCon
     }
 }
 
+/// The InvokeModel body of an embedding request, with the Provider Key's
+/// `request.*` body overrides applied. A key that rewrites nothing keeps
+/// the typed serialization.
+fn embed_body<T: serde::Serialize>(body: &T, ctx: &BridgeContext) -> Result<Vec<u8>, BridgeError> {
+    let serialized = match ctx
+        .provider_key
+        .request
+        .as_ref()
+        .filter(|r| r.rewrites_body())
+    {
+        None => aisix_gateway::json_body(body),
+        Some(overrides) => serde_json::to_value(body).and_then(|mut value| {
+            aisix_gateway::body_overrides::apply_request_body_overrides(&mut value, overrides);
+            aisix_gateway::json_body(&value)
+        }),
+    };
+    serialized
+        .map(Vec::from)
+        .map_err(|e| BridgeError::Config(format!("serialize embedding request body: {e}")))
+}
+
 /// Injects `request.default_headers` into the outbound Bedrock request at
 /// `modify_before_signing`, so the headers are part of the SigV4-signed
 /// canonical request (#302 §5 / #340). The header list is pre-filtered by
@@ -1434,8 +1455,7 @@ impl Bridge for BedrockBridge {
                         body["dimensions"] = dims.into();
                     }
                 }
-                let body_bytes = serde_json::to_vec(&body)
-                    .map_err(|e| BridgeError::Config(format!("serialize Titan embed body: {e}")))?;
+                let body_bytes = embed_body(&body, ctx)?;
                 let resp = client
                     .invoke_model()
                     .model_id(upstream_id)
@@ -1492,8 +1512,8 @@ impl Bridge for BedrockBridge {
                     serde_json::json!([f])
                 })
             });
-            let body_bytes = Vec::from(
-                aisix_gateway::json_body(&CohereEmbedRequest {
+            let body_bytes = embed_body(
+                &CohereEmbedRequest {
                     texts: &req.input,
                     // The caller's purpose; `search_document` when it gave none.
                     input_type: req.input_type.as_deref().unwrap_or("search_document"),
@@ -1502,9 +1522,9 @@ impl Bridge for BedrockBridge {
                     output_dimension: req.dimensions.filter(|_| embed_v4),
                     truncate: req.extra.get("truncate"),
                     max_tokens: req.extra.get("max_tokens").filter(|_| embed_v4),
-                })
-                .map_err(|e| BridgeError::Config(format!("serialize Cohere embed body: {e}")))?,
-            );
+                },
+                ctx,
+            )?;
             let resp = client
                 .invoke_model()
                 .model_id(upstream_id)

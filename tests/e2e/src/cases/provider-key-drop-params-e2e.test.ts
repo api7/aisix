@@ -107,6 +107,9 @@ describe("Provider Key request.drop_params", () => {
         if (path.endsWith("/converse-stream")) {
           res.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
           res.end(CONVERSE_STREAM);
+        } else if (path.includes("titan-embed")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ embedding: [0.1, 0.2], inputTextTokenCount: 2 }));
         } else if (path.endsWith("/count-tokens")) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ inputTokens: 11 }));
@@ -158,6 +161,18 @@ describe("Provider Key request.drop_params", () => {
       api_base: base,
       request: { drop_params: ["output_config.effort", "anthropic_beta"] },
     });
+    const bedrockEmbed = await seed.createProviderKey({
+      display_name: "drop-params-bedrock-embed-pk",
+      provider: "bedrock",
+      adapter: "bedrock",
+      api_key: JSON.stringify({
+        access_key_id: "AKIA-drop-params-embed",
+        secret_access_key: "sk-drop-params-embed",
+        region: "us-east-1",
+      }),
+      api_base: base,
+      request: { default_body_fields: { normalize: false }, drop_params: ["dimensions"] },
+    });
     const openai = await seed.createProviderKey({
       display_name: "drop-params-openai-pk",
       provider: "openai",
@@ -171,6 +186,7 @@ describe("Provider Key request.drop_params", () => {
       ["rename-anthropic", "anthropic", "claude-haiku-4-5", anthropicRename.id],
       ["drop-bedrock-claude", "bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0", bedrock.id],
       ["drop-openai", "openai", "gpt-5", openai.id],
+      ["drop-bedrock-titan", "bedrock", "amazon.titan-embed-text-v2:0", bedrockEmbed.id],
     ] as const) {
       await seed.createModel({ display_name: alias, provider, model_name: name, provider_key_id: pk });
     }
@@ -277,6 +293,15 @@ describe("Provider Key request.drop_params", () => {
     const counted = JSON.parse(Buffer.from(sent.body.input.invokeModel.body, "base64").toString("utf8"));
     expect(counted.messages).toBeDefined();
     expect(counted.output_config).toEqual({});
+  });
+
+  test("embeddings to Titan on Bedrock apply default_body_fields and drop_params", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await send("/v1/embeddings", { model: "drop-bedrock-titan", input: "hello", dimensions: 256 });
+    expect(sent.path).toMatch(/titan-embed-text-v2.*\/invoke$/);
+    expect(sent.body.inputText).toBe("hello");
+    expect(sent.body.normalize).toBe(false);
+    expect(sent.body.dimensions).toBeUndefined();
   });
 
   test("chat to an OpenAI upstream drops a top-level and a nested field", async (ctx) => {
