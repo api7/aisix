@@ -397,6 +397,13 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     if let Some(store) = req.responses_store {
         body.entry("store").or_insert(store.into());
     }
+    // The Responses API refuses a `user` over 64 characters; Chat
+    // Completions and Anthropic's `metadata.user_id` take longer ones.
+    if let Some(Value::String(user)) = body.get_mut("user") {
+        if let Some((cut, _)) = user.char_indices().nth(64) {
+            user.truncate(cut);
+        }
+    }
     Value::Object(body)
 }
 

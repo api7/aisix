@@ -107,6 +107,13 @@ class ResponsesUpstream {
     if (text.includes("rate limit me")) {
       return { status: 429, body: { error: { message: "Slow down.", type: "rate_limit_error", code: "rate_limit" } } };
     }
+    if (typeof body.user === "string" && body.user.length > 64) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'user': string too long. Expected a string with maximum length 64.",
+          type: "invalid_request_error", param: "user", code: "string_above_max_length" } },
+      };
+    }
     for (const item of body.input ?? []) {
       if (item?.type !== "reasoning") continue;
       if (item.id !== undefined && !this.stored.get(resource)!.has(item.id)) {
@@ -530,6 +537,24 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       });
     }
   }
+
+  // The Responses API refuses a `user` longer than 64 characters, which
+  // Chat Completions accepts and Claude Code's `metadata.user_id` exceeds.
+  test("cuts a user identifier longer than the Responses API takes to its first 64 characters", async (ctx) => {
+    if (!app) return ctx.skip();
+    const long = `{"device_id":"${"d".repeat(64)}","session_id":"${"s".repeat(36)}"}`;
+    const chat = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses", user: long, messages: [{ role: "user", content: "Say hello." }],
+    }));
+    expect(chat.response.status, chat.text).toBe(200);
+    expect(chat.sent[0].body.user).toBe(long.slice(0, 64));
+    const messages = await sent(() => post("/v1/messages", {
+      model: "az-responses", max_tokens: 64, metadata: { user_id: long },
+      messages: [{ role: "user", content: "Say hello." }],
+    }));
+    expect(messages.response.status, messages.text).toBe(200);
+    expect(messages.sent[0].body.user).toBe(long.slice(0, 64));
+  });
 
   // A reasoning item without a summary has no readable text to sign, so its
   // state rides a `redacted_thinking` block. That block goes ahead of the
