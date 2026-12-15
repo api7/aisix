@@ -518,7 +518,7 @@
       "description": "Azure AI Content Safety Prompt Shield. Detects jailbreak and indirect injection attacks via the `/contentsafety/text:shieldPrompt` API.",
       "properties": {
         "api_key": {
-          "description": "Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -808,7 +808,7 @@
           "type": "string"
         },
         "access_key_secret": {
-          "description": "Aliyun AccessKey secret. Decrypted before projection. Plaintext is held in memory only and is not logged. Used to sign the request.",
+          "description": "Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged. Used to sign the request.",
           "minLength": 1,
           "type": "string"
         },
@@ -955,7 +955,7 @@
           "type": "string"
         },
         "access_key_secret": {
-          "description": "Aliyun AccessKey secret. Decrypted before projection. Plaintext is held in memory only and is not logged. Used to sign the request.",
+          "description": "Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged. Used to sign the request.",
           "minLength": 1,
           "type": "string"
         },
@@ -1218,7 +1218,7 @@
       "description": "Lakera Guard screening via `POST /v2/guard`. Prompt-injection, jailbreak, and content-policy detections block traffic. Detections that involve only PII mask spans using the returned offsets. Applies on input, output, or both, including buffered streaming output.",
       "properties": {
         "api_key": {
-          "description": "Lakera API key sent as a `Authorization: Bearer` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "Lakera API key sent as a `Authorization: Bearer` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -1324,7 +1324,7 @@
       "description": "OpenAI Moderation API category screening via `POST /moderations`. Flagged content or configured category thresholds block traffic. This guardrail is detection-only and never rewrites content. Applies on input, output, or both, including buffered streaming output.",
       "properties": {
         "api_key": {
-          "description": "OpenAI API key sent as a `Authorization: Bearer` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "OpenAI API key sent as a `Authorization: Bearer` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -1858,7 +1858,7 @@
             "description": "Value the script reads as ctx.secrets under this name.",
             "type": "string"
           },
-          "description": "Values the script reads as `ctx.secrets.<NAME>`, for credentials the screening service requires. Stored encrypted and decrypted before projection; plaintext is held in memory only and is never logged.",
+          "description": "Values the script reads as `ctx.secrets.<NAME>`, for credentials the screening service requires. Stored encrypted and delivered to the gateway decrypted; plaintext is held in memory only and is never logged.",
           "type": "object"
         },
         "stream_processing_mode": {

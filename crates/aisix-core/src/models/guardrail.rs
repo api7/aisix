@@ -200,9 +200,8 @@ pub enum BedrockLatencyMode {
 /// Content Safety Prompt Shield API to detect jailbreak and indirect
 /// injection attacks.
 ///
-/// The CP (cp-api) decrypts the envelope-encrypted `api_key` at kine-
-/// projection time so the DP always holds plaintext in memory. The
-/// key is never logged.
+/// The control plane delivers `api_key` to the gateway decrypted, so the
+/// gateway always holds plaintext in memory. The key is never logged.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AzureContentSafetyConfig {
     /// Azure Cognitive Services resource endpoint, e.g.
@@ -210,8 +209,8 @@ pub struct AzureContentSafetyConfig {
     /// The gateway appends `/contentsafety/text:shieldPrompt?api-version=2024-09-01`.
     #[schemars(length(min = 1))]
     pub endpoint: String,
-    /// Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Decrypted before
-    /// projection. Plaintext is held in memory only and is not logged.
+    /// Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Delivered to
+    /// the gateway decrypted. Plaintext is held in memory only and is not logged.
     #[schemars(length(min = 1))]
     pub api_key: String,
     /// HTTP call timeout in milliseconds. A value of `0` triggers the timeout immediately.
@@ -236,8 +235,8 @@ fn default_acs_timeout_ms() -> u32 {
 /// Reuses the P1 connection block (endpoint + api_key + timeout_ms). cp-api
 /// projects only operator-set fields (omitempty), so every optional field
 /// carries a serde default matching the cp-api validator's documented
-/// default. Only `api_key` is a secret (decrypted by cp-api before kine
-/// projection). Every other field travels in the clear.
+/// default. Only `api_key` is a secret (the control plane delivers it
+/// to the gateway decrypted). Every other field travels in the clear.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AzureContentSafetyTextModerationConfig {
     /// Azure Cognitive Services resource endpoint. The gateway appends
@@ -365,9 +364,9 @@ fn default_acs_on_buffer_exceeded() -> String {
 /// `RiskLevel` (`none`/`low`/`medium`/`high`). The DP blocks when the
 /// returned level reaches `risk_level_threshold`.
 ///
-/// Only `access_key_secret` is a secret (decrypted by cp-api before kine
-/// projection. It is plaintext in DP memory only and never logged). Every other
-/// field travels in the clear.
+/// Only `access_key_secret` is a secret (the control plane delivers it to the
+/// gateway decrypted. It is plaintext in gateway memory only and never logged).
+/// Every other field travels in the clear.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AliyunTextModerationConfig {
     /// Aliyun region the guardrail lives in, e.g. `cn-shanghai`. The gateway
@@ -381,8 +380,8 @@ pub struct AliyunTextModerationConfig {
     /// Aliyun AccessKey ID.
     #[schemars(length(min = 1))]
     pub access_key_id: String,
-    /// Aliyun AccessKey secret. Decrypted before projection. Plaintext is held
-    /// in memory only and is not logged. Used to sign the request.
+    /// Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext
+    /// is held in memory only and is not logged. Used to sign the request.
     #[schemars(length(min = 1))]
     pub access_key_secret: String,
     /// Minimum risk level that triggers a block. A returned level at or above
@@ -450,9 +449,9 @@ fn default_aliyun_risk_level_threshold() -> String {
 /// local risk threshold. `block` blocks; anything else passes (detection
 /// detail lands in logs/telemetry).
 ///
-/// Only `access_key_secret` is a secret (decrypted by cp-api before kine
-/// projection. It is plaintext in DP memory only and never logged). Every
-/// other field travels in the clear.
+/// Only `access_key_secret` is a secret (the control plane delivers it to the
+/// gateway decrypted. It is plaintext in gateway memory only and never logged).
+/// Every other field travels in the clear.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct AliyunAiGuardrailConfig {
     /// Aliyun region the guardrail lives in, e.g. `cn-shanghai`. The gateway
@@ -466,8 +465,8 @@ pub struct AliyunAiGuardrailConfig {
     /// Aliyun AccessKey ID.
     #[schemars(length(min = 1))]
     pub access_key_id: String,
-    /// Aliyun AccessKey secret. Decrypted before projection. Plaintext is held
-    /// in memory only and is not logged. Used to sign the request.
+    /// Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext
+    /// is held in memory only and is not logged. Used to sign the request.
     #[schemars(length(min = 1))]
     pub access_key_secret: String,
     /// Which AI Guardrails service tier to call: `pro` uses
@@ -651,8 +650,8 @@ pub struct BedrockConfig {
 /// never logged.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct LakeraConfig {
-    /// Lakera API key sent as a `Authorization: Bearer` header. Decrypted
-    /// before projection. Plaintext is held in memory only and is not logged.
+    /// Lakera API key sent as a `Authorization: Bearer` header. Delivered
+    /// to the gateway decrypted. Plaintext is held in memory only and is not logged.
     #[schemars(length(min = 1))]
     pub api_key: String,
     /// Endpoint override, e.g. a regional or self-hosted Lakera deployment.
@@ -703,8 +702,8 @@ pub struct LakeraConfig {
 /// never logged.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct OpenaiModerationConfig {
-    /// OpenAI API key sent as a `Authorization: Bearer` header. Decrypted
-    /// before projection. Plaintext is held in memory only and is not logged.
+    /// OpenAI API key sent as a `Authorization: Bearer` header. Delivered
+    /// to the gateway decrypted. Plaintext is held in memory only and is not logged.
     #[schemars(length(min = 1))]
     pub api_key: String,
     /// Endpoint override, such as an Azure OpenAI deployment. AISIX appends
@@ -1032,8 +1031,8 @@ pub struct CustomConfig {
     #[schemars(length(min = 1))]
     pub script: String,
     /// Values the script reads as `ctx.secrets.<NAME>`, for credentials the
-    /// screening service requires. Stored encrypted and decrypted before
-    /// projection; plaintext is held in memory only and is never logged.
+    /// screening service requires. Stored encrypted and delivered to the
+    /// gateway decrypted; plaintext is held in memory only and is never logged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
     /// Wall-clock budget for one hook invocation, in milliseconds, covering
