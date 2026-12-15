@@ -536,11 +536,15 @@ fn tool(t: &Value) -> Value {
                 return t.clone();
             };
             let mut out = Map::from_iter([("type".into(), "function".into())]);
-            for key in ["name", "description", "parameters", "strict"] {
+            for key in ["name", "description", "parameters"] {
                 if let Some(v) = function.get(key) {
                     out.insert(key.into(), v.clone());
                 }
             }
+            // Responses treats a function without `strict` as strict and
+            // rewrites its schema; Chat Completions does not.
+            let strict = function.get("strict").filter(|v| !v.is_null());
+            out.insert("strict".into(), strict.cloned().unwrap_or(false.into()));
             Value::Object(out)
         }
         Some("custom") => {
@@ -1338,7 +1342,7 @@ mod tests {
                 "top_p": 0.9,
                 "reasoning": {"effort": "low"},
                 "text": {"format": {"type": "json_schema", "name": "s", "schema": {"type": "object"}, "strict": true}},
-                "tools": [{"type": "function", "name": "f", "description": "d", "parameters": {"type": "object"}}],
+                "tools": [{"type": "function", "name": "f", "description": "d", "parameters": {"type": "object"}, "strict": false}],
                 "tool_choice": {"type": "function", "name": "f"},
                 "parallel_tool_calls": false,
                 "user": "u",

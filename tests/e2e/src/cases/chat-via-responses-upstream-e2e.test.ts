@@ -382,7 +382,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expectAuth(model, first.sent[0]);
         expect(first.sent[0].body).toMatchObject({
           model: UPSTREAM_MODEL, store: false, include: ["reasoning.encrypted_content"],
-          tools: [{ type: "function", name: "list_files", description: "Lists files.", parameters: { type: "object", properties: {} } }],
+          tools: [{ type: "function", name: "list_files", description: "Lists files.", parameters: { type: "object", properties: {} },
+            strict: false }],
           ...(stream ? { stream: true } : {}),
         });
         expect(first.sent[0].body.stream_options).toBeUndefined();
