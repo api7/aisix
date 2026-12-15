@@ -156,6 +156,7 @@
           "type": "object"
         },
         "drop_params": {
+          "default": [],
           "description": "Fields removed from the outbound request body, each written as a dot-separated path of object keys (`\"output_config.effort\"`; a bare name such as `\"top_k\"` removes a top-level field). Paths address the body in the upstream's own protocol, after any translation, and are applied after every other request override, so a listed field never reaches the upstream. A path the request does not contain is ignored, and removing a nested field leaves its parent object in place. Array elements cannot be addressed.\n\nOn Amazon Bedrock's Converse API each path is applied both to the request body and inside its `additionalModelRequestFields`, where a model's native fields travel, so one path covers a Bedrock model whichever Bedrock API serves the request.\n\nUse this when a client that cannot be changed sends a parameter the upstream rejects. Empty, the default, removes nothing.",
           "items": {
             "pattern": "^[^.]+(\\.[^.]+)*$",

@@ -1437,6 +1437,10 @@ pub fn provider_key_root_schema(strict: bool) -> Value {
         .and_then(Value::as_object_mut)
         .expect("resolve_addresses declares its item schema")
         .insert("pattern".to_string(), json!("^[0-9A-Fa-f:.]+$"));
+    // The default is omitted when serializing the resource.
+    schema
+        .pointer_mut("/definitions/RequestOverrides/properties/drop_params")
+        .expect("provider_key schema declares request.drop_params")["default"] = json!([]);
     schema
 }
 
