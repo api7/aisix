@@ -213,7 +213,12 @@ impl BedrockBridge {
                 match mantle_count_tokens(&body, model_id, ctx).await {
                     Ok(count) => Ok(count),
                     Err(mantle_error) if is_transient(&mantle_error) => Err(mantle_error),
-                    Err(_) => {
+                    Err(mantle_error) => {
+                        tracing::warn!(
+                            model = model_id,
+                            error = %mantle_error,
+                            "Bedrock Mantle count_tokens failed; returning CountTokens' error"
+                        );
                         if let Some(captured) = runtime_response {
                             aisix_gateway::response_tap::restore_upstream_response(captured);
                         }
@@ -229,7 +234,9 @@ impl BedrockBridge {
 fn is_transient(error: &BridgeError) -> bool {
     match error {
         BridgeError::UpstreamStatus { status, .. } => *status == 429 || *status >= 500,
-        BridgeError::Timeout { .. } | BridgeError::Transport(_) => true,
+        BridgeError::Timeout { .. }
+        | BridgeError::Transport(_)
+        | BridgeError::TransportWithDiagnostic { .. } => true,
         _ => false,
     }
 }

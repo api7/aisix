@@ -7,6 +7,7 @@ import {
   spawnApp,
   startMockSls,
   waitConfigPropagation,
+  waitForLogLine,
   waitForSlsLog,
   type MockSls,
   type SpawnedApp,
@@ -25,7 +26,8 @@ import {
 // a `tool_choice` naming a missing tool, and a top-level field Claude does
 // not take. Mantle denies any request whose first text is DENY_MANTLE,
 // throttles THROTTLE_MANTLE (Retry-After: 1), fails UNAVAILABLE_MANTLE with a
-// 503, and drops the connection without answering DROP_MANTLE.
+// 503, closes the connection without answering DROP_MANTLE, and resets it
+// (TCP RST) without answering RESET_MANTLE.
 
 const CALLER = "sk-count-tokens-mantle-error";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -35,6 +37,7 @@ const NOT_COUNTED = "ctm-opus";
 const WITH_DEFAULT_FIELD = "ctm-haiku-default-field";
 const DENY_MANTLE = "deny-mantle";
 const DROP_MANTLE = "drop-mantle";
+const RESET_MANTLE = "reset-mantle";
 const THROTTLE_MANTLE = "throttle-mantle";
 const UNAVAILABLE_MANTLE = "unavailable-mantle";
 const MANTLE_THROTTLED = "Too many requests, please wait before trying again.";
@@ -75,6 +78,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
         };
         const first = raw.messages?.[0]?.content;
         if (mantle && first === DROP_MANTLE) return req.socket.destroy();
+        if (mantle && first === RESET_MANTLE) return req.socket.resetAndDestroy();
         if (mantle && first === THROTTLE_MANTLE) {
           res.writeHead(429, {
             "content-type": "application/json",
@@ -244,13 +248,19 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     expect(await providerRequestId(sent.requestId)).toBe(MANTLE_REQUEST_ID);
   });
 
-  test("a model CountTokens does not count, with Mantle unreachable, gets a 5xx rather than CountTokens' 400", async (ctx) => {
-    if (!etcdReachable || !app) return ctx.skip();
-    const sent = await count({ model: NOT_COUNTED, messages: [{ role: "user", content: DROP_MANTLE }] });
-    expect(sent.paths.at(-1)).toBe(MANTLE);
-    expect(sent.status, sent.text).toBeGreaterThanOrEqual(500);
-    expect(JSON.parse(sent.text).error.message).not.toBe(NO_COUNT);
-  });
+  test.for([
+    ["closing", DROP_MANTLE],
+    ["resetting", RESET_MANTLE],
+  ])(
+    "a model CountTokens does not count, with Mantle %s the connection, gets a 5xx rather than CountTokens' 400",
+    async ([, marker], ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const sent = await count({ model: NOT_COUNTED, messages: [{ role: "user", content: marker }] });
+      expect(sent.paths.at(-1)).toBe(MANTLE);
+      expect(sent.status, sent.text).toBeGreaterThanOrEqual(500);
+      expect(JSON.parse(sent.text).error.message).not.toBe(NO_COUNT);
+    },
+  );
 
   test("a model CountTokens does not count is counted on Mantle", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
@@ -268,5 +278,11 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     expect(sent.status, sent.text).toBe(400);
     expect(JSON.parse(sent.text).error).toMatchObject({ type: "invalid_request_error", message: NO_COUNT });
     expect(await providerRequestId(sent.requestId)).toBe(RUNTIME_REQUEST_ID);
+    // The operator still learns why Mantle could not count it.
+    await waitForLogLine(
+      app,
+      (l) => l.includes("Bedrock Mantle count_tokens failed") && l.includes("bedrock-mantle:CountTokens"),
+      "the Mantle refusal in the gateway log",
+    );
   });
 });
