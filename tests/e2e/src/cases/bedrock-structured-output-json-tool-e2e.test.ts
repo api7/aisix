@@ -18,7 +18,8 @@ import {
 // and are only offered it. A streamed request gets the same answer as an
 // event stream. Every ingress that reaches Converse with a schema behaves
 // the same: chat `response_format`, Responses `text.format`, and Messages
-// `output_config.format`.
+// `output_config.format`. A caller's `strict: true` is not put on the tool,
+// which these models refuse.
 
 const CALLER_PLAINTEXT = "sk-bedrock-json-tool-e2e";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -153,6 +154,9 @@ describe("Bedrock Converse structured output for Amazon and Meta models", () => 
     const tools = sent.body.toolConfig.tools;
     expect(tools).toHaveLength(1);
     expect(tools[0].toolSpec.inputSchema.json).toEqual(PERSON_SCHEMA);
+    // These models refuse toolSpec.strict, which the callers' strict schema
+    // (the OpenAI SDKs' default) would otherwise put there.
+    expect(tools[0].toolSpec.strict).toBeUndefined();
     if (forced) {
       expect(sent.body.toolConfig.toolChoice).toEqual({ tool: { name: tools[0].toolSpec.name } });
     } else {
@@ -162,7 +166,7 @@ describe("Bedrock Converse structured output for Amazon and Meta models", () => 
 
   const responseFormat = {
     type: "json_schema",
-    json_schema: { name: "person", schema: PERSON_SCHEMA },
+    json_schema: { name: "person", schema: PERSON_SCHEMA, strict: true },
   };
 
   test.for(MODELS)("chat response_format on $alias, not streamed", async (m, ctx) => {
@@ -197,7 +201,7 @@ describe("Bedrock Converse structured output for Amazon and Meta models", () => 
     expectToolShape(m.forced);
   });
 
-  const textFormat = { format: { type: "json_schema", name: "person", schema: PERSON_SCHEMA } };
+  const textFormat = { format: { type: "json_schema", name: "person", schema: PERSON_SCHEMA, strict: true } };
 
   test.for(MODELS)("responses text.format on $alias, not streamed", async (m, ctx) => {
     if (!etcdReachable || !app) return ctx.skip();

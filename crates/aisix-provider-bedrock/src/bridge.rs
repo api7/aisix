@@ -3865,19 +3865,12 @@ fn build_tool_config(
         }
     }
     if let Some((schema, _)) = json_tool {
-        // The caller's `json_schema.strict` rides the tool that carries
-        // their schema; one the gateway set while translating is not theirs.
-        let strict = req
-            .extra
-            .get("response_format")
-            .and_then(|rf| rf.pointer("/json_schema/strict"))
-            .and_then(|v| v.as_bool())
-            .filter(|_| !req.gateway_strict_schema);
+        // The publishers that take this tool refuse `toolSpec.strict`, so the
+        // `strict` of the caller's `response_format` stays off it.
         if let Ok(spec) = ToolSpecification::builder()
             .name(JSON_TOOL_NAME)
             .description(JSON_TOOL_DESCRIPTION)
             .input_schema(ToolInputSchema::Json(json_to_document(schema)))
-            .set_strict(strict)
             .build()
         {
             tools.push(Tool::ToolSpec(spec));
@@ -6263,6 +6256,29 @@ mod tests {
                     "{model}: {body}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strict_response_format_leaves_strict_off_the_synthetic_tool() {
+        let mut req = structured_request(person_schema());
+        req.extra["response_format"]["json_schema"]["strict"] = true.into();
+        req.extra.insert(
+            "tools".into(),
+            serde_json::json!([{
+                "type": "function",
+                "function": {"name": "get_weather", "strict": true, "parameters": {"type": "object"}},
+            }]),
+        );
+        for model in ["amazon.nova-pro-v1:0", "meta.llama3-3-70b-instruct-v1:0"] {
+            let body = capture_bedrock_body(model, "converse", &req, false).await;
+            let tools = body["toolConfig"]["tools"].as_array().unwrap();
+            assert_eq!(tools[0]["toolSpec"]["strict"], true, "{model}: {body}");
+            assert_eq!(tools[1]["toolSpec"]["name"], JSON_TOOL_NAME);
+            assert!(
+                tools[1]["toolSpec"].get("strict").is_none(),
+                "{model}: {body}"
+            );
         }
     }
 

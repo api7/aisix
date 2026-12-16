@@ -276,7 +276,7 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     expect(sent[0].body.toolConfig).toBeUndefined();
   });
 
-  test("a function's strict reaches Converse toolSpec.strict, and a strict json_schema keeps its strict", async (ctx) => {
+  test("a function's strict reaches Converse toolSpec.strict, and a strict json_schema's strict stays off Nova's synthetic tool", async (ctx) => {
     if (skip(ctx)) return;
     const parameters = { type: "object", properties: { city: { type: "string" } } };
     const tools = await capture(() =>
@@ -300,13 +300,14 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     expect(json.result.status, json.result.text).toBe(200);
     expect(JSON.parse(json.sent[0].body.outputConfig.textFormat.structure.jsonSchema.schema)).toEqual(schema);
     expect(json.sent[0].body.toolConfig).toBeUndefined();
-    // Nova takes no outputConfig: the schema rides a tool, strict and all.
+    // Nova takes no outputConfig and refuses toolSpec.strict: the schema
+    // rides a tool, without the response_format's strict.
     const nova = await capture(() => chat({ model: "pb-nova", messages: HI, response_format: responseFormat }));
     expect(nova.result.status, nova.result.text).toBe(200);
     expect(nova.sent[0].body.outputConfig).toBeUndefined();
     const [tool] = nova.sent[0].body.toolConfig.tools;
     expect(tool.toolSpec.inputSchema.json).toEqual(schema);
-    expect(tool.toolSpec.strict).toBe(true);
+    expect(tool.toolSpec.strict).toBeUndefined();
   });
 
   test("Chat Completions keeps developer and serves thinking, top_k and json_object itself", async (ctx) => {
