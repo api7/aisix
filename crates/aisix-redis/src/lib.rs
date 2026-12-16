@@ -871,7 +871,6 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
     if !cfg.tls.post_quantum_key_exchange {
         tracing::warn!(
             target: "aisix::redis",
-            endpoint = %endpoint_label(cfg),
             "redis.tls.post_quantum_key_exchange=false does not apply to Redis: the client \
              library (redis-rs) does not expose custom rustls key-exchange group configuration, \
              so Redis TLS connections keep the default key-exchange groups."
@@ -887,7 +886,6 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
     if sentinel_tls && cfg.tls.ca_file.is_some() {
         tracing::warn!(
             target: "aisix::redis",
-            endpoint = %endpoint_label(cfg),
             "redis.tls.ca_file is not applied in sentinel mode: the client library \
              accepts no custom trust roots for the sentinel-discovered master. Put \
              the CA in the system trust store, or point SSL_CERT_FILE at it."
