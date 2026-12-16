@@ -295,8 +295,9 @@ pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&
     for cause in transport_causes(err) {
         if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
             return Some(match tls {
-                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
-                    "TLS certificate verification failed"
+                rustls::Error::InvalidCertificate(cert) => certificate_failure(cert),
+                rustls::Error::NoCertificatesPresented => {
+                    "TLS certificate verification failed: the upstream presented no certificate"
                 }
                 _ => "TLS handshake failed",
             });
@@ -319,6 +320,40 @@ pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&
         }
     }
     None
+}
+
+/// Why the upstream's certificate was rejected, in words an operator can
+/// act on. rustls reports some causes only as an opaque
+/// `CertificateError::Other` wrapping the validator's own error.
+fn certificate_failure(cert: &rustls::CertificateError) -> &'static str {
+    use rustls::CertificateError as E;
+    match cert {
+        E::UnknownIssuer => {
+            "TLS certificate verification failed: the upstream's certificate is not \
+             issued by a trusted CA"
+        }
+        E::Expired | E::ExpiredContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate has expired"
+        }
+        E::NotValidYet | E::NotValidYetContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate is not valid yet"
+        }
+        E::NotValidForName | E::NotValidForNameContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate is not valid \
+             for the host name or IP address it was reached at"
+        }
+        E::Other(other)
+            if matches!(
+                other.0.downcast_ref::<webpki::Error>(),
+                Some(webpki::Error::CaUsedAsEndEntity)
+            ) =>
+        {
+            "TLS certificate verification failed: the upstream presented a CA certificate \
+             as its server certificate; it needs a leaf certificate (CA:FALSE) signed by \
+             that CA"
+        }
+        _ => "TLS certificate verification failed",
+    }
 }
 
 pub(crate) fn transport_has_io_kind(

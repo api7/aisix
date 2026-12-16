@@ -11,6 +11,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -28,6 +29,12 @@ import {
 //
 // B is the one that matters: it shows the per-key CA is actually consulted
 // rather than every key inheriting a union of everything configured anywhere.
+//
+// A fourth key points at a second endpoint whose server certificate is a
+// self-signed CA certificate (what `openssl req -x509` makes by default) and
+// carries that same certificate as its CA. It is still rejected, and the
+// caller and the access log are told why: a CA certificate cannot serve as
+// the server certificate.
 
 const CALLER_PLAINTEXT = "sk-provider-key-tls-e2e";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -37,6 +44,7 @@ const CALLER_KEY_HASH = createHash("sha256")
 const MODEL_TRUSTED = "pk-tls-trusted";
 const MODEL_WRONG_CA = "pk-tls-wrong-ca";
 const MODEL_NO_VERIFY = "pk-tls-no-verify";
+const MODEL_CA_AS_LEAF = "pk-tls-ca-as-leaf";
 
 const REPLY = {
   id: "cmpl-pk-tls",
@@ -63,13 +71,13 @@ let dir = "";
 const openssl = (args: string[]) =>
   execFileSync("openssl", args, { stdio: ["ignore", "pipe", "pipe"] });
 
-function makeCa(name: string): Ca {
+function makeCa(name: string, extra: string[] = []): Ca {
   const keyPath = join(dir, `${name}.key`);
   const certPath = join(dir, `${name}.crt`);
   openssl(["genrsa", "-out", keyPath, "2048"]);
   openssl([
     "req", "-x509", "-new", "-key", keyPath, "-out", certPath,
-    "-days", "1", "-sha256", "-subj", `/CN=aisix-e2e-${name}`,
+    "-days", "1", "-sha256", "-subj", `/CN=aisix-e2e-${name}`, ...extra,
   ]);
   return { certPem: readFileSync(certPath, "utf8"), keyPath, certPath };
 }
@@ -103,6 +111,7 @@ function opensslAvailable(): boolean {
 describe("provider_key.tls (#860)", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let caAsLeafUpstream: OpenAiUpstream | undefined;
   let etcdReachable = false;
   let haveOpenssl = false;
 
@@ -120,6 +129,13 @@ describe("provider_key.tls (#860)", () => {
       nonStreamBody: REPLY,
       tls: { key: leaf.key, cert: leaf.cert },
     });
+    // Valid for the address it is reached at, so the CA flag is the only
+    // thing wrong with it.
+    const selfSigned = makeCa("ca-as-leaf", ["-addext", "subjectAltName=IP:127.0.0.1"]);
+    caAsLeafUpstream = await startOpenAiUpstream({
+      nonStreamBody: REPLY,
+      tls: { key: readFileSync(selfSigned.keyPath, "utf8"), cert: selfSigned.certPem },
+    });
 
     // No `upstream.tls` anywhere: everything below has to come from the
     // Provider Keys themselves.
@@ -131,11 +147,13 @@ describe("provider_key.tls (#860)", () => {
       [MODEL_WRONG_CA, { ca_cert: caB.certPem }],
       [MODEL_NO_VERIFY, { verify: false }],
     ];
+    const bases: Record<string, string> = { [MODEL_CA_AS_LEAF]: caAsLeafUpstream.baseUrl };
+    cases.push([MODEL_CA_AS_LEAF, { ca_cert: selfSigned.certPem }]);
     for (const [model, tls] of cases) {
       const pk = await seed.createProviderKey({
         display_name: `${model}-pk`,
         api_key: "sk-mock",
-        api_base: upstream.baseUrl,
+        api_base: bases[model] ?? upstream.baseUrl,
         tls,
       });
       await seed.createModel({
@@ -147,7 +165,7 @@ describe("provider_key.tls (#860)", () => {
     }
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: [MODEL_TRUSTED, MODEL_WRONG_CA, MODEL_NO_VERIFY],
+      allowed_models: [MODEL_TRUSTED, MODEL_WRONG_CA, MODEL_NO_VERIFY, MODEL_CA_AS_LEAF],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -156,9 +174,12 @@ describe("provider_key.tls (#860)", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await caAsLeafUpstream?.close();
   });
 
-  async function chat(model: string): Promise<{ status: number; body: string }> {
+  async function chat(
+    model: string,
+  ): Promise<{ status: number; body: string; requestId: string }> {
     const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: {
@@ -167,7 +188,11 @@ describe("provider_key.tls (#860)", () => {
       },
       body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
     });
-    return { status: res.status, body: await res.text() };
+    return {
+      status: res.status,
+      body: await res.text(),
+      requestId: res.headers.get("x-aisix-request-id") ?? "",
+    };
   }
 
   test("a key carrying the endpoint's own CA reaches it", async (ctx) => {
@@ -191,7 +216,34 @@ describe("provider_key.tls (#860)", () => {
     // would have done.
     const { status, body } = await chat(MODEL_WRONG_CA);
     expect(status).toBe(502);
-    expect(body.toLowerCase()).toContain("certificate");
+    expect(JSON.parse(body).error.message).toBe(
+      "upstream communication failed: TLS certificate verification failed: " +
+        "the upstream's certificate is not issued by a trusted CA",
+    );
+  });
+
+  test("a CA certificate served as the server certificate is rejected with the reason", async (ctx) => {
+    if (!etcdReachable || !haveOpenssl) {
+      ctx.skip();
+      return;
+    }
+    const explanation =
+      "the upstream presented a CA certificate as its server certificate; " +
+      "it needs a leaf certificate (CA:FALSE) signed by that CA";
+    const { status, body, requestId } = await chat(MODEL_CA_AS_LEAF);
+    expect(status).toBe(502);
+    expect(JSON.parse(body).error.message).toBe(
+      `upstream communication failed: TLS certificate verification failed: ${explanation}`,
+    );
+    // The operator reading the access log gets the same reason.
+    await waitForLogLine(
+      app!,
+      (l) =>
+        l.includes("proxy request completed") &&
+        l.includes(`request_id="${requestId}"`) &&
+        l.includes(explanation),
+      `the access-log line for ${requestId} naming the CA-as-leaf cause`,
+    );
   });
 
   test("a key with verify disabled reaches the endpoint with no CA at all", async (ctx) => {

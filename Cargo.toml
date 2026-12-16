@@ -100,6 +100,10 @@ rquickjs = { version = "0.12", features = ["futures", "parallel"] }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
+# The certificate validator rustls uses, named only to read the cause rustls
+# reports as an opaque `CertificateError::Other`; it must stay the version
+# rustls itself depends on, or the downcast never matches.
+rustls-webpki = "0.103"
 webpki-roots = "0.26"
 # The same Mozilla set as DER, for clients that take root certificates one
 # by one (the object-store sink).

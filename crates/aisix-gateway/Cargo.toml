@@ -42,6 +42,7 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pemfile.workspace = true
+rustls-webpki.workspace = true
 webpki-roots.workspace = true
 # Only for the Bedrock HTTP stack, behind the `aws` feature so a build
 # that excludes Bedrock does not pull the AWS crates in through here.
