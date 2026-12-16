@@ -330,7 +330,7 @@ pub struct ProxyStateInner {
     /// Boot-compiled `proxy.url_rewrites` rules, applied in order to every
     /// request before routing (first match wins). Empty = layer no-ops.
     pub url_rewrites: Arc<[crate::rewrite::CompiledRewrite]>,
-    /// `proxy.expose_debug_headers`: whether chat completions carry the
+    /// `proxy.expose_debug_headers`: whether the chat-family routes carry the
     /// `x-aisix-call-id` / `-served-by` / `-route` / `-cache*` headers.
     pub expose_debug_headers: bool,
     /// Optional config-freshness probe for `GET /readyz`: returns the time

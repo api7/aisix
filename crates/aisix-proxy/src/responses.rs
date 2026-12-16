@@ -995,8 +995,10 @@ async fn dispatch(
                         .await;
                     }
                     if state.expose_debug_headers {
-                        crate::dispatch_plan::insert_route_header(
+                        crate::dispatch_plan::insert_debug_headers(
                             success.response.headers_mut(),
+                            request_id,
+                            is_routing_request.then_some(target.model.display_name.as_str()),
                             plan.semantic_route.as_deref(),
                         );
                     }

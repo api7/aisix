@@ -495,46 +495,10 @@ pub(crate) async fn serve(
             // Correlation / routing headers — debug-only, behind
             // `proxy.expose_debug_headers` (AISIX-Cloud#1917).
             if state.expose_debug_headers {
-                if let Ok(v) = axum::http::HeaderValue::try_from(request_id.as_str()) {
-                    success.response.headers_mut().insert("x-aisix-call-id", v);
-                }
-                // `x-aisix-served-by` exposes which routing target served
-                // the request — see AISIX-Cloud#410. Only emitted when a
-                // routing group was the entry point (direct models would
-                // just echo `req.model`, which the body already carries).
-                //
-                // `HeaderValue::try_from` rejects CR/LF and non-visible
-                // ASCII (RFC 7230) — correct from a response-splitting
-                // standpoint, but if a routing target's `display_name`
-                // carries such bytes the header is silently absent and
-                // a customer debugging failover would see the same wire
-                // shape as a direct-model response. Surface the rejection
-                // in DP logs so operators can rename the offending target.
-                if let Some(target) = success.served_by_target.as_deref() {
-                    match axum::http::HeaderValue::try_from(target) {
-                        Ok(v) => {
-                            success
-                                .response
-                                .headers_mut()
-                                .insert("x-aisix-served-by", v);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target_display_name = %target,
-                                error = %err,
-                                "target display_name is not a valid HTTP header value; \
-                                 omitting x-aisix-served-by — rename the target to use \
-                                 only visible ASCII (no CR/LF, no non-ASCII characters)"
-                            );
-                        }
-                    }
-                }
-                // `x-aisix-route` exposes which semantic route matched (#641).
-                // Only present for a semantic router that resolved to a route;
-                // absent on a fall-through to `default` and on non-semantic
-                // requests. Same RFC 7230 header-value guard as above.
-                crate::dispatch_plan::insert_route_header(
+                crate::dispatch_plan::insert_debug_headers(
                     success.response.headers_mut(),
+                    &request_id,
+                    success.served_by_target.as_deref(),
                     success.served_by_route.as_deref(),
                 );
             }
