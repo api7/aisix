@@ -3112,12 +3112,15 @@ fn build_assistant_message(text: String, tool_calls: Vec<serde_json::Value>) -> 
 }
 
 /// Map AWS Converse `StopReason` to the gateway's [`FinishReason`]
-/// taxonomy. Reference:
+/// taxonomy; `model_context_window_exceeded` is the context-window form of
+/// running out of tokens. Reference:
 /// <https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html#API_runtime_Converse_ResponseSyntax>
 fn map_stop_reason(stop: &SdkStopReason) -> FinishReason {
     match stop {
         SdkStopReason::EndTurn => FinishReason::Stop,
-        SdkStopReason::MaxTokens => FinishReason::Length,
+        SdkStopReason::MaxTokens | SdkStopReason::ModelContextWindowExceeded => {
+            FinishReason::Length
+        }
         SdkStopReason::ContentFiltered | SdkStopReason::GuardrailIntervened => {
             FinishReason::ContentFilter
         }
