@@ -99,6 +99,7 @@ mod bridge;
 mod converse_req;
 mod convert;
 mod errors;
+mod json_tool;
 mod native;
 mod openai_compat;
 mod profile;

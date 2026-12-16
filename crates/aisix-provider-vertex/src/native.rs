@@ -143,7 +143,12 @@ impl VertexBridge {
         // takes; an unknown one is a 400 there.
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(platform::header_betas(Some(&headers)));
-        let betas = platform::shape_request(&mut body, Platform::Vertex, betas);
+        let betas = platform::shape_request(
+            &mut body,
+            Platform::Vertex,
+            betas,
+            ctx.provider_key.request.as_ref(),
+        );
         // After the shaping, which can add fields of its own.
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
@@ -198,7 +203,8 @@ impl VertexBridge {
         // (`claude-sonnet-4-6@default`).
         let upstream_id = upstream_model(ctx)?;
         let model = upstream_id.split('@').next().unwrap_or(upstream_id);
-        let mut body = platform::vertex_count_tokens_body(&body, model);
+        let mut body =
+            platform::vertex_count_tokens_body(&body, model, ctx.provider_key.request.as_ref());
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
         }

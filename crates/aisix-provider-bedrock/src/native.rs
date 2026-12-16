@@ -56,7 +56,12 @@ impl BedrockBridge {
         drop(fetched);
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
-        platform::shape_request(&mut body, Platform::Bedrock, betas);
+        platform::shape_request(
+            &mut body,
+            Platform::Bedrock,
+            betas,
+            ctx.provider_key.request.as_ref(),
+        );
         // After the shaping, which can add fields of its own.
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
@@ -167,7 +172,8 @@ impl BedrockBridge {
         // ARN path, the model an application inference profile routes to.
         let capability = capability_id(upstream_id);
         let model_id = strip_region_prefix(&capability);
-        let mut invoke = platform::bedrock_count_tokens_invoke_body(&body);
+        let mut invoke =
+            platform::bedrock_count_tokens_invoke_body(&body, ctx.provider_key.request.as_ref());
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_gateway::body_overrides::apply_drop_params(&mut invoke, &r.drop_params);
         }
@@ -255,6 +261,16 @@ async fn mantle_count_tokens(
         "output_config",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
+            count.insert(key.to_string(), v.clone());
+        }
+    }
+    // The fields the provider key's body overrides name, as on InvokeModel,
+    // where the gateway keeps `stream` and `metadata` to itself.
+    for key in platform::override_fields(ctx.provider_key.request.as_ref()) {
+        if matches!(key, "stream" | "metadata") {
+            continue;
+        }
+        if let (false, Some(v)) = (count.contains_key(key), body.get(key)) {
             count.insert(key.to_string(), v.clone());
         }
     }

@@ -2,14 +2,14 @@
 
 mod request;
 pub(crate) mod response;
+mod stream_end;
 mod tools;
 
 /// Translation between Chat and Gemini GenerateContent.
 pub mod chat {
     pub use super::request::{build_request, needs_media_fetch};
-    pub use super::response::{
-        read_response, stream_response, PreservedHttpFraming, ResponseSource,
-    };
+    pub use super::response::{read_response, stream_response, ResponseSource};
+    pub use super::stream_end::{preserve_stream_framing, PreservedHttpFraming, StreamEnd};
 }
 
 use serde::Deserialize;

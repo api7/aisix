@@ -1871,11 +1871,8 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
-        let body = {
-            let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
+        apply_body_overrides(&mut body, ctx);
         // The owned request is not needed past its wire bytes.
         drop(req);
         // Resolve bearer (pre-minted OR minted-from-SA) BEFORE
@@ -1884,9 +1881,19 @@ impl VertexBridge {
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         with_shared_request_type(&mut headers, shared_request_type);
-        let client = self.client_for(ctx);
+        let (client, framing) = match gemini_chat::preserve_stream_framing(
+            &url,
+            &mut headers,
+            &body,
+            ctx.provider_key.upstream_connection().as_ref(),
+        ) {
+            Some((client, framing)) => (client, Some(framing)),
+            None => (self.client_for(ctx), None),
+        };
+        let wire = outbound_bytes(&body)?;
+        drop(body);
         let outbound = aisix_gateway::headroom::prepare(
-            url.post_on(&client).headers(headers).body(body),
+            url.post_on(&client).headers(headers).body(wire),
             aisix_gateway::headroom::Wire::Gemini,
             upstream_id,
         )
@@ -1896,7 +1903,7 @@ impl VertexBridge {
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
-        let resp = aisix_gateway::tap_upstream_response(resp);
+        let mut resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
             return Err(
@@ -1905,6 +1912,9 @@ impl VertexBridge {
                 })
                 .await,
             );
+        }
+        if let Some(framing) = framing {
+            resp.extensions_mut().insert(framing);
         }
 
         Ok(gemini_chat::stream_response(
