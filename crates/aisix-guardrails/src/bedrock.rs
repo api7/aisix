@@ -897,10 +897,13 @@ impl BedrockFailure {
             Some(cause) => format!("{cause}: {err}"),
             None => err.to_string(),
         };
-        Self::Other {
-            detail,
-            source: std::error::Error::source(&err).map(aisix_gateway::error_with_causes),
-        }
+        // Only a dispatch failure's chain is logged whole: a response
+        // error's can quote the screened content from the body.
+        let source = std::error::Error::source(&err).map(|s| match err {
+            SdkError::DispatchFailure(_) => aisix_gateway::error_with_causes(s),
+            _ => s.to_string(),
+        });
+        Self::Other { detail, source }
     }
 
     fn bypass_tag(&self) -> &'static str {
