@@ -57,6 +57,7 @@ describe("realtime upstream certificate rejection", () => {
         "req", "-x509", "-new", "-key", keyPath, "-out", certPath, "-days", "1",
         "-sha256", "-subj", "/CN=aisix-e2e-rt-ca-as-leaf",
         "-addext", "subjectAltName=IP:127.0.0.1",
+        "-addext", "basicConstraints=critical,CA:TRUE",
       ],
       { stdio: "ignore" },
     );

@@ -131,7 +131,10 @@ describe("provider_key.tls (#860)", () => {
     });
     // Valid for the address it is reached at, so the CA flag is the only
     // thing wrong with it.
-    const selfSigned = makeCa("ca-as-leaf", ["-addext", "subjectAltName=IP:127.0.0.1"]);
+    const selfSigned = makeCa("ca-as-leaf", [
+      "-addext", "subjectAltName=IP:127.0.0.1",
+      "-addext", "basicConstraints=critical,CA:TRUE",
+    ]);
     caAsLeafUpstream = await startOpenAiUpstream({
       nonStreamBody: REPLY,
       tls: { key: readFileSync(selfSigned.keyPath, "utf8"), cert: selfSigned.certPem },
