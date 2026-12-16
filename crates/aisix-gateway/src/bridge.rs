@@ -618,7 +618,7 @@ impl BridgeError {
         match crate::upstream_http::transport_diagnostic(error) {
             Some(message) => Self::TransportWithDiagnostic {
                 message,
-                diagnostic,
+                diagnostic: format!("{message}: {diagnostic}"),
             },
             None => Self::Transport(diagnostic),
         }

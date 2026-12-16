@@ -862,6 +862,37 @@ fn apply_explicit_settings(info: &mut redis::RedisConnectionInfo, cfg: &RedisCon
     }
 }
 
+/// Say which `tls` settings of a `redis:` block the client library cannot
+/// apply, so a configured value does not look applied.
+///
+/// Called once per `redis:` block at boot, NOT from the connect path, for
+/// the reason [`warn_on_credential_shadowing`] gives.
+pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
+    if !cfg.tls.post_quantum_key_exchange {
+        tracing::warn!(
+            target: "aisix::redis",
+            "redis.tls.post_quantum_key_exchange=false does not apply to Redis: the client \
+             library (redis-rs) does not expose custom rustls key-exchange group configuration, \
+             so Redis TLS connections keep the default key-exchange groups."
+        );
+    }
+    let sentinel_tls = cfg.mode == RedisMode::Sentinel
+        && cfg
+            .sentinels
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .is_some_and(|u| u.starts_with("rediss://"));
+    if sentinel_tls && cfg.tls.ca_file.is_some() {
+        tracing::warn!(
+            target: "aisix::redis",
+            "redis.tls.ca_file is not applied in sentinel mode: the client library \
+             accepts no custom trust roots for the sentinel-discovered master. Put \
+             the CA in the system trust store, or point SSL_CERT_FILE at it."
+        );
+    }
+}
+
 /// Say so when a credential is configured in both places, since only one
 /// of them is in force.
 ///
@@ -1545,17 +1576,8 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                 });
             // `SentinelClient::build` takes no `TlsCertificates`, so the
             // master connection redis-rs opens after discovery can only
-            // use the built-in trust store. Say so rather than let a
-            // configured CA look applied — `SSL_CERT_FILE` is the working
-            // alternative in this one mode.
-            if tls_mode.is_some() && cfg.tls.ca_file.is_some() {
-                tracing::warn!(
-                    target: "aisix::redis",
-                    "redis.tls.ca_file is not applied in sentinel mode: the client library \
-                     accepts no custom trust roots for the sentinel-discovered master. Put \
-                     the CA in the system trust store, or point SSL_CERT_FILE at it."
-                );
-            }
+            // use the built-in trust store; `warn_on_unapplied_tls_settings`
+            // says so at boot.
             // Auth/DB for the discovered master. It has no URL of its own,
             // so ACL username/password and the DB index are configured
             // here; this is independent of the sentinels' own auth.
@@ -1632,14 +1654,6 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
 /// `None` when the operator configured no custom trust material (the
 /// built-in root set, plus `SSL_CERT_FILE`, then applies).
 fn load_tls(cfg: &RedisConnConfig) -> RedisResult<Option<redis::TlsCertificates>> {
-    if !cfg.tls.post_quantum_key_exchange {
-        tracing::warn!(
-            target: "aisix::redis",
-            "redis.tls.post_quantum_key_exchange=false does not apply to Redis: the client \
-             library (redis-rs) does not expose custom rustls key-exchange group configuration, \
-             so Redis TLS connections keep the default key-exchange groups."
-        );
-    }
     let read = |path: &str, field: &str| -> RedisResult<Vec<u8>> {
         std::fs::read(path).map_err(|e| {
             redis::RedisError::from((

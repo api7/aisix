@@ -1871,10 +1871,20 @@ impl BedrockBridge {
             .and_then(|t| t.post_quantum_key_exchange)
             == Some(false)
         {
-            tracing::warn!(
-                provider_key_id = %ctx.provider_key_id,
-                "provider_key.tls.post_quantum_key_exchange=false is not applied to native AWS Bedrock SDK requests; the process-wide SDK TLS client is used"
-            );
+            // Once per provider key: this runs on every request.
+            static WARNED: std::sync::LazyLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::LazyLock::new(Default::default);
+            let first = WARNED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(ctx.provider_key_id.to_string());
+            if first {
+                tracing::warn!(
+                    provider_key_id = %ctx.provider_key_id,
+                    "provider_key.tls.post_quantum_key_exchange=false is not applied to native AWS Bedrock SDK requests; the process-wide SDK TLS client is used"
+                );
+            }
         }
         // Parse credentials per-request to keep the bridge stateless —
         // credential rotation lands as soon as the PK snapshot

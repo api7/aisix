@@ -270,7 +270,12 @@ async fn connect_failure(
             return (error, None);
         }
         other => {
-            let error = BridgeError::Transport(describe(&aisix_gateway::error_with_causes(&other)));
+            let raw = aisix_gateway::error_with_causes(&other);
+            let cause = match aisix_gateway::upstream_http::transport_diagnostic(&other) {
+                Some(reason) => format!("{reason}: {raw}"),
+                None => raw,
+            };
+            let error = BridgeError::Transport(describe(&cause));
             return (error, None);
         }
     };
