@@ -22,7 +22,8 @@ import {
 //
 // The mock CountTokens refuses as Bedrock does: a model it does not count,
 // a `tool_choice` naming a missing tool, and a top-level field Claude does
-// not take. Mantle denies any request whose first text is DENY_MANTLE.
+// not take. Mantle denies any request whose first text is DENY_MANTLE, and
+// drops the connection without answering one whose first text is DROP_MANTLE.
 
 const CALLER = "sk-count-tokens-mantle-error";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -31,6 +32,7 @@ const COUNTED = "ctm-haiku";
 const NOT_COUNTED = "ctm-opus";
 const WITH_DEFAULT_FIELD = "ctm-haiku-default-field";
 const DENY_MANTLE = "deny-mantle";
+const DROP_MANTLE = "drop-mantle";
 
 const NO_COUNT = "The provided model doesn't support counting tokens.";
 const NO_TOOL = "Tool 'nope' not found in provided tools";
@@ -65,6 +67,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
           res.writeHead(status, { "content-type": "application/json", "x-amzn-errortype": type });
           res.end(JSON.stringify({ message }));
         };
+        if (mantle && raw.messages?.[0]?.content === DROP_MANTLE) return req.socket.destroy();
         if (mantle) {
           if (raw.messages?.[0]?.content === DENY_MANTLE) {
             return refuse(
@@ -201,6 +204,20 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     expect(sent.paths.at(-1)).toBe(MANTLE);
     expect(sent.status, sent.text).toBe(400);
     expect(JSON.parse(sent.text).error).toMatchObject({ type: "invalid_request_error", message: EXTRA_FIELD });
+    expect(await providerRequestId(sent.requestId)).toBe(RUNTIME_REQUEST_ID);
+  });
+
+  test("an invalid body CountTokens refuses, with Mantle unreachable, gets CountTokens' 400", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await count({
+      model: COUNTED,
+      tools: [{ name: "get_weather", input_schema: { type: "object", properties: {} } }],
+      tool_choice: { type: "tool", name: "nope" },
+      messages: [{ role: "user", content: DROP_MANTLE }],
+    });
+    expect(sent.paths.at(-1)).toBe(MANTLE);
+    expect(sent.status, sent.text).toBe(400);
+    expect(JSON.parse(sent.text).error).toMatchObject({ type: "invalid_request_error", message: NO_TOOL });
     expect(await providerRequestId(sent.requestId)).toBe(RUNTIME_REQUEST_ID);
   });
 
