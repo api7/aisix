@@ -129,7 +129,7 @@ pub(crate) fn stream_transport_error<E: std::error::Error + 'static>(
     } else {
         aisix_gateway::error_with_causes(error)
     };
-    BridgeError::Transport(format!("bedrock {operation}: {reason}"))
+    BridgeError::transport(error, format!("bedrock {operation}: {reason}"))
 }
 
 /// An AWS SDK operation failure.
@@ -139,7 +139,7 @@ pub(crate) fn sdk_error<E>(
     deadline: Option<Duration>,
 ) -> BridgeError
 where
-    E: std::fmt::Debug + ProvideErrorMetadata,
+    E: std::error::Error + ProvideErrorMetadata + 'static,
 {
     // Deadline-elapsed wins over upstream classification — surfacing an
     // upstream status on a timed-out request would hide the configured
@@ -166,7 +166,15 @@ where
                 cause: String::new(),
             }
         }
-        other => BridgeError::Transport(format!("{other}")),
+        // The SDK's own text is a bare "dispatch failure"; the cause
+        // (refused connection, rejected certificate) is in its chain.
+        SdkError::DispatchFailure(_) => {
+            BridgeError::transport(&err, aisix_gateway::error_with_causes(&err))
+        }
+        // A body read cut short arrives here as a response error. Its chain
+        // can also be a deserialize error quoting the body, so only the
+        // classified cause is added.
+        other => BridgeError::transport(&other, format!("{other}")),
     }
 }
 
@@ -257,5 +265,27 @@ mod tests {
             parsed.unwrap().code.as_deref(),
             Some(CONTEXT_LENGTH_EXCEEDED)
         );
+    }
+
+    /// A body read cut short reaches the caller with its cause; the
+    /// diagnostic stays the SDK's own text, without the chain.
+    #[test]
+    fn response_read_failure_names_the_cause_without_the_chain() {
+        use aws_sdk_bedrockruntime::operation::converse::ConverseError;
+        use aws_smithy_types::body::SdkBody;
+
+        let cause = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "body marker");
+        let raw =
+            aws_smithy_runtime_api::http::Response::new(200.try_into().unwrap(), SdkBody::empty());
+        let err: SdkError<ConverseError, _> = SdkError::response_error(cause, raw);
+        let BridgeError::TransportWithDiagnostic {
+            message,
+            diagnostic,
+        } = sdk_error(err, Instant::now(), None)
+        else {
+            panic!("expected a classified transport failure");
+        };
+        assert_eq!(message, "connection reset");
+        assert_eq!(diagnostic, "connection reset: response error");
     }
 }

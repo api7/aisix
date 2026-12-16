@@ -890,12 +890,20 @@ impl BedrockFailure {
             };
         }
         // Dispatch / response / construction / timeout: the SdkError
-        // Display names the variant; source() reaches the underlying
-        // hyper/rustls/sigv4 error.
-        Self::Other {
-            detail: err.to_string(),
-            source: std::error::Error::source(&err).map(|s| s.to_string()),
-        }
+        // Display names only the variant ("dispatch failure"), and the
+        // connector error under it only its kind ("io error"); the cause
+        // is further down.
+        let detail = match aisix_gateway::upstream_http::transport_diagnostic(&err) {
+            Some(cause) => format!("{cause}: {err}"),
+            None => err.to_string(),
+        };
+        // Only a dispatch failure's chain is logged whole: a response
+        // error's can quote the screened content from the body.
+        let source = std::error::Error::source(&err).map(|s| match err {
+            SdkError::DispatchFailure(_) => aisix_gateway::error_with_causes(s),
+            _ => s.to_string(),
+        });
+        Self::Other { detail, source }
     }
 
     fn bypass_tag(&self) -> &'static str {

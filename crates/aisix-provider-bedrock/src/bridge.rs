@@ -4156,6 +4156,27 @@ mod tests {
         ));
     }
 
+    /// A connection lost mid-stream is named to the caller, and the
+    /// diagnostic keeps the chain.
+    #[test]
+    fn converse_stream_connection_loss_names_the_cause() {
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+
+        let cause = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "diagnostic marker");
+        let e: SdkError<ConverseStreamOutputError, aws_smithy_types::event_stream::RawMessage> =
+            SdkError::dispatch_failure(ConnectorError::io(Box::new(cause)));
+        let BridgeError::TransportWithDiagnostic {
+            message,
+            diagnostic,
+        } = map_converse_stream_event_error(e)
+        else {
+            panic!("expected a classified transport failure");
+        };
+        assert_eq!(message, "connection reset");
+        assert!(diagnostic.contains("bedrock converse-stream"));
+        assert!(diagnostic.contains("diagnostic marker"));
+    }
+
     // ─── Publisher resolution (preserved from skeleton) ───────────────
 
     #[test]
