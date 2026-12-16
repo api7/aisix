@@ -54,13 +54,16 @@ async function startConverseUpstream(): Promise<{
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       received.push({ path: (req.url ?? "/").split("?")[0], body });
       const tool = body.toolConfig?.tools?.[0]?.toolSpec?.name;
+      // A prompt naming an upstream stop reason ends the answer with it.
+      const prompt = JSON.stringify(body.messages ?? []);
+      const forced = ["max_tokens", "content_filtered"].find((r) => prompt.includes(`stop:${r}`));
       const content: unknown[] = [{ text: "Here is the person." }];
       if (tool) content.push({ toolUse: { toolUseId: "tooluse_1", name: tool, input: PERSON } });
       res.setHeader("content-type", "application/json");
       res.end(
         JSON.stringify({
           output: { message: { role: "assistant", content } },
-          stopReason: tool ? "tool_use" : "end_turn",
+          stopReason: forced ?? (tool ? "tool_use" : "end_turn"),
           usage: { inputTokens: 7, outputTokens: 11, totalTokens: 18 },
           metrics: { latencyMs: 1 },
         }),
@@ -199,6 +202,23 @@ describe("Bedrock Converse structured output for Amazon and Meta models", () => 
     expect(chunks.some((c) => c.choices?.[0]?.delta?.tool_calls)).toBe(false);
     expect(chunks.map((c) => c.choices?.[0]?.finish_reason).filter(Boolean)).toEqual(["stop"]);
     expectToolShape(m.forced);
+  });
+
+  // An answer the upstream cut off or filtered must not read as complete.
+  test.for([
+    { stop: "max_tokens", finish: "length" },
+    { stop: "content_filtered", finish: "content_filter" },
+  ])("a synthetic-tool answer ending in $stop keeps its finish reason", async (c, ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const r = await post("/v1/chat/completions", {
+      model: "json-tool-nova",
+      messages: [{ role: "user", content: `stop:${c.stop}` }],
+      response_format: responseFormat,
+    });
+    expect(r.status, r.text).toBe(200);
+    const choice = JSON.parse(r.text).choices[0];
+    expect(JSON.parse(choice.message.content)).toEqual(PERSON);
+    expect(choice.finish_reason).toBe(c.finish);
   });
 
   const textFormat = { format: { type: "json_schema", name: "person", schema: PERSON_SCHEMA, strict: true } };
