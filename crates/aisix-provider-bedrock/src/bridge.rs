@@ -61,6 +61,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use crate::json_tool::{
+    response_into_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
+};
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
     claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
@@ -1377,6 +1380,21 @@ impl Bridge for BedrockBridge {
         }
         // InvokeModel and Converse take tools, not the legacy fields.
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+        // The synthetic tool's JSON only exists once its call is complete,
+        // so that request runs non-streaming, under the budget a
+        // non-streaming call gets, and its answer is replayed as a stream.
+        if matches!(
+            bedrock_structured_output(&req, upstream_id),
+            Some(StructuredOutput::Tool { .. })
+        ) {
+            let chunks = response_into_stream_chunks(
+                self.chat_converse(req, &ctx.non_streaming_ctx(), upstream_id)
+                    .await?,
+            );
+            return Ok(
+                legacy.reply_stream(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+            );
+        }
         self.chat_converse_stream(req, ctx, upstream_id)
             .await
             .map(|stream| legacy.reply_stream(stream))
@@ -1911,7 +1929,8 @@ impl BedrockBridge {
         let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
-        let tool_config = build_tool_config(&req, publisher)?;
+        let structured = bedrock_structured_output(&req, upstream_id);
+        let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(
             &req,
             upstream_id,
@@ -1938,8 +1957,9 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = native.output_config.clone().or_else(|| {
-            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        let output_config = native.output_config.clone().or_else(|| match &structured {
+            Some(StructuredOutput::Native(schema)) => build_output_config(&req, schema),
+            _ => None,
         });
         if let Some(cfg) = output_config {
             call = call.output_config(cfg);
@@ -1978,6 +1998,9 @@ impl BedrockBridge {
         let mut chat =
             converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
+        if matches!(structured, Some(StructuredOutput::Tool { .. })) {
+            unwrap_json_tool_call(&mut chat);
+        }
         Ok(chat)
     }
 
@@ -2003,7 +2026,9 @@ impl BedrockBridge {
         let client = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
-        let tool_config = build_tool_config(&req, publisher)?;
+        // `chat_stream_cow` serves the synthetic-tool shape before this.
+        let structured = bedrock_structured_output(&req, upstream_id);
+        let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(
             &req,
             upstream_id,
@@ -2030,8 +2055,9 @@ impl BedrockBridge {
         if let Some(fields) = parts.additional {
             call = call.additional_model_request_fields(fields);
         }
-        let output_config = native.output_config.clone().or_else(|| {
-            bedrock_structured_output(&req, upstream_id).and_then(|s| build_output_config(&req, &s))
+        let output_config = native.output_config.clone().or_else(|| match &structured {
+            Some(StructuredOutput::Native(schema)) => build_output_config(&req, schema),
+            _ => None,
         });
         if let Some(cfg) = output_config {
             call = call.output_config(cfg);
@@ -3656,22 +3682,54 @@ fn build_converse_additional_model_request_fields(
     Ok((fields, thinking_max_tokens))
 }
 
-/// The schema a request's OpenAI `response_format` sends as Converse's
-/// `outputConfig.textFormat`, for every model. Claude, and an ARN naming
-/// no publisher, get the Anthropic crate's schema — sealed and within
-/// Claude's subset; a model of another publisher gets the caller's schema
-/// as sent, since Claude's subset is not its contract.
-fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<serde_json::Value> {
-    if !matches!(
+/// What a request's OpenAI `response_format` schema becomes on Converse.
+#[derive(Debug, Clone, PartialEq)]
+enum StructuredOutput {
+    /// `outputConfig.textFormat` carrying the schema.
+    Native(serde_json::Value),
+    /// The synthetic [`JSON_TOOL_NAME`] tool carrying the schema, named in
+    /// `toolChoice.tool` when `forced`.
+    Tool {
+        schema: serde_json::Value,
+        forced: bool,
+    },
+}
+
+/// The shape a request's OpenAI `response_format` takes on Converse, keyed
+/// on the publisher the model id names. Amazon's and Meta's models take no
+/// `outputConfig` on Converse, so their schema rides the synthetic tool:
+/// forced for Amazon, whose models take a specific-tool `toolChoice`, and
+/// only offered to Meta's, which take none. Every other publisher gets
+/// `outputConfig.textFormat`. Claude, and an ARN naming no publisher, get
+/// the Anthropic crate's schema — sealed and within Claude's subset; a
+/// model of another publisher gets the caller's schema as sent, since
+/// Claude's subset is not its contract.
+fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<StructuredOutput> {
+    if matches!(
         BedrockPublisher::from_model_id(upstream_id),
         None | Some(BedrockPublisher::Anthropic)
     ) {
-        return req
-            .extra
-            .get("response_format")
-            .and_then(aisix_gateway::structured_output::json_schema_from_response_format);
+        return structured_output_schema(req).map(StructuredOutput::Native);
     }
-    structured_output_schema(req)
+    let schema = req
+        .extra
+        .get("response_format")
+        .and_then(aisix_gateway::structured_output::json_schema_from_response_format)?;
+    let capability = capability_id(upstream_id);
+    let publisher = strip_region_prefix(&capability)
+        .split_once('.')
+        .map(|(tag, _)| tag.to_ascii_lowercase());
+    Some(match publisher.as_deref() {
+        Some("amazon") => StructuredOutput::Tool {
+            schema,
+            forced: true,
+        },
+        Some("meta") => StructuredOutput::Tool {
+            schema,
+            forced: false,
+        },
+        _ => StructuredOutput::Native(schema),
+    })
 }
 
 /// The `outputConfig` carrying a schema Bedrock constrains decoding to.
@@ -3728,18 +3786,35 @@ const DEFAULT_JSON_SCHEMA_NAME: &str = "structured_output";
 /// References:
 /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-tool_choice>,
 /// <https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolChoice.html>
+///
+/// A [`StructuredOutput::Tool`] appends the synthetic [`JSON_TOOL_NAME`]
+/// tool and, when `forced`, names it in `toolChoice` — unless the caller
+/// set a `tool_choice` of their own or asked for extended thinking (which
+/// rejects a forced choice); the tool then stays on offer under the
+/// model's own `auto`.
 fn build_tool_config(
     req: &ChatFormat,
     publisher: Option<BedrockPublisher>,
+    structured: Option<&StructuredOutput>,
 ) -> Result<Option<ToolConfiguration>, BridgeError> {
+    let json_tool = match structured {
+        Some(StructuredOutput::Tool { schema, forced }) => Some((schema, *forced)),
+        _ => None,
+    };
     // OpenAI `tool_choice:"none"` means "don't call any tool this turn".
     // Converse has no `none`, so send no toolConfig — the model answers
     // in prose, honouring the user-visible contract (no tool call). Tool
     // visibility is lost, but that matches the intent of "none".
-    if req.extra.get("tool_choice").and_then(|v| v.as_str()) == Some("none") {
+    //
+    // Beside a `response_format` that rides the synthetic tool, the schema
+    // wins: only that tool is sent, and it is not forced.
+    let caller_forbade_tools =
+        req.extra.get("tool_choice").and_then(|v| v.as_str()) == Some("none");
+    if caller_forbade_tools && json_tool.is_none() {
         return Ok(None);
     }
     let tools_json = match req.extra.get("tools") {
+        _ if caller_forbade_tools => &[][..],
         None | Some(serde_json::Value::Null) => &[][..],
         Some(serde_json::Value::Array(tools)) => tools.as_slice(),
         Some(_) => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
@@ -3789,6 +3864,25 @@ fn build_tool_config(
             }
         }
     }
+    if let Some((schema, _)) = json_tool {
+        // The caller's `json_schema.strict` rides the tool that carries
+        // their schema; one the gateway set while translating is not theirs.
+        let strict = req
+            .extra
+            .get("response_format")
+            .and_then(|rf| rf.pointer("/json_schema/strict"))
+            .and_then(|v| v.as_bool())
+            .filter(|_| !req.gateway_strict_schema);
+        if let Ok(spec) = ToolSpecification::builder()
+            .name(JSON_TOOL_NAME)
+            .description(JSON_TOOL_DESCRIPTION)
+            .input_schema(ToolInputSchema::Json(json_to_document(schema)))
+            .set_strict(strict)
+            .build()
+        {
+            tools.push(Tool::ToolSpec(spec));
+        }
+    }
     // Checked even when no tool is sent, so an illegal choice is refused
     // the same way on every request.
     let choice = map_tool_choice(req.extra.get("tool_choice"))?;
@@ -3796,7 +3890,23 @@ fn build_tool_config(
         return Ok(None);
     }
     let mut config = ToolConfiguration::builder().set_tools(Some(tools));
-    if let Some(choice) = choice {
+    let thinking_enabled = req
+        .extra
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t != "disabled");
+    let force_json_tool = json_tool.is_some_and(|(_, forced)| forced)
+        && req
+            .extra
+            .get("tool_choice")
+            .is_none_or(serde_json::Value::is_null)
+        && !thinking_enabled;
+    if force_json_tool {
+        if let Ok(choice) = SpecificToolChoice::builder().name(JSON_TOOL_NAME).build() {
+            config = config.tool_choice(ToolChoice::Tool(choice));
+        }
+    } else if let Some(choice) = choice {
         config = config.tool_choice(choice);
     }
     Ok(config.build().ok())
@@ -5948,19 +6058,36 @@ mod tests {
             "arn:aws:bedrock:us-east-1:1234:inference-profile/us.anthropic.claude-sonnet-4-5-v1:0",
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcd1234",
         ] {
-            let schema = bedrock_structured_output(&req, id).expect(id);
+            let Some(StructuredOutput::Native(schema)) = bedrock_structured_output(&req, id) else {
+                panic!("{id}");
+            };
             assert_eq!(schema["additionalProperties"], false, "{id}");
         }
         for id in [
-            "amazon.nova-pro-v1:0",
-            "meta.llama3-3-70b-instruct-v1:0",
             "mistral.mistral-large-3-675b-instruct",
             "qwen.qwen3-vl-235b-a22b",
             "openai.gpt-oss-120b-1:0",
         ] {
             assert_eq!(
                 bedrock_structured_output(&req, id),
-                Some(person_schema()),
+                Some(StructuredOutput::Native(person_schema())),
+                "{id}"
+            );
+        }
+        // Amazon's and Meta's models take the synthetic tool instead, with
+        // the publisher read through a cross-region prefix.
+        for (id, forced) in [
+            ("amazon.nova-pro-v1:0", true),
+            ("us.amazon.nova-2-lite-v1:0", true),
+            ("meta.llama3-3-70b-instruct-v1:0", false),
+            ("us.meta.llama4-maverick-17b-instruct-v1:0", false),
+        ] {
+            assert_eq!(
+                bedrock_structured_output(&req, id),
+                Some(StructuredOutput::Tool {
+                    schema: person_schema(),
+                    forced
+                }),
                 "{id}"
             );
         }
@@ -6090,10 +6217,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_publisher_gets_the_schema_in_converse_output_config() {
+    async fn other_publishers_get_the_schema_in_converse_output_config() {
         for model in [
-            "amazon.nova-pro-v1:0",
-            "meta.llama3-3-70b-instruct-v1:0",
             "qwen.qwen3-next-80b-a3b",
             "mistral.mistral-large-3-675b-instruct",
             "openai.gpt-oss-120b-1:0",
@@ -6116,7 +6241,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn converse_structured_output_leaves_the_callers_tools_and_choice_alone() {
+    async fn amazon_and_meta_get_the_schema_as_a_synthetic_tool() {
+        for (model, forced) in [
+            ("us.amazon.nova-lite-v1:0", true),
+            ("meta.llama3-3-70b-instruct-v1:0", false),
+        ] {
+            for (path, stream) in [("converse", false), ("converse", true)] {
+                let mut req = structured_request(person_schema());
+                req.stream = Some(stream);
+                let body = capture_bedrock_body(model, path, &req, stream).await;
+                assert!(body.get("outputConfig").is_none(), "{model}: {body}");
+                let tools = body["toolConfig"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1, "{model}: {body}");
+                assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
+                assert_eq!(tools[0]["toolSpec"]["inputSchema"]["json"], person_schema());
+                assert_eq!(
+                    body["toolConfig"].get("toolChoice"),
+                    forced
+                        .then(|| serde_json::json!({"tool": {"name": JSON_TOOL_NAME}}))
+                        .as_ref(),
+                    "{model}: {body}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_synthetic_tool_yields_to_the_callers_tools_and_choice() {
         let mut req = structured_request(person_schema());
         req.extra.insert(
             "tools".into(),
@@ -6131,6 +6282,45 @@ mod tests {
         );
         let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
         let tools = body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["toolSpec"]["name"], "get_weather");
+        assert_eq!(tools[1]["toolSpec"]["name"], JSON_TOOL_NAME);
+        assert_eq!(
+            body["toolConfig"]["toolChoice"]["tool"]["name"],
+            "get_weather"
+        );
+
+        // "none" sends the synthetic tool alone, unforced.
+        req.extra.insert("tool_choice".into(), "none".into());
+        let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
+        let tools = body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{body}");
+        assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
+        assert!(body["toolConfig"].get("toolChoice").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn converse_structured_output_leaves_the_callers_tools_and_choice_alone() {
+        let mut req = structured_request(person_schema());
+        req.extra.insert(
+            "tools".into(),
+            serde_json::json!([{
+                "type": "function",
+                "function": {"name": "get_weather", "parameters": {"type": "object"}},
+            }]),
+        );
+        req.extra.insert(
+            "tool_choice".into(),
+            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
+        );
+        let body = capture_bedrock_body(
+            "mistral.mistral-large-3-675b-instruct",
+            "converse",
+            &req,
+            false,
+        )
+        .await;
+        let tools = body["toolConfig"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["toolSpec"]["name"], "get_weather");
         assert_eq!(
@@ -6141,7 +6331,13 @@ mod tests {
 
         // "none" still sends no tools at all.
         req.extra.insert("tool_choice".into(), "none".into());
-        let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
+        let body = capture_bedrock_body(
+            "mistral.mistral-large-3-675b-instruct",
+            "converse",
+            &req,
+            false,
+        )
+        .await;
         assert!(body.get("toolConfig").is_none(), "body={body}");
         assert!(body["outputConfig"]["textFormat"].is_object(), "{body}");
     }
