@@ -880,7 +880,9 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
     let sentinel_tls = cfg.mode == RedisMode::Sentinel
         && cfg
             .sentinels
-            .first()
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
             .is_some_and(|u| u.starts_with("rediss://"));
     if sentinel_tls && cfg.tls.ca_file.is_some() {
         tracing::warn!(
