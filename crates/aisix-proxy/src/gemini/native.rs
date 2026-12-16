@@ -120,23 +120,16 @@ fn forward_client_headers(headers: &mut HeaderMap, ctx: &UpstreamHeaderContext<'
     }
 }
 
-enum Generation {
-    Once,
-    NativeStream,
-    ChatStream,
-}
-
 /// `platform` is the bridge that serves the model on its own Gemini routes
 /// (Gemini on Vertex AI); `None` sends to the provider key's Gemini API base.
 async fn send(
     ctx: &BridgeContext,
     mut body: Cow<'_, Value>,
-    generation: Generation,
+    streaming: bool,
     platform: Option<&dyn Bridge>,
 ) -> Result<reqwest::Response, BridgeError> {
     let pk = &ctx.provider_key;
     let model = upstream_model(ctx)?;
-    let streaming = !matches!(generation, Generation::Once);
     let (url, mut headers) = match platform {
         Some(platform) => {
             let (url, mut headers) = platform
@@ -172,32 +165,19 @@ async fn send(
         apply_default_body_fields(body, &overrides.default_body_fields);
         apply_drop_params(body, &overrides.drop_params);
     }
-    let preserve_framing = matches!(generation, Generation::ChatStream)
-        && matches!(&url, EndpointUrl::Parsed(url) if url.scheme() == "https")
-        && headers.get(header::ACCEPT_ENCODING).is_none_or(|value| {
-            value
-                .as_bytes()
-                .trim_ascii()
-                .eq_ignore_ascii_case(b"identity")
-        });
-    let expected_candidates = if preserve_framing {
-        // Provider Key overrides have run. Headroom only changes transcript slots.
-        super::request::expected_candidates(body.as_ref())
+    let conn = pk.upstream_connection();
+    // Provider Key overrides have run. Headroom only changes transcript slots.
+    let framing = if streaming {
+        gemini_chat::preserve_stream_framing(&url, &mut headers, body.as_ref(), conn.as_ref())
     } else {
         None
     };
     let bytes =
         aisix_gateway::json_body(body.as_ref()).map_err(|e| BridgeError::Config(e.to_string()))?;
     drop(body);
-    let conn = pk.upstream_connection();
-    let client = if preserve_framing {
-        // Automatic decompression removes the original Content-Length.
-        headers
-            .entry(header::ACCEPT_ENCODING)
-            .or_insert(HeaderValue::from_static("identity"));
-        aisix_gateway::upstream_tls::uncompressed_stream_client_for_provider_key(conn.as_ref())
-    } else {
-        crate::http_client::client_for(conn.as_ref())
+    let (client, framing) = match framing {
+        Some((client, framing)) => (client, Some(framing)),
+        None => (crate::http_client::client_for(conn.as_ref()), None),
     };
     let mut request = url.post_on(&client).headers(headers).body(bytes);
     if !streaming {
@@ -209,11 +189,8 @@ async fn send(
     let connect = if streaming { ctx.deadline } else { None };
     let mut resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
     if resp.status().is_success() {
-        if let Some(expected_candidates) = expected_candidates {
-            resp.extensions_mut()
-                .insert(gemini_chat::PreservedHttpFraming {
-                    expected_candidates,
-                });
+        if let Some(framing) = framing {
+            resp.extensions_mut().insert(framing);
         }
         return Ok(resp);
     }
@@ -320,12 +297,7 @@ async fn send_chat(
     drop(fetched);
     drop(req);
     crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);
-    let generation = if streaming {
-        Generation::ChatStream
-    } else {
-        Generation::Once
-    };
-    let response = send(&charged, Cow::Owned(body), generation, None).await?;
+    let response = send(&charged, Cow::Owned(body), streaming, None).await?;
     Ok((response, legacy))
 }
 
@@ -636,7 +608,7 @@ pub(crate) async fn chat(
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
-        Generation::Once,
+        false,
         platform,
     )
     .await?;
@@ -730,12 +702,13 @@ pub(crate) async fn chat_stream(
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
-        Generation::NativeStream,
+        true,
         platform,
     )
     .await?;
     let provider_key = ctx.provider_key_id.clone();
     let tier = gemini_header_service_tier(resp.headers());
+    let mut end = gemini_chat::StreamEnd::for_response(&resp);
     let mut bytes = aisix_gateway::upstream_sse_stream(resp);
     let stream = async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
@@ -744,13 +717,16 @@ pub(crate) async fn chat_stream(
             let item = bytes.next().await;
             let eof = item.is_none();
             let events = match item {
-                Some(item) => decoder.feed(item.map_err(|e| BridgeError::http_transport(&e))?.as_ref()),
+                Some(Ok(chunk)) => decoder.feed(chunk.as_ref()),
+                Some(Err(err)) if end.tolerates(&err, &decoder) => break,
+                Some(Err(err)) => Err(BridgeError::http_transport(&err))?,
                 None => decoder.finish().map(|e| e.into_iter().collect()),
             }.map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
             for event in events {
                 let SseEvent::Data(data) = event else {continue};
                 let raw: Value = serde_json::from_str(&data)
                     .map_err(|e| BridgeError::UpstreamDecode(format!("Gemini SSE data: {e}")))?;
+                end.observe(&data);
                 for chunk in chunks(raw, &mut next_tool, &provider_key)? {
                     yield chunk.with_fallback_service_tier(&tier);
                 }

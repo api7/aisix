@@ -1,9 +1,6 @@
 //! Gemini GenerateContent JSON and SSE translation into Chat.
 
-use std::num::NonZeroU32;
-
 use futures::StreamExt;
-use http::{header, Version};
 use serde::Deserialize;
 
 use crate::chat::{gemini_header_service_tier, ChatChoice};
@@ -20,12 +17,6 @@ use crate::reasoning_state::{Publisher, RawWire, ReasoningDelta, ReasoningItem, 
 pub enum ResponseSource {
     GeminiApi,
     Vertex,
-}
-
-/// The client retained the upstream HTTP framing headers for this request.
-#[derive(Clone, Copy)]
-pub struct PreservedHttpFraming {
-    pub expected_candidates: NonZeroU32,
 }
 
 /// `provider_key`: the id of the provider key that answered, recorded as
@@ -66,15 +57,7 @@ pub fn stream_response(
     };
     let upstream_model = upstream_model.to_owned();
     let header_tier = gemini_header_service_tier(response.headers());
-    let expected_candidates = response
-        .extensions()
-        .get::<PreservedHttpFraming>()
-        .filter(|_| {
-            matches!(source, ResponseSource::GeminiApi)
-                && response.url().scheme() == "https"
-                && is_close_delimited(response.version(), response.headers())
-        })
-        .map(|framing| framing.expected_candidates);
+    let mut end = super::stream_end::StreamEnd::for_response(&response);
     let mut byte_stream = Box::pin(crate::upstream_sse_stream(response));
     Box::pin(async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
@@ -83,9 +66,6 @@ pub fn stream_response(
             origin: Some(origin),
             ..Default::default()
         };
-        let mut complete_generation = false;
-        let mut saw_candidate = false;
-        let mut saw_prompt_block = false;
         loop {
             let item = byte_stream.next().await;
             let eof = item.is_none();
@@ -93,12 +73,7 @@ pub fn stream_response(
                 Some(Ok(bytes)) => decoder.feed(bytes.as_ref()),
                 Some(Err(err)) => {
                     // Some close-delimited HTTPS peers close TCP without TLS close_notify.
-                    if complete_generation
-                        && decoder.at_frame_boundary()
-                        && crate::upstream_http::transport_has_io_kind(
-                            &err, std::io::ErrorKind::UnexpectedEof,
-                        )
-                    {
+                    if end.tolerates(&err, &decoder) {
                         break;
                     }
                     Err(BridgeError::http_transport(&err))?
@@ -111,25 +86,10 @@ pub fn stream_response(
                 // Gemini closes the stream after its last data frame.
                 if let SseEvent::Data(data) = event {
                     let frame = parse_stream_payload(&data, context)?;
-                    let reports_full_usage = expected_candidates.is_some()
-                        && frame.usage_metadata.as_ref().is_some_and(|usage| {
-                            usage.prompt_token_count.is_some()
-                                && usage.candidates_token_count.is_some()
-                                && usage.total_token_count > 0
-                        });
-                    saw_candidate |= !frame.candidates.is_empty();
-                    saw_prompt_block |= frame.prompt_blocked();
+                    end.observe(&data);
                     for chunk in gemini_chunk_into_chat_chunks(frame, &upstream_model, &mut state) {
                         yield chunk;
                     }
-                    complete_generation = reports_full_usage
-                        && expected_candidates.is_some_and(|count| {
-                            if saw_prompt_block {
-                                !saw_candidate
-                            } else {
-                                state.finished_candidates(count)
-                            }
-                        });
                 }
             }
             if eof {
@@ -142,20 +102,6 @@ pub fn stream_response(
             Err(BridgeError::StreamAborted)?;
         }
     })
-}
-
-fn is_close_delimited(version: Version, headers: &http::HeaderMap) -> bool {
-    version == Version::HTTP_11
-        && !headers.contains_key(header::CONTENT_LENGTH)
-        && !headers.contains_key(header::TRANSFER_ENCODING)
-        && !crate::response_tap::has_content_encoding(headers)
-        && headers.get_all(header::CONNECTION).iter().any(|value| {
-            value.to_str().is_ok_and(|tokens| {
-                tokens
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
-            })
-        })
 }
 
 /// Parse a Gemini `streamGenerateContent?alt=sse` payload —
@@ -204,16 +150,6 @@ struct GeminiStreamChoice {
 }
 
 impl GeminiStreamState {
-    fn finished_candidates(&self, expected: NonZeroU32) -> bool {
-        let count = expected.get();
-        self.choices.len() == count as usize
-            && self
-                .choices
-                .last_key_value()
-                .is_some_and(|(&index, _)| index == count - 1)
-            && self.choices.values().all(|choice| choice.finished)
-    }
-
     fn choice(&mut self, index: u32) -> &mut GeminiStreamChoice {
         self.choices.entry(index).or_default()
     }
@@ -759,19 +695,6 @@ fn gemini_candidate_into_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unclean_close_requires_unencoded_close_delimited_http_11() {
-        let mut headers = http::HeaderMap::new();
-        assert!(!is_close_delimited(Version::HTTP_11, &headers));
-        headers.insert(header::CONNECTION, "keep-alive, Close".parse().unwrap());
-        assert!(is_close_delimited(Version::HTTP_11, &headers));
-        assert!(!is_close_delimited(Version::HTTP_2, &headers));
-        headers.insert(header::CONTENT_ENCODING, "identity".parse().unwrap());
-        assert!(is_close_delimited(Version::HTTP_11, &headers));
-        headers.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
-        assert!(!is_close_delimited(Version::HTTP_11, &headers));
-    }
 
     #[test]
     fn a_blocked_prompt_finishes_as_content_filter() {
