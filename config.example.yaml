@@ -172,10 +172,12 @@ proxy:
   #     hosts: ["gateway.example.com"]
   #     match: "^/mcp-servers/([^/]+)/mcp$"
   #     rewrite: "/mcp/$1"
-  # Send debug response headers on /v1/chat/completions: x-aisix-call-id,
-  # x-aisix-served-by (the routing target that answered), x-aisix-route
-  # (the semantic route that matched) and x-aisix-cache / -cache-layer /
-  # -cache-similarity. Off by default: served-by and route reveal to the
+  # Send debug response headers on /v1/chat/completions, /v1/messages,
+  # /v1/messages/count_tokens, /v1/responses and the Gemini endpoints:
+  # x-aisix-call-id, x-aisix-served-by (the routing target that answered),
+  # x-aisix-route (the semantic route that matched) and, where the response
+  # cache applies (chat completions and Gemini), x-aisix-cache /
+  # -cache-layer / -cache-similarity. Off by default: served-by and route reveal to the
   # caller which model behind a model group answered. Usage events, access
   # logs, metrics and traces record the same facts either way. Applied at
   # startup.

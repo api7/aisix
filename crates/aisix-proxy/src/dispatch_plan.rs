@@ -187,10 +187,44 @@ impl DispatchPlan {
     }
 }
 
+/// Set the debug response headers every chat-family ingress sends on a
+/// successful answer under `proxy.expose_debug_headers`:
+/// `x-aisix-call-id`, `x-aisix-served-by` (the routing target that answered
+/// a model-group or semantic-router request; absent for a direct model,
+/// whose name the caller already sent) and `x-aisix-route`. Call it only
+/// with the setting on.
+pub(crate) fn insert_debug_headers(
+    headers: &mut axum::http::HeaderMap,
+    call_id: &str,
+    served_by: Option<&str>,
+    route: Option<&str>,
+) {
+    if let Ok(v) = axum::http::HeaderValue::try_from(call_id) {
+        headers.insert("x-aisix-call-id", v);
+    }
+    if let Some(target) = served_by {
+        // `HeaderValue::try_from` rejects CR/LF and non-visible ASCII
+        // (RFC 7230); surface the rejection so the target can be renamed.
+        match axum::http::HeaderValue::try_from(target) {
+            Ok(v) => {
+                headers.insert("x-aisix-served-by", v);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target_display_name = %target,
+                    error = %err,
+                    "target display_name is not a valid HTTP header value; \
+                     omitting x-aisix-served-by — rename the target to use \
+                     only visible ASCII (no CR/LF, no non-ASCII characters)"
+                );
+            }
+        }
+    }
+    insert_route_header(headers, route);
+}
+
 /// Set `x-aisix-route` to the semantic route that served the request.
-/// Debug-only, like every `x-aisix-*` routing header: call it only under
-/// `proxy.expose_debug_headers`.
-pub(crate) fn insert_route_header(headers: &mut axum::http::HeaderMap, route: Option<&str>) {
+fn insert_route_header(headers: &mut axum::http::HeaderMap, route: Option<&str>) {
     let Some(route) = route else {
         return;
     };

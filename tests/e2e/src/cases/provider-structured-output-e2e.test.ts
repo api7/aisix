@@ -17,7 +17,8 @@ import {
 //     in `responseJsonSchema`, whatever the model id.
 //   * Bedrock: a non-streamed Claude request answers over the Anthropic
 //     Messages `/invoke` wire, whose control is `output_config.format`;
-//     every other model takes Converse's `outputConfig.textFormat`.
+//     every other model takes Converse's `outputConfig.textFormat`, except
+//     Amazon's and Meta's (bedrock-structured-output-json-tool-e2e).
 
 const CALLER_PLAINTEXT = "sk-provider-structured-output";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -207,7 +208,6 @@ describe("chat response_format → Gemini and Bedrock", () => {
       provider_key_id: bedrockPk.id,
     });
     for (const [display_name, model_name] of [
-      ["json-nova", "amazon.nova-pro-v1:0"],
       ["json-qwen", "qwen.qwen3-next-80b-a3b"],
       ["json-mistral", "mistral.mistral-large-3-675b-instruct"],
       ["json-claude-3-bedrock", "anthropic.claude-3-5-sonnet-20240620-v1:0"],
@@ -230,7 +230,7 @@ describe("chat response_format → Gemini and Bedrock", () => {
         return false;
       }
       const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "json-nova");
+      return (body.data ?? []).some((m) => m.id === "json-claude-3-bedrock");
     });
   });
 
@@ -321,7 +321,7 @@ describe("chat response_format → Gemini and Bedrock", () => {
     expect(sent.body.tools).toBeUndefined();
   });
 
-  test.for(["json-nova", "json-qwen", "json-mistral", "json-claude-bedrock"])(
+  test.for(["json-qwen", "json-mistral", "json-claude-bedrock"])(
     "%s gets outputConfig.textFormat on Converse, streamed or not",
     async (model, ctx) => {
       if (!etcdReachable || !app || !bedrock) {
