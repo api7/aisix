@@ -176,7 +176,7 @@ describe.each([
     return res;
   }
 
-  test.each(CASES)("$label through a model group", async (c, ctx) => {
+  test.for(CASES)("$label through a model group", async (c, ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await send(c, `${c.model}-group`);
     if (expose) {
@@ -187,7 +187,7 @@ describe.each([
     }
   });
 
-  test.each(CASES)("$label to a direct model", async (c, ctx) => {
+  test.for(CASES)("$label to a direct model", async (c, ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await send(c, c.model);
     // A direct model names no routing target: the caller sent its name.
