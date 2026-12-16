@@ -129,7 +129,7 @@ pub(crate) fn stream_transport_error<E: std::error::Error + 'static>(
     } else {
         aisix_gateway::error_with_causes(error)
     };
-    BridgeError::Transport(format!("bedrock {operation}: {reason}"))
+    BridgeError::transport(error, format!("bedrock {operation}: {reason}"))
 }
 
 /// An AWS SDK operation failure.
@@ -139,7 +139,7 @@ pub(crate) fn sdk_error<E>(
     deadline: Option<Duration>,
 ) -> BridgeError
 where
-    E: std::fmt::Debug + ProvideErrorMetadata,
+    E: std::error::Error + ProvideErrorMetadata + 'static,
 {
     // Deadline-elapsed wins over upstream classification — surfacing an
     // upstream status on a timed-out request would hide the configured
@@ -165,6 +165,11 @@ where
                 elapsed_ms: reported,
                 cause: String::new(),
             }
+        }
+        // The SDK's own text is a bare "dispatch failure"; the cause
+        // (refused connection, rejected certificate) is in its chain.
+        SdkError::DispatchFailure(_) => {
+            BridgeError::transport(&err, aisix_gateway::error_with_causes(&err))
         }
         other => BridgeError::Transport(format!("{other}")),
     }

@@ -614,7 +614,14 @@ impl BridgeError {
     }
 
     pub fn http_transport(error: &reqwest::Error) -> Self {
-        let diagnostic = crate::transport_error_message(error);
+        Self::transport(error, crate::transport_error_message(error))
+    }
+
+    /// A transport failure from any HTTP client: the caller is told the
+    /// cause [`transport_diagnostic`](crate::upstream_http::transport_diagnostic)
+    /// finds in `error`'s chain, and `diagnostic` is what the log and the
+    /// usage record keep.
+    pub fn transport(error: &(dyn std::error::Error + 'static), diagnostic: String) -> Self {
         match crate::upstream_http::transport_diagnostic(error) {
             Some(message) => Self::TransportWithDiagnostic {
                 message,

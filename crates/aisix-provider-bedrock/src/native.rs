@@ -465,11 +465,16 @@ mod tests {
 
         let cause = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "diagnostic marker");
         let error = SdkError::dispatch_failure(ConnectorError::io(Box::new(cause)));
-        let Err(BridgeError::Transport(detail)) = stream_error(&error) else {
+        let Err(BridgeError::TransportWithDiagnostic {
+            message,
+            diagnostic,
+        }) = stream_error(&error)
+        else {
             panic!("expected typed transport failure");
         };
-        assert!(detail.contains("native messages stream"));
-        assert!(detail.contains("diagnostic marker"));
+        assert_eq!(message, "connection reset");
+        assert!(diagnostic.contains("native messages stream"));
+        assert!(diagnostic.contains("diagnostic marker"));
     }
 
     #[test]
