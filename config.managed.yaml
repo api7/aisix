@@ -46,6 +46,11 @@
 #   AISIX_RATELIMIT__REDIS__URL=redis://<host>:6379
 #   AISIX_RATELIMIT__REDIS__TIMEOUT_SECS=5   # optional; this is the default
 #
+# Redis TLS (`rediss://`, `AISIX_RATELIMIT__REDIS__TLS__*`,
+# `AISIX_CACHE__REDIS__TLS__*`) always offers the default key-exchange
+# groups, post-quantum hybrid included: `post_quantum_key_exchange` has no
+# effect there, and setting it to `false` is logged once at startup.
+#
 # `timeout_secs` bounds one Redis round trip, and the connection the
 # gateway makes at startup (in `cluster`/`sentinel` mode the startup
 # connection gets this budget once per configured endpoint the discovery

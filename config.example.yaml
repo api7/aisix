@@ -356,6 +356,10 @@ cache:
   #   #   client_cert_file: "/etc/aisix/tls/redis-client.crt"
   #   #   client_key_file:  "/etc/aisix/tls/redis-client.key"
   #   #   verify: true
+  #   # post_quantum_key_exchange has no effect here: the Redis client
+  #   # library always offers the default key-exchange groups (post-quantum
+  #   # hybrid included), so `false` is accepted, changes nothing, and is
+  #   # logged once at startup.
   #   # NOTE: in sentinel mode the client library accepts no custom trust
   #   # roots for the master it discovers, so ca_file does not apply there
   #   # (it is logged at startup). Use SSL_CERT_FILE or the system trust
@@ -422,6 +426,8 @@ ratelimit:
   #   # sentinels: ["redis://10.0.0.1:26379"]   # mode: sentinel
   #   # master_name: "mymaster"                  # mode: sentinel
   #   # tls: { ca_file: "/etc/aisix/tls/redis-ca.pem" }   # for rediss://
+  #   # As in cache.redis: post_quantum_key_exchange has no effect on Redis,
+  #   # which always offers the default key-exchange groups.
   #   # Data-node credentials, as in cache.redis above: applied in every
   #   # mode, and they override a credential embedded in the URL. Supply
   #   # `password` via AISIX_RATELIMIT__REDIS__PASSWORD to keep it out of

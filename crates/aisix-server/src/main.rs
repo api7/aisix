@@ -980,6 +980,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 "connecting shared rate-limit backend"
             );
             aisix_redis::warn_on_credential_shadowing(redis_cfg);
+            aisix_redis::warn_on_unapplied_tls_settings(redis_cfg);
             // A Redis that is unreachable HERE does not stop the boot: the
             // listeners must bind whether or not the shared counters are
             // reachable, and the store degrades to per-replica counting
@@ -1099,6 +1100,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let exact_slot = aisix_redis::ConnSlot::empty();
     if let Some(redis_cfg) = cache_redis.as_ref() {
         aisix_redis::warn_on_credential_shadowing(redis_cfg.0);
+        aisix_redis::warn_on_unapplied_tls_settings(redis_cfg.0);
     }
     let redis_cache: Option<Arc<dyn Cache>> = cache_redis.as_ref().map(|_| {
         Arc::new(
