@@ -25,9 +25,10 @@ pub(crate) const JSON_TOOL_DESCRIPTION: &str =
 ///
 /// When it is the only call, the JSON **replaces** the content: a model
 /// that narrated before calling the tool would otherwise leave the caller
-/// with a string that is not JSON. `tool_calls` goes with it and the
-/// finish reason becomes `stop`, which is what a client that never offered
-/// a tool must see. When the model called the caller's own tools beside
+/// with a string that is not JSON. `tool_calls` goes with it and a
+/// tool-call finish reason becomes `stop`, which is what a client that
+/// never offered a tool must see; any other reason (a `length` cut, a
+/// content filter) is kept. When the model called the caller's own tools beside
 /// it, those calls and their finish reason stay, and the JSON is appended
 /// to whatever text came with them.
 pub(crate) fn unwrap_json_tool_call(resp: &mut ChatResponse) {
@@ -51,7 +52,9 @@ pub(crate) fn unwrap_json_tool_call(resp: &mut ChatResponse) {
     let json = json_parts.join("\n");
     if !real_calls_remain {
         resp.message.extra.remove("tool_calls");
-        resp.finish_reason = FinishReason::Stop;
+        if resp.finish_reason == FinishReason::ToolCalls {
+            resp.finish_reason = FinishReason::Stop;
+        }
         resp.message.content = Some(json);
         return;
     }
@@ -191,6 +194,15 @@ mod tests {
         assert_eq!(resp.message.content.as_deref(), Some(r#"{"a":1}"#));
         assert!(!resp.message.extra.contains_key("tool_calls"));
         assert_eq!(resp.finish_reason, FinishReason::Stop);
+    }
+
+    #[test]
+    fn a_cut_off_answer_keeps_its_finish_reason() {
+        let mut resp = response(serde_json::json!([call(JSON_TOOL_NAME, r#"{"a":"#)]));
+        resp.finish_reason = FinishReason::Length;
+        unwrap_json_tool_call(&mut resp);
+        assert_eq!(resp.message.content.as_deref(), Some(r#"{"a":"#));
+        assert_eq!(resp.finish_reason, FinishReason::Length);
     }
 
     #[test]
