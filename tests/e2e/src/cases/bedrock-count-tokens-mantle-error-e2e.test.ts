@@ -14,16 +14,18 @@ import {
 
 // E2E: `/v1/messages/count_tokens` for Claude on Bedrock. When
 // bedrock-runtime CountTokens refuses the request (400/404), the gateway
-// asks Bedrock Mantle's count_tokens instead. A Mantle count is the answer;
-// a Mantle failure of any kind (here: 403 for a principal without
-// `bedrock-mantle` permissions) leaves CountTokens' own refusal as the
-// answer, the error the same body gets from `/v1/messages`, and the usage
-// record names CountTokens' request id rather than Mantle's.
+// asks Bedrock Mantle's count_tokens instead. A Mantle count is the answer.
+// A Mantle refusal (here: 403 for a principal without `bedrock-mantle`
+// permissions) leaves CountTokens' own refusal as the answer, the error the
+// same body gets from `/v1/messages`, and the usage record names CountTokens'
+// request id rather than Mantle's. A transient Mantle failure (429, 5xx, a
+// dropped connection) is the answer itself, so the caller can retry it.
 //
 // The mock CountTokens refuses as Bedrock does: a model it does not count,
 // a `tool_choice` naming a missing tool, and a top-level field Claude does
-// not take. Mantle denies any request whose first text is DENY_MANTLE, and
-// drops the connection without answering one whose first text is DROP_MANTLE.
+// not take. Mantle denies any request whose first text is DENY_MANTLE,
+// throttles THROTTLE_MANTLE (Retry-After: 1), fails UNAVAILABLE_MANTLE with a
+// 503, and drops the connection without answering DROP_MANTLE.
 
 const CALLER = "sk-count-tokens-mantle-error";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -33,6 +35,10 @@ const NOT_COUNTED = "ctm-opus";
 const WITH_DEFAULT_FIELD = "ctm-haiku-default-field";
 const DENY_MANTLE = "deny-mantle";
 const DROP_MANTLE = "drop-mantle";
+const THROTTLE_MANTLE = "throttle-mantle";
+const UNAVAILABLE_MANTLE = "unavailable-mantle";
+const MANTLE_THROTTLED = "Too many requests, please wait before trying again.";
+const MANTLE_UNAVAILABLE = "Mantle is temporarily unavailable.";
 
 const NO_COUNT = "The provided model doesn't support counting tokens.";
 const NO_TOOL = "Tool 'nope' not found in provided tools";
@@ -67,7 +73,19 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
           res.writeHead(status, { "content-type": "application/json", "x-amzn-errortype": type });
           res.end(JSON.stringify({ message }));
         };
-        if (mantle && raw.messages?.[0]?.content === DROP_MANTLE) return req.socket.destroy();
+        const first = raw.messages?.[0]?.content;
+        if (mantle && first === DROP_MANTLE) return req.socket.destroy();
+        if (mantle && first === THROTTLE_MANTLE) {
+          res.writeHead(429, {
+            "content-type": "application/json",
+            "x-amzn-errortype": "ThrottlingException",
+            "retry-after": "1",
+          });
+          return res.end(JSON.stringify({ message: MANTLE_THROTTLED }));
+        }
+        if (mantle && first === UNAVAILABLE_MANTLE) {
+          return refuse(503, "ServiceUnavailableException", MANTLE_UNAVAILABLE);
+        }
         if (mantle) {
           if (raw.messages?.[0]?.content === DENY_MANTLE) {
             return refuse(
@@ -168,7 +186,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     const text = await res.text();
     const requestId = res.headers.get("x-aisix-request-id") ?? "";
     expect(requestId).not.toBe("");
-    return { status: res.status, text, paths: received.slice(before), requestId };
+    return { status: res.status, text, paths: received.slice(before), requestId, headers: res.headers };
   }
 
   async function providerRequestId(requestId: string) {
@@ -207,18 +225,31 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     expect(await providerRequestId(sent.requestId)).toBe(RUNTIME_REQUEST_ID);
   });
 
-  test("an invalid body CountTokens refuses, with Mantle unreachable, gets CountTokens' 400", async (ctx) => {
+  test("a model CountTokens does not count, with Mantle throttling, gets Mantle's 429 and Retry-After", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
-    const sent = await count({
-      model: COUNTED,
-      tools: [{ name: "get_weather", input_schema: { type: "object", properties: {} } }],
-      tool_choice: { type: "tool", name: "nope" },
-      messages: [{ role: "user", content: DROP_MANTLE }],
-    });
+    const sent = await count({ model: NOT_COUNTED, messages: [{ role: "user", content: THROTTLE_MANTLE }] });
     expect(sent.paths.at(-1)).toBe(MANTLE);
-    expect(sent.status, sent.text).toBe(400);
-    expect(JSON.parse(sent.text).error).toMatchObject({ type: "invalid_request_error", message: NO_TOOL });
-    expect(await providerRequestId(sent.requestId)).toBe(RUNTIME_REQUEST_ID);
+    expect(sent.status, sent.text).toBe(429);
+    expect(sent.headers.get("retry-after")).toBe("1");
+    expect(JSON.parse(sent.text).error.message).toBe(MANTLE_THROTTLED);
+    expect(await providerRequestId(sent.requestId)).toBe(MANTLE_REQUEST_ID);
+  });
+
+  test("a model CountTokens does not count, with Mantle unavailable, gets Mantle's 5xx", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await count({ model: NOT_COUNTED, messages: [{ role: "user", content: UNAVAILABLE_MANTLE }] });
+    expect(sent.paths.at(-1)).toBe(MANTLE);
+    expect(sent.status, sent.text).toBeGreaterThanOrEqual(500);
+    expect(JSON.parse(sent.text).error.message).toBe(MANTLE_UNAVAILABLE);
+    expect(await providerRequestId(sent.requestId)).toBe(MANTLE_REQUEST_ID);
+  });
+
+  test("a model CountTokens does not count, with Mantle unreachable, gets a 5xx rather than CountTokens' 400", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const sent = await count({ model: NOT_COUNTED, messages: [{ role: "user", content: DROP_MANTLE }] });
+    expect(sent.paths.at(-1)).toBe(MANTLE);
+    expect(sent.status, sent.text).toBeGreaterThanOrEqual(500);
+    expect(JSON.parse(sent.text).error.message).not.toBe(NO_COUNT);
   });
 
   test("a model CountTokens does not count is counted on Mantle", async (ctx) => {
