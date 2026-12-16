@@ -264,8 +264,12 @@ async fn mantle_count_tokens(
             count.insert(key.to_string(), v.clone());
         }
     }
-    // The fields the provider key's body overrides name, as on InvokeModel.
+    // The fields the provider key's body overrides name, as on InvokeModel,
+    // where the gateway keeps `stream` and `metadata` to itself.
     for key in platform::override_fields(ctx.provider_key.request.as_ref()) {
+        if matches!(key, "stream" | "metadata") {
+            continue;
+        }
         if let (false, Some(v)) = (count.contains_key(key), body.get(key)) {
             count.insert(key.to_string(), v.clone());
         }

@@ -35,7 +35,7 @@ const VERTEX_ID = "claude-sonnet-4-5@20250929";
 const OVERRIDES = {
   param_renames: { system: "system_renamed" },
   param_constraints: { temperature_max: 0.5 },
-  default_body_fields: { qa_marker: "x", qa_dropped: 1 },
+  default_body_fields: { qa_marker: "x", qa_dropped: 1, stream: true, metadata: { tenant: "t" } },
   drop_params: ["qa_dropped"],
 };
 
@@ -100,6 +100,8 @@ describe("Provider Key body overrides on Claude's Bedrock and Vertex AI Messages
     expect(body).not.toHaveProperty("system");
     expect(body).not.toHaveProperty("qa_dropped");
     if (constrained) expect(body.temperature).toBe(0.5);
+    // `metadata` stays the gateway's to shape: it carries `user_id` only.
+    expect(body.metadata?.tenant).toBeUndefined();
   }
 
   beforeAll(async () => {
@@ -225,6 +227,8 @@ describe("Provider Key body overrides on Claude's Bedrock and Vertex AI Messages
     const body = JSON.parse(sent[1].body);
     expectOverrides(body, { constrained: false });
     expect(body.model).toBe("anthropic.claude-opus-5-5");
+    expect(body).not.toHaveProperty("stream");
+    expect(body).not.toHaveProperty("metadata");
   });
 
   test("Vertex AI rawPredict and streamRawPredict carry the overrides", async (ctx) => {
