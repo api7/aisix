@@ -457,6 +457,17 @@ pub fn clear_upstream_body() {
     });
 }
 
+/// Move the current response evidence out, leaving none, so a fallback
+/// call can record its own and the caller can put this back with
+/// [`restore_upstream_response`] when it reports this response instead.
+pub fn take_upstream_response() -> Option<UpstreamResponseCapture> {
+    TAP.try_with(|tap| tap.take()).ok()
+}
+
+pub fn restore_upstream_response(capture: UpstreamResponseCapture) {
+    let _ = TAP.try_with(|tap| *tap.lock() = capture);
+}
+
 /// Use the post-policy output of this request's resolved guardrail chain.
 pub fn protect_upstream_output() {
     let _ = TAP.try_with(|tap| {

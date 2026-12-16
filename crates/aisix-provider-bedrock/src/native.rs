@@ -201,11 +201,23 @@ impl BedrockBridge {
             // bedrock-runtime's CountTokens does not count every Claude model
             // (those Bedrock serves only through cross-region inference); AWS
             // counts them on Bedrock Mantle's Anthropic count_tokens instead.
-            Err(BridgeError::UpstreamStatus {
-                status: 400 | 404, ..
-            }) if model_id.to_ascii_lowercase().contains("claude") => {
-                aisix_gateway::response_tap::clear_upstream_body();
-                mantle_count_tokens(&body, model_id, ctx).await
+            // The same 400 also refuses an invalid body, so when Mantle fails
+            // too the caller gets CountTokens' own error, as from `/v1/messages`.
+            Err(
+                runtime_error @ BridgeError::UpstreamStatus {
+                    status: 400 | 404, ..
+                },
+            ) if model_id.to_ascii_lowercase().contains("claude") => {
+                let runtime_response = aisix_gateway::response_tap::take_upstream_response();
+                match mantle_count_tokens(&body, model_id, ctx).await {
+                    Ok(count) => Ok(count),
+                    Err(_) => {
+                        if let Some(captured) = runtime_response {
+                            aisix_gateway::response_tap::restore_upstream_response(captured);
+                        }
+                        Err(runtime_error)
+                    }
+                }
             }
             Err(e) => Err(e),
         }
