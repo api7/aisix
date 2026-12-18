@@ -56,8 +56,10 @@ CI runs one etcd cluster per vitest fork and hands each fork its own
 consequences a spec author cannot see from the call sites they would
 otherwise copy:
 
-- `etcdEndpoint()` is the only permitted way to name an etcd, and
-  `harness/etcd-endpoint.test.ts` fails the build on any other.
+- `etcdEndpoint()` is the only permitted way to name an etcd; any other
+  pins one fork's cluster while the spawned gateway talks to its own.
+  `harness/etcd-endpoint.test.ts` fails the build on reading
+  `AISIX_E2E_ETCD*` or writing a local etcd port literal.
 
 - **`ping()` throws on CI**, so the familiar
   `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape

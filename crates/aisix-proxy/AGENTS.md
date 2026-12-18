@@ -130,9 +130,10 @@ one alone.
 Every emitter reads it from the request's `GuardrailAuditLog` with
 `usage_attr::bypass_reason(audit)` rather than having it threaded per handler,
 and sets it on every attempt, not only the terminal one: every attempt of a
-request that failed open went upstream unscreened. `chat.rs` threads its own
-copy into its per-attempt and ensemble sub-call emitters, which agrees by
-construction.
+request that failed open went upstream unscreened. `chat.rs` still threads its own
+copy because its per-attempt and ensemble sub-call emitters are handed the value
+captured earlier in the request, which a request-scoped snapshot cannot express;
+the two agree by construction.
 
 Two rules follow, and both are enforced mechanically rather than by review:
 
