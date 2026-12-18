@@ -395,7 +395,7 @@ Two shapes, both already implemented — copy the nearest one:
   rate-limit gate every target-walking loop calls — it also carries the
   non-double-charge rule (`None` for non-routing dispatch, whose model layers the
   pre-dispatch `quota::enforce*` already reserved) and the per-layer counting
-  contract (AISIX-Cloud#1954).
+  contract.
 
 Those four loops read every group-level knob — `retry_on_429`,
 `fallback_on_statuses`, the group retries and timeouts, the per-target

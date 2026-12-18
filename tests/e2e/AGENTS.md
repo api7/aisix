@@ -59,7 +59,8 @@ otherwise copy:
 - `etcdEndpoint()` is the only permitted way to name an etcd; any other
   pins one fork's cluster while the spawned gateway talks to its own.
   `harness/etcd-endpoint.test.ts` fails the build on reading
-  `AISIX_E2E_ETCD*` or writing a local etcd port literal.
+  `AISIX_E2E_ETCD*` or writing a loopback literal on a port CI publishes
+  its etcd clusters on; any other port passes it.
 
 - **`ping()` throws on CI**, so the familiar
   `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape

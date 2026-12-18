@@ -180,8 +180,6 @@ This repo reads its config from etcd, but users never write etcd directly — th
 - If you can only do the DP half in this PR, say so and file/track the CP issue in the same breath; never let the umbrella task close on DP-only work. A merged DP PR with no CP counterpart is a latent gap, not a shipped feature.
 - Pure internal DP mechanics (a new algorithm with no user-set config, an observability metric, an internal refactor) don't need CP work — this rule is specifically about user-configurable surfaces a customer must be able to set.
 
-(The meta-repo `AGENTS.md` carries the same rule for cross-plane agents.)
-
 ## A Configured URL Is Opaque
 
 Userinfo (`user:pass@`) may be configured freely in any configured URL, and the gateway neither validates nor redacts it. This holds for every configured URL, HTTP or not (`redis://` included), resource or startup config. Where a configured URL belongs in an output under the audience rules above, its userinfo stays exactly as configured. The URL reaches its outbound client unchanged. Whatever the client does with the userinfo is the behaviour. A URL pattern that restricts the host allows optional userinfo in front of it without inspecting it (`([^/?#\\]*@)?` — `\` is excluded because the URL parser ends an `http` authority there), and it keeps the host after the last `@` on its allow-list. The rule covers userinfo only. A credential query parameter is a separate matter: some log sites mask or drop the query string, and the OIDC `issuer`/`jwks_uri` and MCP `resource_url` checks reject one. Secrets configured outside a URL (API keys, header values) keep their own redaction.
