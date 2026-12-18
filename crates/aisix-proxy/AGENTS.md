@@ -373,7 +373,7 @@ above. Anything else that only checks `model_entry` / `virtual_entry` is a bug.
 
 Guardrail attachment is the one deliberate exception, and the ensemble member
 gates are deliberate TODOs; both are stated in the root `CLAUDE.md` under "Model
-Kinds Stay in Lockstep".
+Kinds Stay in Lockstep" (the guardrail-attachment and `ensemble` bullets).
 
 Two shapes, both already implemented — copy the nearest one:
 
