@@ -18,7 +18,7 @@ the whole seed set is in the snapshot.
 Two things the gate must not be:
 
 - **A request that exercises the behavior under test.** The gate would then
-  fail by exhausting its 30s timeout instead of by an assertion, hiding what
+  fail by exhausting its timeout instead of by an assertion, hiding what
   actually broke.
 - **Wrapped in a catch-all that swallows every error.** A `401` before the key
   propagates is the normal transient state, but an upstream, transport, or
@@ -53,15 +53,11 @@ that request's predecessors wrote is ahead of it in the queue.
 
 CI runs one etcd cluster per vitest fork and hands each fork its own
 (`AISIX_E2E_ETCD_ENDPOINTS`, mapped by `VITEST_POOL_ID`). Two
-consequences a spec author cannot see from the 200-odd call sites they
-would otherwise copy:
+consequences a spec author cannot see from the call sites they would
+otherwise copy:
 
-- **`etcdEndpoint()` is the only permitted way to name an etcd.** Reading
-  `AISIX_E2E_ETCD` / `AISIX_E2E_ETCD_ENDPOINTS`, or writing a
-  `127.0.0.1:2379` literal, pins ONE fork's cluster while the gateway
-  the spec just spawned talks to its own — surfacing as a
-  `waitConfigPropagation` timeout that reads like a product bug.
-  `harness/etcd-endpoint.test.ts` fails the build on it.
+- `etcdEndpoint()` is the only permitted way to name an etcd, and
+  `harness/etcd-endpoint.test.ts` fails the build on any other.
 
 - **`ping()` throws on CI**, so the familiar
   `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape
@@ -69,4 +65,4 @@ would otherwise copy:
   it. The skip exists for a developer with no etcd running. On CI a
   skipped file contributes no assertions while the leg still reports
   green, and with a cluster per fork one dead endpoint would take out
-  only the quarter of the suite bound to it — quietly.
+  only the share of the suite bound to it — quietly.

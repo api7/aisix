@@ -72,7 +72,7 @@ so collapsing distinct operator mistakes into one catch-all costs the
 operator the diagnosis: `custom_unknown_action` (a word we do not know)
 and `custom_no_verdict` (no decision at all) need different fixes, and
 neither is `custom_script_error` (their service is down). And a verdict
-we cannot read is always a FAILURE, never an Allow — reading silence as
+we cannot read is always a failure, never an Allow — reading silence as
 consent is the open door `fail_open: false` exists to close.
 
 **`enforcement_mode: monitor` is unconditional.** A monitored row never
