@@ -278,10 +278,15 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
 
   test("(a) an Aliyun AI Guardrail mask mid-stream reaches the client masked and the stream completes", async (ctx) => {
     if (!app) return ctx.skip();
+    const before = aig!.requests.length;
     await masksMidStream("rm-aliyun", AIG_TEXT, MASK_MARKER, "[MASKED]");
-    // The windows of the response were sent under its stable session id.
-    const sessions = aig!.requests.filter((r) => r.content.includes(MASK_MARKER)).map((r) => r.sessionId);
-    expect(sessions).toContain("chatcmpl-remote-mask");
+    // Every window of the response was sent under its stable session id;
+    // only the pass at the end goes without one.
+    const windows = aig!.requests.slice(before).filter((r) => r.sessionId !== undefined);
+    expect(windows.length).toBeGreaterThan(1);
+    expect(new Set(windows.map((r) => r.sessionId))).toEqual(new Set(["chatcmpl-remote-mask"]));
+    expect(new Set(windows.map((r) => r.chatId))).toEqual(new Set(["chatcmpl-remote-mask"]));
+    expect(windows.some((r) => r.content.includes(MASK_MARKER))).toBe(true);
   });
 
   test("(b) a custom script's mask mid-stream reaches the client masked and the stream completes", async (ctx) => {

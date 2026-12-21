@@ -316,10 +316,16 @@ impl CustomGuardrail {
         model: Option<&str>,
         fail_open: bool,
     ) -> SegmentsOutcome {
+        // The response side is the assistant's, as `check_output` says.
+        let role = if hook == "output" {
+            aisix_gateway::Role::Assistant
+        } else {
+            aisix_gateway::Role::User
+        };
         let messages: Vec<ScriptMessage> = texts
             .iter()
             .map(|t| ScriptMessage {
-                role: aisix_gateway::Role::User,
+                role,
                 text: t.clone(),
             })
             .collect();
@@ -1799,6 +1805,25 @@ mod tests {
         );
         assert_eq!(outcome.counts.get("custom"), Some(&1));
         assert!(!outcome.counts.contains_key("US_SSN"));
+    }
+
+    #[tokio::test]
+    async fn output_segments_and_windows_read_as_the_assistant_s() {
+        let cfg = config(
+            "export function checkOutput(ctx) {
+               return ctx.messages.every(m => m.role === 'assistant')
+                 ? { action: 'block', reason: 'assistant' }
+                 : { action: 'none' };
+             }",
+        );
+        let g = guardrail(&cfg, false);
+        let texts = ["a reply".to_owned()];
+        assert!(g.moderate_output_segments(&texts).await.verdict.is_block());
+        assert!(g
+            .moderate_output_window(&texts, "s")
+            .await
+            .verdict
+            .is_block());
     }
 
     #[tokio::test]
