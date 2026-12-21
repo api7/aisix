@@ -103,6 +103,7 @@ mod sse_diagnostics;
 pub mod sse_keepalive;
 mod state;
 mod stream_timeout;
+mod stream_window;
 #[cfg(test)]
 mod test_log;
 mod token_estimate;

@@ -6563,6 +6563,7 @@ fn stream_response(
                         overlap_chars,
                         max_buffer_bytes,
                         on_exceeded_fail_open,
+                        ..
                     } => {
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
                             append_stream_guardrail_text(

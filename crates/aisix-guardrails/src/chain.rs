@@ -751,6 +751,15 @@ impl Guardrail for GuardrailChain {
             )
     }
 
+    /// The earliest release point among the output members.
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.guardrail.runs_on_output())
+            .map(|m| m.guardrail.stream_release_point(text, upto))
+            .fold(upto, usize::min)
+    }
+
     fn runs_on_output(&self) -> bool {
         self.members.iter().any(|m| m.guardrail.runs_on_output())
     }
@@ -1577,6 +1586,7 @@ mod tests {
                         overlap_chars: 2,
                         max_buffer_bytes: 8_192,
                         on_exceeded_fail_open: false,
+                        hold_tail: false,
                     },
                 ),
                 member("tied-first", full()),

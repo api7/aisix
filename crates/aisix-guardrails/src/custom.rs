@@ -628,6 +628,7 @@ impl Guardrail for CustomGuardrail {
                 overlap_chars: self.window_overlap_size,
                 max_buffer_bytes: self.max_buffer_bytes,
                 on_exceeded_fail_open: self.on_buffer_exceeded_fail_open,
+                hold_tail: false,
             },
         }
     }

@@ -810,6 +810,39 @@ fn chunks(
     Ok(out)
 }
 
+/// Make `front`, the first part of `rest`'s text split off for an earlier
+/// release, render as a frame of its own: `rest`'s candidate with only its
+/// answer-text parts and no finish reason, in `rest`'s frame (or one naming
+/// the response when `rest` shares a frame with later candidates). `rest`
+/// keeps everything else.
+pub(crate) fn split_front(front: &mut ChatChunk, rest: &ChatChunk) {
+    let Some(mut candidate) = rest.delta.extra.get(CANDIDATE).cloned() else {
+        return;
+    };
+    if let Some(obj) = candidate.as_object_mut() {
+        obj.remove("finishReason");
+    }
+    if let Some(parts) = candidate
+        .pointer_mut("/content/parts")
+        .and_then(Value::as_array_mut)
+    {
+        parts.retain(|p| p["thought"] != true && p.get("text").is_some_and(Value::is_u64));
+        for p in parts.iter_mut() {
+            if let Some(obj) = p.as_object_mut() {
+                obj.retain(|k, _| k == "text");
+            }
+        }
+    }
+    let frame = rest
+        .delta
+        .extra
+        .get(FRAME)
+        .cloned()
+        .unwrap_or_else(|| json!({"responseId": rest.id, "modelVersion": rest.model}));
+    front.delta.extra.insert(CANDIDATE.into(), candidate);
+    front.delta.extra.insert(FRAME.into(), frame);
+}
+
 #[derive(Default)]
 pub(crate) struct ChunkRenderer {
     candidates: Vec<Value>,

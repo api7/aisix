@@ -410,6 +410,11 @@ fn build_one_inner(
                 on_exceeded_fail_open,
             )
             .with_fail_open(row.fail_open);
+            let g = if cfg.stream_processing_mode == "buffer_full" {
+                g
+            } else {
+                g.with_stream_window(cfg.window_size as usize, cfg.window_overlap_size as usize)
+            };
             Ok(Some(Arc::new(g)))
         }
         #[cfg(feature = "bedrock")]
@@ -1239,6 +1244,10 @@ impl Guardrail for LiveGuardrailChain {
     /// members' hooks.
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         self.current().stream_output_policy()
+    }
+
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.current().stream_release_point(text, upto)
     }
 
     fn runs_on_output(&self) -> bool {

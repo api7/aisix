@@ -326,6 +326,75 @@ fn luhn_checksum(s: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
+/// Characters the whitespace-free built-in detectors match (email, keys,
+/// JWT, digit runs, addresses): ASCII alphanumerics and `._%+-@`.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
+}
+
+/// Byte offset of the last `chars` chars of `text`.
+fn tail_start(text: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return text.len();
+    }
+    text.char_indices()
+        .rev()
+        .nth(chars - 1)
+        .map_or(0, |(i, _)| i)
+}
+
+/// Move `cut` back so it does not fall between two token characters — the
+/// end of `text` counts as one, since more may follow — and, when what
+/// follows the cut starts with a digit or is still to come, before any
+/// space-separated digit groups ending at it (a grouped card number).
+fn token_boundary(text: &str, mut cut: usize) -> usize {
+    let continues = |cut: usize| text[cut..].chars().next().is_none_or(is_token_char);
+    let digit_follows = |cut: usize| {
+        text[cut..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_digit())
+    };
+    while continues(cut) {
+        match text[..cut].chars().next_back() {
+            Some(c) if is_token_char(c) => cut -= c.len_utf8(),
+            _ => break,
+        }
+    }
+    // `cut` now follows a non-token char (or is 0). Card groups are at most
+    // six digits, separated by one space.
+    while digit_follows(cut) && text[..cut].ends_with(' ') {
+        let head = &text[..cut - 1];
+        let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 || digits > 6 {
+            break;
+        }
+        let start = head.len() - digits;
+        if head[..start].chars().next_back().is_some_and(is_token_char) {
+            break;
+        }
+        cut = start;
+    }
+    cut
+}
+
+/// Offset of the first `-----BEGIN` that starts a private-key block not yet
+/// closed, or whose header is not complete yet; `text.len()` when none.
+fn open_private_key(text: &str) -> usize {
+    use std::sync::LazyLock;
+    static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\A-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+            .expect("valid")
+    });
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A-----BEGIN [A-Z ]*PRIVATE KEY-----|\A-----BEGIN[A-Z ]*-*\z").expect("valid")
+    });
+    text.match_indices("-----BEGIN")
+        .map(|(i, _)| i)
+        .find(|&i| !CLOSED.is_match(&text[i..]) && OPEN.is_match(&text[i..]))
+        .unwrap_or(text.len())
+}
+
 /// The runtime guardrail for `kind: "pii"`.
 pub struct PiiGuardrail {
     rules: Vec<PiiRule>,
@@ -333,6 +402,9 @@ pub struct PiiGuardrail {
     check_output_enabled: bool,
     max_buffer_bytes: usize,
     on_buffer_exceeded_fail_open: bool,
+    /// `stream_processing_mode: window` as `(window_size, window_overlap_size)`
+    /// in chars; `None` holds a streamed response whole (`buffer_full`).
+    stream_window: Option<(usize, usize)>,
     /// The row's `fail_open` — see the same field on `KeywordBlocklist`.
     /// `on_buffer_exceeded_fail_open` is a different, narrower knob: it
     /// governs an oversized streamed response, not an unreadable body.
@@ -353,8 +425,16 @@ impl PiiGuardrail {
             check_output_enabled: matches!(hook_point, HP::Output | HP::Both),
             max_buffer_bytes,
             on_buffer_exceeded_fail_open,
+            stream_window: None,
             fail_open: false,
         }
+    }
+
+    /// Release streamed output by window (`stream_processing_mode: window`)
+    /// instead of holding it whole.
+    pub fn with_stream_window(mut self, size_chars: usize, overlap_chars: usize) -> Self {
+        self.stream_window = Some((size_chars, overlap_chars));
+        self
     }
 
     /// Apply the row's `fail_open` policy. This kind has no per-hook
@@ -425,14 +505,53 @@ impl Guardrail for PiiGuardrail {
         !self.fail_open
     }
 
-    /// Masking a streamed response requires the whole response held back —
-    /// a span can cross any chunk boundary, and a mask can't be applied
-    /// retroactively to bytes already on the wire. Cap + overflow policy
-    /// come from the row config.
+    /// A mask can't be applied retroactively to bytes already on the wire,
+    /// so window mode holds back whatever may still be part of a match
+    /// ([`Self::stream_release_point`]); `buffer_full` holds the whole
+    /// response. Cap + overflow policy come from the row config.
     fn stream_output_policy(&self) -> StreamOutputPolicy {
-        StreamOutputPolicy::BufferFull {
-            max_buffer_bytes: self.max_buffer_bytes,
-            on_exceeded_fail_open: self.on_buffer_exceeded_fail_open,
+        match self.stream_window {
+            Some((size_chars, overlap_chars)) => StreamOutputPolicy::Window {
+                size_chars,
+                overlap_chars,
+                max_buffer_bytes: self.max_buffer_bytes,
+                on_exceeded_fail_open: self.on_buffer_exceeded_fail_open,
+                hold_tail: true,
+            },
+            None => StreamOutputPolicy::BufferFull {
+                max_buffer_bytes: self.max_buffer_bytes,
+                on_exceeded_fail_open: self.on_buffer_exceeded_fail_open,
+            },
+        }
+    }
+
+    /// Holds back the last `window_overlap_size` chars, a trailing run that
+    /// a built-in detector could still extend (a token of the characters
+    /// the whitespace-free detectors match, with any digit groups a card
+    /// number spaces out before it), and an unfinished private-key block.
+    /// The cut never splits a match of any rule, nor two characters a
+    /// whitespace-free detector could match together, so the text before it
+    /// masks the same on its own as within the whole.
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        let Some((_, overlap)) = self.stream_window.filter(|_| self.check_output_enabled) else {
+            return upto;
+        };
+        let mut cut = upto
+            .min(tail_start(text, overlap))
+            .min(open_private_key(text));
+        loop {
+            cut = token_boundary(text, cut);
+            let crossing = self
+                .rules
+                .iter()
+                .flat_map(|r| r.regex.find_iter(text))
+                .filter(|m| m.start() < cut && cut < m.end())
+                .map(|m| m.start())
+                .min();
+            match crossing {
+                Some(start) => cut = start,
+                None => return cut,
+            }
         }
     }
 
@@ -898,6 +1017,105 @@ mod tests {
                 on_exceeded_fail_open: true,
             },
         );
+    }
+
+    #[test]
+    fn stream_window_policy_holds_tail() {
+        let g = guardrail(vec![builtin("email", PiiAction::Mask)]).with_stream_window(256, 64);
+        assert_eq!(
+            g.stream_output_policy(),
+            StreamOutputPolicy::Window {
+                size_chars: 256,
+                overlap_chars: 64,
+                max_buffer_bytes: 262_144,
+                on_exceeded_fail_open: false,
+                hold_tail: true,
+            },
+        );
+    }
+
+    /// What window mode releases of `text` now, with an overlap of `overlap`.
+    fn released(rules: Vec<PiiRule>, overlap: usize, text: &str) -> &str {
+        let g = guardrail(rules).with_stream_window(256, overlap);
+        &text[..g.stream_release_point(text, text.len())]
+    }
+
+    #[test]
+    fn release_point_holds_overlap_and_unfinished_tokens() {
+        let email = || vec![builtin("email", PiiAction::Mask)];
+        // The overlap is held even when it is clean prose.
+        assert_eq!(released(email(), 4, "hello brave world"), "hello brave ");
+        // A trailing token is held whole, however long, past the overlap.
+        assert_eq!(released(email(), 0, "write to jane.doe@exam"), "write to ");
+        assert_eq!(
+            released(
+                vec![builtin("api_key", PiiAction::Block)],
+                0,
+                "key sk-abcdefghijklmnopqrstuvwxyz0123"
+            ),
+            "key ",
+        );
+        // A finished token followed by a separator is released.
+        assert_eq!(released(email(), 0, "mail a@b.co now "), "mail a@b.co now ");
+        // CJK text is not a token: it is released up to the trailing token.
+        assert_eq!(released(email(), 0, "邮箱是jane@ex"), "邮箱是");
+        // A grouped card's earlier groups stay with the unfinished last one.
+        assert_eq!(
+            released(
+                vec![builtin("bank_card", PiiAction::Mask)],
+                0,
+                "card 4111 1111 1111 11"
+            ),
+            "card ",
+        );
+        assert_eq!(
+            released(
+                vec![builtin("bank_card", PiiAction::Mask)],
+                0,
+                "card 4111 1111 "
+            ),
+            "card ",
+        );
+    }
+
+    #[test]
+    fn release_point_holds_an_open_private_key() {
+        let rules = || vec![builtin("private_key", PiiAction::Mask)];
+        assert_eq!(released(rules(), 0, "key: -----BEGIN RSA PRIV"), "key: ");
+        assert_eq!(
+            released(
+                rules(),
+                0,
+                "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEabc\nxyz "
+            ),
+            "key: ",
+        );
+        // Closed, or not a private key: released.
+        let closed = "k -----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY----- ok ";
+        assert_eq!(released(rules(), 0, closed), closed);
+        let cert = "c -----BEGIN CERTIFICATE-----\nAAA ";
+        assert_eq!(released(rules(), 0, cert), cert);
+    }
+
+    #[test]
+    fn release_point_never_splits_a_match() {
+        // A custom pattern spanning a space, cut by the overlap.
+        let rule = PiiRule::new("emp", r"EMP \d{4}", PiiAction::Mask, None).unwrap();
+        assert_eq!(released(vec![rule], 10, "id EMP 1234 done."), "id ");
+    }
+
+    #[test]
+    fn release_point_releases_everything_in_buffer_full_or_input_only() {
+        let g = guardrail(vec![builtin("email", PiiAction::Mask)]);
+        assert_eq!(g.stream_release_point("a@b.co", 6), 6);
+        let g = PiiGuardrail::new(
+            vec![builtin("email", PiiAction::Mask)],
+            GuardrailHookPoint::Input,
+            1,
+            false,
+        )
+        .with_stream_window(256, 64);
+        assert_eq!(g.stream_release_point("a@b.co", 6), 6);
     }
 
     #[test]

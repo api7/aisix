@@ -634,11 +634,20 @@ pub enum StreamOutputPolicy {
     /// across a boundary is still caught. A relay that cannot release by
     /// window holds the whole response instead, under `max_buffer_bytes`
     /// and `on_exceeded_fail_open` exactly as [`Self::BufferFull`] does.
+    ///
+    /// `hold_tail` is set when a member must not release part of a match
+    /// before the match is decided (`kind: pii`, which also masks): a
+    /// relay releasing by window then releases each channel only up to
+    /// [`Guardrail::stream_release_point`], holds the rest — scanned again
+    /// with the next window — and holds tool-call arguments until the
+    /// response ends, all under `max_buffer_bytes`. Without it the overlap
+    /// is scan context only and has already been released.
     Window {
         size_chars: usize,
         overlap_chars: usize,
         max_buffer_bytes: usize,
         on_exceeded_fail_open: bool,
+        hold_tail: bool,
     },
     /// Hold the whole response; scan once; release all or block.
     /// `max_buffer_bytes` caps the model-generated content held (assistant
@@ -724,11 +733,13 @@ impl StreamOutputPolicy {
                     Window {
                         size_chars: a,
                         overlap_chars: oa,
+                        hold_tail: ha,
                         ..
                     },
                     Window {
                         size_chars: b,
                         overlap_chars: ob,
+                        hold_tail: hb,
                         ..
                     },
                 ) => Window {
@@ -736,6 +747,7 @@ impl StreamOutputPolicy {
                     overlap_chars: (*oa).max(*ob),
                     max_buffer_bytes: usize::MAX,
                     on_exceeded_fail_open: true,
+                    hold_tail: *ha || *hb,
                 },
                 _ => self.clone(),
             },
@@ -892,6 +904,18 @@ pub trait Guardrail: Send + Sync + 'static {
             max_buffer_bytes: DEFAULT_STREAM_OUTPUT_BUFFER_BYTES,
             on_exceeded_fail_open: false,
         }
+    }
+
+    /// For a streamed-output window that scanned clean under a `hold_tail`
+    /// [`StreamOutputPolicy::Window`]: the byte offset in `text` — one
+    /// output channel's text, ending at the newest character received —
+    /// up to which it may be released, at most `upto` (a char boundary).
+    /// Text past it stays held: it could still be part of a match that
+    /// more text would complete. Releasing `text[..offset]` and masking it
+    /// on its own must give the same result as masking it as part of the
+    /// whole. Default: `upto`, nothing held.
+    fn stream_release_point(&self, _text: &str, upto: usize) -> usize {
+        upto
     }
 
     /// Record that a held-back stream outgrew the effective
@@ -1543,6 +1567,7 @@ mod tests {
             overlap_chars: 10,
             max_buffer_bytes: cap,
             on_exceeded_fail_open: open,
+            hold_tail: false,
         };
         let full = |cap, open| StreamOutputPolicy::BufferFull {
             max_buffer_bytes: cap,
