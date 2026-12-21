@@ -4820,6 +4820,12 @@ where
         .as_ref()
         .filter(|_| content_cap.is_some())
         .map(|chain| chain.without_audit());
+    // Recomputes masks already applied, to find the frames that repeat a
+    // masked text; records nothing on the request.
+    let quiet_chain = output_guardrail
+        .as_ref()
+        .filter(|_| window.is_some())
+        .map(|chain| chain.without_audit());
     let window_synth = {
         let model_label = model_label.clone();
         move |text: String| aisix_gateway::ChatResponse {
@@ -5194,7 +5200,11 @@ where
                             held = rewritten;
                             crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, counts);
                         }
-                        let mask = |t: &str| aisix_guardrails::Guardrail::redact_output_text(chain.as_ref(), t).map(|r| r.text);
+                        let mask = |t: &str| {
+                            quiet_chain.as_ref().and_then(|c| {
+                                aisix_guardrails::Guardrail::redact_output_text(c, t).map(|r| r.text)
+                            })
+                        };
                         let (bytes, text) = w.finish(&held, &mask);
                         out.extend(bytes);
                         capture_text(guard.usage(), content_cap, &text);

@@ -5685,8 +5685,8 @@ data: [DONE]\n\n";
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
-    /// A buffered `/v1/messages` or `/v1/responses` call whose caller hangs
-    /// up while the output guardrail is still checking the answer. The
+    /// A `/v1/messages` or `/v1/responses` call whose caller hangs up while
+    /// the output guardrail is still checking the answer. The
     /// upstream already spent the tokens, so they must count against TPM
     /// like chat's do: the attempt commits before the check, not after it.
     async fn assert_hangup_during_output_check_counts_against_tpm(
@@ -5729,10 +5729,12 @@ data: [DONE]\n\n";
                 .unwrap()
         };
 
-        let abandoned = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            run(build_router(state.clone()), make_req()),
-        )
+        // A stream released window by window answers at once and waits on
+        // the check in its body, so the caller hangs up while reading it.
+        let abandoned = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let resp = run(build_router(state.clone()), make_req()).await;
+            to_bytes(resp.into_body(), usize::MAX).await.unwrap()
+        })
         .await;
         assert!(
             abandoned.is_err(),

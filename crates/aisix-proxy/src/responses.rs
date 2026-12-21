@@ -3862,6 +3862,9 @@ pub(crate) struct VerbatimWindow {
     chain: Arc<aisix_guardrails::GuardrailChain>,
     /// Masks the content capture's held text; records nothing on the request.
     capture_chain: Option<aisix_guardrails::GuardrailChain>,
+    /// Recomputes masks already applied, to find the frames that repeat a
+    /// masked text; records nothing on the request.
+    quiet_chain: aisix_guardrails::GuardrailChain,
     upstream_model: String,
     /// The Response object of the last `response.created` /
     /// `response.in_progress` that went out.
@@ -3885,6 +3888,7 @@ impl VerbatimWindow {
             hold,
             chain: Arc::clone(chain),
             capture_chain: content_cap.map(|_| chain.without_audit()),
+            quiet_chain: chain.without_audit(),
             upstream_model: upstream_model.to_owned(),
             snapshot: None,
             next_seq: 0,
@@ -4057,10 +4061,9 @@ impl VerbatimWindow {
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
         }
-        let chain = Arc::clone(&self.chain);
-        let mask = |t: &str| {
-            aisix_guardrails::Guardrail::redact_output_text(chain.as_ref(), t).map(|r| r.text)
-        };
+        let quiet = &self.quiet_chain;
+        let mask =
+            |t: &str| aisix_guardrails::Guardrail::redact_output_text(quiet, t).map(|r| r.text);
         let (bytes, _) = self.hold.finish(&held, &mask);
         crate::redact::merge_counts(&mut guard.outcome.redactions, self.hold.take_counts());
         self.sent(guard, &bytes);
