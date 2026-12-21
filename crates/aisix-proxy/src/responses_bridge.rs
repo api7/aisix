@@ -3608,7 +3608,7 @@ pub fn build_responses_bridge_stream(
 ///
 /// `sequence_number` continues the encoder's own numbering, so the error is
 /// an ordinary member of the stream a client has been counting.
-fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
+pub(crate) fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
     format!(
         "event: error\ndata: {}\n\n",
         json!({
