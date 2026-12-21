@@ -102,6 +102,7 @@ mod session_id;
 mod span_facts;
 mod sse_diagnostics;
 pub mod sse_keepalive;
+mod sse_window;
 mod state;
 mod stream_timeout;
 mod stream_window;
