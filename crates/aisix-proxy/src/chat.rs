@@ -6397,8 +6397,8 @@ fn capture_held(
 }
 
 /// Whether a chunk carries at most reasoning and a role: nothing an output
-/// guardrail decides on (text, tool calls, images or any other delta field),
-/// and no finish that must follow the answer.
+/// guardrail decides on (text, tool calls, images or any other delta field but
+/// a reasoning one), and no finish that must follow the answer.
 fn carries_only_reasoning(chunk: &aisix_gateway::ChatChunk) -> bool {
     let d = &chunk.delta;
     chunk.finish_reason.is_none()
@@ -6407,7 +6407,13 @@ fn carries_only_reasoning(chunk: &aisix_gateway::ChatChunk) -> bool {
         && d.content.as_deref().unwrap_or("").is_empty()
         && d.tool_calls.is_none()
         && d.audio.is_none()
-        && d.extra.is_empty()
+        && d.extra.iter().all(|(k, v)| {
+            v.is_null()
+                || matches!(
+                    k.as_str(),
+                    "reasoning" | "reasoning_details" | "reasoning_text"
+                )
+        })
 }
 
 /// Whether a held chunk carries a tool call, which a `hold_tail` window holds
@@ -6919,7 +6925,7 @@ where
                     if let (Some(cap), Some(chain), false) = (
                         content_cap,
                         output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
-                        pending.is_empty(),
+                        pending.is_empty() || held_captured,
                     ) {
                         capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
                         held_captured = true;
@@ -8532,5 +8538,45 @@ mod delivery_counter_tests {
             out.chunks_delivered, 4,
             "exact match — DeliveryCounter fires on every Ready(Some)"
         );
+    }
+}
+
+#[cfg(test)]
+mod window_release_tests {
+    use super::*;
+
+    fn chunk(delta: serde_json::Value) -> aisix_gateway::ChatChunk {
+        aisix_gateway::ChatChunk {
+            id: String::new(),
+            model: String::new(),
+            choice_index: 0,
+            delta: serde_json::from_value(delta).unwrap(),
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        }
+    }
+
+    #[test]
+    fn only_role_and_reasoning_chunks_go_ahead_of_a_window() {
+        for delta in [
+            serde_json::json!({"role": "assistant"}),
+            serde_json::json!({"reasoning_content": "think"}),
+            serde_json::json!({"reasoning": "think", "reasoning_details": [{"text": "think"}]}),
+            serde_json::json!({"reasoning_content": "think", "content": null, "refusal": null}),
+        ] {
+            assert!(carries_only_reasoning(&chunk(delta.clone())), "{delta}");
+        }
+        for delta in [
+            serde_json::json!({"content": "a"}),
+            serde_json::json!({"refusal": "no"}),
+            serde_json::json!({"images": [{"type": "image_url"}]}),
+            serde_json::json!({"tool_calls": [{"index": 0}]}),
+            serde_json::json!({"reasoning_content": "think", "annotations": []}),
+        ] {
+            assert!(!carries_only_reasoning(&chunk(delta.clone())), "{delta}");
+        }
     }
 }
