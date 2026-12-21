@@ -240,6 +240,9 @@ pub(crate) struct WindowHold<K> {
     channels: BTreeMap<K, Channel>,
     /// Masks a rewriting member applied, reported with the next release.
     rewritten: RedactionCounts,
+    /// Set for a relay that forwards what it releases unmodified: see
+    /// [`WindowHold::unmaskable`].
+    unmaskable: bool,
 }
 
 impl<K: Ord + Clone> WindowHold<K> {
@@ -292,7 +295,64 @@ impl<K: Ord + Clone> WindowHold<K> {
             hold_tail,
             channels: BTreeMap::new(),
             rewritten: RedactionCounts::new(),
+            unmaskable: false,
         })
+    }
+
+    /// For a relay that forwards the frames it releases unmodified: nothing
+    /// is masked (a matching mask rule is reported as unsupported, as
+    /// [`Guardrail::check_output_unmaskable_observed`] does), and each
+    /// channel is scanned on its own, so text from unrelated carriers never
+    /// forms one guardrail input.
+    pub(crate) fn unmaskable(mut self) -> Self {
+        for m in &mut self.members {
+            if m.vouch == WindowVouch::Rewrites {
+                m.vouch = WindowVouch::Scanned;
+            }
+        }
+        self.hold_tail = self
+            .members
+            .iter()
+            .any(|m| m.vouch == WindowVouch::ReleasePoint);
+        self.unmaskable = true;
+        self
+    }
+
+    /// Scan `guardrail` unmaskably over each of member `i`'s channel texts
+    /// and `extra` on its own (once over nothing when all are empty).
+    async fn scan_apart(
+        &self,
+        i: usize,
+        guardrail: &Arc<dyn Guardrail>,
+        extra: &str,
+        synth: &impl Fn(String) -> ChatResponse,
+        hits: &mut Vec<GuardrailMonitorHit>,
+    ) -> GuardrailVerdict {
+        let m = &self.members[i];
+        let mut texts: Vec<&str> = self
+            .channels
+            .iter()
+            .map(|(k, c)| &c.text[m.from.get(k).copied().unwrap_or(0) - c.base..])
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !extra.is_empty() {
+            texts.push(extra);
+        }
+        if texts.is_empty() {
+            texts.push("");
+        }
+        let mut verdict = GuardrailVerdict::Allow;
+        for t in texts {
+            let (v, h) = guardrail
+                .check_output_unmaskable_observed(&synth(t.to_owned()))
+                .await;
+            hits.extend(h);
+            if v.is_block() {
+                return v;
+            }
+            verdict = verdict.merged_with(v);
+        }
+        verdict
     }
 
     /// Whether text is held past a clean scan, and so tool-call arguments
@@ -396,9 +456,15 @@ impl<K: Ord + Clone> WindowHold<K> {
                 verdict = verdict.merged_with(v);
                 continue;
             }
-            let resp = synth(self.member_text(i, extra));
-            let (v, h) = guardrail.check_output_observed(&resp).await;
-            hits.extend(h);
+            let v = if self.unmaskable {
+                self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
+                    .await
+            } else {
+                let resp = synth(self.member_text(i, extra));
+                let (v, h) = guardrail.check_output_observed(&resp).await;
+                hits.extend(h);
+                v
+            };
             if v.is_block() {
                 return Some((v, hits));
             }
@@ -495,9 +561,16 @@ impl<K: Ord + Clone> WindowHold<K> {
                 continue;
             }
             consulted = true;
-            let resp = synth(self.member_text(i, extra));
-            let (v, h) = m.guardrail.check_output_non_segment_observed(&resp).await;
-            hits.extend(h);
+            let v = if self.unmaskable {
+                let guardrail = Arc::clone(&m.guardrail);
+                self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
+                    .await
+            } else {
+                let resp = synth(self.member_text(i, extra));
+                let (v, h) = m.guardrail.check_output_non_segment_observed(&resp).await;
+                hits.extend(h);
+                v
+            };
             if v.is_block() {
                 return Some((v, hits));
             }
@@ -626,7 +699,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 break;
             }
         }
-        let redacts = self.chain.redacts_output();
+        let redacts = !self.unmaskable && self.chain.redacts_output();
         let mut counts = std::mem::take(&mut self.rewritten);
         let mut out = BTreeMap::new();
         for (k, bytes) in limits {

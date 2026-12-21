@@ -6281,20 +6281,15 @@ fn stream_response(
     let policy = if !output_guardrail_active {
         StreamOutputPolicy::EndOfStreamCheck
     } else {
-        match chain.stream_output_policy() {
-            // Released frames go out verbatim, so this relay cannot hold back
-            // the end of a window: such a chain holds the whole response.
-            StreamOutputPolicy::Window {
-                max_buffer_bytes,
-                on_exceeded_fail_open,
-                hold_tail: true,
-                ..
-            } => StreamOutputPolicy::BufferFull {
-                max_buffer_bytes,
-                on_exceeded_fail_open,
-            },
-            policy => policy,
-        }
+        chain.stream_output_policy()
+    };
+    // A window policy scans each member on its own window and releases the
+    // held frames, whole, once every member that can refuse their text has
+    // scanned it; released frames go out unmodified.
+    let mut window = {
+        let window_chain: Arc<dyn aisix_guardrails::Guardrail> = Arc::new(chain.clone());
+        crate::stream_window::WindowHold::<String>::new(&window_chain, &policy)
+            .map(crate::stream_window::WindowHold::unmaskable)
     };
     let route_name = telemetry.route_name.clone();
     let capture_cap = telemetry.content_cap;
@@ -6318,6 +6313,10 @@ fn stream_response(
         let mut splitter = SseFrameSplitter::with_max_frame_bytes(splitter_cap);
         // Held-back frames (Window / BufferFull) not yet released.
         let mut pending: Vec<Bytes> = Vec::new();
+        // Under a window, per held frame: the text it carries per channel
+        // and the content it holds.
+        let mut pending_spans: Vec<WindowFrame> = Vec::new();
+        let mut supplemental_seq = 0usize;
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
         // caps (the SSE framing is not counted), and the raw frame bytes it
@@ -6572,12 +6571,11 @@ fn stream_response(
                         yield Ok(frame);
                     }
                     StreamOutputPolicy::Window {
-                        size_chars,
-                        overlap_chars,
                         max_buffer_bytes,
                         on_exceeded_fail_open,
                         ..
                     } => {
+                        let mut spans = Vec::new();
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
                             append_stream_guardrail_text(
                                 &mut continuation_bufs,
@@ -6586,9 +6584,20 @@ fn stream_response(
                                 &mut closed_continuation_prefixes,
                                 text,
                             );
+                            if let Some(w) = window.as_mut() {
+                                spans = push_window_text(w, text, &mut supplemental_seq);
+                            }
+                        }
+                        // A frame with no text goes out at once when nothing
+                        // is held ahead of it.
+                        if spans.is_empty() && pending.is_empty() {
+                            telemetry.mark_first_delivery();
+                            yield Ok(frame);
+                            continue;
                         }
                         held_content.hold(held, frame.len());
                         pending_held.add(frame.len());
+                        pending_spans.push(WindowFrame { spans, held, raw: frame.len() });
                         pending.push(frame);
                         if held_content.exceeds(*max_buffer_bytes) {
                             if *on_exceeded_fail_open {
@@ -6598,6 +6607,7 @@ fn stream_response(
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
                                 }
+                                pending_spans.clear();
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
                             } else {
@@ -6614,33 +6624,16 @@ fn stream_response(
                                 yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
-                        } else if continuation_bufs
-                            .iter()
-                            .any(|continuation| continuation.text.chars().count() >= *size_chars)
-                            || supplemental_buf
-                                .iter()
-                                .map(|value| value.chars().count())
-                                .sum::<usize>()
-                                >= *size_chars
-                        {
-                            let candidates = stream_guardrail_scan_text(
-                                &continuation_tails,
-                                &continuation_bufs,
-                                &supplemental_buf,
-                            );
-                            match scan_output_candidates(
-                                &chain,
-                                &route_name,
-                                &candidates,
-                                &mut telemetry,
-                            )
-                            .await
-                            {
-                                GuardrailVerdict::Block {
+                        } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            let scanned = w.scan_due("", route_synth(&route_name)).await;
+                            if let Some((verdict, hits)) = scanned {
+                                telemetry.monitor_hits.extend(hits);
+                                if let GuardrailVerdict::Block {
                                     reason,
                                     guardrail_name,
                                     unavailable,
-                                } => {
+                                } = verdict
+                                {
                                     tracing::warn!(
                                         guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                                         guardrail_hook = "output",
@@ -6653,45 +6646,28 @@ fn stream_response(
                                     yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
-                                _ => {
-                                    for f in pending.drain(..) {
-                                        telemetry.mark_first_delivery();
-                                        yield Ok(f);
-                                    }
-                                    pending_held.clear();
-                                    held_content = crate::held_content::HeldBuffer::default();
-                                    for continuation in &mut continuation_bufs {
-                                        let tail = continuation_tails
-                                            .iter()
-                                            .find(|tail| tail.key == continuation.key)
-                                            .map(|tail| tail.text.as_str())
-                                            .unwrap_or_default();
-                                        let combined = format!("{tail}{}", continuation.text);
-                                        let next_tail = tail_chars(&combined, *overlap_chars);
-                                        if let Some(tail) = continuation_tails
-                                            .iter_mut()
-                                            .find(|tail| tail.key == continuation.key)
-                                        {
-                                            tail.text = next_tail;
-                                        } else {
-                                            continuation_tails.push(StreamContinuation {
-                                                key: continuation.key.clone(),
-                                                family: continuation.family.clone(),
-                                                identity: continuation.identity.clone(),
-                                                identity_is_ambiguous: continuation
-                                                    .identity_is_ambiguous,
-                                                text: next_tail,
-                                            });
-                                        }
-                                        continuation.text.clear();
-                                    }
-                                    supplemental_buf.clear();
-                                    retire_scanned_stream_continuations(
-                                        &mut continuation_bufs,
-                                        &mut continuation_tails,
-                                        &mut closed_continuation_prefixes,
-                                    );
+                                let whole = release_window_frames(w, &pending_spans);
+                                for f in pending.drain(..whole) {
+                                    telemetry.mark_first_delivery();
+                                    yield Ok(f);
                                 }
+                                pending_spans.drain(..whole);
+                                held_content = crate::held_content::HeldBuffer::default();
+                                for f in &pending_spans {
+                                    held_content.hold(f.held, f.raw);
+                                }
+                                pending_held.set(pending_spans.iter().map(|f| f.raw).sum());
+                                // The window holds what it still needs; the
+                                // carriers only track continuity from here.
+                                for continuation in &mut continuation_bufs {
+                                    continuation.text.clear();
+                                }
+                                supplemental_buf.clear();
+                                retire_scanned_stream_continuations(
+                                    &mut continuation_bufs,
+                                    &mut continuation_tails,
+                                    &mut closed_continuation_prefixes,
+                                );
                             }
                         }
                     }
@@ -6939,6 +6915,9 @@ fn stream_response(
                         &mut closed_continuation_prefixes,
                         text,
                     );
+                    if let Some(w) = window.as_mut() {
+                        push_window_text(w, text, &mut supplemental_seq);
+                    }
                 }
                 let rest = Bytes::from(rest);
                 // The tail is held like any frame, under the same cap.
@@ -7000,7 +6979,38 @@ fn stream_response(
                 }
                 }
             }
-            if output_guardrail_active && !fail_opened {
+            if let (Some(w), true, false) = (
+                window.as_mut(),
+                matches!(policy, StreamOutputPolicy::Window { .. }),
+                fail_opened,
+            ) {
+                // Each member scans what it has not; then what is held goes
+                // out.
+                if let Some((verdict, hits)) = w.scan_rest("", route_synth(&route_name)).await {
+                    telemetry.monitor_hits.extend(hits);
+                    if let GuardrailVerdict::Block {
+                        reason,
+                        guardrail_name,
+                        unavailable,
+                    } = verdict
+                    {
+                        tracing::warn!(
+                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                            guardrail_hook = "output",
+                            route = %route_name,
+                            reason = %reason,
+                            "guardrail blocked passthrough-route stream (end)",
+                        );
+                        pending.clear();
+                        pending_held.clear();
+                        telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                        telemetry.stream_reached_end = true;
+                        telemetry.emit();
+                        return;
+                    }
+                }
+            } else if output_guardrail_active && !fail_opened {
                 if !scan_budget_exhausted {
                     let candidates = stream_guardrail_scan_text(
                         &continuation_tails,
@@ -7086,6 +7096,79 @@ fn stream_response(
     response
 }
 
+/// A frame a window holds: its text per channel, and what it holds of the
+/// content and raw caps.
+struct WindowFrame {
+    spans: Vec<(String, usize)>,
+    held: usize,
+    raw: usize,
+}
+
+/// Push a frame's scan text into the window, one channel per source
+/// carrier and one per supplementary value, returning what it carries.
+fn push_window_text(
+    w: &mut crate::stream_window::WindowHold<String>,
+    text: &StreamGuardrailText,
+    supplemental_seq: &mut usize,
+) -> Vec<(String, usize)> {
+    let mut spans = Vec::new();
+    for c in text.continuations.iter().filter(|c| !c.text.is_empty()) {
+        w.push(c.key.clone(), &c.text);
+        spans.push((c.key.clone(), c.text.len()));
+    }
+    for v in text.supplemental.iter().filter(|v| !v.is_empty()) {
+        // Never a carrier key, which is a protocol path.
+        let key = format!("\0supplemental/{supplemental_seq}");
+        *supplemental_seq += 1;
+        w.push(key.clone(), v);
+        spans.push((key, v.len()));
+    }
+    spans
+}
+
+/// Release what every member has vouched for, whole frames only; returns
+/// how many of the held frames go out.
+fn release_window_frames(
+    w: &mut crate::stream_window::WindowHold<String>,
+    frames: &[WindowFrame],
+) -> usize {
+    let walk = |limits: &std::collections::BTreeMap<String, usize>| {
+        let mut used: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut whole = 0;
+        'frames: for f in frames {
+            for (key, len) in &f.spans {
+                let room =
+                    limits.get(key).copied().unwrap_or(0) - used.get(key).copied().unwrap_or(0);
+                if *len > room {
+                    break 'frames;
+                }
+            }
+            for (key, len) in &f.spans {
+                *used.entry(key.clone()).or_default() += len;
+            }
+            whole += 1;
+        }
+        (whole, used)
+    };
+    let (released, _) = w.release(|limits| walk(limits).1);
+    let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
+    walk(&limits).0
+}
+
+/// The response a window scan reads.
+fn route_synth(route_name: &str) -> impl Fn(String) -> aisix_gateway::ChatResponse + '_ {
+    move |text| aisix_gateway::ChatResponse {
+        logprobs: None,
+        more_choices: Vec::new(),
+        id: String::new(),
+        model: route_name.to_string(),
+        message: aisix_gateway::ChatMessage::assistant(text),
+        finish_reason: aisix_gateway::FinishReason::Stop,
+        usage: aisix_gateway::UsageStats::default(),
+        service_tier: None,
+    }
+}
+
 /// One output scan over `text`, folding monitor hits into the telemetry.
 async fn scan_output(
     chain: &aisix_guardrails::GuardrailChain,
@@ -7128,15 +7211,6 @@ async fn scan_output_candidates(
         }
     }
     aisix_guardrails::GuardrailVerdict::Allow
-}
-
-/// The last `n` chars of `s` (whole string when shorter).
-fn tail_chars(s: &str, n: usize) -> String {
-    let count = s.chars().count();
-    if count <= n {
-        return s.to_string();
-    }
-    s.chars().skip(count - n).collect()
 }
 
 /// Append `delta` to `buf`, bounded by `cap` bytes (capture accumulation
