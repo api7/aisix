@@ -780,6 +780,8 @@ impl Guardrail for GuardrailChain {
                         overlap_chars,
                         if hold_tail {
                             WindowVouch::ReleasePoint
+                        } else if m.guardrail.rewrites_stream_window() {
+                            WindowVouch::Rewrites
                         } else {
                             WindowVouch::Scanned
                         },
@@ -1258,7 +1260,16 @@ impl Guardrail for GuardrailChain {
     /// member moderates the previous member's masked output, mirroring
     /// `fold_redactions`; the first Bypass reason sticks. Counts merge.
     async fn moderate_input_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn moderate_input_segments_for_model(
@@ -1266,7 +1277,16 @@ impl Guardrail for GuardrailChain {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, model).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            None,
+            model,
+            None,
+        )
+        .await
     }
 
     async fn moderate_input_segments_in_turn(
@@ -1282,12 +1302,41 @@ impl Guardrail for GuardrailChain {
             true,
             Some(in_latest_turn),
             model,
+            None,
         )
         .await
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, false, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            None,
+            Some(stream_id),
+        )
+        .await
+    }
+
+    fn rewrites_stream_window(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.applies(false) && m.guardrail.rewrites_stream_window())
     }
 
     /// The check fold minus segment-moderating members — the pass those
@@ -1428,6 +1477,9 @@ async fn fold_segments(
     input: bool,
     in_latest_turn: Option<&[bool]>,
     model: Option<&str>,
+    // Set for a window of a streamed response
+    // ([`Guardrail::moderate_output_window`]).
+    stream_id: Option<&str>,
 ) -> SegmentsOutcome {
     let phase = if input { "input" } else { "output" };
     let mut masked: Option<Vec<String>> = None;
@@ -1462,9 +1514,30 @@ async fn fold_segments(
             m.guardrail
                 .moderate_input_segments_for_model(src, model)
                 .await
+        } else if let Some(id) = stream_id {
+            m.guardrail.moderate_output_window(src, id).await
         } else {
             m.guardrail.moderate_output_segments(src).await
         };
+        // The relay releases a window's text with the mask in place of the
+        // original or not at all: a mask it cannot place is a block.
+        if stream_id.is_some() && !outcome.verdict.is_block() {
+            if let Some(why) = outcome
+                .masked
+                .as_ref()
+                .and_then(|new| unplaceable_mask(src, new))
+            {
+                tracing::warn!(
+                    guardrail_name = %m.name,
+                    why,
+                    "streamed-output mask cannot be written back; blocking instead of releasing the original",
+                );
+                outcome.verdict =
+                    GuardrailVerdict::block(format!("mask cannot be written back ({why})"));
+                outcome.masked = None;
+                outcome.counts.clear();
+            }
+        }
         // Report the mask the fold will ACCEPT, not the one the member
         // returned: a drifted-length mask is refused below and the
         // originals are kept, so recording it as applied would put
@@ -1544,6 +1617,20 @@ async fn fold_segments(
         counts,
         monitor_hits,
     }
+}
+
+/// Why a window's `masked` cannot be written back over `texts`, if it
+/// cannot: a slot count other than the texts', or a slot whose rewrite does
+/// not align with its text ([`crate::align_rewrite`]).
+fn unplaceable_mask(texts: &[String], masked: &[String]) -> Option<&'static str> {
+    if masked.len() != texts.len() {
+        return Some("slot count");
+    }
+    texts
+        .iter()
+        .zip(masked)
+        .any(|(t, m)| crate::align_rewrite(t, m).is_none())
+        .then_some("unaligned rewrite")
 }
 
 /// Fold `text` through each member's redactor, merging counts. `None`

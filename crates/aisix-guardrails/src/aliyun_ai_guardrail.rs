@@ -32,8 +32,11 @@
 //! Block decision: `Data.Suggestion == "block"`. The suggestion is
 //! computed by Aliyun from the check/block policies configured in the AI
 //! Guardrails console — there is no local risk threshold to configure.
-//! `pass` / `watch` / `mask` all release the content; every detection
-//! dimension (`Detail[].Type/Level/Suggestion`) is logged either way.
+//! `pass` / `watch` release the content. `mask` releases Aliyun's
+//! desensitized rewrite (`Ext.Desensitization`) in place of the content
+//! where the call site can write it back, and blocks where it cannot (or
+//! when no rewrite came back). Every detection dimension
+//! (`Detail[].Type/Level/Suggestion`) is logged either way.
 //! Per-dimension `Level` vocabularies differ (`none/low/medium/high` for
 //! most dimensions, `S0`–`S3` for `sensitiveData`); the DP treats them
 //! as opaque diagnostics, so an Aliyun vocabulary extension cannot break
@@ -44,13 +47,16 @@
 //! `response_security_check_pro` / `response_security_check`.
 //!
 //! Streaming output is moderated incrementally via the windowed
-//! [`StreamOutputPolicy`] in `aisix-proxy`'s `build_sse_stream`; each
-//! window is sent with the stream's stable `provider_request_id` as both
-//! the Aliyun `sessionId` (Aliyun concatenates the pieces of one
-//! response for moderation) and `chatId` (correlates one Q/A round in
-//! the console). `done` is deliberately not sent: the guardrail trait
-//! has no end-of-stream signal, and Aliyun documents the field as
-//! optional.
+//! [`StreamOutputPolicy`]; each window is sent with the stream's stable
+//! `provider_request_id` as both the Aliyun `sessionId` (Aliyun
+//! concatenates the pieces of one response for moderation) and `chatId`
+//! (correlates one Q/A round in the console). A relay that releases by
+//! window and can write back (`aisix-proxy`'s `stream_window`) scans each
+//! window through [`Guardrail::moderate_output_window`], holding the
+//! window's trailing `window_overlap_size` chars until the next one has
+//! scanned them, so a `mask` there rewrites text that has not gone out
+//! yet. `done` is deliberately not sent: the guardrail trait has no
+//! end-of-stream signal, and Aliyun documents the field as optional.
 //!
 //! The RPC v1 signature, error-code extraction, and failure buckets are
 //! shared with the TextModerationPlus dispatcher (`crate::aliyun`).
@@ -158,11 +164,12 @@ impl AliyunAiGuardrail {
     }
 
     /// Check one piece of text with the given service code, on the BLOB
-    /// path — the `check_input` / `check_output` families, which have no
-    /// mask write-back channel (they serve the mid-stream windows among
-    /// others). A `mask` suggestion therefore maps to Block here:
-    /// releasing the un-masked content would defeat the operator's
-    /// Aliyun-side desensitization policy. The segment path
+    /// path — the `check_input` / `check_output` families, which serve the
+    /// call sites with no mask write-back channel (passthrough bodies,
+    /// jobs, realtime frames, and the streaming relays that do not release
+    /// by window with write-back). A `mask` suggestion therefore maps to
+    /// Block here: releasing the un-masked content would defeat the
+    /// operator's Aliyun-side desensitization policy. The segment path
     /// ([`Self::moderate_segments`]) is where masking is honored.
     ///
     /// `session_id` (when set) is forwarded as both
@@ -255,10 +262,11 @@ impl AliyunAiGuardrail {
     /// response — the paths that CAN rewrite content).
     ///
     /// One call on the joined text decides the verdict (same cost as the
-    /// blob path). A non-streaming body is a single call, so the
-    /// streaming-correlation parameters (`sessionId`/`chatId`) are not
-    /// sent on this path. Only when Aliyun answers `mask` does more work
-    /// happen:
+    /// blob path). `session_id` is set for a window of a streamed response
+    /// and sent on every call as `sessionId`/`chatId`, as the blob path
+    /// does; a non-streaming body (and the end-of-stream pass) is a single
+    /// call and sends neither. Only when Aliyun answers `mask` does more
+    /// work happen:
     /// - a single segment (the common case — an assistant reply, a lone
     ///   user message) takes the joined call's `Ext.Desensitization`
     ///   directly;
@@ -270,7 +278,12 @@ impl AliyunAiGuardrail {
     /// - `mask` with no usable `Desensitization` fails closed: the policy
     ///   said this content must not go out as-is, and there is nothing to
     ///   rewrite it with.
-    async fn moderate_segments(&self, texts: &[String], output: bool) -> SegmentsOutcome {
+    async fn moderate_segments(
+        &self,
+        texts: &[String],
+        output: bool,
+        session_id: Option<&str>,
+    ) -> SegmentsOutcome {
         let service = service_code(&self.service_level, output);
         let fail_open = if output {
             self.output_fail_open
@@ -288,7 +301,7 @@ impl AliyunAiGuardrail {
         let mut scanned: Vec<ScannedChunk> = Vec::new();
         let mut needs_mask = false;
         for content in chunk_text(&joined, MAX_CONTENT_CHARS) {
-            let (outcome, diag) = self.call(service, &content, None).await;
+            let (outcome, diag) = self.call(service, &content, session_id).await;
             let reply = match outcome {
                 Ok(r) => r,
                 Err(failure) => {
@@ -344,7 +357,7 @@ impl AliyunAiGuardrail {
         if !needs_mask {
             return SegmentsOutcome::allow();
         }
-        self.masked_segments(texts, service, fail_open, scanned)
+        self.masked_segments(texts, service, fail_open, session_id, scanned)
             .await
     }
 
@@ -356,6 +369,7 @@ impl AliyunAiGuardrail {
         texts: &[String],
         service: &str,
         fail_open: bool,
+        session_id: Option<&str>,
         scanned: Vec<ScannedChunk>,
     ) -> SegmentsOutcome {
         let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
@@ -398,7 +412,7 @@ impl AliyunAiGuardrail {
             }
             let mut segment = String::with_capacity(text.len());
             for content in chunk_text(text, MAX_CONTENT_CHARS) {
-                let (outcome, diag) = self.call(service, &content, None).await;
+                let (outcome, diag) = self.call(service, &content, session_id).await;
                 let reply = match outcome {
                     Ok(r) => r,
                     Err(failure) => {
@@ -1045,9 +1059,10 @@ impl Guardrail for AliyunAiGuardrail {
     // --- remote segment moderation: honors Aliyun's `mask` suggestion ---
     //
     // The segment path is what lets a `mask` suggestion actually rewrite
-    // the body (non-streaming requests/responses and the held-back tail
-    // of a streamed response). The blob checks above serve the paths with
-    // no write-back channel and map `mask` to Block there.
+    // the body: non-streaming requests/responses, the windows of a
+    // streamed response a relay releases with write-back, and the held
+    // text at its end. The blob checks above serve the paths with no
+    // write-back channel and map `mask` to Block there.
 
     fn moderates_segments(&self) -> bool {
         true
@@ -1060,7 +1075,7 @@ impl Guardrail for AliyunAiGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        self.moderate_segments(texts, false).await
+        self.moderate_segments(texts, false, None).await
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
@@ -1070,7 +1085,26 @@ impl Guardrail for AliyunAiGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        self.moderate_segments(texts, true).await
+        self.moderate_segments(texts, true, None).await
+    }
+
+    fn rewrites_stream_window(&self) -> bool {
+        true
+    }
+
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        if !matches!(
+            self.hook_point,
+            GuardrailHookPoint::Output | GuardrailHookPoint::Both
+        ) {
+            return SegmentsOutcome::allow();
+        }
+        let session = if stream_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            stream_id.to_owned()
+        };
+        self.moderate_segments(texts, true, Some(&session)).await
     }
 }
 

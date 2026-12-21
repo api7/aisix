@@ -6499,12 +6499,23 @@ fn take_window_release(
         }
         out.push(front);
     }
+    let masked = release
+        .iter()
+        .filter_map(|(k, r)| Some((*k, r.masked.clone()?)))
+        .collect();
+    place_channel_texts(&mut out, &masked);
+    out
+}
+
+/// Put each channel's `texts` entry on its first chunk in `chunks` that
+/// carries text on it, and empty its text on the rest.
+fn place_channel_texts(
+    chunks: &mut [aisix_gateway::ChatChunk],
+    texts: &std::collections::BTreeMap<WindowKey, String>,
+) {
     let mut placed = std::collections::BTreeSet::new();
-    for chunk in &mut out {
-        for (key, released) in release {
-            let Some(masked) = released.masked.as_ref() else {
-                continue;
-            };
+    for chunk in chunks {
+        for (key, new) in texts {
             let slot = if key.1 == ChoiceTexts::CONTENT {
                 chunk.delta.content.as_mut()
             } else {
@@ -6515,14 +6526,13 @@ fn take_window_release(
             };
             if let Some(text) = slot.filter(|t| chunk.choice_index == key.0 && !t.is_empty()) {
                 *text = if placed.insert(*key) {
-                    masked.clone()
+                    new.clone()
                 } else {
                     String::new()
                 };
             }
         }
     }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7257,6 +7267,13 @@ where
                             service_tier: None,
                         }
                     };
+                    // What a window member rewrote and is still held goes
+                    // into the end-of-stream pass as rewritten.
+                    if let Some(w) = window.as_mut() {
+                        let (rewritten, counts) = w.held_rewrites();
+                        place_channel_texts(&mut pending, &rewritten);
+                        crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                    }
                     // Each window member scans what it has not; otherwise the
                     // whole response. Consulted with no text as well: a
                     // `custom` row decides for itself.

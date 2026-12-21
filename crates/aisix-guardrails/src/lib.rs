@@ -42,6 +42,7 @@ mod pii;
 mod presidio;
 #[cfg(feature = "azure-content-safety")]
 mod prompt_shield;
+mod rewrite;
 mod semantic;
 #[cfg(feature = "azure-content-safety")]
 mod text_moderation;
@@ -472,6 +473,7 @@ pub use pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule, BUILTIN_DETECTORS}
 pub use presidio::PresidioGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use prompt_shield::PromptShieldGuardrail;
+pub use rewrite::{align_rewrite, RewriteSpan};
 pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
@@ -784,6 +786,13 @@ pub enum WindowVouch {
     /// Vouches up to its [`Guardrail::stream_release_point`] within what it
     /// scanned clean (the `hold_tail` members).
     ReleasePoint,
+    /// Scans through [`Guardrail::moderate_output_window`], whose masks the
+    /// relay writes back into the text it holds, and vouches for what it
+    /// scanned short of its trailing `overlap_chars`, which it scans again
+    /// with its next window: everything it scans is still held, so its mask
+    /// reaches the client in place of the original
+    /// ([`Guardrail::rewrites_stream_window`]).
+    Rewrites,
 }
 
 /// Default whole-response hold-back cap for output guardrails that don't
@@ -955,6 +964,26 @@ pub trait Guardrail: Send + Sync + 'static {
     /// member.
     fn stream_window_members(&self) -> Vec<StreamWindowMember> {
         Vec::new()
+    }
+
+    /// Whether, as a [`StreamOutputPolicy::Window`] member, this guardrail
+    /// masks a window's text through [`Self::moderate_output_window`]
+    /// ([`WindowVouch::Rewrites`]) instead of only deciding on it.
+    fn rewrites_stream_window(&self) -> bool {
+        false
+    }
+
+    /// [`Self::moderate_output_segments`] over one window of a streamed
+    /// response whose text the relay still holds, so a mask is written back
+    /// in place of the original. `stream_id` is the same on every window of
+    /// one response (empty when the upstream gave none). Every rewritten
+    /// segment must align with the one given ([`align_rewrite`]):
+    /// [`GuardrailChain`] blocks one that does not, and refuses a mask with
+    /// a slot count other than the segments', rather than release the
+    /// original.
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        let _ = stream_id;
+        self.moderate_output_segments(texts).await
     }
 
     /// Record that a held-back stream outgrew the effective
