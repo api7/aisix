@@ -6646,6 +6646,8 @@ where
         // Set when a BufferFull cap is exceeded with fail-open: stop
         // holding and forward the remainder live.
         let mut cap_released = false;
+        // Set once the held text is in the content capture.
+        let mut held_captured = false;
         // Accumulate the upstream's `usage` block + per-chunk metadata
         // across the stream. Providers typically populate `usage` on
         // the terminal chunk only; using "max" rather than "last" makes
@@ -6912,6 +6914,16 @@ where
                 Err(err) => {
                     errored = true;
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &err);
+                    // Captured before the error frame: a client that closes on
+                    // it drops the stream at that yield.
+                    if let (Some(cap), Some(chain), false) = (
+                        content_cap,
+                        output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
+                        pending.is_empty(),
+                    ) {
+                        capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
+                        held_captured = true;
+                    }
                     let etype = err.error_type();
                     yield Ok::<_, Infallible>(gemini::stream_error(
                         wire, err.http_status(), error_frame_payload(etype, &err.stream_frame_message()),
@@ -7448,7 +7460,7 @@ where
         if let (Some(cap), Some(chain), false) = (
             content_cap,
             output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
-            pending.is_empty(),
+            pending.is_empty() || held_captured,
         ) {
             capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
         }
