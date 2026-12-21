@@ -8699,13 +8699,13 @@ mod refusal_capture_tests {
                     break;
                 }
             }
+            if !close_at_refusal {
+                while sse.next().await.is_some() {}
+            }
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), refused)
             .await
-            .expect("no refusal frame");
-        if !close_at_refusal {
-            while sse.next().await.is_some() {}
-        }
+            .expect("no refusal frame, or no end after it");
         drop(sse);
         let text = captured.lock().unwrap().clone();
         text.expect("no completion")
