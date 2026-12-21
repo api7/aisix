@@ -7034,9 +7034,11 @@ where
                                 // Clean (Allow / Bypass): release what every
                                 // member has vouched for, masked, and keep the
                                 // rest (and each member's overlap) for the
-                                // next windows.
+                                // next windows. Tool calls wait until every
+                                // member has scanned their arguments.
+                                let hold_calls = hold_tools || !w.vouches_for_extra(tc.len());
                                 let (released, counts) = w.release(|limits| {
-                                    let (whole, split) = walk_window_release(&pending, limits, hold_tools);
+                                    let (whole, split) = walk_window_release(&pending, limits, hold_calls);
                                     let mut got: std::collections::BTreeMap<(u32, u64), usize> = Default::default();
                                     for c in &pending[..whole] {
                                         for (k, t) in window_channels(c) {
@@ -7049,7 +7051,7 @@ where
                                     got
                                 });
                                 crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                                for chunk in take_window_release(&mut pending, &released, hold_tools, wire) {
+                                for chunk in take_window_release(&mut pending, &released, hold_calls, wire) {
                                     if let Some(ev) = chunk_event!(chunk) {
                                         yield Ok::<_, Infallible>(ev);
                                     }
@@ -7242,7 +7244,14 @@ where
                             Some(ctx.chain.check_output_non_segment_observed(&synth(final_text)).await)
                         }
                     };
-                    let blocked = if let Some((verdict, hits)) = rest {
+                    // The segment pass still reads text a member holds even
+                    // when no member had anything left to scan.
+                    let held_text = pending
+                        .iter()
+                        .any(|c| window_channels(c).iter().any(|(_, t)| !t.is_empty()));
+                    let blocked = if rest.is_some() || held_text {
+                        let (verdict, hits) =
+                            rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
                         guard.comp().monitor_hits.extend(hits);
                         let mut seg_counts = crate::redact::RedactionCounts::new();
                         let mut seg_hits = Vec::new();

@@ -94,6 +94,8 @@ struct Member<K> {
     /// rescanned every window.
     backoff: usize,
     scans: usize,
+    /// Bytes of the relay's whole-scanned text (`extra`) its last scan read.
+    extra: usize,
 }
 
 impl<K: Ord + Clone> Member<K> {
@@ -154,6 +156,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                     kept: 0,
                     backoff: 0,
                     scans: 0,
+                    extra: 0,
                 })
                 .collect(),
             hold_tail,
@@ -235,6 +238,7 @@ impl<K: Ord + Clone> WindowHold<K> {
             }
             verdict = verdict.merged_with(v);
             self.scanned(i);
+            self.members[i].extra = extra.len();
         }
         Some((verdict, hits))
     }
@@ -266,6 +270,16 @@ impl<K: Ord + Clone> WindowHold<K> {
             verdict = verdict.merged_with(v);
         }
         consulted.then_some((verdict, hits))
+    }
+
+    /// Whether every member that can refuse has scanned `extra_len` bytes of
+    /// the relay's whole-scanned text — the events carrying it (tool calls)
+    /// may go out only then, since a member scans it on its own window.
+    pub(crate) fn vouches_for_extra(&self, extra_len: usize) -> bool {
+        self.members
+            .iter()
+            .filter(|m| m.vouch != WindowVouch::Observes)
+            .all(|m| m.extra >= extra_len)
     }
 
     /// Record a clean scan of member `i` over all the text held.

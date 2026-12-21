@@ -567,7 +567,9 @@ describe("pii guardrail window mode: the content capture matches what the client
 });
 
 /** A mock moderation service: Azure `text:analyze` and Aliyun
- * `TextModerationPlus`, both answering clean, recording each call's text. */
+ * `TextModerationPlus`, recording each call's text. Azure flags text that
+ * carries `FLAGGED`; everything else is clean. */
+const FLAGGED = "wndmemberflaggedphrase";
 async function startModeration(): Promise<{ url: string; texts: string[]; close: () => Promise<void> }> {
   const texts: string[] = [];
   const server: Server = createServer((req, res) => {
@@ -577,7 +579,8 @@ async function startModeration(): Promise<{ url: string; texts: string[]; close:
       res.setHeader("content-type", "application/json");
       if (req.url?.includes("text:analyze")) {
         texts.push((JSON.parse(body || "{}") as { text?: string }).text ?? "");
-        res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity: 0 }], blocklistsMatch: [] }));
+        const severity = body.includes(FLAGGED) ? 6 : 0;
+        res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity }], blocklistsMatch: [] }));
         return;
       }
       const sp = JSON.parse(new URLSearchParams(body).get("ServiceParameters") ?? "{}") as { content?: string };
@@ -646,6 +649,21 @@ describe("window members of one chain each scan on their own window", () => {
     "pm-two-remote": {
       writes: chatWrites(LONG_TEXT, 40, 1_000),
       rows: { aliyun: (u) => aliyun(u, 2_000), azure: (u) => azure(u, 10_000) },
+    },
+    // Aliyun (200) + Azure (1,000): a tool call Azure flags arrives after
+    // Azure's first window, then only Aliyun's windows fill before the end.
+    "pm-tool": {
+      writes: [
+        chatEvent({ role: "assistant" }) +
+          pieces(LONG_TEXT.slice(0, 1_000), 40)
+            .map((content) => chatEvent({ content }))
+            .join(""),
+        toolDelta(`{"note":"${FLAGGED}"}`, true),
+        ...pieces(LONG_TEXT.slice(1_000, 1_400), 40).map((content) => chatEvent({ content })),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: { aliyun: (u) => aliyun(u, 200), azure: (u) => azure(u, 1_000) },
     },
     // A reasoning model: reasoning, a short answer start, more reasoning.
     "pm-reasoning": {
@@ -757,6 +775,22 @@ describe("window members of one chain each scan on their own window", () => {
     expect(azureCalls).toHaveLength(Math.ceil(LONG_TEXT.length / 10_000));
     expect(aliyunCalls!.join("")).toBe(LONG_TEXT);
     expect(azureCalls!.join("")).toBe(LONG_TEXT);
+  });
+
+  test("a tool call goes out only after every member has scanned its arguments", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-tool");
+    expect(res.status).toBe(200);
+    const wire = await res.text();
+    // Azure's first window went out; the call it flags at the end never did.
+    const events = wire
+      .split("\n\n")
+      .map((f) => f.replace(/^data: ?/, ""))
+      .filter((e) => e.startsWith("{") && !e.includes('"error"'));
+    expect(chatText(events).startsWith(LONG_TEXT.slice(0, 1_000))).toBe(true);
+    expect(wire).not.toContain(FLAGGED);
+    expect(wire).toContain('"error"');
+    expect(wire).not.toContain("[DONE]");
   });
 
   test("reasoning deltas reach the caller before any content window fills", async (ctx) => {
