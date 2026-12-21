@@ -1,0 +1,469 @@
+//! Window-by-window release of a relay that holds normalised
+//! [`ChatChunk`]s before rendering them for its wire: the chat relay (and
+//! the Gemini ingresses on it), the translated `/v1/messages` relay and the
+//! Responses bridge. [`ChunkWindow`] keeps the held chunks and drives
+//! [`WindowHold`] over their text, so every such relay releases, masks,
+//! refuses and passes reasoning the same way; the relay renders what it is
+//! handed and owns its wire's frames.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::{ChatChunk, ChatResponse};
+use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+
+use crate::held_content::HeldBuffer;
+use crate::redact::RedactionCounts;
+use crate::stream_window::{Released, WindowHold};
+
+/// Output-guardrail scan text kept per choice and channel, so a
+/// multi-choice stream's interleaved deltas never splice one choice's text
+/// into another's: a literal split across one choice's deltas reassembles,
+/// and none forms across two. A scan reads one channel per line.
+#[derive(Default)]
+pub(crate) struct ChoiceTexts {
+    pub(crate) texts: BTreeMap<(u32, u64), String>,
+}
+
+impl ChoiceTexts {
+    pub(crate) const CONTENT: u64 = 0;
+    pub(crate) const REFUSAL: u64 = 1;
+
+    pub(crate) fn push(&mut self, choice: u32, channel: u64, text: &str) {
+        if !text.is_empty() {
+            self.texts
+                .entry((choice, channel))
+                .or_default()
+                .push_str(text);
+        }
+    }
+
+    pub(crate) fn joined(&self) -> String {
+        self.texts
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.texts.values().map(String::len).sum()
+    }
+}
+
+/// A window-hold channel: a choice and its [`ChoiceTexts`] channel.
+pub(crate) type WindowKey = (u32, u64);
+
+/// A held chunk's text on each [`ChoiceTexts`] channel the window hold reads.
+pub(crate) fn window_channels(chunk: &ChatChunk) -> [(WindowKey, &str); 2] {
+    let refusal = chunk.delta.extra.get("refusal").and_then(|r| r.as_str());
+    [
+        (
+            (chunk.choice_index, ChoiceTexts::CONTENT),
+            chunk.delta.content.as_deref().unwrap_or(""),
+        ),
+        (
+            (chunk.choice_index, ChoiceTexts::REFUSAL),
+            refusal.unwrap_or(""),
+        ),
+    ]
+}
+
+/// Append `chunk`'s content and refusal text to a content capture bounded by
+/// `cap`, as the relay's capture does chunk by chunk.
+pub(crate) fn push_captured(capture: &mut String, chunk: &ChatChunk, cap: usize) {
+    for (_, text) in window_channels(chunk) {
+        if !text.is_empty() && capture.len() < cap {
+            capture.push_str(text);
+        }
+    }
+}
+
+/// Append the text `pending` still holds to a content capture bounded by
+/// `cap`, each channel masked whole by `chain`'s mask rules.
+pub(crate) fn capture_held(
+    capture: &mut String,
+    pending: &[ChatChunk],
+    chain: &dyn Guardrail,
+    cap: usize,
+) {
+    let mut held = ChoiceTexts::default();
+    for chunk in pending {
+        for ((choice, channel), text) in window_channels(chunk) {
+            held.push(choice, channel, text);
+        }
+    }
+    for mut text in held.texts.into_values() {
+        if capture.len() >= cap {
+            break;
+        }
+        crate::redact::redact_captured_output(chain, &mut text);
+        capture.push_str(&text);
+    }
+}
+
+/// Whether a chunk carries at most reasoning and a role: nothing an output
+/// guardrail decides on (text, tool calls, images or any other delta field but
+/// a reasoning one), and no finish that must follow the answer.
+pub(crate) fn carries_only_reasoning(chunk: &ChatChunk) -> bool {
+    let d = &chunk.delta;
+    chunk.finish_reason.is_none()
+        && chunk.usage.is_none()
+        && chunk.logprobs.is_none()
+        && d.content.as_deref().unwrap_or("").is_empty()
+        && d.tool_calls.is_none()
+        && d.audio.is_none()
+        && d.extra.iter().all(|(k, v)| {
+            v.is_null()
+                || matches!(
+                    k.as_str(),
+                    "reasoning" | "reasoning_details" | "reasoning_text"
+                )
+        })
+}
+
+/// Whether a held chunk carries a tool call, which a `hold_tail` window holds
+/// until the response ends so its arguments are masked whole.
+fn carries_tool_call(chunk: &ChatChunk) -> bool {
+    chunk.delta.tool_calls.is_some() || chunk.delta.extra.contains_key("function_call")
+}
+
+/// Walk `pending` in order within `limits` (bytes per channel): how many
+/// chunks go out whole, and the bytes per channel of the one after them that
+/// goes out in part, if any. Stops at a tool call when `hold_tools`.
+fn walk_window_release(
+    pending: &[ChatChunk],
+    limits: &BTreeMap<WindowKey, usize>,
+    hold_tools: bool,
+) -> (usize, Option<[(WindowKey, usize); 2]>) {
+    let mut used: BTreeMap<WindowKey, usize> = BTreeMap::new();
+    for (i, chunk) in pending.iter().enumerate() {
+        if hold_tools && carries_tool_call(chunk) {
+            return (i, None);
+        }
+        let channels = window_channels(chunk);
+        let room = |k: &WindowKey, used: &BTreeMap<_, usize>| {
+            limits.get(k).copied().unwrap_or(0) - used.get(k).copied().unwrap_or(0)
+        };
+        if channels.iter().all(|(k, t)| t.len() <= room(k, &used)) {
+            for (k, t) in channels {
+                *used.entry(k).or_default() += t.len();
+            }
+            continue;
+        }
+        let part = channels.map(|(k, t)| (k, t.len().min(room(&k, &used))));
+        let any = part.iter().any(|(_, n)| *n > 0);
+        return (i, any.then_some(part));
+    }
+    (pending.len(), None)
+}
+
+/// Re-render the front part split off a held chunk for a wire whose frame
+/// carries more than the delta (a native Gemini candidate).
+pub(crate) type SplitFront = fn(&mut ChatChunk, &ChatChunk);
+
+/// Take what a window release gives out from the front of `pending`: the
+/// chunks it covers whole, then the front part of the chunk it splits. A
+/// masked channel's text goes on its first released chunk, empty on the rest.
+fn take_window_release(
+    pending: &mut Vec<ChatChunk>,
+    release: &BTreeMap<WindowKey, Released>,
+    hold_tools: bool,
+    split_front: Option<SplitFront>,
+) -> Vec<ChatChunk> {
+    let limits = release.iter().map(|(k, r)| (*k, r.bytes)).collect();
+    let (whole, split) = walk_window_release(pending, &limits, hold_tools);
+    let mut out: Vec<_> = pending.drain(..whole).collect();
+    if let Some(part) = split {
+        let rest = &mut pending[0];
+        let mut front = ChatChunk {
+            id: rest.id.clone(),
+            model: rest.model.clone(),
+            choice_index: rest.choice_index,
+            delta: aisix_gateway::ChatDelta {
+                role: rest.delta.role.take(),
+                ..Default::default()
+            },
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: rest.service_tier.clone(),
+            accounting_usage: None,
+        };
+        for ((_, channel), n) in part {
+            if channel == ChoiceTexts::CONTENT {
+                if let Some(text) = rest.delta.content.as_mut().filter(|_| n > 0) {
+                    front.delta.content = Some(text.drain(..n).collect());
+                }
+            } else if let Some(serde_json::Value::String(text)) =
+                rest.delta.extra.get_mut("refusal").filter(|_| n > 0)
+            {
+                front
+                    .delta
+                    .extra
+                    .insert("refusal".into(), text.drain(..n).collect::<String>().into());
+            }
+        }
+        if let Some(split_front) = split_front {
+            split_front(&mut front, rest);
+        }
+        out.push(front);
+    }
+    let masked = release
+        .iter()
+        .filter_map(|(k, r)| Some((*k, r.masked.clone()?)))
+        .collect();
+    place_channel_texts(&mut out, &masked);
+    out
+}
+
+/// Put each channel's `texts` entry on its first chunk in `chunks` that
+/// carries text on it, and empty its text on the rest.
+pub(crate) fn place_channel_texts(chunks: &mut [ChatChunk], texts: &BTreeMap<WindowKey, String>) {
+    let mut placed = BTreeSet::new();
+    for chunk in chunks {
+        for (key, new) in texts {
+            let slot = if key.1 == ChoiceTexts::CONTENT {
+                chunk.delta.content.as_mut()
+            } else {
+                match chunk.delta.extra.get_mut("refusal") {
+                    Some(serde_json::Value::String(s)) => Some(s),
+                    _ => None,
+                }
+            };
+            if let Some(text) = slot.filter(|t| chunk.choice_index == key.0 && !t.is_empty()) {
+                *text = if placed.insert(*key) {
+                    new.clone()
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
+}
+
+/// What [`ChunkWindow::hold`] decided for the chunk it was handed.
+pub(crate) enum WindowStep {
+    /// Held; nothing to send.
+    Held,
+    /// A window scanned clean: send these, in order.
+    Released(Vec<ChatChunk>),
+    /// A window was refused: end the stream with the wire's refusal frame.
+    Blocked {
+        reason: String,
+        guardrail_name: Option<String>,
+        unavailable: Option<String>,
+    },
+    /// The held text outgrew the policy's `max_buffer_bytes`.
+    OverCap {
+        max_buffer_bytes: usize,
+        fail_open: bool,
+    },
+}
+
+/// The window hold over the chunks a relay holds under a
+/// [`StreamOutputPolicy::Window`] chain. The relay keeps the held chunks
+/// (`pending`, shared with its `BufferFull` hold), feeds every chunk's text
+/// ([`Self::push_text`]), sends a reasoning-only chunk that [`Self::passes`]
+/// at once, [`Self::hold`]s the rest and sends what a release hands back. At
+/// the end of the stream it writes [`Self::held_rewrites`] over what is held
+/// before its end-of-stream pass ([`Self::scan_rest`]) reads it.
+pub(crate) struct ChunkWindow {
+    hold: WindowHold<WindowKey>,
+    hold_tools: bool,
+    cap: Option<(usize, bool)>,
+    held: HeldBuffer,
+    split_front: Option<SplitFront>,
+}
+
+impl ChunkWindow {
+    /// `None` unless `policy` — `chain`'s — is a window.
+    pub(crate) fn new(
+        chain: &Arc<dyn Guardrail>,
+        policy: &StreamOutputPolicy,
+        split_front: Option<SplitFront>,
+    ) -> Option<Self> {
+        let hold = WindowHold::new(chain, policy)?;
+        Some(Self {
+            hold_tools: hold.holds_tail(),
+            hold,
+            cap: policy.hold_cap(),
+            held: HeldBuffer::default(),
+            split_front,
+        })
+    }
+
+    /// Feed a chunk's text to the window scans, whether it is then held or
+    /// sent.
+    pub(crate) fn push_text(&mut self, chunk: &ChatChunk) {
+        for (key, text) in window_channels(chunk) {
+            self.hold.push(key, text);
+        }
+    }
+
+    /// Whether `chunk` carries only reasoning (or a role) and nothing of its
+    /// choice is held ahead of it in `pending`, so it goes out as it arrives.
+    pub(crate) fn passes(&self, pending: &[ChatChunk], chunk: &ChatChunk) -> bool {
+        carries_only_reasoning(chunk)
+            && self
+                .hold
+                .passes_reasoning(pending.iter().any(|c| c.choice_index == chunk.choice_index))
+    }
+
+    /// Hold `chunk` in `pending` (counted against the cap when tool calls
+    /// are held too), and scan whatever window is now due over the held
+    /// text plus `tool_text`, the relay's whole-scanned tool-call text. Mask
+    /// counts of a release go to `counts`, monitor observations to `hits`, a
+    /// bypass reason to `bypass` (when empty).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn hold(
+        &mut self,
+        pending: &mut Vec<ChatChunk>,
+        chunk: ChatChunk,
+        tool_text: &str,
+        synth: impl Fn(String) -> ChatResponse,
+        counts: &mut RedactionCounts,
+        hits: &mut Vec<GuardrailMonitorHit>,
+        bypass: &mut String,
+    ) -> WindowStep {
+        if self.hold_tools {
+            self.held.hold(
+                crate::held_content::chat_delta(&chunk.delta),
+                crate::held_content::chat_chunk_raw(&chunk)
+                    .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
+            );
+        }
+        pending.push(chunk);
+        if let Some((max_buffer_bytes, fail_open)) = self
+            .cap
+            .filter(|(cap, _)| self.hold_tools && self.held.exceeds(*cap))
+        {
+            return WindowStep::OverCap {
+                max_buffer_bytes,
+                fail_open,
+            };
+        }
+        if !self.hold.due() {
+            return WindowStep::Held;
+        }
+        let (verdict, h) = self
+            .hold
+            .scan_due(tool_text, synth)
+            .await
+            .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
+        hits.extend(h);
+        match verdict {
+            GuardrailVerdict::Block {
+                reason,
+                guardrail_name,
+                unavailable,
+            } => {
+                return WindowStep::Blocked {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                }
+            }
+            GuardrailVerdict::Bypass { reason } if bypass.is_empty() => *bypass = reason,
+            _ => {}
+        }
+        // Clean (Allow / Bypass): release what every member has vouched
+        // for, masked, and keep the rest (and each member's overlap) for the
+        // next windows. Tool calls wait until every member has scanned their
+        // arguments.
+        let hold_calls = self.hold_tools || !self.hold.vouches_for_extra(tool_text.len());
+        let (released, c) = self.hold.release(|limits| {
+            let (whole, split) = walk_window_release(pending, limits, hold_calls);
+            let mut got: BTreeMap<WindowKey, usize> = BTreeMap::new();
+            for c in &pending[..whole] {
+                for (k, t) in window_channels(c) {
+                    *got.entry(k).or_default() += t.len();
+                }
+            }
+            for (k, n) in split.into_iter().flatten() {
+                *got.entry(k).or_default() += n;
+            }
+            got
+        });
+        crate::redact::merge_counts(counts, c);
+        let out = take_window_release(pending, &released, hold_calls, self.split_front);
+        if self.hold_tools {
+            self.held = HeldBuffer::default();
+            for c in pending.iter() {
+                self.held.hold(
+                    crate::held_content::chat_delta(&c.delta),
+                    crate::held_content::chat_chunk_raw(c)
+                        .saturating_sub(crate::held_content::chat_chunk_images_raw(c)),
+                );
+            }
+        }
+        WindowStep::Released(out)
+    }
+
+    /// Write what a rewriting member masked and is still held over the held
+    /// chunks, returning the masks applied to it, which no release reported.
+    pub(crate) fn held_rewrites(&mut self, pending: &mut [ChatChunk]) -> RedactionCounts {
+        let (rewritten, counts) = self.hold.held_rewrites();
+        place_channel_texts(pending, &rewritten);
+        counts
+    }
+
+    /// End of stream: each member scans what it has not, over the held text
+    /// plus `tool_text`. `None` when no member had anything to scan.
+    pub(crate) async fn scan_rest(
+        &mut self,
+        tool_text: &str,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.hold.scan_rest(tool_text, synth).await
+    }
+}
+
+/// Whether a held chunk carries text, which the end-of-stream segment pass
+/// reads even when no window member had anything left to scan.
+pub(crate) fn holds_text(pending: &[ChatChunk]) -> bool {
+    pending
+        .iter()
+        .any(|c| window_channels(c).iter().any(|(_, t)| !t.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(delta: serde_json::Value) -> ChatChunk {
+        ChatChunk {
+            id: String::new(),
+            model: String::new(),
+            choice_index: 0,
+            delta: serde_json::from_value(delta).unwrap(),
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        }
+    }
+
+    #[test]
+    fn only_role_and_reasoning_chunks_go_ahead_of_a_window() {
+        for delta in [
+            serde_json::json!({"role": "assistant"}),
+            serde_json::json!({"reasoning_content": "think"}),
+            serde_json::json!({"reasoning": "think", "reasoning_details": [{"text": "think"}]}),
+            serde_json::json!({"reasoning_content": "think", "content": null, "refusal": null}),
+        ] {
+            assert!(carries_only_reasoning(&chunk(delta.clone())), "{delta}");
+        }
+        for delta in [
+            serde_json::json!({"content": "a"}),
+            serde_json::json!({"refusal": "no"}),
+            serde_json::json!({"images": [{"type": "image_url"}]}),
+            serde_json::json!({"tool_calls": [{"index": 0}]}),
+            serde_json::json!({"reasoning_content": "think", "annotations": []}),
+        ] {
+            assert!(!carries_only_reasoning(&chunk(delta.clone())), "{delta}");
+        }
+    }
+}

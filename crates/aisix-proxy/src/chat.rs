@@ -39,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{attempt_error_message, routing_error_class, AttemptRecord, RoutingTelemetry};
 use crate::auth::AuthenticatedKey;
+use crate::chunk_window::{capture_held, push_captured, ChoiceTexts};
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
@@ -6310,231 +6311,6 @@ impl<F: FnOnce(StreamCompletion)> Drop for CompleteOnDrop<F> {
     }
 }
 
-/// Output-guardrail scan text kept per choice and channel, so a
-/// multi-choice stream's interleaved deltas never splice one choice's text
-/// into another's: a literal split across one choice's deltas reassembles,
-/// and none forms across two. A scan reads one channel per line.
-#[derive(Default)]
-struct ChoiceTexts {
-    texts: std::collections::BTreeMap<(u32, u64), String>,
-}
-
-impl ChoiceTexts {
-    const CONTENT: u64 = 0;
-    const REFUSAL: u64 = 1;
-
-    fn push(&mut self, choice: u32, channel: u64, text: &str) {
-        if !text.is_empty() {
-            self.texts
-                .entry((choice, channel))
-                .or_default()
-                .push_str(text);
-        }
-    }
-
-    fn joined(&self) -> String {
-        self.texts
-            .values()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn len(&self) -> usize {
-        self.texts.values().map(String::len).sum()
-    }
-}
-
-/// A window-hold channel: a choice and its [`ChoiceTexts`] channel.
-type WindowKey = (u32, u64);
-
-/// A held chunk's text on each [`ChoiceTexts`] channel the window hold reads.
-fn window_channels(chunk: &aisix_gateway::ChatChunk) -> [(WindowKey, &str); 2] {
-    let refusal = chunk.delta.extra.get("refusal").and_then(|r| r.as_str());
-    [
-        (
-            (chunk.choice_index, ChoiceTexts::CONTENT),
-            chunk.delta.content.as_deref().unwrap_or(""),
-        ),
-        (
-            (chunk.choice_index, ChoiceTexts::REFUSAL),
-            refusal.unwrap_or(""),
-        ),
-    ]
-}
-
-/// Append `chunk`'s content and refusal text to a content capture bounded by
-/// `cap`, as the relay's capture does chunk by chunk.
-fn push_captured(capture: &mut String, chunk: &aisix_gateway::ChatChunk, cap: usize) {
-    for (_, text) in window_channels(chunk) {
-        if !text.is_empty() && capture.len() < cap {
-            capture.push_str(text);
-        }
-    }
-}
-
-/// Append the text `pending` still holds to a content capture bounded by
-/// `cap`, each channel masked whole by `chain`'s mask rules.
-fn capture_held(
-    capture: &mut String,
-    pending: &[aisix_gateway::ChatChunk],
-    chain: &dyn aisix_guardrails::Guardrail,
-    cap: usize,
-) {
-    let mut held = ChoiceTexts::default();
-    for chunk in pending {
-        for ((choice, channel), text) in window_channels(chunk) {
-            held.push(choice, channel, text);
-        }
-    }
-    for mut text in held.texts.into_values() {
-        if capture.len() >= cap {
-            break;
-        }
-        crate::redact::redact_captured_output(chain, &mut text);
-        capture.push_str(&text);
-    }
-}
-
-/// Whether a chunk carries at most reasoning and a role: nothing an output
-/// guardrail decides on (text, tool calls, images or any other delta field but
-/// a reasoning one), and no finish that must follow the answer.
-fn carries_only_reasoning(chunk: &aisix_gateway::ChatChunk) -> bool {
-    let d = &chunk.delta;
-    chunk.finish_reason.is_none()
-        && chunk.usage.is_none()
-        && chunk.logprobs.is_none()
-        && d.content.as_deref().unwrap_or("").is_empty()
-        && d.tool_calls.is_none()
-        && d.audio.is_none()
-        && d.extra.iter().all(|(k, v)| {
-            v.is_null()
-                || matches!(
-                    k.as_str(),
-                    "reasoning" | "reasoning_details" | "reasoning_text"
-                )
-        })
-}
-
-/// Whether a held chunk carries a tool call, which a `hold_tail` window holds
-/// until the response ends so its arguments are masked whole.
-fn carries_tool_call(chunk: &aisix_gateway::ChatChunk) -> bool {
-    chunk.delta.tool_calls.is_some() || chunk.delta.extra.contains_key("function_call")
-}
-
-/// Walk `pending` in order within `limits` (bytes per channel): how many
-/// chunks go out whole, and the bytes per channel of the one after them that
-/// goes out in part, if any. Stops at a tool call when `hold_tools`.
-fn walk_window_release(
-    pending: &[aisix_gateway::ChatChunk],
-    limits: &std::collections::BTreeMap<(u32, u64), usize>,
-    hold_tools: bool,
-) -> (usize, Option<[(WindowKey, usize); 2]>) {
-    let mut used: std::collections::BTreeMap<(u32, u64), usize> = Default::default();
-    for (i, chunk) in pending.iter().enumerate() {
-        if hold_tools && carries_tool_call(chunk) {
-            return (i, None);
-        }
-        let channels = window_channels(chunk);
-        let room = |k: &(u32, u64), used: &std::collections::BTreeMap<_, usize>| {
-            limits.get(k).copied().unwrap_or(0) - used.get(k).copied().unwrap_or(0)
-        };
-        if channels.iter().all(|(k, t)| t.len() <= room(k, &used)) {
-            for (k, t) in channels {
-                *used.entry(k).or_default() += t.len();
-            }
-            continue;
-        }
-        let part = channels.map(|(k, t)| (k, t.len().min(room(&k, &used))));
-        let any = part.iter().any(|(_, n)| *n > 0);
-        return (i, any.then_some(part));
-    }
-    (pending.len(), None)
-}
-
-/// Take what a window release gives out from the front of `pending`: the
-/// chunks it covers whole, then the front part of the chunk it splits. A
-/// masked channel's text goes on its first released chunk, empty on the rest.
-fn take_window_release(
-    pending: &mut Vec<aisix_gateway::ChatChunk>,
-    release: &std::collections::BTreeMap<(u32, u64), crate::stream_window::Released>,
-    hold_tools: bool,
-    wire: Wire,
-) -> Vec<aisix_gateway::ChatChunk> {
-    let limits = release.iter().map(|(k, r)| (*k, r.bytes)).collect();
-    let (whole, split) = walk_window_release(pending, &limits, hold_tools);
-    let mut out: Vec<_> = pending.drain(..whole).collect();
-    if let Some(part) = split {
-        let rest = &mut pending[0];
-        let mut front = aisix_gateway::ChatChunk {
-            id: rest.id.clone(),
-            model: rest.model.clone(),
-            choice_index: rest.choice_index,
-            delta: aisix_gateway::ChatDelta {
-                role: rest.delta.role.take(),
-                ..Default::default()
-            },
-            finish_reason: None,
-            logprobs: None,
-            usage: None,
-            service_tier: rest.service_tier.clone(),
-            accounting_usage: None,
-        };
-        for ((_, channel), n) in part {
-            if channel == ChoiceTexts::CONTENT {
-                if let Some(text) = rest.delta.content.as_mut().filter(|_| n > 0) {
-                    front.delta.content = Some(text.drain(..n).collect());
-                }
-            } else if let Some(serde_json::Value::String(text)) =
-                rest.delta.extra.get_mut("refusal").filter(|_| n > 0)
-            {
-                front
-                    .delta
-                    .extra
-                    .insert("refusal".into(), text.drain(..n).collect::<String>().into());
-            }
-        }
-        if wire == Wire::Native {
-            gemini::native::split_front(&mut front, rest);
-        }
-        out.push(front);
-    }
-    let masked = release
-        .iter()
-        .filter_map(|(k, r)| Some((*k, r.masked.clone()?)))
-        .collect();
-    place_channel_texts(&mut out, &masked);
-    out
-}
-
-/// Put each channel's `texts` entry on its first chunk in `chunks` that
-/// carries text on it, and empty its text on the rest.
-fn place_channel_texts(
-    chunks: &mut [aisix_gateway::ChatChunk],
-    texts: &std::collections::BTreeMap<WindowKey, String>,
-) {
-    let mut placed = std::collections::BTreeSet::new();
-    for chunk in chunks {
-        for (key, new) in texts {
-            let slot = if key.1 == ChoiceTexts::CONTENT {
-                chunk.delta.content.as_mut()
-            } else {
-                match chunk.delta.extra.get_mut("refusal") {
-                    Some(serde_json::Value::String(s)) => Some(s),
-                    _ => None,
-                }
-            };
-            if let Some(text) = slot.filter(|t| chunk.choice_index == key.0 && !t.is_empty()) {
-                *text = if placed.insert(*key) {
-                    new.clone()
-                } else {
-                    String::new()
-                };
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_sse_stream<F>(
     wire: Wire,
@@ -6655,10 +6431,13 @@ where
         // Window mode: the text since the last release plus the context kept
         // from it, per channel; bounded to ~window_size (plus a held tail
         // under `hold_tail`), unlike content_buffer (whole response).
-        let mut window = output_guardrail
-            .as_ref()
-            .and_then(|ctx| crate::stream_window::WindowHold::new(&ctx.chain, &stream_policy));
-        let hold_tools = window.as_ref().is_some_and(|w| w.holds_tail());
+        let mut window = output_guardrail.as_ref().and_then(|ctx| {
+            crate::chunk_window::ChunkWindow::new(
+                &ctx.chain,
+                &stream_policy,
+                (wire == Wire::Native).then_some(gemini::native::split_front as crate::chunk_window::SplitFront),
+            )
+        });
         // Set when a BufferFull cap is exceeded with fail-open: stop
         // holding and forward the remainder live.
         let mut cap_released = false;
@@ -6728,7 +6507,7 @@ where
                     pending.is_empty() || held_captured,
                 ) {
                     if let Some(w) = window.as_mut() {
-                        place_channel_texts(&mut pending, &w.held_rewrites().0);
+                        w.held_rewrites(&mut pending);
                     }
                     capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
                     // Unread after the last call site.
@@ -6789,14 +6568,15 @@ where
                         (ChoiceTexts::CONTENT, chunk.delta.content.as_deref()),
                         (ChoiceTexts::REFUSAL, refusal),
                     ];
-                    for (channel, text) in channels {
-                        let Some(text) = text else { continue };
-                        if cap_released {
-                            // Past a fail-open cap the rest goes out unscanned.
-                        } else if let Some(w) = window.as_mut() {
-                            w.push((chunk.choice_index, channel), text);
-                        } else if let Some(buf) = content_buffer.as_mut() {
-                            buf.push(chunk.choice_index, channel, text);
+                    if cap_released {
+                        // Past a fail-open cap the rest goes out unscanned.
+                    } else if let Some(w) = window.as_mut() {
+                        w.push_text(&chunk);
+                    } else if let Some(buf) = content_buffer.as_mut() {
+                        for (channel, text) in channels {
+                            if let Some(text) = text {
+                                buf.push(chunk.choice_index, channel, text);
+                            }
                         }
                     }
                     // Token-estimation accumulator (AISIX-Cloud#1074): all
@@ -7005,138 +6785,89 @@ where
                 if let Some(ev) = chunk_event!(chunk) {
                     yield Ok::<_, Infallible>(ev);
                 }
-            } else if carries_only_reasoning(&chunk)
-                && window.as_ref().is_some_and(|w| {
-                    w.passes_reasoning(pending.iter().any(|c| c.choice_index == chunk.choice_index))
-                })
-            {
+            } else if window.as_ref().is_some_and(|w| w.passes(&pending, &chunk)) {
                 if let Some(ev) = chunk_event!(chunk) {
                     yield Ok::<_, Infallible>(ev);
                 }
             } else {
                 // Hold-back: withhold this chunk until its window (or the
                 // whole response) scans clean.
-                let chunk_content = crate::held_content::chat_delta(&chunk.delta);
                 let chunk_raw = crate::held_content::chat_chunk_raw(&chunk);
-                let chunk_images_raw = if hold_tools
-                    || matches!(stream_policy, aisix_guardrails::StreamOutputPolicy::BufferFull { .. })
-                {
-                    crate::held_content::chat_chunk_images_raw(&chunk)
-                } else {
-                    0
-                };
                 pending_bytes.add(chunk_raw);
-                pending.push(chunk);
                 let mut over_cap: Option<(usize, bool)> = None;
-                match &stream_policy {
-                    aisix_guardrails::StreamOutputPolicy::Window { .. } => {
-                        let w = window.as_mut().expect("a window policy has a window hold");
-                        if hold_tools {
-                            held.hold(chunk_content, chunk_raw.saturating_sub(chunk_images_raw));
-                            if let Some((cap, open)) = stream_policy.hold_cap().filter(|(cap, _)| held.exceeds(*cap)) {
-                                over_cap = Some((cap, open));
-                            }
+                if let (Some(w), Some(ctx)) = (window.as_mut(), output_guardrail.as_ref()) {
+                    // Tool-call text is folded into every window scan (#558)
+                    // so a blocked tool-call arg is caught BEFORE the held
+                    // events carrying it are released.
+                    let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
+                    let synth = {
+                        let comp = guard.comp();
+                        let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
+                        let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
+                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                            id: id.clone(),
+                            model: model.clone(),
+                            message: aisix_gateway::ChatMessage::assistant(text),
+                            finish_reason: aisix_gateway::FinishReason::Stop,
+                            usage: usage.clone(),
+                            service_tier: None,
                         }
-                        if over_cap.is_none() && w.due() {
-                            if let Some(ctx) = output_guardrail.as_ref() {
-                                // Tool-call text is folded into every window
-                                // scan (#558) so a blocked tool-call arg is
-                                // caught BEFORE the held events carrying it
-                                // are released.
-                                let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                                let synth = {
-                                    let comp = guard.comp();
-                                    let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
-                                    let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
-                                    move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
-                                        id: id.clone(),
-                                        model: model.clone(),
-                                        message: aisix_gateway::ChatMessage::assistant(text),
-                                        finish_reason: aisix_gateway::FinishReason::Stop,
-                                        usage: usage.clone(),
-                                        service_tier: None,
-                                    }
-                                };
-                                let (verdict, hits) = w.scan_due(&tc, synth).await.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
-                                guard.comp().monitor_hits.extend(hits);
-                                match verdict {
-                                    aisix_guardrails::GuardrailVerdict::Block {
-                                        reason,
-                                        guardrail_name,
-                                        unavailable,
-                                    } => {
-                                        tracing::warn!(
-                                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                                            guardrail_hook = "output",
-                                            model = %ctx.model_name,
-                                            reason = %reason,
-                                            "guardrail blocked streaming response (window)",
-                                        );
-                                        errored = true;
-                                        guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                        capture_held_once!();
-                                        yield Ok::<_, Infallible>(gemini::guardrail_event(
-                                            wire, guardrail_name.as_deref(), unavailable.as_deref(),
-                                        ));
-                                        break;
-                                    }
-                                    aisix_guardrails::GuardrailVerdict::Bypass { reason } => {
-                                        let comp = guard.comp();
-                                        if comp.bypass_reason.is_empty() {
-                                            comp.bypass_reason = reason;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                // Clean (Allow / Bypass): release what every
-                                // member has vouched for, masked, and keep the
-                                // rest (and each member's overlap) for the
-                                // next windows. Tool calls wait until every
-                                // member has scanned their arguments.
-                                let hold_calls = hold_tools || !w.vouches_for_extra(tc.len());
-                                let (released, counts) = w.release(|limits| {
-                                    let (whole, split) = walk_window_release(&pending, limits, hold_calls);
-                                    let mut got: std::collections::BTreeMap<(u32, u64), usize> = Default::default();
-                                    for c in &pending[..whole] {
-                                        for (k, t) in window_channels(c) {
-                                            *got.entry(k).or_default() += t.len();
-                                        }
-                                    }
-                                    for (k, n) in split.into_iter().flatten() {
-                                        *got.entry(k).or_default() += n;
-                                    }
-                                    got
-                                });
-                                crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                                for chunk in take_window_release(&mut pending, &released, hold_calls, wire) {
-                                    if let Some(ev) = chunk_event!(chunk) {
-                                        yield Ok::<_, Infallible>(ev);
-                                    }
-                                }
-                                pending_bytes.set(pending.iter().map(crate::held_content::chat_chunk_raw).sum());
-                                if hold_tools {
-                                    held = crate::held_content::HeldBuffer::default();
-                                    for c in &pending {
-                                        held.hold(
-                                            crate::held_content::chat_delta(&c.delta),
-                                            crate::held_content::chat_chunk_raw(c)
-                                                .saturating_sub(crate::held_content::chat_chunk_images_raw(c)),
-                                        );
-                                    }
+                    };
+                    let mut bypass = std::mem::take(&mut guard.comp().bypass_reason);
+                    let mut counts = crate::redact::RedactionCounts::new();
+                    let mut hits = Vec::new();
+                    let step = w
+                        .hold(&mut pending, chunk, &tc, synth, &mut counts, &mut hits, &mut bypass)
+                        .await;
+                    {
+                        let comp = guard.comp();
+                        comp.bypass_reason = bypass;
+                        comp.monitor_hits.extend(hits);
+                        crate::redact::merge_counts(&mut comp.redacted_entity_counts, counts);
+                    }
+                    match step {
+                        crate::chunk_window::WindowStep::Held => {}
+                        crate::chunk_window::WindowStep::OverCap { max_buffer_bytes, fail_open } => {
+                            over_cap = Some((max_buffer_bytes, fail_open));
+                        }
+                        crate::chunk_window::WindowStep::Blocked { reason, guardrail_name, unavailable } => {
+                            tracing::warn!(
+                                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                guardrail_hook = "output",
+                                model = %ctx.model_name,
+                                reason = %reason,
+                                "guardrail blocked streaming response (window)",
+                            );
+                            errored = true;
+                            guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                            capture_held_once!();
+                            yield Ok::<_, Infallible>(gemini::guardrail_event(
+                                wire, guardrail_name.as_deref(), unavailable.as_deref(),
+                            ));
+                            break;
+                        }
+                        crate::chunk_window::WindowStep::Released(chunks) => {
+                            for chunk in chunks {
+                                if let Some(ev) = chunk_event!(chunk) {
+                                    yield Ok::<_, Infallible>(ev);
                                 }
                             }
+                            pending_bytes.set(pending.iter().map(crate::held_content::chat_chunk_raw).sum());
                         }
                     }
-                    aisix_guardrails::StreamOutputPolicy::BufferFull {
-                        max_buffer_bytes,
-                        on_exceeded_fail_open,
-                    } => {
-                        held.hold(chunk_content, chunk_raw.saturating_sub(chunk_images_raw));
-                        if held.exceeds(*max_buffer_bytes) {
-                            over_cap = Some((*max_buffer_bytes, *on_exceeded_fail_open));
-                        }
+                } else if let aisix_guardrails::StreamOutputPolicy::BufferFull {
+                    max_buffer_bytes,
+                    on_exceeded_fail_open,
+                } = &stream_policy
+                {
+                    held.hold(
+                        crate::held_content::chat_delta(&chunk.delta),
+                        chunk_raw.saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
+                    );
+                    pending.push(chunk);
+                    if held.exceeds(*max_buffer_bytes) {
+                        over_cap = Some((*max_buffer_bytes, *on_exceeded_fail_open));
                     }
-                    aisix_guardrails::StreamOutputPolicy::EndOfStreamCheck => {}
                 }
                 if let Some((max_buffer_bytes, on_exceeded_fail_open)) = over_cap {
                     if on_exceeded_fail_open {
@@ -7288,8 +7019,7 @@ where
                     // What a window member rewrote and is still held goes
                     // into the end-of-stream pass as rewritten.
                     if let Some(w) = window.as_mut() {
-                        let (rewritten, counts) = w.held_rewrites();
-                        place_channel_texts(&mut pending, &rewritten);
+                        let counts = w.held_rewrites(&mut pending);
                         crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
                     }
                     // Each window member scans what it has not; otherwise the
@@ -7311,9 +7041,7 @@ where
                     };
                     // The segment pass still reads text a member holds even
                     // when no member had anything left to scan.
-                    let held_text = pending
-                        .iter()
-                        .any(|c| window_channels(c).iter().any(|(_, t)| !t.is_empty()));
+                    let held_text = crate::chunk_window::holds_text(&pending);
                     let blocked = if rest.is_some() || held_text {
                         let (verdict, hits) =
                             rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -8566,46 +8294,6 @@ mod delivery_counter_tests {
             out.chunks_delivered, 4,
             "exact match — DeliveryCounter fires on every Ready(Some)"
         );
-    }
-}
-
-#[cfg(test)]
-mod window_release_tests {
-    use super::*;
-
-    fn chunk(delta: serde_json::Value) -> aisix_gateway::ChatChunk {
-        aisix_gateway::ChatChunk {
-            id: String::new(),
-            model: String::new(),
-            choice_index: 0,
-            delta: serde_json::from_value(delta).unwrap(),
-            finish_reason: None,
-            logprobs: None,
-            usage: None,
-            service_tier: None,
-            accounting_usage: None,
-        }
-    }
-
-    #[test]
-    fn only_role_and_reasoning_chunks_go_ahead_of_a_window() {
-        for delta in [
-            serde_json::json!({"role": "assistant"}),
-            serde_json::json!({"reasoning_content": "think"}),
-            serde_json::json!({"reasoning": "think", "reasoning_details": [{"text": "think"}]}),
-            serde_json::json!({"reasoning_content": "think", "content": null, "refusal": null}),
-        ] {
-            assert!(carries_only_reasoning(&chunk(delta.clone())), "{delta}");
-        }
-        for delta in [
-            serde_json::json!({"content": "a"}),
-            serde_json::json!({"refusal": "no"}),
-            serde_json::json!({"images": [{"type": "image_url"}]}),
-            serde_json::json!({"tool_calls": [{"index": 0}]}),
-            serde_json::json!({"reasoning_content": "think", "annotations": []}),
-        ] {
-            assert!(!carries_only_reasoning(&chunk(delta.clone())), "{delta}");
-        }
     }
 }
 

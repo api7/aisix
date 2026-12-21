@@ -33,6 +33,7 @@ pub mod background;
 pub mod budget;
 mod cancel;
 mod chat;
+mod chunk_window;
 mod client_ip;
 mod completions;
 mod context_pin;
