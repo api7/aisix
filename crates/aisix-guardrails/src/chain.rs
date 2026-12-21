@@ -753,7 +753,8 @@ impl Guardrail for GuardrailChain {
     }
 
     /// Each output member on its own window; a member that holds nothing
-    /// (monitor mode) observes on the window the members fold to. Each is
+    /// (monitor mode) observes on its own window, or on the window the
+    /// members fold to when it has none. Each is
     /// handed out as a chain of that member alone, so its checks record and
     /// attribute as this chain's do.
     fn stream_window_members(&self) -> Vec<StreamWindowMember> {
@@ -786,7 +787,13 @@ impl Guardrail for GuardrailChain {
                             WindowVouch::Scanned
                         },
                     ),
-                    _ => (size_chars, overlap_chars, WindowVouch::Observes),
+                    _ => {
+                        let (size_chars, overlap_chars) = m
+                            .guardrail
+                            .stream_observe_window()
+                            .unwrap_or((size_chars, overlap_chars));
+                        (size_chars, overlap_chars, WindowVouch::Observes)
+                    }
                 };
                 StreamWindowMember {
                     guardrail: Arc::new(GuardrailChain {

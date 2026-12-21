@@ -778,8 +778,9 @@ pub struct StreamWindowMember {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVouch {
     /// Vouches for nothing and is not waited for: a member that never
-    /// refuses a stream (`enforcement_mode: monitor`). It scans on the
-    /// window the chain's members fold to.
+    /// refuses a stream (`enforcement_mode: monitor`). It scans on its own
+    /// window ([`Guardrail::stream_observe_window`]), or on the window the
+    /// chain's members fold to when it has none.
     Observes,
     /// Vouches for all it scanned clean.
     Scanned,
@@ -964,6 +965,14 @@ pub trait Guardrail: Send + Sync + 'static {
     /// member.
     fn stream_window_members(&self) -> Vec<StreamWindowMember> {
         Vec::new()
+    }
+
+    /// The window an observe-only member (`enforcement_mode: monitor`)
+    /// scans on as a [`WindowVouch::Observes`] member: its own configured
+    /// `window_size` / `window_overlap_size`, when it has them. `None`
+    /// observes on the window the chain's members fold to.
+    fn stream_observe_window(&self) -> Option<(usize, usize)> {
+        None
     }
 
     /// Whether, as a [`StreamOutputPolicy::Window`] member, this guardrail
