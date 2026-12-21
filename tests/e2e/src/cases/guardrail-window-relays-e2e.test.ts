@@ -1,0 +1,686 @@
+import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import {
+  decodedTextFor,
+  EtcdClient,
+  ProxyClient,
+  SeedClient,
+  spawnApp,
+  startMockSls,
+  startOpenAiUpstream,
+  waitConfigPropagation,
+  waitForToken,
+  type MockSls,
+  type OpenAiUpstream,
+  type SpawnedApp,
+} from "../harness/index.js";
+
+// E2E: an output guardrail in its default `window` streaming mode releases a
+// streamed response window by window on every streaming relay, not only on
+// chat: /v1/messages (translated and native Anthropic), /v1/responses
+// (verbatim and the Chat bridge), streamed transcriptions and an explicit
+// passthrough route. Values split across frames are masked whole in the
+// relay's own frames, a block ends the stream with the wire's error event,
+// and reasoning goes out as it arrives.
+//
+// A gated upstream writes its first SSE write, then waits for the test to
+// let it finish: whatever the caller has by then left the gateway before the
+// upstream ended.
+
+const CALLER = "sk-window-relays-e2e";
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+
+const FILLER = "The quarterly report covers revenue, staffing and the plan for the next year. ";
+const EMAIL = "jane.doe@example.com";
+const KEY = "sk-A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLW9uZSJ9.c2lnbmF0dXJlLXZhbHVlLWhlcmU";
+const SECRET_TEXT = `${FILLER.repeat(3)}Contact ${EMAIL} for access. ${FILLER.repeat(2)}The key is ${KEY} today. ${FILLER.repeat(2)}`;
+const MASKED_TEXT = SECRET_TEXT.replace(EMAIL, "[EMAIL_REDACTED]").replace(KEY, "[API_KEY_REDACTED]");
+const CLEAN_TEXT = FILLER.repeat(12);
+const BLOCK_TEXT = `${CLEAN_TEXT}Write to the address ${EMAIL} today. ${FILLER}`;
+const MASKERS = { detectors: ["email", "api_key"].map((type) => ({ type, action: "mask" })) };
+const BLOCKER = { detectors: [{ type: "email", action: "block" }], window_size: 24, window_overlap_size: 4 };
+
+const pieces = (text: string, n: number) =>
+  Array.from({ length: Math.ceil(text.length / n) }, (_, i) => text.slice(i * n, (i + 1) * n));
+
+// --- upstream wires -------------------------------------------------------
+
+const chatEvent = (delta: Record<string, unknown>, finish: string | null = null) =>
+  `data: ${JSON.stringify({
+    id: "chatcmpl-relays",
+    object: "chat.completion.chunk",
+    model: "gpt-4o-mini",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`;
+const chatFrames = (parts: string[], reasoning: string[] = []) => [
+  chatEvent({ role: "assistant" }),
+  ...reasoning.map((r) => chatEvent({ reasoning_content: r })),
+  ...parts.map((content) => chatEvent({ content })),
+  chatEvent({}, "stop"),
+  `data: ${JSON.stringify({ id: "chatcmpl-relays", object: "chat.completion.chunk", model: "gpt-4o-mini", choices: [], usage: { prompt_tokens: 5, completion_tokens: 50, total_tokens: 55 } })}\n\n`,
+  "data: [DONE]\n\n",
+];
+
+const anth = (type: string, body: Record<string, unknown>) =>
+  `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+const SIGNATURE = "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxDYmV2c2lnbmF0dXJl";
+const anthropicFrames = (parts: string[], thinking: string[] = []) => {
+  const text = thinking.length ? 1 : 0;
+  return [
+    anth("message_start", {
+      message: { id: "msg_relays", type: "message", role: "assistant", content: [], model: "claude-3-5-haiku-20241022", stop_reason: null, usage: { input_tokens: 5, output_tokens: 1 } },
+    }),
+    ...(thinking.length
+      ? [
+          anth("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }),
+          ...thinking.map((t) => anth("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: t } })),
+          anth("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: SIGNATURE } }),
+          anth("content_block_stop", { index: 0 }),
+        ]
+      : []),
+    anth("content_block_start", { index: text, content_block: { type: "text", text: "" } }),
+    ...parts.map((t) => anth("content_block_delta", { index: text, delta: { type: "text_delta", text: t } })),
+    anth("content_block_stop", { index: text }),
+    anth("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 50 } }),
+    anth("message_stop", {}),
+  ];
+};
+
+const responsesFrames = (parts: string[], reasoning: string[] = []) => {
+  let seq = 0;
+  const ev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+  const full = parts.join("");
+  const resp = (status: string, output: unknown[]) => ({
+    id: "resp_relays", object: "response", created_at: 1, status, model: "gpt-4o-mini", output,
+    ...(status === "completed" ? { usage: { input_tokens: 5, output_tokens: 50, total_tokens: 55 } } : {}),
+  });
+  const msgIndex = reasoning.length ? 1 : 0;
+  const message = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: full, annotations: [] }] };
+  const rs = { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: reasoning.join("") }] };
+  return [
+    ev("response.created", { response: resp("in_progress", []) }),
+    ...(reasoning.length
+      ? [
+          ev("response.output_item.added", { output_index: 0, item: { id: "rs_1", type: "reasoning", summary: [] } }),
+          ...reasoning.map((delta) => ev("response.reasoning_summary_text.delta", { item_id: "rs_1", output_index: 0, summary_index: 0, delta })),
+          ev("response.output_item.done", { output_index: 0, item: rs }),
+        ]
+      : []),
+    ev("response.output_item.added", { output_index: msgIndex, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+    ev("response.content_part.added", { item_id: "msg_1", output_index: msgIndex, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
+    ...parts.map((delta) => ev("response.output_text.delta", { item_id: "msg_1", output_index: msgIndex, content_index: 0, delta })),
+    ev("response.output_text.done", { item_id: "msg_1", output_index: msgIndex, content_index: 0, text: full }),
+    ev("response.content_part.done", { item_id: "msg_1", output_index: msgIndex, content_index: 0, part: { type: "output_text", text: full, annotations: [] } }),
+    ev("response.output_item.done", { output_index: msgIndex, item: message }),
+    ev("response.completed", { response: resp("completed", reasoning.length ? [rs, message] : [message]) }),
+  ];
+};
+
+const transcriptFrames = (parts: string[]) => [
+  ...parts.map((delta) => `data: ${JSON.stringify({ type: "transcript.text.delta", delta })}\n\n`),
+  `data: ${JSON.stringify({ type: "transcript.text.done", text: parts.join(""), usage: { type: "tokens", input_tokens: 5, output_tokens: 50, total_tokens: 55 } })}\n\n`,
+];
+
+// --- what the caller reads ------------------------------------------------
+
+type Ev = Record<string, unknown>;
+const parse = (events: string[]) =>
+  events.filter((e) => e !== "[DONE]").flatMap((e) => {
+    try {
+      return [JSON.parse(e) as Ev];
+    } catch {
+      return [];
+    }
+  });
+const at = (v: unknown, ...path: string[]) =>
+  path.reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Ev)[k] : undefined), v);
+
+interface Relay {
+  provider: "openai" | "anthropic";
+  apis?: Record<string, never>;
+  route?: boolean;
+  frames: (parts: string[], reasoning?: string[]) => string[];
+  path: string;
+  body: (model: string) => RequestInit["body"];
+  text: (events: Ev[]) => string;
+  done: (events: Ev[]) => boolean;
+  /** The wire's refusal event(s), checked on the events after the last text. */
+  refusal: (events: Ev[]) => void;
+}
+
+const json = (body: Record<string, unknown>) => JSON.stringify(body);
+const chatText = (ev: Ev[]) => ev.map((e) => at(e, "choices", "0", "delta", "content") ?? "").join("");
+const anthropicText = (ev: Ev[]) =>
+  ev.filter((e) => at(e, "delta", "type") === "text_delta").map((e) => at(e, "delta", "text") as string).join("");
+const responsesText = (ev: Ev[]) =>
+  ev.filter((e) => e.type === "response.output_text.delta").map((e) => e.delta as string).join("");
+const anthropicRefusal = (ev: Ev[]) => {
+  expect(ev.at(-1)?.type).toBe("error");
+  expect(at(ev.at(-1), "error", "type")).toBe("invalid_request_error");
+  expect(at(ev.at(-1), "error", "message")).toContain("guardrail");
+};
+const openAiRefusal = (ev: Ev[]) => expect(at(ev.at(-1), "error", "type")).toBe("content_filter");
+const responsesRefusal = (ev: Ev[]) => {
+  const [error, failed] = ev.slice(-2);
+  expect(error?.type).toBe("error");
+  expect(error?.code).toBe("content_filter");
+  expect(failed?.type).toBe("response.failed");
+  expect(at(failed, "response", "status")).toBe("failed");
+  expect(at(failed, "response", "error", "code")).toBe("invalid_prompt");
+  // Numbered on from the last event that went out.
+  expect(failed?.sequence_number).toBe((error?.sequence_number as number) + 1);
+};
+
+const messagesBody = (model: string) => json({ model, max_tokens: 256, stream: true, messages: [{ role: "user", content: "report" }] });
+const RELAYS: Record<string, Relay> = {
+  "msg-tr": {
+    provider: "openai",
+    frames: chatFrames,
+    path: "/v1/messages",
+    body: messagesBody,
+    text: anthropicText,
+    done: (ev) => ev.some((e) => e.type === "message_stop"),
+    refusal: anthropicRefusal,
+  },
+  "msg-nat": {
+    provider: "anthropic",
+    frames: anthropicFrames,
+    path: "/v1/messages",
+    body: messagesBody,
+    text: anthropicText,
+    done: (ev) => ev.some((e) => e.type === "message_stop"),
+    refusal: anthropicRefusal,
+  },
+  "resp-nat": {
+    provider: "openai",
+    frames: responsesFrames,
+    path: "/v1/responses",
+    body: (model) => json({ model, stream: true, input: "report" }),
+    text: responsesText,
+    done: (ev) => ev.some((e) => e.type === "response.completed"),
+    refusal: responsesRefusal,
+  },
+  "resp-br": {
+    provider: "openai",
+    // An OpenAI-compatible endpoint with no /v1/responses: the Chat bridge.
+    apis: {},
+    frames: chatFrames,
+    path: "/v1/responses",
+    body: (model) => json({ model, stream: true, input: "report" }),
+    text: responsesText,
+    done: (ev) => ev.some((e) => e.type === "response.completed"),
+    refusal: responsesRefusal,
+  },
+  audio: {
+    provider: "openai",
+    frames: transcriptFrames,
+    path: "/v1/audio/transcriptions",
+    body: (model) => {
+      const form = new FormData();
+      form.set("model", model);
+      form.set("stream", "true");
+      form.set("file", new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: "audio/mpeg" }), "a.mp3");
+      return form;
+    },
+    text: (ev) => ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string).join(""),
+    done: (ev) => ev.some((e) => e.type === "transcript.text.done"),
+    refusal: openAiRefusal,
+  },
+  route: {
+    provider: "openai",
+    route: true,
+    frames: chatFrames,
+    path: "/v1/chat/completions",
+    body: (model) => json({ model, stream: true, messages: [{ role: "user", content: "report" }] }),
+    text: chatText,
+    done: () => false,
+    refusal: openAiRefusal,
+  },
+};
+
+/** Reads an SSE body as it arrives: the data events, and the raw text. */
+class Reader {
+  raw = "";
+  done = false;
+  private inflight: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
+  private readonly decoder = new TextDecoder();
+  constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
+
+  frames(): string[] {
+    return this.raw.split("\n\n").slice(0, -1);
+  }
+  events(): Ev[] {
+    return parse(
+      this.frames()
+        .map((f) => f.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n"))
+        .filter(Boolean),
+    );
+  }
+
+  async until(pred: (r: Reader) => boolean, ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (!pred(this)) {
+      if (this.done) return false;
+      const left = deadline - Date.now();
+      if (left <= 0) return false;
+      // A relay that forwards an upstream failure as is ends the body with
+      // an error: that is its end.
+      this.inflight ??= this.reader.read().catch(() => ({ done: true, value: undefined }) as const);
+      let timer: NodeJS.Timeout | undefined;
+      const next = await Promise.race([
+        this.inflight,
+        new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), left))),
+      ]);
+      clearTimeout(timer);
+      if (next === "timeout") return false;
+      this.inflight = undefined;
+      if (next.done) this.done = true;
+      else this.raw += this.decoder.decode(next.value, { stream: true });
+    }
+    return true;
+  }
+
+  async rest(): Promise<void> {
+    await this.until(() => false, 15_000);
+  }
+}
+
+function gate(): { wait: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => (open = resolve));
+  return { wait, open };
+}
+
+/** A mock Azure text moderation service that records what it was sent. */
+async function startModeration(): Promise<{ url: string; texts: string[]; close: () => Promise<void> }> {
+  const texts: string[] = [];
+  const server: Server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c: Buffer) => (body += c.toString("utf8")));
+    req.on("end", () => {
+      texts.push((JSON.parse(body || "{}") as { text?: string }).text ?? "");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity: 0 }], blocklistsMatch: [] }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}`, texts, close: () => new Promise<void>((r) => server.close(() => r())) };
+}
+const azure = (url: string, window: number, extra: Record<string, unknown> = {}) => ({
+  kind: "azure_content_safety_text_moderation",
+  endpoint: url,
+  api_key: "azure-mock-key",
+  window_size: window,
+  window_overlap_size: 0,
+  ...extra,
+});
+
+interface Case {
+  relay: string;
+  frames: string[];
+  rows: ((url: string) => Record<string, unknown>)[];
+  gated?: boolean;
+  disconnect?: number;
+}
+
+/** Seed one model (or the passthrough route) per case on a fresh gateway. */
+async function seedCases(
+  cases: Record<string, Case>,
+  opts: { extra?: Record<string, unknown>; env?: Record<string, string>; onSeed?: (seed: SeedClient) => Promise<void> } = {},
+) {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return undefined;
+  const app = await spawnApp({
+    ...(opts.extra ? { extra: opts.extra } : {}),
+    ...(opts.env ? { extraEnv: opts.env } : {}),
+  });
+  const seed = new SeedClient(etcd, app.etcdPrefix);
+  await opts.onSeed?.(seed);
+  const upstreams: OpenAiUpstream[] = [];
+  const services: Awaited<ReturnType<typeof startModeration>>[] = [];
+  const gates: Record<string, ReturnType<typeof gate>> = {};
+  const calls: Record<string, string[][]> = {};
+  for (const [alias, c] of Object.entries(cases)) {
+    const relay = RELAYS[c.relay]!;
+    if (c.gated) gates[alias] = gate();
+    const up = await startOpenAiUpstream({
+      rawStreamFrames: c.frames,
+      ...(c.gated ? { afterFirstEvent: gates[alias]!.wait } : {}),
+      ...(c.disconnect ? { disconnectAfterEvents: c.disconnect, eventDelayMs: 10 } : {}),
+    });
+    upstreams.push(up);
+    const pk = await seed.createProviderKey({
+      display_name: `${alias}-pk`,
+      api_key: "sk-mock",
+      ...(relay.provider === "anthropic" ? { provider: "anthropic", adapter: "anthropic" } : {}),
+      api_base: relay.provider === "anthropic" || relay.route ? up.baseUrl : `${up.baseUrl}/v1`,
+      ...(relay.apis ? { apis: relay.apis } : {}),
+    });
+    const model = await seed.createModel({
+      display_name: alias,
+      provider: relay.provider,
+      model_name: relay.provider === "anthropic" ? "claude-3-5-haiku-20241022" : "gpt-4o-mini",
+      provider_key_id: pk.id,
+    });
+    const route = relay.route
+      ? await seed.createPassthroughRoute({
+          name: `${alias}-route`,
+          path_prefix: `/pt-window-${alias}`,
+          target_url: up.baseUrl,
+          provider_key_id: pk.id,
+          protocol: "openai_chat",
+        })
+      : undefined;
+    calls[alias] = [];
+    for (const [i, row] of c.rows.entries()) {
+      const service = await startModeration();
+      services.push(service);
+      calls[alias]!.push(service.texts);
+      const g = await seed.createGuardrail(
+        { name: `${alias}-${i}`, enabled: true, hook_point: "output", ...row(service.url) },
+        { attach: false },
+      );
+      if (route) await seed.attachGuardrailToRoute(g.id, route.id);
+      else await seed.attachGuardrailToModel(g.id, model.id);
+    }
+  }
+  await seed.createApiKey({ key_hash: hash(CALLER), allowed_models: Object.keys(cases), allowed_routes: ["*"] });
+  const proxy = new ProxyClient(app.proxyUrl, CALLER);
+  await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  return { app, upstreams, services, gates, calls };
+}
+
+const send = (app: SpawnedApp, alias: string, relay: Relay, prompt?: string) => {
+  const body = relay.body(alias);
+  const path = relay.route ? `/pt-window-${alias}${relay.path}` : relay.path;
+  const headers: Record<string, string> = { authorization: `Bearer ${CALLER}`, "x-api-key": CALLER };
+  if (typeof body === "string") headers["content-type"] = "application/json";
+  return fetch(`${app.proxyUrl}${path}`, {
+    method: "POST",
+    headers,
+    body: prompt && typeof body === "string" ? body.replace('"report"', JSON.stringify(prompt)) : body,
+  });
+};
+
+const pii = () => ({ kind: "pii", ...MASKERS });
+const blocker = () => ({ kind: "pii", ...BLOCKER });
+const WINDOWED = ["msg-tr", "msg-nat", "resp-nat", "resp-br", "audio"];
+const ALL = [...WINDOWED, "route"];
+
+describe("window mode on every streaming relay", () => {
+  let env: Awaited<ReturnType<typeof seedCases>>;
+  const cases: Record<string, Case> = {};
+  for (const r of ALL) {
+    const relay = RELAYS[r]!;
+    // (a) clean prose, about 600 chars in the first write.
+    const all = relay.frames(pieces(CLEAN_TEXT, 30));
+    cases[`${r}-a`] = { relay: r, frames: [all.slice(0, 22).join(""), ...all.slice(22)], rows: [pii], gated: true };
+    // (c) a block hit after several clean windows.
+    cases[`${r}-c`] = { relay: r, frames: relay.frames(pieces(BLOCK_TEXT, 9)), rows: [blocker] };
+  }
+  for (const r of WINDOWED) {
+    // (b) values split across frames and windows, masked whole.
+    cases[`${r}-b`] = { relay: r, frames: RELAYS[r]!.frames(pieces(SECRET_TEXT, 7)), rows: [pii] };
+    // What a pii window holds back is capped: an unbroken token past the cap.
+    cases[`${r}-cap`] = {
+      relay: r,
+      frames: RELAYS[r]!.frames(pieces(`${FILLER.repeat(4)}${"t".repeat(3_000)} end. `, 50)),
+      rows: [() => ({ ...pii(), max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" })],
+    };
+  }
+  // (d) 100 chars, short of a window: held, while the headers and a
+  // heartbeat already went out.
+  for (const r of ["resp-nat", "audio"]) {
+    const all = RELAYS[r]!.frames(pieces(CLEAN_TEXT, 25));
+    const head = r === "audio" ? 4 : 6;
+    cases[`${r}-d`] = { relay: r, frames: [all.slice(0, head).join(""), ...all.slice(head)], rows: [pii], gated: true };
+  }
+  // (e) reasoning ahead of the answer.
+  for (const r of ["msg-nat", "resp-nat"]) {
+    const all = RELAYS[r]!.frames(pieces(CLEAN_TEXT, 30), ["Let me think. ", "The report is long. "]);
+    const firstText = all.findIndex((f) => f.includes("text_delta") || f.includes("output_text.delta"));
+    cases[`${r}-e`] = { relay: r, frames: [all.slice(0, firstText + 3).join(""), ...all.slice(firstText + 3)], rows: [pii], gated: true };
+  }
+  // (g) a passthrough route: an Azure row on its own 1,000-char window and a
+  // monitor-mode Azure row on a 10,000-char one.
+  const LONG = FILLER.repeat(40).slice(0, 3_000);
+  cases["route-g"] = {
+    relay: "route",
+    frames: RELAYS.route!.frames(pieces(LONG, 40)),
+    rows: [(u) => azure(u, 1_000), (u) => azure(u, 10_000, { enforcement_mode: "monitor" })],
+  };
+
+  beforeAll(async () => {
+    env = await seedCases(cases, { extra: { downstream: { sse_keepalive_interval_secs: 1 } } });
+  }, 120_000);
+
+  afterAll(async () => {
+    if (!env) return;
+    for (const g of Object.values(env.gates)) g.open();
+    await env.app.exit();
+    await Promise.all(env.upstreams.map((u) => u.close()));
+    await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(ALL)("(a) %s: content reaches the caller before the upstream finishes", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-a`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const early = await sse.until((s) => relay.text(s.events()).length >= 200, 10_000);
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    expect(CLEAN_TEXT.startsWith(relay.text(sse.events()))).toBe(true);
+    env.gates[`${r}-a`]!.open();
+    await sse.rest();
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+  });
+
+  test.for(WINDOWED)("(b) %s: values split across frames and windows are masked whole", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-b`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const events = sse.events();
+    expect(relay.done(events), sse.raw).toBe(true);
+    expect(relay.text(events)).toBe(MASKED_TEXT);
+    expect(sse.raw).not.toContain(EMAIL);
+    expect(sse.raw).not.toContain(KEY.slice(4, 20));
+    // Released window by window, not as one block.
+    expect(events.filter((e) => relay.text([e]).length > 0).length).toBeGreaterThan(3);
+  });
+
+  // The native byte relays keep the upstream's bytes: every frame that
+  // carries none of a masked value goes out unchanged.
+  test.for(["msg-nat", "resp-nat"])("(b) %s: frames with no masked value are byte-identical", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const parts = pieces(SECRET_TEXT, 7);
+    const upstream = relay.frames(parts).map((f) => f.replace(/\n\n$/, ""));
+    const res = await send(env.app, `${r}-b`, relay);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const wire = sse.frames().filter((f) => !f.startsWith(":"));
+    expect(wire.length).toBe(upstream.length);
+    const secrets = [EMAIL, KEY].map((v) => [SECRET_TEXT.indexOf(v), SECRET_TEXT.indexOf(v) + v.length]);
+    let offset = 0;
+    let deltas = 0;
+    for (const [i, frame] of upstream.entries()) {
+      const isDelta = frame.includes('"text_delta"') || frame.includes("output_text.delta");
+      if (isDelta) {
+        const [from, to] = [offset, offset + parts[deltas]!.length];
+        offset = to;
+        deltas++;
+        if (secrets.some(([s, e]) => from < e! && to > s!)) continue;
+        expect(wire[i]).toBe(frame);
+      } else if (!frame.includes('"model"') && !frame.includes(EMAIL)) {
+        expect(wire[i]).toBe(frame);
+      }
+    }
+  });
+
+  test.for(ALL)("(c) %s: a block mid-stream ends on the wire's error event", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-c`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const events = sse.events();
+    const delivered = relay.text(events);
+    // Clean text the windows before the hit released...
+    expect(delivered.length, sse.raw).toBeGreaterThan(256);
+    expect(`${CLEAN_TEXT}Write to the address `.startsWith(delivered)).toBe(true);
+    // ...and nothing of the address or of the window that carried it.
+    expect(sse.raw).not.toContain("jane");
+    expect(sse.raw).not.toContain("today");
+    relay.refusal(events);
+    expect(relay.done(events)).toBe(false);
+  });
+
+  test.for(WINDOWED)("%s: what a window holds back is capped by max_buffer_bytes", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-cap`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    // The prose ahead of the token went out; the token, held, did not.
+    expect(relay.text(sse.events()).length).toBeGreaterThan(0);
+    expect(sse.raw).not.toContain("t".repeat(1_000));
+    expect(relay.done(sse.events())).toBe(false);
+  });
+
+  test.for(["resp-nat", "audio"])("(d) %s: status, headers and a heartbeat before the upstream ends", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const started = Date.now();
+    const res = await send(env.app, `${r}-d`, relay);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const sse = new Reader(res.body!.getReader());
+    // Text is held (short of a window) while the heartbeat keeps the
+    // connection alive.
+    expect(await sse.until((s) => /(^|\n\n):/.test(s.raw), 5_000), sse.raw).toBe(true);
+    expect(relay.text(sse.events())).toBe("");
+    env.gates[`${r}-d`]!.open();
+    await sse.rest();
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+  });
+
+  test.for(["msg-nat", "resp-nat"])("(e) %s: reasoning reaches the caller before any window fills", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-e`, relay);
+    const sse = new Reader(res.body!.getReader());
+    const reasoning = (s: Reader) =>
+      s.events().filter((e) => ["thinking_delta", "signature_delta"].includes(at(e, "delta", "type") as string) || e.type === "response.reasoning_summary_text.delta");
+    expect(await sse.until((s) => reasoning(s).length >= 2, 5_000), sse.raw).toBe(true);
+    // The answer's first 90 chars are with the gateway, held.
+    expect(relay.text(sse.events())).toBe("");
+    if (r === "msg-nat") {
+      expect(await sse.until((s) => s.raw.includes("signature_delta"), 5_000)).toBe(true);
+      expect(sse.raw).toContain(JSON.stringify(SIGNATURE));
+    }
+    env.gates[`${r}-e`]!.open();
+    await sse.rest();
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+  });
+
+  test("(g) a passthrough route calls each row at its own window cadence", async (ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS.route!;
+    const res = await send(env.app, "route-g", relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(relay.text(sse.events())).toBe(LONG);
+    const [enforcing, monitor] = env.calls["route-g"]!;
+    // Once per 1,000-char window, and once at the end for the monitor row.
+    expect(enforcing).toHaveLength(3);
+    expect(enforcing!.join("")).toBe(LONG);
+    expect(monitor).toEqual([LONG]);
+  });
+});
+
+describe("window mode: the content capture of a stopped stream holds no masked value", () => {
+  let env: Awaited<ReturnType<typeof seedCases>>;
+  let sls: MockSls | undefined;
+  const LOGSTORE = "window-relays-capture";
+  const ROW = () => ({
+    kind: "pii",
+    detectors: [
+      { type: "email", action: "mask" },
+      { type: "jwt", action: "block" },
+    ],
+    window_size: 24,
+    window_overlap_size: 4,
+  });
+  const text = (tail: string) => `${FILLER}Mail ${EMAIL} now. ${FILLER}${tail}`;
+  const cases: Record<string, Case> = {};
+  for (const r of WINDOWED) {
+    const relay = RELAYS[r]!;
+    cases[`${r}-block`] = { relay: r, frames: relay.frames(pieces(text(`The token ${JWT} ends it. ${FILLER}`), 7)), rows: [ROW] };
+    const dropped = relay.frames(pieces(text(`Reach ${EMAIL}`), 7));
+    cases[`${r}-error`] = { relay: r, frames: dropped, rows: [ROW], disconnect: dropped.length - 3 };
+  }
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    sls = await startMockSls();
+    env = await seedCases(cases, {
+      env: { SLS_CRED_WRCAP_AK_ID: "mock-akid", SLS_CRED_WRCAP_AK_SECRET: "mock-secret" },
+      onSeed: async (seed) => {
+        await seed.createObservabilityExporter({
+          name: "window-relays-capture",
+          enabled: true,
+          kind: "aliyun_sls",
+          endpoint: sls!.url,
+          project: "aisix-e2e-obs",
+          logstore: LOGSTORE,
+          credential_ref: "wrcap",
+          content_mode: "full",
+        });
+      },
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+    await sls?.close();
+  });
+
+  test.for(Object.keys(cases))("(f) %s", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(EMAIL);
+    expect(sse.raw).toContain("[EMAIL_REDACTED]");
+    if (relay.body(alias) instanceof FormData) {
+      // The multipart prompt is not this request's; find it by its model.
+      await waitForToken(sls, LOGSTORE, alias, 20_000, from);
+    } else {
+      await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    }
+    const captured = decodedTextFor(sls, LOGSTORE, from);
+    expect(captured).toContain("[EMAIL_REDACTED]");
+    expect(captured).not.toContain(EMAIL);
+  });
+});

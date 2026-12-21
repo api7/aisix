@@ -786,8 +786,10 @@ describe("window members of one chain each scan on their own window", () => {
     gates["pm-monitor"]!.open();
     expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
     expect(chatText(sse.events)).toBe(MIXED_MASKED);
-    // It still observed the whole response.
-    expect(calls["pm-monitor"]!.azure!.join("")).toContain(MIXED_TEXT.slice(-200));
+    // It observed the whole response on its own 10,000-char window: once,
+    // at the end, not once per pii window.
+    expect(calls["pm-monitor"]!.azure).toHaveLength(1);
+    expect(calls["pm-monitor"]!.azure![0]).toBe(MIXED_TEXT);
   });
 
   test("Aliyun (2,000) + Azure (10,000): each called at its own cadence", async (ctx) => {
