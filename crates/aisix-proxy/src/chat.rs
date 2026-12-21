@@ -8608,3 +8608,97 @@ mod window_release_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod refusal_capture_tests {
+    use super::*;
+    use aisix_guardrails::{GuardrailChain, GuardrailVerdict, StreamOutputPolicy};
+    use async_trait::async_trait;
+    use futures::StreamExt;
+
+    /// Blocks any window that reads "bomb".
+    struct Bomb;
+
+    #[async_trait]
+    impl aisix_guardrails::Guardrail for Bomb {
+        fn name(&self) -> &'static str {
+            "bomb"
+        }
+        fn stream_output_policy(&self) -> StreamOutputPolicy {
+            StreamOutputPolicy::Window {
+                size_chars: 8,
+                overlap_chars: 2,
+                max_buffer_bytes: 1 << 20,
+                on_exceeded_fail_open: false,
+                hold_tail: false,
+            }
+        }
+        async fn check_output(&self, resp: &aisix_gateway::ChatResponse) -> GuardrailVerdict {
+            if resp.guardrail_output_text().contains("bomb") {
+                GuardrailVerdict::block("bomb")
+            } else {
+                GuardrailVerdict::Allow
+            }
+        }
+    }
+
+    fn chunk(text: &str) -> Result<aisix_gateway::ChatChunk, BridgeError> {
+        Ok(aisix_gateway::ChatChunk {
+            id: "chatcmpl-x".to_owned(),
+            model: "m".to_owned(),
+            choice_index: 0,
+            delta: serde_json::from_value(serde_json::json!({ "content": text })).unwrap(),
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn the_held_text_is_captured_before_a_refusal_frame_a_client_closes_on() {
+        let chain: Arc<dyn aisix_guardrails::Guardrail> =
+            Arc::new(GuardrailChain::new(vec![Arc::new(Bomb)]));
+        let upstream: aisix_gateway::ChatChunkStream = futures::stream::iter(vec![
+            chunk("hello "),
+            chunk("world "),
+            chunk("ka"),
+            chunk("bomb!"),
+            chunk(" never sent"),
+        ])
+        .chain(futures::stream::pending())
+        .boxed();
+        let captured = Arc::new(std::sync::Mutex::new(None::<String>));
+        let slot = Arc::clone(&captured);
+        let sse = build_sse_stream(
+            gemini::Wire::OpenAi,
+            upstream,
+            0,
+            Some(StreamGuardrailContext {
+                chain: Arc::clone(&chain),
+                capture_chain: Some(chain),
+                model_name: "m".to_owned(),
+            }),
+            Instant::now(),
+            Instant::now(),
+            "m".to_owned(),
+            Some(1 << 16),
+            false,
+            None,
+            None,
+            move |c: StreamCompletion| *slot.lock().unwrap() = Some(c.response_text.clone()),
+        );
+        let mut sse = Box::pin(sse);
+        // Read up to the refusal frame and close there, as a client does.
+        loop {
+            let ev = sse.next().await.expect("the stream ended before refusing");
+            if format!("{:?}", ev.unwrap()).contains("content_filter") {
+                break;
+            }
+        }
+        drop(sse);
+        let text = captured.lock().unwrap().clone().expect("no completion");
+        assert!(text.contains("bomb"), "{text:?}");
+    }
+}

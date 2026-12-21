@@ -281,8 +281,10 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
     const before = aig!.requests.length;
     await masksMidStream("rm-aliyun", AIG_TEXT, MASK_MARKER, "[MASKED]");
     // Every window of the response was sent under its stable session id;
-    // only the pass at the end goes without one.
-    const windows = aig!.requests.slice(before).filter((r) => r.sessionId !== undefined);
+    // only the pass at the end, the last call, goes without one.
+    const calls = aig!.requests.slice(before);
+    expect(calls.at(-1)!.sessionId).toBeUndefined();
+    const windows = calls.slice(0, -1);
     expect(windows.length).toBeGreaterThan(1);
     expect(new Set(windows.map((r) => r.sessionId))).toEqual(new Set(["chatcmpl-remote-mask"]));
     expect(new Set(windows.map((r) => r.chatId))).toEqual(new Set(["chatcmpl-remote-mask"]));
