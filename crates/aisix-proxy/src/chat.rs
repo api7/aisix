@@ -6397,7 +6397,8 @@ fn capture_held(
 }
 
 /// Whether a chunk carries at most reasoning and a role: nothing an output
-/// guardrail reads, and no finish that must follow the answer.
+/// guardrail decides on (text, tool calls, images or any other delta field),
+/// and no finish that must follow the answer.
 fn carries_only_reasoning(chunk: &aisix_gateway::ChatChunk) -> bool {
     let d = &chunk.delta;
     chunk.finish_reason.is_none()
@@ -6406,8 +6407,7 @@ fn carries_only_reasoning(chunk: &aisix_gateway::ChatChunk) -> bool {
         && d.content.as_deref().unwrap_or("").is_empty()
         && d.tool_calls.is_none()
         && d.audio.is_none()
-        && !d.extra.contains_key("refusal")
-        && !d.extra.contains_key("function_call")
+        && d.extra.is_empty()
 }
 
 /// Whether a held chunk carries a tool call, which a `hold_tail` window holds
