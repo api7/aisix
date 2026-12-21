@@ -49,10 +49,16 @@ the four errors when missed:
   fired at end-of-stream and on client disconnect, since SDKs routinely close on
   the terminal frame. Whatever flag says "the guard owns it" must gate the
   handler's own emit, or the request is counted twice.
-- **A block- or mask-capable output guardrail keeps the buffered path.** It has to
-  see the whole response before any of it reaches the caller, or the streaming
+- **A block- or mask-capable output guardrail holds what it has not judged.**
+  Nothing may reach the caller before the chain has scanned it, or the streaming
   request is a way around the check the same request gets without it. That is
   `runs_on_output(chain) && chain.stream_output_policy().holds_back()`. A
+  `BufferFull` chain keeps the buffered path. A `Window` chain streams and holds
+  each window until every member that can refuse it has scanned it, through the
+  shared holds rather than a relay's own: `chunk_window::ChunkWindow` where the
+  relay re-encodes normalised chunks, `sse_window::FrameWindow` where it forwards
+  the upstream's frames (masks spliced into them, nothing else re-serialised),
+  and `stream_window::WindowHold::unmaskable` where it cannot mask at all. A
   monitor-only chain resolves to `EndOfStreamCheck` and must not hold the stream
   back — it takes the live path and scans once at
   end-of-stream via `guardrail_stream::EosOutputScan`.
