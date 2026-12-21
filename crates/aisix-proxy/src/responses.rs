@@ -8688,4 +8688,169 @@ data: [DONE]\n\n";
             "the id rides the terminal frame, which only the end-of-stream line can see",
         );
     }
+
+    /// A verbatim `/v1/responses` stream under a `pii` row in `window` mode,
+    /// through the router with a usage sink: what the caller reads and the
+    /// usage event it leaves.
+    async fn verbatim_window_case(
+        frames: &[serde_json::Value],
+        row: serde_json::Value,
+    ) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        let upstream = MockServer::builder().start().await;
+        let mut sse = String::new();
+        for (seq, f) in frames.iter().enumerate() {
+            let mut f = f.clone();
+            f["sequence_number"] = serde_json::json!(seq);
+            sse.push_str(&format!(
+                "event: {}\ndata: {f}\n\n",
+                f["type"].as_str().unwrap()
+            ));
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&upstream)
+            .await;
+        let snap = new_snap_openai(&upstream.uri());
+        snap.models.insert(openai_model("gpt-4o-resp"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let mut row = row;
+        row["name"] = "window-row".into();
+        row["kind"] = "pii".into();
+        row["hook_point"] = "output".into();
+        row["stream_processing_mode"] = "window".into();
+        row["window_size"] = 24.into();
+        row["window_overlap_size"] = 4.into();
+        let row: aisix_core::models::Guardrail = serde_json::from_value(row).unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-window", row, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(OpenAiBridge::new()));
+        let state = crate::ProxyState::new(SnapshotHandle::new(snap), hub, &cfg())
+            .without_cache()
+            .with_usage_sink(aisix_obs::UsageSink::new(tx));
+        let resp = crate::build_router(state)
+            .oneshot(make_req(
+                serde_json::json!({"model": "gpt-4o-resp", "input": "hi", "stream": true}),
+            ))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage_sink sender dropped");
+        (status, body, event)
+    }
+
+    fn verbatim_frames(parts: &[&str], extra: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let full: String = parts.concat();
+        let mut f = vec![
+            json!({"type": "response.created", "response": {"id": "resp_w", "status": "in_progress", "output": []}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": []}}),
+            json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 1, "summary_index": 0, "delta": "thinking"}),
+        ];
+        for d in parts {
+            f.push(json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": d}));
+        }
+        f.extend(extra);
+        f.push(json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": full}));
+        f.push(json!({"type": "response.content_part.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": full}}));
+        f.push(json!({"type": "response.completed", "response": {"id": "resp_w", "status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": full}]}], "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12}}}));
+        f
+    }
+
+    const WINDOW_TEXT: [&str; 8] = [
+        "The quick brown fox ",
+        "jumps over. Mail ",
+        "ann",
+        "a@exam",
+        "ple.com today. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn verbatim_window_masks_a_split_value_and_keeps_other_frames() {
+        let (status, body, event) = verbatim_window_case(
+            &verbatim_frames(&WINDOW_TEXT, Vec::new()),
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("example.com"), "{body}");
+        assert!(body.contains("[EMAIL_REDACTED]"), "{body}");
+        assert!(body.contains("\"delta\":\"thinking\""), "{body}");
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(body.contains("response.completed"), "{body}");
+        assert!(!event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn verbatim_window_block_ends_on_an_in_stream_failure() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = WINDOW_TEXT.to_vec();
+        parts.insert(6, JWT);
+        parts.insert(7, " after. ");
+        let (status, body, event) = verbatim_window_case(
+            &verbatim_frames(&parts, Vec::new()),
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}, {"type": "jwt", "action": "block"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(JWT), "{body}");
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(body.contains("\"code\":\"content_filter\""), "{body}");
+        assert!(body.contains("response.failed"), "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+        assert!(event.guardrail_blocked);
+        assert_eq!(event.status_code, 422);
+    }
+
+    #[tokio::test]
+    async fn verbatim_window_fail_open_tool_cap_is_a_recorded_bypass() {
+        use serde_json::json;
+        let tool: Vec<_> = (0..12)
+            .map(|i| json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 2, "delta": format!("{{\"n{i}\":\"{}\"}}", "a".repeat(30))}))
+            .collect();
+        let mut extra = vec![
+            json!({"type": "response.output_item.added", "output_index": 2, "item": {"id": "fc_1", "type": "function_call", "call_id": "c1", "name": "lookup", "arguments": ""}}),
+        ];
+        extra.extend(tool);
+        let (status, body, event) = verbatim_window_case(
+            &verbatim_frames(&WINDOW_TEXT, extra),
+            json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 200, "on_buffer_exceeded": "fail_open"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("response.completed"), "{body}");
+        assert_eq!(
+            event.guardrail_bypassed_reason,
+            crate::error::TAG_OUTPUT_BUFFER_EXCEEDED
+        );
+    }
+
+    #[tokio::test]
+    async fn verbatim_window_fail_closed_cap_refuses_the_held_token() {
+        let long = "t".repeat(600);
+        let mut parts = WINDOW_TEXT.to_vec();
+        parts.push(&long);
+        let (status, body, event) = verbatim_window_case(
+            &verbatim_frames(&parts, Vec::new()),
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 300, "on_buffer_exceeded": "fail_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&long), "the held token went out");
+        assert!(body.contains("response.failed"), "{body}");
+        assert!(event.guardrail_blocked);
+    }
 }

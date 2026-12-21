@@ -12176,4 +12176,105 @@ data: [DONE]\n\n";
         assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
         assert_eq!(v["error"]["code"], "guardrail_unavailable", "{v}");
     }
+
+    /// A chat stream over an `openai_chat` passthrough route under a `pii`
+    /// row in `window` mode: what the caller reads and the usage event.
+    async fn route_window_case(parts: &[&str]) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        use aisix_obs::UsageSink;
+        let mut sse = String::new();
+        for c in parts {
+            sse.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+                    "choices": [{"index": 0, "delta": {"content": c}, "finish_reason": null}]})
+            ));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("POST"))
+            .and(wm_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys
+            .insert(provider_key_entry("http://unused"));
+        snap.apikeys.insert(apikey_entry("sk-caller", Some(&["*"])));
+        snap.passthrough_routes.insert(route_entry(
+            "route-1",
+            serde_json::json!({
+                "name": "openai-tunnel",
+                "path_prefix": "/passthrough/openai",
+                "target_url": upstream.uri(),
+                "provider_key_id": PK_ID,
+                "protocol": "openai_chat",
+            }),
+        ));
+        let g: aisix_core::Guardrail = serde_json::from_value(serde_json::json!({
+            "name": "window-row", "enabled": true, "hook_point": "output", "kind": "pii",
+            "detectors": [{"type": "jwt", "action": "block"}],
+            "stream_processing_mode": "window", "window_size": 24, "window_overlap_size": 4,
+        }))
+        .unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-1", g, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = crate::build_router(
+            crate::ProxyState::new(SnapshotHandle::new(snap), Arc::new(Hub::new()), &cfg())
+                .without_cache()
+                .with_usage_sink(UsageSink::new(tx)),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/passthrough/openai/v1/chat/completions")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"model": "x", "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage_sink sender dropped");
+        (status, body, ev)
+    }
+
+    const ROUTE_WINDOW_TEXT: [&str; 6] = [
+        "The quick brown fox ",
+        "jumps over the dog. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "And then some more. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn route_window_releases_a_clean_stream_whole() {
+        let (status, body, ev) = route_window_case(&ROUTE_WINDOW_TEXT).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for part in ROUTE_WINDOW_TEXT {
+            assert!(body.contains(part), "{part} missing: {body}");
+        }
+        assert!(body.contains("[DONE]"), "{body}");
+        assert!(!ev.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn route_window_block_keeps_earlier_windows_and_withholds_the_blocking_one() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = ROUTE_WINDOW_TEXT.to_vec();
+        parts.insert(4, JWT);
+        parts.insert(5, " after. ");
+        let (status, body, ev) = route_window_case(&parts).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(!body.contains(JWT), "{body}");
+        assert!(!body.contains("The end. "), "{body}");
+        assert!(ev.guardrail_blocked);
+    }
 }

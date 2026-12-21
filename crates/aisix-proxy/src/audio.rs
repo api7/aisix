@@ -5463,4 +5463,143 @@ data: [DONE]\n\n";
             "the terminal frame's counts belong on the line that reports the relay's end",
         );
     }
+
+    /// A streamed transcription under a `pii` row in `window` mode: what
+    /// the caller reads and the usage event it leaves.
+    async fn transcript_window_case(
+        parts: &[&str],
+        row: serde_json::Value,
+    ) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        let upstream = MockServer::builder().start().await;
+        let mut sse = String::new();
+        for d in parts {
+            sse.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"type": "transcript.text.delta", "delta": d})
+            ));
+        }
+        sse.push_str(&format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"type": "transcript.text.done", "text": parts.concat(),
+                "usage": {"type": "tokens", "input_tokens": 21, "output_tokens": 7}})
+        ));
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(whisper_model("my-whisper"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let mut row = row;
+        row["name"] = "window-row".into();
+        row["enabled"] = true.into();
+        row["kind"] = "pii".into();
+        row["hook_point"] = "output".into();
+        row["stream_processing_mode"] = "window".into();
+        row["window_size"] = 24.into();
+        row["window_overlap_size"] = 4.into();
+        let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-window", row, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = build_app_with_sink(snap, tx);
+        let (ct, body) = streaming_transcription_multipart("my-whisper");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", ct)
+            .body(body)
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage_sink sender dropped");
+        (status, body, event)
+    }
+
+    const WINDOW_TRANSCRIPT: [&str; 8] = [
+        "The quick brown fox ",
+        "jumps over. Mail ",
+        "ann",
+        "a@exam",
+        "ple.com today. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn streamed_transcript_window_masks_a_split_value() {
+        let (status, body, event) = transcript_window_case(
+            &WINDOW_TRANSCRIPT,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("example.com"), "{body}");
+        assert!(body.contains("[EMAIL_REDACTED]"), "{body}");
+        assert!(body.contains("transcript.text.done"), "{body}");
+        assert!(!event.guardrail_blocked);
+        assert_eq!((event.prompt_tokens, event.completion_tokens), (21, 7));
+    }
+
+    #[tokio::test]
+    async fn streamed_transcript_window_block_ends_on_an_error_event() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = WINDOW_TRANSCRIPT.to_vec();
+        parts.insert(6, JWT);
+        parts.insert(7, " after. ");
+        let (status, body, event) = transcript_window_case(
+            &parts,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}, {"type": "jwt", "action": "block"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(JWT), "{body}");
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(!body.contains("transcript.text.done"), "{body}");
+        assert!(event.guardrail_blocked);
+        assert_eq!(event.status_code, 422);
+    }
+
+    #[tokio::test]
+    async fn streamed_transcript_window_fail_closed_cap_refuses_the_held_token() {
+        let long = "t".repeat(600);
+        let mut parts = WINDOW_TRANSCRIPT.to_vec();
+        parts.push(&long);
+        let (status, body, event) = transcript_window_case(
+            &parts,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 300, "on_buffer_exceeded": "fail_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&long), "the held token went out");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn streamed_transcript_window_fail_open_cap_releases_and_records_the_bypass() {
+        let long = "t".repeat(600);
+        let mut parts = WINDOW_TRANSCRIPT.to_vec();
+        parts.push(&long);
+        let (status, body, event) = transcript_window_case(
+            &parts,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 300, "on_buffer_exceeded": "fail_open"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("transcript.text.done"), "{body}");
+        assert!(!event.guardrail_blocked);
+        assert_eq!(
+            event.guardrail_bypassed_reason,
+            crate::error::TAG_OUTPUT_BUFFER_EXCEEDED
+        );
+    }
 }

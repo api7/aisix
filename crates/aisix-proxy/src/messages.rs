@@ -8725,4 +8725,170 @@ data: [DONE]\n\n";
             "an abandoned stream must still name the target it was dispatched to",
         );
     }
+
+    /// A native Anthropic stream under a `pii` row in `window` mode: what the
+    /// caller reads and the usage event it leaves.
+    async fn native_window_case(
+        parts: &[&str],
+        tool: &[String],
+        row: serde_json::Value,
+    ) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        use aisix_obs::UsageSink;
+        use serde_json::json;
+        let ev =
+            |v: serde_json::Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let upstream = MockServer::builder().start().await;
+        let mut sse = ev(
+            json!({"type": "message_start", "message": {"id": "msg_w", "type": "message", "role": "assistant", "content": [], "model": "claude-3-5-haiku-20241022", "stop_reason": null, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        );
+        sse.push_str(&ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+        sse.push_str(&ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "pondering"}})));
+        sse.push_str(&ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIGxyz"}})));
+        sse.push_str(&ev(json!({"type": "content_block_stop", "index": 0})));
+        sse.push_str(&ev(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})));
+        for t in parts {
+            sse.push_str(&ev(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": t}})));
+        }
+        sse.push_str(&ev(json!({"type": "content_block_stop", "index": 1})));
+        if !tool.is_empty() {
+            sse.push_str(&ev(json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}})));
+            for p in tool {
+                sse.push_str(&ev(json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": p}})));
+            }
+            sse.push_str(&ev(json!({"type": "content_block_stop", "index": 2})));
+        }
+        sse.push_str(&ev(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}})));
+        sse.push_str(&ev(json!({"type": "message_stop"})));
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&upstream)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let snap = new_snap_anthropic(&upstream.uri());
+        snap.models.insert(anthropic_model("my-claude"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let mut row = row;
+        row["name"] = "window-row".into();
+        row["enabled"] = true.into();
+        row["kind"] = "pii".into();
+        row["hook_point"] = "output".into();
+        row["stream_processing_mode"] = "window".into();
+        row["window_size"] = 24.into();
+        row["window_overlap_size"] = 4.into();
+        let row: aisix_core::models::Guardrail = serde_json::from_value(row).unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-window", row, 1));
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("anthropic", Arc::new(AnthropicBridge::new()));
+        let state = crate::ProxyState::new(SnapshotHandle::new(snap), hub, &cfg())
+            .without_cache()
+            .with_usage_sink(UsageSink::new(tx));
+        let resp = crate::build_router(state)
+            .oneshot(make_req(serde_json::json!({
+                "model": "my-claude",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 100,
+                "stream": true,
+            })))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage event sender dropped");
+        (status, body, event)
+    }
+
+    const NATIVE_WINDOW_TEXT: [&str; 8] = [
+        "The quick brown fox ",
+        "jumps over. Mail ",
+        "ann",
+        "a@exam",
+        "ple.com today. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn native_window_masks_a_split_value_and_keeps_the_signature() {
+        let (status, body, event) = native_window_case(
+            &NATIVE_WINDOW_TEXT,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("example.com"), "{body}");
+        assert!(body.contains("[EMAIL_REDACTED]"), "{body}");
+        assert!(body.contains("\"signature\":\"SIGxyz\""), "{body}");
+        assert!(body.contains("message_stop"), "{body}");
+        assert!(!event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn native_window_block_ends_on_the_error_event() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = NATIVE_WINDOW_TEXT.to_vec();
+        parts.insert(6, JWT);
+        parts.insert(7, " after. ");
+        let (status, body, event) = native_window_case(
+            &parts,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}, {"type": "jwt", "action": "block"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(JWT), "{body}");
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(!body.contains("message_stop"), "{body}");
+        assert!(event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn native_window_tool_cap_fail_open_is_a_recorded_bypass() {
+        let tool: Vec<String> = (0..12)
+            .map(|i| format!("{{\"n{i}\":\"{}\"}}", "a".repeat(30)))
+            .collect();
+        let (status, body, event) = native_window_case(
+            &NATIVE_WINDOW_TEXT,
+            &tool,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 200, "on_buffer_exceeded": "fail_open"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("message_stop"), "{body}");
+        assert_eq!(
+            event.guardrail_bypassed_reason,
+            crate::error::TAG_OUTPUT_BUFFER_EXCEEDED
+        );
+    }
+
+    #[tokio::test]
+    async fn native_window_fail_closed_cap_refuses_the_held_token() {
+        let long = "t".repeat(600);
+        let mut parts = NATIVE_WINDOW_TEXT.to_vec();
+        parts.push(&long);
+        let (status, body, event) = native_window_case(
+            &parts,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 300, "on_buffer_exceeded": "fail_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&long), "the held token went out");
+        assert!(
+            body.contains(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
+            "{body}"
+        );
+        assert!(event.guardrail_blocked);
+    }
 }
