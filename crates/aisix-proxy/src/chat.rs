@@ -6715,6 +6715,30 @@ where
                 encoder.chunk(wire, created, chunk, &client_facing_model)
             }};
         }
+        // A block or an upstream error left text held: the content capture
+        // ends with it as the mask rules rewrite it (a window member's
+        // rewrites first; they never went out, so they count for nothing),
+        // never as generated. Taken before the refusal or error frame, since
+        // a client that closes on it drops the stream at that yield.
+        macro_rules! capture_held_once {
+            () => {
+                if let (Some(cap), Some(chain), false) = (
+                    content_cap,
+                    output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
+                    pending.is_empty() || held_captured,
+                ) {
+                    if let Some(w) = window.as_mut() {
+                        place_channel_texts(&mut pending, &w.held_rewrites().0);
+                    }
+                    capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
+                    // Unread after the last call site.
+                    #[allow(unused_assignments)]
+                    {
+                        held_captured = true;
+                    }
+                }
+            };
+        }
         while let Some(item) = upstream.next().await {
             let maybe_chunk = match item {
                 Ok(chunk) => {
@@ -6930,19 +6954,7 @@ where
                 Err(err) => {
                     errored = true;
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &err);
-                    // Captured before the error frame: a client that closes on
-                    // it drops the stream at that yield.
-                    if let (Some(cap), Some(chain), false) = (
-                        content_cap,
-                        output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
-                        pending.is_empty() || held_captured,
-                    ) {
-                        if let Some(w) = window.as_mut() {
-                            place_channel_texts(&mut pending, &w.held_rewrites().0);
-                        }
-                        capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
-                        held_captured = true;
-                    }
+                    capture_held_once!();
                     let etype = err.error_type();
                     yield Ok::<_, Infallible>(gemini::stream_error(
                         wire, err.http_status(), error_frame_payload(etype, &err.stream_frame_message()),
@@ -6977,6 +6989,7 @@ where
                     errored = true;
                     guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                     ctx.chain.record_output_buffer_exceeded();
+                    capture_held_once!();
                     yield Ok::<_, Infallible>(gemini::guardrail_event(
                         wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
                     ));
@@ -7061,6 +7074,7 @@ where
                                         );
                                         errored = true;
                                         guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                                        capture_held_once!();
                                         yield Ok::<_, Infallible>(gemini::guardrail_event(
                                             wire, guardrail_name.as_deref(), unavailable.as_deref(),
                                         ));
@@ -7161,6 +7175,7 @@ where
                         if let Some(ctx) = output_guardrail.as_ref() {
                             ctx.chain.record_output_buffer_exceeded();
                         }
+                        capture_held_once!();
                         yield Ok::<_, Infallible>(gemini::guardrail_event(
                             wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
                         ));
@@ -7337,6 +7352,7 @@ where
                                 );
                                 errored = true;
                                 guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                                capture_held_once!();
                                 yield Ok::<_, Infallible>(gemini::guardrail_event(
                                     wire, guardrail_name.as_deref(), unavailable.as_deref(),
                                 ));
@@ -7481,20 +7497,7 @@ where
                 }
             }
         }
-        // A block or an upstream error left text held: the capture ends with
-        // it as the mask rules rewrite it, never as generated.
-        if let (Some(cap), Some(chain), false) = (
-            content_cap,
-            output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
-            pending.is_empty() || held_captured,
-        ) {
-            // A window member's rewrites first: they never went out, so
-            // they count for nothing.
-            if let Some(w) = window.as_mut() {
-                place_channel_texts(&mut pending, &w.held_rewrites().0);
-            }
-            capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
-        }
+        capture_held_once!();
         // Stream completed normally. Yield [DONE] BEFORE the guard
         // drops at end-of-scope so the SSE sentinel reaches the
         // client before the on_complete telemetry fan-out. (Any
