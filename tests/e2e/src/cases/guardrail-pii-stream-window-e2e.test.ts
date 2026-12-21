@@ -58,13 +58,23 @@ const CLEAN_TEXT = FILLER.repeat(12);
 /** `text` in pieces of `n` chars, so values split across chunk boundaries. */
 const pieces = (text: string, n: number) => Array.from({ length: Math.ceil(text.length / n) }, (_, i) => text.slice(i * n, (i + 1) * n));
 
-const chatEvent = (delta: Record<string, unknown>, finish: string | null = null) =>
+const chatEvent = (delta: Record<string, unknown>, finish: string | null = null, index = 0) =>
   `data: ${JSON.stringify({
     id: "chatcmpl-pii-window",
     object: "chat.completion.chunk",
     model: "gpt-4o-mini",
-    choices: [{ index: 0, delta, finish_reason: finish }],
+    choices: [{ index, delta, finish_reason: finish }],
   })}\n\n`;
+const toolDelta = (args: string, first = false) =>
+  chatEvent({
+    tool_calls: [
+      {
+        index: 0,
+        ...(first ? { id: "call_1", type: "function" } : {}),
+        function: { ...(first ? { name: "notify" } : {}), arguments: args },
+      },
+    ],
+  });
 /** Chat SSE writes: the first `head` pieces in the first write, then one per piece. */
 const chatWrites = (text: string, n: number, head: number) => {
   const events = pieces(text, n).map((content) => chatEvent({ content }));
@@ -210,6 +220,32 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
       writes: chatWrites(`${FILLER.repeat(4)}${"t".repeat(3_000)} end. `, 50, 1000),
       guard: { ...MASKERS, max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" },
     },
+    // Tool-call arguments after windows of prose: masked whole.
+    "pw-tool": {
+      writes: [
+        chatWrites(CLEAN_TEXT, 30, 1000)[0]!,
+        toolDelta('{"to":"jane.d', true),
+        toolDelta("oe@exam"),
+        toolDelta('ple.com"}'),
+        // Prose after the call fills more windows while the call is open.
+        ...pieces(FILLER.repeat(5), 30).map((content) => chatEvent({ content })),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      guard: MASKERS,
+    },
+    // Two choices interleaved, each with a value split across its chunks.
+    "pw-choices": {
+      writes: [
+        chatEvent({ role: "assistant" }) +
+          pieces(SECRET_TEXT, 7)
+            .flatMap((content) => [0, 1].map((i) => chatEvent({ content }, null, i)))
+            .join(""),
+        chatEvent({}, "stop", 0) + chatEvent({}, "stop", 1),
+        "data: [DONE]\n\n",
+      ],
+      guard: { ...MASKERS, window_size: 24, window_overlap_size: 4 },
+    },
     // (e) native Gemini: early release, and masked whole in the native frames.
     "pw-gemini": { writes: geminiWrites(SECRET_TEXT, 11, 60), guard: MASKERS, gemini: true, gated: true },
   };
@@ -330,6 +366,40 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
     gates["pw-buffer-full"]!.open();
     expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
     expect(chatText(sse.events)).toBe(CLEAN_TEXT);
+  });
+
+  test("tool-call arguments split across deltas are masked whole", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pw-tool");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    const args = sse.events
+      .filter((e) => e !== "[DONE]")
+      .map((e) => JSON.parse(e) as { choices?: { delta?: { tool_calls?: { function?: { arguments?: string } }[] } }[] })
+      .flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+      .map((t) => t.function?.arguments ?? "")
+      .join("");
+    expect(args).toBe('{"to":"[EMAIL_REDACTED]"}');
+    expect(chatText(sse.events)).toBe(CLEAN_TEXT + FILLER.repeat(5));
+  });
+
+  test("each choice of a multi-choice stream is masked whole", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pw-choices");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    const byChoice = (i: number) =>
+      sse.events
+        .filter((e) => e !== "[DONE]")
+        .map((e) => JSON.parse(e) as { choices?: { index: number; delta?: { content?: string } }[] })
+        .flatMap((e) => e.choices ?? [])
+        .filter((c) => c.index === i)
+        .map((c) => c.delta?.content ?? "")
+        .join("");
+    expect(byChoice(0)).toBe(MASKED_TEXT);
+    expect(byChoice(1)).toBe(MASKED_TEXT);
   });
 
   test("the held text is capped by max_buffer_bytes", async (ctx) => {

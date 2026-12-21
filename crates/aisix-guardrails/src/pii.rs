@@ -327,9 +327,10 @@ fn luhn_checksum(s: &str) -> bool {
 }
 
 /// Characters the whitespace-free built-in detectors match (email, keys,
-/// JWT, digit runs, addresses): ASCII alphanumerics and `._%+-@`.
+/// JWT, digit runs, addresses): ASCII alphanumerics, `._%+-@`, and any
+/// digit `\d` matches.
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
+    c.is_ascii_alphanumeric() || c.is_numeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
 }
 
 /// Byte offset of the last `chars` chars of `text`.
@@ -344,33 +345,41 @@ fn tail_start(text: &str, chars: usize) -> usize {
 }
 
 /// Move `cut` back so it does not fall between two token characters — the
-/// end of `text` counts as one, since more may follow — and, when what
-/// follows the cut starts with a digit or is still to come, before any
-/// space-separated digit groups ending at it (a grouped card number).
+/// end of `text` counts as one, since more may follow — and before any digit
+/// groups joined by single spaces or hyphens that a further group could still
+/// turn into a grouped card number.
 fn token_boundary(text: &str, mut cut: usize) -> usize {
     let continues = |cut: usize| text[cut..].chars().next().is_none_or(is_token_char);
-    let digit_follows = |cut: usize| {
-        text[cut..]
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_ascii_digit())
-    };
     while continues(cut) {
         match text[..cut].chars().next_back() {
             Some(c) if is_token_char(c) => cut -= c.len_utf8(),
             _ => break,
         }
     }
-    // `cut` now follows a non-token char (or is 0). Card groups are at most
-    // six digits, separated by one space.
-    while digit_follows(cut) && text[..cut].ends_with(' ') {
-        let head = &text[..cut - 1];
-        let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        if digits == 0 || digits > 6 {
+    // More digits may follow `at`: it is the end of the text or a digit.
+    let digit_at = |at: usize| text[at..].chars().next().is_none_or(char::is_numeric);
+    // Card groups are at most six digits, separated by one space or hyphen.
+    loop {
+        // The digit group to step back over ends either before a separator
+        // the cut follows, or right at the cut when a separator follows it.
+        let end = if digit_at(cut) && text[..cut].ends_with([' ', '-']) {
+            cut - 1
+        } else if text[cut..].starts_with([' ', '-']) && digit_at(cut + 1) {
+            cut
+        } else {
+            break;
+        };
+        let head = &text[..end];
+        let group = &head[head.trim_end_matches(char::is_numeric).len()..];
+        if group.is_empty() || group.chars().count() > 6 {
             break;
         }
-        let start = head.len() - digits;
-        if head[..start].chars().next_back().is_some_and(is_token_char) {
+        let start = end - group.len();
+        if head[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_token_char(c) && c != '-')
+        {
             break;
         }
         cut = start;
@@ -1075,6 +1084,28 @@ mod tests {
                 "card 4111 1111 "
             ),
             "card ",
+        );
+        assert_eq!(
+            released(
+                vec![builtin("bank_card", PiiAction::Mask)],
+                0,
+                "pay 4111-1111-1111 11"
+            ),
+            "pay ",
+        );
+        // A cut right before the separator that a last group would follow.
+        assert_eq!(
+            released(
+                vec![builtin("bank_card", PiiAction::Mask)],
+                1,
+                "card 4111 1111 1111 "
+            ),
+            "card ",
+        );
+        // Digits `\d` matches beyond ASCII are held like ASCII ones.
+        assert_eq!(
+            released(vec![builtin("us_ssn", PiiAction::Mask)], 0, "ssn 123-４"),
+            "ssn "
         );
     }
 

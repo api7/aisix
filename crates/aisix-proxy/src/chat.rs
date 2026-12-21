@@ -6687,7 +6687,9 @@ where
                     ];
                     for (channel, text) in channels {
                         let Some(text) = text else { continue };
-                        if let Some(w) = window.as_mut() {
+                        if cap_released {
+                            // Past a fail-open cap the rest goes out unscanned.
+                        } else if let Some(w) = window.as_mut() {
                             w.push((chunk.choice_index, channel), text);
                         } else if let Some(buf) = content_buffer.as_mut() {
                             buf.push(chunk.choice_index, channel, text);
@@ -7016,6 +7018,13 @@ where
                                 if !counts.is_empty() {
                                     window_masked = true;
                                     crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                                    // Mask the captured content now: a later
+                                    // block or upstream error skips the
+                                    // end-of-stream pass.
+                                    crate::redact::redact_captured_output(
+                                        ctx.chain.as_ref(),
+                                        &mut guard.comp().response_text,
+                                    );
                                 }
                                 for chunk in take_window_release(&mut pending, &released, hold_tools, wire) {
                                     if let Some(ev) = chunk_event!(chunk) {

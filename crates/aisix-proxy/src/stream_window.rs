@@ -59,6 +59,10 @@ pub(crate) struct WindowHold<K> {
     fresh: usize,
     /// Most chars any channel kept at the last release.
     kept: usize,
+    /// Set when the last release gave out nothing: the next window waits for
+    /// as much new text as is held, so text held for long is not rescanned
+    /// every window.
+    backoff: usize,
 }
 
 impl<K: Ord + Clone> WindowHold<K> {
@@ -77,6 +81,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 channels: BTreeMap::new(),
                 fresh: 0,
                 kept: 0,
+                backoff: 0,
             }),
             _ => None,
         }
@@ -98,7 +103,11 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// Whether a window is due: as much new text as the window holds beyond
     /// the context kept from the last one (at most the overlap of it).
     pub(crate) fn due(&self) -> bool {
-        self.fresh >= self.size.saturating_sub(self.kept.min(self.keep()))
+        self.fresh
+            >= self
+                .size
+                .saturating_sub(self.kept.min(self.keep()))
+                .max(self.backoff)
     }
 
     /// Every channel's text — released context and held — one per line.
@@ -180,6 +189,11 @@ impl<K: Ord + Clone> WindowHold<K> {
             .max()
             .unwrap_or(0);
         self.fresh = 0;
+        self.backoff = if out.values().all(|r| r.bytes == 0) {
+            self.kept
+        } else {
+            0
+        };
         (out, counts)
     }
 
@@ -285,6 +299,20 @@ mod tests {
             }
         );
         assert_eq!(counts.get("email"), Some(&1));
+    }
+
+    #[test]
+    fn a_window_that_releases_nothing_waits_for_as_much_new_text_as_is_held() {
+        let g = pii();
+        let mut w = window(16, 4, true);
+        w.push(0, &"t".repeat(40));
+        assert!(w.due());
+        let (out, _) = w.release(&g, |l| l.clone());
+        assert_eq!(out[&0].bytes, 0);
+        w.push(0, &"t".repeat(39));
+        assert!(!w.due());
+        w.push(0, "t");
+        assert!(w.due());
     }
 
     #[test]
