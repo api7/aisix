@@ -297,6 +297,8 @@ describe("held-back stream raw-byte bound", () => {
           hook_point: "output",
           kind: "pii",
           detectors: [{ type: "email", action }],
+          // The whole-response hold these bounds apply to.
+          stream_processing_mode: "buffer_full",
           max_buffer_bytes: CAP,
           on_buffer_exceeded: onExceeded,
         },

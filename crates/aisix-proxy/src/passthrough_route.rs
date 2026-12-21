@@ -6281,7 +6281,20 @@ fn stream_response(
     let policy = if !output_guardrail_active {
         StreamOutputPolicy::EndOfStreamCheck
     } else {
-        chain.stream_output_policy()
+        match chain.stream_output_policy() {
+            // Released frames go out verbatim, so this relay cannot hold back
+            // the end of a window: such a chain holds the whole response.
+            StreamOutputPolicy::Window {
+                max_buffer_bytes,
+                on_exceeded_fail_open,
+                hold_tail: true,
+                ..
+            } => StreamOutputPolicy::BufferFull {
+                max_buffer_bytes,
+                on_exceeded_fail_open,
+            },
+            policy => policy,
+        }
     };
     let route_name = telemetry.route_name.clone();
     let capture_cap = telemetry.content_cap;
