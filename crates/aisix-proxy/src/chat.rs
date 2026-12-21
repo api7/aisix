@@ -1690,6 +1690,12 @@ async fn dispatch(
     // the MVP-era env-injected re-wrap that used to lose this handle is
     // gone.
     *audit_out = resolved.audit_log();
+    // Masks text only an exporter reads, so it records nothing on the request.
+    let capture_chain: Option<std::sync::Arc<dyn aisix_guardrails::Guardrail>> =
+        content_cap.map(|_| {
+            std::sync::Arc::new(resolved.without_audit())
+                as std::sync::Arc<dyn aisix_guardrails::Guardrail>
+        });
     let resolved_chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> =
         std::sync::Arc::new(resolved);
 
@@ -2402,6 +2408,7 @@ async fn dispatch(
         } else {
             Some(StreamGuardrailContext {
                 chain: Arc::clone(&resolved_chain),
+                capture_chain: capture_chain.clone(),
                 model_name: req.model.clone(),
             })
         };
@@ -4318,6 +4325,8 @@ async fn dispatch_ensemble(
         } else {
             Some(StreamGuardrailContext {
                 chain: Arc::clone(resolved_chain),
+                // The ensemble's stream captures no content.
+                capture_chain: None,
                 model_name: req.model.clone(),
             })
         };
@@ -5604,6 +5613,9 @@ fn stream_terminal_status(comp: &StreamCompletion) -> u16 {
 /// would still leak prefix bytes 1..N-1 by the time chunk N matches).
 struct StreamGuardrailContext {
     chain: Arc<dyn aisix_guardrails::Guardrail>,
+    /// `chain` without the request's audit log, for masking the content
+    /// capture; `None` when nothing captures content.
+    capture_chain: Option<Arc<dyn aisix_guardrails::Guardrail>>,
     /// Surface in tracing only; the wire envelope is intentionally
     /// generic per #153 ("response blocked by content policy").
     model_name: String,
@@ -7433,8 +7445,12 @@ where
         }
         // A block or an upstream error left text held: the capture ends with
         // it as the mask rules rewrite it, never as generated.
-        if let (Some(cap), Some(ctx), false) = (content_cap, output_guardrail.as_ref(), pending.is_empty()) {
-            capture_held(&mut guard.comp().response_text, &pending, ctx.chain.as_ref(), cap as usize);
+        if let (Some(cap), Some(chain), false) = (
+            content_cap,
+            output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
+            pending.is_empty(),
+        ) {
+            capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
         }
         // Stream completed normally. Yield [DONE] BEFORE the guard
         // drops at end-of-scope so the SSE sentinel reaches the

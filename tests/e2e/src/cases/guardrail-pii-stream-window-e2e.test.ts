@@ -563,6 +563,9 @@ describe("pii guardrail window mode: the content capture matches what the client
     expect(captured).toContain("[API_KEY_REDACTED] done.");
     expect(captured).not.toContain(KEY.slice(24));
     if (model.endsWith("-error")) expect(captured).toContain("Reach [EMAIL_REDACTED]");
+    // Nothing reached the client masked, so the request records no mask:
+    // masking the export is not a guardrail action.
+    if (model.startsWith("pc-buffer")) expect(captured).not.toContain('"action":"masked"');
   });
 });
 
