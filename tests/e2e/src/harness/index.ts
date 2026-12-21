@@ -77,6 +77,7 @@ export {
   BARE_MASK_MARKER,
   MASK_MARKER,
   RISKY_MARKER,
+  SESSION_MASK_MARKER,
   WATCH_MARKER,
   startAigMock,
   type AigMock,

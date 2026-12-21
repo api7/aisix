@@ -6937,6 +6937,9 @@ where
                         output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
                         pending.is_empty() || held_captured,
                     ) {
+                        if let Some(w) = window.as_mut() {
+                            place_channel_texts(&mut pending, &w.held_rewrites().0);
+                        }
                         capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
                         held_captured = true;
                     }
@@ -7485,6 +7488,11 @@ where
             output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
             pending.is_empty() || held_captured,
         ) {
+            // A window member's rewrites first: they never went out, so
+            // they count for nothing.
+            if let Some(w) = window.as_mut() {
+                place_channel_texts(&mut pending, &w.held_rewrites().0);
+            }
             capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
         }
         // Stream completed normally. Yield [DONE] BEFORE the guard

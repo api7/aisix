@@ -2,15 +2,21 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   BARE_MASK_MARKER,
+  decodedTextFor,
   EtcdClient,
   MASK_MARKER,
   ProxyClient,
+  RISKY_MARKER,
   SeedClient,
+  SESSION_MASK_MARKER,
   spawnApp,
   startAigMock,
+  startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForToken,
   type AigMock,
+  type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -135,6 +141,9 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
   // The marker starts at char 35: the window of 40 chars ends inside it.
   const STRADDLE_TEXT = `${"x".repeat(34)} ${MASK_MARKER} ${FILLER.repeat(3)}`;
   const CHAIN_TEXT = `${FILLER}Write to ${EMAIL} about ${MASK_MARKER} today. ${FILLER.repeat(3)}`;
+  // Scanned at 42 and 70 chars: the value (55-67) is in the second
+  // window's overlap when the stream ends.
+  const HELD_AT_END_TEXT = `${"a".repeat(54)} ${SESSION_MASK_MARKER} ok`;
   const BARE_TEXT = `${FILLER.repeat(2)}The account is ${BARE_MASK_MARKER} as on file. ${FILLER.repeat(2)}`;
 
   const aliyunRow = (name: string) => ({
@@ -187,6 +196,17 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
         },
         aliyunRow("rm-chain-aliyun"),
       ],
+    },
+    // The value ends the stream, masked by the row's last window and held
+    // in its overlap; the service would not mask it again at the end.
+    "rm-held-at-end": {
+      writes: [
+        chatEvent({ role: "assistant" }),
+        ...pieces(HELD_AT_END_TEXT, 7).map((content) => chatEvent({ content })),
+        chatEvent({}, "stop"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [aliyunRow("rm-held-at-end-g")],
     },
     // (e) `mask` with nothing to rewrite with.
     "rm-bare": { writes: chatWrites(BARE_TEXT, 9, 1000), rows: [aliyunRow("rm-bare-g")] },
@@ -291,6 +311,14 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
     );
   });
 
+  test("a value masked mid-stream and still held at the end goes out masked", async (ctx) => {
+    if (!app) return ctx.skip();
+    const sse = await chat("rm-held-at-end");
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(errorFrames(sse.events)).toEqual([]);
+    expect(chatText(sse.events)).toBe(HELD_AT_END_TEXT.replace(SESSION_MASK_MARKER, "[MASKED]"));
+  });
+
   test("(e) a mask with nothing to rewrite with refuses the stream instead of releasing the value", async (ctx) => {
     if (!app) return ctx.skip();
     const sse = await chat("rm-bare");
@@ -304,5 +332,109 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
     const errors = errorFrames(sse.events).map((e) => JSON.parse(e) as { error: { type?: string } });
     expect(errors.map((e) => e.error.type)).toEqual(["content_filter"]);
     expect(sse.events).not.toContain("[DONE]");
+  });
+});
+
+describe("a remote guardrail's mask still held when a stream stops is in the content capture", () => {
+  let app: SpawnedApp | undefined;
+  let aig: AigMock | undefined;
+  let sls: MockSls | undefined;
+  const upstreams: OpenAiUpstream[] = [];
+  const LOGSTORE = "remote-mask-capture";
+  // With a 40-char window and a 16-char overlap the row scans at 42 and 70
+  // chars: the value (chars 55-68) is masked by the second scan and held in
+  // its overlap. A blocked value follows it, or the upstream drops.
+  const HEAD = `${"a".repeat(54)} ${MASK_MARKER} `;
+  const frames = (tail: string) => [
+    chatEvent({ role: "assistant" }),
+    ...pieces(`${HEAD}${tail}`, 7).map((content) => chatEvent({ content })),
+    chatEvent({}, "stop"),
+    "data: [DONE]\n\n",
+  ];
+  const cases: Record<string, { frames: string[]; disconnect?: number }> = {
+    "rc-block": { frames: frames(`${RISKY_MARKER} ${FILLER}`) },
+    // Role and the 70 chars, then the connection drops.
+    "rc-error": { frames: frames(FILLER), disconnect: 11 },
+  };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    aig = await startAigMock();
+    sls = await startMockSls();
+    app = await spawnApp({
+      extraEnv: { SLS_CRED_RCAP_AK_ID: "mock-akid", SLS_CRED_RCAP_AK_SECRET: "mock-secret" },
+    });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "remote-mask-capture",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "aisix-e2e-obs",
+      logstore: LOGSTORE,
+      credential_ref: "rcap",
+      content_mode: "full",
+    });
+    for (const [alias, c] of Object.entries(cases)) {
+      const up = await startOpenAiUpstream({
+        rawStreamFrames: c.frames,
+        ...(c.disconnect ? { disconnectAfterEvents: c.disconnect, eventDelayMs: 10 } : {}),
+      });
+      upstreams.push(up);
+      const pk = await seed.createProviderKey({ display_name: `${alias}-pk`, api_key: "sk-mock", api_base: `${up.baseUrl}/v1` });
+      const model = await seed.createModel({
+        display_name: alias,
+        provider: "openai",
+        model_name: "gpt-4o-mini",
+        provider_key_id: pk.id,
+      });
+      const g = await seed.createGuardrail(
+        {
+          name: `${alias}-g`,
+          enabled: true,
+          kind: "aliyun_ai_guardrail",
+          hook_point: "output",
+          region: "cn-shanghai",
+          endpoint: aig.baseUrl,
+          access_key_id: "LTAI_E2E",
+          access_key_secret: "e2e-secret",
+          stream_processing_mode: "window",
+          window_size: 40,
+          window_overlap_size: 16,
+        },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(g.id, model.id);
+    }
+    await seed.createApiKey({ key_hash: hash(CALLER), allowed_models: Object.keys(cases) });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await Promise.all(upstreams.map((u) => u.close()));
+    await aig?.close();
+    await sls?.close();
+  });
+
+  test.for(Object.keys(cases))("%s: the capture carries the masked value, never the original", async (model, ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const prompt = `capture-${model}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], stream: true }),
+    });
+    expect(res.status).toBe(200);
+    const wire = await res.text();
+    expect(wire).not.toContain(MASK_MARKER);
+    expect(wire).toContain('"error"');
+    await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    const captured = decodedTextFor(sls, LOGSTORE, from);
+    expect(captured).toContain("[MASKED]");
+    expect(captured).not.toContain(MASK_MARKER);
   });
 });

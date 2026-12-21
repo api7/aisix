@@ -8,6 +8,9 @@ export const WATCH_MARKER = "aigwatchmarker";
 export const MASK_MARKER = "aigmaskmarker";
 /** Answered `mask` with no `Desensitization`: nothing to rewrite with. */
 export const BARE_MASK_MARKER = "aigbaremaskmarker";
+/** Masked like MASK_MARKER, but only in a call that carries a `sessionId`
+ * (the windows of a stream, not the pass at its end). */
+export const SESSION_MASK_MARKER = "aigsessionmkr";
 
 export interface AigMockRequest {
   action: string;
@@ -55,7 +58,7 @@ export async function startAigMock(): Promise<AigMock> {
       const bare = content.includes(BARE_MASK_MARKER);
       const suggestion = content.includes(RISKY_MARKER)
         ? "block"
-        : content.includes(MASK_MARKER) || bare
+        : content.includes(MASK_MARKER) || bare || (sessionId !== undefined && content.includes(SESSION_MASK_MARKER))
           ? "mask"
           : content.includes(WATCH_MARKER)
             ? "watch"
@@ -77,7 +80,9 @@ export async function startAigMock(): Promise<AigMock> {
                   Ext: bare
                     ? { SensitiveData: [BARE_MASK_MARKER] }
                     : {
-                        Desensitization: content.replaceAll(MASK_MARKER, "[MASKED]"),
+                        Desensitization: content
+                          .replaceAll(MASK_MARKER, "[MASKED]")
+                          .replaceAll(SESSION_MASK_MARKER, "[MASKED]"),
                         SensitiveData: [MASK_MARKER],
                       },
                 },

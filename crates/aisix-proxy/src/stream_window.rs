@@ -149,7 +149,7 @@ impl Channel {
                 }
             }
             match clusters.last_mut() {
-                Some(last) if vs < last.1 => last.1 = last.1.max(ve),
+                Some(last) if vs <= last.1 => last.1 = last.1.max(ve),
                 _ => clusters.push((vs, ve)),
             }
         }
@@ -1094,5 +1094,41 @@ mod tests {
             counts.is_empty(),
             "reported with the release after the scan"
         );
+    }
+
+    #[test]
+    fn rewrites_meeting_at_an_earlier_deletion_both_stay() {
+        // "D" deleted and "NN" rewritten by an earlier scan: "ab[N]cd".
+        let mut c = Channel {
+            text: "abDNNcd".into(),
+            rewrites: vec![
+                Rewrite {
+                    start: 2,
+                    end: 3,
+                    text: String::new(),
+                },
+                Rewrite {
+                    start: 3,
+                    end: 5,
+                    text: "[N]".into(),
+                },
+            ],
+            ..Channel::default()
+        };
+        assert_eq!(c.view(0, 7), "ab[N]cd");
+        // The next scan masks "b" and rewrites "[N]": spans that meet where
+        // "D" was.
+        let spans = [
+            RewriteSpan {
+                from: 1..2,
+                to: 1..2,
+            },
+            RewriteSpan {
+                from: 3..4,
+                to: 3..4,
+            },
+        ];
+        c.rewrite(0, 7, &spans, "a*[M]cd");
+        assert_eq!(c.view(0, 7), "a*[M]cd");
     }
 }
