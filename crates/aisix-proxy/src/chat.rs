@@ -8692,12 +8692,17 @@ mod refusal_capture_tests {
             move |c: StreamCompletion| *slot.lock().unwrap() = Some(c.response_text.clone()),
         );
         let mut sse = Box::pin(sse);
-        loop {
-            let ev = sse.next().await.expect("the stream ended before refusing");
-            if format!("{:?}", ev.unwrap()).contains("content_filter") {
-                break;
+        let refused = async {
+            loop {
+                let ev = sse.next().await.expect("the stream ended before refusing");
+                if format!("{:?}", ev.unwrap()).contains("content_filter") {
+                    break;
+                }
             }
-        }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), refused)
+            .await
+            .expect("no refusal frame");
         if !close_at_refusal {
             while sse.next().await.is_some() {}
         }
