@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  decodedTextFor,
   EtcdClient,
   ProxyClient,
   SeedClient,
   spawnApp,
+  startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForToken,
+  type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -435,5 +439,102 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
     const last = JSON.parse(sse.events.at(-1)!) as { candidates: { finishReason?: string }[] };
     expect(last.candidates[0]!.finishReason).toBe("STOP");
     expect(sse.events.filter((e) => e.includes('"finishReason"'))).toHaveLength(1);
+  });
+});
+
+describe("pii guardrail window mode: the content capture matches what the client saw", () => {
+  let app: SpawnedApp | undefined;
+  let sls: MockSls | undefined;
+  const upstreams: OpenAiUpstream[] = [];
+  const LOGSTORE = "pii-window-capture";
+  const MASKERS = {
+    detectors: [
+      { type: "email", action: "mask" },
+      { type: "api_key", action: "mask" },
+      { type: "jwt", action: "block" },
+    ],
+    window_size: 24,
+    window_overlap_size: 4,
+  };
+  // An address masked in an early window, then a key whose first 24 chars
+  // close a chunk that fills a window on its own; the stream ends clean, or
+  // on a block rule.
+  const writes = (tail: string) => [
+    chatEvent({ role: "assistant" }) +
+      pieces(`${FILLER}Mail ${EMAIL} now. ${FILLER}`, 7)
+        .map((content) => chatEvent({ content }))
+        .join(""),
+    chatEvent({ content: `The key is ${KEY.slice(0, 24)}` }),
+    ...pieces(`${KEY.slice(24)} done. ${FILLER}${tail}`, 7).map((content) => chatEvent({ content })),
+    chatEvent({}, "stop"),
+    "data: [DONE]\n\n",
+  ];
+  const cases: Record<string, string[]> = {
+    "pc-clean": writes(""),
+    "pc-block": writes(`The token ${JWT} ends it. ${FILLER}`),
+  };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    sls = await startMockSls();
+    app = await spawnApp({
+      extraEnv: { SLS_CRED_PCAP_AK_ID: "mock-akid", SLS_CRED_PCAP_AK_SECRET: "mock-secret" },
+    });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "pii-window-capture",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "aisix-e2e-obs",
+      logstore: LOGSTORE,
+      credential_ref: "pcap",
+      content_mode: "full",
+    });
+    for (const [alias, frames] of Object.entries(cases)) {
+      const up = await startOpenAiUpstream({ rawStreamFrames: frames });
+      upstreams.push(up);
+      const pk = await seed.createProviderKey({ display_name: `${alias}-pk`, api_key: "sk-mock", api_base: `${up.baseUrl}/v1` });
+      const model = await seed.createModel({
+        display_name: alias,
+        provider: "openai",
+        model_name: "gpt-4o-mini",
+        provider_key_id: pk.id,
+      });
+      const g = await seed.createGuardrail(
+        { name: `${alias}-pii`, enabled: true, kind: "pii", hook_point: "output", ...MASKERS },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(g.id, model.id);
+    }
+    await seed.createApiKey({ key_hash: hash(CALLER), allowed_models: Object.keys(cases) });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await Promise.all(upstreams.map((u) => u.close()));
+    await sls?.close();
+  });
+
+  test.for(Object.keys(cases))("%s: the exported capture carries no value the wire masked", async (model, ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const prompt = `capture-${model}-prompt-tok`;
+    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], stream: true }),
+    });
+    expect(res.status).toBe(200);
+    const wire = await res.text();
+    expect(wire).toContain("[EMAIL_REDACTED]");
+    await waitForToken(sls, LOGSTORE, prompt, 20_000);
+    const captured = decodedTextFor(sls, LOGSTORE);
+    expect(captured).toContain("[EMAIL_REDACTED]");
+    expect(captured).not.toContain(EMAIL);
+    expect(captured).toContain("[API_KEY_REDACTED] done.");
+    expect(captured).not.toContain(KEY.slice(24));
   });
 });

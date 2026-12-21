@@ -6351,6 +6351,16 @@ fn window_channels(chunk: &aisix_gateway::ChatChunk) -> [(WindowKey, &str); 2] {
     ]
 }
 
+/// Append `chunk`'s content and refusal text to a content capture bounded by
+/// `cap`, as the relay's capture does chunk by chunk.
+fn push_captured(capture: &mut String, chunk: &aisix_gateway::ChatChunk, cap: usize) {
+    for (_, text) in window_channels(chunk) {
+        if !text.is_empty() && capture.len() < cap {
+            capture.push_str(text);
+        }
+    }
+}
+
 /// Whether a held chunk carries a tool call, which a `hold_tail` window holds
 /// until the response ends so its arguments are masked whole.
 fn carries_tool_call(chunk: &aisix_gateway::ChatChunk) -> bool {
@@ -6588,6 +6598,9 @@ where
         // Set once a window release masked something, so the captured
         // content is masked like what the client saw.
         let mut window_masked = false;
+        // Content capture of what a `hold_tail` window has released, as the
+        // client saw it.
+        let mut captured_released = String::new();
         // Set when a BufferFull cap is exceeded with fail-open: stop
         // holding and forward the remainder live.
         let mut cap_released = false;
@@ -7018,15 +7031,25 @@ where
                                 if !counts.is_empty() {
                                     window_masked = true;
                                     crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                                    // Mask the captured content now: a later
-                                    // block or upstream error skips the
-                                    // end-of-stream pass.
-                                    crate::redact::redact_captured_output(
-                                        ctx.chain.as_ref(),
-                                        &mut guard.comp().response_text,
-                                    );
                                 }
-                                for chunk in take_window_release(&mut pending, &released, hold_tools, wire) {
+                                let out = take_window_release(&mut pending, &released, hold_tools, wire);
+                                if let (Some(cap), true) = (content_cap, hold_tools) {
+                                    // The capture is the released text as
+                                    // masked, then the held text: a later block
+                                    // or upstream error skips the end-of-stream
+                                    // pass, and a held match is masked whole
+                                    // only with the text that completes it.
+                                    let cap = cap as usize;
+                                    for chunk in &out {
+                                        push_captured(&mut captured_released, chunk, cap);
+                                    }
+                                    let mut capture = captured_released.clone();
+                                    for chunk in &pending {
+                                        push_captured(&mut capture, chunk, cap);
+                                    }
+                                    guard.comp().response_text = capture;
+                                }
+                                for chunk in out {
                                     if let Some(ev) = chunk_event!(chunk) {
                                         yield Ok::<_, Infallible>(ev);
                                     }
