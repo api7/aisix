@@ -185,6 +185,9 @@ describe("streamed output hold-back cap measures held content (#513)", () => {
           detectors: [{ type: "email", action: "mask" }],
           max_buffer_bytes: CAP,
           on_buffer_exceeded: onExceeded,
+          // Held whole on every route: a `window` row releases reasoning on
+          // chat as it arrives, so it never counts toward the cap there.
+          stream_processing_mode: "buffer_full",
         },
         { attach: false },
       );

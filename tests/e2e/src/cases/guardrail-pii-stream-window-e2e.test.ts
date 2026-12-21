@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   decodedTextFor,
@@ -58,6 +60,9 @@ const sentence = (secrets: string[]) =>
 const SECRET_TEXT = sentence(SECRETS.map(([v]) => v));
 const MASKED_TEXT = sentence(SECRETS.map(([, m]) => m));
 const CLEAN_TEXT = FILLER.repeat(12);
+const MASKERS_ROW = {
+  detectors: ["email", "api_key", "jwt", "private_key", "bank_card"].map((type) => ({ type, action: "mask" })),
+};
 
 /** `text` in pieces of `n` chars, so values split across chunk boundaries. */
 const pieces = (text: string, n: number) => Array.from({ length: Math.ceil(text.length / n) }, (_, i) => text.slice(i * n, (i + 1) * n));
@@ -469,9 +474,16 @@ describe("pii guardrail window mode: the content capture matches what the client
     chatEvent({}, "stop"),
     "data: [DONE]\n\n",
   ];
-  const cases: Record<string, string[]> = {
-    "pc-clean": writes(""),
-    "pc-block": writes(`The token ${JWT} ends it. ${FILLER}`),
+  // An upstream that drops the connection after `disconnect` frames, while
+  // an address at the end of the text is still held.
+  const dropped = writes(`Reach ${EMAIL}`);
+  const BUFFER_FULL = { stream_processing_mode: "buffer_full" };
+  const cases: Record<string, { frames: string[]; guard?: Record<string, unknown>; disconnect?: number }> = {
+    "pc-clean": { frames: writes("") },
+    "pc-block": { frames: writes(`The token ${JWT} ends it. ${FILLER}`) },
+    "pc-error": { frames: dropped, disconnect: dropped.length - 2 },
+    "pc-buffer-block": { frames: writes(`The token ${JWT} ends it. ${FILLER}`), guard: BUFFER_FULL },
+    "pc-buffer-error": { frames: dropped, guard: BUFFER_FULL, disconnect: dropped.length - 2 },
   };
 
   beforeAll(async () => {
@@ -492,8 +504,12 @@ describe("pii guardrail window mode: the content capture matches what the client
       credential_ref: "pcap",
       content_mode: "full",
     });
-    for (const [alias, frames] of Object.entries(cases)) {
-      const up = await startOpenAiUpstream({ rawStreamFrames: frames });
+    for (const [alias, c] of Object.entries(cases)) {
+      const up = await startOpenAiUpstream({
+        rawStreamFrames: c.frames,
+        // Paced, so the frames before the drop reach the gateway first.
+        ...(c.disconnect ? { disconnectAfterEvents: c.disconnect, eventDelayMs: 10 } : {}),
+      });
       upstreams.push(up);
       const pk = await seed.createProviderKey({ display_name: `${alias}-pk`, api_key: "sk-mock", api_base: `${up.baseUrl}/v1` });
       const model = await seed.createModel({
@@ -503,7 +519,7 @@ describe("pii guardrail window mode: the content capture matches what the client
         provider_key_id: pk.id,
       });
       const g = await seed.createGuardrail(
-        { name: `${alias}-pii`, enabled: true, kind: "pii", hook_point: "output", ...MASKERS },
+        { name: `${alias}-pii`, enabled: true, kind: "pii", hook_point: "output", ...MASKERS, ...c.guard },
         { attach: false },
       );
       await seed.attachGuardrailToModel(g.id, model.id);
@@ -530,16 +546,242 @@ describe("pii guardrail window mode: the content capture matches what the client
     });
     expect(res.status).toBe(200);
     const wire = await res.text();
-    expect(wire).toContain("[EMAIL_REDACTED]");
-    if (model === "pc-block") {
+    expect(wire).not.toContain(EMAIL);
+    if (model === "pc-clean") {
+      expect(wire).toContain("[DONE]");
+    } else {
       expect(wire).toContain('"error"');
       expect(wire).not.toContain("[DONE]");
     }
+    // A window stream released its first windows, masked, before it ended.
+    if (!model.startsWith("pc-buffer")) expect(wire).toContain("[EMAIL_REDACTED]");
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
+    // What went out as the client saw it, then the text still held, masked.
     expect(captured).toContain("[EMAIL_REDACTED]");
     expect(captured).not.toContain(EMAIL);
     expect(captured).toContain("[API_KEY_REDACTED] done.");
     expect(captured).not.toContain(KEY.slice(24));
+    if (model.endsWith("-error")) expect(captured).toContain("Reach [EMAIL_REDACTED]");
+  });
+});
+
+/** A mock moderation service: Azure `text:analyze` and Aliyun
+ * `TextModerationPlus`, both answering clean, recording each call's text. */
+async function startModeration(): Promise<{ url: string; texts: string[]; close: () => Promise<void> }> {
+  const texts: string[] = [];
+  const server: Server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c: Buffer) => (body += c.toString("utf8")));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url?.includes("text:analyze")) {
+        texts.push((JSON.parse(body || "{}") as { text?: string }).text ?? "");
+        res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity: 0 }], blocklistsMatch: [] }));
+        return;
+      }
+      const sp = JSON.parse(new URLSearchParams(body).get("ServiceParameters") ?? "{}") as { content?: string };
+      texts.push(sp.content ?? "");
+      res.end(JSON.stringify({ Code: 200, Data: { RiskLevel: "none", Result: [{ Label: "nonLabel" }] }, RequestId: "mock" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    texts,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe("window members of one chain each scan on their own window", () => {
+  let app: SpawnedApp | undefined;
+  const upstreams: OpenAiUpstream[] = [];
+  const services: Awaited<ReturnType<typeof startModeration>>[] = [];
+  const gates: Record<string, ReturnType<typeof gate>> = {};
+  const calls: Record<string, Record<string, string[]>> = {};
+
+  // 3,200 chars with an address in it, in 40-char pieces.
+  const MIXED_TEXT = `${FILLER.repeat(20)}Contact ${EMAIL} now. ${FILLER.repeat(40)}`.slice(0, 3_200);
+  const MIXED_MASKED = MIXED_TEXT.replace(EMAIL, "[EMAIL_REDACTED]");
+  // 12,480 chars, in 40-char pieces.
+  const LONG_TEXT = FILLER.repeat(200).slice(0, 12_480);
+  const azure = (url: string, window: number) => ({
+    kind: "azure_content_safety_text_moderation",
+    endpoint: url,
+    api_key: "azure-mock-key",
+    window_size: window,
+    window_overlap_size: 0,
+  });
+  const aliyun = (url: string, window: number) => ({
+    kind: "aliyun_text_moderation",
+    region: "cn-shanghai",
+    endpoint: url,
+    access_key_id: "LTAI_E2E",
+    access_key_secret: "e2e-secret",
+    risk_level_threshold: "high",
+    window_size: window,
+    window_overlap_size: 0,
+  });
+  const reasoning = (text: string) => chatEvent({ reasoning_content: text });
+
+  // model alias → [upstream writes, row builders by member name, gated?]
+  const cases: Record<
+    string,
+    { writes: string[]; rows: Record<string, (url: string) => Record<string, unknown>>; gated?: boolean }
+  > = {
+    // pii (256) + Azure (1,000): the first write is under Azure's window.
+    "pm-wait": {
+      writes: chatWrites(MIXED_TEXT, 40, 20),
+      rows: { pii: () => ({ kind: "pii", ...MASKERS_ROW }), azure: (u) => azure(u, 1_000) },
+      gated: true,
+    },
+    // The same chain, the first write past Azure's window.
+    "pm-early": {
+      writes: chatWrites(MIXED_TEXT, 40, 30),
+      rows: { pii: () => ({ kind: "pii", ...MASKERS_ROW }), azure: (u) => azure(u, 1_000) },
+      gated: true,
+    },
+    // Aliyun (2,000) + Azure (10,000).
+    "pm-two-remote": {
+      writes: chatWrites(LONG_TEXT, 40, 1_000),
+      rows: { aliyun: (u) => aliyun(u, 2_000), azure: (u) => azure(u, 10_000) },
+    },
+    // A reasoning model: reasoning, a short answer start, more reasoning.
+    "pm-reasoning": {
+      writes: [
+        chatEvent({ role: "assistant" }) +
+          ["Let me think. ", "The report is long. ", "Summarise it. "].map(reasoning).join("") +
+          chatEvent({ content: "The report " }) +
+          reasoning("Then the detail."),
+        ...pieces(CLEAN_TEXT, 30).map((content) => chatEvent({ content })),
+        chatEvent({}, "stop"),
+        "data: [DONE]\n\n",
+      ],
+      rows: { pii: () => ({ kind: "pii", ...MASKERS_ROW }) },
+      gated: true,
+    },
+  };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    app = await spawnApp();
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    for (const [alias, c] of Object.entries(cases)) {
+      if (c.gated) gates[alias] = gate();
+      const up = await startOpenAiUpstream({
+        rawStreamFrames: c.writes,
+        ...(c.gated ? { afterFirstEvent: gates[alias]!.wait } : {}),
+      });
+      upstreams.push(up);
+      const pk = await seed.createProviderKey({ display_name: `${alias}-pk`, api_key: "sk-mock", api_base: `${up.baseUrl}/v1` });
+      const model = await seed.createModel({
+        display_name: alias,
+        provider: "openai",
+        model_name: "gpt-4o-mini",
+        provider_key_id: pk.id,
+      });
+      calls[alias] = {};
+      for (const [member, row] of Object.entries(c.rows)) {
+        const service = await startModeration();
+        services.push(service);
+        calls[alias]![member] = service.texts;
+        const g = await seed.createGuardrail(
+          { name: `${alias}-${member}`, enabled: true, hook_point: "output", ...row(service.url) },
+          { attach: false },
+        );
+        await seed.attachGuardrailToModel(g.id, model.id);
+      }
+    }
+    await seed.createApiKey({ key_hash: hash(CALLER), allowed_models: Object.keys(cases) });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    for (const g of Object.values(gates)) g.open();
+    await app?.exit();
+    await Promise.all(upstreams.map((u) => u.close()));
+    await Promise.all(services.map((s) => s.close()));
+  });
+
+  const chat = (model: string) =>
+    fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "report" }], stream: true }),
+    });
+
+  test("pii + Azure: nothing goes out until Azure's own window scans clean", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-wait");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    // 800 chars are with the gateway: past pii's window, short of Azure's.
+    expect(await sse.until((ev) => chatText(ev).length > 0, 1_500)).toBe(false);
+    expect(calls["pm-wait"]!.azure).toHaveLength(0);
+    gates["pm-wait"]!.open();
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(chatText(sse.events)).toBe(MIXED_MASKED);
+    // Azure is called once per its own 1,000-char window, not per pii's 256.
+    expect(calls["pm-wait"]!.azure).toHaveLength(Math.ceil(MIXED_TEXT.length / 1_000));
+    expect(calls["pm-wait"]!.azure!.join("")).toBe(MIXED_TEXT);
+  });
+
+  test("pii + Azure: text goes out once Azure's window scans clean, before the upstream ends", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-early");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    // 1,200 chars are with the gateway: Azure's first window is full.
+    expect(await sse.until((ev) => chatText(ev).length >= 200, 10_000)).toBe(true);
+    // No further than Azure scanned.
+    expect(chatText(sse.events).length).toBeLessThanOrEqual(1_000);
+    expect(MIXED_MASKED.startsWith(chatText(sse.events))).toBe(true);
+    gates["pm-early"]!.open();
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(chatText(sse.events)).toBe(MIXED_MASKED);
+    expect(calls["pm-early"]!.azure).toHaveLength(Math.ceil(MIXED_TEXT.length / 1_000));
+  });
+
+  test("Aliyun (2,000) + Azure (10,000): each called at its own cadence", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-two-remote");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(chatText(sse.events)).toBe(LONG_TEXT);
+    const { aliyun: aliyunCalls, azure: azureCalls } = calls["pm-two-remote"]!;
+    expect(aliyunCalls).toHaveLength(Math.ceil(LONG_TEXT.length / 2_000));
+    expect(azureCalls).toHaveLength(Math.ceil(LONG_TEXT.length / 10_000));
+    expect(aliyunCalls!.join("")).toBe(LONG_TEXT);
+    expect(azureCalls!.join("")).toBe(LONG_TEXT);
+  });
+
+  test("reasoning deltas reach the caller before any content window fills", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-reasoning");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    const reasoningText = (events: string[]) =>
+      events
+        .filter((e) => e !== "[DONE]")
+        .map((e) => JSON.parse(e) as { choices?: { delta?: { reasoning_content?: string } }[] })
+        .map((e) => e.choices?.[0]?.delta?.reasoning_content ?? "")
+        .join("");
+    const ahead = "Let me think. The report is long. Summarise it. ";
+    expect(await sse.until((ev) => reasoningText(ev) === ahead, 10_000), JSON.stringify(sse.events)).toBe(true);
+    // The answer has started but fills no window: it, and the reasoning
+    // after it, are still held.
+    expect(await sse.until((ev) => chatText(ev).length > 0 || reasoningText(ev) !== ahead, 1_000)).toBe(false);
+    gates["pm-reasoning"]!.open();
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(chatText(sse.events)).toBe(`The report ${CLEAN_TEXT}`);
+    expect(reasoningText(sse.events)).toBe(`${ahead}Then the detail.`);
+    // The reasoning held behind the answer's start follows it.
+    const firstContent = sse.events.findIndex((e) => e !== "[DONE]" && chatText([e]).length > 0);
+    const lateReasoning = sse.events.findIndex((e) => e.includes("Then the detail."));
+    expect(firstContent).toBeLessThan(lateReasoning);
   });
 });

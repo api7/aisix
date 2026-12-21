@@ -216,7 +216,7 @@ describe("a stream refused by the hold-back cap names the row whose cap it outgr
       content_mode: "metadata_only",
     });
 
-    const pii = (name: string, cap: number, onExceeded = "fail_closed") =>
+    const pii = (name: string, cap: number, onExceeded = "fail_closed", mode = "window") =>
       seed.createGuardrail(
         {
           name,
@@ -226,12 +226,15 @@ describe("a stream refused by the hold-back cap names the row whose cap it outgr
           detectors: [{ type: "email", action: "mask" }],
           max_buffer_bytes: cap,
           on_buffer_exceeded: onExceeded,
+          stream_processing_mode: mode,
         },
         { attach: false },
       );
     const loose = await pii(LOOSE, LOOSE_CAP);
     const tight = await pii(TIGHT, TIGHT_CAP);
     const open = await pii(OPEN_ROW, TIGHT_CAP, "fail_open");
+    // A window releases reasoning as it arrives; holding it takes buffer_full.
+    const tightWhole = await pii(`${TIGHT}-buffer-full`, TIGHT_CAP, "fail_closed", "buffer_full");
     const keyword = await seed.createGuardrail(
       {
         name: DEFAULT_CAP_ROW,
@@ -313,7 +316,7 @@ describe("a stream refused by the hold-back cap names the row whose cap it outgr
       [DUPLICATE_REASONING_ROUTE, DUPLICATE_REASONING_STREAM],
     ] as const) {
       const backing = await model(name, "openai", stream);
-      await attachBoth("model", backing.model.id);
+      await seed.attachGuardrailToModel(tightWhole.id, backing.model.id);
       const reasoningRoute = await seed.createPassthroughRoute({
         name,
         path_prefix: `/passthrough/${name}`,

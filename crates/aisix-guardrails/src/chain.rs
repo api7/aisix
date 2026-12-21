@@ -22,6 +22,7 @@ use aisix_core::models::{
 use crate::audit::GuardrailAuditLog;
 use crate::{
     Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentsOutcome, StreamOutputPolicy,
+    StreamWindowMember, WindowVouch,
 };
 
 /// One chain member: the runtime guardrail plus the operator-facing name
@@ -749,6 +750,56 @@ impl Guardrail for GuardrailChain {
                 StreamOutputPolicy::EndOfStreamCheck,
                 StreamOutputPolicy::stricter,
             )
+    }
+
+    /// Each output member on its own window; a member that holds nothing
+    /// (monitor mode) observes on the window the members fold to. Each is
+    /// handed out as a chain of that member alone, so its checks record and
+    /// attribute as this chain's do.
+    fn stream_window_members(&self) -> Vec<StreamWindowMember> {
+        let StreamOutputPolicy::Window {
+            size_chars,
+            overlap_chars,
+            ..
+        } = self.stream_output_policy()
+        else {
+            return Vec::new();
+        };
+        self.members
+            .iter()
+            .filter(|m| m.applies(false))
+            .map(|m| {
+                let (size_chars, overlap_chars, vouch) = match m.guardrail.stream_output_policy() {
+                    StreamOutputPolicy::Window {
+                        size_chars,
+                        overlap_chars,
+                        hold_tail,
+                        ..
+                    } => (
+                        size_chars,
+                        overlap_chars,
+                        if hold_tail {
+                            WindowVouch::ReleasePoint
+                        } else {
+                            WindowVouch::Scanned
+                        },
+                    ),
+                    _ => (size_chars, overlap_chars, WindowVouch::Observes),
+                };
+                StreamWindowMember {
+                    guardrail: Arc::new(GuardrailChain {
+                        members: vec![m.clone()],
+                        headroom: None,
+                        applied: Vec::new(),
+                        sink: self.sink.clone(),
+                        audit: self.audit.clone(),
+                    }),
+                    size_chars,
+                    overlap_chars,
+                    vouch,
+                }
+            })
+            .collect()
     }
 
     /// The earliest release point among the output members.
@@ -1548,6 +1599,57 @@ mod tests {
     use super::*;
     use crate::{KeywordBlocklist, KeywordRule};
     use aisix_gateway::{ChatMessage, FinishReason, Role, UsageStats};
+
+    /// Each output member of a window chain keeps its own window; one that
+    /// holds nothing observes on the folded window and vouches for nothing.
+    #[test]
+    fn window_members_keep_their_own_windows() {
+        struct Policy(StreamOutputPolicy);
+        #[async_trait]
+        impl Guardrail for Policy {
+            fn name(&self) -> &'static str {
+                "policy"
+            }
+            fn stream_output_policy(&self) -> StreamOutputPolicy {
+                self.0.clone()
+            }
+        }
+        let window = |size_chars, overlap_chars, hold_tail| {
+            Arc::new(Policy(StreamOutputPolicy::Window {
+                size_chars,
+                overlap_chars,
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+                hold_tail,
+            })) as Arc<dyn Guardrail>
+        };
+        let chain = GuardrailChain::new(vec![
+            window(256, 64, true),
+            window(2_000, 128, false),
+            Arc::new(Policy(StreamOutputPolicy::EndOfStreamCheck)),
+        ]);
+        let members: Vec<_> = chain
+            .stream_window_members()
+            .into_iter()
+            .map(|m| (m.size_chars, m.overlap_chars, m.vouch))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                (256, 64, WindowVouch::ReleasePoint),
+                (2_000, 128, WindowVouch::Scanned),
+                (256, 128, WindowVouch::Observes),
+            ]
+        );
+        let full = GuardrailChain::new(vec![
+            window(256, 64, true),
+            Arc::new(Policy(StreamOutputPolicy::BufferFull {
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+            })),
+        ]);
+        assert!(full.stream_window_members().is_empty());
+    }
 
     /// #1029: on an equal cap the entry names the member that runs first,
     /// and a windowed member never set the cap, so it is never named.

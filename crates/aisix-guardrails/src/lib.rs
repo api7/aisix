@@ -718,7 +718,9 @@ impl StreamOutputPolicy {
 
     /// Pick the stricter of two policies (used to fold a chain into one).
     /// Higher rank wins; ties break toward the tighter parameters
-    /// (smaller window). The hold cap folds within the winning rank only:
+    /// (smaller window). A relay releasing by window scans each member on
+    /// its own window instead ([`Guardrail::stream_window_members`]); the
+    /// folded window serves the members that only observe. The hold cap folds within the winning rank only:
     /// the smaller cap, and fail-closed unless every member of that rank
     /// fails open. A `buffer_full` member therefore sets the chain's cap on
     /// its own, and a `window` member's cap binds only a chain whose holding
@@ -754,6 +756,34 @@ impl StreamOutputPolicy {
         };
         winner.with_cap_of(&self).with_cap_of(&other)
     }
+}
+
+/// One output member of a chain whose streamed output is released by window
+/// ([`StreamOutputPolicy::Window`]), as [`Guardrail::stream_window_members`]
+/// hands it out: the member as a guardrail of its own, and the window it
+/// scans on.
+#[derive(Clone)]
+pub struct StreamWindowMember {
+    /// Checks only this member, reporting and attributing as the chain does.
+    pub guardrail: std::sync::Arc<dyn Guardrail>,
+    pub size_chars: usize,
+    pub overlap_chars: usize,
+    pub vouch: WindowVouch,
+}
+
+/// How far a [`StreamWindowMember`] vouches for the text it scanned clean.
+/// A relay releases only text every vouching member has vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVouch {
+    /// Vouches for nothing and is not waited for: a member that never
+    /// refuses a stream (`enforcement_mode: monitor`). It scans on the
+    /// window the chain's members fold to.
+    Observes,
+    /// Vouches for all it scanned clean.
+    Scanned,
+    /// Vouches up to its [`Guardrail::stream_release_point`] within what it
+    /// scanned clean (the `hold_tail` members).
+    ReleasePoint,
 }
 
 /// Default whole-response hold-back cap for output guardrails that don't
@@ -916,6 +946,15 @@ pub trait Guardrail: Send + Sync + 'static {
     /// whole. Default: `upto`, nothing held.
     fn stream_release_point(&self, _text: &str, upto: usize) -> usize {
         upto
+    }
+
+    /// The output members a relay releasing by window scans, each on its own
+    /// window; empty unless [`Self::stream_output_policy`] is a
+    /// [`StreamOutputPolicy::Window`]. Only [`GuardrailChain`] has members, so
+    /// the default is empty and a relay treats the guardrail as its own only
+    /// member.
+    fn stream_window_members(&self) -> Vec<StreamWindowMember> {
+        Vec::new()
     }
 
     /// Record that a held-back stream outgrew the effective

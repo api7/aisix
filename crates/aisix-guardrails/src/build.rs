@@ -1250,6 +1250,10 @@ impl Guardrail for LiveGuardrailChain {
         self.current().stream_release_point(text, upto)
     }
 
+    fn stream_window_members(&self) -> Vec<crate::StreamWindowMember> {
+        self.current().stream_window_members()
+    }
+
     fn runs_on_output(&self) -> bool {
         self.current().runs_on_output()
     }
