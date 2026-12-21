@@ -1,0 +1,123 @@
+import { createServer, type Server } from "node:http";
+import { pickFreePort } from "./ports.js";
+
+// Letters survive percent-encoding inside the signed form body, so
+// plain-letter markers are detectable in the raw request the mock receives.
+export const RISKY_MARKER = "aigblockmarker";
+export const WATCH_MARKER = "aigwatchmarker";
+export const MASK_MARKER = "aigmaskmarker";
+/** Answered `mask` with no `Desensitization`: nothing to rewrite with. */
+export const BARE_MASK_MARKER = "aigbaremaskmarker";
+
+export interface AigMockRequest {
+  action: string;
+  service: string;
+  sessionId?: string;
+  chatId?: string;
+  content: string;
+  raw: string;
+}
+
+export interface AigMock {
+  baseUrl: string;
+  requests: AigMockRequest[];
+  close(): Promise<void>;
+}
+
+// Minimal mock of the green-cip MultiModalGuard RPC endpoint. Parses the
+// form-urlencoded body, extracts Action + Service + the ServiceParameters
+// JSON (content / sessionId / chatId), and answers the documented
+// response shape with an overall Data.Suggestion. It does NOT verify the
+// signature — signature correctness is pinned by a known-vector unit
+// test in the dispatcher crate.
+export async function startAigMock(): Promise<AigMock> {
+  const requests: AigMockRequest[] = [];
+  const server: Server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
+    req.on("end", () => {
+      const params = new URLSearchParams(raw);
+      const action = params.get("Action") ?? "";
+      const service = params.get("Service") ?? "";
+      let content = "";
+      let sessionId: string | undefined;
+      let chatId: string | undefined;
+      try {
+        const sp = JSON.parse(params.get("ServiceParameters") ?? "{}");
+        content = typeof sp.content === "string" ? sp.content : "";
+        sessionId = typeof sp.sessionId === "string" ? sp.sessionId : undefined;
+        chatId = typeof sp.chatId === "string" ? sp.chatId : undefined;
+      } catch {
+        // leave defaults
+      }
+      requests.push({ action, service, sessionId, chatId, content, raw });
+
+      const bare = content.includes(BARE_MASK_MARKER);
+      const suggestion = content.includes(RISKY_MARKER)
+        ? "block"
+        : content.includes(MASK_MARKER) || bare
+          ? "mask"
+          : content.includes(WATCH_MARKER)
+            ? "watch"
+            : "pass";
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      const detail =
+        suggestion === "mask"
+          ? {
+              Type: "sensitiveData",
+              Level: "S2",
+              Suggestion: "mask",
+              Result: [
+                {
+                  Label: "1814",
+                  Level: "S2",
+                  // The doc-shaped desensitized rewrite of the submitted
+                  // content — what the DP must write back into the body.
+                  Ext: bare
+                    ? { SensitiveData: [BARE_MASK_MARKER] }
+                    : {
+                        Desensitization: content.replaceAll(MASK_MARKER, "[MASKED]"),
+                        SensitiveData: [MASK_MARKER],
+                      },
+                },
+              ],
+            }
+          : {
+              Type: "contentModeration",
+              Level: suggestion === "block" ? "high" : "none",
+              Suggestion: suggestion,
+              Result: [
+                {
+                  Label:
+                    suggestion === "block" ? "violent_incidents" : "nonLabel",
+                  Level: suggestion === "block" ? "high" : "none",
+                },
+              ],
+            };
+      res.end(
+        JSON.stringify({
+          Code: 200,
+          Message: "OK",
+          RequestId: "mock-aig-req-1",
+          Data: {
+            Detail: [detail],
+            Suggestion: suggestion,
+          },
+        }),
+      );
+    });
+  });
+  const port = await pickFreePort();
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+}
+
