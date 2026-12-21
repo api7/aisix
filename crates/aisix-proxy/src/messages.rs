@@ -5152,13 +5152,17 @@ where
             };
             // End of the stream: each member scans what it has not, then the
             // segment pass masks the held frames as the hold-back release does.
-            if let (None, false, Some(chain)) = (&refusal, released, output_guardrail.as_ref()) {
+            // An upstream failure with no output is the provider's answer,
+            // and reaches the client as such.
+            let judged = w.saw_output() || guard.usage().failure.is_none();
+            if let (None, false, Some(chain), true) = (&refusal, released, output_guardrail.as_ref(), judged) {
                 let rest = w.scan_rest(&window_synth).await;
                 if rest.is_some() || w.holds_text() {
                     let (verdict, hits) =
                         rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
                     guard.usage().monitor_hits.extend(hits);
                     let mut held = w.take_held();
+                    let original = held.clone();
                     let mut seg_counts = crate::redact::RedactionCounts::new();
                     let mut seg_hits = Vec::new();
                     let verdict = crate::redact::moderate_body(
@@ -5200,6 +5204,7 @@ where
                             held = rewritten;
                             crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, counts);
                         }
+                        let held = w.keep_frames(&original, held);
                         let mask = |t: &str| {
                             quiet_chain.as_ref().and_then(|c| {
                                 aisix_guardrails::Guardrail::redact_output_text(c, t).map(|r| r.text)
@@ -5214,6 +5219,10 @@ where
                     let (bytes, _) = w.finish(&held, &|_| None);
                     out.extend(bytes);
                 }
+            } else if refusal.is_none() && !released {
+                let held = w.take_held();
+                let (bytes, _) = w.finish(&held, &|_| None);
+                out.extend(bytes);
             }
             crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, w.take_counts());
             let sent_text = w.take_wire_text();

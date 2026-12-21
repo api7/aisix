@@ -2766,11 +2766,18 @@ async fn responses_cross_provider_to_target(
                 // Content capture (AISIX-Cloud#947): prompt captured up front,
                 // response assembled across the bridged stream into
                 // `comp.response_text` (empty when no exporter wants content
-                // or when the response was blocked before release).
+                // or when the response was blocked before release; a window
+                // hold's refused stream still reports what went out).
                 let captured_content = match (&captured_prompt_c, content_cap) {
-                    (Some(prompt), Some(cap)) if !comp.guardrail_blocked => Some(
-                        CapturedContent::new(prompt, &comp.response_text, cap as usize),
-                    ),
+                    (Some(prompt), Some(cap))
+                        if !comp.guardrail_blocked || comp.capture_refused =>
+                    {
+                        Some(CapturedContent::new(
+                            prompt,
+                            &comp.response_text,
+                            cap as usize,
+                        ))
+                    }
                     _ => None,
                 };
                 let attempt_elapsed = attempt_started.elapsed();
@@ -4003,10 +4010,24 @@ impl VerbatimWindow {
         guard: &mut ResponsesUsageGuard<F>,
         out: &mut Vec<u8>,
     ) -> Option<Refusal> {
+        // An upstream failure with no output is the provider's answer, and
+        // reaches the client as such.
+        let failed = guard
+            .parts()
+            .0
+            .as_ref()
+            .is_some_and(|u| u.failure.is_some());
+        if failed && !self.hold.saw_output() {
+            let held = self.hold.take_held();
+            self.sent(guard, &held);
+            out.extend(held);
+            return None;
+        }
         let model = self.upstream_model.clone();
         let synth = |t: String| crate::guardrail_stream::synth_chat_response(&model, t);
         let rest = self.hold.scan_rest(&synth).await;
         let mut held = self.hold.take_held();
+        let original = held.clone();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
                 rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -4061,6 +4082,7 @@ impl VerbatimWindow {
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
         }
+        let held = self.hold.keep_frames(&original, held);
         let quiet = &self.quiet_chain;
         let mask =
             |t: &str| aisix_guardrails::Guardrail::redact_output_text(quiet, t).map(|r| r.text);

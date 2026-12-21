@@ -341,6 +341,9 @@ impl<K: Ord + Clone> WindowHold<K> {
         if texts.is_empty() {
             texts.push("");
         }
+        // Readings of one carrier that agree are one guardrail input.
+        let mut seen = std::collections::HashSet::new();
+        texts.retain(|t| seen.insert(*t));
         let mut verdict = GuardrailVerdict::Allow;
         for t in texts {
             let (v, h) = guardrail
@@ -375,6 +378,14 @@ impl<K: Ord + Clone> WindowHold<K> {
             for m in &mut self.members {
                 m.fresh += chars;
             }
+            self.channels.entry(key).or_default().text.push_str(text);
+        }
+    }
+
+    /// [`Self::push`] text that is another reading of text already pushed
+    /// for this event: held and scanned, but not counted toward a window.
+    pub(crate) fn push_again(&mut self, key: K, text: &str) {
+        if !text.is_empty() {
             self.channels.entry(key).or_default().text.push_str(text);
         }
     }

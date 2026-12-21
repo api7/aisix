@@ -478,6 +478,11 @@ impl FrameWindow {
         })
     }
 
+    /// Whether the stream carried any text or tool call, held or sent.
+    pub(crate) fn saw_output(&self) -> bool {
+        self.holds_text() || !self.sent.is_empty() || !self.tool_text.is_empty()
+    }
+
     /// The held frames, for the end-of-stream segment pass to rewrite.
     pub(crate) fn take_held(&mut self) -> Vec<u8> {
         self.pending.drain(..).flat_map(|h| h.raw).collect()
@@ -488,6 +493,65 @@ impl FrameWindow {
     /// client received that channel, whether that pass left it as the
     /// upstream sent it or rewrote it with `mask` (the chain's local mask).
     /// Also returns the text frames' text, for the content capture.
+    /// Keep the bytes a wire redactor need not have changed: each text
+    /// channel's masked text goes back over the frames of `original` that
+    /// carried it, and reasoning frames stay as they were; every other frame
+    /// is taken from `rewritten`. `rewritten` as is when the frames no
+    /// longer line up.
+    pub(crate) fn keep_frames(&self, original: &[u8], rewritten: Vec<u8>) -> Vec<u8> {
+        let mut was: Vec<Held> = split_frames(original)
+            .into_iter()
+            .map(|f| Held {
+                class: self.classify(&f),
+                raw: f,
+            })
+            .collect();
+        let now: Vec<Held> = split_frames(&rewritten)
+            .into_iter()
+            .map(|f| Held {
+                class: self.classify(&f),
+                raw: f,
+            })
+            .collect();
+        if was.len() != now.len()
+            || was
+                .iter()
+                .zip(&now)
+                .any(|(a, b)| a.text().map(|(k, _)| k) != b.text().map(|(k, _)| k))
+        {
+            return rewritten;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for h in &was {
+            if let Some((k, _)) = h.text() {
+                if !keys.iter().any(|x| x == k) {
+                    keys.push(k.to_owned());
+                }
+            }
+        }
+        for key in keys {
+            let at: Vec<usize> = (0..was.len())
+                .filter(|&i| was[i].text().is_some_and(|(k, _)| k == key))
+                .collect();
+            let masked: String = at.iter().map(|&i| now[i].text().unwrap().1).collect();
+            let texts: Vec<&str> = at.iter().map(|&i| was[i].text().unwrap().1).collect();
+            if texts.concat() == masked {
+                continue;
+            }
+            let parts = distribute(&texts, &masked);
+            for (i, part) in at.into_iter().zip(parts) {
+                set_text(&mut was[i], part);
+            }
+        }
+        was.into_iter()
+            .zip(now)
+            .flat_map(|(a, b)| match a.class {
+                FrameClass::Text { .. } | FrameClass::Reasoning => a.raw,
+                _ => b.raw,
+            })
+            .collect()
+    }
+
     pub(crate) fn finish(&mut self, raw: &[u8], mask: Mask<'_>) -> (Vec<u8>, String) {
         let held: Vec<Held> = split_frames(raw)
             .into_iter()

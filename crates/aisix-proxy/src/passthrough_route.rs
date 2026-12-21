@@ -7112,8 +7112,20 @@ fn push_window_text(
     supplemental_seq: &mut usize,
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
+    let mut carriers: Vec<&str> = Vec::new();
     for c in text.continuations.iter().filter(|c| !c.text.is_empty()) {
-        w.push(c.key.clone(), &c.text);
+        // A carrier is read more than once (a duplicated JSON key's first
+        // and last value); its text counts toward a window once.
+        let carrier = c
+            .key
+            .rsplit_once(':')
+            .map_or(c.key.as_str(), |(base, _)| base);
+        if carriers.contains(&carrier) {
+            w.push_again(c.key.clone(), &c.text);
+        } else {
+            carriers.push(carrier);
+            w.push(c.key.clone(), &c.text);
+        }
         spans.push((c.key.clone(), c.text.len()));
     }
     for v in text.supplemental.iter().filter(|v| !v.is_empty()) {

@@ -1347,6 +1347,12 @@ impl TranscriptWindow {
     /// End of stream: each member scans what it has not, then the segment
     /// pass masks the held frames; what passes is appended to `out`.
     async fn finish(&mut self, obs: &mut StreamedTranscript, out: &mut Vec<u8>) -> Option<Refusal> {
+        // An upstream failure with no output is the provider's answer, and
+        // reaches the client as such.
+        if obs.failure.is_some() && !self.hold.saw_output() {
+            out.extend(self.hold.take_held());
+            return None;
+        }
         let rest = {
             let model = self.model.clone();
             let synth = move |text: String| ChatResponse {

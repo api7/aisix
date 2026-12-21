@@ -2950,6 +2950,9 @@ pub struct ResponsesStreamCompletion {
     /// wants full content (bounded to the capture cap). Empty otherwise.
     /// Read by the on_complete telemetry closure; never reaches the CP sink.
     pub response_text: String,
+    /// Set under a window hold, whose `response_text` is what went out plus
+    /// the held text masked: a refused stream still reports it.
+    pub capture_refused: bool,
     /// Which of the prompt and completion counts a usage frame reported.
     pub usage_reported: aisix_gateway::ReportedCounts,
     /// True when the Drop guard filled any token counter from the local
@@ -3136,6 +3139,7 @@ pub fn build_responses_bridge_stream(
         let mut upstream = upstream;
         let mut first_chunk_seen = false;
         let mut buffering = output_guardrail.is_some() && hold_back && !windowed;
+        guard.comp().capture_refused = windowed;
         // Under a window: the chunks it holds, and the tool-call text every
         // window scans whole, bounded by the policy's cap.
         let mut held_chunks: Vec<ChatChunk> = Vec::new();
@@ -3532,7 +3536,7 @@ pub fn build_responses_bridge_stream(
         // as a success; failing it with a retryable code lets the client
         // retry the turn. Accounted exactly like a mid-stream upstream
         // failure: the usage record comes from the Drop guard.
-        if !encoder.is_finished() && !encoder.has_output() {
+        if !encoder.is_finished() && !encoder.has_output() && !overflowed {
             tracing::warn!(
                 model = %model_label,
                 "streaming /v1/responses (cross-provider) upstream returned an empty stream",
