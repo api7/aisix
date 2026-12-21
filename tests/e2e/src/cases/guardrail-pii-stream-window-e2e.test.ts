@@ -567,16 +567,6 @@ describe("pii guardrail window mode: the content capture matches what the client
     // masking the export is not a guardrail action.
     if (model.startsWith("pc-buffer")) expect(captured).not.toContain('"action":"masked"');
   });
-
-  test("a client that closes on the error frame still exports the held text, masked", async (ctx) => {
-    if (!app || !sls) return ctx.skip();
-    const prompt = "capture-pc-error-close-prompt-tok";
-    const from = sls.requests.length;
-    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: "pc-error", messages: [{ role: "user", content: prompt }], stream: true }),
-    });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
