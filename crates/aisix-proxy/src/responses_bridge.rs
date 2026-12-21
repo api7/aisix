@@ -3310,6 +3310,7 @@ pub fn build_responses_bridge_stream(
                                     crate::chunk_window::WindowStep::Released(chunks) => release = chunks,
                                     end => window_end = Some(end),
                                 }
+                                held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
                             }
                         }
                     }
@@ -3323,6 +3324,7 @@ pub fn build_responses_bridge_stream(
                                 crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                             }
                             release.append(&mut held_chunks);
+                            held_bytes.clear();
                         }
                         Some(crate::chunk_window::WindowStep::OverCap { .. }) => {
                             overflowed = true;

@@ -114,11 +114,14 @@ pub(crate) enum FrameEnd {
 /// The frames a relay holds under a [`StreamOutputPolicy::Window`] chain.
 pub(crate) struct FrameWindow {
     hold: WindowHold<String>,
+    chain: Arc<dyn Guardrail>,
     hold_tools: bool,
     cap: Option<(usize, bool)>,
     classify: Classify,
     pending: Vec<Held>,
     held: HeldBuffer,
+    /// `pending`'s share of the process-wide hold-back gauge.
+    gauge: crate::held_content::HeldBytes,
     tool_text: String,
     tool_text_cap: Option<(usize, bool)>,
     sent: BTreeMap<String, Sent>,
@@ -139,10 +142,12 @@ impl FrameWindow {
         Some(Self {
             hold_tools: hold.holds_tail(),
             hold,
+            chain: Arc::clone(chain),
             cap: policy.hold_cap(),
             classify,
             pending: Vec::new(),
             held: HeldBuffer::default(),
+            gauge: crate::held_content::HeldBytes::default(),
             tool_text: String::new(),
             tool_text_cap: policy.hold_cap(),
             sent: BTreeMap::new(),
@@ -169,6 +174,30 @@ impl FrameWindow {
             .map_or(FrameClass::Other, |v| (self.classify)(&v))
     }
 
+    /// Collect tool-call text for the end-of-stream scan, within the cap.
+    /// Past a fail-closed cap the stream is refused; past a fail-open one the
+    /// text is no longer collected, and the skipped scan is recorded.
+    fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
+        let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
+        self.tool_text.push_str(text);
+        if self.tool_text.len() <= max_buffer_bytes {
+            return None;
+        }
+        if !fail_open {
+            return Some(FrameStep::OverCap {
+                max_buffer_bytes,
+                fail_open,
+            });
+        }
+        self.tool_text_cap = None;
+        self.tool_text.clear();
+        crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
+        if bypass.is_empty() {
+            *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
+        }
+        None
+    }
+
     /// Hold the complete frame `raw` and scan whatever window is now due.
     /// `synth` builds the response a scan reads; monitor observations go to
     /// `hits`, a bypass reason to `bypass` (when empty). A frame that need
@@ -188,7 +217,9 @@ impl FrameWindow {
                  document; dropping it rather than releasing it past the output guardrail \
                  (its text is still scanned)",
             );
-            self.tool_text.push_str(&text);
+            if let Some(over) = self.push_tool_text(&text, bypass) {
+                return over;
+            }
             return FrameStep::Send(Vec::new());
         }
         let class = self.classify(&raw);
@@ -206,25 +237,9 @@ impl FrameWindow {
                     .upstream
                     .push_str(text);
             }
-            FrameClass::Tool(text) if self.tool_text_cap.is_some() => {
-                self.tool_text.push_str(text);
-                if let Some((max_buffer_bytes, fail_open)) = self
-                    .tool_text_cap
-                    .filter(|(cap, _)| self.tool_text.len() > *cap)
-                {
-                    if !fail_open {
-                        return FrameStep::OverCap {
-                            max_buffer_bytes,
-                            fail_open,
-                        };
-                    }
-                    // Past a fail-open cap the tool-call text is no longer
-                    // collected; the windows go on without it.
-                    self.tool_text_cap = None;
-                    self.tool_text.clear();
-                    if bypass.is_empty() {
-                        *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
-                    }
+            FrameClass::Tool(text) => {
+                if let Some(over) = self.push_tool_text(text, bypass) {
+                    return over;
                 }
             }
             _ => {}
@@ -250,6 +265,7 @@ impl FrameWindow {
             };
             self.held.hold(content, raw.len());
         }
+        self.gauge.add(raw.len());
         self.pending.push(Held { raw, class });
         if let Some((max_buffer_bytes, fail_open)) = self
             .cap
@@ -363,6 +379,7 @@ impl FrameWindow {
         let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
         let (whole, _) = walk(&limits);
         let frames: Vec<Held> = self.pending.drain(..whole).collect();
+        self.sync_gauge();
         self.emit(frames, &released)
     }
 
@@ -457,6 +474,12 @@ impl FrameWindow {
                 set_text(&mut self.pending[i], part);
             }
         }
+        self.sync_gauge();
+    }
+
+    fn sync_gauge(&mut self) {
+        self.gauge
+            .set(self.pending.iter().map(|h| h.raw.len()).sum());
     }
 
     /// End of stream: write the held rewrites over the held frames, then
@@ -485,6 +508,7 @@ impl FrameWindow {
 
     /// The held frames, for the end-of-stream segment pass to rewrite.
     pub(crate) fn take_held(&mut self) -> Vec<u8> {
+        self.gauge.clear();
         self.pending.drain(..).flat_map(|h| h.raw).collect()
     }
 

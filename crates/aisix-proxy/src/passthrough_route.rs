@@ -7147,17 +7147,18 @@ fn release_window_frames(
     let walk = |limits: &std::collections::BTreeMap<String, usize>| {
         let mut used: std::collections::BTreeMap<String, usize> = Default::default();
         let mut whole = 0;
-        'frames: for f in frames {
+        for f in frames {
+            let mut next = used.clone();
             for (key, len) in &f.spans {
-                let room =
-                    limits.get(key).copied().unwrap_or(0) - used.get(key).copied().unwrap_or(0);
-                if *len > room {
-                    break 'frames;
-                }
+                *next.entry(key.clone()).or_default() += len;
             }
-            for (key, len) in &f.spans {
-                *used.entry(key.clone()).or_default() += len;
+            if next
+                .iter()
+                .any(|(key, n)| *n > limits.get(key).copied().unwrap_or(0))
+            {
+                break;
             }
+            used = next;
             whole += 1;
         }
         (whole, used)

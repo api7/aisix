@@ -5116,6 +5116,9 @@ where
             let mut hits = Vec::new();
             let mut bypass = String::new();
             let (mut out, end) = w.offer_all(&tail, &window_synth, &mut hits, &mut bypass).await;
+            // What the tail released goes out ahead of anything still held.
+            let tail_text = w.take_wire_text();
+            capture_text(guard.usage(), content_cap, &tail_text);
             guard.usage().monitor_hits.extend(hits);
             guard.usage().reached_end = true;
             let mut refusal: Option<(Option<String>, Option<String>)> = match end {
