@@ -11,6 +11,7 @@ import {
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForSlsLog,
   waitForToken,
   type MockSls,
   type OpenAiUpstream,
@@ -633,6 +634,27 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const dropped = relay.frames(pieces(text(`Reach ${EMAIL}`), 7));
     cases[`${r}-error`] = { relay: r, frames: dropped, rows: [ROW], disconnect: dropped.length - 3 };
   }
+  // Tool-call arguments past a fail-open cap go out unscanned, on the
+  // record. A block-only row holds no text tail, so only the arguments it
+  // collects for its end-of-stream scan reach the cap.
+  const ARGS = Array.from({ length: 12 }, (_, i) => `{"n${i}":"${"a".repeat(40)}"}`.slice(0, 50));
+  const OPEN_ROW = (u: string) => azure(u, 1_000, { max_buffer_bytes: 200, on_buffer_exceeded: "fail_open" });
+  const anthropicTool = [
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "lookup", input: {} } }),
+    ...ARGS.map((partial_json) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json } })),
+    anth("content_block_stop", { index: 1 }),
+  ];
+  const nat = RELAYS["msg-nat"]!.frames(pieces(text("Done. "), 7));
+  cases["msg-nat-toolopen"] = { relay: "msg-nat", frames: [...nat.slice(0, -2), ...anthropicTool, ...nat.slice(-2)], rows: [OPEN_ROW] };
+  const responses = RELAYS["resp-nat"]!.frames(pieces(text("Done. "), 7));
+  const respTool = [
+    `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "" } })}\n\n`,
+    ...ARGS.map(
+      (delta) =>
+        `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta })}\n\n`,
+    ),
+  ];
+  cases["resp-nat-toolopen"] = { relay: "resp-nat", frames: [...responses.slice(0, -1), ...respTool, ...responses.slice(-1)], rows: [OPEN_ROW] };
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -662,7 +684,31 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     await sls?.close();
   });
 
-  test.for(Object.keys(cases))("(f) %s", async (alias, ctx) => {
+  test.for(["msg-nat-toolopen", "resp-nat-toolopen"])("%s: a fail-open cap on tool-call arguments is recorded as a bypass", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const res = await send(env.app, alias, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(relay.done(sse.events())).toBe(true);
+    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
+    expect(log.get("guardrail_bypassed_reason")).toBe("output_buffer_exceeded");
+    expect(log.get("guardrail_blocked") ?? "false").toBe("false");
+  });
+
+  test.for(WINDOWED)("%s: a refused stream is recorded as a guardrail block", async (r, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const alias = `${r}-block`;
+    const res = await send(env.app, alias, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    await new Reader(res.body!.getReader()).rest();
+    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
+    expect(log.get("guardrail_blocked")).toBe("true");
+    expect(log.get("error_class")).toBe("content_filter");
+  });
+
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
