@@ -8642,6 +8642,21 @@ mod refusal_capture_tests {
         }
     }
 
+    fn pii() -> Arc<dyn aisix_guardrails::Guardrail> {
+        Arc::new(
+            aisix_guardrails::PiiGuardrail::new(
+                vec![
+                    aisix_guardrails::builtin_rule("email", aisix_guardrails::PiiAction::Mask)
+                        .unwrap(),
+                ],
+                aisix_core::models::GuardrailHookPoint::Output,
+                1 << 20,
+                false,
+            )
+            .with_stream_window(8, 2),
+        )
+    }
+
     fn chunk(text: &str) -> Result<aisix_gateway::ChatChunk, BridgeError> {
         Ok(aisix_gateway::ChatChunk {
             id: "chatcmpl-x".to_owned(),
@@ -8661,12 +8676,12 @@ mod refusal_capture_tests {
     /// does) or read to its end.
     async fn capture(close_at_refusal: bool) -> String {
         let chain: Arc<dyn aisix_guardrails::Guardrail> =
-            Arc::new(GuardrailChain::new(vec![Arc::new(Bomb)]));
+            Arc::new(GuardrailChain::new(vec![Arc::new(Bomb), pii()]));
         let upstream: aisix_gateway::ChatChunkStream = futures::stream::iter(vec![
             chunk("hello "),
             chunk("world "),
             chunk("ka"),
-            chunk("bomb!"),
+            chunk("bomb jo@example.com!"),
             chunk(" never sent"),
         ])
         .chain(futures::stream::pending())
@@ -8714,12 +8729,14 @@ mod refusal_capture_tests {
     #[tokio::test]
     async fn the_held_text_is_captured_once_before_a_refusal_frame() {
         for close_at_refusal in [true, false] {
+            // The held text, its email masked, exactly once.
             let text = capture(close_at_refusal).await;
-            assert_eq!(
-                text.matches("bomb").count(),
-                1,
+            let once = |s: &str| text.matches(s).count() == 1;
+            assert!(
+                once("bomb") && once("[EMAIL_REDACTED]"),
                 "{close_at_refusal}: {text:?}"
             );
+            assert!(!text.contains("jo@example.com"), "{text:?}");
         }
     }
 }
