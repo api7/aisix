@@ -880,8 +880,17 @@ struct StreamedTranscript {
     /// The upstream failure that ended the stream after its `200` went out:
     /// a transport error, a read timeout, or an in-band error envelope.
     failure: Option<crate::attempt::StreamFailure>,
-    /// End-of-stream monitor observations (AISIX-Cloud#1010).
+    /// End-of-stream monitor observations (AISIX-Cloud#1010), or a window
+    /// hold's.
     output_hits: Vec<aisix_core::GuardrailMonitorHit>,
+    /// Under a window hold: the transcript as it went out (the held text
+    /// masked, when a refusal or failure stopped it), bounded by the
+    /// content cap.
+    wire: Option<String>,
+    /// Set when a window refused the stream.
+    refusal: Option<crate::attempt::StreamRefusal>,
+    /// Masks a window applied to what went out.
+    output_redactions: crate::redact::RedactionCounts,
 }
 
 impl StreamedTranscript {
@@ -889,7 +898,19 @@ impl StreamedTranscript {
     /// the content capture. The capture is capped at its own limit on top
     /// of this one.
     fn text(&self) -> &str {
+        if let Some(wire) = &self.wire {
+            return wire;
+        }
         self.terminal.as_deref().unwrap_or(&self.deltas)
+    }
+
+    /// Append to the transcript a window hold let out, within `cap`.
+    fn push_wire(&mut self, text: &str, cap: usize) {
+        let wire = self.wire.get_or_insert_with(String::new);
+        if wire.len() < cap {
+            let room = cap - wire.len();
+            wire.push_str(truncate_on_char_boundary(text, room));
+        }
     }
 
     fn record_in_band_failure(&mut self, value: &Value) -> bool {
@@ -1021,6 +1042,9 @@ fn transcription_relay<S, F>(
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     content_cap: Option<u32>,
     eos_scan: Option<crate::guardrail_stream::EosOutputScan>,
+    // Set under a window output policy: frames go out as each window scans
+    // clean.
+    mut window: Option<TranscriptWindow>,
     on_complete: F,
 ) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send
 where
@@ -1053,6 +1077,11 @@ where
             crate::messages::MAX_SSE_FRAME_BUF_BYTES,
         ));
         futures::pin_mut!(upstream);
+        if window.is_some() {
+            guard.observed().wire = Some(String::new());
+        }
+        // Under a window: the bytes of a frame still arriving.
+        let mut partial: Vec<u8> = Vec::new();
         while let Some(item) = upstream.next().await {
             if matches!(&item, Ok(bytes) if !bytes.is_empty()) {
                 guard
@@ -1081,10 +1110,84 @@ where
                     &crate::dispatch::reqwest_error_to_bridge(e, started),
                 );
             }
+            if let Some(win) = window.as_mut() {
+                let bytes = match &item {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        win.capture_held(guard.observed());
+                        yield item;
+                        return;
+                    }
+                };
+                partial.extend_from_slice(bytes);
+                let mut complete: Vec<u8> = Vec::new();
+                while let Some(end) = aisix_gateway::sse::find_frame_end(&partial) {
+                    complete.extend(partial.drain(..end));
+                }
+                let (out, mut refusal, live) = win.offer(guard.observed(), &complete).await;
+                if !out.is_empty() {
+                    yield Ok(Bytes::from(out));
+                }
+                if refusal.is_none() && !live && partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                    // Held text cannot be released past a frame no scan
+                    // can read.
+                    tracing::warn!(
+                        guardrail_hook = "output",
+                        buffered = partial.len(),
+                        "streaming transcription buffered an unterminated SSE frame past the cap; \
+                         failing closed rather than releasing it unscanned",
+                    );
+                    refusal = Some((None, Some(crate::error::TAG_UNSCANNABLE_BODY.to_owned())));
+                }
+                if let Some((name, unavailable)) = refusal {
+                    yield Ok(win.refuse(guard.observed(), name.as_deref(), unavailable.as_deref()));
+                    return;
+                }
+                if live {
+                    // A fail-open cap let out what was held: the rest goes
+                    // out as it arrives.
+                    window = None;
+                    if !partial.is_empty() {
+                        yield Ok(Bytes::from(std::mem::take(&mut partial)));
+                    }
+                }
+                continue;
+            }
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
             crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
+        }
+        if let Some(mut win) = window.take() {
+            if let Some(mut d) = decoder.take() {
+                observe_transcript_events(
+                    guard.observed(),
+                    &d.finish().ok().flatten().into_iter().collect::<Vec<_>>(),
+                    text_cap,
+                );
+            }
+            // A final frame the upstream never terminated is completed and
+            // offered like the rest.
+            if !partial.is_empty() {
+                partial.extend_from_slice(if partial.ends_with(b"\n") { b"\n" } else { b"\n\n" });
+            }
+            let (mut out, refusal, _) = win.offer(guard.observed(), &partial).await;
+            guard.observed().reached_end = true;
+            let refusal = match refusal {
+                Some(r) => Some(r),
+                None => win.finish(guard.observed(), &mut out).await,
+            };
+            if !out.is_empty() {
+                yield Ok(Bytes::from(out));
+            }
+            if let Some((name, unavailable)) = refusal {
+                yield Ok(win.refuse(guard.observed(), name.as_deref(), unavailable.as_deref()));
+                return;
+            }
+            if let Some((f, observed)) = guard.slot.take() {
+                f(observed);
+            }
+            return;
         }
         if let Some(mut d) = decoder.take() {
             observe_transcript_events(
@@ -1112,6 +1215,250 @@ where
             f(observed);
         }
     })
+}
+
+/// How a window hold reads a transcription frame: the deltas are the one
+/// text channel; `transcript.text.done` repeats it whole.
+fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
+    match (
+        v.get("type").and_then(Value::as_str),
+        v.get("delta").and_then(Value::as_str),
+    ) {
+        (Some("transcript.text.delta"), Some(delta)) => crate::sse_window::FrameClass::Text {
+            key: "transcript".to_owned(),
+            text: delta.to_owned(),
+            path: &["delta"],
+        },
+        _ => crate::sse_window::FrameClass::Other,
+    }
+}
+
+type Refusal = (Option<String>, Option<String>);
+
+/// The window hold of a streamed transcription.
+struct TranscriptWindow {
+    hold: crate::sse_window::FrameWindow,
+    chain: std::sync::Arc<aisix_guardrails::GuardrailChain>,
+    /// Masks the content capture's held text; records nothing on the request.
+    capture_chain: Option<aisix_guardrails::GuardrailChain>,
+    /// Recomputes masks already applied, to find the frames that repeat a
+    /// masked text; records nothing on the request.
+    quiet_chain: aisix_guardrails::GuardrailChain,
+    model: String,
+    content_cap: usize,
+}
+
+impl TranscriptWindow {
+    fn new(
+        chain: &std::sync::Arc<aisix_guardrails::GuardrailChain>,
+        content_cap: Option<u32>,
+        model: &str,
+    ) -> Option<Self> {
+        let policy = aisix_guardrails::Guardrail::stream_output_policy(chain.as_ref());
+        let dyn_chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
+        let hold =
+            crate::sse_window::FrameWindow::new(&dyn_chain, &policy, transcript_frame_class)?;
+        Some(Self {
+            hold,
+            chain: std::sync::Arc::clone(chain),
+            capture_chain: content_cap.map(|_| chain.without_audit()),
+            quiet_chain: chain.without_audit(),
+            model: model.to_owned(),
+            content_cap: content_cap.map_or(0, |cap| cap as usize),
+        })
+    }
+
+    /// Offer complete frames. Returns what goes out, the refusal that ends
+    /// the stream, if any, and whether the rest goes out live (a fail-open
+    /// cap released what was held).
+    async fn offer(
+        &mut self,
+        obs: &mut StreamedTranscript,
+        raw: &[u8],
+    ) -> (Vec<u8>, Option<Refusal>, bool) {
+        let mut hits = Vec::new();
+        let mut bypass = String::new();
+        let model = self.model.clone();
+        let synth = move |text: String| ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: String::new(),
+            model: model.clone(),
+            message: ChatMessage::assistant(text),
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        let (mut out, end) = self
+            .hold
+            .offer_all(raw, synth, &mut hits, &mut bypass)
+            .await;
+        obs.output_hits.extend(hits);
+        crate::redact::merge_counts(&mut obs.output_redactions, self.hold.take_counts());
+        obs.push_wire(&self.hold.take_wire_text(), self.content_cap);
+        let mut live = false;
+        let refusal = match end {
+            None => None,
+            Some(crate::sse_window::FrameEnd::Blocked {
+                reason,
+                guardrail_name,
+                unavailable,
+            }) => {
+                tracing::warn!(
+                    guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                    guardrail_hook = "output",
+                    model = %self.model,
+                    reason = %reason,
+                    "guardrail blocked streaming audio transcript (window)",
+                );
+                Some((guardrail_name, unavailable))
+            }
+            Some(crate::sse_window::FrameEnd::OverCap {
+                max_buffer_bytes,
+                fail_open: false,
+                ..
+            }) => {
+                tracing::warn!(
+                    guardrail_name = crate::guardrail_stream::output_buffer_owner(self.chain.as_ref()),
+                    guardrail_hook = "output",
+                    model = %self.model,
+                    max_buffer_bytes,
+                    "streaming audio transcript exceeded buffer cap; failing closed",
+                );
+                aisix_guardrails::Guardrail::record_output_buffer_exceeded(self.chain.as_ref());
+                Some((
+                    None,
+                    Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned()),
+                ))
+            }
+            Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
+                crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
+                obs.push_wire(&self.hold.held_text(), self.content_cap);
+                obs.push_wire(&self.hold.text_of(&rest), self.content_cap);
+                out.extend(self.hold.take_held());
+                out.extend(rest);
+                live = true;
+                None
+            }
+        };
+        (out, refusal, live)
+    }
+
+    /// End of stream: each member scans what it has not, then the segment
+    /// pass masks the held frames; what passes is appended to `out`.
+    async fn finish(&mut self, obs: &mut StreamedTranscript, out: &mut Vec<u8>) -> Option<Refusal> {
+        let rest = {
+            let model = self.model.clone();
+            let synth = move |text: String| ChatResponse {
+                logprobs: None,
+                more_choices: Vec::new(),
+                id: String::new(),
+                model: model.clone(),
+                message: ChatMessage::assistant(text),
+                finish_reason: FinishReason::Stop,
+                usage: UsageStats::default(),
+                service_tier: None,
+            };
+            self.hold.scan_rest(&synth).await
+        };
+        let mut held = self.hold.take_held();
+        if rest.is_some() || !held.is_empty() {
+            let (verdict, hits) =
+                rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
+            obs.output_hits.extend(hits);
+            let mut seg_counts = crate::redact::RedactionCounts::new();
+            let mut seg_hits = Vec::new();
+            let verdict = crate::redact::moderate_body(
+                self.chain.as_ref(),
+                crate::redact::Direction::Output,
+                None,
+                verdict,
+                &mut seg_counts,
+                &mut seg_hits,
+                |g| match crate::sse_window::redact_frames(&held, transcript_frame_class, g) {
+                    Some((rewritten, counts)) => {
+                        held = rewritten;
+                        counts
+                    }
+                    None => crate::redact::RedactionCounts::new(),
+                },
+            )
+            .await;
+            obs.output_hits.extend(seg_hits);
+            crate::redact::merge_counts(&mut obs.output_redactions, seg_counts);
+            if let aisix_guardrails::GuardrailVerdict::Block {
+                reason,
+                guardrail_name,
+                unavailable,
+            } = verdict
+            {
+                tracing::warn!(
+                    guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                    guardrail_hook = "output",
+                    model = %self.model,
+                    reason = %reason,
+                    "guardrail blocked streaming audio transcript",
+                );
+                let (_, mut text) = self.hold.finish(&held, &|_| None);
+                if let Some(c) = self.capture_chain.as_ref() {
+                    crate::redact::redact_captured_output(c, &mut text);
+                    obs.push_wire(&text, self.content_cap);
+                }
+                return Some((guardrail_name, unavailable));
+            }
+            if let Some((rewritten, counts)) =
+                crate::sse_window::redact_frames(&held, transcript_frame_class, self.chain.as_ref())
+            {
+                held = rewritten;
+                crate::redact::merge_counts(&mut obs.output_redactions, counts);
+            }
+        }
+        let quiet = &self.quiet_chain;
+        let mask =
+            |t: &str| aisix_guardrails::Guardrail::redact_output_text(quiet, t).map(|r| r.text);
+        let (bytes, text) = self.hold.finish(&held, &mask);
+        crate::redact::merge_counts(&mut obs.output_redactions, self.hold.take_counts());
+        obs.push_wire(&self.hold.take_wire_text(), self.content_cap);
+        obs.push_wire(&text, self.content_cap);
+        out.extend(bytes);
+        None
+    }
+
+    /// The held text, masked by the chain's local rules, into the content
+    /// capture of a stream that stops on a refusal or an upstream error.
+    fn capture_held(&mut self, obs: &mut StreamedTranscript) {
+        let Some(chain) = self.capture_chain.as_ref() else {
+            return;
+        };
+        let mut text = self.hold.held_text();
+        crate::redact::redact_captured_output(chain, &mut text);
+        obs.push_wire(&text, self.content_cap);
+    }
+
+    /// Record the refusal and render the error event that ends the stream.
+    fn refuse(
+        &mut self,
+        obs: &mut StreamedTranscript,
+        guardrail_name: Option<&str>,
+        unavailable: Option<&str>,
+    ) -> Bytes {
+        self.capture_held(obs);
+        let refusal = obs
+            .refusal
+            .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
+        obs.failure
+            .get_or_insert_with(|| crate::attempt::StreamFailure {
+                status: 422,
+                error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
+                error_message: refusal.error_message.clone(),
+            });
+        let frame = format!(
+            "event: error\ndata: {}\n\n",
+            crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
+        );
+        crate::error::note_client_error_frame(&frame);
+        Bytes::from(frame)
+    }
 }
 
 /// Fold one batch of decoded SSE events into the running observation, all
@@ -1305,9 +1652,18 @@ async fn multipart_dispatch(
     // monitor-only chain resolves to `EndOfStreamCheck`: it can never
     // block, so it must NOT change delivery (AISIX-Cloud#1010) and takes
     // the live path, scanning once at end-of-stream.
+    // A window chain also takes the live relay: it holds each window there
+    // until it scans clean, after the status and headers went out.
+    let output_policy = aisix_guardrails::Guardrail::stream_output_policy(&resolved_chain);
+    let windowed = aisix_guardrails::Guardrail::runs_on_output(&resolved_chain)
+        && matches!(
+            output_policy,
+            aisix_guardrails::StreamOutputPolicy::Window { .. }
+        );
     let live_relay = stream_requested
-        && !(aisix_guardrails::Guardrail::runs_on_output(&resolved_chain)
-            && aisix_guardrails::Guardrail::stream_output_policy(&resolved_chain).holds_back());
+        && (windowed
+            || !(aisix_guardrails::Guardrail::runs_on_output(&resolved_chain)
+                && output_policy.holds_back()));
     let mut redactions = crate::redact::RedactionCounts::new();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if !resolved_chain.is_empty() {
@@ -1715,16 +2071,23 @@ async fn multipart_dispatch(
             // least_busy: the target stays busy until the relay ends.
             let in_flight_hold = in_flight;
 
-            // Monitor-only output chains still get their end-of-stream
-            // observation (AISIX-Cloud#1010); a block-capable chain never
-            // reaches here — `live_relay` sent it down the buffered path.
-            let eos_scan =
-                aisix_guardrails::Guardrail::runs_on_output(&resolved_chain).then(|| {
-                    crate::guardrail_stream::EosOutputScan::new(
-                        std::sync::Arc::new(resolved_chain),
-                        upstream_model.clone(),
-                    )
-                });
+            // A window chain holds each window until it scans clean;
+            // monitor-only output chains still get their end-of-stream
+            // observation (AISIX-Cloud#1010). Any other block-capable chain
+            // never reaches here — `live_relay` sent it down the buffered
+            // path.
+            let chain = std::sync::Arc::new(resolved_chain);
+            let window = windowed
+                .then(|| TranscriptWindow::new(&chain, content_cap, &upstream_model))
+                .flatten();
+            let eos_scan = (aisix_guardrails::Guardrail::runs_on_output(chain.as_ref())
+                && window.is_none())
+            .then(|| {
+                crate::guardrail_stream::EosOutputScan::new(
+                    std::sync::Arc::clone(&chain),
+                    upstream_model.clone(),
+                )
+            });
 
             let state_c = state.clone();
             let request_id_c = request_id.to_string();
@@ -1738,11 +2101,10 @@ async fn multipart_dispatch(
             // The chain itself does not survive into the relay closure, so
             // clone the audit handle here — the same line `applied` is
             // snapshotted — and read it at end-of-stream. It carries the
-            // INPUT-side hits: this is the live-relay branch, which a
-            // block- or mask-capable chain never reaches (`live_relay`
-            // sends those down the buffered path above), so its end-of-
-            // stream scan is monitor-only by construction and writes no
-            // enforced hit of its own (AISIX-Cloud#1330 / #1024).
+            // input-side hits and a window hold's enforced ones; without a
+            // window the end-of-stream scan is monitor-only by construction
+            // and writes no enforced hit of its own (AISIX-Cloud#1330 /
+            // #1024).
             let audit_c = audit_out.clone();
             let redactions_c = redactions.clone();
             let input_monitor_hits = monitor_hits.clone();
@@ -1762,6 +2124,7 @@ async fn multipart_dispatch(
                 read_timeout,
                 content_cap,
                 eos_scan,
+                window,
                 move |outcome| {
                     let usage = outcome.usage.clone().unwrap_or_default();
                     let duration_seconds =
@@ -1787,7 +2150,10 @@ async fn multipart_dispatch(
                         _ => None,
                     };
                     let mut monitor_hits = input_monitor_hits;
-                    monitor_hits.extend(outcome.output_hits);
+                    monitor_hits.extend(outcome.output_hits.iter().cloned());
+                    let mut redactions = redactions_c;
+                    crate::redact::merge_counts(&mut redactions, outcome.output_redactions.clone());
+                    let guardrail_blocked = outcome.refusal.is_some();
                     let winner = winner_c.map(|mut w| {
                         w.latency_ms = crate::attempt::ms_since(attempt_started);
                         w
@@ -1839,9 +2205,9 @@ async fn multipart_dispatch(
                         &usage,
                         duration_seconds,
                         &client_c,
-                        redactions_c,
+                        redactions,
                         monitor_hits,
-                        /* guardrail_blocked */ false,
+                        guardrail_blocked,
                         captured_content.as_ref(),
                         &audit_c,
                         outcome.failure.as_ref(),

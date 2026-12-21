@@ -549,6 +549,55 @@ pub(crate) fn split_frames(raw: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// Mask each text channel of `raw` whole with `chain`'s output mask rules,
+/// the masked text spread back over the frames that carried it. For a wire
+/// with no redactor of its own; `None` when nothing was masked.
+pub(crate) fn redact_frames(
+    raw: &[u8],
+    classify: Classify,
+    chain: &dyn aisix_guardrails::Guardrail,
+) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
+    if !chain.redacts_output() {
+        return None;
+    }
+    let mut frames: Vec<Held> = split_frames(raw)
+        .into_iter()
+        .map(|f| {
+            let class = crate::redact::frame_payload(&f)
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
+                .map_or(FrameClass::Other, |v| classify(&v));
+            Held { raw: f, class }
+        })
+        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    for h in &frames {
+        if let Some((k, _)) = h.text() {
+            if !keys.iter().any(|x| x == k) {
+                keys.push(k.to_owned());
+            }
+        }
+    }
+    let mut counts = crate::redact::RedactionCounts::new();
+    for key in keys {
+        let at: Vec<usize> = (0..frames.len())
+            .filter(|&i| frames[i].text().is_some_and(|(k, _)| k == key))
+            .collect();
+        let texts: Vec<&str> = at.iter().map(|&i| frames[i].text().unwrap().1).collect();
+        let Some(r) = chain.redact_output_text(&texts.concat()) else {
+            continue;
+        };
+        let parts = distribute(&texts, &r.text);
+        for (i, part) in at.into_iter().zip(parts) {
+            set_text(&mut frames[i], part);
+        }
+        crate::redact::merge_counts(&mut counts, r.counts);
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    Some((frames.into_iter().flat_map(|h| h.raw).collect(), counts))
+}
+
 /// Set a text frame's text to `new`, splicing it into the frame's bytes.
 fn set_text(h: &mut Held, new: String) {
     let FrameClass::Text { text, path, .. } = &mut h.class else {
