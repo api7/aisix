@@ -456,12 +456,12 @@ describe("pii guardrail window mode: the content capture matches what the client
     window_size: 24,
     window_overlap_size: 4,
   };
-  // An address masked in an early window, then a key whose first 24 chars
-  // close a chunk that fills a window on its own; the stream ends clean, or
-  // on a block rule.
+  // An address masked in the window that also holds a key's first 24 chars
+  // (closing a chunk that fills a window on its own); the stream ends clean,
+  // or on a block rule.
   const writes = (tail: string) => [
     chatEvent({ role: "assistant" }) +
-      pieces(`${FILLER}Mail ${EMAIL} now. ${FILLER}`, 7)
+      pieces(`${FILLER}Mail ${EMAIL} now.`, 7)
         .map((content) => chatEvent({ content }))
         .join(""),
     chatEvent({ content: `The key is ${KEY.slice(0, 24)}` }),
@@ -522,6 +522,7 @@ describe("pii guardrail window mode: the content capture matches what the client
   test.for(Object.keys(cases))("%s: the exported capture carries no value the wire masked", async (model, ctx) => {
     if (!app || !sls) return ctx.skip();
     const prompt = `capture-${model}-prompt-tok`;
+    const from = sls.requests.length;
     const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
@@ -530,8 +531,12 @@ describe("pii guardrail window mode: the content capture matches what the client
     expect(res.status).toBe(200);
     const wire = await res.text();
     expect(wire).toContain("[EMAIL_REDACTED]");
-    await waitForToken(sls, LOGSTORE, prompt, 20_000);
-    const captured = decodedTextFor(sls, LOGSTORE);
+    if (model === "pc-block") {
+      expect(wire).toContain('"error"');
+      expect(wire).not.toContain("[DONE]");
+    }
+    await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    const captured = decodedTextFor(sls, LOGSTORE, from);
     expect(captured).toContain("[EMAIL_REDACTED]");
     expect(captured).not.toContain(EMAIL);
     expect(captured).toContain("[API_KEY_REDACTED] done.");

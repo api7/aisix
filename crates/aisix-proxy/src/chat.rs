@@ -7040,14 +7040,16 @@ where
                                     // pass, and a held match is masked whole
                                     // only with the text that completes it.
                                     let cap = cap as usize;
-                                    for chunk in &out {
-                                        push_captured(&mut captured_released, chunk, cap);
+                                    if captured_released.len() < cap {
+                                        for chunk in &out {
+                                            push_captured(&mut captured_released, chunk, cap);
+                                        }
+                                        let mut capture = captured_released.clone();
+                                        for chunk in &pending {
+                                            push_captured(&mut capture, chunk, cap);
+                                        }
+                                        guard.comp().response_text = capture;
                                     }
-                                    let mut capture = captured_released.clone();
-                                    for chunk in &pending {
-                                        push_captured(&mut capture, chunk, cap);
-                                    }
-                                    guard.comp().response_text = capture;
                                 }
                                 for chunk in out {
                                     if let Some(ev) = chunk_event!(chunk) {
@@ -7324,7 +7326,20 @@ where
                         if let Some(ctx) = output_guardrail.as_ref() {
                             let counts =
                                 crate::redact::redact_chat_chunks(ctx.chain.as_ref(), &mut pending);
-                            if !counts.is_empty() || window_masked {
+                            if let (Some(cap), true) = (content_cap, hold_tools) {
+                                // The capture is what the client sees: the
+                                // released text, then the held text as masked.
+                                let cap = cap as usize;
+                                let mut capture = std::mem::take(&mut captured_released);
+                                for chunk in &pending {
+                                    push_captured(&mut capture, chunk, cap);
+                                }
+                                guard.comp().response_text = capture;
+                                crate::redact::merge_counts(
+                                    &mut guard.comp().redacted_entity_counts,
+                                    counts,
+                                );
+                            } else if !counts.is_empty() || window_masked {
                                 // The wire chunks were masked — mask the
                                 // content-capture accumulator too, or the
                                 // exported content would carry PII the client
