@@ -8656,8 +8656,10 @@ mod refusal_capture_tests {
         })
     }
 
-    #[tokio::test]
-    async fn the_held_text_is_captured_before_a_refusal_frame_a_client_closes_on() {
+    /// The content capture of a stream refused on "bomb", read up to the
+    /// refusal frame and then closed there (as a client closing on the frame
+    /// does) or read to its end.
+    async fn capture(close_at_refusal: bool) -> String {
         let chain: Arc<dyn aisix_guardrails::Guardrail> =
             Arc::new(GuardrailChain::new(vec![Arc::new(Bomb)]));
         let upstream: aisix_gateway::ChatChunkStream = futures::stream::iter(vec![
@@ -8690,15 +8692,29 @@ mod refusal_capture_tests {
             move |c: StreamCompletion| *slot.lock().unwrap() = Some(c.response_text.clone()),
         );
         let mut sse = Box::pin(sse);
-        // Read up to the refusal frame and close there, as a client does.
         loop {
             let ev = sse.next().await.expect("the stream ended before refusing");
             if format!("{:?}", ev.unwrap()).contains("content_filter") {
                 break;
             }
         }
+        if !close_at_refusal {
+            while sse.next().await.is_some() {}
+        }
         drop(sse);
-        let text = captured.lock().unwrap().clone().expect("no completion");
-        assert!(text.contains("bomb"), "{text:?}");
+        let text = captured.lock().unwrap().clone();
+        text.expect("no completion")
+    }
+
+    #[tokio::test]
+    async fn the_held_text_is_captured_once_before_a_refusal_frame() {
+        for close_at_refusal in [true, false] {
+            let text = capture(close_at_refusal).await;
+            assert_eq!(
+                text.matches("bomb").count(),
+                1,
+                "{close_at_refusal}: {text:?}"
+            );
+        }
     }
 }
