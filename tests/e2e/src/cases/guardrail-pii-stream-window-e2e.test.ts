@@ -648,6 +648,15 @@ describe("window members of one chain each scan on their own window", () => {
       rows: { pii: () => ({ kind: "pii", ...MASKERS_ROW }), azure: (u) => azure(u, 1_000) },
       gated: true,
     },
+    // pii + a monitor-mode Azure row with a window larger than the stream.
+    "pm-monitor": {
+      writes: chatWrites(MIXED_TEXT, 40, 30),
+      rows: {
+        pii: () => ({ kind: "pii", ...MASKERS_ROW }),
+        azure: (u) => ({ ...azure(u, 10_000), enforcement_mode: "monitor" }),
+      },
+      gated: true,
+    },
     // Aliyun (2,000) + Azure (10,000).
     "pm-two-remote": {
       writes: chatWrites(LONG_TEXT, 40, 1_000),
@@ -764,6 +773,21 @@ describe("window members of one chain each scan on their own window", () => {
     expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
     expect(chatText(sse.events)).toBe(MIXED_MASKED);
     expect(calls["pm-early"]!.azure).toHaveLength(Math.ceil(MIXED_TEXT.length / 1_000));
+  });
+
+  test("a monitor-mode row does not hold text back", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await chat("pm-monitor");
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    // pii's windows release while the monitor row's 10,000-char window is far
+    // from full.
+    expect(await sse.until((ev) => chatText(ev).length >= 200, 10_000)).toBe(true);
+    gates["pm-monitor"]!.open();
+    expect(await sse.until((ev) => ev.includes("[DONE]"), 10_000)).toBe(true);
+    expect(chatText(sse.events)).toBe(MIXED_MASKED);
+    // It still observed the whole response.
+    expect(calls["pm-monitor"]!.azure!.join("")).toContain(MIXED_TEXT.slice(-200));
   });
 
   test("Aliyun (2,000) + Azure (10,000): each called at its own cadence", async (ctx) => {
