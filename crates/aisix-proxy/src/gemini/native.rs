@@ -1008,12 +1008,13 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
     }
     let tool = (!tool.is_empty()).then_some(tool);
     match (slots.is_empty(), tool) {
-        (false, tool) => FrameClass::Text {
+        (true, Some(tool)) if reasoning == 0 => FrameClass::Tool(tool),
+        // A tool call beside thoughts keeps their bytes for the cap.
+        (false, tool) | (true, tool @ Some(_)) => FrameClass::Text {
             slots,
             tool,
             reasoning,
         },
-        (true, Some(tool)) => FrameClass::Tool(tool),
         (true, None) if thought => FrameClass::Reasoning(reasoning),
         _ => FrameClass::Other,
     }
@@ -1211,6 +1212,17 @@ mod tests {
             FrameClass::Reasoning(1)
         );
         assert_eq!(class(json!({"usageMetadata":{}})), FrameClass::Other);
+        assert_eq!(
+            class(json!({"candidates":[{"content":{"parts":[
+                {"text":"think","thought":true},
+                {"functionCall":{"name":"f","args":{}}}
+            ]}}]})),
+            FrameClass::Text {
+                slots: Vec::new(),
+                tool: Some("f{}".to_owned()),
+                reasoning: 5
+            }
+        );
         assert!(matches!(
             class(json!({"candidates":[{"content":{"parts":[{"executableCode":{"code":"1"}}]}}]})),
             FrameClass::Tool(_)
