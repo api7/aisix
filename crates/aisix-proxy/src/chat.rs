@@ -7009,13 +7009,13 @@ where
         guard.comp().reached_end = true;
         // The `include_usage` chunk. An ensemble's (#617) is the judge's
         // field-wise max plus the panel sum, as reported, like the buffered
-        // ensemble's body; a single upstream's is the last report with the
+        // ensemble's body, whether or not the judge reported any; a single upstream's is the last report with the
         // counters it left at zero estimated (`apply_estimated_usage`).
         // Stamped like the last chunk.
         let final_usage = if !client_requested_usage || wire == Wire::Native {
             None
         } else if let Some(base_usage) = base_usage.as_ref() {
-            stream_usage.map(|u| u.saturating_add(base_usage))
+            Some(stream_usage.unwrap_or_default().saturating_add(base_usage))
         } else if errored {
             last_usage
         } else {

@@ -22,9 +22,10 @@ interface Scenario {
   text?: string;
   usage?: boolean;
   /** `cut`: no finish signal. `failed`: the finish reason is an error. */
-  finish?: "cut" | "failed";
-  /** What follows: a dropped connection, silence, or an error event. */
-  then?: "drop" | "stall" | "error";
+  finish?: "cut" | "failed" | "unspecified";
+  /** What follows: a dropped connection, silence, or an error event, which
+   *  `open-error` leaves without its blank line. */
+  then?: "drop" | "stall" | "error" | "open-error";
   guard?: "window" | "held";
 }
 const SCENARIOS: Record<string, Scenario> = {
@@ -32,6 +33,9 @@ const SCENARIOS: Record<string, Scenario> = {
   bare: {},
   stall: { usage: true, then: "stall" },
   "in-band": { usage: true, then: "error" },
+  "open-in-band": { usage: true, then: "open-error" },
+  "open-in-band-window": { usage: true, guard: "window", then: "open-error" },
+  "open-in-band-held": { usage: true, guard: "held", then: "open-error" },
   window: { usage: true, guard: "window" },
   held: { usage: true, guard: "held" },
   "held-stall": { usage: true, guard: "held", then: "stall" },
@@ -43,6 +47,8 @@ const SCENARIOS: Record<string, Scenario> = {
 };
 // Only a chat upstream names its finish this way.
 const FAILED_FINISH: Scenario = { finish: "failed" };
+// Only Gemini has this value.
+const UNSPECIFIED: Scenario = { finish: "unspecified" };
 
 const sse = (type: string, data: Record<string, unknown>) =>
   `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
@@ -75,7 +81,7 @@ function script(wire: Wire, model: string, s: Scenario): { answer: string; error
         ...(finish && s.usage ? { usageMetadata: { promptTokenCount: 41, candidatesTokenCount: 7, totalTokenCount: 48 } } : {}),
       });
     return {
-      answer: frame(text) + (ends ? frame(".", "STOP") : ""),
+      answer: frame(text) + (ends ? frame(".", s.finish === "unspecified" ? "FINISH_REASON_UNSPECIFIED" : "STOP") : ""),
       error: data({ error: { code: 503, status: "UNAVAILABLE", message: "late trouble" } }),
     };
   }
@@ -121,7 +127,7 @@ async function startUpstream() {
       const model = body.model ?? /models\/([^:]+):/.exec(decodeURIComponent(req.url!))![1]!;
       calls[model] = (calls[model] ?? 0) + 1;
       const [wire, name] = model.split("__") as [Wire, string];
-      const s = name === "failed" ? FAILED_FINISH : SCENARIOS[name.replace(/^backup$/, "usage")]!;
+      const s = name === "failed" ? FAILED_FINISH : name === "unspecified" ? UNSPECIFIED : SCENARIOS[name.replace(/^backup$/, "usage")]!;
       if (wire === "chat" && !body.stream) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({
@@ -139,6 +145,7 @@ async function startUpstream() {
       // Let the answer leave before what follows it.
       if (then === "drop") setTimeout(() => res.destroy(), 200);
       if (then === "error") setTimeout(() => res.end(error), 200);
+      if (then === "open-error") setTimeout(() => res.end(error.trimEnd()), 200);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -217,6 +224,7 @@ describe("an upstream failure after the finished answer", () => {
       }
     }
     await model("chat", "failed", FAILED_FINISH);
+    await model("gemini", "unspecified", UNSPECIFIED);
     await model("responses", "backup", {});
     for (const first of ["held", "held-stall", "held-in-band", "cut-held-stall"]) {
       const group = `failover-${first}`;
@@ -234,8 +242,12 @@ describe("an upstream failure after the finished answer", () => {
       display_name: "late-ensemble",
       ensemble: { panel: [{ model: "chat__bare" }], judge: { model: "chat__usage" }, min_responses: 1 },
     });
+    await seed.createModel({
+      display_name: "late-ensemble-bare",
+      ensemble: { panel: [{ model: "chat__usage" }], judge: { model: "chat__bare" }, min_responses: 1 },
+    });
     await seed.createApiKey({
-      key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: [...names, "late-ensemble"],
+      key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: [...names, "late-ensemble", "late-ensemble-bare"],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -304,7 +316,7 @@ describe("an upstream failure after the finished answer", () => {
   }
 
   const completes = entries.flatMap((entry) =>
-    ["usage", "bare", "stall", "in-band", "window", "held", "held-stall", "held-in-band"].map((name) => [entry, name] as const));
+    ["usage", "bare", "stall", "in-band", "open-in-band", "open-in-band-window", "open-in-band-held", "window", "held", "held-stall", "held-in-band"].map((name) => [entry, name] as const));
   test.concurrent.for(completes)("%s completes: %s", async ([entry, name], ctx) => {
     if (!app) return ctx.skip();
     const model = `${ENTRIES[entry]}__${name}`;
@@ -342,6 +354,11 @@ describe("an upstream failure after the finished answer", () => {
     const { text, row } = await send("chat", "late-ensemble", { n: 2 });
     expectComplete("chat", "usage", text);
     expect(row.get("status_code")).toBe("200");
+    // A judge that never reported usage leaves the panel's in the usage chunk.
+    const bare = await send("chat", "late-ensemble-bare", { stream_options: { include_usage: true } });
+    expectComplete("chat", "bare", bare.text);
+    const reports = payloads(bare.text).filter((f) => f.usage);
+    expect(reports.map((f) => f.usage.total_tokens)).toEqual([8]);
   });
 
   test.concurrent.for(entries)("%s: a guardrail block still wins", async (entry, ctx) => {
@@ -375,6 +392,13 @@ describe("an upstream failure after the finished answer", () => {
     for (const model of ["chat__usage", "gemini__usage"]) {
       await expectFailure(await send("gemini-native", model, { generationConfig: { candidateCount: 2 } }));
     }
+  });
+
+  test("a finish reason Gemini leaves unspecified is no finish", async (ctx) => {
+    if (!app) return ctx.skip();
+    await expectFailure(await send("gemini-native", "gemini__unspecified"));
+    // The same upstream, converted.
+    await expectFailure(await send("chat", "gemini__unspecified"));
   });
 
   test("a finish reason of `error` is a failed answer", async (ctx) => {

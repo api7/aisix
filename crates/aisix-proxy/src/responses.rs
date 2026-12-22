@@ -1664,6 +1664,14 @@ async fn responses_to_target(
                     break;
                 }
             }
+            // Nor need a late failure's own frame be terminated.
+            if !exceeded
+                && crate::redact::frame_payload(&buf[counted_upto..])
+                    .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+                    .is_some_and(|event| is_late_failure(&event, &mut finish))
+            {
+                buf.truncate(counted_upto);
+            }
             // A final frame the upstream never terminated is held content too.
             if !exceeded && counted_upto < buf.len() {
                 held_content.hold(

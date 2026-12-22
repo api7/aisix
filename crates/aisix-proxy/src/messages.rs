@@ -5187,6 +5187,11 @@ where
                 crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
             }
         }
+        // An `error` event the upstream did not terminate is one all the same.
+        late_failure |= crate::redact::frame_payload(&buf)
+            .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+            .and_then(|event| anthropic_stream_error(&event))
+            .is_some_and(|err| finish.completes_despite(&err));
         if late_failure {
             // Whatever frame the upstream left unfinished gives way to the
             // one the client still waits for.
