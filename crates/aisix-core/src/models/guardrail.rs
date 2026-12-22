@@ -329,7 +329,7 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
-    /// Counts the assistant text, tool-call arguments and
+    /// Counts the assistant text, tool calls and
     /// reasoning that are held; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
@@ -479,7 +479,7 @@ pub struct AliyunTextModerationConfig {
     /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
-    /// Counts the assistant text, tool-call arguments and
+    /// Counts the assistant text, tool calls and
     /// reasoning that are held; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
@@ -591,7 +591,7 @@ pub struct AliyunAiGuardrailConfig {
     /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
-    /// Counts the assistant text, tool-call arguments and
+    /// Counts the assistant text, tool calls and
     /// reasoning that are held; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
@@ -719,7 +719,7 @@ pub struct PiiConfig {
     /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
-    /// Counts the assistant text, tool-call arguments and
+    /// Counts the assistant text, tool calls and
     /// reasoning that are held; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
@@ -823,7 +823,7 @@ pub struct LakeraConfig {
     // the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// and tool calls; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
     /// without limit; crossing that bound counts as crossing the cap.
@@ -957,7 +957,7 @@ pub struct PresidioConfig {
     // uses the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// and tool calls; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
     /// without limit; crossing that bound counts as crossing the cap.
@@ -1096,7 +1096,7 @@ pub struct SemanticConfig {
     // kind=presidio.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// and tool calls; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
     /// without limit; crossing that bound counts as crossing the cap.
@@ -1237,7 +1237,7 @@ pub struct CustomConfig {
     /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
-    /// Counts the assistant text, tool-call arguments and
+    /// Counts the assistant text, tool calls and
     /// reasoning that are held; SSE and JSON framing is not counted. The raw
     /// bytes held, framing included, are bounded as well, at 128 times the
     /// cap, so that frames carrying little or no content cannot hold memory
