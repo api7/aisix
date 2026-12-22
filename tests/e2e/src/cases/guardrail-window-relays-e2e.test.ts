@@ -162,12 +162,21 @@ const at = (v: unknown, ...path: string[]) =>
 const deliveredArguments = (events: Ev[]) =>
   events
     .flatMap((e) => {
-      if (e.type === "response.function_call_arguments.delta") return [e.delta as string];
+      const piece = (v: unknown) => {
+        if (typeof v !== "string") throw new Error(`argument delta without a string: ${JSON.stringify(e)}`);
+        return [v];
+      };
+      if (e.type === "response.function_call_arguments.delta") return piece(e.delta);
       if (e.type === "content_block_delta" && at(e, "delta", "type") === "input_json_delta") {
-        return [at(e, "delta", "partial_json") as string];
+        return piece(at(e, "delta", "partial_json"));
       }
       const calls = at(e, "choices", "0", "delta", "tool_calls");
-      return Array.isArray(calls) ? calls.map((c) => (at(c, "function", "arguments") as string | undefined) ?? "") : [];
+      if (!Array.isArray(calls)) return [];
+      // A Chat call's first delta may carry its name and no arguments.
+      return calls.flatMap((c) => {
+        const args = at(c, "function", "arguments");
+        return args === undefined ? [] : piece(args);
+      });
     })
     .join("");
 
@@ -1852,6 +1861,20 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     // The call streams on past the cap with no text behind it.
     cases[`overcap-${r}-notext`] = { relay: r, frames: [[...head.slice(0, -1), LATE[r]!].join(""), ...tail], rows: [ROW], gated: true };
   }
+  // On the native relays, a frame that is not JSON is dropped but its text
+  // is scanned with the tool-call text: here it is what passes the cap.
+  const UNSCANNABLE = `data: ${"x".repeat(300)}\n\n`;
+  for (const [r, head, tail] of [
+    ["msg-nat", msgHead, msgTail],
+    ["resp-nat", respHead, respTail],
+  ] as const) {
+    cases[`overcap-${r}-unscannable`] = {
+      relay: r,
+      frames: [[...head.slice(0, -2), UNSCANNABLE].join(""), ...tail],
+      rows: [ROW],
+      gated: true,
+    };
+  }
   let env: Awaited<ReturnType<typeof seedCases>>;
 
   beforeAll(async () => {
@@ -1873,6 +1896,18 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     const early = await sse.until((s) => deliveredArguments(s.events()) === [...LONG, LATE_PIECE].join(""), 5_000);
+    env.gates[alias]!.open();
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    await sse.rest();
+  });
+
+  test.for(["msg-nat", "resp-nat"])("%s: a cut by a frame that is not JSON lets the call out before the upstream ends", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const alias = `overcap-${r}-unscannable`;
+    const res = await send(env.app, alias, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const early = await sse.until((s) => deliveredArguments(s.events()) === LONG[0], 5_000);
     env.gates[alias]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();
@@ -2172,9 +2207,10 @@ describe("window mode: only the held pieces of a still-streaming call are left t
 
 describe("window mode: a long call streamed in small deltas is not refused below the tool-call text cap", () => {
   // An agent writing a whole file through a call: 50 KB of arguments in
-  // two-character deltas, each inside the provider's full chunk framing, so
-  // the frames held for the call run past 128 times their content. The
-  // ratio, not the size, is what the raw-byte guard measures. The
+  // two-character deltas, each inside the provider's full chunk framing.
+  // On the passthrough route the frames held for the call run past the
+  // raw-byte guard (128 times the cap); the typed relays measure a smaller
+  // framing and show the whole call still arrives. The
   // call's own frames are bounded by the tool-call text cap, not by the
   // raw-byte guard.
   const BODY = "abcdefghij".repeat(5_000);

@@ -936,6 +936,9 @@ impl FrameWindow {
             if let Some(over) = self.push_tool_text(&ToolPiece::of(None, text), bypass) {
                 return over;
             }
+            if self.stopped() && !self.cut_read {
+                return self.scan_and_release(false, synth, hits, bypass).await;
+            }
             return FrameStep::Send(Vec::new());
         }
         let parsed = parse_frame(&raw);
@@ -1006,10 +1009,28 @@ impl FrameWindow {
                 }
             }
         }
+        self.scan_and_release(cut_now, synth, hits, bypass).await
+    }
+
+    /// Whether tool-call text stopped collecting past a fail-open cap, on a
+    /// window that does not hold tool calls to the end anyway.
+    fn stopped(&self) -> bool {
+        self.cap.is_some() && self.tool_text_cap.is_none() && !self.hold_tools
+    }
+
+    /// Scan whatever window is due (every member at once when `cut_now`),
+    /// and release what that vouches for.
+    async fn scan_and_release(
+        &mut self,
+        mut cut_now: bool,
+        synth: impl Fn(String) -> ChatResponse,
+        hits: &mut Vec<GuardrailMonitorHit>,
+        bypass: &mut String,
+    ) -> FrameStep {
         // However tool-call text stopped collecting past a fail-open cap
         // (its own cap, or what a streaming call held back), the calls
         // already whole are scanned once, at once.
-        let stopped = self.cap.is_some() && self.tool_text_cap.is_none() && !self.hold_tools;
+        let stopped = self.stopped();
         if stopped && !self.cut_read {
             self.cut_read = true;
             cut_now = true;
