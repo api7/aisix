@@ -13,8 +13,10 @@ import {
 // id. An id is an opaque handle linking a call to its result — the caller's
 // replayed ids on the way in, the upstream's freshly minted ones on the way
 // out — so neither direction may hand one to a guardrail, on any surface,
-// streamed or not. A moderation guardrail at both hook points records every
-// text it is sent.
+// streamed or not. Nor the JSON that frames the call: no key, `type`
+// discriminator or escape sequence, and the name apart from the arguments.
+// Streamed arguments arrive split across two deltas and must be read whole.
+// A moderation guardrail at both hook points records every text it is sent.
 
 const CALLER = "sk-guardrail-scan-no-tool-call-ids";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -32,6 +34,9 @@ const ID_MARKS = ["INIDMARK", "INSIGMARK", "INITEMMARK", "OUTID"];
 const TOOL = "get_weather";
 const IN_ARGS = JSON.stringify({ city: "INARGMARK" });
 const OUT_ARGS = JSON.stringify({ city: "OUTARGMARK" });
+// The streamed arguments, split inside the marker.
+const OUT_ARGS_HEAD = OUT_ARGS.slice(0, OUT_ARGS.indexOf("MARK"));
+const OUT_ARGS_TAIL = OUT_ARGS.slice(OUT_ARGS.indexOf("MARK"));
 
 const CHAT_TOOL = {
   type: "function",
@@ -80,7 +85,8 @@ function chatReply(stream: boolean): string {
   return sse([
     chunk({ role: "assistant", content: null }),
     chunk({ tool_calls: [{ index: 0, id: OUT_CHAT_ID, type: "function", function: { name: TOOL, arguments: "" } }] }),
-    chunk({ tool_calls: [{ index: 0, function: { arguments: OUT_ARGS } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: OUT_ARGS_HEAD } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: OUT_ARGS_TAIL } }] }),
     chunk({}, "tool_calls"),
     "[DONE]",
   ]);
@@ -112,7 +118,8 @@ function messagesReply(stream: boolean): string {
       },
     },
     { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: OUT_TOOLU_ID, name: TOOL, input: {} } },
-    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: OUT_ARGS } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: OUT_ARGS_HEAD } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: OUT_ARGS_TAIL } },
     { type: "content_block_stop", index: 0 },
     { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
     { type: "message_stop" },
@@ -133,7 +140,8 @@ function responsesReply(stream: boolean): string {
   return sse([
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
     { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "", status: "in_progress" } },
-    { type: "response.function_call_arguments.delta", item_id: OUT_ITEM_ID, output_index: 0, delta: OUT_ARGS },
+    { type: "response.function_call_arguments.delta", item_id: OUT_ITEM_ID, output_index: 0, delta: OUT_ARGS_HEAD },
+    { type: "response.function_call_arguments.delta", item_id: OUT_ITEM_ID, output_index: 0, delta: OUT_ARGS_TAIL },
     { type: "response.function_call_arguments.done", item_id: OUT_ITEM_ID, output_index: 0, name: TOOL, arguments: OUT_ARGS },
     { type: "response.output_item.done", output_index: 0, item },
     { type: "response.completed", response },
@@ -162,7 +170,7 @@ describe("guardrails never scan a tool-call id", () => {
         const stream = body.stream === true;
         let reply: string;
         if (path.endsWith("/moderations")) {
-          moderated.push(JSON.stringify(body.input));
+          moderated.push(String(body.input));
           reply = JSON.stringify({
             id: "modr-1",
             model: "omni-moderation-latest",
@@ -249,6 +257,12 @@ describe("guardrails never scan a tool-call id", () => {
   function expectNoIds(texts: string[]) {
     for (const text of texts) {
       for (const mark of ID_MARKS) expect(text, `id ${mark} reached the guardrail`).not.toContain(mark);
+      // The call's framing: its keys, its `type`, and the escaping of
+      // arguments serialized a second time.
+      for (const framing of ['"type"', '"function"', '"name"', '"arguments"', '"input"', "tool_use", '\\"']) {
+        expect(text, `framing ${framing} reached the guardrail`).not.toContain(framing);
+      }
+      expect(text, "tool name and arguments read as one text").not.toMatch(new RegExp(`${TOOL}\\{`));
     }
   }
 

@@ -1399,7 +1399,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             true,
                             &mut monitor_hits,
                         )
@@ -1477,7 +1477,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             false,
                             &mut monitor_hits,
                         )
@@ -2014,6 +2014,51 @@ where
 enum Dir {
     FromClient(Option<Result<AxMessage, axum::Error>>),
     FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
+}
+
+/// The text a guardrail reads on one Realtime event: its string values in
+/// order, one per line, never its JSON keys, syntax or escape sequences.
+/// The event's `type` names the wire shape, and base64 audio (an `audio`
+/// field, an audio `.delta`) is media, not text. A delta's text split
+/// across frames is read whole on the event that closes it
+/// (`response.output_text.done`, `response.output_audio_transcript.done`,
+/// `response.function_call_arguments.done`, `response.done`), which every
+/// response carries. A frame that is not one JSON document is read as sent.
+fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
+    fn walk(value: &Value, skip: &dyn Fn(&str) -> bool, out: &mut String) {
+        match value {
+            Value::String(s) if !s.is_empty() => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(s);
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, skip, out)),
+            Value::Object(obj) => obj
+                .iter()
+                .filter(|(k, _)| !skip(k))
+                .for_each(|(_, v)| walk(v, skip, out)),
+            _ => {}
+        }
+    }
+    let Ok(event) = serde_json::from_str::<Value>(frame) else {
+        return frame.into();
+    };
+    let audio_delta = event
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.ends_with("audio.delta"));
+    let Value::Object(top) = &event else {
+        return frame.into();
+    };
+    let mut out = String::new();
+    for (k, v) in top {
+        if k == "type" || k == "audio" || audio_delta && k == "delta" {
+            continue;
+        }
+        walk(v, &|k| k == "type" || k == "audio", &mut out);
+    }
+    out.into()
 }
 
 /// Whole-frame guardrail scan (the `/passthrough` blob precedent applied

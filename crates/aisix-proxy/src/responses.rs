@@ -3592,7 +3592,7 @@ pub(crate) fn responses_body_in_band_error(body: &Value) -> Option<aisix_gateway
 /// long stream can't grow the buffer without limit.
 struct SseTextCapture {
     cap: usize,
-    deltas: String,
+    deltas: crate::sse_window::ScanText,
     terminal: Option<String>,
     /// The terminal `response` object, kept while its text fits the cap:
     /// the end-of-stream scan rebuilds from it the slots the buffered
@@ -3612,7 +3612,7 @@ impl SseTextCapture {
     fn new(cap: usize) -> Self {
         Self {
             cap,
-            deltas: String::new(),
+            deltas: crate::sse_window::ScanText::default(),
             terminal: None,
             terminal_response: None,
             saw_non_terminal_visible: false,
@@ -3649,7 +3649,8 @@ impl SseTextCapture {
                 if !text.is_empty() {
                     self.saw_non_terminal_visible = true;
                     if self.deltas.len() < self.cap {
-                        self.deltas.push_str(&text);
+                        self.deltas
+                            .push(responses_delta_key(json).as_deref(), &text);
                     }
                 }
             }
@@ -3659,19 +3660,20 @@ impl SseTextCapture {
     /// Append text a window still held when the stream stopped.
     fn push_held(&mut self, text: &str) {
         if self.deltas.len() < self.cap {
-            self.deltas.push_str(text);
+            self.deltas.push(None, text);
         }
     }
 
     /// The captured output text: terminal full output when seen, else the
     /// accumulated deltas. `CapturedContent::new` re-truncates to the cap.
     fn into_text(self) -> String {
-        self.terminal.unwrap_or(self.deltas)
+        self.terminal
+            .unwrap_or_else(|| self.deltas.as_str().to_owned())
     }
 
     /// What [`Self::into_text`] will return, without consuming the capture.
     fn text(&self) -> &str {
-        self.terminal.as_deref().unwrap_or(&self.deltas)
+        self.terminal.as_deref().unwrap_or(self.deltas.as_str())
     }
 
     /// All authoritative output carriers for the end-of-stream monitor.
@@ -3679,7 +3681,7 @@ impl SseTextCapture {
     /// visible standalone `.done`/item/part event even if the terminal
     /// snapshot later disagrees with it.
     fn scan_text(&self) -> String {
-        let mut text = self.deltas.clone();
+        let mut text = self.deltas.as_str().to_owned();
         if let Some(terminal) = &self.terminal {
             if !text.is_empty() && !terminal.is_empty() {
                 text.push('\n');
@@ -3817,8 +3819,15 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
 /// window.
 fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::json_splice::PathSeg::{Index, Key};
-    use crate::sse_window::FrameClass;
+    use crate::sse_window::{FrameClass, ToolPiece};
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    // The tool call a piece belongs to: its arguments join across deltas,
+    // apart from its name and from every other call.
+    let output_index = || {
+        v.get("output_index")
+            .and_then(Value::as_u64)
+            .map(|i| i.to_string())
+    };
     let delta = || {
         v.get("delta")
             .and_then(Value::as_str)
@@ -3863,7 +3872,9 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         }
         "response.function_call_arguments.delta"
         | "response.mcp_call_arguments.delta"
-        | "response.custom_tool_call_input.delta" => FrameClass::Tool(delta()),
+        | "response.custom_tool_call_input.delta" => {
+            FrameClass::Tool(ToolPiece::of(output_index(), delta()))
+        }
         "response.output_text.done" | "response.refusal.done" => {
             let field = if ty == "response.output_text.done" {
                 "text"
@@ -3896,7 +3907,10 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             FrameClass::summaries(slots)
         }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(name.clone()),
+            Some(Value::String(name)) => FrameClass::Tool(ToolPiece::of(
+                output_index().map(|i| format!("{i}/name")),
+                name.clone(),
+            )),
             _ => FrameClass::Other,
         },
         _ => match v
@@ -4837,8 +4851,7 @@ fn responses_sse_output_text(bytes: &[u8]) -> String {
 /// terminal snapshot must still block rather than being hidden by terminal
 /// precedence.
 fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
-    let mut text = String::new();
-    let mut previous_was_delta = false;
+    let mut text = crate::sse_window::ScanText::default();
     for payload in crate::redact::sse_frame_payloads(bytes) {
         let data = payload.trim();
         if data.is_empty() || data == "[DONE]" {
@@ -4847,28 +4860,40 @@ fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        let kind = event.get("type").and_then(Value::as_str);
-        let is_delta = matches!(
-            kind,
-            Some(
-                "response.output_text.delta"
-                    | "response.refusal.delta"
-                    | "response.function_call_arguments.delta"
-                    | "response.mcp_call_arguments.delta"
-                    | "response.custom_tool_call_input.delta"
-            )
-        );
         let event_text = responses_stream_event_text(&event);
-        if event_text.is_empty() {
-            continue;
-        }
-        if !(text.is_empty() || previous_was_delta && is_delta) {
-            text.push('\n');
-        }
-        text.push_str(&event_text);
-        previous_was_delta = is_delta;
+        text.push(responses_delta_key(&event).as_deref(), &event_text);
     }
-    text
+    text.as_str().to_owned()
+}
+
+/// The text a Responses `*.delta` event is a piece of: its item's part.
+/// Deltas of one part join as sent; anything else is a text of its own
+/// (`None`).
+fn responses_delta_key(event: &Value) -> Option<String> {
+    let kind = event.get("type").and_then(Value::as_str)?;
+    if !matches!(
+        kind,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.function_call_arguments.delta"
+            | "response.mcp_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+    ) {
+        return None;
+    }
+    let item = match event.get("item_id").and_then(Value::as_str) {
+        Some(id) => id.to_owned(),
+        None => event
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .to_string(),
+    };
+    let part = event
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(format!("{kind}/{item}/{part}"))
 }
 
 /// Copy the upstream `content-type` onto the client response and stamp the
@@ -8387,7 +8412,33 @@ data: [DONE]\n\n";
             "type": "response.function_call_arguments.delta",
             "delta": "{\"city\":\"SF\"}"
         }));
-        assert_eq!(cap.into_text(), "hello {\"city\":\"SF\"}");
+        assert_eq!(cap.into_text(), "hello \n{\"city\":\"SF\"}");
+    }
+
+    /// Deltas of one part join as sent, so a value split across them is read
+    /// whole; a different part, call or event starts a new line, so two
+    /// texts never meet.
+    #[test]
+    fn stream_text_joins_a_parts_deltas_and_keeps_texts_apart() {
+        let events = [
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "say SPLIT"}),
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "VALUE do_foo"}),
+            serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "bar_x"}),
+            serde_json::json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "say SPLITVALUE do_foo"}),
+        ];
+        let mut cap = super::SseTextCapture::new(1024);
+        for e in &events {
+            cap.observe(e);
+        }
+        let sse: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        for text in [
+            cap.scan_text(),
+            super::responses_sse_guardrail_text(sse.as_bytes()),
+        ] {
+            assert!(text.contains("SPLITVALUE"), "{text:?}");
+            assert!(!text.contains("do_foobar_x"), "{text:?}");
+            assert!(!text.contains("bar_xsay"), "{text:?}");
+        }
     }
 
     /// AISIX-Cloud#947: delta accumulation is bounded to the capture cap so

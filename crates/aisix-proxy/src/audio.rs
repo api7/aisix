@@ -1386,9 +1386,10 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 .in_part(str_at("segment_id").map(str::to_owned))
         }
         (Some("transcript.text.segment"), _, Some(text)) => match str_at("id") {
+            // A segment its deltas did not carry is a text of its own.
             Some(id) => FrameClass::repeat(
                 ("transcript".to_owned(), id.to_owned()),
-                "segments".to_owned(),
+                format!("segments/{id}"),
                 text.to_owned(),
                 &["text"],
             ),
@@ -1659,6 +1660,18 @@ impl TranscriptWindow {
     }
 }
 
+/// Append `text` to `out` on a line of its own, within `cap`.
+fn push_line_capped(out: &mut String, text: &str, cap: usize) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() && out.len() < cap {
+        out.push('\n');
+    }
+    let room = cap.saturating_sub(out.len());
+    out.push_str(truncate_on_char_boundary(text, room));
+}
+
 /// Fold one batch of decoded SSE events into the running observation, all
 /// of it bounded by `cap`.
 ///
@@ -1693,11 +1706,10 @@ fn observe_transcript_events(
                     .and_then(Value::as_str)
                     .and_then(|id| observed.segment_deltas.get(id))
                     .is_some_and(|d| d == text || d.trim() == text);
+                // Segments the deltas did not carry need not be adjacent:
+                // each is a text of its own.
                 if !carried {
-                    let room = cap.saturating_sub(observed.unmatched_segments.len());
-                    observed
-                        .unmatched_segments
-                        .push_str(truncate_on_char_boundary(text, room));
+                    push_line_capped(&mut observed.unmatched_segments, text, cap);
                 }
             }
             continue;
@@ -4748,6 +4760,16 @@ mod tests {
             unmatched.text(),
             "Please write to  Bye \nPlease write to a@x.com."
         );
+
+        // Segments the deltas did not carry need not be adjacent: each is a
+        // text of its own.
+        let apart = decode(&[
+            r#"{"type":"transcript.text.delta","delta":"one","segment_id":"s0"}"#,
+            r#"{"type":"transcript.text.segment","id":"s0","speaker":"A","start":0,"end":1,"text":"do_foo"}"#,
+            r#"{"type":"transcript.text.delta","delta":"two","segment_id":"s1"}"#,
+            r#"{"type":"transcript.text.segment","id":"s1","speaker":"B","start":1,"end":2,"text":"bar_x"}"#,
+        ]);
+        assert_eq!(apart.text(), "onetwo\ndo_foo\nbar_x");
     }
 
     /// Past a fail-open cap a diarized transcript goes out unscanned, and

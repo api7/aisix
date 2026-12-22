@@ -970,9 +970,11 @@ fn chunks(
 /// read), and the text of any tool call it makes. Parts are not
 /// re-split: a frame with answer text goes out whole, thoughts included.
 pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
-    use crate::sse_window::{FrameClass, Logprobs, TextSlot};
+    use crate::sse_window::{FrameClass, Logprobs, ScanText, TextSlot, ToolPiece};
     let mut slots = Vec::new();
-    let mut tool = String::new();
+    // Every part arrives whole, so each name, argument object and code
+    // execution text is one distinct text.
+    let mut tool = ScanText::default();
     let mut thought = false;
     let mut reasoning = 0;
     let candidates = v.get("candidates").and_then(Value::as_array);
@@ -997,17 +999,20 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 });
             }
             if let Some((key, child)) = super::request::execution_slot(part) {
-                tool.push_str(&part[key][child].to_string());
+                match &part[key][child] {
+                    Value::String(text) => tool.push(None, text),
+                    other => tool.push(None, &other.to_string()),
+                }
             }
             if let Some(call) = part.get("functionCall") {
-                tool.push_str(call["name"].as_str().unwrap_or_default());
+                tool.push(None, call["name"].as_str().unwrap_or_default());
                 if let Some(args) = call.get("args") {
-                    tool.push_str(&args.to_string());
+                    tool.push(None, &args.to_string());
                 }
             }
         }
     }
-    let tool = (!tool.is_empty()).then_some(tool);
+    let tool = (!tool.is_empty()).then(|| ToolPiece::of(None, tool.as_str().to_owned()));
     match (slots.is_empty(), tool) {
         (true, Some(tool)) if reasoning == 0 => FrameClass::Tool(tool),
         // A tool call beside thoughts keeps their bytes for the cap.
@@ -1221,7 +1226,7 @@ mod tests {
             ]}}]})),
             FrameClass::Text {
                 slots: Vec::new(),
-                tool: Some("f{}".to_owned()),
+                tool: Some(crate::sse_window::ToolPiece::of(None, "f\n{}".to_owned())),
                 reasoning: 5,
                 echo: false,
             }
@@ -1243,7 +1248,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("0", "a"), ("3", "b")]
         );
-        assert_eq!(tool.as_deref(), Some(r#"f{"k":1}"#));
+        assert_eq!(tool.map(|t| t.text).as_deref(), Some("f\n{\"k\":1}"));
     }
 
     #[test]

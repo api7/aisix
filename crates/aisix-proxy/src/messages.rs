@@ -1857,8 +1857,8 @@ async fn anthropic_passthrough_dispatch(
 
         // #448 (#22): run output guardrails on the passthrough response.
         // The body is forwarded verbatim, so extract its text (content
-        // blocks + the raw content array, which covers tool_use args) into
-        // a synthetic ChatResponse for inspection before returning it.
+        // blocks, tool_use names and input) into a synthetic ChatResponse
+        // for inspection before returning it.
         let mut output_seg_counts = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
         if !resolved_chain.is_empty() {
@@ -1866,13 +1866,8 @@ async fn anthropic_passthrough_dispatch(
                 // Generated reasoning is out of the output-guardrail scope
                 // on every other `/v1/messages` path — the streaming
                 // accumulator reads `delta.text` and `delta.partial_json`
-                // and never `delta.thinking`. The raw-array dump below was
-                // added for tool-use arguments and swept thinking text in
-                // with them, so the buffered path scanned more than the
-                // streaming one for the same response. Drop the two
-                // reasoning block types from the dump; everything the dump
-                // exists for (`tool_use` name/input, and any block shape
-                // the loop above cannot name) is untouched.
+                // and never `delta.thinking`. Drop the two reasoning block
+                // types before reading the blocks.
                 let scannable: Vec<&Value> = content
                     .iter()
                     .filter(|b| {
@@ -1882,20 +1877,10 @@ async fn anthropic_passthrough_dispatch(
                         )
                     })
                     .collect();
-                let mut out_text = String::new();
-                for block in &scannable {
-                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                        if !out_text.is_empty() {
-                            out_text.push('\n');
-                        }
-                        out_text.push_str(t);
-                    }
-                }
-                if !out_text.is_empty() {
-                    out_text.push('\n');
-                }
-                // Tool-call ids left out.
-                out_text.push_str(&aisix_gateway::tool_calls::blocks_scan_text(scannable));
+                // Each block's content text in order (text, tool name and
+                // input, any other block's string values), tool-call ids
+                // and JSON framing left out.
+                let out_text = aisix_gateway::tool_calls::blocks_scan_text(scannable);
 
                 let synth = aisix_gateway::ChatResponse {
                     logprobs: None,
@@ -2989,7 +2974,7 @@ fn build_anthropic_sse_stream(
         // Under a window, the tool-call text every window scans whole,
         // bounded by the policy's cap: past it the text is no longer
         // collected (fail-open) or the stream is refused.
-        let mut tool_text = String::new();
+        let mut tool_text = crate::sse_window::ScanText::default();
         let mut tool_text_cap = window.as_ref().and(stream_policy.hold_cap());
         let mut tool_text_overflowed = false;
         // Chunks withheld from the encoder until the end-of-stream scan
@@ -3100,13 +3085,7 @@ fn build_anthropic_sse_stream(
                         if let Some(w) = window.as_mut() {
                             w.push_text(&chunk);
                             if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
-                                for f in tcs.iter().filter_map(|tc| tc.get("function")) {
-                                    for part in ["name", "arguments"] {
-                                        if let Some(t) = f.get(part).and_then(|v| v.as_str()) {
-                                            tool_text.push_str(t);
-                                        }
-                                    }
-                                }
+                                crate::chunk_window::push_tool_call_text(&mut tool_text, tcs);
                                 tool_text_overflowed =
                                     tool_text_cap.is_some_and(|(cap, _)| tool_text.len() > cap);
                             }
@@ -3205,7 +3184,7 @@ fn build_anthropic_sse_stream(
                             let mut counts = crate::redact::RedactionCounts::new();
                             let mut hits = Vec::new();
                             let step = w
-                                .hold(&mut held_chunks, chunk, &tool_text, synth, &mut counts, &mut hits, &mut bypass)
+                                .hold(&mut held_chunks, chunk, tool_text.as_str(), synth, &mut counts, &mut hits, &mut bypass)
                                 .await;
                             {
                                 let comp = guard.comp();
@@ -3378,7 +3357,7 @@ fn build_anthropic_sse_stream(
                 Some(w) => {
                     let counts = w.held_rewrites(&mut held_chunks);
                     crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                    w.scan_rest(&tool_text, &synth).await
+                    w.scan_rest(tool_text.as_str(), &synth).await
                 }
                 None => Some(
                     aisix_guardrails::Guardrail::check_output_non_segment_observed(
@@ -4739,7 +4718,7 @@ fn capture_text(usage: &mut AnthropicStreamUsage, cap: Option<u32>, text: &str) 
 /// text is a channel; thinking is reasoning, never scanned; a tool call's
 /// name and arguments are scanned whole with every window.
 fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
-    use crate::sse_window::FrameClass;
+    use crate::sse_window::{FrameClass, ToolPiece};
     let key = v
         .get("index")
         .and_then(Value::as_u64)
@@ -4758,7 +4737,9 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 Some("text_delta") => {
                     FrameClass::text(key, str_at(delta, "text"), &["delta", "text"])
                 }
-                Some("input_json_delta") => FrameClass::Tool(str_at(delta, "partial_json")),
+                Some("input_json_delta") => {
+                    FrameClass::Tool(ToolPiece::of(key, str_at(delta, "partial_json")))
+                }
                 Some("thinking_delta" | "signature_delta") => {
                     FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
                 }
@@ -4780,7 +4761,15 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         .filter(|i| !i.is_null() && i.as_object().is_none_or(|o| !o.is_empty()))
                         .map(Value::to_string)
                         .unwrap_or_default();
-                    FrameClass::Tool(format!("{}{input}", str_at(block, "name")))
+                    let name = str_at(block, "name");
+                    // The name, then the input, apart from each other and
+                    // from the `input_json_delta`s keyed on the block.
+                    let text = if input.is_empty() {
+                        name
+                    } else {
+                        format!("{name}\n{input}")
+                    };
+                    FrameClass::Tool(ToolPiece::of(format!("{key}/start"), text))
                 }
                 _ => FrameClass::Other,
             }

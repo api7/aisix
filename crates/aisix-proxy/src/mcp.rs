@@ -594,17 +594,16 @@ async fn dispatch(
         // The argument VALUES, joined — the same shape the output side
         // hands the blob-check kinds, so neither direction feeds them the
         // tool's parameter names or JSON punctuation. A payload with no
-        // string value falls back to the serialized arguments, as the
-        // output side falls back to the serialized result.
+        // string value falls back to its number values, as the output side
+        // does.
         let args_text = args
             .map(|args| {
                 let mut leaves = Vec::new();
                 collect_string_leaves(args, &mut leaves);
                 if leaves.is_empty() {
-                    args.to_string()
-                } else {
-                    leaves.join("\n")
+                    collect_number_leaves(args, &mut leaves);
                 }
+                leaves.join("\n")
             })
             .unwrap_or_default();
         let chat =
@@ -1630,13 +1629,16 @@ async fn apply_output_guardrails(
     if let Some(structured) = result.get("structuredContent") {
         collect_string_leaves(structured, &mut scanned);
     }
-    // Fall back to the whole serialized result for non-standard shapes so
-    // nothing escapes inspection.
-    let result_text = if scanned.is_empty() {
-        result.to_string()
-    } else {
-        scanned.join("\n")
-    };
+    // Fall back to every value of the result for non-standard shapes so
+    // nothing escapes inspection — its values, never its keys or JSON
+    // syntax.
+    if scanned.is_empty() {
+        collect_string_leaves(result, &mut scanned);
+    }
+    if scanned.is_empty() {
+        collect_number_leaves(result, &mut scanned);
+    }
+    let result_text = scanned.join("\n");
     let resp = aisix_gateway::ChatResponse {
         logprobs: None,
         more_choices: Vec::new(),
@@ -1757,6 +1759,19 @@ async fn apply_output_guardrails(
 /// decoding the content blocks avoids. (The local kinds judge keys on their
 /// own — see `check_local_json`.) The walk is iterative, so a deeply nested result cannot
 /// recurse the handler's stack.
+/// Every number value under `value`, in order, as written.
+fn collect_number_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Number(n) => out.push(n.to_string()),
+            serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
+            serde_json::Value::Object(map) => stack.extend(map.values().rev()),
+            _ => {}
+        }
+    }
+}
+
 fn collect_string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
     let mut stack = vec![value];
     while let Some(node) = stack.pop() {
@@ -2102,7 +2117,9 @@ mod tests {
     fn tools_call_request() -> HttpRequest<Body> {
         mcp_request(
             "tools/call",
-            serde_json::json!({ "name": "ghost__tool", "arguments": {} }),
+            // An argument with text, so a text guardrail has something to
+            // read.
+            serde_json::json!({ "name": "ghost__tool", "arguments": { "q": "hello" } }),
         )
     }
 
@@ -2112,7 +2129,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": format!("{server}__tool"), "arguments": {} }
+            "params": { "name": format!("{server}__tool"), "arguments": { "q": "hello" } }
         });
         HttpRequest::post("/mcp")
             .header("host", "mcp.aisix.example.com")
@@ -3069,7 +3086,7 @@ mod tests {
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": { "name": "ghost__tool", "arguments": {} }
+                    "params": { "name": "ghost__tool", "arguments": { "q": "hello" } }
                 })
                 .to_string(),
             ))

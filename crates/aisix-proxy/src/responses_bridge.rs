@@ -2315,12 +2315,15 @@ impl ResponsesSseEncoder {
             })
             .collect();
         tool_calls.sort_by_key(|(idx, _)| *idx);
+        // Each message item is a text of its own.
         let text = self
             .text_done
             .iter()
             .map(|(_, _, text)| text.as_str())
             .chain([self.text_accum.as_str()])
-            .collect();
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         (text, tool_calls.into_iter().map(|(_, v)| v).collect())
     }
 
@@ -3143,7 +3146,7 @@ pub fn build_responses_bridge_stream(
         // Under a window: the chunks it holds, and the tool-call text every
         // window scans whole, bounded by the policy's cap.
         let mut held_chunks: Vec<ChatChunk> = Vec::new();
-        let mut tool_text = String::new();
+        let mut tool_text = crate::sse_window::ScanText::default();
         let mut tool_text_cap = window.as_ref().and(stream_policy.hold_cap());
         let mut tool_text_overflowed = false;
         // Held SSE events when an output guardrail is attached; empty (and
@@ -3253,13 +3256,7 @@ pub fn build_responses_bridge_stream(
                         Some(w) => {
                             w.push_text(&chunk);
                             if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
-                                for f in tcs.iter().filter_map(|tc| tc.get("function")) {
-                                    for part in ["name", "arguments"] {
-                                        if let Some(t) = f.get(part).and_then(|v| v.as_str()) {
-                                            tool_text.push_str(t);
-                                        }
-                                    }
-                                }
+                                crate::chunk_window::push_tool_call_text(&mut tool_text, tcs);
                                 tool_text_overflowed =
                                     tool_text_cap.is_some_and(|(cap, _)| tool_text.len() > cap);
                             }
@@ -3298,7 +3295,7 @@ pub fn build_responses_bridge_stream(
                                 let mut counts = crate::redact::RedactionCounts::new();
                                 let mut hits = Vec::new();
                                 let step = w
-                                    .hold(&mut held_chunks, chunk, &tool_text, synth, &mut counts, &mut hits, &mut bypass)
+                                    .hold(&mut held_chunks, chunk, tool_text.as_str(), synth, &mut counts, &mut hits, &mut bypass)
                                     .await;
                                 {
                                     let comp = guard.comp();
@@ -3462,7 +3459,7 @@ pub fn build_responses_bridge_stream(
                 usage: UsageStats::new(0, 0),
                 service_tier: None,
             };
-            let rest = w.scan_rest(&tool_text, &synth).await;
+            let rest = w.scan_rest(tool_text.as_str(), &synth).await;
             if rest.is_some() || crate::chunk_window::holds_text(&held_chunks) {
                 let (verdict, hits) =
                     rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -6008,6 +6005,18 @@ mod tests {
         let (text, tool_calls) = enc.assembled_assistant_message();
         assert_eq!(text, "visible");
         assert!(tool_calls.is_empty());
+    }
+
+    /// Text closed by reasoning and the text after it are two message
+    /// items: read apart, so their edges never form a match.
+    #[test]
+    fn assembled_assistant_message_keeps_message_items_apart() {
+        let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
+        let _ = enc.next_events(&content_chunk("do_foo"));
+        let _ = enc.next_events(&reasoning_chunk("thinking"));
+        let _ = enc.next_events(&content_chunk("bar_x"));
+        let (text, _) = enc.assembled_assistant_message();
+        assert_eq!(text, "do_foo\nbar_x");
     }
 
     /// A stream whose upstream never sent a usage frame must report the

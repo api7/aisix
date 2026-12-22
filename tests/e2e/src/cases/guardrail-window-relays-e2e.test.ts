@@ -1362,3 +1362,92 @@ describe("window mode: an Aliyun AI guardrail row on every streaming relay", () 
     expect(counts).toEqual({ "resp-nat-mask-0": { email: 1 }, "resp-nat-mask-1": { "1814": 1 } });
   });
 });
+
+describe("window mode reads each tool call apart, its arguments whole", () => {
+  // Two calls: the first's arguments split inside a value, the second's
+  // name right after them. Read as one run, the first name meets its
+  // arguments and the second name meets the first's closing brace.
+  const HEAD = '{"q":"SPLIT';
+  const TAIL = 'VALUE"}';
+  const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
+  const chatToolFrames = [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: HEAD } }]),
+    chatTool([{ index: 0, function: { arguments: TAIL } }]),
+    chatTool([{ index: 1, id: "call_2", type: "function", function: { name: "bar_x", arguments: "{}" } }]),
+    chatEvent({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const msgNat = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+    anth("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: HEAD } }),
+    anth("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: TAIL } }),
+    anth("content_block_stop", { index: 0 }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_2", name: "bar_x", input: {} } }),
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: "{}" } }),
+    anth("content_block_stop", { index: 1 }),
+    ...nat.slice(-2),
+  ];
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const rev = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const respNat = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: HEAD }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: TAIL }),
+    rev("response.output_item.added", { output_index: 1, item: { id: "fc_2", type: "function_call", call_id: "call_2", name: "bar_x", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_2", output_index: 1, delta: "{}" }),
+    resp.at(-1)!,
+  ];
+  const gemini = `data: ${JSON.stringify({
+    candidates: [
+      {
+        index: 0,
+        content: { role: "model", parts: [{ functionCall: { name: "do_foo", args: {} } }, { functionCall: { name: "bar_x", args: {} } }] },
+        finishReason: "STOP",
+      },
+    ],
+    usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 5, totalTokenCount: 10 },
+    modelVersion: "gemini-upstream",
+    responseId: "gemini-tools",
+  })}\n\n`;
+  const ROW = (u: string) => azure(u, 1_000);
+  const cases: Record<string, Case> = {
+    "chat-tools": { relay: "chat", frames: chatToolFrames, rows: [ROW] },
+    "msg-tr-tools": { relay: "msg-tr", frames: chatToolFrames, rows: [ROW] },
+    "resp-br-tools": { relay: "resp-br", frames: chatToolFrames, rows: [ROW] },
+    "msg-nat-tools": { relay: "msg-nat", frames: msgNat, rows: [ROW] },
+    "resp-nat-tools": { relay: "resp-nat", frames: respNat, rows: [ROW] },
+    "gemini-tools": { relay: "gemini", frames: [gemini], rows: [ROW] },
+  };
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+  });
+
+  test.for(Object.keys(cases))("%s", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS[cases[alias]!.relay]!);
+    expect(res.status).toBe(200);
+    await new Reader(res.body!.getReader()).rest();
+    const scanned = env.calls[alias]![0]!;
+    expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
+    for (const t of scanned) {
+      expect(t, "a name read with its arguments").not.toMatch(/do_foo\{|bar_x\{/);
+      expect(t, "a call read with the next one").not.toMatch(/\}bar_x/);
+    }
+    if (alias !== "gemini-tools") {
+      expect(scanned.some((t) => t.includes("SPLITVALUE")), JSON.stringify(scanned)).toBe(true);
+    }
+  });
+});

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::{ChatChunk, ChatResponse};
 use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+use serde_json::Value;
 
 use crate::held_content::HeldBuffer;
 use crate::redact::RedactionCounts;
@@ -39,6 +40,17 @@ impl ChoiceTexts {
         }
     }
 
+    /// A tool-call delta on `channel`: its name on a line of its own, then
+    /// its arguments, which join across deltas.
+    pub(crate) fn push_call(&mut self, choice: u32, channel: u64, name: &str, args: &str) {
+        if !name.is_empty() {
+            let text = self.texts.entry((choice, channel)).or_default();
+            text.push_str(name);
+            text.push('\n');
+        }
+        self.push(choice, channel, args);
+    }
+
     pub(crate) fn joined(&self) -> String {
         self.texts
             .values()
@@ -49,6 +61,23 @@ impl ChoiceTexts {
 
     pub(crate) fn len(&self) -> usize {
         self.texts.values().map(String::len).sum()
+    }
+}
+
+/// Add the tool-call deltas of one chunk to `buf`: each call's arguments
+/// join across chunks, apart from its name and from every other call.
+pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_calls: &[Value]) {
+    for tc in tool_calls {
+        let Some(function) = tc.get("function") else {
+            continue;
+        };
+        let call = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(name) = function.get("name").and_then(Value::as_str) {
+            buf.push(Some(&format!("{call}/name")), name);
+        }
+        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+            buf.push(Some(&call.to_string()), args);
+        }
     }
 }
 

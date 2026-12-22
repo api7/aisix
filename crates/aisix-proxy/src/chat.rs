@@ -6744,8 +6744,7 @@ where
                                         .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                                 );
                             }
-                            buf.push(chunk.choice_index, channel, name);
-                            buf.push(chunk.choice_index, channel, args);
+                            buf.push_call(chunk.choice_index, channel, name, args);
                         }
                     }
                     if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
@@ -7588,8 +7587,7 @@ where
                                     .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                             );
                         }
-                        tool_calls.push(chunk.choice_index, channel, name);
-                        tool_calls.push(chunk.choice_index, channel, args);
+                        tool_calls.push_call(chunk.choice_index, channel, name, args);
                     }
                 }
             }

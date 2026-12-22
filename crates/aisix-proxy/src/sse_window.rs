@@ -24,6 +24,62 @@ use crate::json_splice::PathSeg;
 use crate::redact::RedactionCounts;
 use crate::stream_window::{Released, WindowHold};
 
+/// Text a guardrail reads, assembled from pieces in arrival order. A piece
+/// of the same text as the one before it (the same `key`) joins it as sent,
+/// so a value split across frames is read whole; any other piece starts a
+/// new line, so a match never spans two distinct texts and `\b` holds at
+/// their edges. A piece with no key is a text of its own.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ScanText {
+    text: String,
+    last: Option<String>,
+}
+
+impl ScanText {
+    pub(crate) fn push(&mut self, key: Option<&str>, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() && (key.is_none() || key != self.last.as_deref()) {
+            self.text.push('\n');
+        }
+        self.text.push_str(piece);
+        if self.last.as_deref() != key {
+            self.last = key.map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+/// A piece of tool-call text a frame carries: part of call `call`'s text,
+/// joined with that call's previous piece, or with no `call` a text of its
+/// own (see [`ScanText`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolPiece {
+    pub(crate) call: Option<String>,
+    pub(crate) text: String,
+}
+
+impl ToolPiece {
+    pub(crate) fn of(call: impl Into<Option<String>>, text: String) -> Self {
+        Self {
+            call: call.into(),
+            text,
+        }
+    }
+}
+
 /// One text a frame carries: on channel `key`, at the string `path` selects
 /// in the payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +116,7 @@ pub(crate) enum FrameClass {
     /// the client received them.
     Text {
         slots: Vec<TextSlot>,
-        tool: Option<String>,
+        tool: Option<ToolPiece>,
         reasoning: usize,
         echo: bool,
     },
@@ -71,7 +127,7 @@ pub(crate) enum FrameClass {
     /// Tool-call text, scanned whole with every window; the frame goes out
     /// once every member has scanned it, or at the end of the response when
     /// the window holds its tail.
-    Tool(String),
+    Tool(ToolPiece),
     /// A frame repeating whole the part `of.1` of channel `of.0` (a diarized
     /// transcript's segment repeats the deltas tagged with its id), or, with
     /// no `of`, the whole text of a channel per slot (`transcript.text.done`,
@@ -191,7 +247,7 @@ impl FrameClass {
         matches!(self, Self::Other | Self::Text { echo: true, .. })
     }
 
-    fn tool(&self) -> Option<&str> {
+    fn tool(&self) -> Option<&ToolPiece> {
         match self {
             Self::Tool(t) | Self::Text { tool: Some(t), .. } => Some(t),
             _ => None,
@@ -223,7 +279,7 @@ impl Held {
     /// The generated content this frame holds, as `max_buffer_bytes` counts it.
     fn content_len(&self) -> usize {
         self.slots().iter().map(|s| s.text.len()).sum::<usize>()
-            + self.class.tool().map_or(0, str::len)
+            + self.class.tool().map_or(0, |t| t.text.len())
             + self.class.reasoning()
     }
 
@@ -472,7 +528,7 @@ pub(crate) struct FrameWindow {
     held: HeldBuffer,
     /// `pending`'s share of the process-wide hold-back gauge.
     gauge: crate::held_content::HeldBytes,
-    tool_text: String,
+    tool_text: ScanText,
     tool_text_cap: Option<(usize, bool)>,
     seen: Seen,
     /// Masks applied by releases, not yet taken by the relay.
@@ -498,7 +554,7 @@ impl FrameWindow {
             pending: Vec::new(),
             held: HeldBuffer::default(),
             gauge: crate::held_content::HeldBytes::default(),
-            tool_text: String::new(),
+            tool_text: ScanText::default(),
             tool_text_cap: policy.hold_cap(),
             seen: Seen::default(),
             counts: RedactionCounts::new(),
@@ -541,10 +597,10 @@ impl FrameWindow {
     /// the cap. Past a fail-closed cap the stream is refused; past a fail-open
     /// one collecting stops, the text already collected is still scanned,
     /// and the skipped scan is recorded.
-    fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
+    fn push_tool_text(&mut self, piece: &ToolPiece, bypass: &mut String) -> Option<FrameStep> {
         let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
-        if self.tool_text.len() + text.len() <= max_buffer_bytes {
-            self.tool_text.push_str(text);
+        if self.tool_text.len() + piece.text.len() <= max_buffer_bytes {
+            self.tool_text.push(piece.call.as_deref(), &piece.text);
             return None;
         }
         if !fail_open {
@@ -580,7 +636,7 @@ impl FrameWindow {
                  document; dropping it rather than releasing it past the output guardrail \
                  (its text is still scanned)",
             );
-            if let Some(over) = self.push_tool_text(&text, bypass) {
+            if let Some(over) = self.push_tool_text(&ToolPiece::of(None, text), bypass) {
                 return over;
             }
             return FrameStep::Send(Vec::new());
@@ -602,8 +658,8 @@ impl FrameWindow {
             self.hold.push(slot.key.clone(), &slot.text);
             self.note_upstream(slot);
         }
-        if let Some(text) = class.tool() {
-            if let Some(over) = self.push_tool_text(text, bypass) {
+        if let Some(piece) = class.tool() {
+            if let Some(over) = self.push_tool_text(piece, bypass) {
                 return over;
             }
         }
@@ -637,7 +693,7 @@ impl FrameWindow {
         }
         let (verdict, h) = self
             .hold
-            .scan_due(&self.tool_text, synth)
+            .scan_due(self.tool_text.as_str(), synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
@@ -834,7 +890,7 @@ impl FrameWindow {
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         self.place_held_rewrites();
-        self.hold.scan_rest(&self.tool_text, synth).await
+        self.hold.scan_rest(self.tool_text.as_str(), synth).await
     }
 
     /// Each channel's whole text as the upstream sent it. A frame that only
