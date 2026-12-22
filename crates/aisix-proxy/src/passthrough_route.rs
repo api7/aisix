@@ -2058,15 +2058,33 @@ fn decoded_json_string_values_vec_where(
 
 /// The string values of a typed carrier in order; a tool call's
 /// `arguments` among them read by value
-/// ([`aisix_gateway::tool_calls::arguments_scan_text`]), never a caller
-/// `metadata` value of that name.
-fn collect_carrier_values(body: &[u8]) -> Result<String, crate::json_splice::SpliceError> {
+/// ([`aisix_gateway::tool_calls::arguments_scan_text`]); a value of that
+/// name anywhere else is read as sent.
+fn collect_carrier_values(
+    body: &[u8],
+    root: Option<&str>,
+) -> Result<String, crate::json_splice::SpliceError> {
     use crate::json_splice::PathSeg;
     let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+    let in_metadata = root == Some("metadata");
     crate::json_splice::collect_scan_values_where(body, |path| {
-        Some(path.split_last().is_some_and(|(last, parents)| {
-            key(last, "arguments") && !parents.iter().any(|s| key(s, "metadata"))
-        }))
+        // A Chat call's `function.arguments` or a legacy
+        // `function_call.arguments`, `root` naming the key the carrier was
+        // read under; not a value of that name in a tool's schema or the
+        // caller's metadata.
+        let parent_is_call = |seg: Option<&PathSeg>| {
+            seg.is_some_and(|s| key(s, "function") || key(s, "function_call"))
+        };
+        Some(match path.split_last() {
+            Some((last, parents)) if key(last, "arguments") => {
+                let parent_call = match parents.last() {
+                    Some(parent) => parent_is_call(Some(parent)),
+                    None => matches!(root, Some("function" | "function_call")),
+                };
+                parent_call && !in_metadata && !parents.iter().any(|s| key(s, "metadata"))
+            }
+            _ => false,
+        })
     })
 }
 
@@ -2104,7 +2122,7 @@ fn decoded_json_string_values_including_empty(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
-    match collect_carrier_values(body) {
+    match collect_carrier_values(body, None) {
         Ok(values) => Some(values),
         Err(error) => {
             if scan_error.is_none() {
@@ -2130,8 +2148,8 @@ fn decoded_json_string_values_except_root_keys(
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
     let mut out = String::new();
-    for value in raw_top_level_values_except(body, excluded)? {
-        match collect_carrier_values(value.get().as_bytes()) {
+    for (root, value) in raw_top_level_members_except(body, excluded)? {
+        match collect_carrier_values(value.get().as_bytes(), Some(&root)) {
             Ok(values) => append_scan_text(&mut out, &values)?,
             Err(error) => {
                 if scan_error.is_none() {
@@ -2379,18 +2397,24 @@ fn raw_top_level_value_refs<'a>(body: &'a [u8], wanted_key: &str) -> Option<Vec<
     within_cap.then_some(values)
 }
 
-/// Source values of top-level keys other than `excluded`. Known opaque
-/// carriers are skipped before their internals are traversed for a scan.
-fn raw_top_level_values_except<'a>(body: &'a [u8], excluded: &[&str]) -> Option<Vec<RawJson<'a>>> {
+/// Source values of top-level keys other than `excluded`, each with its
+/// key. Known opaque carriers are skipped before their internals are
+/// traversed for a scan.
+fn raw_top_level_members_except<'a>(
+    body: &'a [u8],
+    excluded: &[&str],
+) -> Option<Vec<(String, RawJson<'a>)>> {
     let mut values = Vec::new();
+    let mut keys = Vec::new();
     let mut source_bytes = 0;
     let mut within_cap = true;
     raw_object_members(body, |key, value| {
         if within_cap && !excluded.contains(&key) {
             within_cap = raw_selector_push(&mut values, &mut source_bytes, value).is_some();
+            keys.push(key.to_owned());
         }
     })?;
-    within_cap.then_some(values)
+    within_cap.then(|| keys.into_iter().zip(values).collect())
 }
 
 /// Match the last source occurrence, the same duplicate-key convention a
@@ -6380,6 +6404,7 @@ fn stream_response(
         // do), never a window channel; bounded by the hold cap.
         let mut window_args = WindowArguments {
             text: crate::sse_window::ScanText::default(),
+            received: 0,
             cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
             overflowed: false,
         };
@@ -6702,7 +6727,7 @@ fn stream_response(
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
                             let scanned = w
-                                .scan_due(&window_args.text.text(), window_args.text.len(), route_synth(&route_name))
+                                .scan_due(&window_args.text.text(), window_args.received, route_synth(&route_name))
                                 .await;
                             if let Some((verdict, hits)) = scanned {
                                 telemetry.monitor_hits.extend(hits);
@@ -6725,7 +6750,7 @@ fn stream_response(
                                     yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
-                                let args_vouched = w.vouches_for_extra(window_args.text.len());
+                                let args_vouched = w.vouches_for_extra(window_args.received);
                                 let whole = release_window_frames(w, &pending_spans, args_vouched);
                                 for (f, captured) in pending.drain(..whole) {
                                     telemetry.capture_sent(&captured);
@@ -7015,8 +7040,7 @@ fn stream_response(
                         on_exceeded_fail_open,
                     } if !fail_opened => {
                         held_content.hold(held, rest.len());
-                        held_content
-                            .exceeds(*max_buffer_bytes)
+                        (held_content.exceeds(*max_buffer_bytes) || window_args.overflowed)
                             .then_some(*on_exceeded_fail_open)
                     }
                     _ => None,
@@ -7249,6 +7273,9 @@ const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
 /// A window's tool-call arguments: see `window_args` in [`stream_response`].
 struct WindowArguments {
     text: crate::sse_window::ScanText,
+    /// Bytes of arguments received, each carrier counted once: what the
+    /// cap and every window's scan measure.
+    received: usize,
     /// The hold cap the arguments count against.
     cap: Option<usize>,
     /// The arguments passed the cap: no more of them are collected.
@@ -7275,12 +7302,16 @@ fn push_window_text(
             .rsplit_once(':')
             .map_or(c.key.as_str(), |(base, _)| base);
         if c.carries_arguments() {
-            // Arguments are read whole, once per carrier: the first value.
+            // Each value of a duplicated key is joined and read on its own,
+            // as the client may keep either; the carrier counts once.
+            if !args.overflowed {
+                args.text.push_arguments(Some(&c.key), &c.text);
+            }
             if !carriers.contains(&carrier) {
                 carriers.push(carrier);
                 if !args.overflowed {
-                    args.text.push_arguments(Some(carrier), &c.text);
-                    args.overflowed = args.cap.is_some_and(|cap| args.text.len() > cap);
+                    args.received += c.text.len();
+                    args.overflowed = args.cap.is_some_and(|cap| args.received > cap);
                 }
                 spans.push((WINDOW_ARGUMENTS_SPAN.to_owned(), c.text.len()));
             }
@@ -9287,6 +9318,17 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let text = response_guardrail_text(PassthroughProtocol::OpenaiChat, resp);
         assert!(text.contains("sure"));
         assert!(text.contains("SECRET"), "tool-call output scanned: {text}");
+
+        // A call's arguments are read by value; a caller's metadata value
+        // named `arguments` is read as sent.
+        let req = br#"{"model":"m","metadata":{"arguments":"true"},"messages":[{"role":"assistant","content":"ok","tool_calls":[{"function":{"name":"run","arguments":"{\"cmd\":\"\\u5317\"}"}}]}]}"#;
+        let text = request_guardrail_text(PassthroughProtocol::OpenaiChat, req);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"cmd") && lines.contains(&"北"), "{text}");
+        assert!(
+            !text.contains("metadata") && lines.contains(&"true"),
+            "{text}"
+        );
     }
 
     #[test]

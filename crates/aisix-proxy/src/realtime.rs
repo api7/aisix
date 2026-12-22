@@ -2050,7 +2050,19 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
             Some((last, _)) => !key(last, "audio"),
             None => true,
         };
-        include.then(|| !metadata && p.last().is_some_and(|last| key(last, "arguments")))
+        // A function call's arguments: a `response.function_call_arguments`
+        // event's own, an item's (`conversation.item.*`,
+        // `response.output_item.*`), a `response.done` output's.
+        let call_arguments = !metadata
+            && match p {
+                [a] => key(a, "arguments"),
+                [.., item, a] if key(item, "item") => key(a, "arguments"),
+                [r, o, PathSeg::Index(_), a] => {
+                    key(r, "response") && key(o, "output") && key(a, "arguments")
+                }
+                _ => false,
+            };
+        include.then_some(call_arguments)
     })
     .map_or(frame.into(), Into::into)
 }
@@ -2208,6 +2220,16 @@ mod tests {
             r#"{"type":"response.create","response":{"metadata":{"audio":"A","arguments":"true","type":"T"}}}"#,
         );
         assert_eq!(meta, "A\ntrue\nT");
+        // So is an `arguments` value that is no call's, a tool schema's say;
+        // a call item's arguments are read by value.
+        let schema = super::realtime_frame_text(
+            r#"{"type":"session.update","session":{"tools":[{"name":"f","parameters":{"default":{"arguments":"true"}}}]}}"#,
+        );
+        assert_eq!(schema, "f\ntrue");
+        let item = super::realtime_frame_text(
+            r#"{"type":"conversation.item.create","item":{"type":"function_call","name":"f","arguments":"{\"q\":1}"}}"#,
+        );
+        assert_eq!(item, "f\nq\n1");
     }
 
     #[tokio::test]

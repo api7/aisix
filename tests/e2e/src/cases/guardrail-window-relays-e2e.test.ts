@@ -1448,6 +1448,22 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
       rows: [ROW],
       flag: "location",
     },
+    // A client keeps the last of a duplicated key; each value is read.
+    "route-args-dup": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+        chatTool([{ index: 0, function: { arguments: "MARK" } }]).replace(
+          '"arguments":"MARK"',
+          `"arguments":${JSON.stringify('{"q":"clean"}')},"arguments":${JSON.stringify('{"q":"BLOCKME"}')}`,
+        ),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [ROW],
+      flag: "BLOCKME",
+    },
   };
   Object.assign(cases, flagged);
   let env: Awaited<ReturnType<typeof seedCases>>;
@@ -1468,7 +1484,7 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     const sse = new Reader(res.body!.getReader());
     await sse.rest();
     RELAYS.route!.refusal(sse.events());
-    expect(sse.raw).not.toMatch(/u5317|u0061|Paris/);
+    expect(sse.raw).not.toMatch(/u5317|u0061|Paris|BLOCKME/);
   });
 
   test.for(Object.keys(cases).filter((c) => !(c in flagged)))("%s", async (alias, ctx) => {
