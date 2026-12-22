@@ -5858,6 +5858,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_platform_stream_failing_after_its_stop_reason_ends_on_message_stop() {
+        use super::*;
+
+        let finish = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n";
+        let frames = futures::stream::iter([
+            Ok(Bytes::from_static(finish.as_bytes())),
+            Err(aisix_gateway::BridgeError::Transport("reset".into())),
+        ]);
+        let (_, frames, failure) =
+            Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(frames))).into_sse();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = build_anthropic_passthrough_stream(
+            frames,
+            Default::default(),
+            failure,
+            Instant::now(),
+            Instant::now(),
+            None,
+            "model".into(),
+            None,
+            None,
+            None,
+            move |usage| {
+                let _ = tx.send((usage.failure, usage.reached_end));
+            },
+        );
+        let output: Vec<Bytes> = stream.map(Result::unwrap).collect().await;
+        let expected = [finish.as_bytes(), MESSAGE_STOP_FRAME].concat();
+        assert_eq!(output.concat(), expected);
+        assert!(matches!(rx.await.unwrap(), (None, true)));
+    }
+
     use aisix_core::resource::ResourceEntry;
     use aisix_core::snapshot::SnapshotHandle;
     use aisix_core::{AisixSnapshot, ApiKey, Model, ProxyConfig};
