@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import {
@@ -19,6 +20,10 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // would exit. That event is owed like any other: once the gateway has
 // exited, the receiver must already have it — for a buffered response, and
 // for a streamed one whose debug capture is delivered when the stream ends.
+//
+// The same holds for usage a request hands off to finish later: retrieving a
+// completed batch starts the download of its output file, whose usage event
+// is emitted only once the download ends — possibly after the drain.
 //
 // The wait is bounded. A receiver that accepts the connection and never
 // answers must not keep the gateway alive past a few seconds after the last
@@ -51,6 +56,7 @@ provider_keys:
   - id: ${fileId("provider_keys/shutdown-exporter-drain-pk")}
     display_name: shutdown-exporter-drain-pk
     provider: openai
+    adapter: openai
     api_key: sk-mock
     api_base: ${upstreamUrl}
 models:
@@ -90,6 +96,81 @@ async function waitUntil(probe: () => boolean, what: string, timeoutMs = 10_000)
     if (Date.now() >= deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 20));
   }
+}
+
+/** How long the upstream takes to serve a completed batch's output file. */
+const OUTPUT_DOWNLOAD_MS = 1_500;
+
+interface BatchUpstream {
+  baseUrl: string;
+  outputRequested: boolean;
+  close(): Promise<void>;
+}
+
+/** Just enough of the OpenAI files and batches surface for one completed batch. */
+async function startBatchUpstream(): Promise<BatchUpstream> {
+  const upstream = { baseUrl: "", outputRequested: false, close: async () => {} };
+  const server = createHttpServer((req, res) => {
+    res.on("error", () => {});
+    req.resume();
+    req.on("end", () => {
+      const path = (req.url ?? "/").split("?")[0];
+      const json = (payload: unknown) => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === "POST" && path === "/v1/files") {
+        return json({ id: "file-drain-in", object: "file", purpose: "batch", filename: "in.jsonl" });
+      }
+      if (req.method === "POST" && path === "/v1/batches") {
+        return json({ id: "batch_drain", object: "batch", status: "validating", input_file_id: "file-drain-in" });
+      }
+      if (req.method === "GET" && path === "/v1/batches/batch_drain") {
+        return json({
+          id: "batch_drain",
+          object: "batch",
+          status: "completed",
+          endpoint: "/v1/chat/completions",
+          input_file_id: "file-drain-in",
+          output_file_id: "file-drain-out",
+        });
+      }
+      if (req.method === "GET" && path === "/v1/files/file-drain-out/content") {
+        upstream.outputRequested = true;
+        setTimeout(() => {
+          res.setHeader("content-type", "application/jsonl");
+          res.end(
+            JSON.stringify({
+              id: "batch_req_1",
+              custom_id: "r1",
+              response: {
+                status_code: 200,
+                body: { model: "gpt-4o-mini", usage: { prompt_tokens: 11, completion_tokens: 4 } },
+              },
+            }) + "\n",
+          );
+        }, OUTPUT_DOWNLOAD_MS);
+        return;
+      }
+      res.statusCode = 404;
+      json({ error: { message: `no mock for ${req.method} ${path}` } });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  upstream.baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  upstream.close = () => new Promise<void>((r) => server.close(() => r()));
+  return upstream;
+}
+
+async function call(app: SpawnedApp, method: string, path: string, body?: BodyInit, headers: Record<string, string> = {}) {
+  const res = await fetch(`${app.proxyUrl}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${CALLER}`, ...headers },
+    body,
+  });
+  const text = await res.text();
+  expect(res.status, `${method} ${path}: ${text}`).toBe(200);
+  return JSON.parse(text) as Record<string, string>;
 }
 
 /** Accepts connections and reads them, but never answers. */
@@ -163,6 +244,40 @@ describe("graceful shutdown drains the observability exporters", () => {
       (span) => span.attributes["aisix.request_id"] === streamed && span.attributes.sse_summary !== undefined,
     );
     expect(streamedSpan, "the streamed request's span with its stream capture").toBeDefined();
+  });
+
+  test("usage of a batch whose output is still downloading when the drain ends reaches the exporter", async () => {
+    const upstream = await startBatchUpstream();
+    cleanup.push(() => upstream.close());
+    const otlp = await startMockOtlp();
+    cleanup.push(() => otlp.close());
+
+    const app = await spawnApp({ resourcesFile: resources(`${upstream.baseUrl}/v1`, otlp.url) });
+    cleanup.push(() => app.exit());
+
+    const form = new FormData();
+    form.set("purpose", "batch");
+    form.set("file", new Blob(['{"custom_id":"r1","method":"POST","url":"/v1/chat/completions"}\n']), "in.jsonl");
+    const file = await call(app, "POST", "/v1/files", form, { "x-aisix-model": MODEL });
+    const batch = await call(
+      app,
+      "POST",
+      "/v1/batches",
+      JSON.stringify({ input_file_id: file.id, endpoint: "/v1/chat/completions", completion_window: "24h" }),
+      { "content-type": "application/json" },
+    );
+    const retrieved = await call(app, "GET", `/v1/batches/${batch.id}`);
+    expect(retrieved.status).toBe("completed");
+    await waitUntil(() => upstream.outputRequested, "the gateway to start downloading the batch output");
+
+    app.signal("SIGTERM");
+    await app.waitForExit(10_000);
+
+    expect(otlp.parseFailures).toEqual([]);
+    expect(
+      otlp.spans.find((span) => span.attributes["aisix.operation"] === "batch_completion"),
+      "the batch's usage span",
+    ).toBeDefined();
   });
 
   test("a receiver that never answers does not hold the exit", async () => {
