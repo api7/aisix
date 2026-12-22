@@ -1693,6 +1693,11 @@ describe("window mode reads a streamed call only once its arguments are whole", 
     await sse.rest();
     expect(sse.raw).toContain("do_foo");
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
+    // The call goes out whole, and the stream runs to its end.
+    expect(sse.raw).toContain("SPLIT");
+    expect(sse.raw).toContain("VALUE");
+    expect(sse.raw).toContain(T3);
+    expect(sse.raw).toMatch(/\[DONE\]|message_stop|response\.completed/);
     const scanned = env.calls[`mid-${r}`]![0]!;
     // More than one scan: a window ran while the call was streaming.
     expect(scanned.length, JSON.stringify(scanned)).toBeGreaterThan(1);
@@ -1772,13 +1777,14 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
   // A call's arguments outgrow the cap before they close: collecting stops,
   // and the call, cut off, never completes. What follows still goes out
   // window by window, before the upstream ends.
-  const LONG = `{"q":"${"v".repeat(600)}`;
+  // Two pieces: the first fits the cap, the second takes it past.
+  const LONG = [`{"q":"${"v".repeat(300)}`, "v".repeat(300)];
   const T = "t".repeat(150);
   const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
   const chatHead = [
     chatEvent({ role: "assistant" }),
     chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
-    chatTool([{ index: 0, function: { arguments: LONG } }]),
+    ...LONG.map((a) => chatTool([{ index: 0, function: { arguments: a } }])),
     chatEvent({ content: T }),
   ];
   const chatTail = [chatTool([{ index: 0, function: { arguments: '"}' } }]), chatEvent({}, "tool_calls"), "data: [DONE]\n\n"];
@@ -1787,7 +1793,7 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     nat[0]!,
     anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
     anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
-    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: LONG } }),
+    ...LONG.map((a) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: a } })),
     anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: T } }),
   ];
   const msgTail = [
@@ -1803,7 +1809,7 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     rev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
     rev("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
     rev("response.output_item.added", { output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
-    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: LONG }),
+    ...LONG.map((a) => rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: a })),
     rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: T }),
   ];
   const respTail = [rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: '"}' }), resp.at(-1)!];
