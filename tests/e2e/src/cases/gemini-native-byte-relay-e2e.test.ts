@@ -127,6 +127,7 @@ describe("native Gemini responses are relayed byte for byte", () => {
     upstreams.pii = await startOpenAiUpstream({ rawStreamFrames: PII_WRITES, afterFirstEvent: gates.pii.wait });
     upstreams.thought = await startOpenAiUpstream({ rawStreamFrames: [THOUGHT, ...CLEAN, lastFrame], afterFirstEvent: gates.thought.wait });
     upstreams.block = await startOpenAiUpstream({ rawStreamFrames: BLOCK_WRITES });
+    upstreams.monitor = await startOpenAiUpstream({ rawStreamFrames: BLOCK_WRITES });
     upstreams.piiunary = await startOpenAiUpstream({
       rawBody: UNARY.replace('"Hi"', JSON.stringify(`Write to ${EMAIL}.`)), rawContentType: "application/json",
     });
@@ -141,6 +142,10 @@ describe("native Gemini responses are relayed byte for byte", () => {
       { name: "gbr-block", kind: "pii", enabled: true, hook_point: "output", detectors: [{ type: "email", action: "block" }], window_size: 24, window_overlap_size: 4 },
       { attach: false },
     );
+    const monitor = await seed.createGuardrail(
+      { name: "gbr-monitor", kind: "pii", enabled: true, hook_point: "output", enforcement_mode: "monitor", detectors: [{ type: "email", action: "block" }] },
+      { attach: false },
+    );
     for (const [alias, up] of Object.entries(upstreams)) {
       const pk = await seed.createProviderKey({
         display_name: `gbr-${alias}`, api_key: "native-key", api_base: `${up.baseUrl}/v1beta`, apis: { gemini: {} },
@@ -151,6 +156,7 @@ describe("native Gemini responses are relayed byte for byte", () => {
       });
       if (["pii", "thought", "piiunary"].includes(alias)) await seed.attachGuardrailToModel(masker.id, model.id);
       if (alias === "block") await seed.attachGuardrailToModel(blocker.id, model.id);
+      if (alias === "monitor") await seed.attachGuardrailToModel(monitor.id, model.id);
     }
     await seed.createModel({
       display_name: "failover", routing: { strategy: "failover", targets: [{ model: "down" }, { model: "backup" }] },
@@ -288,6 +294,15 @@ describe("native Gemini responses are relayed byte for byte", () => {
     const usage = await row("block");
     expect(usage.get("guardrail_blocked")).toBe("true");
     expect(usage.get("status_code")).toBe("422");
+  });
+
+  test("a monitor-only row lets the stream through as sent and records what it would have done", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await stream("monitor");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(BLOCK_WRITES.join(""));
+    const hits = JSON.parse((await row("monitor")).get("guardrail_monitor_hits") ?? "[]");
+    expect(hits).toContainEqual(expect.objectContaining({ action: "would_block", hook: "output", guardrail_name: "gbr-monitor" }));
   });
 
   test("a masked response body changes only the masked text and that candidate's log probabilities", async (ctx) => {

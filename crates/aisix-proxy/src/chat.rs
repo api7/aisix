@@ -7416,9 +7416,11 @@ where
             }
             _ => None,
         };
-        // `false` once a fail-open cap released what was held: the rest goes
-        // out unscanned.
+        // Whether frames are held back; `false` from the start for a chain
+        // that only scans at the end.
         let mut holding = hold_back;
+        // A fail-open cap released what was held: the rest goes out unscanned.
+        let mut released = false;
         // The whole response, under `buffer_full`.
         let mut held: Vec<u8> = Vec::new();
         let mut held_bytes = crate::held_content::HeldBytes::default();
@@ -7558,7 +7560,7 @@ where
                 }
                 // A whole-response scan reads each candidate's text and each
                 // tool call; a window reads the frames themselves.
-                if output_guardrail.is_some() && window.is_none() && holding {
+                if output_guardrail.is_some() && window.is_none() && !released {
                     if let Some(text) = chunk.delta.content.as_deref() {
                         content.push(chunk.choice_index, ChoiceTexts::CONTENT, text);
                     }
@@ -7655,6 +7657,7 @@ where
                         out.extend(w.take_held());
                         out.extend(rest);
                         holding = false;
+                        released = true;
                     }
                 }
                 if finished && refusal.is_none() {
@@ -7681,6 +7684,7 @@ where
                         }
                         push_capture(&mut comp.response_text, content_cap, &gemini::native::frames_text(&held));
                         holding = false;
+                        released = true;
                         held_bytes.clear();
                         emit!(std::mem::take(&mut held));
                     } else {
@@ -7700,7 +7704,7 @@ where
         // The generator reached its own end; see `build_sse_stream`.
         guard.comp().reached_end = true;
         if let (false, Some(ctx)) = (errored, output_guardrail.as_ref()) {
-            if !holding {
+            if released {
                 // Released past a fail-open cap: nothing left to scan.
             } else if let Some(mut w) = window.take() {
                 // Each member scans what it has not, then the segment pass
