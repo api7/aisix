@@ -2521,8 +2521,11 @@ async fn multipart_dispatch(
     // A held stream is scanned and masked by the transcript its frames
     // carry, never by its SSE framing: a value split across deltas is seen
     // whole, and a keyword that only appears in the framing is not.
+    // A stream of another shape (an OpenAI-compatible server streaming
+    // chat-style chunks) is still scanned and masked as raw text.
     let held = (is_event_stream(&upstream_headers) && !over_cap)
-        .then(|| crate::sse_window::read_held(&body_bytes, transcript_frame_class));
+        .then(|| crate::sse_window::read_held(&body_bytes, transcript_frame_class))
+        .filter(crate::sse_window::HeldFrames::recognised);
     if aisix_guardrails::Guardrail::runs_on_output(&resolved_chain) {
         let scan = match &held {
             Some(held) => TranscriptScan {

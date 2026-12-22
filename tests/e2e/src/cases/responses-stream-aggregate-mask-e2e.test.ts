@@ -30,7 +30,7 @@ const EMAIL = "jane.doe@example.com";
 const MASKED = "[EMAIL_REDACTED]";
 const FILL = "The quarterly report covers revenue and staffing. ";
 
-const responseFrames = (deltas: string[], full: string): string[] => {
+const responseFrames = (deltas: string[], full: string, toolArgs?: string): string[] => {
   let seq = 0;
   const ev = (type: string, body: Record<string, unknown>) =>
     `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
@@ -51,6 +51,14 @@ const responseFrames = (deltas: string[], full: string): string[] => {
     output,
     ...(status === "completed" ? { usage: { input_tokens: 5, output_tokens: 20, total_tokens: 25 } } : {}),
   });
+  const call = toolArgs && {
+    id: "fc_1",
+    type: "function_call",
+    status: "completed",
+    call_id: "call_1",
+    name: "send_mail",
+    arguments: toolArgs,
+  };
   return [
     ev("response.created", { response: response("in_progress", []) }),
     ev("response.output_item.added", {
@@ -62,19 +70,29 @@ const responseFrames = (deltas: string[], full: string): string[] => {
     ev("response.output_text.done", { ...at, text: full }),
     ev("response.content_part.done", { ...at, part: { type: "output_text", text: full, annotations: [] } }),
     ev("response.output_item.done", { output_index: 0, item: message }),
-    ev("response.completed", { response: response("completed", [message]) }),
+    ...(call
+      ? [
+          ev("response.output_item.added", { output_index: 1, item: { ...call, status: "in_progress", arguments: "" } }),
+          ev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: toolArgs }),
+          ev("response.function_call_arguments.done", { item_id: "fc_1", output_index: 1, arguments: toolArgs }),
+          ev("response.output_item.done", { output_index: 1, item: call }),
+        ]
+      : []),
+    ev("response.completed", { response: response("completed", call ? [message, call] : [message]) }),
   ];
 };
 
 const STREAMS: Record<string, string[]> = {
   "aggregates-only": responseFrames([], `Contact ${EMAIL} for access.`),
   "aggregates-differ": responseFrames([FILL, FILL], `${FILL}${FILL}Contact ${EMAIL} for access.`),
+  "aggregates-with-tool": responseFrames([], `Contact ${EMAIL} for access.`, JSON.stringify({ to: EMAIL })),
 };
 
 const MODELS: Record<string, [string, "mask" | "block"]> = {
   "resp-agg-only-mask": ["aggregates-only", "mask"],
   "resp-agg-differ-mask": ["aggregates-differ", "mask"],
   "resp-agg-only-block": ["aggregates-only", "block"],
+  "resp-agg-tool-mask": ["aggregates-with-tool", "mask"],
 };
 
 type Ev = Record<string, unknown>;
@@ -209,6 +227,20 @@ describe("aggregate events of a windowed /v1/responses stream", () => {
     const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model!);
     expect(row.get("status_code")).toBe("200");
     expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+  });
+
+  test("a tool call beside an aggregate's own text stays masked in response.completed", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+
+    const res = await respond("resp-agg-tool-mask");
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body, "no event reaches the caller unmasked").not.toContain(EMAIL);
+    const completed = events(body).find((e) => e.type === "response.completed")?.response as
+      | { output: { content?: { text: string }[]; arguments?: string }[] }
+      | undefined;
+    expect(completed?.output[0]?.content?.[0]?.text).toBe(`Contact ${MASKED} for access.`);
+    expect(completed?.output[1]?.arguments).toContain(MASKED);
   });
 
   test("an aggregate's own text is refused by a blocking row", async (ctx) => {

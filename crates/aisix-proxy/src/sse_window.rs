@@ -55,8 +55,9 @@ pub(crate) enum Logprobs {
 pub(crate) enum FrameClass {
     /// Text, possibly on several channels, the text of a tool call the
     /// same frame carries, if any, and the bytes of reasoning it carries.
-    /// `echo`: the frame also repeats texts the stream carried, which go
-    /// out as the client received them.
+    /// `echo`: an aggregate frame (a [`Self::Repeat`] with text of its
+    /// own), whose other texts repeat what the stream carried and go out as
+    /// the client received them.
     Text {
         slots: Vec<TextSlot>,
         tool: Option<String>,
@@ -316,6 +317,7 @@ impl Seen {
         let read = self
             .repeats
             .get(&frame_key(raw))
+            .filter(|r| r.len() == slots.len())
             .cloned()
             .unwrap_or_else(|| {
                 slots
@@ -331,7 +333,6 @@ impl Seen {
                     })
                     .collect()
             });
-        let echo = read.iter().any(|r| *r);
         let own: Vec<TextSlot> = slots
             .into_iter()
             .zip(&read)
@@ -345,10 +346,17 @@ impl Seen {
                 slots: own,
                 tool: None,
                 reasoning: 0,
-                echo,
+                echo: true,
             }
         };
         (class, read)
+    }
+
+    /// Read frame `to`, a rewrite of frame `from`, as `from` was read.
+    fn carry_repeat(&mut self, from: &[u8], to: &[u8]) {
+        if let Some(read) = self.repeats.get(&frame_key(from)).cloned() {
+            self.repeats.entry(frame_key(to)).or_insert(read);
+        }
     }
 
     /// `classify` of a frame (`raw`) the relay is handed, recording how a
@@ -406,7 +414,7 @@ impl Seen {
     fn changed(&self, mask: Option<Mask<'_>>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         let all = self.sent.values().chain(self.parts.values());
-        for s in all.filter(|s| s.upstream != s.client) {
+        for s in all.filter(|s| !s.upstream.is_empty() && s.upstream != s.client) {
             if let Some(m) = mask.and_then(|mask| mask(&s.upstream)) {
                 out.insert(m, s.client.clone());
             }
@@ -414,7 +422,7 @@ impl Seen {
         }
         // A repeat may trim its surrounding whitespace.
         let all = self.sent.values().chain(self.parts.values());
-        for s in all.filter(|s| s.upstream != s.client) {
+        for s in all.filter(|s| !s.upstream.trim().is_empty() && s.upstream != s.client) {
             out.entry(s.upstream.trim().to_owned())
                 .or_insert_with(|| s.client.trim().to_owned());
         }
@@ -898,7 +906,7 @@ impl FrameWindow {
     /// carried it, and reasoning frames stay as they were; every other frame
     /// is taken from `rewritten`. `rewritten` as is when the frames no
     /// longer line up.
-    pub(crate) fn keep_frames(&self, original: &[u8], rewritten: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn keep_frames(&mut self, original: &[u8], rewritten: Vec<u8>) -> Vec<u8> {
         let mut was: Vec<Held> = split_frames(original)
             .into_iter()
             .map(|f| Held {
@@ -906,7 +914,16 @@ impl FrameWindow {
                 raw: f,
             })
             .collect();
-        let now: Vec<Held> = split_frames(&rewritten)
+        let now_raw = split_frames(&rewritten);
+        if was.len() != now_raw.len() {
+            return rewritten;
+        }
+        // A wire redactor may have rewritten an aggregate frame: it is still
+        // read as the frame it was.
+        for (a, b) in was.iter().zip(&now_raw) {
+            self.seen.carry_repeat(&a.raw, b);
+        }
+        let now: Vec<Held> = now_raw
             .into_iter()
             .map(|f| Held {
                 class: self.classify(&f),
@@ -914,9 +931,10 @@ impl FrameWindow {
             })
             .collect();
         let keys_of = |h: &Held| h.slots().iter().map(|s| s.key.clone()).collect::<Vec<_>>();
-        if was.len() != now.len() || was.iter().zip(&now).any(|(a, b)| keys_of(a) != keys_of(b)) {
+        if was.iter().zip(&now).any(|(a, b)| keys_of(a) != keys_of(b)) {
             return rewritten;
         }
+        let originals: Vec<Vec<u8>> = was.iter().map(|h| h.raw.clone()).collect();
         for key in Held::keys(&was) {
             let masked: String = Held::sites(&now, &key)
                 .into_iter()
@@ -924,13 +942,24 @@ impl FrameWindow {
                 .collect();
             place(&mut was, &key, &masked);
         }
-        was.into_iter()
-            .zip(now)
-            .flat_map(|(a, b)| match a.class {
-                FrameClass::Text { tool: None, .. } | FrameClass::Reasoning(_) => a.raw,
+        let mut out = Vec::with_capacity(rewritten.len());
+        for ((a, b), original) in was.into_iter().zip(now).zip(&originals) {
+            // An aggregate carries more than its own text slots (a tool
+            // call's arguments in `response.completed`), which only the
+            // rewritten frame has masked.
+            let frame = match a.class {
+                FrameClass::Text {
+                    tool: None,
+                    echo: false,
+                    ..
+                }
+                | FrameClass::Reasoning(_) => a.raw,
                 _ => b.raw,
-            })
-            .collect()
+            };
+            self.seen.carry_repeat(original, &frame);
+            out.extend(frame);
+        }
+        out
     }
 
     pub(crate) fn finish(&mut self, raw: &[u8], mask: Mask<'_>) -> (Vec<u8>, String) {
@@ -1070,11 +1099,24 @@ impl FrameWindow {
     /// [`redact_frames`] of frames this window held, a repeat of a part
     /// read as the window read it.
     pub(crate) fn redact_frames(
-        &self,
+        &mut self,
         raw: &[u8],
         chain: &dyn aisix_guardrails::Guardrail,
     ) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
-        redact_classified(raw, &|f| self.classify(f), chain)
+        let out = redact_classified(raw, &|f| self.classify(f), chain)?;
+        self.carry_rewrites(raw, &out.0);
+        Some(out)
+    }
+
+    /// Read each frame of `to`, a rewrite of the frames of `from`, as its
+    /// counterpart in `from` was read.
+    pub(crate) fn carry_rewrites(&mut self, from: &[u8], to: &[u8]) {
+        let (from, to) = (split_frames(from), split_frames(to));
+        if from.len() == to.len() {
+            for (a, b) in from.iter().zip(&to) {
+                self.seen.carry_repeat(a, b);
+            }
+        }
     }
 }
 
@@ -1126,6 +1168,8 @@ pub(crate) struct HeldStream {
 pub(crate) struct HeldFrames {
     frames: Vec<Held>,
     seen: Seen,
+    /// Whether `classify` read text in any frame.
+    recognised: bool,
 }
 
 /// Read a stream held whole by its text, not its bytes: each frame
@@ -1133,20 +1177,35 @@ pub(crate) struct HeldFrames {
 /// carried read as that repeat, and one that does not as text of its own.
 pub(crate) fn read_held(raw: &[u8], classify: Classify) -> HeldFrames {
     let mut seen = Seen::default();
+    let mut recognised = false;
     let frames = split_frames(raw)
         .into_iter()
         .map(|f| {
-            let class = seen.classify_new(classify, &f, parse_frame(&f).as_ref());
+            let parsed = parse_frame(&f);
+            recognised |= parsed
+                .as_ref()
+                .is_some_and(|v| classify(v) != FrameClass::Other);
+            let class = seen.classify_new(classify, &f, parsed.as_ref());
             for slot in class.slots() {
                 seen.note_upstream(slot);
             }
             Held { raw: f, class }
         })
         .collect();
-    HeldFrames { frames, seen }
+    HeldFrames {
+        frames,
+        seen,
+        recognised,
+    }
 }
 
 impl HeldFrames {
+    /// Whether any frame carried text `classify` reads: a stream of some
+    /// other shape is none of its business.
+    pub(crate) fn recognised(&self) -> bool {
+        self.recognised
+    }
+
     /// The text an output scan reads: each channel's text assembled from
     /// the frames that carry it, then the payload of each frame that is not
     /// one JSON document, one per line. A repeat adds nothing its channel
@@ -1175,6 +1234,7 @@ impl HeldFrames {
         let Self {
             mut frames,
             mut seen,
+            ..
         } = self;
         let mut counts = RedactionCounts::new();
         if chain.redacts_output() {

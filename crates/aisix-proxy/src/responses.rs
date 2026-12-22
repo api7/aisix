@@ -4191,6 +4191,7 @@ impl VerbatimWindow {
                 held = rewritten;
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
+            self.hold.carry_rewrites(&original, &held);
             // An aggregate repeating no text the stream carried is text of
             // its own, which the wire redactor above leaves to the relay.
             if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {

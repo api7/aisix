@@ -17,7 +17,8 @@ import {
 //   key of every text delta) does not block;
 // - a keyword split across two deltas, with no `transcript.text.done` to
 //   repeat it whole, blocks;
-// - a keyword the upstream wrote with a `\uXXXX` escape blocks.
+// - a keyword the upstream wrote with a `\uXXXX` escape blocks;
+// - a stream of another shape is still scanned, as raw text.
 
 const KEY = "sk-audio-stream-transcript-block-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -32,6 +33,11 @@ const STREAMS: Record<string, string[]> = {
     frame({ type: "transcript.text.done", text: "Hello there, how are you?" }),
   ],
   "split-transcriber": [delta("the code is forbid"), delta("den-word, over.")],
+  // An OpenAI-compatible server streaming chat-style chunks: no transcript
+  // event the gateway reads, so the stream is scanned as raw text.
+  "chunk-transcriber": [
+    frame({ object: "transcription.chunk", choices: [{ delta: { content: "the forbidden-word is here" } }] }),
+  ],
   "escaped-transcriber": [
     `data: {"type":"transcript.text.delta","delta":"meet at the caf\\u00e9 at noon"}\n\n`,
   ],
@@ -73,6 +79,7 @@ const MODELS: Record<string, [string, string[]]> = {
   "audio-framing-keyword": ["framing-transcriber", ["delta"]],
   "audio-split-keyword": ["split-transcriber", ["forbidden-word"]],
   "audio-escaped-keyword": ["escaped-transcriber", ["café"]],
+  "audio-chunk-keyword": ["chunk-transcriber", ["forbidden-word"]],
 };
 
 describe("a streamed transcription held for a keyword output row", () => {
@@ -149,6 +156,7 @@ describe("a streamed transcription held for a keyword output row", () => {
   test.for([
     ["audio-split-keyword", "forbid"],
     ["audio-escaped-keyword", "caf"],
+    ["audio-chunk-keyword", "forbidden"],
   ])("%s: the keyword in the transcript text blocks", async ([model, fragment], ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await transcribe(model!);
