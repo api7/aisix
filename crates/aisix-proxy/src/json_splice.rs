@@ -477,12 +477,35 @@ pub fn collect_string_values_where(
     input: &[u8],
     mut include: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<String, SpliceError> {
+    collect_scan_values_where(input, |path| include(path).then_some(false))
+}
+
+/// [`collect_string_values_where`], `select` saying for each selected
+/// value whether it is a tool call's JSON-encoded arguments (`Some(true)`),
+/// read by `aisix_gateway::tool_calls::arguments_scan_text`, or a value read
+/// as it is (`Some(false)`).
+pub fn collect_scan_values_where(
+    input: &[u8],
+    mut select: impl FnMut(&[PathSeg]) -> Option<bool>,
+) -> Result<String, SpliceError> {
     let mut out = String::new();
     let mut collect_error = None;
+    let arguments = std::cell::Cell::new(false);
     rewrite_string_values(
         input,
-        |path| include(path),
+        |path| match select(path) {
+            Some(args) => {
+                arguments.set(args);
+                true
+            }
+            None => false,
+        },
         |value| {
+            let value = if arguments.get() {
+                aisix_gateway::tool_calls::arguments_scan_text(value)
+            } else {
+                value.into()
+            };
             if collect_error.is_none() {
                 let separator = if out.is_empty() { 0 } else { 1 };
                 let Some(next_len) = out
@@ -502,7 +525,7 @@ pub fn collect_string_values_where(
                 if separator != 0 {
                     out.push('\n');
                 }
-                out.push_str(value);
+                out.push_str(&value);
             }
             None
         },

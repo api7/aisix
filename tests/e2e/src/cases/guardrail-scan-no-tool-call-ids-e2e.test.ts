@@ -32,8 +32,11 @@ const OUT_ITEM_ID = "fc_OUTIDITEM";
 const ID_MARKS = ["INIDMARK", "INSIGMARK", "INITEMMARK", "OUTID"];
 
 const TOOL = "get_weather";
-const IN_ARGS = JSON.stringify({ city: "INARGMARK" });
-const OUT_ARGS = JSON.stringify({ city: "OUTARGMARK" });
+// Arguments are read by value: each parameter name and string value on a
+// line of its own, a value the upstream or caller sent `\u`-escaped read
+// decoded. `district` carries 北京 escaped.
+const IN_ARGS = '{"city":"INARGMARK","district":"\\u5317\\u4eac"}';
+const OUT_ARGS = '{"city":"OUTARGMARK","district":"\\u5317\\u4eac"}';
 // The streamed arguments, split inside the marker.
 const OUT_ARGS_HEAD = OUT_ARGS.slice(0, OUT_ARGS.indexOf("MARK"));
 const OUT_ARGS_TAIL = OUT_ARGS.slice(OUT_ARGS.indexOf("MARK"));
@@ -348,15 +351,25 @@ describe("guardrails never scan a tool-call id", () => {
     },
   ];
 
+  /** Arguments read by value: names and decoded values, each a line. */
+  function expectByValue(texts: string[], mark: string) {
+    const lines = texts.find((t) => t.includes(mark))?.split("\n") ?? [];
+    expect(lines, JSON.stringify(texts)).toEqual(expect.arrayContaining(["city", mark, "district", "北京"]));
+    for (const text of texts) expect(text, "an escape sequence reached the guardrail").not.toContain("\\u5317");
+  }
+
   for (const stream of [false, true]) {
     const mode = stream ? "streamed" : "buffered";
     for (const surface of surfaces) {
+      // A passthrough route reads its body on its own terms.
+      const byValue = !surface.path.startsWith("/ids-pt");
       // A fresh question: the only ids in play are the ones the upstream mints.
       test(`${surface.name} output (${mode})`, async (ctx) => {
         if (!etcdReachable || !app) return ctx.skip();
         const texts = await scanned(surface.path, { ...surface.body(false), stream });
         expectNoIds(texts);
         expect(texts.some((t) => t.includes("OUTARGMARK")), "output arguments scanned").toBe(true);
+        if (byValue) expectByValue(texts, "OUTARGMARK");
       });
 
       test(`${surface.name} input (${mode})`, async (ctx) => {
@@ -366,6 +379,7 @@ describe("guardrails never scan a tool-call id", () => {
         expect(texts.some((t) => t.includes(TOOL) && t.includes("INARGMARK")), "input name and arguments scanned").toBe(
           true,
         );
+        if (byValue) expectByValue(texts, "INARGMARK");
       });
     }
   }

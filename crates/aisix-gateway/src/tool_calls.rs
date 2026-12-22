@@ -1120,9 +1120,9 @@ pub const TOOL_CALL_ID_KEYS: [&str; 4] = ["id", "call_id", "tool_use_id", "tool_
 ///   rule can match by chance.
 /// * its `type` discriminator, which names the wire shape, not content.
 ///
-/// A structured `input` (an Anthropic `tool_use`) or `arguments` is the
-/// call's arguments, read as the JSON text the streamed form of the same
-/// call carries.
+/// A call's `arguments` (a JSON-encoded string or a structured value) and a
+/// structured `input` (an Anthropic `tool_use`) are read by
+/// [`arguments_scan_text`].
 pub fn blocks_scan_text<'a>(blocks: impl IntoIterator<Item = &'a Value>) -> String {
     let mut out = String::new();
     for block in blocks {
@@ -1152,11 +1152,51 @@ fn push_content_text(value: &Value, top: bool, out: &mut String) {
                     continue;
                 }
                 match v {
+                    Value::String(s) if k == "arguments" => push_line(out, &arguments_scan_text(s)),
                     Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
-                        push_line(out, &v.to_string())
+                        push_arguments_value(v, out)
                     }
                     _ => push_content_text(v, false, out),
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The text a guardrail reads for a tool call's JSON-encoded arguments,
+/// whole: the document parsed, each parameter name, string value (escapes
+/// decoded) and number on a line of its own, in order
+/// ([`arguments_value_scan_text`]). Arguments that are not valid JSON are
+/// read as sent.
+///
+/// A parameter name or number is read so a rule can refuse on it, while
+/// only a string value can be masked in place: the mask walkers
+/// (`redact_value_strings` in the proxy) offer names and numbers as labels,
+/// which a mask hit blocks.
+pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) => Cow::Owned(arguments_value_scan_text(&v)),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
+/// [`arguments_scan_text`] of arguments already parsed.
+pub fn arguments_value_scan_text(value: &Value) -> String {
+    let mut out = String::new();
+    push_arguments_value(value, &mut out);
+    out
+}
+
+fn push_arguments_value(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => push_line(out, s),
+        Value::Number(n) => push_line(out, &n.to_string()),
+        Value::Array(items) => items.iter().for_each(|v| push_arguments_value(v, out)),
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                push_line(out, k);
+                push_arguments_value(v, out);
             }
         }
         _ => {}
@@ -1678,13 +1718,15 @@ mod tests {
     }
 
     /// A tool call is scanned by its content — name, arguments, input —
-    /// never by the JSON that frames it: no key, `type` discriminator,
-    /// quoting or escape sequence, and each value on a line of its own.
+    /// never by the JSON that frames it: no key of the call itself, `type`
+    /// discriminator, quoting or escape sequence, and each value on a line of
+    /// its own. Its arguments are parsed: each parameter name, decoded string
+    /// value and number is read on a line of its own.
     #[test]
     fn scan_text_is_content_not_framing() {
         let text = tool_calls_scan_text(&json!([
             {"id": "call_1", "type": "function",
-             "function": {"name": "lookup", "arguments": "{\"q\":\"a\\\\b\"}"}},
+             "function": {"name": "lookup", "arguments": "{\"q\":\"a\\\\b \\u4f60\\u597d\"}"}},
             {"id": "call_2", "type": "function",
              "function": {"name": "send", "arguments": "{}"}}
         ]));
@@ -1693,20 +1735,21 @@ mod tests {
             l.sort();
             l
         };
-        assert_eq!(lines(&text), ["lookup", "send", "{\"q\":\"a\\\\b\"}", "{}"]);
+        assert_eq!(lines(&text), ["a\\b 你好", "lookup", "q", "send"]);
         let blocks = blocks_scan_text(&[
             json!({"type": "text", "text": "hello"}),
             json!({"type": "tool_use", "id": "toolu_x", "name": "f", "input": {"k": "v"}}),
         ]);
-        assert_eq!(lines(&blocks), ["f", "hello", "{\"k\":\"v\"}"]);
-        // Arguments sent as an object are read whole, numbers and a nested
-        // `type` included.
+        assert_eq!(lines(&blocks), ["f", "hello", "k", "v"]);
+        // Arguments sent as an object are read the same way, numbers and a
+        // nested `type` included.
         let object_args = tool_calls_scan_text(&json!([
             {"type": "function", "function": {"name": "f", "arguments": {"type": "T", "card": 4111}}}
         ]));
-        assert_eq!(lines(&object_args), ["f", "{\"card\":4111,\"type\":\"T\"}"]);
-        let legacy = tool_calls_scan_text(&json!({"name": "f", "arguments": "x"}));
-        assert_eq!(lines(&legacy), ["f", "x"]);
+        assert_eq!(lines(&object_args), ["4111", "T", "card", "f", "type"]);
+        // Arguments that are not JSON are read as sent.
+        let legacy = tool_calls_scan_text(&json!({"name": "f", "arguments": "{\"q\": x"}));
+        assert_eq!(lines(&legacy), ["f", "{\"q\": x"]);
     }
 
     #[test]

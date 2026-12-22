@@ -1374,7 +1374,7 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         } else {
             FrameClass::Text {
                 slots,
-                tool: None,
+                tool: Vec::new(),
                 reasoning: 0,
                 echo: false,
             }

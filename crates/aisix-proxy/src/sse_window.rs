@@ -12,6 +12,7 @@
 //! `response.completed`, `transcript.text.done`) reads, once a mask changed
 //! that channel, as the client received it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,10 +30,18 @@ use crate::stream_window::{Released, WindowHold};
 /// so a value split across frames is read whole; any other piece starts a
 /// new line, so a match never spans two distinct texts and `\b` holds at
 /// their edges. A piece with no key is a text of its own.
-#[derive(Debug, Default, Clone)]
+///
+/// A tool call's JSON-encoded arguments ([`Self::push_arguments`]) join per
+/// call wherever their pieces arrive, and are read by
+/// `aisix_gateway::tool_calls::arguments_scan_text` once whole: until the
+/// document parses (a call still streaming) they are read as sent.
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScanText {
     text: String,
     last: Option<String>,
+    arguments: Vec<(Option<String>, String)>,
+    /// Bytes pushed, as received.
+    len: usize,
 }
 
 impl ScanText {
@@ -40,6 +49,7 @@ impl ScanText {
         if piece.is_empty() {
             return;
         }
+        self.len += piece.len();
         if !self.text.is_empty() && (key.is_none() || key != self.last.as_deref()) {
             self.text.push('\n');
         }
@@ -49,26 +59,73 @@ impl ScanText {
         }
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// A piece of the JSON-encoded arguments of call `key`; with no key, a
+    /// call's arguments whole.
+    pub(crate) fn push_arguments(&mut self, key: Option<&str>, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        self.len += piece.len();
+        if let Some(key) = key {
+            if let Some((_, text)) = self
+                .arguments
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k.as_deref() == Some(key))
+            {
+                text.push_str(piece);
+                return;
+            }
+        }
+        self.arguments
+            .push((key.map(str::to_owned), piece.to_owned()));
+    }
+
+    /// The text of the pieces [`Self::push`] took, for a text that holds no
+    /// call arguments (a capture of what the client receives).
+    pub(crate) fn plain(&self) -> &str {
         &self.text
     }
 
+    /// The text to scan.
+    pub(crate) fn text(&self) -> Cow<'_, str> {
+        if self.arguments.is_empty() {
+            return Cow::Borrowed(&self.text);
+        }
+        let mut out = self.text.clone();
+        for (_, raw) in &self.arguments {
+            let text = aisix_gateway::tool_calls::arguments_scan_text(raw);
+            if text.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&text);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Bytes pushed, as received: what a cap counts, and grows with every
+    /// piece.
     pub(crate) fn len(&self) -> usize {
-        self.text.len()
+        self.len
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.len == 0
     }
 }
 
 /// A piece of tool-call text a frame carries: part of call `call`'s text,
 /// joined with that call's previous piece, or with no `call` a text of its
-/// own (see [`ScanText`]).
+/// own; `arguments` when it is a piece of the call's JSON-encoded arguments
+/// (see [`ScanText`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ToolPiece {
     pub(crate) call: Option<String>,
     pub(crate) text: String,
+    pub(crate) arguments: bool,
 }
 
 impl ToolPiece {
@@ -76,6 +133,23 @@ impl ToolPiece {
         Self {
             call: call.into(),
             text,
+            arguments: false,
+        }
+    }
+
+    pub(crate) fn arguments(call: impl Into<Option<String>>, text: String) -> Self {
+        Self {
+            call: call.into(),
+            text,
+            arguments: true,
+        }
+    }
+
+    pub(crate) fn push_to(&self, text: &mut ScanText) {
+        if self.arguments {
+            text.push_arguments(self.call.as_deref(), &self.text);
+        } else {
+            text.push(self.call.as_deref(), &self.text);
         }
     }
 }
@@ -116,7 +190,7 @@ pub(crate) enum FrameClass {
     /// the client received them.
     Text {
         slots: Vec<TextSlot>,
-        tool: Option<ToolPiece>,
+        tool: Vec<ToolPiece>,
         reasoning: usize,
         echo: bool,
     },
@@ -127,7 +201,7 @@ pub(crate) enum FrameClass {
     /// Tool-call text, scanned whole with every window; the frame goes out
     /// once every member has scanned it, or at the end of the response when
     /// the window holds its tail.
-    Tool(ToolPiece),
+    Tool(Vec<ToolPiece>),
     /// A frame repeating whole the part `of.1` of channel `of.0` (a diarized
     /// transcript's segment repeats the deltas tagged with its id), or, with
     /// no `of`, the whole text of a channel per slot (`transcript.text.done`,
@@ -157,7 +231,7 @@ impl FrameClass {
                 logprobs: Logprobs::Beside,
                 part: None,
             }],
-            tool: None,
+            tool: Vec::new(),
             reasoning: 0,
             echo: false,
         }
@@ -218,7 +292,7 @@ impl FrameClass {
         match self {
             Self::Repeat { slots, .. } => Self::Text {
                 slots,
-                tool: None,
+                tool: Vec::new(),
                 reasoning: 0,
                 echo: false,
             },
@@ -247,10 +321,10 @@ impl FrameClass {
         matches!(self, Self::Other | Self::Text { echo: true, .. })
     }
 
-    fn tool(&self) -> Option<&ToolPiece> {
+    fn tool(&self) -> &[ToolPiece] {
         match self {
-            Self::Tool(t) | Self::Text { tool: Some(t), .. } => Some(t),
-            _ => None,
+            Self::Tool(t) | Self::Text { tool: t, .. } => t,
+            _ => &[],
         }
     }
 }
@@ -279,7 +353,12 @@ impl Held {
     /// The generated content this frame holds, as `max_buffer_bytes` counts it.
     fn content_len(&self) -> usize {
         self.slots().iter().map(|s| s.text.len()).sum::<usize>()
-            + self.class.tool().map_or(0, |t| t.text.len())
+            + self
+                .class
+                .tool()
+                .iter()
+                .map(|t| t.text.len())
+                .sum::<usize>()
             + self.class.reasoning()
     }
 
@@ -400,7 +479,7 @@ impl Seen {
         } else {
             FrameClass::Text {
                 slots: own,
-                tool: None,
+                tool: Vec::new(),
                 reasoning: 0,
                 echo: true,
             }
@@ -600,7 +679,7 @@ impl FrameWindow {
     fn push_tool_text(&mut self, piece: &ToolPiece, bypass: &mut String) -> Option<FrameStep> {
         let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
         if self.tool_text.len() + piece.text.len() <= max_buffer_bytes {
-            self.tool_text.push(piece.call.as_deref(), &piece.text);
+            piece.push_to(&mut self.tool_text);
             return None;
         }
         if !fail_open {
@@ -650,7 +729,7 @@ impl FrameWindow {
             && match &class {
                 FrameClass::Reasoning(_) | FrameClass::Other => true,
                 FrameClass::Text { slots, tool, .. } => {
-                    tool.is_none() && slots.iter().all(|s| s.text.is_empty())
+                    tool.is_empty() && slots.iter().all(|s| s.text.is_empty())
                 }
                 FrameClass::Tool(_) | FrameClass::Repeat { .. } => false,
             };
@@ -658,7 +737,7 @@ impl FrameWindow {
             self.hold.push(slot.key.clone(), &slot.text);
             self.note_upstream(slot);
         }
-        if let Some(piece) = class.tool() {
+        for piece in class.tool() {
             if let Some(over) = self.push_tool_text(piece, bypass) {
                 return over;
             }
@@ -693,7 +772,7 @@ impl FrameWindow {
         }
         let (verdict, h) = self
             .hold
-            .scan_due(self.tool_text.as_str(), synth)
+            .scan_due(&self.tool_text.text(), self.tool_text.len(), synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
@@ -771,7 +850,7 @@ impl FrameWindow {
             let mut used: BTreeMap<String, usize> = BTreeMap::new();
             let mut whole = 0;
             'frames: for h in pending {
-                if hold_calls && h.class.tool().is_some() {
+                if hold_calls && !h.class.tool().is_empty() {
                     break;
                 }
                 let mut next = used.clone();
@@ -890,7 +969,7 @@ impl FrameWindow {
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         self.place_held_rewrites();
-        self.hold.scan_rest(self.tool_text.as_str(), synth).await
+        self.hold.scan_rest(&self.tool_text.text(), synth).await
     }
 
     /// Each channel's whole text as the upstream sent it. A frame that only
@@ -909,7 +988,7 @@ impl FrameWindow {
     pub(crate) fn holds_text(&self) -> bool {
         self.pending
             .iter()
-            .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || h.class.tool().is_some())
+            .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || !h.class.tool().is_empty())
     }
 
     /// Whether the stream carried any text or tool call, held or sent.
@@ -1005,11 +1084,11 @@ impl FrameWindow {
             // rewritten frame has masked.
             let frame = match a.class {
                 FrameClass::Text {
-                    tool: None,
+                    ref tool,
                     echo: false,
                     ..
-                }
-                | FrameClass::Reasoning(_) => a.raw,
+                } if tool.is_empty() => a.raw,
+                FrameClass::Reasoning(_) => a.raw,
                 _ => b.raw,
             };
             self.seen.carry_repeat(original, &frame);

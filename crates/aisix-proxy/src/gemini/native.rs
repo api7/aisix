@@ -970,11 +970,12 @@ fn chunks(
 /// read), and the text of any tool call it makes. Parts are not
 /// re-split: a frame with answer text goes out whole, thoughts included.
 pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
-    use crate::sse_window::{FrameClass, Logprobs, ScanText, TextSlot, ToolPiece};
+    use crate::sse_window::{FrameClass, Logprobs, TextSlot, ToolPiece};
     let mut slots = Vec::new();
     // Every part arrives whole, so each name, argument object and code
-    // execution text is one distinct text.
-    let mut tool = ScanText::default();
+    // execution text is one distinct text; only a `partialArgs` string
+    // continues across frames.
+    let mut tool = Vec::new();
     let mut thought = false;
     let mut reasoning = 0;
     let candidates = v.get("candidates").and_then(Value::as_array);
@@ -999,31 +1000,154 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 });
             }
             if let Some((key, child)) = super::request::execution_slot(part) {
-                match &part[key][child] {
-                    Value::String(text) => tool.push(None, text),
-                    other => tool.push(None, &other.to_string()),
-                }
+                tool.push(match &part[key][child] {
+                    Value::String(text) => ToolPiece::of(None, text.clone()),
+                    other => ToolPiece::arguments(None, other.to_string()),
+                });
             }
             if let Some(call) = part.get("functionCall") {
-                tool.push(None, call["name"].as_str().unwrap_or_default());
+                tool.push(ToolPiece::of(
+                    None,
+                    call["name"].as_str().unwrap_or_default().to_owned(),
+                ));
                 if let Some(args) = call.get("args") {
-                    tool.push(None, &args.to_string());
+                    tool.push(ToolPiece::arguments(None, args.to_string()));
                 }
+                partial_args_pieces(&key, call, &mut tool);
             }
         }
     }
-    let tool = (!tool.is_empty()).then(|| ToolPiece::of(None, tool.as_str().to_owned()));
-    match (slots.is_empty(), tool) {
-        (true, Some(tool)) if reasoning == 0 => FrameClass::Tool(tool),
+    tool.retain(|t| !t.text.is_empty());
+    match (slots.is_empty(), tool.is_empty()) {
+        (true, false) if reasoning == 0 => FrameClass::Tool(tool),
         // A tool call beside thoughts keeps their bytes for the cap.
-        (false, tool) | (true, tool @ Some(_)) => FrameClass::Text {
+        (false, _) | (true, false) => FrameClass::Text {
             slots,
             tool,
             reasoning,
             echo: false,
         },
-        (true, None) if thought => FrameClass::Reasoning(reasoning),
+        (true, true) if thought => FrameClass::Reasoning(reasoning),
         _ => FrameClass::Other,
+    }
+}
+
+/// The tool-call text a function call's `partialArgs` carry: its
+/// arguments streamed value by value (Vertex AI's
+/// `functionCallingConfig.streamFunctionCallArguments`). A `stringValue`
+/// streamed in pieces (`willContinue: true`) joins across frames on its
+/// candidate and `jsonPath`. Once a value is complete, the parameter names
+/// its `jsonPath` selects and a `numberValue` or `boolValue` are read on
+/// lines of their own, as a whole call's `args` are read.
+/// <https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming-function-call-arguments>
+fn partial_args_pieces(candidate: &str, call: &Value, out: &mut Vec<crate::sse_window::ToolPiece>) {
+    use crate::sse_window::ToolPiece;
+    for arg in partial_args(call) {
+        let path = arg.get("jsonPath").and_then(Value::as_str).unwrap_or("");
+        if let Some(text) = arg.get("stringValue").and_then(Value::as_str) {
+            out.push(ToolPiece::of(
+                format!("{candidate}/partialArgs/{path}"),
+                text.to_owned(),
+            ));
+        }
+        if arg.get("willContinue").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        for label in partial_arg_labels(arg) {
+            out.push(ToolPiece::of(None, label));
+        }
+    }
+}
+
+fn partial_args(call: &Value) -> impl Iterator<Item = &Value> {
+    call.get("partialArgs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// What a complete `partialArgs` entry carries that is judged but never
+/// rewritten: the parameter names of its `jsonPath`, and its number or
+/// boolean value.
+fn partial_arg_labels(arg: &Value) -> Vec<String> {
+    let mut labels = json_path_names(arg.get("jsonPath").and_then(Value::as_str).unwrap_or(""));
+    if let Some(n) = arg.get("numberValue").filter(|n| n.is_number()) {
+        labels.push(n.to_string());
+    }
+    if let Some(b) = arg.get("boolValue").and_then(Value::as_bool) {
+        labels.push(b.to_string());
+    }
+    labels
+}
+
+/// The member names a JSONPath (`$.a.b[0]['c']`) selects, in order; array
+/// indices are not names.
+fn json_path_names(path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = path.strip_prefix('$').unwrap_or(path);
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            if end > 0 {
+                names.push(r[..end].to_owned());
+            }
+            rest = &r[end..];
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let quoted = r
+                .chars()
+                .next()
+                .filter(|q| *q == '\'' || *q == '"')
+                .and_then(|q| {
+                    let inner = &r[1..];
+                    let close = inner.find(q)?;
+                    Some((&inner[..close], &inner[close + 1..]))
+                });
+            match quoted {
+                Some((name, after)) => {
+                    names.push(name.to_owned());
+                    rest = after.strip_prefix(']').unwrap_or(after);
+                }
+                None => {
+                    rest = r.find(']').map_or("", |end| &r[end + 1..]);
+                }
+            }
+        } else {
+            let end = rest.find(['.', '[']).unwrap_or(rest.len());
+            names.push(rest[..end].to_owned());
+            rest = &rest[end..];
+        }
+    }
+    names
+}
+
+/// The `partialArgs` tool-call text of the native frames in `raw`, for a
+/// relay that reads a whole response by its chat chunks, which carry none
+/// of it.
+pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut crate::sse_window::ScanText) {
+    if !raw
+        .windows(b"partialArgs".len())
+        .any(|w| w == b"partialArgs")
+    {
+        return;
+    }
+    for payload in crate::redact::sse_frame_payloads(raw) {
+        let Ok(v) = serde_json::from_str::<Value>(payload.trim()) else {
+            continue;
+        };
+        let candidates = v.get("candidates").and_then(Value::as_array);
+        for (c, candidate) in candidates.into_iter().flatten().enumerate() {
+            let key = candidate["index"].as_u64().unwrap_or(c as u64).to_string();
+            let mut pieces = Vec::new();
+            for call in parts(candidate)
+                .iter()
+                .filter_map(|p| p.get("functionCall"))
+            {
+                partial_args_pieces(&key, call, &mut pieces);
+            }
+            for piece in &pieces {
+                piece.push_to(text);
+            }
+        }
     }
 }
 
@@ -1057,12 +1181,26 @@ pub(crate) fn redact_frames(
     }
     let (out, mut counts) = crate::sse_window::redact_frames(raw, frame_class, chain)
         .unwrap_or_else(|| (raw.to_vec(), crate::redact::RedactionCounts::new()));
+    let mut partial = redact_partial_args(chain, &out, &mut counts).into_iter();
     let out = crate::model_echo::splice_sse_buffer(&out, |payload| {
         let frame: Value = serde_json::from_slice(payload).ok()?;
         let mut masked: Vec<(Vec<PathSeg>, String)> = Vec::new();
         let candidates = frame.get("candidates").and_then(Value::as_array);
         for (c, candidate) in candidates.into_iter().flatten().enumerate() {
             for (j, part) in parts(candidate).iter().enumerate() {
+                if let Some(call) = part.get("functionCall") {
+                    for (k, arg) in partial_args(call).enumerate() {
+                        if arg.get("stringValue").and_then(Value::as_str).is_none() {
+                            continue;
+                        }
+                        if let Some(Some(text)) = partial.next() {
+                            let mut path = part_path(c, j, &["functionCall", "partialArgs"]);
+                            path.push(PathSeg::Index(k));
+                            path.push(PathSeg::Key("stringValue".into()));
+                            masked.push((path, Value::from(text).to_string()));
+                        }
+                    }
+                }
                 let mut sites: Vec<(Vec<PathSeg>, &Value)> = Vec::new();
                 if let Some((key, child)) = super::request::execution_slot(part) {
                     sites.push((part_path(c, j, &[key, child]), &part[key][child]));
@@ -1105,9 +1243,119 @@ pub(crate) fn redact_frames(
     (!counts.is_empty()).then_some((out, counts))
 }
 
+/// Mask the `partialArgs` string values of the native frames in `raw`: each
+/// value whole across the frames that streamed it, a masked value written
+/// whole into its first piece and every later piece emptied, as a chat
+/// stream's masked arguments are placed. Every complete entry's labels
+/// ([`partial_arg_labels`]) are judged, never rewritten. Returns, for each
+/// `stringValue` piece in order, its rewrite (`None` when unchanged).
+fn redact_partial_args(
+    chain: &dyn aisix_guardrails::Guardrail,
+    raw: &[u8],
+    counts: &mut crate::redact::RedactionCounts,
+) -> Vec<Option<String>> {
+    if !raw
+        .windows(b"partialArgs".len())
+        .any(|w| w == b"partialArgs")
+    {
+        return Vec::new();
+    }
+    // Each piece's value, keyed by candidate, call and `jsonPath`; a call
+    // starts at a `functionCall` naming its function.
+    let mut pieces: Vec<((u64, usize, String), String)> = Vec::new();
+    let mut calls: HashMap<u64, usize> = HashMap::new();
+    let _ = crate::model_echo::splice_sse_buffer(raw, |payload| {
+        let frame: Value = serde_json::from_slice(payload).ok()?;
+        let candidates = frame.get("candidates").and_then(Value::as_array);
+        for (c, candidate) in candidates.into_iter().flatten().enumerate() {
+            let index = candidate["index"].as_u64().unwrap_or(c as u64);
+            for call in parts(candidate)
+                .iter()
+                .filter_map(|p| p.get("functionCall"))
+            {
+                if call.get("name").is_some() {
+                    *calls.entry(index).or_default() += 1;
+                }
+                let call_no = calls.get(&index).copied().unwrap_or(0);
+                for arg in partial_args(call) {
+                    let path = arg.get("jsonPath").and_then(Value::as_str).unwrap_or("");
+                    if let Some(text) = arg.get("stringValue").and_then(Value::as_str) {
+                        pieces.push(((index, call_no, path.to_owned()), text.to_owned()));
+                    }
+                    if arg.get("willContinue").and_then(Value::as_bool) != Some(true) {
+                        for label in partial_arg_labels(arg) {
+                            crate::redact::offer_label(
+                                chain,
+                                crate::redact::Direction::Output,
+                                &label,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        None
+    });
+    let mut out: Vec<Option<String>> = vec![None; pieces.len()];
+    let mut done: std::collections::HashSet<&(u64, usize, String)> = Default::default();
+    for (key, _) in &pieces {
+        if !done.insert(key) {
+            continue;
+        }
+        let sites: Vec<usize> = (0..pieces.len()).filter(|&i| &pieces[i].0 == key).collect();
+        let whole: String = sites.iter().map(|&i| pieces[i].1.as_str()).collect();
+        if whole.is_empty() {
+            continue;
+        }
+        let Some(r) = chain.redact_output_text(&whole) else {
+            continue;
+        };
+        for (n, &i) in sites.iter().enumerate() {
+            out[i] = Some(if n == 0 {
+                r.text.clone()
+            } else {
+                String::new()
+            });
+        }
+        crate::redact::merge_counts(counts, r.counts);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_path_names_its_members() {
+        assert_eq!(
+            json_path_names("$.a.b[0]['c d'][\"e\"].f"),
+            ["a", "b", "c d", "e", "f"]
+        );
+        assert_eq!(json_path_names("$"), Vec::<String>::new());
+    }
+
+    /// `partialArgs` string pieces join per `jsonPath`; once complete, the
+    /// path's names and a number are read on lines of their own.
+    #[test]
+    fn partial_args_are_read_by_value() {
+        let frames = [
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f",
+                "partialArgs":[{"jsonPath":"$.n","numberValue":5},{"jsonPath":"$.s","stringValue":"ab","willContinue":true}],
+                "willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{
+                "partialArgs":[{"jsonPath":"$.s","stringValue":"cd","willContinue":true}],"willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{
+                "partialArgs":[{"jsonPath":"$.s"}],"willContinue":true}}]}}]}),
+        ];
+        let mut text = crate::sse_window::ScanText::default();
+        for frame in &frames {
+            if let crate::sse_window::FrameClass::Tool(pieces) = frame_class(frame) {
+                pieces.iter().for_each(|p| p.push_to(&mut text));
+            }
+        }
+        assert_eq!(text.text(), "f\nn\n5\nabcd\ns");
+    }
 
     #[test]
     fn a_tool_result_payload_keeps_a_signature_like_field() {
@@ -1226,7 +1474,10 @@ mod tests {
             ]}}]})),
             FrameClass::Text {
                 slots: Vec::new(),
-                tool: Some(crate::sse_window::ToolPiece::of(None, "f\n{}".to_owned())),
+                tool: vec![
+                    crate::sse_window::ToolPiece::of(None, "f".to_owned()),
+                    crate::sse_window::ToolPiece::arguments(None, "{}".to_owned()),
+                ],
                 reasoning: 5,
                 echo: false,
             }
@@ -1248,7 +1499,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("0", "a"), ("3", "b")]
         );
-        assert_eq!(tool.map(|t| t.text).as_deref(), Some("f\n{\"k\":1}"));
+        let mut text = crate::sse_window::ScanText::default();
+        tool.iter().for_each(|t| t.push_to(&mut text));
+        assert_eq!(text.text(), "f\nk\n1");
     }
 
     #[test]

@@ -2024,11 +2024,12 @@ enum Dir {
 /// closes it (`response.output_text.done`,
 /// `response.output_audio_transcript.done`,
 /// `response.function_call_arguments.done`, `response.done`), which every
-/// response carries. Duplicate keys are all read, as the relay forwards the
-/// frame as sent. A frame that is not one JSON document within the scanner's
+/// response carries. A function call's `arguments` are read by
+/// `aisix_gateway::tool_calls::arguments_scan_text`. Duplicate keys are all
+/// read, as the relay forwards the frame as sent. A frame that is not one JSON document within the scanner's
 /// limits is read as sent.
 fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
-    use crate::json_splice::{collect_string_values_where, PathSeg};
+    use crate::json_splice::{collect_scan_values_where, collect_string_values_where, PathSeg};
     let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
     let Ok(types) = collect_string_values_where(
         frame.as_bytes(),
@@ -2037,11 +2038,16 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
         return frame.into();
     };
     let audio_delta = !types.is_empty() && types.lines().all(|t| t.ends_with("audio.delta"));
-    collect_string_values_where(frame.as_bytes(), |p| match p.split_last() {
-        Some((last, parents)) if key(last, "type") => parents.iter().any(|s| key(s, "metadata")),
-        Some((last, [])) if key(last, "delta") => !audio_delta,
-        Some((last, _)) => !key(last, "audio"),
-        None => true,
+    collect_scan_values_where(frame.as_bytes(), |p| {
+        let include = match p.split_last() {
+            Some((last, parents)) if key(last, "type") => {
+                parents.iter().any(|s| key(s, "metadata"))
+            }
+            Some((last, [])) if key(last, "delta") => !audio_delta,
+            Some((last, _)) => !key(last, "audio"),
+            None => true,
+        };
+        include.then(|| p.last().is_some_and(|last| key(last, "arguments")))
     })
     .map_or(frame.into(), Into::into)
 }
@@ -2189,6 +2195,11 @@ mod tests {
         let text =
             super::realtime_frame_text(r#"{"type":"response.output_text.delta","delta":"hi"}"#);
         assert_eq!(text, "hi");
+        // A call's arguments are read by value: names and decoded values.
+        let args = super::realtime_frame_text(
+            r#"{"type":"response.function_call_arguments.done","name":"f","arguments":"{\"q\":\"\\u5317\"}"}"#,
+        );
+        assert_eq!(args, "f\nq\n北");
     }
 
     #[tokio::test]

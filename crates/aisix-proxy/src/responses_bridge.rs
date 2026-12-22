@@ -3295,7 +3295,7 @@ pub fn build_responses_bridge_stream(
                                 let mut counts = crate::redact::RedactionCounts::new();
                                 let mut hits = Vec::new();
                                 let step = w
-                                    .hold(&mut held_chunks, chunk, tool_text.as_str(), synth, &mut counts, &mut hits, &mut bypass)
+                                    .hold(&mut held_chunks, chunk, &tool_text.text(), tool_text.len(), synth, &mut counts, &mut hits, &mut bypass)
                                     .await;
                                 {
                                     let comp = guard.comp();
@@ -3459,7 +3459,7 @@ pub fn build_responses_bridge_stream(
                 usage: UsageStats::new(0, 0),
                 service_tier: None,
             };
-            let rest = w.scan_rest(tool_text.as_str(), &synth).await;
+            let rest = w.scan_rest(&tool_text.text(), &synth).await;
             if rest.is_some() || crate::chunk_window::holds_text(&held_chunks) {
                 let (verdict, hits) =
                     rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));

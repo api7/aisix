@@ -3184,7 +3184,7 @@ fn build_anthropic_sse_stream(
                             let mut counts = crate::redact::RedactionCounts::new();
                             let mut hits = Vec::new();
                             let step = w
-                                .hold(&mut held_chunks, chunk, tool_text.as_str(), synth, &mut counts, &mut hits, &mut bypass)
+                                .hold(&mut held_chunks, chunk, &tool_text.text(), tool_text.len(), synth, &mut counts, &mut hits, &mut bypass)
                                 .await;
                             {
                                 let comp = guard.comp();
@@ -3357,7 +3357,7 @@ fn build_anthropic_sse_stream(
                 Some(w) => {
                     let counts = w.held_rewrites(&mut held_chunks);
                     crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                    w.scan_rest(tool_text.as_str(), &synth).await
+                    w.scan_rest(&tool_text.text(), &synth).await
                 }
                 None => Some(
                     aisix_guardrails::Guardrail::check_output_non_segment_observed(
@@ -4160,6 +4160,11 @@ struct AnthropicStreamUsage {
     /// same block continues its text with no separator, so a value split
     /// across deltas is scanned whole; a new block starts on a new line.
     response_text_block: Option<u64>,
+    /// What the end-of-stream output guardrail reads, when a relay with no
+    /// window scans the whole response: `response_text` with a tool call's
+    /// input read by value (`ScanText::push_arguments`), which the content
+    /// capture keeps as sent.
+    scan_text: Option<crate::sse_window::ScanText>,
     /// Generated output (text + thinking + tool name/arguments)
     /// accumulated for the token-estimation fallback (AISIX-Cloud#1074).
     /// Separate from `response_text`, which belongs to the guardrail
@@ -4306,6 +4311,28 @@ fn update_anthropic_usage(
             // content_block_start and its arguments as `delta.partial_json`
             // on input_json_delta — scan all of it.
             let index = json.get("index").and_then(Value::as_u64);
+            if let Some(scan) = acc.scan_text.as_mut() {
+                let block = index.map(|i| i.to_string());
+                if let Some(delta) = json.get("delta") {
+                    if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                        scan.push(block.as_deref(), t);
+                    }
+                    if let Some(t) = delta.get("partial_json").and_then(Value::as_str) {
+                        scan.push_arguments(block.as_deref(), t);
+                    }
+                }
+                if let Some(cb) = json.get("content_block") {
+                    if let Some(name) = cb.get("name").and_then(Value::as_str) {
+                        scan.push(None, name);
+                    }
+                    if let Some(input) = cb.get("input").filter(|i| !i.is_null()) {
+                        scan.push_arguments(None, &input.to_string());
+                    }
+                    if let Some(t) = cb.get("text").and_then(Value::as_str) {
+                        scan.push(block.as_deref(), t);
+                    }
+                }
+            }
             if let Some(delta) = json.get("delta") {
                 for key in ["text", "partial_json"] {
                     if let Some(t) = delta.get(key).and_then(Value::as_str) {
@@ -4737,9 +4764,10 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 Some("text_delta") => {
                     FrameClass::text(key, str_at(delta, "text"), &["delta", "text"])
                 }
-                Some("input_json_delta") => {
-                    FrameClass::Tool(ToolPiece::of(key, str_at(delta, "partial_json")))
-                }
+                Some("input_json_delta") => FrameClass::Tool(vec![ToolPiece::arguments(
+                    key,
+                    str_at(delta, "partial_json"),
+                )]),
                 Some("thinking_delta" | "signature_delta") => {
                     FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
                 }
@@ -4761,15 +4789,12 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         .filter(|i| !i.is_null() && i.as_object().is_none_or(|o| !o.is_empty()))
                         .map(Value::to_string)
                         .unwrap_or_default();
-                    let name = str_at(block, "name");
                     // The name, then the input, apart from each other and
                     // from the `input_json_delta`s keyed on the block.
-                    let text = if input.is_empty() {
-                        name
-                    } else {
-                        format!("{name}\n{input}")
-                    };
-                    FrameClass::Tool(ToolPiece::of(format!("{key}/start"), text))
+                    FrameClass::Tool(vec![
+                        ToolPiece::of(format!("{key}/start"), str_at(block, "name")),
+                        ToolPiece::arguments(None, input),
+                    ])
                 }
                 _ => FrameClass::Other,
             }
@@ -4903,6 +4928,9 @@ where
         // it outgrows the cap; the check then falls back to the text.
         let mut live_copy: Option<Vec<u8>> =
             (hold_policy.is_none() && output_guardrail.is_some()).then(Vec::new);
+        if output_guardrail.is_some() && window.is_none() {
+            guard.usage().scan_text = Some(crate::sse_window::ScanText::default());
+        }
         while let Some(item) = upstream.next().await {
             if let Ok(bytes) = &item {
                 // A native bridge rendered this error frame for the caller.
@@ -5466,10 +5494,10 @@ where
             // Clone (not take) when content capture is on, so the assembled
             // response survives for the on_complete content capture below;
             // otherwise take it (nothing downstream reads it).
-            let mut text = if content_cap.is_some() {
-                guard.usage().response_text.clone()
-            } else {
-                std::mem::take(&mut guard.usage().response_text)
+            let mut text = match guard.usage().scan_text.take() {
+                Some(scan) => scan.text().into_owned(),
+                None if content_cap.is_some() => guard.usage().response_text.clone(),
+                None => std::mem::take(&mut guard.usage().response_text),
             };
             // Live-forward (no hold) has no held frames to walk, so the
             // segment passes read what went out: the forwarded frames (#1027),

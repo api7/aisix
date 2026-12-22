@@ -6635,7 +6635,7 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
-                            let scanned = w.scan_due("", route_synth(&route_name)).await;
+                            let scanned = w.scan_due("", 0, route_synth(&route_name)).await;
                             if let Some((verdict, hits)) = scanned {
                                 telemetry.monitor_hits.extend(hits);
                                 if let GuardrailVerdict::Block {

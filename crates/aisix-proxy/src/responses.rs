@@ -1204,18 +1204,22 @@ pub(crate) fn responses_item_role(item: &Value) -> Role {
 /// kind). Reading a key absent on other item types is a harmless no-op.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
 pub(crate) fn responses_item_text(item: &Value) -> String {
+    let arguments = item
+        .get("arguments")
+        .and_then(Value::as_str)
+        .map(|args| aisix_gateway::tool_calls::arguments_scan_text(args).into_owned());
     [
         item.get("content"),
         item.get("output"),
         item.get("reason"),
         item.get("summary"),
         item.get("name"),
-        item.get("arguments"),
-        item.get("input"),
     ]
     .into_iter()
     .flatten()
     .map(responses_value_text)
+    .chain(arguments)
+    .chain(item.get("input").map(responses_value_text))
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
@@ -2321,7 +2325,8 @@ async fn responses_to_target(
         let mut output_seg_counts = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
         if aisix_guardrails::Guardrail::runs_on_output(chain) {
-            let synth = synth_chat_response(&upstream_model, responses_output_text(&json_body));
+            let synth =
+                synth_chat_response(&upstream_model, responses_output_scan_text(&json_body));
             let (verdict, hits) =
                 aisix_guardrails::Guardrail::check_output_non_segment_observed(chain, &synth).await;
             output_monitor_hits.extend(hits);
@@ -3594,6 +3599,10 @@ struct SseTextCapture {
     cap: usize,
     deltas: crate::sse_window::ScanText,
     terminal: Option<String>,
+    /// `deltas` and `terminal` as a guardrail reads them, for
+    /// [`Self::scan_text`].
+    scan_deltas: crate::sse_window::ScanText,
+    terminal_scan: Option<String>,
     /// The terminal `response` object, kept while its text fits the cap:
     /// the end-of-stream scan rebuilds from it the slots the buffered
     /// branch's mask walker would rewrite (#1027).
@@ -3614,6 +3623,8 @@ impl SseTextCapture {
             cap,
             deltas: crate::sse_window::ScanText::default(),
             terminal: None,
+            scan_deltas: crate::sse_window::ScanText::default(),
+            terminal_scan: None,
             terminal_response: None,
             saw_non_terminal_visible: false,
             revision: 0,
@@ -3640,6 +3651,7 @@ impl SseTextCapture {
                     self.terminal_response = (full.len() <= self.cap).then(|| resp.clone());
                     if !full.is_empty() {
                         self.terminal = Some(full);
+                        self.terminal_scan = Some(responses_output_scan_text(resp));
                         self.revision += 1;
                     }
                 }
@@ -3651,6 +3663,7 @@ impl SseTextCapture {
                     if self.deltas.len() < self.cap {
                         self.deltas
                             .push(responses_delta_key(json).as_deref(), &text);
+                        push_responses_scan_text(&mut self.scan_deltas, json);
                     }
                 }
             }
@@ -3661,6 +3674,7 @@ impl SseTextCapture {
     fn push_held(&mut self, text: &str) {
         if self.deltas.len() < self.cap {
             self.deltas.push(None, text);
+            self.scan_deltas.push(None, text);
         }
     }
 
@@ -3668,12 +3682,12 @@ impl SseTextCapture {
     /// accumulated deltas. `CapturedContent::new` re-truncates to the cap.
     fn into_text(self) -> String {
         self.terminal
-            .unwrap_or_else(|| self.deltas.as_str().to_owned())
+            .unwrap_or_else(|| self.deltas.plain().to_owned())
     }
 
     /// What [`Self::into_text`] will return, without consuming the capture.
     fn text(&self) -> &str {
-        self.terminal.as_deref().unwrap_or(self.deltas.as_str())
+        self.terminal.as_deref().unwrap_or(self.deltas.plain())
     }
 
     /// All authoritative output carriers for the end-of-stream monitor.
@@ -3681,8 +3695,8 @@ impl SseTextCapture {
     /// visible standalone `.done`/item/part event even if the terminal
     /// snapshot later disagrees with it.
     fn scan_text(&self) -> String {
-        let mut text = self.deltas.as_str().to_owned();
-        if let Some(terminal) = &self.terminal {
+        let mut text = self.scan_deltas.text().into_owned();
+        if let Some(terminal) = &self.terminal_scan {
             if !text.is_empty() && !terminal.is_empty() {
                 text.push('\n');
             }
@@ -3881,10 +3895,12 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         {
             reasoning()
         }
-        "response.function_call_arguments.delta"
-        | "response.mcp_call_arguments.delta"
-        | "response.custom_tool_call_input.delta" => {
-            FrameClass::Tool(ToolPiece::of(call_key(), delta()))
+        "response.function_call_arguments.delta" | "response.mcp_call_arguments.delta" => {
+            FrameClass::Tool(vec![ToolPiece::arguments(call_key(), delta())])
+        }
+        // A custom tool's input is free-form text, not a JSON document.
+        "response.custom_tool_call_input.delta" => {
+            FrameClass::Tool(vec![ToolPiece::of(call_key(), delta())])
         }
         "response.output_text.done" | "response.refusal.done" => {
             let field = if ty == "response.output_text.done" {
@@ -3918,10 +3934,10 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             FrameClass::summaries(slots)
         }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(ToolPiece::of(
+            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::of(
                 call_key().map(|i| format!("{i}/name")),
                 name.clone(),
-            )),
+            )]),
             _ => FrameClass::Other,
         },
         _ => match v
@@ -4700,12 +4716,22 @@ where
 /// explicit now.
 /// <https://platform.openai.com/docs/api-reference/responses/object>
 pub(crate) fn responses_output_text(resp: &Value) -> String {
+    responses_output_text_as(resp, false)
+}
+
+/// [`responses_output_text`] as a guardrail reads it: a tool call's
+/// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
+pub(crate) fn responses_output_scan_text(resp: &Value) -> String {
+    responses_output_text_as(resp, true)
+}
+
+fn responses_output_text_as(resp: &Value, scan: bool) -> String {
     let Some(items) = resp.get("output").and_then(|v| v.as_array()) else {
         return String::new();
     };
     items
         .iter()
-        .map(responses_output_item_text)
+        .map(|item| responses_output_item_text(item, scan))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -4714,19 +4740,29 @@ pub(crate) fn responses_output_text(resp: &Value) -> String {
 /// The client-visible text on one Responses output item. This is shared by
 /// terminal `response.*` snapshots and standalone `response.output_item.*`
 /// stream events so either wire form receives the same output protection.
-fn responses_output_item_text(item: &Value) -> String {
+/// `scan`: a call's `arguments` as a guardrail reads them.
+fn responses_output_item_text(item: &Value, scan: bool) -> String {
     if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
         return String::new();
     }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
     if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
-        parts.extend(content.iter().filter_map(responses_visible_part_text));
+        parts.extend(
+            content
+                .iter()
+                .filter_map(responses_visible_part_text)
+                .map(Into::into),
+        );
     }
     // Tool-call items carry caller-visible model output under top-level
     // `name`/`arguments` (function_call) or `name`/`input` (custom tool).
     for key in ["name", "arguments", "input"] {
         if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-            parts.push(s);
+            parts.push(if scan && key == "arguments" {
+                aisix_gateway::tool_calls::arguments_scan_text(s)
+            } else {
+                s.into()
+            });
         }
     }
     parts
@@ -4751,10 +4787,27 @@ fn responses_visible_part_text(part: &Value) -> Option<&str> {
 /// after this frame, so it cannot rely on a later terminal snapshot for
 /// output enforcement.
 fn responses_stream_event_text(event: &Value) -> String {
+    responses_stream_event_text_as(event, false)
+}
+
+/// [`responses_stream_event_text`] as a guardrail reads it: a tool call's
+/// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
+fn responses_stream_event_scan_text(event: &Value) -> String {
+    responses_stream_event_text_as(event, true)
+}
+
+fn responses_stream_event_text_as(event: &Value, scan: bool) -> String {
     let fields = |fields: &[&str]| {
         fields
             .iter()
-            .filter_map(|field| event.get(*field).and_then(Value::as_str))
+            .filter_map(|field| {
+                let text = event.get(*field).and_then(Value::as_str)?;
+                Some(if scan && *field == "arguments" {
+                    aisix_gateway::tool_calls::arguments_scan_text(text)
+                } else {
+                    text.into()
+                })
+            })
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
@@ -4780,11 +4833,11 @@ fn responses_stream_event_text(event: &Value) -> String {
             .to_owned(),
         Some("response.output_item.added" | "response.output_item.done") => event
             .get("item")
-            .map(responses_output_item_text)
+            .map(|item| responses_output_item_text(item, scan))
             .unwrap_or_default(),
         Some("response.completed" | "response.incomplete" | "response.failed") => event
             .get("response")
-            .map(responses_output_text)
+            .map(|resp| responses_output_text_as(resp, scan))
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -4871,10 +4924,25 @@ fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
         let Ok(event) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        let event_text = responses_stream_event_text(&event);
-        text.push(responses_delta_key(&event).as_deref(), &event_text);
+        push_responses_scan_text(&mut text, &event);
     }
-    text.as_str().to_owned()
+    text.text().into_owned()
+}
+
+/// Add what a guardrail reads of one Responses stream event to `text`: a
+/// call's argument deltas join per call and are read whole
+/// ([`ScanText::push_arguments`](crate::sse_window::ScanText::push_arguments)).
+fn push_responses_scan_text(text: &mut crate::sse_window::ScanText, event: &Value) {
+    let key = responses_delta_key(event);
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("response.function_call_arguments.delta" | "response.mcp_call_arguments.delta")
+    ) {
+        let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
+        text.push_arguments(key.as_deref(), delta);
+    } else {
+        text.push(key.as_deref(), &responses_stream_event_scan_text(event));
+    }
 }
 
 /// The text a Responses `*.delta` event is a piece of: its item's part.
@@ -8434,12 +8502,18 @@ data: [DONE]\n\n";
         let delta = serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "x"});
         assert_eq!(
             super::responses_frame_class(&delta),
-            FrameClass::Tool(ToolPiece::of(Some("fc_1".to_owned()), "x".to_owned()))
+            FrameClass::Tool(vec![ToolPiece::arguments(
+                Some("fc_1".to_owned()),
+                "x".to_owned()
+            )])
         );
         let added = serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "fc_1", "type": "function_call", "name": "f"}});
         assert_eq!(
             super::responses_frame_class(&added),
-            FrameClass::Tool(ToolPiece::of(Some("fc_1/name".to_owned()), "f".to_owned()))
+            FrameClass::Tool(vec![ToolPiece::of(
+                Some("fc_1/name".to_owned()),
+                "f".to_owned()
+            )])
         );
     }
 
@@ -8805,7 +8879,7 @@ data: [DONE]\n\n";
                 {"type": "function_call", "name": "lookup", "arguments": "{\"q\":\"argtext\"}"}
             ]
         });
-        let scanned = super::responses_output_text(&resp);
+        let scanned = super::responses_output_scan_text(&resp);
         assert!(!scanned.contains("REASONINGSECRET"), "got {scanned:?}");
         assert!(!scanned.contains("SUMMARYSECRET"), "got {scanned:?}");
         // The tool-call coverage the walk exists for is untouched.
