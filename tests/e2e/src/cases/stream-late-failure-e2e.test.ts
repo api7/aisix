@@ -17,7 +17,7 @@ const LOGSTORE = "stream-late-failure";
 const EMAIL = "jane.doe@example.com";
 const ANSWER = "the whole answer";
 
-type Wire = "chat" | "gemini" | "messages" | "responses";
+type Wire = "chat" | "gemini" | "messages" | "responses" | "transcript" | "chunks" | "speech";
 interface Scenario {
   text?: string;
   usage?: boolean;
@@ -100,6 +100,38 @@ function script(wire: Wire, model: string, s: Scenario): { answer: string; error
       error: sse("error", { error: { type: "overloaded_error", message: "late trouble" } }),
     };
   }
+  if (wire === "transcript") {
+    return {
+      answer: data({ type: "transcript.text.delta", delta: text })
+        + (ends
+          ? data({
+            type: "transcript.text.done", text,
+            ...(s.usage ? { usage: { type: "tokens", input_tokens: 41, output_tokens: 7, total_tokens: 48 } } : {}),
+          })
+          : ""),
+      error: data({ error: { message: "late trouble", type: "server_error" } }),
+    };
+  }
+  if (wire === "chunks") {
+    // What an OpenAI-compatible server may stream for a transcription or a
+    // translation; the usage comes on a frame of its own, here never sent.
+    const chunk = (delta: unknown, finish: string | null = null) =>
+      data({
+        id: "trans-late", object: "translation.chunk", created: 1_700_000_000, model,
+        choices: [{ index: 0, delta, finish_reason: finish }],
+      });
+    return {
+      answer: chunk({ content: text }) + (ends ? chunk({ content: "" }, "stop") : ""),
+      error: data({ error: { message: "late trouble", type: "server_error" } }),
+    };
+  }
+  if (wire === "speech") {
+    return {
+      answer: data({ type: "speech.audio.delta", audio: Buffer.from(text).toString("base64") })
+        + (ends ? data({ type: "speech.audio.done", usage: { input_tokens: 41, output_tokens: 7, total_tokens: 48 } }) : ""),
+      error: data({ error: { message: "late trouble", type: "server_error" } }),
+    };
+  }
   const response = (status: string, extra = {}) => ({ id: "resp_late", object: "response", status, model, output: [], ...extra });
   const item = { type: "message", id: "msg_late", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
   return {
@@ -123,7 +155,10 @@ async function startUpstream() {
     let raw = "";
     req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
     req.on("end", () => {
-      const body = JSON.parse(raw) as { model?: string; stream?: boolean };
+      const form = req.headers["content-type"]?.startsWith("multipart/form-data");
+      const body = (form ? { model: /name="model"\r\n(?:[^\r]+\r\n)*\r\n([^\r]+)/.exec(raw)![1]! } : JSON.parse(raw)) as {
+        model?: string; stream?: boolean;
+      };
       const model = body.model ?? /models\/([^:]+):/.exec(decodeURIComponent(req.url!))![1]!;
       calls[model] = (calls[model] ?? 0) + 1;
       const [wire, name] = model.split("__") as [Wire, string];
@@ -206,6 +241,9 @@ describe("an upstream failure after the finished answer", () => {
       gemini: await key("late-gemini", "/v1beta", { apis: { gemini: {} } }),
       messages: await key("late-messages", "", { provider: "anthropic", adapter: "anthropic" }),
       responses: await key("late-responses", "/v1"),
+      transcript: await key("late-transcript", "/v1"),
+      chunks: await key("late-chunks", "/v1"),
+      speech: await key("late-speech", "/v1"),
     };
     const names: string[] = [];
     const model = async (wire: Wire, name: string, s: Scenario, extra: Record<string, unknown> = {}) => {
@@ -226,13 +264,17 @@ describe("an upstream failure after the finished answer", () => {
     await model("chat", "failed", FAILED_FINISH);
     await model("gemini", "unspecified", UNSPECIFIED);
     await model("responses", "backup", {});
-    for (const first of ["held", "held-stall", "held-in-band", "cut-held-stall"]) {
-      const group = `failover-${first}`;
+    await model("transcript", "backup", {});
+    for (const [wire, first] of [
+      ...["held", "held-stall", "held-in-band", "cut-held-stall"].map((name) => ["responses", name] as const),
+      ...["held", "held-stall", "cut-held-stall"].map((name) => ["transcript", name] as const),
+    ]) {
+      const group = `failover-${wire}-${first}`;
       const routed = await seed.createModel({
         display_name: group,
         routing: {
           strategy: "failover", retries: 0, max_fallbacks: 1,
-          targets: [{ model: `responses__${first}` }, { model: "responses__backup" }],
+          targets: [{ model: `${wire}__${first}` }, { model: `${wire}__backup` }],
         },
       });
       await seed.attachGuardrailToModel(guards.held!, routed.id);
@@ -265,12 +307,17 @@ describe("an upstream failure after the finished answer", () => {
       messages: ["/v1/messages", { model, stream: true, max_tokens: 64, messages: [{ role: "user", content: "hi" }] }],
       responses: ["/v1/responses", { model, stream: true, input: "hi" }],
       gemini: [`/v1beta/models/${model}:streamGenerateContent?alt=sse`, { contents: [{ role: "user", parts: [{ text: "hi" }] }] }],
-    }[entry.split("-")[0] as Wire] as [string, Record<string, unknown>];
+    }[entry.split("-")[0] as "chat" | "gemini" | "messages" | "responses"] as [string, Record<string, unknown>];
     const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-aisix-api-key": CALLER, authorization: `Bearer ${CALLER}` },
       body: JSON.stringify({ ...body, ...extra }),
     });
+    return outcome(res);
+  }
+
+  /** How the response ended, and the usage row it left. */
+  async function outcome(res: Response) {
     let text = "";
     let aborted = false;
     const decoder = new TextDecoder();
@@ -282,6 +329,29 @@ describe("an upstream failure after the finished answer", () => {
     const requestId = res.headers.get("x-aisix-request-id")!;
     const row = await waitForSlsLog(sls!, LOGSTORE, (l) => l.get("request_id") === requestId, requestId);
     return { status: res.status, text, aborted, row };
+  }
+
+  const AUDIO = {
+    transcript: "/v1/audio/transcriptions",
+    chunks: "/v1/audio/translations",
+    speech: "/v1/audio/speech",
+  } as const;
+  async function sendAudio(wire: keyof typeof AUDIO, model: string) {
+    const headers = { authorization: `Bearer ${CALLER}` };
+    const form = new FormData();
+    form.set("model", model);
+    form.set("stream", "true");
+    form.set("file", new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: "audio/mpeg" }), "a.mp3");
+    const res = await fetch(`${app!.proxyUrl}${AUDIO[wire]}`, {
+      method: "POST",
+      ...(wire === "speech"
+        ? {
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ model, input: "hello", voice: "alloy", stream_format: "sse" }),
+        }
+        : { headers, body: form }),
+    });
+    return outcome(res);
   }
 
   const payloads = (text: string) =>
@@ -415,7 +485,7 @@ describe("an upstream failure after the finished answer", () => {
     const before = calls[model] ?? 0;
     const spare = calls.responses__backup ?? 0;
     for (const sent of [1, 2]) {
-      const { status, text } = await send("responses-native", `failover-${name}`);
+      const { status, text } = await send("responses-native", `failover-responses-${name}`);
       expect(status).toBe(200);
       expectComplete("responses-native", name, text);
       // The second request reaching the same target shows no cooldown.
@@ -430,12 +500,61 @@ describe("an upstream failure after the finished answer", () => {
     const model = "responses__cut-held-stall";
     const spare = calls.responses__backup ?? 0;
     for (const sent of [1, 2]) {
-      const { status, text } = await send("responses-native", "failover-cut-held-stall");
+      const { status, text } = await send("responses-native", "failover-responses-cut-held-stall");
       expect(status).toBe(200);
       expectComplete("responses-native", "held", text);
       expect(calls.responses__backup).toBe(spare + sent);
       // One call in all, from here or from the case above.
       expect(calls[model]).toBe(1);
     }
+  });
+
+  const audio = Object.keys(AUDIO) as (keyof typeof AUDIO)[];
+  // Synthesized speech carries no text for an output guardrail to hold.
+  const audioCompletes = audio.flatMap((wire) =>
+    ["usage", "stall", "in-band", "open-in-band", ...(wire === "speech" ? [] : ["window", "held", "held-stall", "held-in-band"])]
+      .map((name) => [wire, name] as const));
+  test.concurrent.for(audioCompletes)("audio %s completes: %s", async ([wire, name], ctx) => {
+    if (!app) return ctx.skip();
+    const model = `${wire}__${name}`;
+    const { status, text, aborted, row } = await sendAudio(wire, model);
+    expect(status).toBe(200);
+    expect(aborted).toBe(false);
+    expect(text).toBe(script(wire, model, SCENARIOS[name]!).answer + (wire === "chunks" ? "data: [DONE]\n\n" : ""));
+    expect(row.get("status_code")).toBe("200");
+    expect(row.get("error_class") ?? "").toBe("");
+    if (wire === "transcript") expect(row.get("completion_tokens")).toBe("7");
+  });
+
+  const audioCuts = audio.flatMap((wire) =>
+    ["cut", ...(wire === "speech" ? [] : ["cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
+  test.concurrent.for(audioCuts)("audio %s: a failure before the finish is an error: %s", async ([wire, name], ctx) => {
+    if (!app) return ctx.skip();
+    await expectFailure(await sendAudio(wire, `${wire}__${name}`));
+  });
+
+  test("audio: a guardrail block still wins", async (ctx) => {
+    if (!app) return ctx.skip();
+    const { text, row } = await sendAudio("transcript", "transcript__held-block");
+    expect(text).not.toContain(EMAIL);
+    expect(text).toContain("blocked by content policy");
+    expect(row.get("guardrail_blocked")).toBe("true");
+  });
+
+  test("a whole held transcript is not retried, and one that stalls before its end is", async (ctx) => {
+    if (!app) return ctx.skip();
+    const { calls } = upstream!;
+    for (const name of ["held", "held-stall"]) {
+      const before = calls[`transcript__${name}`] ?? 0;
+      for (const sent of [1, 2]) {
+        const { status, row } = await sendAudio("transcript", `failover-transcript-${name}`);
+        expect(status).toBe(200);
+        expect(row.get("status_code")).toBe("200");
+        expect(calls[`transcript__${name}`]).toBe(before + sent);
+      }
+    }
+    expect(calls.transcript__backup ?? 0).toBe(0);
+    expect((await sendAudio("transcript", "failover-transcript-cut-held-stall")).status).toBe(200);
+    expect(calls.transcript__backup).toBe(1);
   });
 });
