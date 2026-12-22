@@ -330,10 +330,13 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool calls and
-    /// reasoning that are held; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// reasoning that are held; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -480,10 +483,13 @@ pub struct AliyunTextModerationConfig {
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool calls and
-    /// reasoning that are held; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// reasoning that are held; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -592,10 +598,13 @@ pub struct AliyunAiGuardrailConfig {
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool calls and
-    /// reasoning that are held; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// reasoning that are held; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -720,10 +729,13 @@ pub struct PiiConfig {
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool calls and
-    /// reasoning that are held; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// reasoning that are held; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -823,10 +835,13 @@ pub struct LakeraConfig {
     // the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool calls; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// and tool calls; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -957,10 +972,13 @@ pub struct PresidioConfig {
     // uses the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool calls; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// and tool calls; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1096,10 +1114,13 @@ pub struct SemanticConfig {
     // kind=presidio.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool calls; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// and tool calls; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1238,10 +1259,13 @@ pub struct CustomConfig {
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool calls and
-    /// reasoning that are held; SSE and JSON framing is not counted. The raw
-    /// bytes held, framing included, are bounded as well, at 128 times the
-    /// cap, so that frames carrying little or no content cannot hold memory
-    /// without limit; crossing that bound counts as crossing the cap.
+    /// reasoning that are held; SSE and JSON framing is not counted. Wherever
+    /// the cap applies, the raw bytes held, framing included, are bounded as
+    /// well, at 128 times the cap, so that frames carrying little or no
+    /// content cannot hold memory without limit; crossing that bound counts
+    /// as crossing the cap. Generated images are not counted toward it, and
+    /// the frames carrying tool-call arguments still streaming count only
+    /// past 128 times those arguments.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
