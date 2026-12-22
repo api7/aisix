@@ -70,7 +70,8 @@ pub(crate) enum FrameClass {
     Tool(String),
     /// A frame repeating whole the part `of.1` of channel `of.0` (a diarized
     /// transcript's segment repeats the deltas tagged with its id). When the
-    /// slots of that part carried exactly `slot.text`, it is a repeat: it
+    /// slots of that part carried `slot.text` (exactly, or with surrounding
+    /// whitespace the repeat trims), it is a repeat: it
     /// goes out in order, its text rewritten to what the client received for
     /// that part. Otherwise `slot` is text of its own, held and scanned on
     /// `slot.key`.
@@ -288,9 +289,9 @@ pub(crate) struct FrameWindow {
     sent: BTreeMap<String, Sent>,
     /// Each part of a channel, as [`Self::sent`] is each channel.
     parts: BTreeMap<(String, String), Sent>,
-    /// Whether each part a [`FrameClass::Repeat`] named was read as its
-    /// repeat, decided by the first frame naming it.
-    repeats: BTreeMap<(String, String), bool>,
+    /// Whether a [`FrameClass::Repeat`] of a part with a text was read as
+    /// that part's repeat, decided by the first frame carrying it.
+    repeats: BTreeMap<((String, String), String), bool>,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
     /// Text of the frames that went out, not yet taken by the relay.
@@ -347,11 +348,16 @@ impl FrameWindow {
         let FrameClass::Repeat { of, slot } = &class else {
             return class;
         };
-        let repeats = self.repeats.get(of).copied().unwrap_or_else(|| {
-            self.parts
-                .get(of)
-                .is_some_and(|p| !p.upstream.is_empty() && p.upstream == slot.text)
-        });
+        let repeats = self
+            .repeats
+            .get(&(of.clone(), slot.text.clone()))
+            .copied()
+            .unwrap_or_else(|| {
+                self.parts.get(of).is_some_and(|p| {
+                    !slot.text.is_empty()
+                        && (p.upstream == slot.text || p.upstream.trim() == slot.text)
+                })
+            });
         if repeats {
             FrameClass::Other
         } else {
@@ -363,10 +369,10 @@ impl FrameWindow {
     /// repeat of a part was read so every later reading agrees.
     fn classify_new(&mut self, parsed: Option<&serde_json::Value>) -> FrameClass {
         let class = parsed.map_or(FrameClass::Other, |v| (self.classify)(v));
-        if let FrameClass::Repeat { of, .. } = &class {
+        if let FrameClass::Repeat { of, slot } = &class {
             let read = self.resolve(class.clone());
             self.repeats
-                .entry(of.clone())
+                .entry((of.clone(), slot.text.clone()))
                 .or_insert(read == FrameClass::Other);
             return read;
         }
@@ -644,6 +650,11 @@ impl FrameWindow {
                 out.insert(m, s.client.clone());
             }
             out.insert(s.upstream.clone(), s.client.clone());
+        }
+        // A repeat of a part may trim its surrounding whitespace.
+        for s in self.parts.values().filter(|s| s.upstream != s.client) {
+            out.entry(s.upstream.trim().to_owned())
+                .or_insert_with(|| s.client.trim().to_owned());
         }
         out
     }

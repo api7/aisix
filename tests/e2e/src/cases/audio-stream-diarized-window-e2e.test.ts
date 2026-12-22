@@ -23,8 +23,9 @@ import {
 // terminal `transcript.text.done`. The email the row masks must reach the
 // caller masked in all three, be counted once, and be captured masked.
 //
-// An upstream that streams the segments alone (no deltas) is held to the
-// same rule.
+// An upstream that streams the segments alone (no deltas), one whose
+// segments trim the whitespace their deltas carry, and one that sends a
+// segment again with different text are held to the same rule.
 
 const KEY = "sk-audio-stream-diarized-window-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -74,9 +75,29 @@ const DIARIZED = [
 ];
 const SEGMENTS_ONLY = [...SEGMENTS.map((s, i) => frame(segmentEvent(s, i))), frame(doneEvent)];
 
+// Deltas that open each segment with a space; the segments trim it.
+const SPACED = SEGMENTS.map((s) => ({ ...s, deltas: [` ${s.deltas[0]}`, ...s.deltas.slice(1)] }));
+const TRIMMED = [
+  ...SPACED.flatMap((s, i) => [
+    ...s.deltas.map((delta) => frame({ type: "transcript.text.delta", delta, segment_id: s.id })),
+    frame({ ...segmentEvent(s, i), text: segText(s).trim() }),
+  ]),
+  frame({ ...doneEvent, text: SPACED.map(segText).join("") }),
+];
+
+// A segment the upstream sends again with text its deltas never carried.
+const RESENT = [
+  frame({ type: "transcript.text.delta", delta: "Please write to me.", segment_id: "seg_0" }),
+  frame({ type: "transcript.text.segment", id: "seg_0", speaker: "A", start: 0, end: 1, text: "Please write to me." }),
+  frame({ type: "transcript.text.segment", id: "seg_0", speaker: "A", start: 0, end: 1, text: `Please write to ${EMAIL}.` }),
+  frame({ ...doneEvent, text: "Please write to me." }),
+];
+
 const STREAMS: Record<string, string[]> = {
   "gpt-4o-transcribe-diarize": DIARIZED,
   "segments-only-transcriber": SEGMENTS_ONLY,
+  "trimmed-segment-transcriber": TRIMMED,
+  "resent-segment-transcriber": RESENT,
 };
 
 async function startAudioUpstream(): Promise<{ url: string; close(): Promise<void> }> {
@@ -170,6 +191,8 @@ describe("a diarized streamed transcription under a window PII row", () => {
     for (const [display, upstreamModel] of [
       ["audio-diarized-window", "gpt-4o-transcribe-diarize"],
       ["audio-segments-only-window", "segments-only-transcriber"],
+      ["audio-trimmed-segment-window", "trimmed-segment-transcriber"],
+      ["audio-resent-segment-window", "resent-segment-transcriber"],
     ] as const) {
       const model = await seed.createModel({
         display_name: display,
@@ -245,4 +268,41 @@ describe("a diarized streamed transcription under a window PII row", () => {
       expect(captured).not.toContain(EMAIL);
     },
   );
+
+  test("a segment trimming its deltas' whitespace is their repeat: masked, counted once", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const from = sls.requests.length;
+    const model = "audio-trimmed-segment-window";
+
+    const res = await transcribe(model);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain(EMAIL);
+    const ev = events(body);
+    const segments = ev.filter((e) => e.type === "transcript.text.segment");
+    expect(segments.map((s) => s.text)).toEqual(SPACED.map((s) => segText(s).trim().replace(EMAIL, MASKED)));
+    const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
+    expect(deltas.join("")).toBe(SPACED.map(segText).join("").replace(EMAIL, MASKED));
+
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+    expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+    const captured = decodedTextFor(sls, LOGSTORE, from);
+    expect(captured).toContain(MASKED);
+    expect(captured).not.toContain(EMAIL);
+  });
+
+  test("a segment sent again with new text is scanned: the email in it is masked", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const model = "audio-resent-segment-window";
+
+    const res = await transcribe(model);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain(EMAIL);
+    const segments = events(body).filter((e) => e.type === "transcript.text.segment");
+    expect(segments.map((s) => s.text)).toEqual(["Please write to me.", `Please write to ${MASKED}.`]);
+
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+    expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+  });
 });
