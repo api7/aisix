@@ -6371,6 +6371,14 @@ fn stream_response(
         // and the content it holds.
         let mut pending_spans: Vec<WindowFrame> = Vec::new();
         let mut supplemental_seq = 0usize;
+        // Under a window, the tool-call arguments streamed so far, read by
+        // value and scanned whole with every window (as the typed relays
+        // do), never a window channel; bounded by the hold cap.
+        let mut window_args = WindowArguments {
+            text: crate::sse_window::ScanText::default(),
+            cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
+            overflowed: false,
+        };
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
         // caps (the SSE framing is not counted), and the raw frame bytes it
@@ -6644,7 +6652,7 @@ fn stream_response(
                                 text,
                             );
                             if let Some(w) = window.as_mut() {
-                                spans = push_window_text(w, text, &mut supplemental_seq);
+                                spans = push_window_text(w, text, &mut supplemental_seq, &mut window_args);
                             }
                         }
                         // A frame with no text goes out at once when nothing
@@ -6659,7 +6667,9 @@ fn stream_response(
                         pending_held.add(frame.len());
                         pending_spans.push(WindowFrame { spans, held, raw: frame.len() });
                         pending.push((frame, captured));
-                        if held_content.exceeds(*max_buffer_bytes) {
+                        // The arguments, kept to the end of the response for
+                        // every window to read, count against the same cap.
+                        if held_content.exceeds(*max_buffer_bytes) || window_args.overflowed {
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
@@ -6687,7 +6697,9 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
-                            let scanned = w.scan_due("", 0, route_synth(&route_name)).await;
+                            let scanned = w
+                                .scan_due(&window_args.text.text(), window_args.text.len(), route_synth(&route_name))
+                                .await;
                             if let Some((verdict, hits)) = scanned {
                                 telemetry.monitor_hits.extend(hits);
                                 if let GuardrailVerdict::Block {
@@ -6709,7 +6721,8 @@ fn stream_response(
                                     yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
-                                let whole = release_window_frames(w, &pending_spans);
+                                let args_vouched = w.vouches_for_extra(window_args.text.len());
+                                let whole = release_window_frames(w, &pending_spans, args_vouched);
                                 for (f, captured) in pending.drain(..whole) {
                                     telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
@@ -6982,7 +6995,7 @@ fn stream_response(
                         text,
                     );
                     if let Some(w) = window.as_mut() {
-                        push_window_text(w, text, &mut supplemental_seq);
+                        push_window_text(w, text, &mut supplemental_seq, &mut window_args);
                     }
                 }
                 let rest = Bytes::from(rest);
@@ -7056,7 +7069,7 @@ fn stream_response(
             ) {
                 // Each member scans what it has not; then what is held goes
                 // out.
-                if let Some((verdict, hits)) = w.scan_rest("", route_synth(&route_name)).await {
+                if let Some((verdict, hits)) = w.scan_rest(&window_args.text.text(), route_synth(&route_name)).await {
                     telemetry.monitor_hits.extend(hits);
                     if let GuardrailVerdict::Block {
                         reason,
@@ -7224,12 +7237,29 @@ struct WindowFrame {
     raw: usize,
 }
 
+/// The span key a held frame records for the tool-call arguments it
+/// carries: never a window channel, released once every member that can
+/// refuse has scanned all the arguments received.
+const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
+
+/// A window's tool-call arguments: see `window_args` in [`stream_response`].
+struct WindowArguments {
+    text: crate::sse_window::ScanText,
+    /// The hold cap the arguments count against.
+    cap: Option<usize>,
+    /// The arguments passed the cap: no more of them are collected.
+    overflowed: bool,
+}
+
 /// Push a frame's scan text into the window, one channel per source
-/// carrier and one per supplementary value, returning what it carries.
+/// carrier and one per supplementary value, returning what it carries. A
+/// call's arguments go to `args` instead, joined per carrier and read by
+/// value once complete.
 fn push_window_text(
     w: &mut crate::stream_window::WindowHold<String>,
     text: &StreamGuardrailText,
     supplemental_seq: &mut usize,
+    args: &mut WindowArguments,
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
     let mut carriers: Vec<&str> = Vec::new();
@@ -7240,6 +7270,18 @@ fn push_window_text(
             .key
             .rsplit_once(':')
             .map_or(c.key.as_str(), |(base, _)| base);
+        if c.carries_arguments() {
+            // Arguments are read whole, once per carrier: the first value.
+            if !carriers.contains(&carrier) {
+                carriers.push(carrier);
+                if !args.overflowed {
+                    args.text.push_arguments(Some(carrier), &c.text);
+                    args.overflowed = args.cap.is_some_and(|cap| args.text.len() > cap);
+                }
+                spans.push((WINDOW_ARGUMENTS_SPAN.to_owned(), c.text.len()));
+            }
+            continue;
+        }
         if carriers.contains(&carrier) {
             w.push_again(c.key.clone(), &c.text);
         } else {
@@ -7263,14 +7305,23 @@ fn push_window_text(
 fn release_window_frames(
     w: &mut crate::stream_window::WindowHold<String>,
     frames: &[WindowFrame],
+    args_vouched: bool,
 ) -> usize {
     let walk = |limits: &std::collections::BTreeMap<String, usize>| {
         let mut used: std::collections::BTreeMap<String, usize> = Default::default();
         let mut whole = 0;
         for f in frames {
             let mut next = used.clone();
+            let mut args = false;
             for (key, len) in &f.spans {
+                if key == WINDOW_ARGUMENTS_SPAN {
+                    args = true;
+                    continue;
+                }
                 *next.entry(key.clone()).or_default() += len;
+            }
+            if args && !args_vouched {
+                break;
             }
             if next
                 .iter()

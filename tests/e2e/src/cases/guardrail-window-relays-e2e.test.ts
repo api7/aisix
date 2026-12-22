@@ -1422,7 +1422,34 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     "msg-nat-tools": { relay: "msg-nat", frames: msgNat, rows: [ROW] },
     "resp-nat-tools": { relay: "resp-nat", frames: respNat, rows: [ROW] },
     "gemini-tools": { relay: "gemini", frames: [gemini], rows: [ROW] },
+    "route-tools": { relay: "route", frames: chatToolFrames, rows: [ROW] },
   };
+  // A passthrough route reads a call's arguments by value too: a value the
+  // upstream sent `\u`-escaped (北京), and a parameter name it sent escaped
+  // (`location`), split across frames, are flagged as decoded.
+  const escapedArgs = (head: string, tail: string) => [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: head } }]),
+    chatTool([{ index: 0, function: { arguments: tail } }]),
+    chatEvent({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  const flagged: Record<string, Case> = {
+    "route-args-value": {
+      relay: "route",
+      frames: escapedArgs('{"city":"\\u5317', '\\u4eac"}'),
+      rows: [ROW],
+      flag: "北京",
+    },
+    "route-args-name": {
+      relay: "route",
+      frames: escapedArgs('{"loc\\u0061', 'tion":"Paris"}'),
+      rows: [ROW],
+      flag: "location",
+    },
+  };
+  Object.assign(cases, flagged);
   let env: Awaited<ReturnType<typeof seedCases>>;
 
   beforeAll(async () => {
@@ -1435,7 +1462,16 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     await Promise.all(env?.services.map((s) => s.close()) ?? []);
   });
 
-  test.for(Object.keys(cases))("%s", async (alias, ctx) => {
+  test.for(Object.keys(flagged))("%s: refused before the arguments go out", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS.route!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    RELAYS.route!.refusal(sse.events());
+    expect(sse.raw).not.toMatch(/u5317|u0061|Paris/);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !(c in flagged)))("%s", async (alias, ctx) => {
     if (!env) return ctx.skip();
     const res = await send(env.app, alias, RELAYS[cases[alias]!.relay]!);
     expect(res.status).toBe(200);
@@ -1447,7 +1483,9 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     expect(sse.raw).toContain("bar_x");
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
     const scanned = env.calls[alias]![0]!;
-    expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
+    // A passthrough route scans each source carrier on its own.
+    if (alias === "route-tools") expect(scanned, JSON.stringify(scanned)).toEqual(expect.arrayContaining(["do_foo", "bar_x", "q\nSPLITVALUE"]));
+    else expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
     for (const t of scanned) {
       expect(t, "a name read with its arguments").not.toMatch(/do_foo\{|bar_x\{/);
       expect(t, "a call read with the next one").not.toMatch(/\}bar_x/);
