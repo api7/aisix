@@ -496,6 +496,15 @@ async fn send_upstream(
     ))
 }
 
+/// The text a guardrail reads on a jobs request or response body: the
+/// string values of the JSON document in order, one per line, never its
+/// keys, syntax or escape sequences. A body that is not one JSON document
+/// within the scanner's limits is read as sent.
+fn job_body_text(body: &[u8]) -> String {
+    crate::json_splice::collect_string_values(body)
+        .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
+}
+
 /// Run the resolved input-guardrail chain over an opaque blob (whole-body
 /// text scan — the `/passthrough` precedent from #911 [6]).
 #[allow(clippy::too_many_arguments)]
@@ -526,10 +535,9 @@ async fn scan_input_blob(
     if applied.is_empty() {
         *applied = chain.applied().to_vec();
     }
-    let text = String::from_utf8_lossy(blob);
     let chat = aisix_gateway::ChatFormat::new(
         target.display_name(),
-        vec![aisix_gateway::ChatMessage::user(text.into_owned())],
+        vec![aisix_gateway::ChatMessage::user(job_body_text(blob))],
     );
     let (verdict, hits) =
         aisix_guardrails::Guardrail::check_input_unmaskable_observed(&chain, &chat).await;
@@ -612,7 +620,7 @@ async fn scan_output_blob(
         more_choices: Vec::new(),
         id: String::new(),
         model: target.display_name().to_string(),
-        message: aisix_gateway::ChatMessage::assistant(String::from_utf8_lossy(blob).into_owned()),
+        message: aisix_gateway::ChatMessage::assistant(job_body_text(blob)),
         finish_reason: aisix_gateway::FinishReason::Stop,
         usage: aisix_gateway::UsageStats::default(),
         service_tier: None,

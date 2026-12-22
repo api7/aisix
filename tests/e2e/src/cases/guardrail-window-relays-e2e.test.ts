@@ -282,6 +282,16 @@ const RELAYS: Record<string, Relay> = {
     done: () => false,
     refusal: openAiRefusal,
   },
+  "route-resp": {
+    provider: "openai",
+    route: true,
+    frames: responsesFrames,
+    path: "/v1/responses",
+    body: (model) => json({ model, stream: true, input: "report" }),
+    text: responsesText,
+    done: (ev) => ev.some((e) => e.type === "response.completed"),
+    refusal: responsesRefusal,
+  },
   // A route whose body has no known envelope: each frame is a bare JSON
   // string, scanned decoded and captured as its JSON source.
   "route-raw": {
@@ -1360,5 +1370,222 @@ describe("window mode: an Aliyun AI guardrail row on every streaming relay", () 
     const hits = JSON.parse(log.get("guardrail_enforced_hits") ?? "[]") as { guardrail_name: string; counts?: Record<string, number> }[];
     const counts = Object.fromEntries(hits.map((h) => [h.guardrail_name, h.counts]));
     expect(counts).toEqual({ "resp-nat-mask-0": { email: 1 }, "resp-nat-mask-1": { "1814": 1 } });
+  });
+});
+
+describe("window mode reads each tool call apart, its arguments whole", () => {
+  // Two calls: the first's arguments split inside a value, the second's
+  // name right after them. Read as one run, the first name meets its
+  // arguments and the second name meets the first's closing brace.
+  const HEAD = '{"q":"SPLIT';
+  const TAIL = 'VALUE"}';
+  const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
+  const chatToolFrames = [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: HEAD } }]),
+    chatTool([{ index: 0, function: { arguments: TAIL } }]),
+    chatTool([{ index: 1, id: "call_2", type: "function", function: { name: "bar_x", arguments: "{}" } }]),
+    chatEvent({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const msgNat = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+    anth("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: HEAD } }),
+    anth("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: TAIL } }),
+    anth("content_block_stop", { index: 0 }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_2", name: "bar_x", input: {} } }),
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: "{}" } }),
+    anth("content_block_stop", { index: 1 }),
+    ...nat.slice(-2),
+  ];
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const rev = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const respNat = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: HEAD }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: TAIL }),
+    rev("response.output_item.added", { output_index: 1, item: { id: "fc_2", type: "function_call", call_id: "call_2", name: "bar_x", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_2", output_index: 1, delta: "{}" }),
+    resp.at(-1)!,
+  ];
+  const gemini = `data: ${JSON.stringify({
+    candidates: [
+      {
+        index: 0,
+        content: { role: "model", parts: [{ functionCall: { name: "do_foo", args: {} } }, { functionCall: { name: "bar_x", args: {} } }] },
+        finishReason: "STOP",
+      },
+    ],
+    usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 5, totalTokenCount: 10 },
+    modelVersion: "gemini-upstream",
+    responseId: "gemini-tools",
+  })}\n\n`;
+  const ROW = (u: string) => azure(u, 1_000);
+  const cases: Record<string, Case> = {
+    "chat-tools": { relay: "chat", frames: chatToolFrames, rows: [ROW] },
+    "msg-tr-tools": { relay: "msg-tr", frames: chatToolFrames, rows: [ROW] },
+    "resp-br-tools": { relay: "resp-br", frames: chatToolFrames, rows: [ROW] },
+    "msg-nat-tools": { relay: "msg-nat", frames: msgNat, rows: [ROW] },
+    "resp-nat-tools": { relay: "resp-nat", frames: respNat, rows: [ROW] },
+    "gemini-tools": { relay: "gemini", frames: [gemini], rows: [ROW] },
+    "route-tools": { relay: "route", frames: chatToolFrames, rows: [ROW] },
+  };
+  // A passthrough route reads a call's arguments by value too: a value the
+  // upstream sent `\u`-escaped (北京), and a parameter name it sent escaped
+  // (`location`), split across frames, are flagged as decoded.
+  const escapedArgs = (head: string, tail: string) => [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: head } }]),
+    chatTool([{ index: 0, function: { arguments: tail } }]),
+    chatEvent({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  const flagged: Record<string, Case> = {
+    "route-args-value": {
+      relay: "route",
+      frames: escapedArgs('{"city":"\\u5317', '\\u4eac"}'),
+      rows: [ROW],
+      flag: "北京",
+    },
+    "route-args-name": {
+      relay: "route",
+      frames: escapedArgs('{"loc\\u0061', 'tion":"Paris"}'),
+      rows: [ROW],
+      flag: "location",
+    },
+    // A client keeps the last of a duplicated key; each value is read.
+    "route-args-dup": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+        chatTool([{ index: 0, function: { arguments: "MARK" } }]).replace(
+          '"arguments":"MARK"',
+          `"arguments":${JSON.stringify('{"q":"clean"}')},"arguments":${JSON.stringify('{"q":"BLOCKME"}')}`,
+        ),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [ROW],
+      flag: "BLOCKME",
+    },
+  };
+  Object.assign(cases, flagged);
+  // A Responses call's `.done` repeats the arguments its deltas carried:
+  // they count once against the cap, which they fit once but not twice.
+  const LONG_ARGS = JSON.stringify({ q: "v".repeat(300) });
+  cases["route-resp-done"] = {
+    relay: "route-resp",
+    frames: [
+      resp[0]!,
+      rev("response.output_item.added", { output_index: 0, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: LONG_ARGS.slice(0, 100) }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: LONG_ARGS.slice(100) }),
+      rev("response.function_call_arguments.done", { item_id: "fc_1", output_index: 0, name: "do_foo", arguments: LONG_ARGS }),
+      rev("response.output_item.added", { output_index: 1, item: { id: "fc_2", type: "function_call", call_id: "call_2", name: "bar_x", arguments: "" } }),
+      resp.at(-1)!,
+    ],
+    rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500 })],
+  };
+  // Arguments count once only where they repeat the same call's exactly.
+  const call = (index: number, args: string) => [
+    chatTool([{ index, id: `call_${index}`, type: "function", function: { name: index ? "bar_x" : "do_foo", arguments: "" } }]),
+    chatTool([{ index, function: { arguments: args } }]),
+  ];
+  const dupArgs = (first: string, last: string) =>
+    chatTool([{ index: 0, function: { arguments: "MARK" } }]).replace('"arguments":"MARK"', `"arguments":${JSON.stringify(first)},"arguments":${JSON.stringify(last)}`);
+  const PREFIX = `{"q":"${"v".repeat(294)}`;
+  const capped: Record<string, Case> = {
+    // A window releases the first call before the second arrives: only
+    // the arguments kept for the windows reach the cap.
+    "route-args-twins": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        ...call(0, LONG_ARGS),
+        chatEvent({ content: "t".repeat(120) }),
+        ...call(1, LONG_ARGS),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [(u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
+    },
+    // A duplicated key's two values agree, then diverge: both count whole.
+    "route-args-diverge": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        chatTool([{ index: 0, id: "call_0", type: "function", function: { name: "do_foo", arguments: "" } }]),
+        dupArgs(PREFIX, PREFIX),
+        dupArgs(`${"a".repeat(88)}"}`, `${"b".repeat(88)}"}`),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
+    },
+  };
+  Object.assign(cases, capped);
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+  });
+
+  test.for(Object.keys(flagged))("%s: refused before the arguments go out", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS.route!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    RELAYS.route!.refusal(sse.events());
+    expect(sse.raw).not.toMatch(/u5317|u0061|Paris|BLOCKME/);
+  });
+
+  test.for(Object.keys(capped))("%s: past max_buffer_bytes, refused", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS.route!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    // Refused, not completed: no call reaches its finish.
+    expect(sse.events().some((e) => at(e, "choices", "0", "finish_reason") === "tool_calls"), sse.raw).toBe(false);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !(c in flagged) && !(c in capped)))("%s", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS[cases[alias]!.relay]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    // The stream ran to its end and the caller received both calls.
+    expect(sse.done, sse.raw).toBe(true);
+    expect(sse.raw).toContain("do_foo");
+    expect(sse.raw).toContain("bar_x");
+    expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
+    const scanned = env.calls[alias]![0]!;
+    if (alias === "route-resp-done") {
+      expect(scanned.some((t) => t.includes("v".repeat(300))), JSON.stringify(scanned)).toBe(true);
+      return;
+    }
+    // A passthrough route scans each source carrier on its own.
+    if (alias === "route-tools") expect(scanned, JSON.stringify(scanned)).toEqual(expect.arrayContaining(["do_foo", "bar_x", "q\nSPLITVALUE"]));
+    else expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
+    for (const t of scanned) {
+      expect(t, "a name read with its arguments").not.toMatch(/do_foo\{|bar_x\{/);
+      expect(t, "a call read with the next one").not.toMatch(/\}bar_x/);
+    }
+    if (alias !== "gemini-tools") {
+      expect(scanned.some((t) => t.includes("SPLITVALUE")), JSON.stringify(scanned)).toBe(true);
+    }
   });
 });

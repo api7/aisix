@@ -239,6 +239,13 @@ pub(crate) fn offer_tool_name(chain: &dyn Guardrail, dir: Direction, name: Optio
     }
 }
 
+/// A parameter name or number of structured arguments the walker reads
+/// apart from the document that carries it: judged as a
+/// [`aisix_guardrails::SegmentRole::Label`], never rewritten.
+pub(crate) fn offer_label(chain: &dyn Guardrail, dir: Direction, text: &str) {
+    offer_unrewritable(chain, dir, text, aisix_guardrails::SegmentRole::Label);
+}
+
 /// Pass-3 probe: replaces the i-th offered slot with `masked[i]`.
 /// Positional by construction — the walker offers slots in the same
 /// order the collector recorded them (same walker, same body state).

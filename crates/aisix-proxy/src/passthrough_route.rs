@@ -2056,11 +2056,73 @@ fn decoded_json_string_values_vec_where(
         .filter(|out| !out.is_empty())
 }
 
+/// The string values of a typed carrier in order; a tool call's
+/// `arguments` among them read by value
+/// ([`aisix_gateway::tool_calls::arguments_scan_text`]); a value of that
+/// name anywhere else is read as sent.
+fn collect_carrier_values(
+    body: &[u8],
+    root: Option<&str>,
+) -> Result<String, crate::json_splice::SpliceError> {
+    use crate::json_splice::PathSeg;
+    let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+    let in_metadata = root == Some("metadata");
+    crate::json_splice::collect_scan_values_where(body, |path| {
+        // A Chat call's `function.arguments` or a legacy
+        // `function_call.arguments`, `root` naming the key the carrier was
+        // read under; not a value of that name in a tool's schema or the
+        // caller's metadata.
+        let parent_is_call = |seg: Option<&PathSeg>| {
+            seg.is_some_and(|s| key(s, "function") || key(s, "function_call"))
+        };
+        Some(match path.split_last() {
+            Some((last, parents)) if key(last, "arguments") => {
+                let parent_call = match parents.last() {
+                    Some(parent) => parent_is_call(Some(parent)),
+                    None => matches!(root, Some("function" | "function_call")),
+                };
+                parent_call && !in_metadata && !parents.iter().any(|s| key(s, "metadata"))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// A tool call's arguments selected from source: `arguments` (a JSON string)
+/// or an Anthropic `input` (a JSON value), read by value — each parameter
+/// name, string value and number on a line of its own. A value serde cannot
+/// read (past its nesting limit) is read by its string values instead,
+/// under the bounded walker's limits.
+fn arguments_source_text(
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<String> {
+    if raw.get().trim_start().starts_with('"') {
+        let text = serde_json::from_str::<String>(raw.get()).ok()?;
+        return Some(aisix_gateway::tool_calls::arguments_scan_text(&text).into_owned());
+    }
+    match serde_json::from_str::<serde_json::Value>(raw.get()) {
+        Ok(value) => Some(aisix_gateway::tool_calls::arguments_value_scan_text(&value)),
+        Err(_) => decoded_json_string_values_including_empty(raw.get().as_bytes(), scan_error),
+    }
+}
+
+/// [`append_raw_top_level_strings`] for a tool call's `arguments`: each
+/// string value read by value.
+fn append_raw_top_level_arguments(out: &mut String, body: &[u8], key: &str) -> Option<()> {
+    for value in raw_top_level_values(body, key)? {
+        if let Ok(text) = serde_json::from_str::<String>(value.get()) {
+            append_scan_text(out, &aisix_gateway::tool_calls::arguments_scan_text(&text))?;
+        }
+    }
+    Some(())
+}
+
 fn decoded_json_string_values_including_empty(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
-    match crate::json_splice::collect_string_values(body) {
+    match collect_carrier_values(body, None) {
         Ok(values) => Some(values),
         Err(error) => {
             if scan_error.is_none() {
@@ -2086,8 +2148,8 @@ fn decoded_json_string_values_except_root_keys(
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
     let mut out = String::new();
-    for value in raw_top_level_values_except(body, excluded)? {
-        match crate::json_splice::collect_string_values(value.get().as_bytes()) {
+    for (root, value) in raw_top_level_members_except(body, excluded)? {
+        match collect_carrier_values(value.get().as_bytes(), Some(&root)) {
             Ok(values) => append_scan_text(&mut out, &values)?,
             Err(error) => {
                 if scan_error.is_none() {
@@ -2335,18 +2397,24 @@ fn raw_top_level_value_refs<'a>(body: &'a [u8], wanted_key: &str) -> Option<Vec<
     within_cap.then_some(values)
 }
 
-/// Source values of top-level keys other than `excluded`. Known opaque
-/// carriers are skipped before their internals are traversed for a scan.
-fn raw_top_level_values_except<'a>(body: &'a [u8], excluded: &[&str]) -> Option<Vec<RawJson<'a>>> {
+/// Source values of top-level keys other than `excluded`, each with its
+/// key. Known opaque carriers are skipped before their internals are
+/// traversed for a scan.
+fn raw_top_level_members_except<'a>(
+    body: &'a [u8],
+    excluded: &[&str],
+) -> Option<Vec<(String, RawJson<'a>)>> {
     let mut values = Vec::new();
+    let mut keys = Vec::new();
     let mut source_bytes = 0;
     let mut within_cap = true;
     raw_object_members(body, |key, value| {
         if within_cap && !excluded.contains(&key) {
             within_cap = raw_selector_push(&mut values, &mut source_bytes, value).is_some();
+            keys.push(key.to_owned());
         }
     })?;
-    within_cap.then_some(values)
+    within_cap.then(|| keys.into_iter().zip(values).collect())
 }
 
 /// Match the last source occurrence, the same duplicate-key convention a
@@ -2840,13 +2908,7 @@ fn append_chat_request_content_strings(
                             return None;
                         };
                         for input in inputs {
-                            append_scan_text(
-                                out,
-                                &decoded_json_string_values_including_empty(
-                                    input.get().as_bytes(),
-                                    scan_error,
-                                )?,
-                            )?;
+                            append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
                         }
                     }
                     Some("thinking") => {
@@ -3084,7 +3146,11 @@ fn append_responses_item_strings(
     )?;
     for key in text_keys {
         for value in raw_top_level_values(item_body, key)? {
-            append_raw_text_value(out, &value, key == "content", scan_error)?;
+            if key == "arguments" {
+                append_scan_text(out, &arguments_source_text(&value, scan_error)?)?;
+            } else {
+                append_raw_text_value(out, &value, key == "content", scan_error)?;
+            }
         }
     }
     Some(())
@@ -3270,7 +3336,11 @@ fn append_chat_tool_call_strings(out: &mut String, tool_calls: &RawJson<'_>) -> 
                 }
                 let payload_body = payload.get().as_bytes();
                 append_raw_top_level_strings(out, payload_body, "name")?;
-                append_raw_top_level_strings(out, payload_body, field)?;
+                if *field == "arguments" {
+                    append_raw_top_level_arguments(out, payload_body, field)?;
+                } else {
+                    append_raw_top_level_strings(out, payload_body, field)?;
+                }
             }
         }
     }
@@ -3288,7 +3358,7 @@ fn append_chat_legacy_function_call_strings(
     }
     let function_body = function_call.get().as_bytes();
     append_raw_top_level_strings(out, function_body, "name")?;
-    append_raw_top_level_strings(out, function_body, "arguments")?;
+    append_raw_top_level_arguments(out, function_body, "arguments")?;
     Some(())
 }
 
@@ -3333,13 +3403,7 @@ fn append_anthropic_output_content_strings(
             Some("tool_use") => {
                 append_raw_top_level_strings(out, block_body, "name")?;
                 for input in raw_top_level_values(block_body, "input")? {
-                    append_scan_text(
-                        out,
-                        &decoded_json_string_values_including_empty(
-                            input.get().as_bytes(),
-                            scan_error,
-                        )?,
-                    )?;
+                    append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
                 }
             }
             Some(_) | None => {}
@@ -3543,9 +3607,8 @@ fn append_responses_output_item_strings(out: &mut String, item: &RawJson<'_>) ->
             }
         }
         Some("function_call" | "mcp_call") => {
-            for key in ["name", "arguments"] {
-                append_raw_top_level_strings(out, item_body, key)?;
-            }
+            append_raw_top_level_strings(out, item_body, "name")?;
+            append_raw_top_level_arguments(out, item_body, "arguments")?;
         }
         Some("custom_tool_call") => {
             for key in ["name", "input"] {
@@ -4676,6 +4739,20 @@ struct StreamContinuation {
     identity: String,
     identity_is_ambiguous: bool,
     text: String,
+}
+
+impl StreamContinuation {
+    /// Whether this carrier streams a tool call's JSON-encoded arguments,
+    /// read by value once joined: a Chat call's `function.arguments` (or the
+    /// legacy `function_call.arguments`), an Anthropic `input_json_delta`,
+    /// a Responses call's argument deltas and `arguments`.
+    fn carries_arguments(&self) -> bool {
+        let id = self.identity.as_str();
+        id == "arguments"
+            || id == "partial_json"
+            || id.ends_with(":arguments")
+            || id.contains("_arguments.delta\"")
+    }
 }
 
 enum SourceContinuations {
@@ -5883,7 +5960,10 @@ fn stream_guardrail_scan_text(
             .find(|candidate| candidate.key == continuation.key)
             .map(|candidate| candidate.text.as_str())
             .unwrap_or_default();
-        let candidate = format!("{tail}{}", continuation.text);
+        let mut candidate = format!("{tail}{}", continuation.text);
+        if continuation.carries_arguments() {
+            candidate = aisix_gateway::tool_calls::arguments_scan_text(&candidate).into_owned();
+        }
         if !candidate.is_empty() && scanned.insert(candidate.clone()) {
             text.push(candidate);
         }
@@ -6319,6 +6399,16 @@ fn stream_response(
         // and the content it holds.
         let mut pending_spans: Vec<WindowFrame> = Vec::new();
         let mut supplemental_seq = 0usize;
+        // Under a window, the tool-call arguments streamed so far, read by
+        // value and scanned whole with every window (as the typed relays
+        // do), never a window channel; bounded by the hold cap.
+        let mut window_args = WindowArguments {
+            text: crate::sse_window::ScanText::default(),
+            received: 0,
+            uncounted: std::collections::HashSet::new(),
+            cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
+            overflowed: false,
+        };
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
         // caps (the SSE framing is not counted), and the raw frame bytes it
@@ -6592,7 +6682,7 @@ fn stream_response(
                                 text,
                             );
                             if let Some(w) = window.as_mut() {
-                                spans = push_window_text(w, text, &mut supplemental_seq);
+                                spans = push_window_text(w, text, &mut supplemental_seq, &mut window_args);
                             }
                         }
                         // A frame with no text goes out at once when nothing
@@ -6607,7 +6697,9 @@ fn stream_response(
                         pending_held.add(frame.len());
                         pending_spans.push(WindowFrame { spans, held, raw: frame.len() });
                         pending.push((frame, captured));
-                        if held_content.exceeds(*max_buffer_bytes) {
+                        // The arguments, kept to the end of the response for
+                        // every window to read, count against the same cap.
+                        if held_content.exceeds(*max_buffer_bytes) || window_args.overflowed {
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
@@ -6635,7 +6727,9 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
-                            let scanned = w.scan_due("", route_synth(&route_name)).await;
+                            let scanned = w
+                                .scan_due(&window_args.text.text(), window_args.received, route_synth(&route_name))
+                                .await;
                             if let Some((verdict, hits)) = scanned {
                                 telemetry.monitor_hits.extend(hits);
                                 if let GuardrailVerdict::Block {
@@ -6657,7 +6751,8 @@ fn stream_response(
                                     yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
-                                let whole = release_window_frames(w, &pending_spans);
+                                let args_vouched = w.vouches_for_extra(window_args.received);
+                                let whole = release_window_frames(w, &pending_spans, args_vouched);
                                 for (f, captured) in pending.drain(..whole) {
                                     telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
@@ -6930,7 +7025,7 @@ fn stream_response(
                         text,
                     );
                     if let Some(w) = window.as_mut() {
-                        push_window_text(w, text, &mut supplemental_seq);
+                        push_window_text(w, text, &mut supplemental_seq, &mut window_args);
                     }
                 }
                 let rest = Bytes::from(rest);
@@ -6946,8 +7041,7 @@ fn stream_response(
                         on_exceeded_fail_open,
                     } if !fail_opened => {
                         held_content.hold(held, rest.len());
-                        held_content
-                            .exceeds(*max_buffer_bytes)
+                        (held_content.exceeds(*max_buffer_bytes) || window_args.overflowed)
                             .then_some(*on_exceeded_fail_open)
                     }
                     _ => None,
@@ -7004,7 +7098,7 @@ fn stream_response(
             ) {
                 // Each member scans what it has not; then what is held goes
                 // out.
-                if let Some((verdict, hits)) = w.scan_rest("", route_synth(&route_name)).await {
+                if let Some((verdict, hits)) = w.scan_rest(&window_args.text.text(), route_synth(&route_name)).await {
                     telemetry.monitor_hits.extend(hits);
                     if let GuardrailVerdict::Block {
                         reason,
@@ -7172,12 +7266,37 @@ struct WindowFrame {
     raw: usize,
 }
 
+/// The span key a held frame records for the tool-call arguments it
+/// carries: never a window channel, released once every member that can
+/// refuse has scanned all the arguments received.
+const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
+
+/// A window's tool-call arguments: see `window_args` in [`stream_response`].
+struct WindowArguments {
+    text: crate::sse_window::ScanText,
+    /// Bytes of arguments received, arguments repeated exactly by another
+    /// carrier of the same call counted once: what the cap and every
+    /// window's scan measure. Only ever grows, with every change to what
+    /// is not such a repeat.
+    received: usize,
+    /// Carriers whose arguments repeated another's when last pushed, so
+    /// were not counted: one that then diverges counts in full.
+    uncounted: std::collections::HashSet<String>,
+    /// The hold cap the arguments count against.
+    cap: Option<usize>,
+    /// The arguments passed the cap: no more of them are collected.
+    overflowed: bool,
+}
+
 /// Push a frame's scan text into the window, one channel per source
-/// carrier and one per supplementary value, returning what it carries.
+/// carrier and one per supplementary value, returning what it carries. A
+/// call's arguments go to `args` instead, joined per carrier and read by
+/// value once complete.
 fn push_window_text(
     w: &mut crate::stream_window::WindowHold<String>,
     text: &StreamGuardrailText,
     supplemental_seq: &mut usize,
+    args: &mut WindowArguments,
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
     let mut carriers: Vec<&str> = Vec::new();
@@ -7188,6 +7307,34 @@ fn push_window_text(
             .key
             .rsplit_once(':')
             .map_or(c.key.as_str(), |(base, _)| base);
+        if c.carries_arguments() {
+            // Each value of a duplicated key is joined and read on its own,
+            // as the client may keep either; the carrier counts once.
+            if !args.overflowed {
+                args.text.push_arguments(Some(&c.key), &c.text);
+                // Arguments that repeat the same call's exactly (a single
+                // value's two branches, a Responses call's `.done` after its
+                // deltas) count once; anything else counts too.
+                if args
+                    .text
+                    .repeats_arguments(&c.key, &format!("{}:", c.family))
+                {
+                    args.uncounted.insert(c.key.clone());
+                } else {
+                    args.received += if args.uncounted.remove(&c.key) {
+                        args.text.arguments_len(&c.key)
+                    } else {
+                        c.text.len()
+                    };
+                    args.overflowed = args.cap.is_some_and(|cap| args.received > cap);
+                }
+            }
+            if !carriers.contains(&carrier) {
+                carriers.push(carrier);
+                spans.push((WINDOW_ARGUMENTS_SPAN.to_owned(), c.text.len()));
+            }
+            continue;
+        }
         if carriers.contains(&carrier) {
             w.push_again(c.key.clone(), &c.text);
         } else {
@@ -7211,14 +7358,23 @@ fn push_window_text(
 fn release_window_frames(
     w: &mut crate::stream_window::WindowHold<String>,
     frames: &[WindowFrame],
+    args_vouched: bool,
 ) -> usize {
     let walk = |limits: &std::collections::BTreeMap<String, usize>| {
         let mut used: std::collections::BTreeMap<String, usize> = Default::default();
         let mut whole = 0;
         for f in frames {
             let mut next = used.clone();
+            let mut args = false;
             for (key, len) in &f.spans {
+                if key == WINDOW_ARGUMENTS_SPAN {
+                    args = true;
+                    continue;
+                }
                 *next.entry(key.clone()).or_default() += len;
+            }
+            if args && !args_vouched {
+                break;
             }
             if next
                 .iter()
@@ -9180,6 +9336,17 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let text = response_guardrail_text(PassthroughProtocol::OpenaiChat, resp);
         assert!(text.contains("sure"));
         assert!(text.contains("SECRET"), "tool-call output scanned: {text}");
+
+        // A call's arguments are read by value; a caller's metadata value
+        // named `arguments` is read as sent.
+        let req = br#"{"model":"m","metadata":{"arguments":"true"},"messages":[{"role":"assistant","content":"ok","tool_calls":[{"function":{"name":"run","arguments":"{\"cmd\":\"\\u5317\"}"}}]}]}"#;
+        let text = request_guardrail_text(PassthroughProtocol::OpenaiChat, req);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"cmd") && lines.contains(&"北"), "{text}");
+        assert!(
+            !text.contains("metadata") && lines.contains(&"true"),
+            "{text}"
+        );
     }
 
     #[test]

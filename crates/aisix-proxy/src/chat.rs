@@ -6748,8 +6748,7 @@ where
                                         .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                                 );
                             }
-                            buf.push(chunk.choice_index, channel, name);
-                            buf.push(chunk.choice_index, channel, args);
+                            buf.push_call(chunk.choice_index, channel, name, args);
                         }
                     }
                     if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
@@ -6872,7 +6871,7 @@ where
                     // Tool-call text is folded into every window scan (#558)
                     // so a blocked tool-call arg is caught BEFORE the held
                     // events carrying it are released.
-                    let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
+                    let tc_len = tool_calls_buf.as_ref().map_or(0, ChoiceTexts::len);
                     let synth = {
                         let comp = guard.comp();
                         let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
@@ -6890,7 +6889,7 @@ where
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
-                        .hold(&mut pending, chunk, &tc, synth, &mut counts, &mut hits, &mut bypass)
+                        .hold(&mut pending, chunk, || tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default(), tc_len, synth, &mut counts, &mut hits, &mut bypass)
                         .await;
                     {
                         let comp = guard.comp();
@@ -7437,6 +7436,8 @@ where
         // What a scan of the whole response reads, when no window does.
         let mut content = ChoiceTexts::default();
         let mut tool_calls = ChoiceTexts::default();
+        // Arguments streamed as `partialArgs`, which the chunks do not carry.
+        let mut partial_args = crate::sse_window::ScanText::default();
         let mut eos_tool_calls = crate::held_content::BoundedValues::default();
         let mut stream_usage: Option<aisix_gateway::chat::UsageStats> = None;
         let mut first_chunk_seen = false;
@@ -7592,10 +7593,12 @@ where
                                     .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                             );
                         }
-                        tool_calls.push(chunk.choice_index, channel, name);
-                        tool_calls.push(chunk.choice_index, channel, args);
+                        tool_calls.push_call(chunk.choice_index, channel, name, args);
                     }
                 }
+            }
+            if output_guardrail.is_some() && window.is_none() && !released {
+                gemini::native::push_partial_args_text(&frame.raw, &mut partial_args);
             }
             if let Some(err) = frame.error.as_ref() {
                 // Google's own error frame goes out as Google sent it.
@@ -7804,7 +7807,7 @@ where
             } else if hold_back {
                 // `buffer_full`: scan the whole response, then mask and
                 // release it.
-                let tc = tool_calls.joined();
+                let tc = join_lines(&tool_calls.joined(), &partial_args.text());
                 let text = content.joined();
                 let final_text = match (text.is_empty(), tc.is_empty()) {
                     (_, true) => text,
@@ -7872,11 +7875,8 @@ where
                 // A chain that does not hold: one check of what went out.
                 let text = content.joined();
                 let tc_part = tool_calls.joined();
-                let scan_text = match (text.is_empty(), tc_part.is_empty()) {
-                    (_, true) => text.clone(),
-                    (true, false) => tc_part.clone(),
-                    (false, false) => format!("{text}\n{tc_part}"),
-                };
+                let partial = partial_args.text().into_owned();
+                let scan_text = join_lines(&join_lines(&text, &tc_part), &partial);
                 let synth = stream_scan_response(guard.comp());
                 let (verdict, hits) = ctx.chain.check_output_non_local_observed(&synth(scan_text)).await;
                 guard.comp().monitor_hits.extend(hits);
@@ -7907,6 +7907,14 @@ where
                     if tool_calls_whole {
                         segments.push(aisix_guardrails::ScanSegment {
                             text: tc_part,
+                            role: aisix_guardrails::SegmentRole::ScanOnly,
+                            in_latest_turn: true,
+                        });
+                    }
+                    // Already sent: judged, never rewritten.
+                    if !partial.is_empty() {
+                        segments.push(aisix_guardrails::ScanSegment {
+                            text: partial,
                             role: aisix_guardrails::SegmentRole::ScanOnly,
                             in_latest_turn: true,
                         });
@@ -7975,6 +7983,15 @@ impl<T> Stream for DeliveryCounter<T> {
             }
             other => other,
         }
+    }
+}
+
+/// `a` and `b` on lines of their own, either left out when empty.
+fn join_lines(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (_, true) => a.to_owned(),
+        (true, false) => b.to_owned(),
+        (false, false) => format!("{a}\n{b}"),
     }
 }
 

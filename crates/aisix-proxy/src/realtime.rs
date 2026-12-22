@@ -1399,7 +1399,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             true,
                             &mut monitor_hits,
                         )
@@ -1477,7 +1477,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             false,
                             &mut monitor_hits,
                         )
@@ -2016,6 +2016,60 @@ enum Dir {
     FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
 }
 
+/// The text a guardrail reads on one Realtime event: its string values in
+/// order, one per line, never its JSON keys, syntax or escape sequences.
+/// Left out: a `type` discriminator (outside caller `metadata`), and base64
+/// audio — a string `audio` field, and the `delta` of an audio `.delta`
+/// event. A delta's text split across frames is read whole on the event that
+/// closes it (`response.output_text.done`,
+/// `response.output_audio_transcript.done`,
+/// `response.function_call_arguments.done`, `response.done`), which every
+/// response carries. A function call's `arguments` are read by
+/// `aisix_gateway::tool_calls::arguments_scan_text`. Duplicate keys are all
+/// read, as the relay forwards the frame as sent. A frame that is not one JSON document within the scanner's
+/// limits is read as sent.
+fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
+    use crate::json_splice::{collect_scan_values_where, collect_string_values_where, PathSeg};
+    let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+    let Ok(types) = collect_string_values_where(
+        frame.as_bytes(),
+        |p| matches!(p, [only] if key(only, "type")),
+    ) else {
+        return frame.into();
+    };
+    let audio_delta = !types.is_empty() && types.lines().all(|t| t.ends_with("audio.delta"));
+    collect_scan_values_where(frame.as_bytes(), |p| {
+        // Caller metadata is free text under any key.
+        let metadata = p
+            .split_last()
+            .is_some_and(|(_, parents)| parents.iter().any(|s| key(s, "metadata")));
+        let include = match p.split_last() {
+            _ if metadata => true,
+            Some((last, _)) if key(last, "type") => false,
+            Some((last, [])) if key(last, "delta") => !audio_delta,
+            Some((last, _)) => !key(last, "audio"),
+            None => true,
+        };
+        // A function call's arguments: a `response.function_call_arguments`
+        // event's own, the event's item's (`conversation.item.*`,
+        // `response.output_item.*`), a `response.create` input's or a
+        // `response.done` output's.
+        let call_arguments = !metadata
+            && match p {
+                [a] => key(a, "arguments"),
+                [item, a] => key(item, "item") && key(a, "arguments"),
+                [r, o, PathSeg::Index(_), a] => {
+                    key(r, "response")
+                        && (key(o, "output") || key(o, "input"))
+                        && key(a, "arguments")
+                }
+                _ => false,
+            };
+        include.then_some(call_arguments)
+    })
+    .map_or(frame.into(), Into::into)
+}
+
 /// Whole-frame guardrail scan (the `/passthrough` blob precedent applied
 /// per WS text frame). Returns the client-facing error event on Block,
 /// with the refusal it reports.
@@ -2140,6 +2194,51 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    /// Every value of a duplicated key is read; a nested `audio` object's
+    /// text is read while a base64 `audio` string is not; `type` is read only
+    /// inside caller metadata.
+    #[test]
+    fn frame_text_reads_values_not_framing() {
+        let frame = r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"prompt":"PROMPTMARK"}}}},"item":{"content":[{"type":"input_audio","audio":"QUJD"}]},"item":{"text":"FIRSTDUP"},"response":{"metadata":{"type":"METAMARK"}}}"#;
+        let text = super::realtime_frame_text(frame);
+        for want in ["PROMPTMARK", "FIRSTDUP", "METAMARK"] {
+            assert!(text.contains(want), "{want} missing: {text:?}");
+        }
+        for framing in ["session.update", "input_audio", "QUJD", "{"] {
+            assert!(!text.contains(framing), "{framing} scanned: {text:?}");
+        }
+        let audio =
+            super::realtime_frame_text(r#"{"type":"response.output_audio.delta","delta":"QUJD"}"#);
+        assert_eq!(audio, "");
+        let text =
+            super::realtime_frame_text(r#"{"type":"response.output_text.delta","delta":"hi"}"#);
+        assert_eq!(text, "hi");
+        // A call's arguments are read by value: names and decoded values.
+        let args = super::realtime_frame_text(
+            r#"{"type":"response.function_call_arguments.done","name":"f","arguments":"{\"q\":\"\\u5317\"}"}"#,
+        );
+        assert_eq!(args, "f\nq\n北");
+        // Caller metadata is read as sent, whatever its keys.
+        let meta = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"metadata":{"audio":"A","arguments":"true","type":"T"}}}"#,
+        );
+        assert_eq!(meta, "A\ntrue\nT");
+        // So is an `arguments` value that is no call's, a tool schema's say;
+        // a call item's arguments are read by value.
+        let schema = super::realtime_frame_text(
+            r#"{"type":"session.update","session":{"tools":[{"name":"f","parameters":{"default":{"arguments":"true","item":{"arguments":"true"}}}}]}}"#,
+        );
+        assert_eq!(schema, "f\ntrue\ntrue");
+        let item = super::realtime_frame_text(
+            r#"{"type":"conversation.item.create","item":{"type":"function_call","name":"f","arguments":"{\"q\":1}"}}"#,
+        );
+        assert_eq!(item, "f\nq\n1");
+        let input = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"input":[{"type":"function_call","name":"f","arguments":"{\"q\":\"\\u5317\"}"}]}}"#,
+        );
+        assert_eq!(input, "f\nq\n北");
+    }
+
     #[tokio::test]
     async fn realtime_generated_failure_keeps_diagnosis_out_of_websocket_events() {
         let (mut tx, mut rx) = futures::channel::mpsc::unbounded();

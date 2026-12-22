@@ -472,11 +472,15 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// Scan every member whose window is due, in chain order, on its own
     /// text plus `extra` (text the relay scans whole on every window, such
     /// as tool-call arguments), `synth` building the response it reads.
+    /// `extra_len` counts the bytes the relay collected for `extra` as
+    /// received ([`Self::vouches_for_extra`] compares it), which only grows
+    /// while `extra` itself may read shorter once a call's arguments parse.
     /// Stops at the first block; otherwise a bypass, if any, is the
     /// verdict. `None` when no member was due.
     pub(crate) async fn scan_due(
         &mut self,
         extra: &str,
+        extra_len: usize,
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         let due: Vec<usize> = (0..self.members.len())
@@ -523,7 +527,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 .map(|(k, c)| (k.clone(), c.end()))
                 .collect();
             self.scanned(i, ends);
-            self.members[i].extra = extra.len();
+            self.members[i].extra = extra_len;
         }
         Some((verdict, hits))
     }
@@ -976,7 +980,7 @@ mod tests {
 
     /// Scan what is due and release all the relay can give out.
     async fn step(w: &mut WindowHold<u32>) -> BTreeMap<u32, Released> {
-        let (verdict, _) = w.scan_due("", synth).await.expect("a member is due");
+        let (verdict, _) = w.scan_due("", 0, synth).await.expect("a member is due");
         assert!(!verdict.is_block());
         w.release(|l| l.clone()).0
     }
@@ -1022,7 +1026,7 @@ mod tests {
         let mut w = hold(pii(16, 4));
         w.push(0, "write to jane.doe@exa");
         let (out, counts) = {
-            w.scan_due("", synth).await.unwrap();
+            w.scan_due("", 0, synth).await.unwrap();
             w.release(|l| l.clone())
         };
         // The unfinished address is held, not released in part.
@@ -1036,7 +1040,7 @@ mod tests {
         assert!(counts.is_empty());
         assert_eq!(w.member_text(0, ""), "jane.doe@exa");
         w.push(0, "mple.com, thanks a lot");
-        w.scan_due("", synth).await.unwrap();
+        w.scan_due("", 0, synth).await.unwrap();
         let (out, counts) = w.release(|l| l.clone());
         assert_eq!(
             out[&0],
@@ -1064,7 +1068,7 @@ mod tests {
         let mut w = hold(pii(16, 0));
         w.push(0, "aa bb@cc.dd ee ");
         w.push(1, "x");
-        w.scan_due("", synth).await.unwrap();
+        w.scan_due("", 0, synth).await.unwrap();
         // The relay stops channel 0 inside the address: nothing of it goes.
         let (out, _) = w.release(|l| {
             l.iter()
@@ -1115,7 +1119,7 @@ mod tests {
         let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![pii(64, 4), r]));
         let mut w = hold(chain);
         w.push(0, "a bomb!!");
-        let (verdict, _) = w.scan_due("", synth).await.unwrap();
+        let (verdict, _) = w.scan_due("", 0, synth).await.unwrap();
         assert!(verdict.is_block());
     }
 
@@ -1131,7 +1135,7 @@ mod tests {
         for c in chars.chunks(piece) {
             w.push(0, &c.iter().collect::<String>());
             if w.due() {
-                let (v, _) = w.scan_due("", synth).await.unwrap();
+                let (v, _) = w.scan_due("", 0, synth).await.unwrap();
                 if v.is_block() {
                     return (out, Some(v));
                 }

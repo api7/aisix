@@ -1,0 +1,56 @@
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"name": "create_order","id": "NOL5wfnA","willContinue": true},"thoughtSignature": "AY89a1+zyDnSwAqH"}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.city","stringValue": "Springfield","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.city","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.street","stringValue": "12 Main St","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.street","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.zip","stringValue": "12345","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address.zip","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.address{}"}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.email","stringValue": "dana@","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.email","stringValue": "example.com","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.email","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.name","stringValue": "Dana Lee","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer.name","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.customer{}"},{"jsonPath": "$.gift_wrap","boolValue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[0].price","numberValue": 9.5},{"jsonPath": "$.items[0].quantity","numberValue": 3}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[0].sku","stringValue": "A-100","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[0].sku","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[0]{}"},{"jsonPath": "$.items[1].price","numberValue": 120}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[1].quantity","numberValue": 1}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[1].sku","stringValue": "B-200","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[1].sku","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.items[1]{}"}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.tags[0]","stringValue": "rush","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.tags[0]","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.tags[1]","stringValue": "vip","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.tags[1]","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.tags[]"}]}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 161,"candidatesTokenCount": 114,"totalTokenCount": 513,"trafficType": "ON_DEMAND","promptTokensDetails": [{"modality": "TEXT","tokenCount": 161}],"candidatesTokensDetails": [{"modality": "TEXT","tokenCount": 114}],"thoughtsTokenCount": 238},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:19.496672Z","responseId": "w18qa6CoHqOX9LsPuNnG6Q4"}
+

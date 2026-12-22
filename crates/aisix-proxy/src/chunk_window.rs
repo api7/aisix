@@ -12,6 +12,7 @@ use std::sync::Arc;
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::{ChatChunk, ChatResponse};
 use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+use serde_json::Value;
 
 use crate::held_content::HeldBuffer;
 use crate::redact::RedactionCounts;
@@ -24,6 +25,8 @@ use crate::stream_window::{Released, WindowHold};
 #[derive(Default)]
 pub(crate) struct ChoiceTexts {
     pub(crate) texts: BTreeMap<(u32, u64), String>,
+    /// A tool call's JSON-encoded arguments as received, per channel.
+    arguments: BTreeMap<(u32, u64), String>,
 }
 
 impl ChoiceTexts {
@@ -39,16 +42,67 @@ impl ChoiceTexts {
         }
     }
 
-    pub(crate) fn joined(&self) -> String {
-        self.texts
-            .values()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n")
+    /// A tool-call delta on `channel`: its name on a line of its own, then
+    /// its arguments, which join across deltas and are read by
+    /// `aisix_gateway::tool_calls::arguments_scan_text`.
+    pub(crate) fn push_call(&mut self, choice: u32, channel: u64, name: &str, args: &str) {
+        if !name.is_empty() {
+            let text = self.texts.entry((choice, channel)).or_default();
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(name);
+        }
+        if !args.is_empty() {
+            self.arguments
+                .entry((choice, channel))
+                .or_default()
+                .push_str(args);
+        }
     }
 
+    pub(crate) fn joined(&self) -> String {
+        let keys: std::collections::BTreeSet<&(u32, u64)> =
+            self.texts.keys().chain(self.arguments.keys()).collect();
+        let mut lines: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+        for k in keys {
+            if let Some(text) = self.texts.get(k).filter(|t| !t.is_empty()) {
+                lines.push(text.as_str().into());
+            }
+            if let Some(args) = self.arguments.get(k) {
+                let args = aisix_gateway::tool_calls::arguments_scan_text(args);
+                if !args.is_empty() {
+                    lines.push(args);
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Bytes pushed, as received.
     pub(crate) fn len(&self) -> usize {
-        self.texts.values().map(String::len).sum()
+        self.texts
+            .values()
+            .chain(self.arguments.values())
+            .map(String::len)
+            .sum()
+    }
+}
+
+/// Add the tool-call deltas of one chunk to `buf`: each call's arguments
+/// join across chunks, apart from its name and from every other call.
+pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_calls: &[Value]) {
+    for tc in tool_calls {
+        let Some(function) = tc.get("function") else {
+            continue;
+        };
+        let call = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(name) = function.get("name").and_then(Value::as_str) {
+            buf.push(Some(&format!("{call}/name")), name);
+        }
+        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+            buf.push_arguments(Some(&call.to_string()), args);
+        }
     }
 }
 
@@ -308,7 +362,9 @@ impl ChunkWindow {
 
     /// Hold `chunk` in `pending` (counted against the cap when tool calls
     /// are held too), and scan whatever window is now due over the held
-    /// text plus `tool_text`, the relay's whole-scanned tool-call text. Mask
+    /// text plus `tool_text()`, the relay's whole-scanned tool-call text
+    /// (`tool_text_len` bytes of it collected as received), rendered only
+    /// when a window is due: it reparses every call's arguments. Mask
     /// counts of a release go to `counts`, monitor observations to `hits`, a
     /// bypass reason to `bypass` (when empty).
     #[allow(clippy::too_many_arguments)]
@@ -316,7 +372,8 @@ impl ChunkWindow {
         &mut self,
         pending: &mut Vec<ChatChunk>,
         chunk: ChatChunk,
-        tool_text: &str,
+        tool_text: impl FnOnce() -> String,
+        tool_text_len: usize,
         synth: impl Fn(String) -> ChatResponse,
         counts: &mut RedactionCounts,
         hits: &mut Vec<GuardrailMonitorHit>,
@@ -344,7 +401,7 @@ impl ChunkWindow {
         }
         let (verdict, h) = self
             .hold
-            .scan_due(tool_text, synth)
+            .scan_due(&tool_text(), tool_text_len, synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
@@ -367,7 +424,7 @@ impl ChunkWindow {
         // for, masked, and keep the rest (and each member's overlap) for the
         // next windows. Tool calls wait until every member has scanned their
         // arguments.
-        let hold_calls = self.hold_tools || !self.hold.vouches_for_extra(tool_text.len());
+        let hold_calls = self.hold_tools || !self.hold.vouches_for_extra(tool_text_len);
         let (released, c) = self.hold.release(|limits| {
             let (whole, split) = walk_window_release(pending, limits, hold_calls);
             let mut got: BTreeMap<WindowKey, usize> = BTreeMap::new();

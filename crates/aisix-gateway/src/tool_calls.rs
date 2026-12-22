@@ -1093,16 +1093,12 @@ fn legacy_chunk(mut chunk: ChatChunk) -> ChatChunk {
     chunk
 }
 
-/// The text a guardrail scans for a `tool_calls` array: every call as it
-/// is, minus its id. An id is an opaque handle that links a call to its
-/// result; it carries no content, and scanning it only produces false
-/// positives — Gemini ids carry hundreds of bytes of thought signature, and
-/// upstream-generated ids are random strings a keyword rule can match by
-/// chance.
+/// The text a guardrail scans for a `tool_calls` array (or a legacy
+/// `function_call` object): see [`blocks_scan_text`].
 pub fn tool_calls_scan_text(tool_calls: &Value) -> String {
     match tool_calls {
         Value::Array(calls) => blocks_scan_text(calls),
-        other => other.to_string(),
+        other => blocks_scan_text([other]),
     }
 }
 
@@ -1111,30 +1107,100 @@ pub fn tool_calls_scan_text(tool_calls: &Value) -> String {
 /// `call_id`, and the result-side back-references.
 pub const TOOL_CALL_ID_KEYS: [&str; 4] = ["id", "call_id", "tool_use_id", "tool_call_id"];
 
-/// [`tool_calls_scan_text`] over any list of tool-call-bearing objects
-/// (an Anthropic `content` array included): each one serialized without its
-/// id keys, as a JSON array.
+/// The text a guardrail scans for a list of tool-call-bearing objects (an
+/// Anthropic `content` array included): the content of each one, never its
+/// wire framing. Every string and number value is read in order, one per
+/// line, so no function name, argument or provider-specific field escapes
+/// inspection, while object keys, JSON syntax and escape sequences are never
+/// scanned. Left out, on each object itself:
+///
+/// * a tool-call id ([`TOOL_CALL_ID_KEYS`]): an opaque handle that links a
+///   call to its result. Gemini ids carry hundreds of bytes of thought
+///   signature, and upstream-generated ids are random strings a keyword
+///   rule can match by chance.
+/// * its `type` discriminator, which names the wire shape, not content.
+///
+/// A call's `arguments` (a JSON-encoded string or a structured value) and a
+/// structured `input` (an Anthropic `tool_use`) are read by
+/// [`arguments_scan_text`].
 pub fn blocks_scan_text<'a>(blocks: impl IntoIterator<Item = &'a Value>) -> String {
-    struct WithoutIds<'a>(&'a Value);
-    impl serde::Serialize for WithoutIds<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeMap;
-            match self.0 {
-                Value::Object(obj) => {
-                    let mut map = serializer.serialize_map(None)?;
-                    for (k, v) in obj {
-                        if !TOOL_CALL_ID_KEYS.contains(&k.as_str()) {
-                            map.serialize_entry(k, v)?;
-                        }
-                    }
-                    map.end()
+    let mut out = String::new();
+    for block in blocks {
+        push_content_text(block, true, &mut out);
+    }
+    out
+}
+
+fn push_line(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
+}
+
+fn push_content_text(value: &Value, top: bool, out: &mut String) {
+    match value {
+        Value::String(s) => push_line(out, s),
+        Value::Number(n) => push_line(out, &n.to_string()),
+        Value::Array(items) => items.iter().for_each(|v| push_content_text(v, false, out)),
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                if top && (k == "type" || TOOL_CALL_ID_KEYS.contains(&k.as_str())) {
+                    continue;
                 }
-                other => other.serialize(serializer),
+                match v {
+                    Value::String(s) if k == "arguments" => push_line(out, &arguments_scan_text(s)),
+                    Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
+                        push_arguments_value(v, out)
+                    }
+                    _ => push_content_text(v, false, out),
+                }
             }
         }
+        _ => {}
     }
-    let blocks: Vec<WithoutIds<'_>> = blocks.into_iter().map(WithoutIds).collect();
-    serde_json::to_string(&blocks).unwrap_or_default()
+}
+
+/// The text a guardrail reads for a tool call's JSON-encoded arguments,
+/// whole: the document parsed, each parameter name, string value (escapes
+/// decoded) and number on a line of its own, in order
+/// ([`arguments_value_scan_text`]). Arguments that are not valid JSON are
+/// read as sent.
+///
+/// A parameter name or number is read so a rule can refuse on it, while
+/// only a string value can be masked in place: the mask walkers
+/// (`redact_value_strings` in the proxy) offer names and numbers as labels,
+/// which a mask hit blocks.
+pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) => Cow::Owned(arguments_value_scan_text(&v)),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
+/// [`arguments_scan_text`] of arguments already parsed.
+pub fn arguments_value_scan_text(value: &Value) -> String {
+    let mut out = String::new();
+    push_arguments_value(value, &mut out);
+    out
+}
+
+fn push_arguments_value(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => push_line(out, s),
+        Value::Number(n) => push_line(out, &n.to_string()),
+        Value::Array(items) => items.iter().for_each(|v| push_arguments_value(v, out)),
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                push_line(out, k);
+                push_arguments_value(v, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1649,6 +1715,41 @@ mod tests {
             legacy_functions_as_tools(Cow::Borrowed(&req)),
             Err(BridgeError::InvalidRequest(m)) if m.contains("function_call")
         ));
+    }
+
+    /// A tool call is scanned by its content — name, arguments, input —
+    /// never by the JSON that frames it: no key of the call itself, `type`
+    /// discriminator, quoting or escape sequence, and each value on a line of
+    /// its own. Its arguments are parsed: each parameter name, decoded string
+    /// value and number is read on a line of its own.
+    #[test]
+    fn scan_text_is_content_not_framing() {
+        let text = tool_calls_scan_text(&json!([
+            {"id": "call_1", "type": "function",
+             "function": {"name": "lookup", "arguments": "{\"q\":\"a\\\\b \\u4f60\\u597d\"}"}},
+            {"id": "call_2", "type": "function",
+             "function": {"name": "send", "arguments": "{}"}}
+        ]));
+        let lines = |t: &str| {
+            let mut l: Vec<String> = t.lines().map(str::to_owned).collect();
+            l.sort();
+            l
+        };
+        assert_eq!(lines(&text), ["a\\b 你好", "lookup", "q", "send"]);
+        let blocks = blocks_scan_text(&[
+            json!({"type": "text", "text": "hello"}),
+            json!({"type": "tool_use", "id": "toolu_x", "name": "f", "input": {"k": "v"}}),
+        ]);
+        assert_eq!(lines(&blocks), ["f", "hello", "k", "v"]);
+        // Arguments sent as an object are read the same way, numbers and a
+        // nested `type` included.
+        let object_args = tool_calls_scan_text(&json!([
+            {"type": "function", "function": {"name": "f", "arguments": {"type": "T", "card": 4111}}}
+        ]));
+        assert_eq!(lines(&object_args), ["4111", "T", "card", "f", "type"]);
+        // Arguments that are not JSON are read as sent.
+        let legacy = tool_calls_scan_text(&json!({"name": "f", "arguments": "{\"q\": x"}));
+        assert_eq!(lines(&legacy), ["f", "{\"q\": x"]);
     }
 
     #[test]

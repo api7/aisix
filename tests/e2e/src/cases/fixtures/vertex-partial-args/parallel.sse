@@ -1,0 +1,52 @@
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"name": "send_email","id": "pnZtWz7c","willContinue": true},"thoughtSignature": "AY89a18HeGEVOj4R"}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": "Hi Alice,\n\nWe are currently finalizing details for our upcoming annual team offsite scheduled for next month. Our plan","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " is to focus on team building, strategic planning for the next quarter, and reviewing our product roadmap. Please review the proposed","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " venue options and agenda outline attached in the shared drive. Let us know your dietary preferences and travel availability by Friday so we","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " can confirm reservations. We look forward to your input and having everyone together in person soon.\n\nBest regards,","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.priority","numberValue": 1}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.subject","stringValue": "Upcoming Team Offsite Planning","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.subject","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.to","stringValue": "alice@example.com","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.to","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.urgent","boolValue": false}]}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"name": "send_email","id": "yx2nNpt1","willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": "Hi Carol,\n\nWe","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " are currently experiencing an unexpected server outage impacting our primary production cluster. Several core customer-facing services are unavailable, and incident","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " response protocols have been activated immediately. Our infrastructure engineering team is investigating the root cause, which preliminary logs suggest might be related","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " to a sudden database connectivity failure. Please join the critical incident bridge immediately to coordinate communications and status updates for stakeholders. We","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": " will continue to provide updates every fifteen minutes until full service recovery is achieved.\n\nBest regards,","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.body","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.priority","numberValue": 5}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.subject","stringValue": "Urgent: Production Server Outage","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.subject","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.to","stringValue": "carol@example.net","willContinue": true}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.to","stringValue": ""}],"willContinue": true}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"partialArgs": [{"jsonPath": "$.urgent","boolValue": true}]}}]}}],"usageMetadata": {"trafficType": "ON_DEMAND"},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 108,"candidatesTokenCount": 278,"totalTokenCount": 825,"trafficType": "ON_DEMAND","promptTokensDetails": [{"modality": "TEXT","tokenCount": 108}],"candidatesTokensDetails": [{"modality": "TEXT","tokenCount": 278}],"thoughtsTokenCount": 439},"modelVersion": "gemini-3.8-flash","createTime": "2026-12-22T11:32:12.163775Z","responseId": "vF8qa7__CZWTq8YP96bAiAc"}
+
