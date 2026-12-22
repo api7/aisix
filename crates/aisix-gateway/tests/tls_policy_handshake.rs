@@ -122,7 +122,8 @@ enum Peer {
 type Handshakes = Arc<Mutex<Vec<Result<NamedGroup, String>>>>;
 
 /// A server that records every handshake — the negotiated group, or the
-/// error — and answers each request with an HTTP/1.1 `200 ok`.
+/// error — records each request and answers it with an HTTP/1.1 `200`
+/// carrying an STS `GetCallerIdentity` result.
 async fn spawn_peer(peer: Peer) -> (SocketAddr, Handshakes) {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     let versions: &[&rustls::SupportedProtocolVersion] = match peer {
@@ -176,13 +177,23 @@ async fn spawn_peer(peer: Peer) -> (SocketAddr, Handshakes) {
                     .lock()
                     .unwrap()
                     .push(group.ok_or_else(|| "no group".to_string()));
+                let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = tls.read(&mut buf).await;
-                let _ = tls
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
+                while !request_complete(&request) {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                requests()
+                    .lock()
+                    .unwrap()
+                    .push((addr, String::from_utf8_lossy(&request).into_owned()));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{STS_IDENTITY}",
+                    STS_IDENTITY.len()
+                );
+                let _ = tls.write_all(response.as_bytes()).await;
                 let _ = tls.shutdown().await;
             });
         }
@@ -367,7 +378,8 @@ async fn the_raw_rustls_dialer_follows_upstream_tls() {
 }
 
 /// The AWS SDK (Bedrock and its credential providers), driven through an
-/// STS call: the response is not STS's, but the handshake is what counts.
+/// STS call: the signed request and its body reach the endpoint and the
+/// response is parsed, over the configured group only.
 #[tokio::test]
 async fn the_aws_sdk_client_follows_upstream_tls() {
     init();
@@ -386,8 +398,32 @@ async fn the_aws_sdk_client_follows_upstream_tls() {
     };
 
     let (pq, pq_seen) = spawn_peer(Peer::PostQuantum).await;
-    let _ = sts(pq).get_caller_identity().send().await;
+    let identity = sts(pq).get_caller_identity().send().await.unwrap();
+    assert_eq!(
+        identity.arn(),
+        Some("arn:aws:iam::123456789012:user/policy-test")
+    );
     assert_post_quantum(&pq_seen, "post-quantum AWS endpoint");
+    let sent = requests()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, _)| *a == pq)
+        .map(|(_, r)| r.clone())
+        .unwrap();
+    assert!(
+        sent.starts_with("POST / HTTP/1.1\r\n"),
+        "request line: {sent}"
+    );
+    assert!(
+        sent.to_ascii_lowercase()
+            .contains("authorization: aws4-hmac-sha256 credential=akidtest/"),
+        "the signed request must reach the endpoint: {sent}"
+    );
+    assert!(
+        sent.ends_with("Action=GetCallerIdentity&Version=2011-06-15"),
+        "the request body must reach the endpoint intact: {sent}"
+    );
 
     let (classical, classical_seen) = spawn_peer(Peer::Classical).await;
     let err = sts(classical)
@@ -401,6 +437,33 @@ async fn the_aws_sdk_client_follows_upstream_tls() {
     );
     wait_for_handshake(&classical_seen).await;
     assert_refused(&classical_seen, "classical-only AWS endpoint");
+}
+
+const STS_IDENTITY: &str = r#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/policy-test</Arn><UserId>AIDTEST</UserId><Account>123456789012</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>r-1</RequestId></ResponseMetadata></GetCallerIdentityResponse>"#;
+
+type Requests = Mutex<Vec<(SocketAddr, String)>>;
+
+fn requests() -> &'static Requests {
+    static REQUESTS: OnceLock<Requests> = OnceLock::new();
+    REQUESTS.get_or_init(Requests::default)
+}
+
+/// Headers read and, when a `content-length` is given, that many body bytes.
+fn request_complete(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request);
+    let Some(end) = text.find("\r\n\r\n") else {
+        return false;
+    };
+    let length = text[..end]
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    request.len() >= end + 4 + length
 }
 
 fn pki_ca_der() -> rustls::pki_types::CertificateDer<'static> {
