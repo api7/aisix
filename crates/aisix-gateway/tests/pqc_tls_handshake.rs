@@ -403,6 +403,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
         })),
         verify: true,
         post_quantum_key_exchange: false,
+        policy: Default::default(),
     };
 
     // 1. include_client_identity = true -> negotiates X25519 AND presents client cert.
@@ -465,6 +466,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let client = client_builder_with_mtls_override_for(
             &global_classical,
@@ -495,6 +497,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: true,
+            policy: Default::default(),
         };
         let pqc_client = client_builder_with_mtls_override_for(
             &global_pqc,
@@ -526,6 +529,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
                 client_identity: None,
                 verify: true,
                 post_quantum_key_exchange: pq,
+                policy: Default::default(),
             };
             assert!(
                 client_builder_with_mtls_override_for(
@@ -574,6 +578,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
                 client_identity: None,
                 verify: false,
                 post_quantum_key_exchange: pq,
+                policy: Default::default(),
             };
             let client = client_builder_with_mtls_override_for(
                 &verify_false_settings,
@@ -603,6 +608,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let reject_cfg = build_rustls_client_config_for(
             &no_ca_verify_true,
@@ -629,6 +635,7 @@ async fn outbound_classical_tls_honors_mtls_isolation_override_and_verify() {
             client_identity: None,
             verify: false,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let accept_cfg = build_rustls_client_config_for(
             &no_ca_verify_false,

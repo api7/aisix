@@ -52,7 +52,7 @@ aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true, features = ["http-body-1-x"] }
 
 [features]
 default = []
@@ -76,4 +76,8 @@ tempfile.workspace = true
 
 [[test]]
 name = "aws_credential_endpoints_direct"
+required-features = ["aws"]
+
+[[test]]
+name = "tls_policy_handshake"
 required-features = ["aws"]

@@ -87,6 +87,19 @@ proxy:
   # tls:
   #   cert_file: "/etc/aisix/tls/proxy.crt"
   #   key_file:  "/etc/aisix/tls/proxy.key"
+  #   # Lowest TLS version accepted: "TLSv1.2" or "TLSv1.3". Unset, both
+  #   # TLS 1.2 and TLS 1.3 are accepted.
+  #   # min_version: "TLSv1.3"
+  #   # Key-exchange groups accepted, by IANA name, most preferred first,
+  #   # matched case-insensitively: X25519MLKEM768, SecP256r1MLKEM768,
+  #   # x25519, secp256r1, secp384r1, MLKEM768, MLKEM1024. A client that
+  #   # offers none of them is refused — no fallback. Unset, the TLS
+  #   # library's defaults apply (X25519MLKEM768 preferred, classical
+  #   # groups as fallback). An empty list, an unknown name, or combining
+  #   # it with post_quantum_key_exchange: false fails the boot. The same
+  #   # two keys exist on proxy.listeners[].tls and admin.tls.
+  #   # Env-only: AISIX_PROXY__TLS__KEY_EXCHANGE_GROUPS=X25519MLKEM768
+  #   # key_exchange_groups: ["X25519MLKEM768"]
   # Several proxy listeners, each with its own optional TLS — for a
   # deployment that has to answer HTTPS and plaintext HTTP at the same
   # time. Set, this is the COMPLETE set of proxy listeners: only the
@@ -195,6 +208,7 @@ admin:
   # tls:
   #   cert_file: "/etc/aisix/tls/admin.crt"
   #   key_file:  "/etc/aisix/tls/admin.key"
+  #   # min_version / key_exchange_groups: as on proxy.tls.
 
 observability:
   # Also the `service.name` resource attribute on every trace an `otlp_http`
@@ -552,6 +566,27 @@ upstream:
   #   # SDK's HTTP stack cannot disable verification, and cannot present a
   #   # client certificate either), and Redis in sentinel mode.
   #   # verify: true
+  #
+  #   # Handshake policy for EVERY TLS connection the gateway opens — the
+  #   # upstreams above, and also Redis (cache.redis / ratelimit.redis),
+  #   # etcd, the control plane (managed mode), log-export object stores
+  #   # and the AWS SDK. These two keys exist only here.
+  #   #
+  #   # Lowest TLS version offered: "TLSv1.2" or "TLSv1.3". Unset, TLS 1.2
+  #   # and TLS 1.3 are both offered.
+  #   # min_version: "TLSv1.3"
+  #   #
+  #   # Key-exchange groups offered, by IANA name, most preferred first,
+  #   # matched case-insensitively: X25519MLKEM768, SecP256r1MLKEM768,
+  #   # x25519, secp256r1, secp384r1, MLKEM768, MLKEM1024. A peer that
+  #   # supports none of them is refused — no fallback. Unset, the TLS
+  #   # library's defaults apply (X25519MLKEM768 preferred, classical
+  #   # groups as fallback). While set, a Provider Key's
+  #   # tls.post_quantum_key_exchange: false is ignored with a warning. An
+  #   # empty list, an unknown name, or combining it with
+  #   # post_quantum_key_exchange: false fails the boot.
+  #   # Env-only: AISIX_UPSTREAM__TLS__KEY_EXCHANGE_GROUPS=X25519MLKEM768
+  #   # key_exchange_groups: ["X25519MLKEM768"]
 
   # Media URLs in chat requests. When an image, audio or file part is a
   # URL the target upstream cannot read itself — Amazon Bedrock, Claude

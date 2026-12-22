@@ -178,19 +178,18 @@ const CONTROL_RUNTIME_THREADS: usize = 2;
 const LOG_FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
-    // Install the process-level rustls CryptoProvider before anything
-    // else touches TLS. rustls 0.23 dropped implicit provider selection
-    // and panics at first use when both `aws-lc-rs` and `ring` features
-    // are reachable (or neither is) — which is the case here through
-    // transitive deps on reqwest + etcd-client + tokio-rustls.
-    //
-    // We pick aws-lc-rs because it's the upstream default as of
-    // rustls 0.23, FIPS-capable, and what every compiled-in crate
-    // already depends on transitively. Falls back to ring only if
-    // the process somehow has a provider installed already (idempotent).
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     let cli = Cli::parse();
+
+    // Every path installs the process-level rustls CryptoProvider before
+    // anything touches TLS. rustls 0.23 dropped implicit provider
+    // selection and panics at first use when both `aws-lc-rs` and `ring`
+    // features are reachable (or neither is) — which is the case here
+    // through transitive deps on reqwest + etcd-client + tokio-rustls.
+    // The subcommands take the library default; the gateway takes the one
+    // `upstream.tls` configures, once the config is read.
+    if cli.command.is_some() {
+        let _ = aisix_gateway::tls_policy::base_provider().install_default();
+    }
 
     // Subcommands run without loading the bootstrap config or booting
     // any listener.
@@ -224,6 +223,8 @@ fn main() -> anyhow::Result<()> {
     // this runtime gets — and, in thread-per-core mode, that it is not
     // the runtime serving proxy traffic at all.
     let cfg = Config::load_from_path(Some(&config_path))
+        .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
+    aisix_gateway::tls_policy::install_process_default(&cfg)
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -2308,8 +2309,8 @@ fn upstream_http_config(
     fn secs(v: u64) -> Option<Duration> {
         (v > 0).then(|| Duration::from_secs(v))
     }
-    let tls = aisix_gateway::TlsSettings::load("upstream.tls", &cfg.tls)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tls =
+        aisix_gateway::TlsSettings::load_upstream(&cfg.tls).map_err(|e| anyhow::anyhow!("{e}"))?;
     if !tls.verify {
         tracing::warn!(
             "upstream.tls.verify is false: upstream certificates are NOT checked, so any \
@@ -2921,25 +2922,16 @@ async fn downstream_tls_acceptor(
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| failed("no private key in key_file".to_string()))?;
 
-    let mut config = if tls.post_quantum_key_exchange {
-        rustls::ServerConfig::builder_with_provider(
-            aisix_gateway::upstream_tls::default_crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .map_err(|e| failed(e.to_string()))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?
-    } else {
-        rustls::ServerConfig::builder_with_provider(
-            aisix_gateway::upstream_tls::classical_crypto_provider(),
-        )
-        .with_safe_default_protocol_versions()
-        .map_err(|e| failed(e.to_string()))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?
-    };
+    let policy = aisix_gateway::tls_policy::TlsPolicy::for_listener(field, tls)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        policy.provider_arc(tls.post_quantum_key_exchange),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| failed(e.to_string()))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| failed(e.to_string()))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
@@ -5544,6 +5536,8 @@ managed:
                         cert_file: cert_path.to_string_lossy().into_owned(),
                         key_file: key_path.to_string_lossy().into_owned(),
                         post_quantum_key_exchange: true,
+                        min_version: None,
+                        key_exchange_groups: None,
                     };
                     let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
                     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -5593,6 +5587,8 @@ managed:
                         cert_file: cert_path.to_string_lossy().into_owned(),
                         key_file: key_path.to_string_lossy().into_owned(),
                         post_quantum_key_exchange: false,
+                        min_version: None,
+                        key_exchange_groups: None,
                     };
                     let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
                     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
