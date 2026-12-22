@@ -25,7 +25,9 @@ Pushing the tag triggers two workflows:
   also ships a `-fips` twin (`:X.Y.Z-fips`, `:latest-fips`, ...), the FIPS
   140-3 build, from its own legs of the same workflow. A failing `-fips` leg
   does not hold back the default images, so check that `:X.Y.Z-fips` was
-  published before announcing the release.
+  published before announcing the release. The `-fips` binary names its
+  module in `--version` (`aisix X.Y.Z (AWS-LC FIPS <version>)`) and logs
+  `FIPS 140-3 mode is on` at startup whatever the log level.
 - **`release-draft.yml`** creates a **draft** GitHub Release for the tag. The
   draft already leads with a version-stamped **Get started + Download** header
   (from [`.github/release-notes-header.md`](.github/release-notes-header.md):

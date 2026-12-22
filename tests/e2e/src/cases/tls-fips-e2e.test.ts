@@ -22,7 +22,8 @@ import {
 // E2E: the FIPS build (`--features fips`). Runs only where the binary under
 // test is that build, which CI's `fips` job arranges with AISIX_E2E_FIPS=1.
 //
-// The gateway says at startup that FIPS 140-3 mode is on; a TLS listener
+// The gateway says at startup that FIPS 140-3 mode is on, at the default log
+// level, and `--version` names the module; a TLS listener
 // with no policy negotiates X25519MLKEM768 with a post-quantum client; a
 // listener set to TLSv1.3 + X25519MLKEM768 refuses classical-only clients;
 // and a non-approved group in the configuration stops the boot. The
@@ -112,7 +113,7 @@ describe.skipIf(!FIPS)("the FIPS build", () => {
     mock = await startOpenAiUpstream({ nonStreamBody: REPLY });
     const cert = { cert_file: pki.serverCertPath, key_file: pki.serverKeyPath };
     inbound = await spawnApp({
-      logLevel: "info",
+      binaryDefaultLogLevel: true,
       proxyListeners: [{}, { tls: { ...cert } }, { tls: { ...cert, min_version: "TLSv1.3", key_exchange_groups: [PQ] } }],
     });
     ports = inbound.proxyUrls.slice(1).map((u) => Number(new URL(u).port));
@@ -127,7 +128,12 @@ describe.skipIf(!FIPS)("the FIPS build", () => {
     await mock?.close();
   });
 
-  test("says at startup that FIPS 140-3 mode is on, and on which module", async (ctx) => {
+  test("--version names the FIPS module", async () => {
+    const { stdout } = await execFileP(BIN_PATH, ["--version"]);
+    expect(stdout).toMatch(/^aisix \S+ \(AWS-LC FIPS \d+\.\d+\.\d+\)\n$/);
+  });
+
+  test("says at startup, at the default log level, that FIPS 140-3 mode is on, and on which module", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     await waitForLogLine(
       inbound,
@@ -165,6 +171,13 @@ describe.skipIf(!FIPS)("the FIPS build", () => {
     expect(code).toBe(1);
     expect(logs).toContain("upstream.tls.key_exchange_groups");
     expect(logs).toContain('"x25519" is not offered');
+  });
+});
+
+describe.skipIf(FIPS)("the default build", () => {
+  test("--version reports the version alone", async () => {
+    const { stdout } = await execFileP(BIN_PATH, ["--version"]);
+    expect(stdout).toMatch(/^aisix \S+\n$/);
   });
 });
 

@@ -334,15 +334,22 @@ jobs:
       # `aisix --version` / dashboard dp_version from ever regressing to
       # a stale crate version again (QA v0.3.0 finding: 0.3.0 image
       # reported 0.1.0).
+      # The `-fips` binary appends the FIPS module it runs on.
       - name: Verify self-reported version matches the release tag
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -eux
           VER="${GITHUB_REF_NAME#v}"
           IMG="${REGISTRY}/${IMAGE_NAME}@${{ steps.build.outputs.digest }}"
           scripts/registry-retry.sh docker pull "$IMG"
-          docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version | tee /tmp/aisix-version
-          grep -qx "aisix ${VER}" /tmp/aisix-version
+          line="$(docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version)"
+          if [ "$VARIANT" = fips ]; then
+            [[ "$line" == "aisix ${VER} (AWS-LC FIPS "[0-9]*")" ]]
+          else
+            test "$line" = "aisix ${VER}"
+          fi
 
       # Non-tag images get BUILD_VERSION="" and the short sha, so the binary
       # must report `dev+sha-<short>` — the same string the `Server` header,
@@ -352,13 +359,18 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           SHORT_SHA: ${{ steps.shortsha.outputs.value }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -eux
           IMG="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           scripts/registry-retry.sh docker pull "$IMG"
-          docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version | tee /tmp/aisix-version
+          line="$(docker run --rm --entrypoint /usr/local/bin/aisix "$IMG" --version)"
           test -n "$SHORT_SHA"
-          grep -qxF "aisix dev+sha-${SHORT_SHA}" /tmp/aisix-version
+          if [ "$VARIANT" = fips ]; then
+            [[ "$line" == "aisix dev+sha-${SHORT_SHA} (AWS-LC FIPS "[0-9]*")" ]]
+          else
+            test "$line" = "aisix dev+sha-${SHORT_SHA}"
+          fi
 
       # Fail-closed release gate (#967): every image built with PGO=on must
       # carry the proof marker the build script stages only after the
@@ -470,7 +482,6 @@ jobs:
             admin_keys: ["smoke-only"]
           observability:
             service_name: "aisix-uid-smoke"
-            log_level: "info"
             metrics:
               prometheus:
                 enabled: false
@@ -491,7 +502,8 @@ jobs:
 
       # The variant is what the binary says at startup, not what the tag
       # says: the `-fips` image logs that FIPS 140-3 mode is on (it refuses
-      # to start otherwise), the default one does not.
+      # to start otherwise), at the default log level the smoke config
+      # leaves in place; the default one does not.
       - name: Verify the image runs in its variant's FIPS mode
         env:
           VARIANT: ${{ matrix.variant }}

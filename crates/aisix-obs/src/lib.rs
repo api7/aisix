@@ -103,9 +103,16 @@ const QUIET_TARGETS: &[&str] = &["lofty=error"];
 /// written, and the log level decides about everything else.
 const ACCESS_LOG_DIRECTIVE: &str = "aisix_obs::access_log=info";
 
+/// Target of the FIPS build's startup line stating that FIPS 140-3 mode is
+/// on. [`build_filter`] keeps it at `info` whatever the level: that line is
+/// the evidence an operator or auditor reads, and the default level is
+/// `warn`.
+pub const FIPS_STATUS_TARGET: &str = "aisix::fips";
+const FIPS_STATUS_DIRECTIVE: &str = "aisix::fips=info";
+
 /// The subscriber's level filter: `RUST_LOG` when set, else the
-/// configured level, with [`QUIET_TARGETS`] and, when the access log is on,
-/// [`ACCESS_LOG_DIRECTIVE`] applied on top.
+/// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`] and,
+/// when the access log is on, [`ACCESS_LOG_DIRECTIVE`] applied on top.
 fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(&cfg.log_level))
@@ -118,7 +125,8 @@ fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
 
 fn apply_fixed_directives(mut filter: EnvFilter, cfg: &ObservabilityConfig) -> EnvFilter {
     let access_log = cfg.access_log.then_some(ACCESS_LOG_DIRECTIVE);
-    for directive in QUIET_TARGETS.iter().copied().chain(access_log) {
+    let fixed = QUIET_TARGETS.iter().copied().chain([FIPS_STATUS_DIRECTIVE]);
+    for directive in fixed.chain(access_log) {
         filter = filter.add_directive(directive.parse().expect("the fixed directives are valid"));
     }
     filter
@@ -288,6 +296,27 @@ mod tests {
         // A filter that names the access log's target doesn't outrank the switch.
         let named_off = logged_at("info,aisix_obs::access_log=off", true);
         assert!(named_off.contains("the access-log line"), "{named_off}");
+    }
+
+    /// The FIPS status line is written at any level, and raises nothing else.
+    #[test]
+    fn the_fips_status_line_is_written_whatever_the_level() {
+        for base in ["warn", "error", "off"] {
+            let writer = VecWriter::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(apply_fixed_directives(
+                    EnvFilter::new(base),
+                    &ObservabilityConfig::default(),
+                ))
+                .with(fmt::layer().with_ansi(false).with_writer(writer.clone()));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: FIPS_STATUS_TARGET, "FIPS 140-3 mode is on");
+                tracing::info!(target: "aisix", "another startup line");
+            });
+            let logged = String::from_utf8_lossy(&writer.buf.lock().unwrap()).into_owned();
+            assert!(logged.contains("FIPS 140-3 mode is on"), "{base}: {logged}");
+            assert!(!logged.contains("another startup line"), "{base}: {logged}");
+        }
     }
 
     #[test]
