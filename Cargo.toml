@@ -92,7 +92,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 # screening scripts. Vendors quickjs-ng; `futures` makes Rust futures
 # awaitable from the script (that is how `fetch` works) and `parallel`
 # makes the runtime Send so a hook can run on any worker thread.
-rquickjs = { version = "0.12", features = ["futures", "parallel"] }
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 
 # TLS. The root-store crates are direct dependencies because the
 # outbound paths that are not reqwest — the Realtime WebSocket — have to

@@ -492,7 +492,9 @@ impl CustomGuardrail {
                     }
                 }
             })
-            .await;
+            .await
+            .map_err(|e| threw(&self.row_name, "job", e, deadline))
+            .and_then(|r| r);
 
         match raw? {
             None => Ok(ScriptOutcome::NotExported),
@@ -1161,7 +1163,7 @@ fn fetch_error(message: String) -> String {
 fn threw(
     row_name: &str,
     stage: &str,
-    err: rquickjs::CaughtError<'_>,
+    err: impl std::fmt::Display,
     deadline: Instant,
 ) -> ScriptFailure {
     if Instant::now() >= deadline {
@@ -1520,6 +1522,26 @@ mod tests {
             panic!("expected Bypass, got {verdict:?}");
         };
         assert_eq!(reason, "custom_script_error");
+    }
+
+    #[tokio::test]
+    async fn a_detached_job_that_exhausts_the_budget_is_a_timeout_not_an_allow() {
+        // The hook returns a verdict, but a job it queued spins past the
+        // deadline. The engine cancels the hook, so the verdict never arrives.
+        let cfg = config(
+            "export async function checkInput() {
+                 const p = Promise.resolve();
+                 p.then(() => { while (true) {} });
+                 await p;
+                 await null;
+                 return { action: 'none' };
+             }",
+        );
+        let verdict = guardrail(&cfg, false).check_input(&request("hello")).await;
+        let GuardrailVerdict::Block { unavailable, .. } = verdict else {
+            panic!("expected Block, got {verdict:?}");
+        };
+        assert_eq!(unavailable.as_deref(), Some("custom_timeout"));
     }
 
     #[tokio::test]
