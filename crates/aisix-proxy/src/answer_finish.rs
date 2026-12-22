@@ -67,7 +67,10 @@ impl AnswerFinish {
     pub(crate) fn is_complete(&self) -> bool {
         match self.wanted {
             None => self.choices.get(&0) == Some(&true),
-            Some(n) => self.choices.len() >= n as usize && self.choices.values().all(|done| *done),
+            Some(n) => {
+                self.choices.values().all(|done| *done)
+                    && (0..n).all(|choice| self.choices.contains_key(&choice))
+            }
         }
     }
 

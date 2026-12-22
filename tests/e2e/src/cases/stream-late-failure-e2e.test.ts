@@ -42,7 +42,7 @@ const SCENARIOS: Record<string, Scenario> = {
   "cut-held-stall": { finish: "cut", guard: "held", then: "stall" },
 };
 // Only a chat upstream names its finish this way.
-const FAILED_FINISH = { finish: "failed" } satisfies Scenario;
+const FAILED_FINISH: Scenario = { finish: "failed" };
 
 const sse = (type: string, data: Record<string, unknown>) =>
   `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;

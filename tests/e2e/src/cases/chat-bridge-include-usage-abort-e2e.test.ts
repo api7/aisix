@@ -20,7 +20,9 @@ import {
 // reported, in the usage event, as it does without `include_usage`.
 //
 // Each mock model reports usage, then fails ("error") or stalls ("hang", the
-// client then disconnects) before the stream ends.
+// client then disconnects) before the stream ends. The Claude upstream fails
+// after its stop reason, so its answer is whole: the client's stream completes,
+// and its usage chunk carries that same usage.
 
 const CALLER = "sk-chat-bridge-include-usage-abort";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -215,9 +217,22 @@ describe("include_usage streams that stop early still account the reported usage
         const out = await streamChat(modelName(c.label, mode), until);
         expect(out.status, out.raw).toBe(200);
         expect(out.requestId).not.toBe("");
-        if (mode === "cut-error") expect(out.raw).toContain("event: error");
-        // Nothing before the end carries usage to the client.
-        expect(out.raw, out.raw).not.toContain('"usage"');
+        if (mode === "cut-error" && c.label !== "vertexGemini") {
+          expect(out.raw).not.toContain("event: error");
+          expect(out.raw.endsWith("data: [DONE]\n\n"), out.raw).toBe(true);
+          const reports = out.raw
+            .split("\n")
+            .filter((l) => l.startsWith("data: {"))
+            .map((l) => JSON.parse(l.slice(6)) as { usage?: Record<string, number> })
+            .filter((f) => f.usage);
+          expect(reports, out.raw).toHaveLength(1);
+          expect(String(reports[0]!.usage!.prompt_tokens)).toBe(c.usage.prompt);
+          expect(String(reports[0]!.usage!.completion_tokens)).toBe(c.usage.completion);
+        } else {
+          if (mode === "cut-error") expect(out.raw).toContain("event: error");
+          // Nothing before the end carries usage to the client.
+          expect(out.raw, out.raw).not.toContain('"usage"');
+        }
 
         const row = await waitForSlsLog(
           sls!,
