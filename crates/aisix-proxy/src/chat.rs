@@ -6867,7 +6867,6 @@ where
                     // Tool-call text is folded into every window scan (#558)
                     // so a blocked tool-call arg is caught BEFORE the held
                     // events carrying it are released.
-                    let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
                     let tc_len = tool_calls_buf.as_ref().map_or(0, ChoiceTexts::len);
                     let synth = {
                         let comp = guard.comp();
@@ -6886,7 +6885,7 @@ where
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
-                        .hold(&mut pending, chunk, &tc, tc_len, synth, &mut counts, &mut hits, &mut bypass)
+                        .hold(&mut pending, chunk, || tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default(), tc_len, synth, &mut counts, &mut hits, &mut bypass)
                         .await;
                     {
                         let comp = guard.comp();

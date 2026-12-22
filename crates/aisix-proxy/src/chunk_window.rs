@@ -362,8 +362,9 @@ impl ChunkWindow {
 
     /// Hold `chunk` in `pending` (counted against the cap when tool calls
     /// are held too), and scan whatever window is now due over the held
-    /// text plus `tool_text`, the relay's whole-scanned tool-call text
-    /// (`tool_text_len` bytes of it collected as received). Mask
+    /// text plus `tool_text()`, the relay's whole-scanned tool-call text
+    /// (`tool_text_len` bytes of it collected as received), rendered only
+    /// when a window is due: it reparses every call's arguments. Mask
     /// counts of a release go to `counts`, monitor observations to `hits`, a
     /// bypass reason to `bypass` (when empty).
     #[allow(clippy::too_many_arguments)]
@@ -371,7 +372,7 @@ impl ChunkWindow {
         &mut self,
         pending: &mut Vec<ChatChunk>,
         chunk: ChatChunk,
-        tool_text: &str,
+        tool_text: impl FnOnce() -> String,
         tool_text_len: usize,
         synth: impl Fn(String) -> ChatResponse,
         counts: &mut RedactionCounts,
@@ -400,7 +401,7 @@ impl ChunkWindow {
         }
         let (verdict, h) = self
             .hold
-            .scan_due(tool_text, tool_text_len, synth)
+            .scan_due(&tool_text(), tool_text_len, synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
