@@ -49,15 +49,11 @@ use aisix_core::models::{AliyunTextModerationConfig, GuardrailHookPoint};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha1::Sha1;
 
 use crate::call_error::{CallClock, CallFailure};
 use crate::chunk::chunk_text;
 use crate::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
-
-type HmacSha1 = Hmac<Sha1>;
 
 const ACTION: &str = "TextModerationPlus";
 const API_VERSION: &str = "2022-03-02";
@@ -563,10 +559,11 @@ pub(crate) fn sign(
 ) -> String {
     let sts = string_to_sign(params);
     let key = format!("{access_key_secret}&");
-    let mut mac =
-        HmacSha1::new_from_slice(key.as_bytes()).expect("HMAC accepts keys of any length");
-    mac.update(sts.as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    let key = aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        key.as_bytes(),
+    );
+    base64::engine::general_purpose::STANDARD.encode(aws_lc_rs::hmac::sign(&key, sts.as_bytes()))
 }
 
 /// Failure cause buckets. `bypass_tag()` maps to the strings stored in

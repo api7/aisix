@@ -242,6 +242,12 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
     // `observability_exporters` entry (kind = otlp_http) resolved from the
     // live resource snapshot, not a boot-time pipeline.
     init_tracing(&cfg.observability).map_err(|e| anyhow::anyhow!("tracing init failed: {e}"))?;
+    if let Some(module) = aisix_gateway::tls_policy::fips_module() {
+        tracing::info!(
+            module = %module,
+            "FIPS 140-3 mode is on: TLS and the gateway's own cryptography run on {module}"
+        );
+    }
 
     // Keys that name no setting, and setting values that do nothing. Warned
     // about only now, because the subscriber above is what makes a warning
@@ -2932,6 +2938,8 @@ async fn downstream_tls_acceptor(
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| failed(e.to_string()))?;
+    aisix_gateway::tls_policy::require_fips(field, config.fips())
+        .map_err(|e| anyhow::anyhow!(e))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }

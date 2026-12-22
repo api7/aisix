@@ -32,6 +32,7 @@ rustix.workspace = true
 # against the snapshot's `key_hash` column.
 sha2.workspace = true
 ring.workspace = true
+aws-lc-rs.workspace = true
 hex.workspace = true
 # Trusted-proxy CIDR parsing/validation for proxy.real_ip (#492)
 ipnet.workspace = true

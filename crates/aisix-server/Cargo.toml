@@ -82,6 +82,16 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tikv-jemallocator = { version = "0.6", features = ["stats", "profiling"] }
 tikv-jemalloc-ctl = "0.6"
 
+[features]
+# The FIPS 140-3 build (`-fips` images): every TLS connection and every
+# cryptographic operation of the gateway's own runs on the AWS-LC FIPS module.
+fips = [
+    "aisix-gateway/fips",
+    "aisix-proxy/fips",
+    "aisix-mcp/fips",
+    "aisix-provider-bedrock/fips",
+]
+
 [dev-dependencies]
 tempfile = "3"
 # An HTTP/2 client, so the accept loop's retirement behaviour can be

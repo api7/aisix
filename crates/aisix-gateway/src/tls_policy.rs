@@ -37,19 +37,91 @@ const GROUP_NAMES: &[(&str, NamedGroup)] = &[
     ("X25519MLKEM768", NamedGroup::X25519MLKEM768),
 ];
 
-/// The crypto provider every TLS connection of this build is built on.
+/// Whether this is the FIPS 140-3 build (the `fips` feature, the `-fips`
+/// images): every TLS connection and the gateway's own cryptography run on
+/// the AWS-LC FIPS module, restricted to what it approves.
+pub const FIPS_BUILD: bool = cfg!(feature = "fips");
+
+/// The crypto provider every TLS connection of this build is built on —
+/// in the FIPS build, the FIPS provider.
 ///
 /// Every provider the gateway uses derives from this one, through
 /// [`TlsPolicy::provider`]: one built anywhere else escapes the
 /// configured handshake policy.
 pub fn base_provider() -> CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    #[cfg(feature = "fips")]
+    return rustls::crypto::default_fips_provider();
+    #[cfg(not(feature = "fips"))]
+    return rustls::crypto::aws_lc_rs::default_provider();
 }
 
 /// Every key-exchange group [`base_provider`]'s library implements,
-/// including the ones it does not offer by default.
+/// including the ones it does not offer by default. The FIPS build offers
+/// only the approved ones, so naming any other (`x25519`, say) in
+/// `key_exchange_groups` is refused like a group the library lacks.
 fn offered_groups() -> &'static [&'static dyn SupportedKxGroup] {
+    #[cfg(feature = "fips")]
+    {
+        static APPROVED: std::sync::OnceLock<Vec<&'static dyn SupportedKxGroup>> =
+            std::sync::OnceLock::new();
+        APPROVED.get_or_init(|| {
+            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+                .iter()
+                .copied()
+                .filter(|g| g.fips())
+                .collect()
+        })
+    }
+    #[cfg(not(feature = "fips"))]
     rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+}
+
+/// In the FIPS build, refuse a TLS configuration that does not report
+/// itself FIPS-approved (`fips()` of a rustls `ServerConfig`, `ClientConfig`
+/// or provider). Every configuration the gateway builds is held to it, so a
+/// path that escaped the FIPS provider fails boot or the client build
+/// instead of handshaking outside the module. Always `Ok` otherwise.
+pub fn require_fips(what: &str, fips: bool) -> Result<(), String> {
+    if FIPS_BUILD && !fips {
+        return Err(format!(
+            "{what}: the TLS configuration is not FIPS 140-3 approved, which the FIPS build \
+             refuses"
+        ));
+    }
+    Ok(())
+}
+
+/// The AWS-LC FIPS module this build runs on, as `AWS-LC FIPS <version>`;
+/// `None` outside the FIPS build.
+pub fn fips_module() -> Option<String> {
+    FIPS_BUILD.then(|| format!("AWS-LC FIPS {}", aws_lc_rs::awslc_version()))
+}
+
+/// The FIPS build's own checks: the module is in FIPS mode, and the
+/// configurations that are not built from a provider of ours — the process
+/// default, and the AWS SDK's own connector — report themselves approved.
+#[cfg(feature = "fips")]
+fn verify_fips_module() -> Result<(), String> {
+    aws_lc_rs::try_fips_mode()
+        .map_err(|e| format!("the AWS-LC FIPS module is not in FIPS mode: {e}"))?;
+    let default = CryptoProvider::get_default()
+        .ok_or("no process-default TLS crypto provider is installed")?;
+    require_fips("the process-default TLS crypto provider", default.fips())?;
+    #[cfg(feature = "aws")]
+    {
+        // What the AWS SDK's connector builds with `CryptoMode::AwsLcFips`
+        // when no handshake policy is set: the FIPS provider, its cipher
+        // suites narrowed, the library's protocol versions.
+        let sdk = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::default_fips_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("the AWS SDK's TLS configuration: {e}"))?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        require_fips("the AWS SDK's TLS configuration", sdk.fips())?;
+    }
+    Ok(())
 }
 
 /// The IANA name of a group, as the configuration spells it.
@@ -248,6 +320,8 @@ pub fn install_process_default(cfg: &aisix_core::Config) -> Result<(), String> {
                 .into(),
         );
     }
+    #[cfg(feature = "fips")]
+    verify_fips_module()?;
     Ok(())
 }
 

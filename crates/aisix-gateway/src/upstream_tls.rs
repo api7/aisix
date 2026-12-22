@@ -1127,6 +1127,7 @@ pub fn build_rustls_client_config_for(
     };
 
     config.alpn_protocols = alpn_protocols;
+    crate::tls_policy::require_fips("upstream TLS client", config.fips())?;
     Ok(config)
 }
 
@@ -1321,6 +1322,15 @@ pub fn build_aws_http_client() -> aws_smithy_runtime_api::client::http::SharedHt
     build_aws_clients().proxied
 }
 
+/// The AWS SDK connector's crypto library: the FIPS module in the FIPS
+/// build.
+#[cfg(all(feature = "aws", not(feature = "fips")))]
+const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+    aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc;
+#[cfg(all(feature = "aws", feature = "fips"))]
+const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+    aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLcFips;
+
 #[cfg(feature = "aws")]
 fn build_aws_clients() -> AwsClients {
     use aws_smithy_http_client::proxy::ProxyConfig;
@@ -1361,9 +1371,7 @@ fn build_aws_clients() -> AwsClients {
                     builder.set_sleep_impl(components.sleep_impl());
                 }
                 builder
-                    .tls_provider(tls::Provider::rustls(
-                        tls::rustls_provider::CryptoMode::AwsLc,
-                    ))
+                    .tls_provider(tls::Provider::rustls(AWS_CRYPTO_MODE))
                     .tls_context(context.clone())
                     .build()
             },

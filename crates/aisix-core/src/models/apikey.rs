@@ -221,10 +221,10 @@ impl ApiKey {
     /// function — test fixtures and the `aisix-proxy::auth`
     /// extractor both call through here.
     pub fn hash_bearer(plaintext: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(plaintext.as_bytes());
-        hex::encode(h.finalize())
+        hex::encode(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            plaintext.as_bytes(),
+        ))
     }
 
     /// True if the key's `expires_at` deadline has passed at `now`.
@@ -462,6 +462,8 @@ mod tests {
         h.update(SAMPLE_PLAINTEXT.as_bytes());
         let got = hex::encode(h.finalize());
         assert_eq!(got, SAMPLE_HASH);
+        // The stored hashes keep matching what the gateway computes.
+        assert_eq!(ApiKey::hash_bearer(SAMPLE_PLAINTEXT), SAMPLE_HASH);
     }
 
     #[test]

@@ -4,31 +4,38 @@
 //! payload names the provider's own id, the Model the object routes
 //! through, and the API key that created the object with that key's team
 //! (and, for a JWT caller, the token identity), encrypted and authenticated
-//! with ChaCha20-Poly1305 under a key derived from the environment's secret
-//! (`id_signing_key`). The holder of an id learns nothing from it, and
-//! nobody without the secret can mint or alter one. Nothing is stored: the
-//! id itself proves who may use it, so every gateway of the environment
-//! opens what any other minted.
+//! with AES-256 key wrap with padding (RFC 5649) under a key derived from
+//! the environment's secret (`id_signing_key`). The holder of an id learns
+//! nothing from it, and nobody without the secret can mint or alter one.
+//! Nothing is stored: the id itself proves who may use it, so every gateway
+//! of the environment opens what any other minted.
 //!
-//! Sealing is deterministic — the nonce is a keyed hash of the payload — so
-//! the same object always gets the same id, as callers that compare ids
-//! across responses expect. Two ids are equal exactly when their payloads
-//! are, and that is all a sealed id reveals.
+//! Sealing is deterministic, so the same object always gets the same id, as
+//! callers that compare ids across responses expect. Two ids are equal
+//! exactly when their payloads are, and that is all a sealed id reveals.
+//!
+//! Each kind of sealed value — an id, an owner token, a list cursor, a video
+//! id — has a key of its own, derived (HKDF-SHA256) under its own label, so
+//! one can never pass as another.
+//!
+//! A sealed value of the current format starts with [`SEALED_PREFIX`]. The
+//! earlier format — ChaCha20-Poly1305 with a keyed hash of the payload as the
+//! nonce, the kind as associated data — is still opened by every build but
+//! the FIPS one, so an id issued before the upgrade keeps working.
 //!
 //! A caller may use an id when it is the creating key, or when both keys
 //! belong to the same team. Anything else — another key's id, a tampered
-//! one, a provider's raw id, an id of an earlier format — is answered as an
+//! one, a provider's raw id, an id of an unknown format — is answered as an
 //! object that does not exist.
 //!
 //! Lists cannot carry the proof in an id the caller already holds, so a
 //! batch or fine-tuning job is created with an owner token in its
-//! `metadata` ([`OWNER_METADATA_KEY`]), sealed the same way under a
-//! separate domain so a token can never pass as an id or the reverse.
+//! `metadata` ([`OWNER_METADATA_KEY`]), sealed the same way.
 
+use aws_lc_rs::hkdf;
+use aws_lc_rs::key_wrap::{AesKek, KeyWrapPadded, AES_256};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
-use ring::{hkdf, hmac};
 
 use crate::auth::AuthenticatedKey;
 use crate::error::ProxyError;
@@ -61,15 +68,36 @@ fn leading<T: serde::de::DeserializeOwned>(payload: &[u8], n: usize) -> Option<T
     serde_json::from_value(serde_json::Value::Array(fields)).ok()
 }
 
-/// HKDF salt and per-purpose labels of the keys derived from the secret.
+/// HKDF salt of every key derived from the secret, and the label of the
+/// current format's keys.
 const KDF_SALT: &[u8] = b"aisix/id-signing-key";
-const AEAD_KEY_LABEL: &[u8] = b"aisix/ids/aead-key/v1";
-const NONCE_KEY_LABEL: &[u8] = b"aisix/ids/nonce-key/v1";
+const WRAP_KEY_LABEL: &[u8] = b"aisix/ids/kwp-key/v2/";
 
-const ID_DOMAIN: &[u8] = b"aisix/jobs/id\0";
-const OWNER_DOMAIN: &[u8] = b"aisix/jobs/owner\0";
-const CURSOR_DOMAIN: &[u8] = b"aisix/jobs/cursor\0";
-const VIDEO_DOMAIN: &[u8] = b"aisix/videos/id\0";
+/// What the sealed part of a value of the current format starts with. The
+/// earlier format is bare base64url, which never contains a `.`.
+const SEALED_PREFIX: &str = "v2.";
+
+/// The kinds of sealed value, each sealed under a key of its own.
+#[derive(Clone, Copy)]
+enum Domain {
+    Id,
+    Owner,
+    Cursor,
+    Video,
+}
+
+impl Domain {
+    /// The kind's label: the associated data of the earlier format, and
+    /// part of the key derivation of the current one.
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Id => b"aisix/jobs/id\0",
+            Self::Owner => b"aisix/jobs/owner\0",
+            Self::Cursor => b"aisix/jobs/cursor\0",
+            Self::Video => b"aisix/videos/id\0",
+        }
+    }
+}
 
 /// Prefix of a list cursor: a position in the upstream list, valid only as
 /// `after` for the key it was issued to.
@@ -181,8 +209,38 @@ pub(crate) fn envelope_key(
 /// Mints and opens ids under one environment's secret.
 #[derive(Clone)]
 pub(crate) struct IdSigner {
-    aead: LessSafeKey,
-    nonce_key: hmac::Key,
+    id: WrapKey,
+    owner: WrapKey,
+    cursor: WrapKey,
+    video: WrapKey,
+    #[cfg(not(feature = "fips"))]
+    legacy: legacy::Opener,
+}
+
+/// An AES-256 key-wrap key.
+#[derive(Clone)]
+struct WrapKey([u8; 32]);
+
+struct WrapKeyLen;
+
+impl hkdf::KeyType for WrapKeyLen {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+impl WrapKey {
+    fn derive(prk: &hkdf::Prk, domain: Domain) -> Self {
+        let mut key = [0u8; 32];
+        prk.expand(&[WRAP_KEY_LABEL, domain.label()], WrapKeyLen)
+            .and_then(|okm| okm.fill(&mut key))
+            .expect("one AES-256 key is within HKDF's output bound");
+        Self(key)
+    }
+
+    fn kek(&self) -> AesKek {
+        AesKek::new(&AES_256, &self.0).expect("a 32-byte key is an AES-256 key")
+    }
 }
 
 impl IdSigner {
@@ -210,54 +268,53 @@ impl IdSigner {
 
     pub(crate) fn new(secret: &[u8]) -> Self {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, KDF_SALT).extract(secret);
-        let aead: UnboundKey = prk
-            .expand(&[AEAD_KEY_LABEL], &CHACHA20_POLY1305)
-            .expect("one AEAD key is within HKDF's output bound")
-            .into();
-        let nonce_key: hmac::Key = prk
-            .expand(&[NONCE_KEY_LABEL], hmac::HMAC_SHA256)
-            .expect("one HMAC key is within HKDF's output bound")
-            .into();
         Self {
-            aead: LessSafeKey::new(aead),
-            nonce_key,
+            id: WrapKey::derive(&prk, Domain::Id),
+            owner: WrapKey::derive(&prk, Domain::Owner),
+            cursor: WrapKey::derive(&prk, Domain::Cursor),
+            video: WrapKey::derive(&prk, Domain::Video),
+            #[cfg(not(feature = "fips"))]
+            legacy: legacy::Opener::new(secret),
         }
     }
 
-    /// `base64url(nonce || ciphertext || tag)` of `payload`, with `domain`
-    /// as the associated data. The nonce is the payload's keyed hash, so
-    /// equal payloads seal alike and distinct ones never share a nonce.
-    fn seal(&self, domain: &[u8], payload: &serde_json::Value) -> String {
-        let mut sealed = payload.to_string().into_bytes();
-        let mut ctx = hmac::Context::with_key(&self.nonce_key);
-        ctx.update(domain);
-        ctx.update(&sealed);
-        let mut nonce = [0u8; NONCE_LEN];
-        nonce.copy_from_slice(&ctx.sign().as_ref()[..NONCE_LEN]);
-        self.aead
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(domain),
-                &mut sealed,
-            )
-            .expect("an id payload is far below the AEAD's length limit");
-        let mut out = nonce.to_vec();
-        out.append(&mut sealed);
-        URL_SAFE_NO_PAD.encode(out)
+    fn key(&self, domain: Domain) -> &WrapKey {
+        match domain {
+            Domain::Id => &self.id,
+            Domain::Owner => &self.owner,
+            Domain::Cursor => &self.cursor,
+            Domain::Video => &self.video,
+        }
+    }
+
+    /// `v2.` and the base64url of `payload` wrapped under `domain`'s key.
+    fn seal(&self, domain: Domain, payload: &serde_json::Value) -> String {
+        let plaintext = payload.to_string().into_bytes();
+        let mut out = vec![0u8; plaintext.len() + 15];
+        let len = self
+            .key(domain)
+            .kek()
+            .wrap_with_padding(&plaintext, &mut out)
+            .expect("an id payload is far below key wrap's length limit")
+            .len();
+        out.truncate(len);
+        format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(out))
     }
 
     /// The payload of `sealed` when it opens under `domain`.
-    fn opened_payload(&self, domain: &[u8], sealed: &str) -> Option<Vec<u8>> {
-        let bytes = URL_SAFE_NO_PAD.decode(sealed).ok()?;
-        if bytes.len() < NONCE_LEN {
+    fn opened_payload(&self, domain: Domain, sealed: &str) -> Option<Vec<u8>> {
+        let Some(wrapped) = sealed.strip_prefix(SEALED_PREFIX) else {
+            #[cfg(not(feature = "fips"))]
+            return self.legacy.open(domain, sealed);
+            #[cfg(feature = "fips")]
             return None;
-        }
-        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-        let mut buf = ciphertext.to_vec();
+        };
+        let wrapped = URL_SAFE_NO_PAD.decode(wrapped).ok()?;
+        let mut out = vec![0u8; wrapped.len()];
         let plaintext = self
-            .aead
-            .open_in_place(nonce, Aad::from(domain), &mut buf)
+            .key(domain)
+            .kek()
+            .unwrap_with_padding(&wrapped, &mut out)
             .ok()?;
         Some(plaintext.to_vec())
     }
@@ -265,13 +322,13 @@ impl IdSigner {
     /// The id handed to the caller for provider id `raw`.
     pub(crate) fn sign_id(&self, raw: &str, model: &str, owner: &Owner) -> String {
         let payload = serde_json::json!([raw, model, owner.key_id, owner.team_id, owner.jwt]);
-        format!("{ID_PREFIX}{}", self.seal(ID_DOMAIN, &payload))
+        format!("{ID_PREFIX}{}", self.seal(Domain::Id, &payload))
     }
 
     /// Open an id, whoever asks.
     pub(crate) fn open_id(&self, id: &str) -> Option<OwnedId> {
         let sealed = id.strip_prefix(ID_PREFIX)?;
-        let payload = self.opened_payload(ID_DOMAIN, sealed)?;
+        let payload = self.opened_payload(Domain::Id, sealed)?;
         let (raw, model, key_id, team_id, jwt): IdPayload = leading(&payload, 5)?;
         (!raw.is_empty() && !model.is_empty() && !key_id.is_empty()).then_some(OwnedId {
             raw,
@@ -308,7 +365,7 @@ impl IdSigner {
     pub(crate) fn sign_owner(&self, model: &str, owner: &Owner) -> String {
         let seal = |model: &str, owner: &Owner| {
             let payload = serde_json::json!([model, owner.key_id, owner.team_id, owner.jwt]);
-            self.seal(OWNER_DOMAIN, &payload)
+            self.seal(Domain::Owner, &payload)
         };
         let token = seal(model, owner);
         if token.len() <= MAX_METADATA_VALUE_CHARS {
@@ -338,7 +395,7 @@ impl IdSigner {
     /// to.
     pub(crate) fn sign_cursor(&self, raw: &str, auth: &AuthenticatedKey) -> String {
         let payload = serde_json::json!([raw, auth.entry.id]);
-        format!("{CURSOR_PREFIX}{}", self.seal(CURSOR_DOMAIN, &payload))
+        format!("{CURSOR_PREFIX}{}", self.seal(Domain::Cursor, &payload))
     }
 
     /// The upstream position `after` names: a cursor issued to this key, or
@@ -350,7 +407,7 @@ impl IdSigner {
     ) -> Result<String, ProxyError> {
         if let Some(sealed) = after.strip_prefix(CURSOR_PREFIX) {
             let opened = self
-                .opened_payload(CURSOR_DOMAIN, sealed)
+                .opened_payload(Domain::Cursor, sealed)
                 .and_then(|p| leading::<(String, String)>(&p, 2));
             return match opened {
                 Some((raw, key_id)) if key_id == auth.entry.id && !raw.is_empty() => Ok(raw),
@@ -373,7 +430,7 @@ impl IdSigner {
         owner: &Owner,
     ) -> String {
         let payload = serde_json::json!([entry_id, alias, task_id, owner.key_id, owner.team_id]);
-        self.seal(VIDEO_DOMAIN, &payload)
+        self.seal(Domain::Video, &payload)
     }
 
     /// `(entry_id, alias, task_id)` of a video id the caller may use, or
@@ -389,7 +446,7 @@ impl IdSigner {
 
     /// Open a video id, whoever asks.
     pub(crate) fn open_video(&self, id: &str) -> Option<(String, String, String, Owner)> {
-        let payload = self.opened_payload(VIDEO_DOMAIN, id)?;
+        let payload = self.opened_payload(Domain::Video, id)?;
         let (entry_id, alias, task_id, key_id, team_id): (
             String,
             String,
@@ -411,7 +468,7 @@ impl IdSigner {
 
     /// The Model (when the token had room for it) and the owner.
     pub(crate) fn open_owner(&self, token: &str) -> Option<(Option<String>, Owner)> {
-        let payload = self.opened_payload(OWNER_DOMAIN, token)?;
+        let payload = self.opened_payload(Domain::Owner, token)?;
         let (model, key_id, team_id, jwt): OwnerPayload = leading(&payload, 4)?;
         (!key_id.is_empty()).then_some((
             (!model.is_empty()).then_some(model),
@@ -421,6 +478,89 @@ impl IdSigner {
                 jwt,
             },
         ))
+    }
+}
+
+/// The earlier format: ChaCha20-Poly1305, keyed by HKDF-SHA256 of the secret,
+/// with the payload's keyed hash as the nonce and the kind as associated
+/// data. Opened so that ids issued before the upgrade keep working; never
+/// written. The FIPS build has no ChaCha20-Poly1305 and does not open it.
+#[cfg(not(feature = "fips"))]
+mod legacy {
+    use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+    use aws_lc_rs::hkdf;
+    #[cfg(test)]
+    use aws_lc_rs::hmac;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    use super::{Domain, KDF_SALT};
+
+    const AEAD_KEY_LABEL: &[u8] = b"aisix/ids/aead-key/v1";
+    #[cfg(test)]
+    const NONCE_KEY_LABEL: &[u8] = b"aisix/ids/nonce-key/v1";
+
+    #[derive(Clone)]
+    pub(super) struct Opener {
+        aead: std::sync::Arc<LessSafeKey>,
+        #[cfg(test)]
+        nonce_key: hmac::Key,
+    }
+
+    impl Opener {
+        pub(super) fn new(secret: &[u8]) -> Self {
+            let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, KDF_SALT).extract(secret);
+            let aead: UnboundKey = prk
+                .expand(&[AEAD_KEY_LABEL], &CHACHA20_POLY1305)
+                .expect("one AEAD key is within HKDF's output bound")
+                .into();
+            #[cfg(test)]
+            let nonce_key: hmac::Key = prk
+                .expand(&[NONCE_KEY_LABEL], hmac::HMAC_SHA256)
+                .expect("one HMAC key is within HKDF's output bound")
+                .into();
+            Self {
+                aead: std::sync::Arc::new(LessSafeKey::new(aead)),
+                #[cfg(test)]
+                nonce_key,
+            }
+        }
+
+        pub(super) fn open(&self, domain: Domain, sealed: &str) -> Option<Vec<u8>> {
+            let bytes = URL_SAFE_NO_PAD.decode(sealed).ok()?;
+            if bytes.len() < NONCE_LEN {
+                return None;
+            }
+            let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+            let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+            let mut buf = ciphertext.to_vec();
+            let plaintext = self
+                .aead
+                .open_in_place(nonce, Aad::from(domain.label()), &mut buf)
+                .ok()?;
+            Some(plaintext.to_vec())
+        }
+
+        /// What a release before the current format handed out.
+        #[cfg(test)]
+        pub(super) fn seal(&self, domain: Domain, payload: &serde_json::Value) -> String {
+            let mut sealed = payload.to_string().into_bytes();
+            let mut ctx = hmac::Context::with_key(&self.nonce_key);
+            ctx.update(domain.label());
+            ctx.update(&sealed);
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce.copy_from_slice(&ctx.sign().as_ref()[..NONCE_LEN]);
+            self.aead
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(domain.label()),
+                    &mut sealed,
+                )
+                .unwrap();
+            let mut out = nonce.to_vec();
+            out.append(&mut sealed);
+            URL_SAFE_NO_PAD.encode(out)
+        }
     }
 }
 
@@ -452,8 +592,9 @@ mod tests {
 
     /// What an id or a token decodes to, for a holder without the secret.
     fn decoded(sealed: &str) -> String {
+        let sealed = sealed.strip_prefix(ID_PREFIX).unwrap_or(sealed);
         let bytes = URL_SAFE_NO_PAD
-            .decode(sealed.strip_prefix(ID_PREFIX).unwrap_or(sealed))
+            .decode(sealed.strip_prefix(SEALED_PREFIX).unwrap())
             .unwrap();
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -471,7 +612,7 @@ mod tests {
             signer.sign_owner("jobs-a", &creator),
             signer.sign_video_id("m-1", "my-video", "task-1", &creator),
             signer.seal(
-                CURSOR_DOMAIN,
+                Domain::Cursor,
                 &serde_json::json!(["batch_1", "key-of-alice"]),
             ),
         ];
@@ -498,11 +639,85 @@ mod tests {
         let signer = IdSigner::new(SECRET);
         assert_eq!(
             signer.sign_id("file-abc", "jobs-a", &owner("k1", Some("t1"))),
-            "aisix-0gljyWBjVfJvDptzNlCl7c4lz2DDDHpvgT4LflOECZFh-Er6gN2LvzQM5uyh613V3xeGn-xWYPB_Qljcb9P9XQ"
+            "aisix-v2.KYIwHSBA_E1Ea0cAVbiGDTKjq9j8P1h6Zq4CW8ckp7uMHHyR_nNpIfqgKKyE8T52"
         );
         assert_eq!(
             signer.sign_video_id("m-1", "my-video", "task-1", &owner("k1", None)),
-            "dzOYURTR5rJHpU8F5qMVglSO2QbUJRS-yfW0p9wPHZp8B1d3M9Vg25X07hOxMofzjRzAqcGm3kOSW4jrpidq0g0"
+            "v2.znZaX_qFqcncVovyM4vTHPNLNHpC1IMw-Ml71IvkE6mAVTeEYv7AlLmuhAYBDr8Z"
+        );
+    }
+
+    /// What the release before the current format handed out, under
+    /// [`SECRET`].
+    const LEGACY_ID: &str =
+        "aisix-0gljyWBjVfJvDptzNlCl7c4lz2DDDHpvgT4LflOECZFh-Er6gN2LvzQM5uyh613V3xeGn-xWYPB_Qljcb9P9XQ";
+    const LEGACY_VIDEO_ID: &str =
+        "dzOYURTR5rJHpU8F5qMVglSO2QbUJRS-yfW0p9wPHZp8B1d3M9Vg25X07hOxMofzjRzAqcGm3kOSW4jrpidq0g0";
+
+    /// Every build but the FIPS one opens what an earlier release issued.
+    #[test]
+    fn an_id_of_the_earlier_format_opens_except_in_the_fips_build() {
+        let signer = IdSigner::new(SECRET);
+        let opened = signer.open_id(LEGACY_ID);
+        let video = signer.open_video(LEGACY_VIDEO_ID);
+        if cfg!(feature = "fips") {
+            assert_eq!(opened, None);
+            assert_eq!(video, None);
+            return;
+        }
+        assert_eq!(
+            opened,
+            Some(OwnedId {
+                raw: "file-abc".into(),
+                model: "jobs-a".into(),
+                owner: owner("k1", Some("t1")),
+            })
+        );
+        assert_eq!(
+            video,
+            Some((
+                "m-1".into(),
+                "my-video".into(),
+                "task-1".into(),
+                owner("k1", None)
+            ))
+        );
+    }
+
+    /// An owner token and a cursor of the earlier format open too, each
+    /// only as its own kind.
+    #[cfg(not(feature = "fips"))]
+    #[test]
+    fn a_token_and_a_cursor_of_the_earlier_format_open() {
+        let signer = IdSigner::new(SECRET);
+        let creator = jwt_owner("alice@example.com");
+        let token = signer.legacy.seal(
+            Domain::Owner,
+            &serde_json::json!(["jobs-a", creator.key_id, creator.team_id, creator.jwt]),
+        );
+        assert_eq!(
+            signer.open_owner(&token),
+            Some((Some("jobs-a".to_string()), creator))
+        );
+        assert_eq!(signer.open_id(&format!("{ID_PREFIX}{token}")), None);
+        let cursor = signer
+            .legacy
+            .seal(Domain::Cursor, &serde_json::json!(["batch_9", "k1"]));
+        assert_eq!(
+            signer.opened_payload(Domain::Cursor, &cursor),
+            Some(br#"["batch_9","k1"]"#.to_vec())
+        );
+        assert_eq!(signer.open_owner(&cursor), None);
+        // The vectors above are this sealing's own output.
+        assert_eq!(
+            format!(
+                "{ID_PREFIX}{}",
+                signer.legacy.seal(
+                    Domain::Id,
+                    &serde_json::json!(["file-abc", "jobs-a", "k1", "t1", null])
+                )
+            ),
+            LEGACY_ID
         );
     }
 
@@ -595,16 +810,24 @@ mod tests {
             IdSigner::new(b"another-secret-another-secret-xx").open_id(&id),
             None
         );
-        // Any flipped byte — nonce, ciphertext or tag.
-        let bytes = URL_SAFE_NO_PAD
-            .decode(id.strip_prefix(ID_PREFIX).unwrap())
+        // Any flipped byte.
+        let wrapped = id
+            .strip_prefix(ID_PREFIX)
+            .unwrap()
+            .strip_prefix(SEALED_PREFIX)
             .unwrap();
-        for i in [0, NONCE_LEN, bytes.len() - 1] {
+        let bytes = URL_SAFE_NO_PAD.decode(wrapped).unwrap();
+        for i in [0, bytes.len() / 2, bytes.len() - 1] {
             let mut forged = bytes.clone();
             forged[i] ^= 1;
-            let forged = format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(forged));
+            let forged = format!(
+                "{ID_PREFIX}{SEALED_PREFIX}{}",
+                URL_SAFE_NO_PAD.encode(forged)
+            );
             assert_eq!(signer.open_id(&forged), None, "byte {i} flipped");
         }
+        // The current format's body without its marker.
+        assert_eq!(signer.open_id(&format!("{ID_PREFIX}{wrapped}")), None);
         // The readable, HMAC-tagged shape an earlier build issued.
         let readable = format!(
             "{ID_PREFIX}{}.{}",
@@ -661,7 +884,8 @@ mod tests {
     fn a_field_appended_by_a_later_release_is_ignored() {
         let signer = IdSigner::new(SECRET);
         let payload = serde_json::json!(["file-1", "m", "k1", null, null, "from-the-future"]);
-        let id = format!("{ID_PREFIX}{}", signer.seal(ID_DOMAIN, &payload));
+        let id = format!("{ID_PREFIX}{}", signer.seal(Domain::Id, &payload));
+        assert!(id.starts_with("aisix-v2."));
         assert_eq!(
             signer.open_id(&id).map(|o| o.raw),
             Some("file-1".to_string())

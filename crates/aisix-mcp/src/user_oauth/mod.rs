@@ -282,9 +282,8 @@ fn token_key(server: &UserOAuthServer, subject: &UserSubject) -> String {
 
 /// An unguessable URL-safe value for a flow handle or an authorization code.
 pub fn random_token() -> String {
-    use rand::RngCore;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    aws_lc_rs::rand::fill(&mut bytes).expect("the crypto module's random generator");
     hex::encode(bytes)
 }
 

@@ -77,7 +77,7 @@ rand = { workspace = true }
 chrono.workspace = true
 chrono-tz.workspace = true
 sha2.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 hex.workspace = true
 # Bounded in-process cache in front of the shared store for session pins.
 moka.workspace = true
@@ -91,6 +91,10 @@ ipnet.workspace = true
 # off the uploaded file instead. Metadata-only (no decoding), and
 # default-features-off drops the id3v2 zlib path we never need.
 lofty.workspace = true
+
+[features]
+# The FIPS 140-3 build: see `aisix-gateway`'s feature of the same name.
+fips = ["aisix-gateway/fips"]
 
 [dev-dependencies]
 # `test-util` drives the SSE-heartbeat tests on a paused clock.
