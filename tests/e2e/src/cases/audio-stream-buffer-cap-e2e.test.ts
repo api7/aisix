@@ -39,21 +39,29 @@ const TAIL = ` reach me at ${EMAIL}`;
 // 30 pieces of 100 bytes: three times the cap.
 const PIECES = Array.from({ length: 30 }, (_, i) => `${String(i).padStart(2, "0")}${"t".repeat(98)}`);
 
-const sse = (deltas: string[]): string => {
-  const events = [
-    ...deltas.map((delta) => ({ type: "transcript.text.delta", delta })),
-    {
-      type: "transcript.text.done",
-      text: deltas.join(""),
-      usage: { type: "tokens", input_tokens: 12, output_tokens: 34, total_tokens: 46 },
-    },
-  ];
-  return events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
-};
+const USAGE = { type: "tokens", input_tokens: 12, output_tokens: 34, total_tokens: 46 };
+const done = (texts: string[]) => ({ type: "transcript.text.done", text: texts.join(""), usage: USAGE });
+const frames = (events: object[]): string[] => events.map((e) => `data: ${JSON.stringify(e)}\n\n`);
+const deltaStream = (texts: string[]) =>
+  frames([...texts.map((delta) => ({ type: "transcript.text.delta", delta })), done(texts)]);
+// A diarized transcription streams its text as speaker segments.
+const segmentStream = (texts: string[]) =>
+  frames([
+    ...texts.map((text, i) => ({
+      type: "transcript.text.segment",
+      id: `seg_${i}`,
+      speaker: "A",
+      start: i,
+      end: i + 1,
+      text,
+    })),
+    done(texts),
+  ]);
 
-const STREAMS: Record<string, string> = {
-  "gpt-4o-transcribe-long": sse([...PIECES, TAIL]),
-  "gpt-4o-transcribe-short": sse(["hello", TAIL]),
+const STREAMS: Record<string, string[]> = {
+  "gpt-4o-transcribe-long": deltaStream([...PIECES, TAIL]),
+  "gpt-4o-transcribe-diarize-long": segmentStream([...PIECES, TAIL]),
+  "gpt-4o-transcribe-short": deltaStream(["hello", TAIL]),
 };
 
 interface AudioUpstream {
@@ -71,7 +79,15 @@ async function startAudioUpstream(): Promise<AudioUpstream> {
       const stream = STREAMS[model];
       if (req.url?.startsWith("/v1/audio/transcriptions") && stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(stream);
+        // One frame at a time, so the cap trips while the upstream is
+        // still sending.
+        void (async () => {
+          for (const frame of stream) {
+            res.write(frame);
+            await new Promise((r) => setTimeout(r, 5));
+          }
+          res.end();
+        })();
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
@@ -143,6 +159,7 @@ describe("a held streamed transcription is bounded by max_buffer_bytes", () => {
     for (const [display, upstreamModel, guard] of [
       ["audio-cap-closed", "gpt-4o-transcribe-long", failClosed],
       ["audio-cap-open", "gpt-4o-transcribe-long", failOpen],
+      ["audio-cap-closed-segments", "gpt-4o-transcribe-diarize-long", failClosed],
       ["audio-cap-under", "gpt-4o-transcribe-short", failClosed],
     ] as const) {
       const model = await seed.createModel({
@@ -214,6 +231,18 @@ describe("a held streamed transcription is bounded by max_buffer_bytes", () => {
     const row = await usageRow("audio-cap-open");
     expect(row.get("status_code")).toBe("200");
     expect(row.get("guardrail_bypassed_reason")).toBe("output_buffer_exceeded");
+    expect(row.get("prompt_tokens")).toBe(String(USAGE.input_tokens));
+    expect(row.get("completion_tokens")).toBe(String(USAGE.output_tokens));
+  });
+
+  test("fail_closed counts a diarized transcript's segments toward the cap", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+
+    const res = await transcribe("audio-cap-closed-segments");
+    expect(res.status).toBe(422);
+    const text = await res.text();
+    expect(text).toContain("output_buffer_exceeded");
+    expect(text, "nothing held reaches the caller").not.toContain(PIECES[0]);
   });
 
   test("a transcript under the cap is held, scanned and masked", async (ctx) => {

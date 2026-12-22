@@ -963,12 +963,44 @@ pub(crate) fn responses_event(v: &Value) -> usize {
     responses_event_parts(v).held()
 }
 
-/// Held content in one streamed transcription event: the text deltas.
-/// `transcript.text.done` repeats them whole, so it counts nothing.
-pub(crate) fn transcript_event(v: &Value) -> usize {
-    match v.get("type").and_then(Value::as_str) {
-        Some("transcript.text.delta") => v.get("delta").and_then(Value::as_str).map_or(0, str::len),
-        _ => 0,
+/// Transcript text held in a streamed transcription. The text deltas, the
+/// diarized segments and the terminal `transcript.text.done` each carry the
+/// whole transcript, so what is held is the largest of the three.
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptHeld {
+    deltas: usize,
+    segments: usize,
+    done: usize,
+}
+
+impl TranscriptHeld {
+    /// Held content the SSE frames in `frames` add (complete frames; an
+    /// unterminated trailing fragment counts as one more frame).
+    pub(crate) fn observe_frames(&mut self, frames: &[u8]) -> usize {
+        let before = self.held();
+        let mut opaque = 0usize;
+        for payload in crate::redact::sse_frame_payloads(frames) {
+            let p = payload.trim();
+            if p.is_empty() || p == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(p) else {
+                opaque += p.len();
+                continue;
+            };
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map_or(0, str::len);
+            match v.get("type").and_then(Value::as_str) {
+                Some("transcript.text.delta") => self.deltas += text("delta"),
+                Some("transcript.text.segment") => self.segments += text("text"),
+                Some("transcript.text.done") => self.done += text("text"),
+                _ => {}
+            }
+        }
+        self.held() - before + opaque
+    }
+
+    fn held(&self) -> usize {
+        self.deltas.max(self.segments).max(self.done)
     }
 }
 

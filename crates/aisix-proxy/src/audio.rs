@@ -864,22 +864,35 @@ type UpstreamBytes = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Resul
 async fn read_held_transcript(
     resp: reqwest::Response,
     (max_buffer_bytes, fail_open): (usize, bool),
+    read_budget: Option<Duration>,
 ) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
     use futures::StreamExt as _;
-    let frames =
-        |b: &[u8]| crate::held_content::sse_frames(b, crate::held_content::transcript_event);
+    let mut transcript = crate::held_content::TranscriptHeld::default();
     let mut stream: UpstreamBytes = Box::pin(aisix_gateway::upstream_body_stream(resp));
     let mut buf = Vec::new();
     let mut buf_held = crate::held_content::HeldBytes::default();
     let mut held = crate::held_content::HeldBuffer::default();
     let mut counted_upto = 0usize;
     let mut ended = true;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = match read_budget {
+            Some(d) => tokio::time::timeout(d, stream.next()).await.map_err(|_| {
+                aisix_gateway::BridgeError::Timeout {
+                    elapsed_ms: d.as_millis() as u64,
+                    cause: String::new(),
+                }
+            })?,
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
         buf.extend_from_slice(&chunk);
         buf_held.set(buf.len());
         let end = counted_upto + crate::redact::last_frame_end(&buf[counted_upto..]);
-        held.hold(frames(&buf[counted_upto..end]), chunk.len());
+        held.hold(
+            transcript.observe_frames(&buf[counted_upto..end]),
+            chunk.len(),
+        );
         counted_upto = end;
         if held.exceeds(max_buffer_bytes) {
             ended = false;
@@ -888,7 +901,7 @@ async fn read_held_transcript(
     }
     // A final frame the upstream never terminated is held content too.
     if ended && counted_upto < buf.len() {
-        held.hold(frames(&buf[counted_upto..]), 0);
+        held.hold(transcript.observe_frames(&buf[counted_upto..]), 0);
     }
     if !held.exceeds(max_buffer_bytes) {
         return Ok(AudioUpstreamBody::Buffered(buf.into()));
@@ -2044,13 +2057,19 @@ async fn multipart_dispatch(
                     // request-level timeout bounds the body read too, so it would
                     // cut the transcript off mid-stream (#998). That path bounds the
                     // connect phase and each chunk by the stream budget instead —
-                    // the same split `/v1/responses` uses.
-                    if !live_relay {
+                    // the same split `/v1/responses` uses. A stream held back for
+                    // an output scan takes the same split: past a fail-open
+                    // buffer cap it is relayed from mid-stream.
+                    if !stream_requested {
                         if let Some(d) = request_budget {
                             req = req.timeout(d);
                         }
                     }
-                    let connect_deadline = if live_relay { stream_budget } else { None };
+                    let connect_deadline = if stream_requested {
+                        stream_budget
+                    } else {
+                        None
+                    };
                     async move {
                         // `reqwest_error_to_bridge`, not a bare `Transport`: an
                         // elapsed `timeout` has to surface as `BridgeError::Timeout`
@@ -2103,8 +2122,9 @@ async fn multipart_dispatch(
                         // A stream held back for an output scan is bounded by
                         // the chain's buffer cap, like every other hold-back.
                         if stream_requested && is_event_stream(&upstream_headers) {
-                            let body =
-                                read_held_transcript(resp, hold_cap).await.map_err(|be| {
+                            let body = read_held_transcript(resp, hold_cap, stream_budget)
+                                .await
+                                .map_err(|be| {
                                     crate::cooldown::note_failure(
                                         tracker,
                                         model_id,
@@ -2115,7 +2135,7 @@ async fn multipart_dispatch(
                             return Ok((upstream_headers, body));
                         }
                         let read = async {
-                            match stream_budget.filter(|_| live_relay) {
+                            match stream_budget.filter(|_| stream_requested) {
                                 // No request-level timeout was set on the live path,
                                 // so bound this read rather than leaving it open.
                                 Some(d) => {
