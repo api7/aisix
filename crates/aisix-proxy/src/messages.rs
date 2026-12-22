@@ -4848,6 +4848,21 @@ where
         // The cap was hit under fail-open: `held` went out unscanned and the
         // rest of the response streams live, with no output scan.
         let mut released = false;
+        // A whole-response hold sent nothing, so the content capture of a
+        // stream that stops on a refusal or an upstream error is the held
+        // text, masked by the chain's local rules. Read off the held frames:
+        // `response_text` puts a separator between deltas, which a value
+        // split across them would slip through.
+        macro_rules! mask_held_capture {
+            () => {
+                if let (true, None, Some(c)) = (hold.is_some(), window.as_ref(), capture_chain.as_ref()) {
+                    let mut text = crate::redact::anthropic_sse_text(&held);
+                    crate::redact::redact_captured_output(c, &mut text);
+                    guard.usage().response_text.clear();
+                    capture_text(guard.usage(), content_cap, &text);
+                }
+            };
+        }
         // Live-forward with an output chain (monitor-only): a bounded copy of
         // the forwarded frames, so the end-of-stream check can judge the
         // slots the hold-back mask walk would rewrite (#1027). `None` once
@@ -4913,6 +4928,7 @@ where
                              it unscanned",
                         );
                         guard.usage().record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
+                        mask_held_capture!();
                         // `unscannable_body`, not `output_buffer_exceeded`:
                         // the frame is refused because it never reached the
                         // scan, not because of its size. The hold-back cap
@@ -5059,6 +5075,7 @@ where
                 crate::redact::redact_captured_output(chain, &mut held);
                 capture_text(guard.usage(), content_cap, &held);
             }
+            mask_held_capture!();
             yield item;
             if hold.is_some() {
                 return;
@@ -5351,6 +5368,7 @@ where
                 "streaming /v1/messages passthrough exceeded hold-back cap; failing closed",
             );
             guard.usage().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
+            mask_held_capture!();
             if let Some(chain) = output_guardrail.as_ref() {
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
@@ -5533,6 +5551,7 @@ where
                     );
                     blocked = true;
                     guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                    mask_held_capture!();
                     let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
                     yield Ok(Bytes::from(frame));
                 }

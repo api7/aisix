@@ -671,6 +671,16 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const dropped = relay.frames(pieces(text(`Reach ${EMAIL}`), 7));
     cases[`${r}-error`] = { relay: r, frames: dropped, rows: [ROW], disconnect: dropped.length - 3 };
   }
+  // The same row holding the whole response: nothing reaches the caller
+  // before the stream stops, so the capture is the held text alone.
+  const FULL_ROW = () => ({ ...ROW(), stream_processing_mode: "buffer_full" });
+  for (const r of ["msg-nat", "msg-tr"]) {
+    const relay = RELAYS[r]!;
+    cases[`${r}-full-block`] = { relay: r, frames: relay.frames(pieces(text(`The token ${JWT} ends it. ${FILLER}`), 7)), rows: [FULL_ROW] };
+    const dropped = relay.frames(pieces(text(`Reach ${EMAIL}`), 7));
+    cases[`${r}-full-error`] = { relay: r, frames: dropped, rows: [FULL_ROW], disconnect: dropped.length - 3 };
+    cases[`${r}-full-clean`] = { relay: r, frames: relay.frames(pieces(text("Done. "), 7)), rows: [FULL_ROW] };
+  }
   // A block-only row, so the passthrough route (which cannot mask) refuses
   // on the token too; recorded, not captured.
   const BLOCK_ROW = () => ({ kind: "pii", detectors: [{ type: "jwt", action: "block" }], window_size: 24, window_overlap_size: 4 });
@@ -763,7 +773,24 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     expect(log.get("status_code")).toBe("422");
   });
 
-  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-status")))("(f) %s", async (alias, ctx) => {
+  test.for(Object.keys(cases).filter((c) => c.includes("-full-")))("(f) buffer_full %s: the capture masks the held text", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(EMAIL);
+    expect(relay.done(sse.events())).toBe(alias.endsWith("-clean"));
+    await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    const captured = decodedTextFor(sls, LOGSTORE, from);
+    expect(captured).toContain("[EMAIL_REDACTED]");
+    expect(captured).not.toContain(EMAIL);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-status") && !c.includes("-full-")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
