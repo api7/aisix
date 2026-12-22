@@ -544,7 +544,10 @@ describe("an upstream failure after the finished answer", () => {
     const sent = await sendAudio(wire, `${wire}__${name}`);
     await expectFailure(sent);
     // A body cut short of the length its upstream declared is a broken one.
-    if (name === "cut-sized-stall") expect(sent.aborted).toBe(true);
+    if (wire === "speech" && name !== "cut") {
+      expect(sent.row.get("status_code")).toBe("504");
+      expect(sent.aborted).toBe(name === "cut-sized-stall");
+    }
   });
 
   test("audio: a guardrail block still wins", async (ctx) => {
