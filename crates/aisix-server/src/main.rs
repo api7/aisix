@@ -104,10 +104,18 @@ use etcd_client::{Certificate, ConnectOptions, Identity, TlsOptions};
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// What `--version` reports: the build version, and in the FIPS build the
+/// FIPS module it runs on.
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| match aisix_gateway::tls_policy::fips_module() {
+        Some(module) => format!("{} ({module})", *aisix_core::BUILD_VERSION),
+        None => aisix_core::BUILD_VERSION.clone(),
+    });
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aisix",
-    version = aisix_core::BUILD_VERSION.as_str(),
+    version = VERSION.as_str(),
     about = "AISIX gateway",
     subcommand_negates_reqs = true
 )]
@@ -244,6 +252,7 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
     init_tracing(&cfg.observability).map_err(|e| anyhow::anyhow!("tracing init failed: {e}"))?;
     if let Some(module) = aisix_gateway::tls_policy::fips_module() {
         tracing::info!(
+            target: aisix_obs::FIPS_STATUS_TARGET,
             module = %module,
             "FIPS 140-3 mode is on: TLS and the gateway's own cryptography run on {module}"
         );
