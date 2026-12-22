@@ -1081,6 +1081,15 @@ pub(crate) fn responses_sse_held_frames(ledger: &mut ResponsesHeldContent, frame
         .sum()
 }
 
+/// Of `raw` held bytes carrying `args` bytes of tool-call arguments, those
+/// the raw-byte guard leaves out because the arguments are bounded by a cap
+/// of their own: no more than the guard's ratio to the arguments, so padded
+/// framing still counts. Taken over a whole call, so a call streamed in
+/// deltas of a byte or two among longer ones is not refused.
+pub(crate) fn args_raw(raw: usize, args: usize) -> usize {
+    raw.min(args.saturating_mul(RAW_HOLD_FACTOR))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

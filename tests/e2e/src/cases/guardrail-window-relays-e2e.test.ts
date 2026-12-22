@@ -1947,13 +1947,22 @@ describe("window mode: what a call whose arguments never parse holds back counts
   };
   WHOLE_FIRST["msg-tr"] = WHOLE_FIRST.chat!;
   WHOLE_FIRST["resp-br"] = WHOLE_FIRST.chat!;
+  const LATE_ARGS = Array.from({ length: 4 }, (_, i) => `"late${i}":"LATEARGSMARK${i}",`);
+  const LATE: Record<string, string[]> = {
+    chat: LATE_ARGS.map((a) => chatTool([{ index: 0, function: { arguments: a } }])),
+    "msg-nat": LATE_ARGS.map((a) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: a } })),
+    "resp-nat": LATE_ARGS.map((delta) => rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta })),
+  };
+  LATE["msg-tr"] = LATE.chat!;
+  LATE["resp-br"] = LATE.chat!;
   const relays = Object.keys(WIRES);
   const cases: Record<string, Case> = {};
   for (const r of relays) {
     const [head, tail] = WIRES[r]!;
     cases[`badargs-${r}-whole`] = { relay: r, frames: WHOLE_FIRST[r]!, rows: [row("fail_open")], flag: FLAG };
     cases[`badargs-${r}-closed`] = { relay: r, frames: [...head, ...tail], rows: [row("fail_closed")] };
-    cases[`badargs-${r}-open`] = { relay: r, frames: [head.join(""), ...tail], rows: [row("fail_open")], gated: true };
+    // After the cut, the call streams on with no text behind it.
+    cases[`badargs-${r}-open`] = { relay: r, frames: [[...head, ...LATE[r]!].join(""), ...tail], rows: [row("fail_open")], gated: true };
     cases[`badargs-${r}-flag`] = {
       relay: r,
       frames: [...head, TEXT[r]!(`${"w".repeat(100)} then ${FLAG} in text after the cut. `), ...tail],
@@ -2009,7 +2018,11 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     // What windows scanned goes out before the upstream ends.
-    const early = await sse.until((s) => T.slice(0, 4).every((t) => s.raw.includes(t)), 5_000);
+    // So does the rest of the call, though no text follows it.
+    const early = await sse.until(
+      (s) => T.slice(0, 4).every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
+      5_000,
+    );
     env.gates[alias]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();

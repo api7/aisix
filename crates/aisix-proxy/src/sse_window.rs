@@ -507,14 +507,7 @@ fn hold_calls(calls: &mut BTreeMap<String, (usize, usize)>, held: &Held) {
         if let (true, Some(call)) = (t.arguments, t.call.as_deref()) {
             let c = calls.entry(call.to_owned()).or_default();
             c.0 += t.text.len();
-            // Only up to the raw-byte guard's share of the arguments it
-            // carries, so leaving it out of that guard cannot let padded
-            // framing through.
-            c.1 += held.raw.len().min(
-                t.text
-                    .len()
-                    .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
-            );
+            c.1 += held.raw.len();
         }
     }
 }
@@ -1011,6 +1004,12 @@ impl FrameWindow {
             }
         }
         if !cut_now && !self.hold.due() {
+            // Once tool-call text has stopped collecting past a fail-open
+            // cap, a call's events need no further scan: they go out as
+            // they arrive, behind whatever text still waits for its window.
+            if self.cap.is_some() && self.tool_text_cap.is_none() && !self.hold_tools {
+                return FrameStep::Send(self.release());
+            }
             return FrameStep::Send(Vec::new());
         }
         let (tool_text, covered) = crate::chunk_window::window_tool_scan(
@@ -1204,7 +1203,9 @@ impl FrameWindow {
         Some(
             streaming
                 .filter_map(|(key, _)| self.held_calls.get(key))
-                .fold((0, 0), |(a, r), (x, y)| (a + x, r + y)),
+                .fold((0, 0), |(a, r), &(args, raw)| {
+                    (a + args, r + crate::held_content::args_raw(raw, args))
+                }),
         )
     }
 

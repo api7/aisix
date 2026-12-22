@@ -398,10 +398,7 @@ pub(crate) struct ToolTextCut<'a> {
 }
 
 /// What the held chunks carry of each call's arguments: the argument bytes
-/// and the raw bytes of the chunks carrying them, per (choice, call). A
-/// chunk's raw bytes count only up to the raw-byte guard's share of the
-/// arguments it carries, so leaving them out of that guard cannot let
-/// padded framing through.
+/// and the raw bytes of the chunks carrying them, per (choice, call).
 #[derive(Default)]
 struct HeldCalls(BTreeMap<WindowKey, (usize, usize)>);
 
@@ -418,18 +415,19 @@ impl HeldCalls {
             let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
             let held = self.0.entry((chunk.choice_index, index)).or_default();
             held.0 += args.len();
-            held.1 += raw.min(
-                args.len()
-                    .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
-            );
+            held.1 += raw;
         }
     }
 
+    /// The held argument bytes of `calls`, and the raw bytes the raw-byte
+    /// guard leaves out for them ([`crate::held_content::args_raw`]).
     fn of(&self, calls: &[WindowKey]) -> (usize, usize) {
         calls
             .iter()
             .filter_map(|k| self.0.get(k))
-            .fold((0, 0), |(a, r), (x, y)| (a + x, r + y))
+            .fold((0, 0), |(a, r), &(args, raw)| {
+                (a + args, r + crate::held_content::args_raw(raw, args))
+            })
     }
 }
 
@@ -532,6 +530,12 @@ impl ChunkWindow {
             }
         }
         if !cut_now && !self.hold.due() {
+            // Once tool-call text has stopped collecting past a fail-open
+            // cap, a call's events need no further scan: they go out as
+            // they arrive, behind whatever text still waits for its window.
+            if *cut.stopped && !self.hold_tools {
+                return WindowStep::Released(self.release(pending, tool_text_len, counts));
+            }
             return WindowStep::Held;
         }
         let (tool_text, covered) = tool_text(*cut.stopped);
