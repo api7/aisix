@@ -116,6 +116,21 @@ const transcriptFrames = [
   "data: [DONE]\n\n",
 ];
 
+// The same transcript from an OpenAI-compatible server that streams it as
+// chat-style chunks, each piece in `choices[].delta.content`.
+const transcriptChunkFrames = [
+  ...pieces.map(
+    (content) =>
+      `data: ${JSON.stringify({
+        object: "transcription.chunk",
+        created: 1,
+        model: "gpt-4o-transcribe",
+        choices: [{ delta: { content }, finish_reason: null }],
+      })}\n\n`,
+  ),
+  "data: [DONE]\n\n",
+];
+
 interface Route {
   name: string;
   provider: "anthropic" | "openai";
@@ -174,6 +189,22 @@ const ROUTES: Route[] = [
     name: "transcription",
     provider: "openai",
     upstream: { rawStreamFrames: transcriptFrames },
+    send: (u, model) => {
+      const form = new FormData();
+      form.set("model", model);
+      form.set("stream", "true");
+      form.set("file", new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: "audio/mpeg" }), "a.mp3");
+      return fetch(`${u}/v1/audio/transcriptions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}` },
+        body: form,
+      });
+    },
+  },
+  {
+    name: "transcription-chunks",
+    provider: "openai",
+    upstream: { rawStreamFrames: transcriptChunkFrames },
     send: (u, model) => {
       const form = new FormData();
       form.set("model", model);
@@ -248,7 +279,7 @@ describe("monitor-mode output guardrail scans all of a streamed response", () =>
         model_name:
           route.provider === "anthropic"
             ? "claude-3-5-haiku-20241022"
-            : route.name === "transcription"
+            : route.name.startsWith("transcription")
               ? "gpt-4o-transcribe"
               : "gpt-4o-mini",
         provider_key_id: pk.id,

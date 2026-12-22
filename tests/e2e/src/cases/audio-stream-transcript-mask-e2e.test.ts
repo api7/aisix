@@ -30,7 +30,10 @@ import {
 // An upstream that streams the segments alone (no deltas), one whose
 // segments trim the whitespace their deltas carry, one that sends a segment
 // again with different text, and one whose `done` text differs from its
-// deltas are held to the same rule.
+// deltas are held to the same rule. So is an OpenAI-compatible server that
+// streams the transcript as chat-style chunks (`transcription.chunk`, each
+// piece in `choices[].delta.content`), ending on a usage-only chunk and
+// `[DONE]`.
 
 const KEY = "sk-audio-stream-transcript-mask-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -118,7 +121,30 @@ const DONE_TRIMMED = [
   frame({ ...doneEvent, text: `Please write to ${EMAIL} today.` }),
 ];
 
+// Chat-style chunks splitting the email across two of them.
+const chunkEvent = (content: string) => ({
+  id: "trsc-1",
+  object: "transcription.chunk",
+  created: 1,
+  model: "chunk-transcriber",
+  choices: [{ delta: { content }, finish_reason: null, stop_reason: null }],
+});
+const CHUNKS = [
+  frame(chunkEvent("Please write to diarize-probe@exa")),
+  frame(chunkEvent("mple.com today.")),
+  frame({
+    id: "trsc-1",
+    object: "transcription.chunk",
+    created: 1,
+    model: "chunk-transcriber",
+    choices: [],
+    usage: { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 },
+  }),
+  "data: [DONE]\n\n",
+];
+
 const STREAMS: Record<string, string[]> = {
+  "chunk-transcriber": CHUNKS,
   "split-email-transcriber": SPLIT,
   "done-differs-transcriber": DONE_DIFFERS,
   "done-trimmed-transcriber": DONE_TRIMMED,
@@ -180,6 +206,7 @@ const BASES = {
   "audio-split-email": "split-email-transcriber",
   "audio-done-differs": "done-differs-transcriber",
   "audio-done-trimmed": "done-trimmed-transcriber",
+  "audio-chunks": "chunk-transcriber",
 } as const;
 type Base = keyof typeof BASES;
 const MODE_NAMES = Object.keys(MODES) as Mode[];
@@ -393,6 +420,31 @@ describe("a streamed transcription under an output PII mask row", () => {
 
       const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
       expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+    },
+  );
+
+  test.for(each("audio-chunks"))(
+    "%s: chat-style chunks are read as the transcript: an email split across two is masked, counted once",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const from = sls.requests.length;
+
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body, "no chunk reaches the caller unscanned").not.toContain("diarize-probe@exa");
+      const content = events(body)
+        .flatMap((e) => (e.choices as Array<{ delta?: { content?: string } }> | undefined) ?? [])
+        .map((c) => c.delta?.content ?? "")
+        .join("");
+      expect(content).toBe(`Please write to ${MASKED} today.`);
+
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(row.get("status_code")).toBe("200");
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+      const captured = decodedTextFor(sls, LOGSTORE, from);
+      expect(captured).toContain(MASKED);
+      expect(captured).not.toContain("diarize-probe@exa");
     },
   );
 });

@@ -18,7 +18,7 @@ import {
 // - a keyword split across two deltas, with no `transcript.text.done` to
 //   repeat it whole, blocks;
 // - a keyword the upstream wrote with a `\uXXXX` escape blocks;
-// - a stream of another shape is still scanned, as raw text.
+// - a stream of chat-style chunks is read by the text its chunks carry.
 
 const KEY = "sk-audio-stream-transcript-block-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -33,8 +33,7 @@ const STREAMS: Record<string, string[]> = {
     frame({ type: "transcript.text.done", text: "Hello there, how are you?" }),
   ],
   "split-transcriber": [delta("the code is forbid"), delta("den-word, over.")],
-  // An OpenAI-compatible server streaming chat-style chunks: no transcript
-  // event the gateway reads, so the stream is scanned as raw text.
+  // An OpenAI-compatible server streaming chat-style chunks.
   "chunk-transcriber": [
     frame({ object: "transcription.chunk", choices: [{ delta: { content: "the forbidden-word is here" } }] }),
   ],

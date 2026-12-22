@@ -1336,9 +1336,50 @@ where
 /// carry its text (an upstream that streams the segments alone) is text of
 /// its own, on a channel of the segments; a `done` that repeats no text the
 /// stream carried is text of its own too.
+///
+/// An OpenAI-compatible server may stream the transcript as chat-style
+/// chunks instead (`transcription.chunk` / `translation.chunk`, each
+/// choice's text in `delta.content`): each choice is a channel of its own.
 fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
-    use crate::sse_window::FrameClass;
+    use crate::json_splice::PathSeg;
+    use crate::sse_window::{FrameClass, Logprobs, TextSlot};
     let str_at = |key: &str| v.get(key).and_then(Value::as_str);
+    if let Some(choices) = v.get("choices").and_then(Value::as_array) {
+        let slots: Vec<TextSlot> = choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, choice)| {
+                let text = choice.get("delta")?.get("content")?.as_str()?;
+                let index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(i as u64);
+                let at = vec![PathSeg::Key("choices".into()), PathSeg::Index(i)];
+                let mut path = at.clone();
+                path.extend([PathSeg::Key("delta".into()), PathSeg::Key("content".into())]);
+                Some(TextSlot {
+                    key: format!("choice/{index}"),
+                    text: text.to_owned(),
+                    path,
+                    logprobs: Logprobs::Members {
+                        at,
+                        keys: &["logprobs"],
+                    },
+                    part: None,
+                })
+            })
+            .collect();
+        return if slots.is_empty() {
+            FrameClass::Other
+        } else {
+            FrameClass::Text {
+                slots,
+                tool: None,
+                reasoning: 0,
+                echo: false,
+            }
+        };
+    }
     match (str_at("type"), str_at("delta"), str_at("text")) {
         (Some("transcript.text.delta"), Some(delta), _) => {
             FrameClass::text("transcript".to_owned(), delta.to_owned(), &["delta"])
@@ -1626,8 +1667,8 @@ impl TranscriptWindow {
 /// counts (last one wins, so usage reported after
 /// `transcript.text.done` is read the same way), a whole-transcript
 /// `text` becomes the terminal text, and a `delta` appends to the
-/// assembled one. A diarized segment's `text` is one segment, not the
-/// whole transcript.
+/// assembled one, as does a chat-style chunk's `choices[].delta.content`.
+/// A diarized segment's `text` is one segment, not the whole transcript.
 fn observe_transcript_events(
     observed: &mut StreamedTranscript,
     events: &[aisix_gateway::SseEvent],
@@ -1667,6 +1708,25 @@ fn observe_transcript_events(
         }
         if observed.deltas.len() >= cap {
             continue;
+        }
+        // A chat-style chunk (`transcription.chunk`) carries its piece in
+        // each choice's `delta.content`.
+        for choice in value
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(content) = choice
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_str)
+            {
+                let room = cap.saturating_sub(observed.deltas.len());
+                observed
+                    .deltas
+                    .push_str(truncate_on_char_boundary(content, room));
+            }
         }
         if let Some(delta) = value.get("delta").and_then(Value::as_str) {
             let room = cap - observed.deltas.len();
@@ -2521,8 +2581,8 @@ async fn multipart_dispatch(
     // A held stream is scanned and masked by the transcript its frames
     // carry, never by its SSE framing: a value split across deltas is seen
     // whole, and a keyword that only appears in the framing is not.
-    // A stream of another shape (an OpenAI-compatible server streaming
-    // chat-style chunks) is still scanned and masked as raw text.
+    // A stream of no shape the frames are read by is still scanned and
+    // masked as raw text.
     let held = (is_event_stream(&upstream_headers) && !over_cap)
         .then(|| crate::sse_window::read_held(&body_bytes, transcript_frame_class))
         .filter(crate::sse_window::HeldFrames::recognised);
