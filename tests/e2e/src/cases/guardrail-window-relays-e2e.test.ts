@@ -1852,3 +1852,89 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     await sse.rest();
   });
 });
+
+describe("window mode: what a call whose arguments never parse holds back counts against the cap", () => {
+  // A call's arguments arrive twice under one call (two snapshots run
+  // together), so they never parse while the response streams: everything
+  // after the call stays held. Past max_buffer_bytes, a blocking-only window
+  // refuses (fail_closed) or lets what it holds out unscanned (fail_open).
+  const BAD = ['{"q":"x"}', '{"q":"x"}'];
+  const T = Array.from({ length: 6 }, (_, i) => `${"abcdefghij".repeat(12)}${i}`);
+  const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
+  const chatHead = [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    ...BAD.map((a) => chatTool([{ index: 0, function: { arguments: a } }])),
+    ...T.map((t) => chatEvent({ content: t })),
+  ];
+  const chatTail = [chatEvent({}, "tool_calls"), "data: [DONE]\n\n"];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const msgHead = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+    ...BAD.map((a) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: a } })),
+    ...T.map((t) => anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: t } })),
+  ];
+  const msgTail = [anth("content_block_stop", { index: 1 }), anth("content_block_stop", { index: 0 }), ...nat.slice(-2)];
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const rev = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const respHead = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+    rev("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
+    rev("response.output_item.added", { output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+    ...BAD.map((a) => rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: a })),
+    ...T.map((delta) => rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta })),
+  ];
+  const respTail = [resp.at(-1)!];
+  const row = (onExceeded: string) => (u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: onExceeded });
+  const WIRES: Record<string, [string[], string[]]> = {
+    chat: [chatHead, chatTail],
+    "msg-tr": [chatHead, chatTail],
+    "resp-br": [chatHead, chatTail],
+    "msg-nat": [msgHead, msgTail],
+    "resp-nat": [respHead, respTail],
+  };
+  const relays = Object.keys(WIRES);
+  const cases: Record<string, Case> = {};
+  for (const r of relays) {
+    const [head, tail] = WIRES[r]!;
+    cases[`badargs-${r}-closed`] = { relay: r, frames: [...head, ...tail], rows: [row("fail_closed")] };
+    cases[`badargs-${r}-open`] = { relay: r, frames: [head.join(""), ...tail], rows: [row("fail_open")], gated: true };
+  }
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    if (!env) return;
+    for (const g of Object.values(env.gates)) g.open();
+    await env.app.exit();
+    await Promise.all(env.upstreams.map((u) => u.close()));
+    await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(relays)("%s: fail_closed refuses past the cap", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `badargs-${r}-closed`, RELAYS[r]!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    expect(sse.raw).not.toContain(T.at(-1)!);
+  });
+
+  test.for(relays)("%s: fail_open lets what is held out, before the upstream ends", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `badargs-${r}-open`, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const early = await sse.until((s) => T.every((t) => s.raw.includes(t)), 5_000);
+    env.gates[`badargs-${r}-open`]!.open();
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    await sse.rest();
+    expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
+  });
+});

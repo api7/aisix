@@ -844,15 +844,16 @@ impl FrameWindow {
             return FrameStep::Send(out);
         }
         let held = Held { raw, class };
-        if self.hold_tools {
-            self.held.hold(held.content_len(), held.raw.len());
-        }
+        self.held.hold(held.content_len(), held.raw.len());
         self.gauge.add(held.raw.len());
         self.pending.push(held);
-        if let Some((max_buffer_bytes, fail_open)) = self
-            .cap
-            .filter(|(cap, _)| self.hold_tools && self.held.exceeds(*cap))
-        {
+        // What is held counts against the cap when tool calls are held to
+        // the end, or behind a call whose arguments are still streaming:
+        // that hold lasts until the call completes, however many windows
+        // pass meanwhile.
+        if let Some((max_buffer_bytes, fail_open)) = self.cap.filter(|(cap, _)| {
+            self.held.exceeds(*cap) && (self.hold_tools || self.behind_streaming_call())
+        }) {
             return FrameStep::OverCap {
                 max_buffer_bytes,
                 fail_open,
@@ -1041,11 +1042,14 @@ impl FrameWindow {
         self.sync_gauge();
     }
 
+    /// Whether a call whose arguments are still streaming holds back what
+    /// follows it: collecting has not stopped past a fail-open cap.
+    fn behind_streaming_call(&self) -> bool {
+        self.tool_text_cap.is_some() && self.tool_text.streaming_arguments().next().is_some()
+    }
+
     /// The cap counts what is still held, not what has gone out.
     fn sync_held(&mut self) {
-        if !self.hold_tools {
-            return;
-        }
         self.held = HeldBuffer::default();
         for h in &self.pending {
             self.held.hold(h.content_len(), h.raw.len());

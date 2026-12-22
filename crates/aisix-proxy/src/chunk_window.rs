@@ -416,18 +416,28 @@ impl ChunkWindow {
         hits: &mut Vec<GuardrailMonitorHit>,
         bypass: &mut String,
     ) -> WindowStep {
-        if self.hold_tools {
-            self.held.hold(
-                crate::held_content::chat_delta(&chunk.delta),
-                crate::held_content::chat_chunk_raw(&chunk)
-                    .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
-            );
-        }
+        self.held.hold(
+            crate::held_content::chat_delta(&chunk.delta),
+            crate::held_content::chat_chunk_raw(&chunk)
+                .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
+        );
         pending.push(chunk);
-        if let Some((max_buffer_bytes, fail_open)) = self
-            .cap
-            .filter(|(cap, _)| self.hold_tools && self.held.exceeds(*cap))
-        {
+        // Rendered at most once: past the cap to tell whether a call still
+        // streaming holds what follows it, else when a window is due.
+        let mut tool_text = Some(tool_text);
+        let mut scan: Option<(String, usize)> = None;
+        let mut rendered = |scan: &mut Option<(String, usize)>| -> (String, usize) {
+            scan.get_or_insert_with(|| (tool_text.take().expect("rendered once"))())
+                .clone()
+        };
+        // What is held counts against the cap when tool calls are held to
+        // the end, or behind a call whose arguments are still streaming:
+        // that hold lasts until the call completes, however many windows
+        // pass meanwhile.
+        let over = self.cap.filter(|(cap, _)| {
+            self.held.exceeds(*cap) && (self.hold_tools || rendered(&mut scan).1 < tool_text_len)
+        });
+        if let Some((max_buffer_bytes, fail_open)) = over {
             return WindowStep::OverCap {
                 max_buffer_bytes,
                 fail_open,
@@ -436,7 +446,7 @@ impl ChunkWindow {
         if !self.hold.due() {
             return WindowStep::Held;
         }
-        let (tool_text, covered) = tool_text();
+        let (tool_text, covered) = rendered(&mut scan);
         let (verdict, h) = self
             .hold
             .scan_due(&tool_text, covered, synth)
@@ -478,15 +488,13 @@ impl ChunkWindow {
         });
         crate::redact::merge_counts(counts, c);
         let out = take_window_release(pending, &released, hold_calls);
-        if self.hold_tools {
-            self.held = HeldBuffer::default();
-            for c in pending.iter() {
-                self.held.hold(
-                    crate::held_content::chat_delta(&c.delta),
-                    crate::held_content::chat_chunk_raw(c)
-                        .saturating_sub(crate::held_content::chat_chunk_images_raw(c)),
-                );
-            }
+        self.held = HeldBuffer::default();
+        for c in pending.iter() {
+            self.held.hold(
+                crate::held_content::chat_delta(&c.delta),
+                crate::held_content::chat_chunk_raw(c)
+                    .saturating_sub(crate::held_content::chat_chunk_images_raw(c)),
+            );
         }
         WindowStep::Released(out)
     }
