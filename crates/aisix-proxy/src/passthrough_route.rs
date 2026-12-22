@@ -7273,8 +7273,8 @@ const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
 /// A window's tool-call arguments: see `window_args` in [`stream_response`].
 struct WindowArguments {
     text: crate::sse_window::ScanText,
-    /// Bytes of arguments received, each carrier counted once: what the
-    /// cap and every window's scan measure.
+    /// Bytes of arguments received, a value its carrier repeats in one
+    /// frame counted once: what the cap and every window's scan measure.
     received: usize,
     /// The hold cap the arguments count against.
     cap: Option<usize>,
@@ -7294,6 +7294,8 @@ fn push_window_text(
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
     let mut carriers: Vec<&str> = Vec::new();
+    // Per argument carrier, the values this frame counted against the cap.
+    let mut counted: Vec<(&str, &str)> = Vec::new();
     for c in text.continuations.iter().filter(|c| !c.text.is_empty()) {
         // A carrier is read more than once (a duplicated JSON key's first
         // and last value); its text counts toward a window once.
@@ -7306,13 +7308,16 @@ fn push_window_text(
             // as the client may keep either; the carrier counts once.
             if !args.overflowed {
                 args.text.push_arguments(Some(&c.key), &c.text);
-            }
-            if !carriers.contains(&carrier) {
-                carriers.push(carrier);
-                if !args.overflowed {
+                // A value equal to one already counted (a single value's
+                // two branches) counts once; a different one counts too.
+                if !counted.contains(&(carrier, c.text.as_str())) {
+                    counted.push((carrier, &c.text));
                     args.received += c.text.len();
                     args.overflowed = args.cap.is_some_and(|cap| args.received > cap);
                 }
+            }
+            if !carriers.contains(&carrier) {
+                carriers.push(carrier);
                 spans.push((WINDOW_ARGUMENTS_SPAN.to_owned(), c.text.len()));
             }
             continue;

@@ -2051,14 +2051,17 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
             None => true,
         };
         // A function call's arguments: a `response.function_call_arguments`
-        // event's own, an item's (`conversation.item.*`,
-        // `response.output_item.*`), a `response.done` output's.
+        // event's own, the event's item's (`conversation.item.*`,
+        // `response.output_item.*`), a `response.create` input's or a
+        // `response.done` output's.
         let call_arguments = !metadata
             && match p {
                 [a] => key(a, "arguments"),
-                [.., item, a] if key(item, "item") => key(a, "arguments"),
+                [item, a] => key(item, "item") && key(a, "arguments"),
                 [r, o, PathSeg::Index(_), a] => {
-                    key(r, "response") && key(o, "output") && key(a, "arguments")
+                    key(r, "response")
+                        && (key(o, "output") || key(o, "input"))
+                        && key(a, "arguments")
                 }
                 _ => false,
             };
@@ -2223,13 +2226,17 @@ mod tests {
         // So is an `arguments` value that is no call's, a tool schema's say;
         // a call item's arguments are read by value.
         let schema = super::realtime_frame_text(
-            r#"{"type":"session.update","session":{"tools":[{"name":"f","parameters":{"default":{"arguments":"true"}}}]}}"#,
+            r#"{"type":"session.update","session":{"tools":[{"name":"f","parameters":{"default":{"arguments":"true","item":{"arguments":"true"}}}}]}}"#,
         );
-        assert_eq!(schema, "f\ntrue");
+        assert_eq!(schema, "f\ntrue\ntrue");
         let item = super::realtime_frame_text(
             r#"{"type":"conversation.item.create","item":{"type":"function_call","name":"f","arguments":"{\"q\":1}"}}"#,
         );
         assert_eq!(item, "f\nq\n1");
+        let input = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"input":[{"type":"function_call","name":"f","arguments":"{\"q\":\"\\u5317\"}"}]}}"#,
+        );
+        assert_eq!(input, "f\nq\n北");
     }
 
     #[tokio::test]
