@@ -98,7 +98,7 @@ impl TlsSettings {
     /// The post-quantum toggle in force for a connection whose Provider
     /// Key may override it. While `key_exchange_groups` is set the
     /// configured groups are used whatever the key says, so a key's
-    /// `false` is ignored — and said so once per distinct connection.
+    /// `false` is ignored — and said so once per process.
     pub fn effective_post_quantum(&self, conn: Option<&UpstreamConnection>) -> bool {
         let key = conn
             .and_then(|c| c.tls.as_ref())
