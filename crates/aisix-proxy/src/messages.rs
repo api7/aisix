@@ -3268,8 +3268,13 @@ fn build_anthropic_sse_stream(
                             break;
                         }
                         // `on_buffer_exceeded: fail_open`: release what is
-                        // held unscanned and unmasked, then stream the rest.
+                        // held unscanned, with the masks a window member
+                        // already decided for it, then stream the rest.
                         released = true;
+                        if let Some(w) = window.as_mut() {
+                            let counts = w.held_rewrites(&mut held_chunks);
+                            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                        }
                         if let Some(chain) = output_guardrail.as_ref() {
                             crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                         }
@@ -4982,7 +4987,8 @@ where
                         }
                         Some(crate::sse_window::FrameEnd::OverCap { fail_open: true, rest, .. }) => {
                             // `on_buffer_exceeded: fail_open`: release what is
-                            // held unscanned and unmasked, then stream the rest.
+                            // held unscanned, with the masks a window member
+                            // already decided for it, then stream the rest.
                             if let Some(chain) = output_guardrail.as_ref() {
                                 crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                             }
