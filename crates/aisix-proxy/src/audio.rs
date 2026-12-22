@@ -1324,12 +1324,13 @@ where
     })
 }
 
-/// How a window hold reads a transcription frame. The deltas are the text,
+/// How a held transcription stream reads a frame. The deltas are the text,
 /// each tagged with the diarized segment it belongs to (`segment_id`); a
 /// `transcript.text.segment` repeats its segment's deltas whole, and
 /// `transcript.text.done` the whole text. A segment whose deltas did not
 /// carry its text (an upstream that streams the segments alone) is text of
-/// its own, on a channel of the segments.
+/// its own, on a channel of the segments; a `done` that repeats no text the
+/// stream carried is text of its own too.
 fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::sse_window::FrameClass;
     let str_at = |key: &str| v.get(key).and_then(Value::as_str);
@@ -1347,6 +1348,9 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             ),
             None => FrameClass::text("segments".to_owned(), text.to_owned(), &["text"]),
         },
+        (Some("transcript.text.done"), _, Some(text)) => {
+            FrameClass::summary("done".to_owned(), text.to_owned(), &["text"])
+        }
         _ => FrameClass::Other,
     }
 }
@@ -2605,15 +2609,25 @@ async fn multipart_dispatch(
     }
 
     // #932/#696: mask-action PII rules rewrite the transcript AFTER the
-    // block check passes, BEFORE it reaches the caller.
-    let body_bytes =
-        match crate::redact::redact_transcription_response(&resolved_chain, &body_bytes) {
-            Some((rewritten, counts)) => {
-                crate::redact::merge_counts(&mut redactions, counts);
-                Bytes::from(rewritten)
-            }
-            None => body_bytes,
-        };
+    // block check passes, BEFORE it reaches the caller. A held stream is
+    // masked by the transcript its frames carry, so a value split across
+    // deltas is masked, and masked in every frame repeating it.
+    let (body_bytes, transcript) = if is_event_stream(&upstream_headers) {
+        let held =
+            crate::sse_window::redact_held(&body_bytes, transcript_frame_class, &resolved_chain);
+        crate::redact::merge_counts(&mut redactions, held.counts);
+        (Bytes::from(held.bytes), Some(held.text))
+    } else {
+        let body_bytes =
+            match crate::redact::redact_transcription_response(&resolved_chain, &body_bytes) {
+                Some((rewritten, counts)) => {
+                    crate::redact::merge_counts(&mut redactions, counts);
+                    Bytes::from(rewritten)
+                }
+                None => body_bytes,
+            };
+        (body_bytes, None)
+    };
 
     // Content capture (#700): the transcript the caller sees — read from
     // the POST-redaction body so masked PII stays masked in the exported
@@ -2621,7 +2635,7 @@ async fn multipart_dispatch(
     let captured_content = match (&captured_prompt, content_cap) {
         (Some(prompt), Some(cap)) => Some(CapturedContent::new(
             prompt,
-            &String::from_utf8_lossy(&body_bytes),
+            &transcript.unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).into_owned()),
             cap as usize,
         )),
         _ => None,

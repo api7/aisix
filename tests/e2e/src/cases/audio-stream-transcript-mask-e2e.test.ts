@@ -14,25 +14,30 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E: a diarized streamed transcription under a window-mode PII row.
+// E2E: a streamed transcription masked by an output PII row, under both
+// stream processing modes: `window` (released window by window) and
+// `buffer_full` (held whole, then masked).
 //
-// A diarized stream (`gpt-4o-transcribe-diarize`, `response_format:
-// diarized_json`) carries its transcript three times: as text deltas tagged
-// with the segment they belong to, as a `transcript.text.segment` event
-// repeating each finished segment with its speaker and timing, and as the
-// terminal `transcript.text.done`. The email the row masks must reach the
-// caller masked in all three, be counted once, and be captured masked.
+// A stream carries its transcript in several frames: text deltas (a value
+// can be split across two of them), and the terminal
+// `transcript.text.done` repeating the whole text. A diarized stream
+// (`gpt-4o-transcribe-diarize`, `response_format: diarized_json`) tags each
+// delta with its segment and adds a `transcript.text.segment` event
+// repeating each finished segment with its speaker and timing. The email the
+// row masks must reach the caller masked in every frame, be counted once,
+// and be captured masked.
 //
 // An upstream that streams the segments alone (no deltas), one whose
-// segments trim the whitespace their deltas carry, and one that sends a
-// segment again with different text are held to the same rule.
+// segments trim the whitespace their deltas carry, one that sends a segment
+// again with different text, and one whose `done` text differs from its
+// deltas are held to the same rule.
 
-const KEY = "sk-audio-stream-diarized-window-e2e";
+const KEY = "sk-audio-stream-transcript-mask-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 const CREDENTIAL_REF = "mock";
 const SLS_PROJECT = "aisix-e2e-obs";
-const LOGSTORE = "audio-stream-diarized-window";
+const LOGSTORE = "audio-stream-transcript-mask";
 
 const EMAIL = "diarize-probe@example.com";
 const MASKED = "[EMAIL_REDACTED]";
@@ -93,7 +98,30 @@ const RESENT = [
   frame({ ...doneEvent, text: "Please write to me." }),
 ];
 
+// A plain (not diarized) stream splitting the email across two deltas.
+const SPLIT = [
+  frame({ type: "transcript.text.delta", delta: "Please write to diarize-probe@exa" }),
+  frame({ type: "transcript.text.delta", delta: "mple.com today." }),
+  frame({ ...doneEvent, text: `Please write to ${EMAIL} today.` }),
+];
+
+// A `done` carrying text its deltas never did.
+const DONE_DIFFERS = [
+  frame({ type: "transcript.text.delta", delta: "Please write to me." }),
+  frame({ ...doneEvent, text: `Please write to ${EMAIL}.` }),
+];
+
+// A `done` trimming the whitespace around its deltas' text.
+const DONE_TRIMMED = [
+  frame({ type: "transcript.text.delta", delta: " Please write to diarize-probe@exa" }),
+  frame({ type: "transcript.text.delta", delta: "mple.com today. " }),
+  frame({ ...doneEvent, text: `Please write to ${EMAIL} today.` }),
+];
+
 const STREAMS: Record<string, string[]> = {
+  "split-email-transcriber": SPLIT,
+  "done-differs-transcriber": DONE_DIFFERS,
+  "done-trimmed-transcriber": DONE_TRIMMED,
   "gpt-4o-transcribe-diarize": DIARIZED,
   "segments-only-transcriber": SEGMENTS_ONLY,
   "trimmed-segment-transcriber": TRIMMED,
@@ -139,7 +167,26 @@ const events = (body: string): Event[] =>
     .filter((p): p is string => !!p && p !== "[DONE]")
     .map((p) => JSON.parse(p) as Event);
 
-describe("a diarized streamed transcription under a window PII row", () => {
+const MODES = {
+  window: { window_size: 24, window_overlap_size: 4 },
+  buffer_full: { stream_processing_mode: "buffer_full" },
+} as const;
+type Mode = keyof typeof MODES;
+const BASES = {
+  "audio-diarized": "gpt-4o-transcribe-diarize",
+  "audio-segments-only": "segments-only-transcriber",
+  "audio-trimmed-segment": "trimmed-segment-transcriber",
+  "audio-resent-segment": "resent-segment-transcriber",
+  "audio-split-email": "split-email-transcriber",
+  "audio-done-differs": "done-differs-transcriber",
+  "audio-done-trimmed": "done-trimmed-transcriber",
+} as const;
+type Base = keyof typeof BASES;
+const MODE_NAMES = Object.keys(MODES) as Mode[];
+const each = (...bases: Base[]): [string, Mode][] =>
+  bases.flatMap((b) => MODE_NAMES.map((m): [string, Mode] => [`${b}-${m}`, m]));
+
+describe("a streamed transcription under an output PII mask row", () => {
   let app: SpawnedApp | undefined;
   let upstream: Awaited<ReturnType<typeof startAudioUpstream>> | undefined;
   let sls: MockSls | undefined;
@@ -161,7 +208,7 @@ describe("a diarized streamed transcription under a window PII row", () => {
 
     const seed = new SeedClient(etcd, app.etcdPrefix);
     await seed.createObservabilityExporter({
-      name: "sls-audio-stream-diarized-window",
+      name: "sls-audio-stream-transcript-mask",
       enabled: true,
       kind: "aliyun_sls",
       endpoint: sls.url,
@@ -172,35 +219,31 @@ describe("a diarized streamed transcription under a window PII row", () => {
     });
 
     const pk = await seed.createProviderKey({
-      display_name: "audio-stream-diarized-window-up",
+      display_name: "audio-stream-transcript-mask-up",
       api_key: "sk-mock-upstream",
       api_base: upstream.url,
     });
-    const guard = await seed.createGuardrail(
-      {
-        name: "audio-diarized-window-pii",
-        enabled: true,
-        hook_point: "output",
-        kind: "pii",
-        detectors: [{ type: "email", action: "mask" }],
-        window_size: 24,
-        window_overlap_size: 4,
-      },
-      { attach: false },
-    );
-    for (const [display, upstreamModel] of [
-      ["audio-diarized-window", "gpt-4o-transcribe-diarize"],
-      ["audio-segments-only-window", "segments-only-transcriber"],
-      ["audio-trimmed-segment-window", "trimmed-segment-transcriber"],
-      ["audio-resent-segment-window", "resent-segment-transcriber"],
-    ] as const) {
-      const model = await seed.createModel({
-        display_name: display,
-        provider: "openai",
-        model_name: upstreamModel,
-        provider_key_id: pk.id,
-      });
-      await seed.attachGuardrailToModel(guard.id, model.id);
+    for (const mode of MODE_NAMES) {
+      const guard = await seed.createGuardrail(
+        {
+          name: `audio-transcript-mask-pii-${mode}`,
+          enabled: true,
+          hook_point: "output",
+          kind: "pii",
+          detectors: [{ type: "email", action: "mask" }],
+          ...MODES[mode],
+        },
+        { attach: false },
+      );
+      for (const [base, upstreamModel] of Object.entries(BASES)) {
+        const model = await seed.createModel({
+          display_name: `${base}-${mode}`,
+          provider: "openai",
+          model_name: upstreamModel,
+          provider_key_id: pk.id,
+        });
+        await seed.attachGuardrailToModel(guard.id, model.id);
+      }
     }
 
     // Seeded last: this key authenticating implies the whole seed set landed.
@@ -232,9 +275,9 @@ describe("a diarized streamed transcription under a window PII row", () => {
 
   const maskedSegment = segText(SEGMENTS[1]!).replace(EMAIL, MASKED);
 
-  test.for(["audio-diarized-window", "audio-segments-only-window"])(
+  test.for(each("audio-diarized", "audio-segments-only"))(
     "%s: the email is masked in every carrier, counted once and captured masked",
-    async (model, ctx) => {
+    async ([model], ctx) => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
       const from = sls.requests.length;
 
@@ -254,7 +297,7 @@ describe("a diarized streamed transcription under a window PII row", () => {
       const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
       const done = ev.find((e) => e.type === "transcript.text.done");
       expect(done?.text).toBe(WHOLE.replace(EMAIL, MASKED));
-      if (model === "audio-diarized-window") {
+      if (model.startsWith("audio-diarized-")) {
         expect(deltas.join("")).toBe(WHOLE.replace(EMAIL, MASKED));
       } else {
         expect(deltas).toEqual([]);
@@ -269,40 +312,87 @@ describe("a diarized streamed transcription under a window PII row", () => {
     },
   );
 
-  test("a segment trimming its deltas' whitespace is their repeat: masked, counted once", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const from = sls.requests.length;
-    const model = "audio-trimmed-segment-window";
+  test.for(each("audio-trimmed-segment"))(
+    "%s: a segment trimming its deltas' whitespace is their repeat: masked, counted once",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const from = sls.requests.length;
 
-    const res = await transcribe(model);
-    expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).not.toContain(EMAIL);
-    const ev = events(body);
-    const segments = ev.filter((e) => e.type === "transcript.text.segment");
-    expect(segments.map((s) => s.text)).toEqual(SPACED.map((s) => segText(s).trim().replace(EMAIL, MASKED)));
-    const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
-    expect(deltas.join("")).toBe(SPACED.map(segText).join("").replace(EMAIL, MASKED));
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain(EMAIL);
+      const ev = events(body);
+      const segments = ev.filter((e) => e.type === "transcript.text.segment");
+      expect(segments.map((s) => s.text)).toEqual(SPACED.map((s) => segText(s).trim().replace(EMAIL, MASKED)));
+      const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
+      expect(deltas.join("")).toBe(SPACED.map(segText).join("").replace(EMAIL, MASKED));
 
-    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
-    expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
-    const captured = decodedTextFor(sls, LOGSTORE, from);
-    expect(captured).toContain(MASKED);
-    expect(captured).not.toContain(EMAIL);
-  });
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+      const captured = decodedTextFor(sls, LOGSTORE, from);
+      expect(captured).toContain(MASKED);
+      expect(captured).not.toContain(EMAIL);
+  },
+  );
 
-  test("a segment sent again with new text is scanned: the email in it is masked", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const model = "audio-resent-segment-window";
+  test.for(each("audio-resent-segment"))(
+    "%s: a segment sent again with new text is scanned: the email in it is masked",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
 
-    const res = await transcribe(model);
-    expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).not.toContain(EMAIL);
-    const segments = events(body).filter((e) => e.type === "transcript.text.segment");
-    expect(segments.map((s) => s.text)).toEqual(["Please write to me.", `Please write to ${MASKED}.`]);
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain(EMAIL);
+      const segments = events(body).filter((e) => e.type === "transcript.text.segment");
+      expect(segments.map((s) => s.text)).toEqual(["Please write to me.", `Please write to ${MASKED}.`]);
 
-    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
-    expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
-  });
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+  },
+  );
+
+  test.for(each("audio-split-email"))(
+    "%s: an email split across two deltas is masked in the deltas and in done, counted once",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const from = sls.requests.length;
+
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain("diarize-probe@exa");
+      const ev = events(body);
+      const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
+      expect(deltas.join("")).toBe(`Please write to ${MASKED} today.`);
+      expect(ev.find((e) => e.type === "transcript.text.done")?.text).toBe(`Please write to ${MASKED} today.`);
+
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(row.get("status_code")).toBe("200");
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+      const captured = decodedTextFor(sls, LOGSTORE, from);
+      expect(captured).toContain(MASKED);
+      expect(captured).not.toContain("diarize-probe@exa");
+    },
+  );
+
+  test.for(each("audio-done-differs", "audio-done-trimmed"))(
+    "%s: a done whose text is not its deltas' text never goes out unmasked",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain(EMAIL);
+      const done = events(body).find((e) => e.type === "transcript.text.done");
+      expect(done?.text).toBe(
+        model.startsWith("audio-done-differs-") ? `Please write to ${MASKED}.` : `Please write to ${MASKED} today.`,
+      );
+
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+    },
+  );
 });
