@@ -162,7 +162,7 @@ pub fn rewrite_string_values(
     should_rewrite: impl FnMut(&[PathSeg]) -> bool,
     rewrite: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
-    splice_values(input, should_rewrite, rewrite, |_| None)
+    splice_values(input, should_rewrite, rewrite, |_| None, |_| false)
 }
 
 /// Replace each whole value of `input` — of any type — whose path `replace`
@@ -172,7 +172,17 @@ pub(crate) fn replace_values(
     input: &[u8],
     replace: impl FnMut(&[PathSeg]) -> Option<String>,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
-    splice_values(input, |_| false, |_| None, replace)
+    splice_values(input, |_| false, |_| None, replace, |_| false)
+}
+
+/// Remove each object member of `input` whose path (ending in its key)
+/// `remove` selects, with the comma that separated it, leaving every other
+/// byte untouched. `Ok(None)` when nothing was removed.
+pub(crate) fn remove_members(
+    input: &[u8],
+    remove: impl FnMut(&[PathSeg]) -> bool,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, |_| false, |_| None, |_| None, remove)
 }
 
 fn splice_values(
@@ -180,6 +190,7 @@ fn splice_values(
     mut should_rewrite: impl FnMut(&[PathSeg]) -> bool,
     mut rewrite: impl FnMut(&str) -> Option<String>,
     mut replace: impl FnMut(&[PathSeg]) -> Option<String>,
+    mut remove: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
     enum Frame {
         Object,
@@ -198,6 +209,12 @@ fn splice_values(
     // A value being replaced whole: its start, the container depth it sits
     // at, and its replacement.
     let mut replacing: Option<(usize, usize, String)> = None;
+    // A member being removed: where its cut starts (its key, or the comma
+    // before it), whether it is its object's first remaining member, and
+    // the container depth it sits at.
+    let mut removing: Option<(usize, bool, usize)> = None;
+    // The member after a removed first member is the first one left.
+    let mut next_first = false;
 
     let skip_ws = |pos: &mut usize| {
         while *pos < input.len() && matches!(input[*pos], b' ' | b'\t' | b'\n' | b'\r') {
@@ -268,6 +285,9 @@ fn splice_values(
                     Some(b'"') => {
                         let end = scan_string(pos)?;
                         path.push(PathSeg::Key(decode_str(pos..end)?));
+                        if removing.is_none() && remove(&path) {
+                            removing = Some((pos, true, frames.len()));
+                        }
                         pos = end;
                         skip_ws(&mut pos);
                         if input.get(pos) != Some(&b':') {
@@ -341,6 +361,26 @@ fn splice_values(
                 let (start, _, new) = replacing.take().expect("checked above");
                 splices.push((start..pos, new));
             }
+            if let Some((from, first, _)) = removing.filter(|(_, _, depth)| *depth == frames.len())
+            {
+                removing = None;
+                let mut to = pos;
+                skip_ws(&mut to);
+                let to = if first && input.get(to) == Some(&b',') {
+                    // A first member takes the comma after it, up to the
+                    // next member, which becomes the first.
+                    to += 1;
+                    skip_ws(&mut to);
+                    next_first = true;
+                    to
+                } else {
+                    pos
+                };
+                while splices.last().is_some_and(|(r, _)| r.start >= from) {
+                    splices.pop();
+                }
+                splices.push((from..to, String::new()));
+            }
             skip_ws(&mut pos);
             let Some(frame) = frames.last() else {
                 // Root value complete: only trailing whitespace may follow.
@@ -351,6 +391,7 @@ fn splice_values(
             };
             match (frame, input.get(pos)) {
                 (Frame::Object, Some(b',')) => {
+                    let comma = pos;
                     pos += 1;
                     path.pop();
                     skip_ws(&mut pos);
@@ -359,6 +400,10 @@ fn splice_values(
                     }
                     let end = scan_string(pos)?;
                     path.push(PathSeg::Key(decode_str(pos..end)?));
+                    let first = std::mem::take(&mut next_first);
+                    if removing.is_none() && remove(&path) {
+                        removing = Some((if first { pos } else { comma }, first, frames.len()));
+                    }
                     pos = end;
                     skip_ws(&mut pos);
                     if input.get(pos) != Some(&b':') {
@@ -371,6 +416,7 @@ fn splice_values(
                     pos += 1;
                     path.pop();
                     frames.pop();
+                    next_first = false;
                 }
                 (Frame::Array, Some(b',')) => {
                     pos += 1;
@@ -533,6 +579,42 @@ mod tests {
             "{\"t\": \"x\", \"logprobs\" : [] ,\"n\":{\"logprobs\": []}, \"e\":{\"logprobs\":[]}, \"z\": 1e3 }"
         );
         assert_eq!(replace_values(b"{\"a\":[1]}", |_| None).unwrap(), None);
+    }
+
+    #[test]
+    fn removes_members_with_their_comma_and_nothing_else() {
+        let remove = |doc: &str, keys: &[&str]| {
+            remove_members(doc.as_bytes(), |p| {
+                p.last().is_some_and(|s| keys.iter().any(|k| s.is_key(k)))
+            })
+            .unwrap()
+            .map(|b| String::from_utf8(b).unwrap())
+        };
+        let doc = "{\"a\": 1, \"lp\": {\"x\": [1]}, \"b\" : 2e0 }";
+        assert_eq!(remove(doc, &["lp"]).unwrap(), "{\"a\": 1, \"b\" : 2e0 }");
+        assert_eq!(
+            remove(doc, &["a"]).unwrap(),
+            "{\"lp\": {\"x\": [1]}, \"b\" : 2e0 }"
+        );
+        assert_eq!(remove(doc, &["a", "lp"]).unwrap(), "{\"b\" : 2e0 }");
+        assert_eq!(
+            remove(doc, &["b"]).unwrap(),
+            "{\"a\": 1, \"lp\": {\"x\": [1]} }"
+        );
+        assert_eq!(remove(doc, &["a", "lp", "b"]).unwrap(), "{ }");
+        assert_eq!(
+            remove(doc, &["x"]).unwrap(),
+            "{\"a\": 1, \"lp\": {}, \"b\" : 2e0 }"
+        );
+        assert_eq!(
+            remove(doc, &["lp", "x"]).unwrap(),
+            "{\"a\": 1, \"b\" : 2e0 }"
+        );
+        assert_eq!(
+            remove("[{\"a\":1,\"b\":2},{\"b\":3,\"c\":4}]", &["b"]).unwrap(),
+            "[{\"a\":1},{\"c\":4}]"
+        );
+        assert_eq!(remove(doc, &["z"]), None);
     }
 
     #[test]

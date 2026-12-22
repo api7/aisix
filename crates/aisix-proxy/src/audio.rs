@@ -1224,11 +1224,11 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         v.get("type").and_then(Value::as_str),
         v.get("delta").and_then(Value::as_str),
     ) {
-        (Some("transcript.text.delta"), Some(delta)) => crate::sse_window::FrameClass::Text {
-            key: "transcript".to_owned(),
-            text: delta.to_owned(),
-            path: &["delta"],
-        },
+        (Some("transcript.text.delta"), Some(delta)) => crate::sse_window::FrameClass::text(
+            "transcript".to_owned(),
+            delta.to_owned(),
+            &["delta"],
+        ),
         _ => crate::sse_window::FrameClass::Other,
     }
 }

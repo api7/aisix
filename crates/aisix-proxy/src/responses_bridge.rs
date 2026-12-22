@@ -3105,7 +3105,7 @@ pub fn build_responses_bridge_stream(
         .filter(|_| hold_back)
         .and_then(|chain| {
             let chain: Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
-            crate::chunk_window::ChunkWindow::new(&chain, &stream_policy, None)
+            crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
         });
     let windowed = window.is_some();
     // Masks the content capture's held text; records nothing on the request.

@@ -5,6 +5,7 @@
 use std::{borrow::Cow, collections::HashMap, time::Instant};
 
 use aisix_core::{ApiSurface, ProviderKey};
+use aisix_gateway::sse::SseFrameSplitter;
 use aisix_gateway::{
     chat::{gemini_header_service_tier, ChatChoice},
     gemini::{
@@ -15,8 +16,8 @@ use aisix_gateway::{
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
     url_cache::EndpointUrl,
     Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
-    ChatFormat, ChatMessage, ChatResponse, FinishReason, ServiceTier, SseDecoder, SseEvent,
-    UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
+    ChatFormat, ChatMessage, ChatResponse, FinishReason, ServiceTier, SseEvent, UpstreamErrorView,
+    UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
     apply_default_body_fields, apply_drop_params, apply_param_renames, apply_temperature_constraint,
@@ -27,8 +28,8 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use url::Url;
 
-const FRAME: &str = "_aisix_gemini_frame";
-const CANDIDATE: &str = "_aisix_gemini_candidate";
+use crate::json_splice::PathSeg;
+
 const WIRE_PROTOCOL: &str = "gemini";
 
 fn base_url(pk: &ProviderKey) -> Result<Url, BridgeError> {
@@ -322,43 +323,33 @@ fn usage(raw: &Value) -> Result<(Option<UsageStats>, Option<ServiceTier>), Bridg
     Ok((meta.reports_counts().then(|| meta.into_usage_stats()), tier))
 }
 
-// The policy code owns the text and tool arguments from here on. Keep the
-// rest of each part, including its signature, and only the original text
-// lengths so rendering can restore its boundaries after a policy rewrite.
-fn project(candidate: &mut Value) -> ChatMessage {
+// What a candidate says, for the output policy, usage estimates and
+// telemetry: its text, its reasoning and its tool calls. The client gets the
+// upstream's own bytes; a policy rewrite is spliced into them.
+fn project(candidate: &Value) -> ChatMessage {
     let mut message = ChatMessage::assistant("");
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut calls = Vec::new();
-    if let Some(parts) = candidate
-        .pointer_mut("/content/parts")
-        .and_then(Value::as_array_mut)
-    {
-        for part in parts {
-            let thought = part["thought"] == true;
-            if let Some(slot) = part.get_mut("text").filter(|v| v.is_string()) {
-                let Value::String(s) = slot.take() else {
-                    unreachable!()
-                };
-                if thought {
-                    reasoning.push_str(&s);
-                } else {
-                    text.push_str(&s);
-                }
-                *slot = Value::from(s.len());
+    for part in parts(candidate) {
+        if let Some(s) = part.get("text").and_then(Value::as_str) {
+            if part["thought"] == true {
+                reasoning.push_str(s);
+            } else {
+                text.push_str(s);
             }
-            // Native code execution is a server tool. Each source/result string
-            // needs its own rewritable argument slot, separate from prose.
-            if let Some((key, child)) = super::request::execution_slot(part) {
-                let payload = part[key][child].take();
-                calls.push(json!({"type":"function","function":{"arguments":payload.to_string()}}));
-            }
-            if let Some(call) = part.get_mut("functionCall") {
-                let args = call.get_mut("args").map(Value::take);
-                calls.push(json!({"type":"function", "function":{
-                    "name":call.get("name"), "arguments":args.as_ref().map(Value::to_string)
-                }}));
-            }
+        }
+        // Native code execution is a server tool. Each source/result string
+        // needs its own rewritable argument slot, separate from prose.
+        if let Some((key, child)) = super::request::execution_slot(part) {
+            calls.push(
+                json!({"type":"function","function":{"arguments":part[key][child].to_string()}}),
+            );
+        }
+        if let Some(call) = part.get("functionCall") {
+            calls.push(json!({"type":"function", "function":{
+                "name":call.get("name"), "arguments":call.get("args").map(Value::to_string)
+            }}));
         }
     }
     message.content = (!text.is_empty()).then_some(text);
@@ -373,67 +364,11 @@ fn project(candidate: &mut Value) -> ChatMessage {
     message
 }
 
-fn restore<'a>(candidate: &mut Value, mut text: &'a str, mut reasoning: &'a str, calls: &[Value]) {
-    let Some(parts) = candidate
-        .pointer_mut("/content/parts")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let mut calls = calls.iter();
-    for part in parts {
-        let remaining = if part["thought"] == true {
-            &mut reasoning
-        } else {
-            &mut text
-        };
-        if let Some(slot) = part.get_mut("text") {
-            if let Some(len) = slot.as_u64() {
-                let (head, tail) = remaining
-                    .split_at_checked(len as usize)
-                    .unwrap_or((remaining, ""));
-                *slot = Value::from(head);
-                *remaining = tail;
-            }
-        }
-        if let Some((key, child)) = super::request::execution_slot(part) {
-            if let Some(encoded) = calls
-                .next()
-                .and_then(|call| call.pointer("/function/arguments"))
-                .and_then(Value::as_str)
-            {
-                part[key][child] =
-                    serde_json::from_str(encoded).unwrap_or_else(|_| Value::from(encoded));
-            }
-        }
-        if let Some(call) = part.get_mut("functionCall") {
-            let projected = calls.next();
-            if let Some(args) = call.get_mut("args") {
-                if let Some(s) = projected
-                    .and_then(|v| v.pointer("/function/arguments"))
-                    .and_then(Value::as_str)
-                {
-                    *args = serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_owned()));
-                }
-            }
-        }
-    }
-    // A masking policy can lengthen the text. It still belongs in the
-    // last text part of its channel, including when a frame has tools too.
-    for (thought, suffix) in [(false, text), (true, reasoning)] {
-        if suffix.is_empty() {
-            continue;
-        }
-        if let Some(part) = candidate["content"]["parts"].as_array_mut().and_then(|p| {
-            p.iter_mut()
-                .rev()
-                .find(|p| (p["thought"] == true) == thought && p["text"].is_string())
-        }) {
-            if let Value::String(text) = &mut part["text"] {
-                text.push_str(suffix);
-            }
-        }
-    }
+fn parts(candidate: &Value) -> &[Value] {
+    candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 fn has_client_calls(candidate: &Value) -> bool {
@@ -579,32 +514,41 @@ fn resolve_parts(parts: &mut [Value], provider_key: &str) -> bool {
     changed
 }
 
-/// Every `thoughtSignature` in a candidate, tagged with the provider key
-/// that issued it, so a replay can tell which key's upstream will accept
-/// it ([`with_signatures_for`]).
-fn tag_signatures(candidate: &mut Value, provider_key: &str) {
-    let Some(origin) = aisix_gateway::tool_calls::thought_signature_origin(provider_key) else {
-        return;
-    };
-    let parts = candidate
-        .pointer_mut("/content/parts")
-        .and_then(Value::as_array_mut);
-    for part in parts.into_iter().flatten() {
-        if let Some(Value::String(signature)) = part.get_mut("thoughtSignature") {
-            if let Some(tagged) =
-                aisix_gateway::tool_calls::tag_thought_signature_with_origin(signature, &origin)
-            {
-                *signature = tagged;
-            }
-        }
-    }
+/// `"thoughtSignature"`, as it appears in a payload that carries one.
+const SIGNATURE_KEY: &[u8] = b"\"thoughtSignature\"";
+
+/// Whether `path` is a `thoughtSignature` of a candidate's part.
+fn is_part_signature(path: &[PathSeg]) -> bool {
+    matches!(path, [c, PathSeg::Index(_), content, parts, PathSeg::Index(_), sig]
+        if c.is_key("candidates") && content.is_key("content") && parts.is_key("parts")
+            && sig.is_key("thoughtSignature"))
 }
 
+/// A response payload with every part's `thoughtSignature` tagged with the
+/// provider key that issued it, so a replay can tell which key's upstream
+/// will accept it ([`with_signatures_for`]). `None` when nothing changed.
+fn tag_signatures(payload: &[u8], origin: Option<&str>) -> Option<Vec<u8>> {
+    let origin = origin?;
+    if !payload
+        .windows(SIGNATURE_KEY.len())
+        .any(|w| w == SIGNATURE_KEY)
+    {
+        return None;
+    }
+    crate::json_splice::rewrite_string_values(payload, is_part_signature, |signature| {
+        aisix_gateway::tool_calls::tag_thought_signature_with_origin(signature, origin)
+    })
+    .ok()
+    .flatten()
+}
+
+/// A non-streamed response: the body as the client receives it (the
+/// upstream's bytes with their signatures tagged), and what it says.
 pub(crate) async fn chat(
     ctx: &BridgeContext,
     body: &Value,
     platform: Option<&dyn Bridge>,
-) -> Result<ChatResponse, BridgeError> {
+) -> Result<(ChatResponse, Vec<u8>), BridgeError> {
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
@@ -613,38 +557,37 @@ pub(crate) async fn chat(
     )
     .await?;
     let header_tier = gemini_header_service_tier(resp.headers());
-    let raw: Value = aisix_gateway::upstream_json(resp).await?;
-    response(raw, &ctx.provider_key_id).map(|r| r.with_fallback_service_tier(header_tier))
+    let raw = aisix_gateway::upstream_body(resp)
+        .await
+        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+    let value: Value = serde_json::from_slice(&raw)
+        .map_err(|_| BridgeError::UpstreamDecode("error decoding response body".to_string()))?;
+    let response = response(value)?.with_fallback_service_tier(header_tier);
+    let origin = aisix_gateway::tool_calls::thought_signature_origin(&ctx.provider_key_id);
+    let raw = tag_signatures(&raw, origin.as_deref()).unwrap_or_else(|| raw.to_vec());
+    Ok((response, raw))
 }
 
-fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeError> {
+fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
     if let Some(e) = in_band_error(&mut raw) {
         return Err(e);
     }
-    if let Some(candidates) = raw.get_mut("candidates").and_then(Value::as_array_mut) {
-        for candidate in candidates {
-            tag_signatures(candidate, provider_key);
-        }
-    }
     let (usage, service_tier) = usage(&raw)?;
     let mut choices = raw
-        .get_mut("candidates")
-        .and_then(Value::as_array_mut)
+        .get("candidates")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
-        .map(|(position, candidate)| {
-            let message = project(candidate);
-            ChatChoice {
-                index: candidate["index"].as_u64().unwrap_or(position as u64) as u32,
-                finish_reason: finish(candidate, has_client_calls(candidate)),
-                message,
-                logprobs: None,
-            }
+        .map(|(position, candidate)| ChatChoice {
+            index: candidate["index"].as_u64().unwrap_or(position as u64) as u32,
+            finish_reason: finish(candidate, has_client_calls(candidate)),
+            message: project(candidate),
+            logprobs: None,
         });
     let first = choices.next();
     let more_choices = choices.collect();
-    let (mut message, finish_reason) =
+    let (message, finish_reason) =
         first
             .map(|c| (c.message, c.finish_reason))
             .unwrap_or_else(|| {
@@ -657,12 +600,9 @@ fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeEr
                     },
                 )
             });
-    let id = raw["responseId"].as_str().unwrap_or_default().to_owned();
-    let model = raw["modelVersion"].as_str().unwrap_or_default().to_owned();
-    message.extra.insert(FRAME.into(), raw);
     Ok(ChatResponse {
-        id,
-        model,
+        id: raw["responseId"].as_str().unwrap_or_default().to_owned(),
+        model: raw["modelVersion"].as_str().unwrap_or_default().to_owned(),
         message,
         more_choices,
         finish_reason,
@@ -672,51 +612,190 @@ fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeEr
     })
 }
 
-/// Drop the token log probabilities a native candidate carries once an
-/// output rewrite changed its text: on a streamed chunk's candidate, or on
-/// candidate `position` of a response's frame. A no-op elsewhere.
-pub(crate) fn drop_native_logprobs(extra: &mut serde_json::Map<String, Value>, position: usize) {
-    if let Some(candidate) = extra.get_mut(CANDIDATE) {
-        if let Some(c) = candidate.as_object_mut() {
-            c.remove("logprobsResult");
-        }
-    } else if let Some(c) = extra
-        .get_mut(FRAME)
-        .and_then(|f| f.get_mut("candidates"))
-        .and_then(|c| c.get_mut(position))
-        .and_then(Value::as_object_mut)
-    {
-        c.remove("logprobsResult");
+/// What describes a candidate's tokens, gone once a mask rewrote its text.
+pub(crate) const LOGPROBS_KEYS: &[&str] = &["logprobsResult", "avgLogprobs"];
+
+fn part_path(candidate: usize, part: usize, rest: &[&str]) -> Vec<PathSeg> {
+    let mut path = vec![
+        PathSeg::Key("candidates".into()),
+        PathSeg::Index(candidate),
+        PathSeg::Key("content".into()),
+        PathSeg::Key("parts".into()),
+        PathSeg::Index(part),
+    ];
+    path.extend(rest.iter().map(|k| PathSeg::Key((*k).to_owned())));
+    path
+}
+
+/// A rewritten tool argument as JSON text: the masked document, or the
+/// masked text as a string when it no longer parses.
+fn json_text(encoded: &str) -> String {
+    if serde_json::from_str::<serde::de::IgnoredAny>(encoded).is_ok() {
+        encoded.to_owned()
+    } else {
+        Value::from(encoded).to_string()
     }
 }
 
-pub(crate) fn render_response(resp: &ChatResponse) -> Value {
-    let mut frame = resp.message.extra[FRAME].clone();
-    if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {
-        for (candidate, msg) in candidates.iter_mut().zip(resp.messages()) {
-            restore(
-                candidate,
-                msg.content.as_deref().unwrap_or_default(),
-                msg.extra
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                msg.extra
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            );
+/// The body a client receives for a non-streamed response: `raw` as
+/// [`chat`] returned it, with what the output policy rewrote in `resp`
+/// spliced into it. A candidate's answer text is spread back over the
+/// parts that carried it, and that candidate loses its log probabilities;
+/// a rewritten tool argument replaces the value it came from. Every other
+/// byte is the upstream's.
+pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
+    let Ok(frame) = serde_json::from_slice::<Value>(&raw) else {
+        return raw;
+    };
+    let candidates = frame
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut texts: Vec<(Vec<PathSeg>, String)> = Vec::new();
+    let mut values: Vec<(Vec<PathSeg>, String)> = Vec::new();
+    let mut rewritten: Vec<usize> = Vec::new();
+    for ((c, candidate), msg) in candidates.iter().enumerate().zip(resp.messages()) {
+        let parts = parts(candidate);
+        let sites: Vec<(usize, &str)> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p["thought"] != true)
+            .filter_map(|(j, p)| Some((j, p.get("text")?.as_str()?)))
+            .collect();
+        let was: Vec<&str> = sites.iter().map(|(_, t)| *t).collect();
+        let now = msg.content.as_deref().unwrap_or_default();
+        if was.concat() != now {
+            rewritten.push(c);
+            let pieces = crate::sse_window::distribute(&was, now);
+            for ((j, old), new) in sites.iter().zip(pieces) {
+                if *old != new {
+                    texts.push((part_path(c, *j, &["text"]), new));
+                }
+            }
+        }
+        let mut calls = msg
+            .extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|call| call.pointer("/function/arguments").and_then(Value::as_str));
+        for (j, part) in parts.iter().enumerate() {
+            if let Some((key, child)) = super::request::execution_slot(part) {
+                if let Some(Some(now)) = calls.next() {
+                    let was = part[key][child].to_string();
+                    if now != was {
+                        values.push((part_path(c, j, &[key, child]), json_text(now)));
+                    }
+                }
+            }
+            if let Some(call) = part.get("functionCall") {
+                if let (Some(args), Some(Some(now))) = (call.get("args"), calls.next()) {
+                    let was = args.to_string();
+                    if now != was {
+                        values.push((part_path(c, j, &["functionCall", "args"]), json_text(now)));
+                    }
+                }
+            }
         }
     }
-    frame
+    if texts.is_empty() && values.is_empty() {
+        return raw;
+    }
+    match splice_body(&raw, &texts, &values, &rewritten) {
+        Ok(body) => body,
+        // Never the unmasked bytes: the rewrite, in a document of our own.
+        Err(_) => {
+            let mut frame = frame;
+            for (path, new) in texts {
+                if let Some(slot) = value_at(&mut frame, &path) {
+                    *slot = Value::from(new);
+                }
+            }
+            for (path, new) in values {
+                if let Some(slot) = value_at(&mut frame, &path) {
+                    *slot = serde_json::from_str(&new).unwrap_or(Value::from(new));
+                }
+            }
+            for c in rewritten {
+                if let Some(candidate) = frame["candidates"][c].as_object_mut() {
+                    for key in LOGPROBS_KEYS {
+                        candidate.remove(*key);
+                    }
+                }
+            }
+            frame.to_string().into_bytes()
+        }
+    }
 }
 
-pub(crate) async fn chat_stream(
+fn value_at<'a>(value: &'a mut Value, path: &[PathSeg]) -> Option<&'a mut Value> {
+    path.iter().try_fold(value, |v, seg| match seg {
+        PathSeg::Key(k) => v.get_mut(k.as_str()),
+        PathSeg::Index(i) => v.get_mut(*i),
+    })
+}
+
+fn splice_body(
+    raw: &[u8],
+    texts: &[(Vec<PathSeg>, String)],
+    values: &[(Vec<PathSeg>, String)],
+    rewritten: &[usize],
+) -> Result<Vec<u8>, crate::json_splice::SpliceError> {
+    let mut out = raw.to_vec();
+    if !texts.is_empty() {
+        let at = std::cell::Cell::new(None);
+        if let Some(b) = crate::json_splice::rewrite_string_values(
+            &out,
+            |p| {
+                at.set(texts.iter().position(|(q, _)| q == p));
+                at.get().is_some()
+            },
+            |_| at.get().map(|i| texts[i].1.clone()),
+        )? {
+            out = b;
+        }
+    }
+    if !values.is_empty() {
+        if let Some(b) = crate::json_splice::replace_values(&out, |p| {
+            values.iter().find(|(q, _)| q == p).map(|(_, v)| v.clone())
+        })? {
+            out = b;
+        }
+    }
+    if !rewritten.is_empty() {
+        if let Some(b) = crate::json_splice::remove_members(&out, |p| {
+            matches!(p, [c, PathSeg::Index(i), key]
+                if c.is_key("candidates") && rewritten.contains(i)
+                    && LOGPROBS_KEYS.iter().any(|k| key.is_key(k)))
+        })? {
+            out = b;
+        }
+    }
+    Ok(out)
+}
+
+/// One SSE frame of a native stream.
+pub(crate) struct Frame {
+    /// The frame as the client receives it: the upstream's bytes, with
+    /// each thought signature tagged for the key that issued it.
+    pub(crate) raw: Vec<u8>,
+    /// What the frame reports, read as the chat relay reads a stream's
+    /// chunks; none for a frame without data.
+    pub(crate) chunks: Vec<ChatChunk>,
+    /// Google's error, which the frame carries in place of a response.
+    pub(crate) error: Option<BridgeError>,
+}
+
+pub(crate) type FrameStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<Frame, BridgeError>> + Send>>;
+
+/// Stream a native response frame by frame, each as the upstream sent it.
+pub(crate) async fn frames(
     ctx: &BridgeContext,
     body: &Value,
     platform: Option<&dyn Bridge>,
-) -> Result<ChatChunkStream, BridgeError> {
+) -> Result<FrameStream, BridgeError> {
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
@@ -724,46 +803,102 @@ pub(crate) async fn chat_stream(
         platform,
     )
     .await?;
-    let provider_key = ctx.provider_key_id.clone();
+    let origin = aisix_gateway::tool_calls::thought_signature_origin(&ctx.provider_key_id);
     let tier = gemini_header_service_tier(resp.headers());
     let mut end = gemini_chat::StreamEnd::for_response(&resp);
     let mut bytes = aisix_gateway::upstream_sse_stream(resp);
     let stream = async_stream::try_stream! {
-        let mut decoder = SseDecoder::new();
+        let mut splitter = SseFrameSplitter::new(aisix_gateway::sse::MAX_SSE_FRAME_BYTES);
         let mut next_tool = HashMap::new();
         loop {
             let item = bytes.next().await;
             let eof = item.is_none();
-            let events = match item {
-                Some(Ok(chunk)) => decoder.feed(chunk.as_ref()),
-                Some(Err(err)) if end.tolerates(&err, &decoder) => break,
+            let mut raws = Vec::new();
+            let mut overflow = None;
+            match item {
+                Some(Ok(chunk)) => {
+                    splitter.push(&chunk);
+                    loop {
+                        match splitter.next_frame() {
+                            Ok(Some(frame)) => raws.push(frame),
+                            Ok(None) => break,
+                            Err(e) => {
+                                overflow = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) if end.tolerates_at(&err, splitter.at_frame_boundary()) => break,
                 Some(Err(err)) => Err(BridgeError::http_transport(&err))?,
-                None => decoder.finish().map(|e| e.into_iter().collect()),
-            }.map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
-            for event in events {
-                let SseEvent::Data(data) = event else {continue};
-                let raw: Value = serde_json::from_str(&data)
-                    .map_err(|e| BridgeError::UpstreamDecode(format!("Gemini SSE data: {e}")))?;
-                end.observe(&data);
-                for chunk in chunks(raw, &mut next_tool, &provider_key)? {
-                    yield chunk.with_fallback_service_tier(&tier);
+                None => {
+                    let rest = splitter.take_rest();
+                    if !rest.is_empty() {
+                        raws.push(rest);
+                    }
                 }
             }
-            if eof {break;}
+            for raw in raws {
+                let frame = read_frame(raw, &mut end, &mut next_tool, origin.as_deref(), &tier)?;
+                let failed = frame.error.is_some();
+                yield frame;
+                if failed {
+                    return;
+                }
+            }
+            if let Some(e) = overflow {
+                Err(BridgeError::UpstreamDecode(e.to_string()))?;
+            }
+            if eof {
+                break;
+            }
         }
     };
     Ok(Box::pin(stream))
 }
 
-fn chunks(
-    mut frame: Value,
+fn read_frame(
+    raw: Vec<u8>,
+    end: &mut gemini_chat::StreamEnd,
     next_tool: &mut HashMap<u32, (u64, bool)>,
-    provider_key: &str,
-) -> Result<Vec<ChatChunk>, BridgeError> {
-    if let Some(err) = in_band_error(&mut frame) {
-        return Err(err);
+    origin: Option<&str>,
+    tier: &Option<ServiceTier>,
+) -> Result<Frame, BridgeError> {
+    let Some(SseEvent::Data(data)) = aisix_gateway::sse::decode_event(&raw) else {
+        return Ok(Frame {
+            raw,
+            chunks: Vec::new(),
+            error: None,
+        });
+    };
+    let mut value: Value = serde_json::from_str(&data)
+        .map_err(|e| BridgeError::UpstreamDecode(format!("Gemini SSE data: {e}")))?;
+    end.observe(&data);
+    if let Some(error) = in_band_error(&mut value) {
+        return Ok(Frame {
+            raw,
+            chunks: Vec::new(),
+            error: Some(error),
+        });
     }
-    let (usage, tier) = usage(&frame)?;
+    let chunks = chunks(&value, next_tool)?
+        .into_iter()
+        .map(|c| c.with_fallback_service_tier(tier))
+        .collect();
+    let raw = crate::model_echo::splice_sse_frame(&raw, |payload| tag_signatures(payload, origin))
+        .unwrap_or(raw);
+    Ok(Frame {
+        raw,
+        chunks,
+        error: None,
+    })
+}
+
+fn chunks(
+    frame: &Value,
+    next_tool: &mut HashMap<u32, (u64, bool)>,
+) -> Result<Vec<ChatChunk>, BridgeError> {
+    let (usage, tier) = usage(frame)?;
     let base = ChatChunk {
         id: frame["responseId"].as_str().unwrap_or_default().to_owned(),
         model: frame["modelVersion"]
@@ -779,113 +914,175 @@ fn chunks(
         service_tier: tier.clone(),
     };
     let mut out = Vec::new();
-    if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {
-        for (position, mut candidate) in std::mem::take(candidates).into_iter().enumerate() {
-            tag_signatures(&mut candidate, provider_key);
-            let mut chunk = base.clone();
-            chunk.choice_index = candidate["index"].as_u64().unwrap_or(position as u64) as u32;
-            let mut msg = project(&mut candidate);
-            let calls = msg.extra.remove("tool_calls").and_then(|v| match v {
-                Value::Array(calls) => Some(calls),
+    let candidates = frame.get("candidates").and_then(Value::as_array);
+    for (position, candidate) in candidates.into_iter().flatten().enumerate() {
+        let mut chunk = base.clone();
+        chunk.choice_index = candidate["index"].as_u64().unwrap_or(position as u64) as u32;
+        let mut msg = project(candidate);
+        let calls = msg.extra.remove("tool_calls").and_then(|v| match v {
+            Value::Array(calls) => Some(calls),
+            _ => None,
+        });
+        if has_client_calls(candidate) {
+            next_tool.entry(chunk.choice_index).or_default().1 = true;
+        }
+        chunk.finish_reason = candidate["finishReason"].as_str().map(|_| {
+            finish(
+                candidate,
+                next_tool
+                    .get(&chunk.choice_index)
+                    .is_some_and(|(_, saw)| *saw),
+            )
+        });
+        chunk.delta.content = msg.content;
+        chunk.delta.reasoning_content =
+            msg.extra.remove("reasoning_content").and_then(|v| match v {
+                Value::String(s) => Some(s),
                 _ => None,
             });
-            let saw_call = has_client_calls(&candidate);
-            if saw_call {
-                next_tool.entry(chunk.choice_index).or_default().1 = true;
+        chunk.delta.tool_calls = calls.map(|mut calls| {
+            let (index, _) = next_tool.entry(chunk.choice_index).or_default();
+            for call in &mut calls {
+                call["index"] = (*index).into();
+                *index += 1;
             }
-            chunk.finish_reason = candidate["finishReason"].as_str().map(|_| {
-                finish(
-                    &candidate,
-                    next_tool
-                        .get(&chunk.choice_index)
-                        .is_some_and(|(_, saw)| *saw),
-                )
-            });
-            chunk.delta.content = msg.content;
-            chunk.delta.reasoning_content =
-                msg.extra.remove("reasoning_content").and_then(|v| match v {
-                    Value::String(s) => Some(s),
-                    _ => None,
-                });
-            chunk.delta.tool_calls = calls.map(|mut calls| {
-                let (index, _) = next_tool.entry(chunk.choice_index).or_default();
-                for call in &mut calls {
-                    call["index"] = (*index).into();
-                    *index += 1;
-                }
-                calls
-            });
-            chunk.delta.extra.insert(CANDIDATE.into(), candidate);
-            out.push(chunk);
-        }
+            calls
+        });
+        out.push(chunk);
     }
     if out.is_empty() {
         out.push(base);
     }
-    let last = out.last_mut().expect("at least one chunk per Gemini frame");
-    last.usage = usage;
-    last.delta.extra.insert(FRAME.into(), frame);
+    out.last_mut()
+        .expect("at least one chunk per Gemini frame")
+        .usage = usage;
     Ok(out)
 }
 
-/// Make `front`, the first part of `rest`'s text split off for an earlier
-/// release, render as a frame of its own: a candidate with `rest`'s index,
-/// role and answer-text parts only, in a frame naming the response. `rest`
-/// keeps everything else — finish reason, thoughts, tool calls, metadata.
-pub(crate) fn split_front(front: &mut ChatChunk, rest: &ChatChunk) {
-    let Some(candidate) = rest.delta.extra.get(CANDIDATE) else {
-        return;
-    };
-    let parts: Vec<Value> = candidate
-        .pointer("/content/parts")
-        .and_then(Value::as_array)
-        .into_iter()
+/// What a native frame carries for an output guardrail window: each
+/// candidate's answer text on a channel of its own (thoughts are never
+/// read), and the text of any tool call it makes. Parts are not
+/// re-split: a frame with answer text goes out whole, thoughts included.
+pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
+    use crate::sse_window::{FrameClass, Logprobs, TextSlot};
+    let mut slots = Vec::new();
+    let mut tool = String::new();
+    let mut thought = false;
+    let candidates = v.get("candidates").and_then(Value::as_array);
+    for (c, candidate) in candidates.into_iter().flatten().enumerate() {
+        let key = candidate["index"].as_u64().unwrap_or(c as u64).to_string();
+        for (j, part) in parts(candidate).iter().enumerate() {
+            if part["thought"] == true {
+                thought = true;
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                slots.push(TextSlot {
+                    key: key.clone(),
+                    text: text.to_owned(),
+                    path: part_path(c, j, &["text"]),
+                    logprobs: Logprobs::Members {
+                        at: vec![PathSeg::Key("candidates".into()), PathSeg::Index(c)],
+                        keys: LOGPROBS_KEYS,
+                    },
+                });
+            }
+            if let Some((key, child)) = super::request::execution_slot(part) {
+                tool.push_str(&part[key][child].to_string());
+            }
+            if let Some(call) = part.get("functionCall") {
+                tool.push_str(call["name"].as_str().unwrap_or_default());
+                if let Some(args) = call.get("args") {
+                    tool.push_str(&args.to_string());
+                }
+            }
+        }
+    }
+    let tool = (!tool.is_empty()).then_some(tool);
+    match (slots.is_empty(), tool) {
+        (false, tool) => FrameClass::Text { slots, tool },
+        (true, Some(tool)) => FrameClass::Tool(tool),
+        (true, None) if thought => FrameClass::Reasoning,
+        _ => FrameClass::Other,
+    }
+}
+
+/// The answer text the frames of `raw` carry, in order.
+pub(crate) fn frames_text(raw: &[u8]) -> String {
+    crate::sse_window::split_frames(raw)
+        .iter()
+        .filter_map(|f| {
+            let payload = crate::redact::frame_payload(f)?;
+            serde_json::from_str::<Value>(payload.trim()).ok()
+        })
+        .flat_map(|v| match frame_class(&v) {
+            crate::sse_window::FrameClass::Text { slots, .. } => {
+                slots.into_iter().map(|s| s.text).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Mask the held frames of a native stream whole with `chain`'s output
+/// rules: each candidate's answer text across the frames that carried it,
+/// and each tool call's arguments or code as the chat relay masks them.
+/// Thoughts are never read. `None` when nothing was masked.
+pub(crate) fn redact_frames(
+    chain: &dyn aisix_guardrails::Guardrail,
+    raw: &[u8],
+) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
+    if !chain.redacts_output() {
+        return None;
+    }
+    let (out, mut counts) = crate::sse_window::redact_frames(raw, frame_class, chain)
+        .unwrap_or_else(|| (raw.to_vec(), crate::redact::RedactionCounts::new()));
+    let out = crate::model_echo::splice_sse_buffer(&out, |payload| {
+        let frame: Value = serde_json::from_slice(payload).ok()?;
+        let mut masked: Vec<(Vec<PathSeg>, String)> = Vec::new();
+        let candidates = frame.get("candidates").and_then(Value::as_array);
+        for (c, candidate) in candidates.into_iter().flatten().enumerate() {
+            for (j, part) in parts(candidate).iter().enumerate() {
+                let mut sites: Vec<(Vec<PathSeg>, &Value)> = Vec::new();
+                if let Some((key, child)) = super::request::execution_slot(part) {
+                    sites.push((part_path(c, j, &[key, child]), &part[key][child]));
+                }
+                if let Some(call) = part.get("functionCall") {
+                    crate::redact::offer_tool_name(
+                        chain,
+                        crate::redact::Direction::Output,
+                        call.get("name"),
+                    );
+                    if let Some(args) = call.get("args") {
+                        sites.push((part_path(c, j, &["functionCall", "args"]), args));
+                    }
+                }
+                for (path, value) in sites {
+                    let mut value = value.clone();
+                    let mut local = crate::redact::RedactionCounts::new();
+                    crate::redact::redact_value_strings(
+                        chain,
+                        crate::redact::Direction::Output,
+                        &mut value,
+                        &mut local,
+                    );
+                    if !local.is_empty() {
+                        crate::redact::merge_counts(&mut counts, local);
+                        masked.push((path, value.to_string()));
+                    }
+                }
+            }
+        }
+        if masked.is_empty() {
+            return None;
+        }
+        crate::json_splice::replace_values(payload, |p| {
+            masked.iter().find(|(q, _)| q == p).map(|(_, v)| v.clone())
+        })
+        .ok()
         .flatten()
-        .filter(|p| p["thought"] != true && p.get("text").is_some_and(Value::is_u64))
-        .map(|p| json!({"text": p["text"]}))
-        .collect();
-    let mut content = json!({"parts": parts});
-    if let Some(role) = candidate.pointer("/content/role") {
-        content["role"] = role.clone();
-    }
-    let mut front_candidate = json!({"content": content});
-    if let Some(index) = candidate.get("index") {
-        front_candidate["index"] = index.clone();
-    }
-    let frame = rest.delta.extra.get(FRAME);
-    let mut front_frame = json!({});
-    for key in ["responseId", "modelVersion"] {
-        if let Some(v) = frame.and_then(|f| f.get(key)) {
-            front_frame[key] = v.clone();
-        }
-    }
-    front.delta.extra.insert(CANDIDATE.into(), front_candidate);
-    front.delta.extra.insert(FRAME.into(), front_frame);
-}
-
-#[derive(Default)]
-pub(crate) struct ChunkRenderer {
-    candidates: Vec<Value>,
-}
-
-impl ChunkRenderer {
-    pub(crate) fn render(&mut self, chunk: &ChatChunk) -> Option<Value> {
-        let delta = &chunk.delta;
-        if let Some(mut candidate) = delta.extra.get(CANDIDATE).cloned() {
-            restore(
-                &mut candidate,
-                delta.content.as_deref().unwrap_or_default(),
-                delta.reasoning_content.as_deref().unwrap_or_default(),
-                delta.tool_calls.as_deref().unwrap_or_default(),
-            );
-            self.candidates.push(candidate);
-        }
-        let mut frame = delta.extra.get(FRAME)?.clone();
-        if !self.candidates.is_empty() {
-            frame["candidates"] = std::mem::take(&mut self.candidates).into();
-        }
-        Some(frame)
-    }
+    });
+    (!counts.is_empty()).then_some((out, counts))
 }
 
 #[cfg(test)]

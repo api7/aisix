@@ -159,10 +159,6 @@ fn walk_window_release(
     (pending.len(), None)
 }
 
-/// Re-render the front part split off a held chunk for a wire whose frame
-/// carries more than the delta (a native Gemini candidate).
-pub(crate) type SplitFront = fn(&mut ChatChunk, &ChatChunk);
-
 /// Take what a window release gives out from the front of `pending`: the
 /// chunks it covers whole, then the front part of the chunk it splits. A
 /// masked channel's text goes on its first released chunk, empty on the rest.
@@ -170,7 +166,6 @@ fn take_window_release(
     pending: &mut Vec<ChatChunk>,
     release: &BTreeMap<WindowKey, Released>,
     hold_tools: bool,
-    split_front: Option<SplitFront>,
 ) -> Vec<ChatChunk> {
     let limits = release.iter().map(|(k, r)| (*k, r.bytes)).collect();
     let (whole, split) = walk_window_release(pending, &limits, hold_tools);
@@ -212,9 +207,6 @@ fn take_window_release(
                     .extra
                     .insert("refusal".into(), text.drain(..n).collect::<String>().into());
             }
-        }
-        if let Some(split_front) = split_front {
-            split_front(&mut front, rest);
         }
         out.push(front);
     }
@@ -283,23 +275,17 @@ pub(crate) struct ChunkWindow {
     hold_tools: bool,
     cap: Option<(usize, bool)>,
     held: HeldBuffer,
-    split_front: Option<SplitFront>,
 }
 
 impl ChunkWindow {
     /// `None` unless `policy` — `chain`'s — is a window.
-    pub(crate) fn new(
-        chain: &Arc<dyn Guardrail>,
-        policy: &StreamOutputPolicy,
-        split_front: Option<SplitFront>,
-    ) -> Option<Self> {
+    pub(crate) fn new(chain: &Arc<dyn Guardrail>, policy: &StreamOutputPolicy) -> Option<Self> {
         let hold = WindowHold::new(chain, policy)?;
         Some(Self {
             hold_tools: hold.holds_tail(),
             hold,
             cap: policy.hold_cap(),
             held: HeldBuffer::default(),
-            split_front,
         })
     }
 
@@ -396,7 +382,7 @@ impl ChunkWindow {
             got
         });
         crate::redact::merge_counts(counts, c);
-        let out = take_window_release(pending, &released, hold_calls, self.split_front);
+        let out = take_window_release(pending, &released, hold_calls);
         if self.hold_tools {
             self.held = HeldBuffer::default();
             for c in pending.iter() {

@@ -24,14 +24,37 @@ use crate::json_splice::PathSeg;
 use crate::redact::RedactionCounts;
 use crate::stream_window::{Released, WindowHold};
 
+/// One text a frame carries: on channel `key`, at the string `path` selects
+/// in the payload.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextSlot {
+    pub(crate) key: String,
+    pub(crate) text: String,
+    pub(crate) path: Vec<PathSeg>,
+    /// What describes this text's tokens, dropped once a mask rewrites it.
+    pub(crate) logprobs: Logprobs,
+}
+
+/// Where a frame carries the log probabilities of a text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Logprobs {
+    /// A `logprobs` array beside the text, which goes out empty.
+    Beside,
+    /// Members `keys` of the object at `at`, which go out removed.
+    Members {
+        at: Vec<PathSeg>,
+        keys: &'static [&'static str],
+    },
+}
+
 /// What a frame carries, as the relay's [`Classify`] reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FrameClass {
-    /// Text on channel `key`, at the string `path` selects in the payload.
+    /// Text, possibly on several channels, and the text of a tool call the
+    /// same frame carries, if any.
     Text {
-        key: String,
-        text: String,
-        path: &'static [&'static str],
+        slots: Vec<TextSlot>,
+        tool: Option<String>,
     },
     /// Reasoning (thinking), which no output guardrail reads: it waits for
     /// nothing but what is held ahead of it.
@@ -42,6 +65,36 @@ pub(crate) enum FrameClass {
     Tool(String),
     /// Anything else: no text, goes out in order.
     Other,
+}
+
+impl FrameClass {
+    /// A frame carrying one text, on channel `key` at `path`, with its
+    /// `logprobs` beside it.
+    pub(crate) fn text(key: String, text: String, path: &[&str]) -> Self {
+        Self::Text {
+            slots: vec![TextSlot {
+                key,
+                text,
+                path: path_of(path),
+                logprobs: Logprobs::Beside,
+            }],
+            tool: None,
+        }
+    }
+
+    fn slots(&self) -> &[TextSlot] {
+        match self {
+            Self::Text { slots, .. } => slots,
+            _ => &[],
+        }
+    }
+
+    fn tool(&self) -> Option<&str> {
+        match self {
+            Self::Tool(t) | Self::Text { tool: Some(t), .. } => Some(t),
+            _ => None,
+        }
+    }
 }
 
 /// A frame whose payload is not one JSON document: nothing can mask it, so
@@ -65,11 +118,49 @@ struct Held {
 }
 
 impl Held {
-    fn text(&self) -> Option<(&str, &str)> {
-        match &self.class {
-            FrameClass::Text { key, text, .. } => Some((key, text)),
-            _ => None,
+    fn slots(&self) -> &[TextSlot] {
+        self.class.slots()
+    }
+
+    /// Each text slot on channel `key` of `frames`, as (frame, slot).
+    fn sites(frames: &[Held], key: &str) -> Vec<(usize, usize)> {
+        let mut at = Vec::new();
+        for (i, h) in frames.iter().enumerate() {
+            for (j, slot) in h.slots().iter().enumerate() {
+                if slot.key == key {
+                    at.push((i, j));
+                }
+            }
         }
+        at
+    }
+
+    /// The channels of `frames`, in the order they first appear.
+    fn keys(frames: &[Held]) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for slot in frames.iter().flat_map(Held::slots) {
+            if !keys.contains(&slot.key) {
+                keys.push(slot.key.clone());
+            }
+        }
+        keys
+    }
+}
+
+/// Spread `masked`, the rewrite of channel `key`'s text over `frames`, back
+/// over the slots that carried it.
+fn place(frames: &mut [Held], key: &str, masked: &str) {
+    let at = Held::sites(frames, key);
+    let texts: Vec<&str> = at
+        .iter()
+        .map(|&(i, j)| frames[i].slots()[j].text.as_str())
+        .collect();
+    if texts.concat() == masked {
+        return;
+    }
+    let parts = distribute(&texts, masked);
+    for ((i, j), part) in at.into_iter().zip(parts) {
+        set_text(&mut frames[i], j, part);
     }
 }
 
@@ -223,46 +314,44 @@ impl FrameWindow {
             return FrameStep::Send(Vec::new());
         }
         let class = self.classify(&raw);
-        let passes = match &class {
-            FrameClass::Reasoning | FrameClass::Other => self.pending.is_empty(),
-            FrameClass::Text { text, .. } => text.is_empty() && self.pending.is_empty(),
-            FrameClass::Tool(_) => false,
-        };
-        match &class {
-            FrameClass::Text { key, text, .. } => {
-                self.hold.push(key.clone(), text);
-                self.sent
-                    .entry(key.clone())
-                    .or_default()
-                    .upstream
-                    .push_str(text);
-            }
-            FrameClass::Tool(text) => {
-                if let Some(over) = self.push_tool_text(text, bypass) {
-                    return over;
+        let passes = self.pending.is_empty()
+            && match &class {
+                FrameClass::Reasoning | FrameClass::Other => true,
+                FrameClass::Text { slots, tool } => {
+                    tool.is_none() && slots.iter().all(|s| s.text.is_empty())
                 }
+                FrameClass::Tool(_) => false,
+            };
+        for slot in class.slots() {
+            self.hold.push(slot.key.clone(), &slot.text);
+            self.sent
+                .entry(slot.key.clone())
+                .or_default()
+                .upstream
+                .push_str(&slot.text);
+        }
+        if let Some(text) = class.tool() {
+            if let Some(over) = self.push_tool_text(text, bypass) {
+                return over;
             }
-            _ => {}
         }
         if passes {
             let mut out = raw;
             if class == FrameClass::Other {
                 self.fix_aggregate(&mut out);
             }
-            if let FrameClass::Text { key, text, .. } = &class {
+            for slot in class.slots() {
                 self.sent
-                    .entry(key.clone())
+                    .entry(slot.key.clone())
                     .or_default()
                     .client
-                    .push_str(text);
+                    .push_str(&slot.text);
             }
             return FrameStep::Send(out);
         }
         if self.hold_tools {
-            let content = match &class {
-                FrameClass::Text { text, .. } | FrameClass::Tool(text) => text.len(),
-                _ => 0,
-            };
+            let content = class.slots().iter().map(|s| s.text.len()).sum::<usize>()
+                + class.tool().map_or(0, str::len);
             self.held.hold(content, raw.len());
         }
         self.gauge.add(raw.len());
@@ -358,18 +447,21 @@ impl FrameWindow {
         let walk = |limits: &BTreeMap<String, usize>| {
             let mut used: BTreeMap<String, usize> = BTreeMap::new();
             let mut whole = 0;
-            for h in pending {
-                if hold_calls && matches!(h.class, FrameClass::Tool(_)) {
+            'frames: for h in pending {
+                if hold_calls && h.class.tool().is_some() {
                     break;
                 }
-                if let Some((key, text)) = h.text() {
+                let mut next = used.clone();
+                for slot in h.slots() {
+                    let key = &slot.key;
                     let room =
-                        limits.get(key).copied().unwrap_or(0) - used.get(key).copied().unwrap_or(0);
-                    if text.len() > room {
-                        break;
+                        limits.get(key).copied().unwrap_or(0) - next.get(key).copied().unwrap_or(0);
+                    if slot.text.len() > room {
+                        break 'frames;
                     }
-                    *used.entry(key.to_owned()).or_default() += text.len();
+                    *next.entry(key.to_owned()).or_default() += slot.text.len();
                 }
+                used = next;
                 whole += 1;
             }
             (whole, used)
@@ -387,25 +479,18 @@ impl FrameWindow {
     /// masked text spliced into the frames that carried it.
     fn emit(&mut self, mut frames: Vec<Held>, released: &BTreeMap<String, Released>) -> Vec<u8> {
         for (key, r) in released {
-            let Some(masked) = r.masked.as_deref() else {
-                continue;
-            };
-            let at: Vec<usize> = (0..frames.len())
-                .filter(|&i| frames[i].text().is_some_and(|(k, _)| k == key))
-                .collect();
-            let texts: Vec<&str> = at.iter().map(|&i| frames[i].text().unwrap().1).collect();
-            let parts = distribute(&texts, masked);
-            for (i, part) in at.into_iter().zip(parts) {
-                set_text(&mut frames[i], part);
+            if let Some(masked) = r.masked.as_deref() {
+                place(&mut frames, key, masked);
             }
         }
         let mut out = Vec::new();
         for mut h in frames {
-            if let Some((key, text)) = h.text() {
-                let client = &mut self.sent.entry(key.to_owned()).or_default().client;
-                client.push_str(text);
-                self.wire_text.push_str(text);
-            } else if h.class == FrameClass::Other {
+            for slot in h.slots() {
+                let client = &mut self.sent.entry(slot.key.clone()).or_default().client;
+                client.push_str(&slot.text);
+                self.wire_text.push_str(&slot.text);
+            }
+            if h.class == FrameClass::Other {
                 self.fix_aggregate(&mut h.raw);
             }
             out.extend_from_slice(&h.raw);
@@ -439,8 +524,8 @@ impl FrameWindow {
         self.place_held_rewrites();
         self.pending
             .iter()
-            .filter_map(Held::text)
-            .map(|(_, t)| t)
+            .flat_map(Held::slots)
+            .map(|s| s.text.as_str())
             .collect()
     }
 
@@ -449,9 +534,9 @@ impl FrameWindow {
     pub(crate) fn text_of(&self, raw: &[u8]) -> String {
         split_frames(raw)
             .iter()
-            .filter_map(|f| match self.classify(f) {
-                FrameClass::Text { text, .. } => Some(text),
-                _ => None,
+            .flat_map(|f| match self.classify(f) {
+                FrameClass::Text { slots, .. } => slots.into_iter().map(|s| s.text).collect(),
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -462,17 +547,7 @@ impl FrameWindow {
         let (views, counts) = self.hold.held_rewrites();
         crate::redact::merge_counts(&mut self.counts, counts);
         for (key, view) in views {
-            let at: Vec<usize> = (0..self.pending.len())
-                .filter(|&i| self.pending[i].text().is_some_and(|(k, _)| *k == key))
-                .collect();
-            let texts: Vec<&str> = at
-                .iter()
-                .map(|&i| self.pending[i].text().unwrap().1)
-                .collect();
-            let parts = distribute(&texts, &view);
-            for (i, part) in at.into_iter().zip(parts) {
-                set_text(&mut self.pending[i], part);
-            }
+            place(&mut self.pending, &key, &view);
         }
         self.sync_gauge();
     }
@@ -496,9 +571,9 @@ impl FrameWindow {
     /// Whether a held frame carries text, which the end-of-stream segment
     /// pass reads even when no member had anything left to scan.
     pub(crate) fn holds_text(&self) -> bool {
-        self.pending.iter().any(|h| {
-            h.text().is_some_and(|(_, t)| !t.is_empty()) || matches!(h.class, FrameClass::Tool(_))
-        })
+        self.pending
+            .iter()
+            .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || h.class.tool().is_some())
     }
 
     /// Whether the stream carried any text or tool call, held or sent.
@@ -545,40 +620,21 @@ impl FrameWindow {
                 raw: f,
             })
             .collect();
-        if was.len() != now.len()
-            || was
-                .iter()
-                .zip(&now)
-                .any(|(a, b)| a.text().map(|(k, _)| k) != b.text().map(|(k, _)| k))
-        {
+        let keys_of = |h: &Held| h.slots().iter().map(|s| s.key.clone()).collect::<Vec<_>>();
+        if was.len() != now.len() || was.iter().zip(&now).any(|(a, b)| keys_of(a) != keys_of(b)) {
             return rewritten;
         }
-        let mut keys: Vec<String> = Vec::new();
-        for h in &was {
-            if let Some((k, _)) = h.text() {
-                if !keys.iter().any(|x| x == k) {
-                    keys.push(k.to_owned());
-                }
-            }
-        }
-        for key in keys {
-            let at: Vec<usize> = (0..was.len())
-                .filter(|&i| was[i].text().is_some_and(|(k, _)| k == key))
+        for key in Held::keys(&was) {
+            let masked: String = Held::sites(&now, &key)
+                .into_iter()
+                .map(|(i, j)| now[i].slots()[j].text.as_str())
                 .collect();
-            let masked: String = at.iter().map(|&i| now[i].text().unwrap().1).collect();
-            let texts: Vec<&str> = at.iter().map(|&i| was[i].text().unwrap().1).collect();
-            if texts.concat() == masked {
-                continue;
-            }
-            let parts = distribute(&texts, &masked);
-            for (i, part) in at.into_iter().zip(parts) {
-                set_text(&mut was[i], part);
-            }
+            place(&mut was, &key, &masked);
         }
         was.into_iter()
             .zip(now)
             .flat_map(|(a, b)| match a.class {
-                FrameClass::Text { .. } | FrameClass::Reasoning => a.raw,
+                FrameClass::Text { tool: None, .. } | FrameClass::Reasoning => a.raw,
                 _ => b.raw,
             })
             .collect()
@@ -593,15 +649,13 @@ impl FrameWindow {
             })
             .collect();
         let mut text = String::new();
-        for h in &held {
-            if let Some((key, t)) = h.text() {
-                self.sent
-                    .entry(key.to_owned())
-                    .or_default()
-                    .client
-                    .push_str(t);
-                text.push_str(t);
-            }
+        for slot in held.iter().flat_map(Held::slots) {
+            self.sent
+                .entry(slot.key.clone())
+                .or_default()
+                .client
+                .push_str(&slot.text);
+            text.push_str(&slot.text);
         }
         let changed = self.changed(Some(mask));
         let mut out = Vec::with_capacity(raw.len());
@@ -706,27 +760,16 @@ pub(crate) fn redact_frames(
             Held { raw: f, class }
         })
         .collect();
-    let mut keys: Vec<String> = Vec::new();
-    for h in &frames {
-        if let Some((k, _)) = h.text() {
-            if !keys.iter().any(|x| x == k) {
-                keys.push(k.to_owned());
-            }
-        }
-    }
     let mut counts = crate::redact::RedactionCounts::new();
-    for key in keys {
-        let at: Vec<usize> = (0..frames.len())
-            .filter(|&i| frames[i].text().is_some_and(|(k, _)| k == key))
+    for key in Held::keys(&frames) {
+        let text: String = Held::sites(&frames, &key)
+            .into_iter()
+            .map(|(i, j)| frames[i].slots()[j].text.as_str())
             .collect();
-        let texts: Vec<&str> = at.iter().map(|&i| frames[i].text().unwrap().1).collect();
-        let Some(r) = chain.redact_output_text(&texts.concat()) else {
+        let Some(r) = chain.redact_output_text(&text) else {
             continue;
         };
-        let parts = distribute(&texts, &r.text);
-        for (i, part) in at.into_iter().zip(parts) {
-            set_text(&mut frames[i], part);
-        }
+        place(&mut frames, &key, &r.text);
         crate::redact::merge_counts(&mut counts, r.counts);
     }
     if counts.is_empty() {
@@ -735,24 +778,22 @@ pub(crate) fn redact_frames(
     Some((frames.into_iter().flat_map(|h| h.raw).collect(), counts))
 }
 
-/// Set a text frame's text to `new`, splicing it into the frame's bytes.
-fn set_text(h: &mut Held, new: String) {
-    let FrameClass::Text { text, path, .. } = &mut h.class else {
+/// Set text slot `slot` of a frame to `new`, splicing it into the frame's
+/// bytes.
+fn set_text(h: &mut Held, slot: usize, new: String) {
+    let FrameClass::Text { slots, .. } = &mut h.class else {
         return;
     };
-    if *text == new {
+    let Some(s) = slots.get_mut(slot) else {
+        return;
+    };
+    if s.text == new {
         return;
     }
-    let path: &'static [&'static str] = path;
     let spliced = crate::model_echo::splice_sse_frame(&h.raw, |payload| {
         crate::json_splice::rewrite_string_values(
             payload,
-            |p| {
-                p.len() == path.len()
-                    && p.iter()
-                        .zip(path)
-                        .all(|(seg, key)| matches!(seg, PathSeg::Key(k) if k == key))
-            },
+            |p| p == s.path.as_slice(),
             |_| Some(new.clone()),
         )
         .ok()
@@ -760,21 +801,41 @@ fn set_text(h: &mut Held, new: String) {
     });
     match spliced {
         Some(raw) => {
-            h.raw = drop_frame_logprobs(raw, &[path_of(&path[..path.len() - 1])]);
-            *text = new;
+            h.raw = match &s.logprobs {
+                Logprobs::Beside => {
+                    drop_frame_logprobs(raw, &[s.path[..s.path.len() - 1].to_vec()])
+                }
+                Logprobs::Members { at, keys } => drop_members(raw, at, keys),
+            };
+            s.text = new;
         }
         // A payload the splice cannot read: no text of it goes out.
         None => {
             h.raw.clear();
-            text.clear();
+            for s in slots {
+                s.text.clear();
+            }
         }
     }
+}
+
+/// Remove members `keys` of the object at `at` in a frame's payload.
+fn drop_members(raw: Vec<u8>, at: &[PathSeg], keys: &[&str]) -> Vec<u8> {
+    crate::model_echo::splice_sse_frame(&raw, |payload| {
+        crate::json_splice::remove_members(payload, |p| {
+            p.split_last()
+                .is_some_and(|(last, parent)| parent == at && keys.iter().any(|k| last.is_key(k)))
+        })
+        .ok()
+        .flatten()
+    })
+    .unwrap_or(raw)
 }
 
 /// Split `masked`, the rewrite of `texts` joined, back over the texts: each
 /// rewritten span goes to the text it starts in, and the rest of every text
 /// is kept as it was. Unaligned, the whole rewrite goes on the first text.
-fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
+pub(crate) fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
     let joined: String = texts.concat();
     let Some(spans) = aisix_guardrails::align_rewrite(&joined, masked) else {
         return texts
