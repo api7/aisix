@@ -296,8 +296,9 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
     /// whole response, which is held until it is scanned. In `window` mode it
-    /// caps the tool-call arguments, which are kept to the end of the
-    /// response so that every window scan reads them, and, when a `pii` row
+    /// caps the tool calls' names and arguments, which are kept to the end
+    /// of the response so that every window scan reads them, and, when a
+    /// `pii` row
     /// or an `aliyun_ai_guardrail` or `custom` row (both can mask) in
     /// `window` mode also applies, everything the relay still holds: text
     /// not yet released, including text still waiting for a window scan,
@@ -308,7 +309,7 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// still streaming (they do not parse yet): the output behind such a call
     /// waits for it to complete, and everything held then counts against the
     /// cap, less the held arguments of the calls still streaming, which the
-    /// cap on tool-call arguments bounds. On a passthrough route the cap
+    /// cap on tool calls bounds. On a passthrough route the cap
     /// applies to everything held, in either mode.
     /// One cap applies per request, taken from the output guardrails that
     /// can block or mask (a row with `enforcement_mode: monitor` sets none):
@@ -323,13 +324,16 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
     /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls already complete and the tool-call arguments within the cap are
-    /// scanned at once, text is still scanned by window, and only the
-    /// tool-call arguments past the cap go out unscanned (a call cut off
+    /// calls already complete and the tool calls' names and arguments within
+    /// the cap are scanned at once, text is still scanned by window, and only
+    /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
-    /// reasoning that are held; SSE and JSON framing is not counted.
+    /// reasoning that are held; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -442,8 +446,9 @@ pub struct AliyunTextModerationConfig {
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
     /// whole response, which is held until it is scanned. In `window` mode it
-    /// caps the tool-call arguments, which are kept to the end of the
-    /// response so that every window scan reads them, and, when a `pii` row
+    /// caps the tool calls' names and arguments, which are kept to the end
+    /// of the response so that every window scan reads them, and, when a
+    /// `pii` row
     /// or an `aliyun_ai_guardrail` or `custom` row (both can mask) in
     /// `window` mode also applies, everything the relay still holds: text
     /// not yet released, including text still waiting for a window scan,
@@ -454,7 +459,7 @@ pub struct AliyunTextModerationConfig {
     /// still streaming (they do not parse yet): the output behind such a call
     /// waits for it to complete, and everything held then counts against the
     /// cap, less the held arguments of the calls still streaming, which the
-    /// cap on tool-call arguments bounds. On a passthrough route the cap
+    /// cap on tool calls bounds. On a passthrough route the cap
     /// applies to everything held, in either mode.
     /// One cap applies per request, taken from the output guardrails that
     /// can block or mask (a row with `enforcement_mode: monitor` sets none):
@@ -469,13 +474,16 @@ pub struct AliyunTextModerationConfig {
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
     /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls already complete and the tool-call arguments within the cap are
-    /// scanned at once, text is still scanned by window, and only the
-    /// tool-call arguments past the cap go out unscanned (a call cut off
+    /// calls already complete and the tool calls' names and arguments within
+    /// the cap are scanned at once, text is still scanned by window, and only
+    /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
-    /// reasoning that are held; SSE and JSON framing is not counted.
+    /// reasoning that are held; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -578,13 +586,16 @@ pub struct AliyunAiGuardrailConfig {
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
     /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls already complete and the tool-call arguments within the cap are
-    /// scanned at once, text is still scanned by window, and only the
-    /// tool-call arguments past the cap go out unscanned (a call cut off
+    /// calls already complete and the tool calls' names and arguments within
+    /// the cap are scanned at once, text is still scanned by window, and only
+    /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
-    /// reasoning that are held; SSE and JSON framing is not counted.
+    /// reasoning that are held; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -703,13 +714,16 @@ pub struct PiiConfig {
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
     /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls already complete and the tool-call arguments within the cap are
-    /// scanned at once, text is still scanned by window, and only the
-    /// tool-call arguments past the cap go out unscanned (a call cut off
+    /// calls already complete and the tool calls' names and arguments within
+    /// the cap are scanned at once, text is still scanned by window, and only
+    /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
-    /// reasoning that are held; SSE and JSON framing is not counted.
+    /// reasoning that are held; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -809,7 +823,10 @@ pub struct LakeraConfig {
     // the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted.
+    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -940,7 +957,10 @@ pub struct PresidioConfig {
     // uses the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted.
+    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1076,7 +1096,10 @@ pub struct SemanticConfig {
     // kind=presidio.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted.
+    /// and tool-call arguments; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1209,13 +1232,16 @@ pub struct CustomConfig {
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
     /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls already complete and the tool-call arguments within the cap are
-    /// scanned at once, text is still scanned by window, and only the
-    /// tool-call arguments past the cap go out unscanned (a call cut off
+    /// calls already complete and the tool calls' names and arguments within
+    /// the cap are scanned at once, text is still scanned by window, and only
+    /// the names and arguments past the cap go out unscanned (a call cut off
     /// there is treated as read; its later pieces go out as they arrive,
     /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
-    /// reasoning that are held; SSE and JSON framing is not counted.
+    /// reasoning that are held; SSE and JSON framing is not counted. The raw
+    /// bytes held, framing included, are bounded as well, at 128 times the
+    /// cap, so that frames carrying little or no content cannot hold memory
+    /// without limit; crossing that bound counts as crossing the cap.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
