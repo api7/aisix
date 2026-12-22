@@ -1492,6 +1492,44 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     ],
     rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500 })],
   };
+  // Arguments count once only where they repeat the same call's exactly.
+  const call = (index: number, args: string) => [
+    chatTool([{ index, id: `call_${index}`, type: "function", function: { name: index ? "bar_x" : "do_foo", arguments: "" } }]),
+    chatTool([{ index, function: { arguments: args } }]),
+  ];
+  const dupArgs = (first: string, last: string) =>
+    chatTool([{ index: 0, function: { arguments: "MARK" } }]).replace('"arguments":"MARK"', `"arguments":${JSON.stringify(first)},"arguments":${JSON.stringify(last)}`);
+  const PREFIX = `{"q":"${"v".repeat(294)}`;
+  const capped: Record<string, Case> = {
+    // A window releases the first call before the second arrives: only
+    // the arguments kept for the windows reach the cap.
+    "route-args-twins": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        ...call(0, LONG_ARGS),
+        chatEvent({ content: "t".repeat(120) }),
+        ...call(1, LONG_ARGS),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [(u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
+    },
+    // A duplicated key's two values agree, then diverge: both count whole.
+    "route-args-diverge": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        chatTool([{ index: 0, id: "call_0", type: "function", function: { name: "do_foo", arguments: "" } }]),
+        dupArgs(PREFIX, PREFIX),
+        dupArgs(`${"a".repeat(88)}"}`, `${"b".repeat(88)}"}`),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
+    },
+  };
+  Object.assign(cases, capped);
   let env: Awaited<ReturnType<typeof seedCases>>;
 
   beforeAll(async () => {
@@ -1513,7 +1551,16 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     expect(sse.raw).not.toMatch(/u5317|u0061|Paris|BLOCKME/);
   });
 
-  test.for(Object.keys(cases).filter((c) => !(c in flagged)))("%s", async (alias, ctx) => {
+  test.for(Object.keys(capped))("%s: past max_buffer_bytes, refused", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, alias, RELAYS.route!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    expect(RELAYS.route!.done(sse.events())).toBe(false);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !(c in flagged) && !(c in capped)))("%s", async (alias, ctx) => {
     if (!env) return ctx.skip();
     const res = await send(env.app, alias, RELAYS[cases[alias]!.relay]!);
     expect(res.status).toBe(200);
@@ -1525,7 +1572,10 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     expect(sse.raw).toContain("bar_x");
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
     const scanned = env.calls[alias]![0]!;
-    if (alias === "route-resp-done") return;
+    if (alias === "route-resp-done") {
+      expect(scanned.some((t) => t.includes("v".repeat(300))), JSON.stringify(scanned)).toBe(true);
+      return;
+    }
     // A passthrough route scans each source carrier on its own.
     if (alias === "route-tools") expect(scanned, JSON.stringify(scanned)).toEqual(expect.arrayContaining(["do_foo", "bar_x", "q\nSPLITVALUE"]));
     else expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);

@@ -6405,6 +6405,7 @@ fn stream_response(
         let mut window_args = WindowArguments {
             text: crate::sse_window::ScanText::default(),
             received: 0,
+            uncounted: std::collections::HashSet::new(),
             cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
             overflowed: false,
         };
@@ -7274,8 +7275,13 @@ const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
 struct WindowArguments {
     text: crate::sse_window::ScanText,
     /// Bytes of arguments received, arguments repeated exactly by another
-    /// carrier counted once: what the cap and every window's scan measure.
+    /// carrier of the same call counted once: what the cap and every
+    /// window's scan measure. Only ever grows, with every change to what
+    /// is not such a repeat.
     received: usize,
+    /// Carriers whose arguments repeated another's when last pushed, so
+    /// were not counted: one that then diverges counts in full.
+    uncounted: std::collections::HashSet<String>,
     /// The hold cap the arguments count against.
     cap: Option<usize>,
     /// The arguments passed the cap: no more of them are collected.
@@ -7306,11 +7312,20 @@ fn push_window_text(
             // as the client may keep either; the carrier counts once.
             if !args.overflowed {
                 args.text.push_arguments(Some(&c.key), &c.text);
-                // Arguments that repeat others exactly (a single value's two
-                // branches, a Responses call's `.done` after its deltas)
-                // count once; anything else counts too.
-                if !args.text.repeats_arguments(&c.key) {
-                    args.received += c.text.len();
+                // Arguments that repeat the same call's exactly (a single
+                // value's two branches, a Responses call's `.done` after its
+                // deltas) count once; anything else counts too.
+                if args
+                    .text
+                    .repeats_arguments(&c.key, &format!("{}:", c.family))
+                {
+                    args.uncounted.insert(c.key.clone());
+                } else {
+                    args.received += if args.uncounted.remove(&c.key) {
+                        args.text.arguments_len(&c.key)
+                    } else {
+                        c.text.len()
+                    };
                     args.overflowed = args.cap.is_some_and(|cap| args.received > cap);
                 }
             }

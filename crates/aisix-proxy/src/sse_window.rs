@@ -114,10 +114,20 @@ impl ScanText {
         Cow::Owned(out)
     }
 
-    /// Whether the arguments pushed under `key` so far repeat another
-    /// part's exactly: a duplicate branch, or a call's final snapshot of
-    /// arguments its deltas already carried.
-    pub(crate) fn repeats_arguments(&self, key: &str) -> bool {
+    /// Bytes of the arguments pushed under `key` so far.
+    pub(crate) fn arguments_len(&self, key: &str) -> usize {
+        self.arguments
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_deref() == Some(key))
+            .map_or(0, |(_, raw)| raw.len())
+    }
+
+    /// Whether the arguments pushed under `key` so far repeat exactly
+    /// another part whose key starts with `call`, the same call's: a
+    /// duplicate branch, or a final snapshot of arguments its deltas
+    /// already carried.
+    pub(crate) fn repeats_arguments(&self, key: &str, call: &str) -> bool {
         let Some(i) = self
             .arguments
             .iter()
@@ -126,10 +136,9 @@ impl ScanText {
             return false;
         };
         let raw = &self.arguments[i].1;
-        self.arguments
-            .iter()
-            .enumerate()
-            .any(|(j, (_, other))| j != i && other == raw)
+        self.arguments.iter().enumerate().any(|(j, (k, other))| {
+            j != i && other == raw && k.as_deref().is_some_and(|k| k.starts_with(call))
+        })
     }
 
     /// Bytes pushed, as received: what a cap counts, and grows with every
