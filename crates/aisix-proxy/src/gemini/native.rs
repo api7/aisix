@@ -832,8 +832,14 @@ pub(crate) async fn frames(
                 Some(Err(err)) if end.tolerates_at(&err, splitter.at_frame_boundary()) => break,
                 Some(Err(err)) => Err(BridgeError::http_transport(&err))?,
                 None => {
-                    let rest = splitter.take_rest();
+                    // A last frame the upstream never terminated goes out
+                    // terminated, or a client would drop it.
+                    let mut rest = splitter.take_rest();
                     if !rest.is_empty() {
+                        if !rest.ends_with(b"\n") {
+                            rest.push(b'\n');
+                        }
+                        rest.push(b'\n');
                         raws.push(rest);
                     }
                 }
@@ -1101,6 +1107,145 @@ mod tests {
             Cow::Borrowed(_)
         ));
         assert_eq!(passthrough_body(body.to_string().as_bytes(), "other"), None);
+    }
+
+    fn email_chain() -> std::sync::Arc<dyn aisix_guardrails::Guardrail> {
+        use aisix_core::models::GuardrailHookPoint;
+        use aisix_guardrails::{builtin_rule, PiiAction, PiiGuardrail};
+        std::sync::Arc::new(
+            PiiGuardrail::new(
+                vec![builtin_rule("email", PiiAction::Mask).unwrap()],
+                GuardrailHookPoint::Output,
+                4096,
+                false,
+            )
+            .with_stream_window(16, 4),
+        )
+    }
+
+    const BODY: &str = r#"{ "candidates": [{"content": {"parts": [{"text": "a", "thought": true}, {"text": "Mail jane@"}, {"text": "example.com now"}, {"functionCall": {"name": "notify", "args": {"to": "x@y.io", "n": 1.50}}}]}, "index": 0, "avgLogprobs": -0.1, "logprobsResult": {"chosenCandidates": []}}, {"content": {"parts": [{"text": "keep"}]}, "index": 1, "avgLogprobs": -0.2}], "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3} }"#;
+
+    #[test]
+    fn an_unchanged_response_body_is_the_upstreams() {
+        let resp = response(serde_json::from_str(BODY).unwrap()).unwrap();
+        assert_eq!(
+            render_body(BODY.as_bytes().to_vec(), &resp),
+            BODY.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_rewritten_response_body_splices_text_arguments_and_drops_logprobs() {
+        let mut resp = response(serde_json::from_str(BODY).unwrap()).unwrap();
+        assert_eq!(
+            resp.message.content.as_deref(),
+            Some("Mail jane@example.com now")
+        );
+        resp.message.content = Some("Mail [EMAIL] now".into());
+        resp.message.extra["tool_calls"][0]["function"]["arguments"] =
+            r#"{"to":"[EMAIL]","n":1.5}"#.into();
+        let out = String::from_utf8(render_body(BODY.as_bytes().to_vec(), &resp)).unwrap();
+        assert_eq!(
+            out,
+            BODY.replace(r#""Mail jane@""#, r#""Mail [EMAIL]""#)
+                .replace(r#""example.com now""#, r#"" now""#)
+                .replace(
+                    r#"{"to": "x@y.io", "n": 1.50}"#,
+                    r#"{"to":"[EMAIL]","n":1.5}"#
+                )
+                .replace(
+                    r#", "avgLogprobs": -0.1, "logprobsResult": {"chosenCandidates": []}"#,
+                    ""
+                )
+        );
+    }
+
+    #[test]
+    fn only_a_candidate_parts_signature_is_tagged() {
+        let body = r#"{"candidates":[{"content":{"parts":[{"text":"t","thoughtSignature":"c2ln"},{"functionResponse":{"response":{"thoughtSignature":"c2ln"}}}]}}]}"#;
+        let origin = aisix_gateway::tool_calls::thought_signature_origin("pk").unwrap();
+        let out =
+            String::from_utf8(tag_signatures(body.as_bytes(), Some(&origin)).unwrap()).unwrap();
+        let tagged =
+            aisix_gateway::tool_calls::tag_thought_signature_with_origin("c2ln", &origin).unwrap();
+        assert_eq!(out, body.replacen(r#""c2ln""#, &format!("{tagged:?}"), 1));
+        assert_eq!(tag_signatures(br#"{"candidates":[]}"#, Some(&origin)), None);
+        assert_eq!(tag_signatures(body.as_bytes(), None), None);
+    }
+
+    #[test]
+    fn a_frame_is_read_for_accounting_and_relayed_as_sent() {
+        let mut end = gemini_chat::StreamEnd::default();
+        let mut next = HashMap::new();
+        let comment = read_frame(b": ping\n\n".to_vec(), &mut end, &mut next, None, &None).unwrap();
+        assert!(comment.chunks.is_empty() && comment.error.is_none());
+        assert_eq!(comment.raw, b": ping\n\n");
+
+        let error =
+            br#"data: {"error":{"code":503,"status":"UNAVAILABLE","message":"x"}}"#.to_vec();
+        let frame = read_frame(error.clone(), &mut end, &mut next, None, &None).unwrap();
+        assert!(frame.error.is_some());
+        assert_eq!(frame.raw, error);
+
+        let data = br#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}"#;
+        let frame = read_frame(data.to_vec(), &mut end, &mut next, None, &None).unwrap();
+        assert_eq!(frame.raw, data);
+        let chunk = &frame.chunks[0];
+        assert_eq!(chunk.finish_reason, Some(FinishReason::ToolCalls));
+        assert_eq!(chunk.usage.as_ref().map(|u| u.prompt_tokens), Some(2));
+        assert!(read_frame(b"data: {".to_vec(), &mut end, &mut next, None, &None).is_err());
+    }
+
+    #[test]
+    fn a_frame_is_classed_by_what_its_candidates_say() {
+        use crate::sse_window::FrameClass;
+        let class = |v: Value| frame_class(&v);
+        assert_eq!(
+            class(json!({"candidates":[{"content":{"parts":[{"text":"t","thought":true}]}}]})),
+            FrameClass::Reasoning
+        );
+        assert_eq!(class(json!({"usageMetadata":{}})), FrameClass::Other);
+        assert!(matches!(
+            class(json!({"candidates":[{"content":{"parts":[{"executableCode":{"code":"1"}}]}}]})),
+            FrameClass::Tool(_)
+        ));
+        let FrameClass::Text { slots, tool } = class(json!({"candidates":[
+            {"content":{"parts":[{"text":"a"}]}},
+            {"index":3,"content":{"parts":[{"text":"b"},{"functionCall":{"name":"f","args":{"k":1}}}]}}
+        ]})) else {
+            panic!("text");
+        };
+        assert_eq!(
+            slots
+                .iter()
+                .map(|s| (s.key.as_str(), s.text.as_str()))
+                .collect::<Vec<_>>(),
+            [("0", "a"), ("3", "b")]
+        );
+        assert_eq!(tool.as_deref(), Some(r#"f{"k":1}"#));
+    }
+
+    #[test]
+    fn held_frames_are_masked_whole_and_lose_the_rewritten_candidates_logprobs() {
+        let frame = |v: Value| format!("data: {v}\n\n");
+        let raw = [
+            frame(json!({"candidates":[{"content":{"parts":[{"text":"Mail jane@"}]},"avgLogprobs":-1}]})),
+            frame(json!({"candidates":[{"content":{"parts":[{"text":"example.com now"},{"functionCall":{"name":"f","args":{"to":"bob@example.com"}}}]}}]})),
+            frame(json!({"candidates":[{"content":{"parts":[{"text":"x","thought":true}]}}]})),
+        ]
+        .concat();
+        let (out, counts) = redact_frames(email_chain().as_ref(), raw.as_bytes()).unwrap();
+        assert!(!counts.is_empty());
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("jane") && !out.contains("bob@"), "{out}");
+        assert!(!out.contains("avgLogprobs"), "{out}");
+        assert!(out.ends_with(&frame(
+            json!({"candidates":[{"content":{"parts":[{"text":"x","thought":true}]}}]})
+        )));
+        assert_eq!(
+            redact_frames(email_chain().as_ref(), b"data: {\"candidates\":[]}\n\n"),
+            None
+        );
     }
 
     #[test]

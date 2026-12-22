@@ -95,6 +95,7 @@ fn expected_candidates(body: &Value) -> Option<NonZeroU32> {
 /// Tracks whether a Gemini stream is complete, for a response sent with
 /// [`preserve_stream_framing`] that turned out close-delimited. For any
 /// other response it never tolerates an error.
+#[derive(Default)]
 pub struct StreamEnd {
     expected: Option<NonZeroU32>,
     finished: BTreeMap<u32, bool>,

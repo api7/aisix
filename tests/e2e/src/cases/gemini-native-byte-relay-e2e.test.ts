@@ -49,6 +49,13 @@ const KEPT = textFrame(FILLER, `,"avgLogprobs":-0.25,${logprobs("The")}`);
 const PII_WRITES = [CLEAN.join(""), ...SPLIT, KEPT, ...pieces(FILLER.repeat(3), 40).map((t) => textFrame(t)), lastFrame];
 const THOUGHT = thoughtFrame("Considering jane.doe@example.com first.");
 const BLOCK_WRITES = [...CLEAN, textFrame(`Write to ${EMAIL} today. `), ...CLEAN, lastFrame];
+// Payloads spread over several data lines, as an upstream may write them.
+const LINES_WRITES = [
+  `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Mail ${EMAIL} now. "}]},"index":0,\n`
+    + `data: ${logprobs("jane")}}],"modelVersion":"gemini-x"}\n\n`,
+  `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"notify","args":{\n`
+    + `data: "to":"${EMAIL}"}}}]},"finishReason":"STOP","index":0}],"modelVersion":"gemini-x"}\n\n`,
+];
 const GOOGLE_503 = { error: { code: 503, status: "UNAVAILABLE", message: "Overloaded.", details: [] } };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -128,6 +135,8 @@ describe("native Gemini responses are relayed byte for byte", () => {
     upstreams.thought = await startOpenAiUpstream({ rawStreamFrames: [THOUGHT, ...CLEAN, lastFrame], afterFirstEvent: gates.thought.wait });
     upstreams.block = await startOpenAiUpstream({ rawStreamFrames: BLOCK_WRITES });
     upstreams.monitor = await startOpenAiUpstream({ rawStreamFrames: BLOCK_WRITES });
+    upstreams.lines = await startOpenAiUpstream({ rawStreamFrames: LINES_WRITES });
+    upstreams.tail = await startOpenAiUpstream({ rawStreamFrames: [STREAM_FRAMES[1]!, lastFrame.trimEnd()] });
     upstreams.piiunary = await startOpenAiUpstream({
       rawBody: UNARY.replace('"Hi"', JSON.stringify(`Write to ${EMAIL}.`)), rawContentType: "application/json",
     });
@@ -154,7 +163,7 @@ describe("native Gemini responses are relayed byte for byte", () => {
       const model = await seed.createModel({
         display_name: alias, provider: "openai", provider_key_id: pk.id, model_name: "gemini-upstream",
       });
-      if (["pii", "thought", "piiunary"].includes(alias)) await seed.attachGuardrailToModel(masker.id, model.id);
+      if (["pii", "thought", "piiunary", "lines"].includes(alias)) await seed.attachGuardrailToModel(masker.id, model.id);
       if (alias === "block") await seed.attachGuardrailToModel(blocker.id, model.id);
       if (alias === "monitor") await seed.attachGuardrailToModel(monitor.id, model.id);
     }
@@ -266,6 +275,25 @@ describe("native Gemini responses are relayed byte for byte", () => {
     const captured = await capture("capture-pii-prompt", from);
     expect(captured).toContain(JSON.stringify(answerText(out.join(""))).slice(1, -1));
     expect(captured).not.toContain(EMAIL);
+  });
+
+  test("a mask over payloads spread across data lines leaves nothing of the value behind", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await stream("lines");
+    expect(res.status).toBe(200);
+    const out = frames(await new Wire(res.body!.getReader()).rest());
+    expect(out.join("")).not.toContain("jane");
+    const [text, call] = out.map(dataOf);
+    expect(text.candidates[0].content.parts[0].text).toBe("Mail [EMAIL_REDACTED] now. ");
+    expect(text.candidates[0]).not.toHaveProperty("logprobsResult");
+    expect(call.candidates[0].content.parts[0].functionCall.args).toEqual({ to: "[EMAIL_REDACTED]" });
+  });
+
+  test("a last frame the upstream left unterminated reaches the client terminated", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await stream("tail");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe((STREAM_FRAMES[1]! + lastFrame).replace(SIG, taggedThoughtSignature(SIG, keyIds.tail!)));
   });
 
   test("thoughts are released as they arrive and never rewritten", async (ctx) => {
