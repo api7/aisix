@@ -153,6 +153,8 @@ interface Surface {
   body: (model: string, stream: boolean) => Record<string, unknown>;
   /** The arguments the caller received, joined; `undefined` when none. */
   args: (body: string, stream: boolean) => string | undefined;
+  /** Whether a stream ran to the protocol's own end. */
+  ended: (body: string) => boolean;
   stream: boolean[];
 }
 
@@ -190,6 +192,7 @@ const SURFACES: Surface[] = [
     path: () => "/v1/chat/completions",
     body: (model, stream) => ({ model, stream, messages: [{ role: "user", content: "weather?" }] }),
     args: chatArgs,
+    ended: (body) => body.includes("data: [DONE]") && events(body).some((e) => e.choices?.[0]?.finish_reason === "tool_calls"),
     stream: [false, true],
   },
   {
@@ -198,6 +201,7 @@ const SURFACES: Surface[] = [
     path: () => "/v1/messages",
     body: (model, stream) => ({ model, stream, max_tokens: 64, messages: [{ role: "user", content: "weather?" }] }),
     args: messagesArgs,
+    ended: (body) => events(body).some((e) => e.type === "message_stop"),
     stream: [false, true],
   },
   {
@@ -206,6 +210,7 @@ const SURFACES: Surface[] = [
     path: () => "/v1/messages",
     body: (model, stream) => ({ model, stream, max_tokens: 64, messages: [{ role: "user", content: "weather?" }] }),
     args: messagesArgs,
+    ended: (body) => events(body).some((e) => e.type === "message_stop"),
     stream: [false, true],
   },
   {
@@ -214,6 +219,7 @@ const SURFACES: Surface[] = [
     path: () => "/v1/responses",
     body: (model, stream) => ({ model, stream, input: "weather?" }),
     args: responsesArgs,
+    ended: (body) => events(body).some((e) => e.type === "response.completed"),
     stream: [false, true],
   },
   {
@@ -222,6 +228,7 @@ const SURFACES: Surface[] = [
     path: () => "/v1/responses",
     body: (model, stream) => ({ model, stream, input: "weather?" }),
     args: responsesArgs,
+    ended: (body) => events(body).some((e) => e.type === "response.completed"),
     stream: [false, true],
   },
 ];
@@ -363,6 +370,10 @@ describe("output guardrails read tool-call arguments by value", () => {
         expect(res.body).not.toContain(EMAIL);
         const args = JSON.parse(surface.args(res.body, stream) ?? "null");
         expect(args).toEqual({ to: MASKED, note: "你好" });
+        if (stream) {
+          expect(surface.ended(res.body), res.body).toBe(true);
+          expect(events(res.body).some((e) => e.error || e.type === "error"), res.body).toBe(false);
+        }
       });
     }
   }
