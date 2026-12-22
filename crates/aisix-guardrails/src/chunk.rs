@@ -20,7 +20,8 @@
 //! use this module; their bound is the provider's own.
 
 /// Split `text` into chunks of at most `max_chars` **characters**,
-/// preferring to break after whitespace.
+/// preferring to break after whitespace, then after a separator that never
+/// sits inside an email address or phone number.
 ///
 /// Lossless by construction: `chunks.concat() == text`, so callers that
 /// mask can rebuild the original from per-chunk replacements. Character-
@@ -46,20 +47,44 @@ pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
         let hard_end = (start + max_chars).min(chars.len());
         // Break after the last whitespace in the window so the separator
         // stays with the chunk it followed — dropping it would make the
-        // concatenation lossy. No whitespace in range means a long token:
-        // split it at the hard limit rather than overshoot.
+        // concatenation lossy. Text with no whitespace (unspaced CJK prose)
+        // breaks after the last separator that never sits inside an email
+        // address or phone number, so such a value is not cut across two
+        // calls. Neither in range means a long token: split it at the hard
+        // limit rather than overshoot.
         let end = if hard_end == chars.len() {
             hard_end
         } else {
-            chars[start..hard_end]
+            let window = &chars[start..hard_end];
+            window
                 .iter()
                 .rposition(|c| c.is_whitespace())
+                .or_else(|| window.iter().rposition(|c| is_separator(*c)))
                 .map_or(hard_end, |i| start + i + 1)
         };
         chunks.push(chars[start..end].iter().collect());
         start = end;
     }
     chunks
+}
+
+/// A break point for text with no whitespace: CJK sentence and clause
+/// punctuation, and the ASCII separators that never appear inside an email
+/// address or a phone number (unlike `.`, `@`, `-`, `_`, `+`).
+fn is_separator(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '！' | '？' | '；' | '，' | '、' | '：' | ',' | ';' | '!' | '?'
+    )
+}
+
+/// Whether `text` is whitespace only, so no provider call is made for it:
+/// there is nothing in it to moderate, and some providers reject it as
+/// blank content (Aliyun answers `Code: 400`, "content is blank"), which
+/// would refuse a clean response. A chunk of [`chunk_text`] can be blank
+/// even when the text is not — the remainder after a whitespace break.
+pub(crate) fn is_blank(text: &str) -> bool {
+    text.chars().all(char::is_whitespace)
 }
 
 #[cfg(test)]
@@ -151,5 +176,53 @@ mod tests {
         // "aaaa bb" at max 6: breaking at the hard limit would cut "bb"
         // in half; breaking after the space keeps the word whole.
         assert_eq!(chunk_text("aaaa bb", 6), vec!["aaaa ", "bb"]);
+    }
+
+    #[test]
+    fn unspaced_text_breaks_after_the_last_cjk_punctuation() {
+        let text = "甲乙丙，丁戊己。庚辛壬癸";
+        let chunks = chunk_text(text, 9);
+        assert_eq!(chunks, vec!["甲乙丙，丁戊己。", "庚辛壬癸"]);
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn unspaced_text_breaks_after_an_ascii_separator_but_not_inside_a_value() {
+        // `.`, `@`, `-` sit inside an email or phone number: never a break.
+        let text = "ab;a.b@c-d.efgh";
+        let chunks = chunk_text(text, 12);
+        assert_eq!(chunks, vec!["ab;", "a.b@c-d.efgh"]);
+        let none = "a.b@c-d.e_f+gh";
+        assert_eq!(chunk_text(none, 6), vec!["a.b@c-", "d.e_f+", "gh"]);
+    }
+
+    #[test]
+    fn whitespace_still_wins_over_a_separator() {
+        assert_eq!(chunk_text("a，b c，d", 6), vec!["a，b ", "c，d"]);
+    }
+
+    #[test]
+    fn a_phone_number_in_unspaced_chinese_near_the_cap_is_not_split() {
+        // Unspaced Chinese prose with a mobile number straddling char 2000.
+        let mut text = "请联系客服，".repeat(331); // 1986 chars
+        text.push_str("电话号码是13812345678，谢谢"); // number at chars 1991..2002
+        assert!(text.chars().count() > 2000);
+        let chunks = chunk_text(&text, 2000);
+        assert_eq!(chunks.concat(), text);
+        assert!(
+            chunks.iter().any(|c| c.contains("13812345678")),
+            "the number must sit whole in one chunk: {:?}",
+            chunks
+                .iter()
+                .map(|c| c.chars().rev().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn blank_means_whitespace_only() {
+        assert!(is_blank(""));
+        assert!(is_blank(" \n\n\t"));
+        assert!(!is_blank(" a "));
     }
 }
