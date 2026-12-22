@@ -1035,7 +1035,7 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
     }
     let input = match &req.input {
         Input::State(state) if req.assets.is_empty() => Json::str(state.text()),
-        Input::State(state) => assets_input(&state.text(), req)?,
+        Input::State(state) => assets_input(state, req)?,
         // A Decisions request never reaches here: it is forwarded verbatim
         // to a Decisions upstream.
         Input::Messages(_) => {
@@ -1055,9 +1055,11 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
 }
 
 /// The Decisions `input` of a System One state that names assets: one user
-/// message whose text is split at every asset name, each name replaced by
-/// its image.
-fn assets_input(state: &str, req: &Request) -> Result<Json, String> {
+/// message carrying the state as text, with every asset name found in a
+/// string of the state replaced by its image. An object state is rendered as
+/// compact JSON; only its string values are searched, never its keys, and a
+/// value that is exactly an asset name is replaced whole.
+fn assets_input(state: &Json, req: &Request) -> Result<Json, String> {
     // Leftmost match first, and the longer of two names that start there.
     let names = aho_corasick::AhoCorasick::builder()
         .match_kind(aho_corasick::MatchKind::LeftmostLongest)
@@ -1075,17 +1077,109 @@ fn assets_input(state: &str, req: &Request) -> Result<Json, String> {
             ));
         }
     }
-    let mut parts = Vec::new();
-    let mut used = vec![false; req.assets.len()];
-    let mut text_start = 0;
-    for hit in names.find_iter(state) {
-        if text_start < hit.start() {
-            parts.push(input_text(&state[text_start..hit.start()]));
+    let mut parts = AssetParts {
+        names: &names,
+        req,
+        parts: Vec::new(),
+        text: String::new(),
+        used: vec![false; req.assets.len()],
+    };
+    match state {
+        Json::String(s) => parts.split(s, |t| t.to_owned()),
+        other => parts.render(other),
+    }
+    if !parts.text.is_empty() {
+        let text = std::mem::take(&mut parts.text);
+        parts.parts.push(input_text(&text));
+    }
+    if let Some(i) = parts.used.iter().position(|u| !u) {
+        return Err(format!(
+            "asset `{}` is not referenced by `state`; every asset must be named where its \
+             image belongs",
+            req.assets[i].0
+        ));
+    }
+    Ok(Json::Array(vec![Json::Object(vec![
+        ("role".to_owned(), Json::str("user")),
+        ("content".to_owned(), Json::Array(parts.parts)),
+    ])]))
+}
+
+/// The content parts of [`assets_input`], built in rendering order.
+struct AssetParts<'a> {
+    names: &'a aho_corasick::AhoCorasick,
+    req: &'a Request,
+    parts: Vec<Json>,
+    /// Text not yet flushed into a part.
+    text: String,
+    used: Vec<bool>,
+}
+
+impl AssetParts<'_> {
+    /// Render a non-top-level-string state as compact JSON, as [`Json::text`]
+    /// would, searching string values only.
+    fn render(&mut self, v: &Json) {
+        match v {
+            Json::String(s) => match self.names.find(s.as_str()) {
+                Some(hit) if hit.start() == 0 && hit.end() == s.len() => {
+                    self.image(hit.pattern().as_usize())
+                }
+                _ => {
+                    self.text.push('"');
+                    self.split(s, |t| {
+                        let quoted = serde_json::to_string(t).unwrap_or_default();
+                        quoted[1..quoted.len() - 1].to_owned()
+                    });
+                    self.text.push('"');
+                }
+            },
+            Json::Array(items) => {
+                self.text.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.text.push(',');
+                    }
+                    self.render(item);
+                }
+                self.text.push(']');
+            }
+            Json::Object(members) => {
+                self.text.push('{');
+                for (i, (k, v)) in members.iter().enumerate() {
+                    if i > 0 {
+                        self.text.push(',');
+                    }
+                    self.text
+                        .push_str(&serde_json::to_string(k).unwrap_or_default());
+                    self.text.push(':');
+                    self.render(v);
+                }
+                self.text.push('}');
+            }
+            scalar => self.text.push_str(&scalar.text()),
         }
-        let i = hit.pattern().as_usize();
-        used[i] = true;
-        let asset = &req.assets[i].1;
-        parts.push(Json::Object(vec![
+    }
+
+    /// Append `s` split at every asset name, each name replaced by its image
+    /// and the text between them passed through `encode`.
+    fn split(&mut self, s: &str, encode: impl Fn(&str) -> String) {
+        let mut start = 0;
+        for hit in self.names.find_iter(s) {
+            self.text.push_str(&encode(&s[start..hit.start()]));
+            self.image(hit.pattern().as_usize());
+            start = hit.end();
+        }
+        self.text.push_str(&encode(&s[start..]));
+    }
+
+    fn image(&mut self, i: usize) {
+        if !self.text.is_empty() {
+            let text = std::mem::take(&mut self.text);
+            self.parts.push(input_text(&text));
+        }
+        self.used[i] = true;
+        let asset = &self.req.assets[i].1;
+        self.parts.push(Json::Object(vec![
             ("type".to_owned(), Json::str("input_image")),
             (
                 "image_url".to_owned(),
@@ -1096,22 +1190,7 @@ fn assets_input(state: &str, req: &Request) -> Result<Json, String> {
                 )),
             ),
         ]));
-        text_start = hit.end();
     }
-    if text_start < state.len() {
-        parts.push(input_text(&state[text_start..]));
-    }
-    if let Some(i) = used.iter().position(|u| !u) {
-        return Err(format!(
-            "asset `{}` is not referenced by `state`; every asset must be named where its \
-             image belongs",
-            req.assets[i].0
-        ));
-    }
-    Ok(Json::Array(vec![Json::Object(vec![
-        ("role".to_owned(), Json::str("user")),
-        ("content".to_owned(), Json::Array(parts)),
-    ])]))
 }
 
 fn input_text(text: &str) -> Json {
@@ -2483,6 +2562,41 @@ mod tests {
         assert_eq!(
             out["input"],
             json!([{"role":"user","content":[img("data:image/webp;base64,UklG")]}])
+        );
+    }
+
+    #[test]
+    fn an_object_state_names_assets_in_its_string_values_only() {
+        let req = parse_systemone_request(&parse(
+            r#"{"state":{"cat":"cat","rows":[1,["see cat \"here\"",{"cat":null}]]},
+                "assets":{"cat":{"format":"png","data_base64":"iVBO"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_decisions_request("gpt", &req).unwrap());
+        let img = json!({"type":"input_image","image_url":"data:image/png;base64,iVBO"});
+        let text = |t: &str| json!({"type":"input_text","text":t});
+        assert_eq!(
+            out["input"],
+            json!([{"role":"user","content":[
+                text(r#"{"cat":"#),
+                img,
+                text(r#","rows":[1,["see "#),
+                img,
+                text(r#" \"here\"",{"cat":null}]]}"#),
+            ]}])
+        );
+
+        let key_only = parse_systemone_request(&parse(
+            r#"{"state":{"cat":"a dog"},
+                "assets":{"cat":{"format":"png","data_base64":"iVBO"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let err = to_decisions_request("gpt", &key_only).unwrap_err();
+        assert!(
+            err.contains("`cat`") && err.contains("not referenced"),
+            "{err}"
         );
     }
 

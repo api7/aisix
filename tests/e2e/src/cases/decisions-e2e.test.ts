@@ -848,7 +848,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     if (!ready(ctx)) return;
     const from = typesafe!.receivedRequests.length;
     const body = imageDecisionsBody("dec-typesafe", `data:image/png;base64,${GIF_B64}`);
-    for (const headers of [{}, { "TypeSafe-Danger-Zone-Images": "false" }]) {
+    for (const headers of [{}, { "TypeSafe-Danger-Zone-Images": "false" }] as Record<string, string>[]) {
       const res = await post("/v1/decisions", body, CALLER, headers);
       expect(res.status).toBe(400);
       expect(res.body.error.type).toBe("invalid_request_error");
@@ -953,6 +953,22 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       },
     ]);
 
+    // In an object state only string values name assets; keys stay text.
+    const objFrom = openai!.receivedRequests.length;
+    const obj = await post("/v1/systemone", {
+      model: "dec-openai",
+      state: { img_a: "img_a", note: "a cat" },
+      assets: { img_a: { format: "png", data_base64: "iVBO" } },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    });
+    expect(obj.status).toBe(200);
+    expect(JSON.parse(onlyCallSince(openai!, objFrom).body).input).toEqual([
+      {
+        role: "user",
+        content: [text('{"img_a":'), img("data:image/png;base64,iVBO"), text(',"note":"a cat"}')],
+      },
+    ]);
+
     const inQuestion = await post("/v1/systemone", {
       model: "dec-openai",
       state: "img_a",
@@ -972,7 +988,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     });
     expect(unreferenced.status).toBe(400);
     expect(unreferenced.body.error.message).toContain("img_z");
-    expect(openai!.receivedRequests.length).toBe(from + 1);
+    expect(openai!.receivedRequests.length).toBe(from + 2);
   });
 
   test("box questions and answers convert in both directions", async (ctx) => {
