@@ -4258,7 +4258,7 @@ where
                 let terminal = drain_responses_sse_frames(
                     &mut buf,
                     usage_acc,
-                    capture.filter(|_| window.is_none()),
+                    capture.filter(|_| window.is_none() && released.is_none()),
                     attempt_started,
                     &mut first_frame_seen,
                     &client_facing_model,
@@ -4354,6 +4354,7 @@ where
                 // as the client received it, masks decided before included.
                 if let Some(win) = released.as_mut() {
                     forward = win.hold.release_unscanned(&forward);
+                    win.sent(&mut guard, &forward);
                 }
                 // The terminal event reports the usage the record gets,
                 // estimate included, so it is counted before it is released.
@@ -4470,7 +4471,7 @@ where
             let terminal = drain_responses_sse_frames(
                 &mut buf,
                 usage_acc,
-                capture,
+                capture.filter(|_| released.is_none()),
                 attempt_started,
                 &mut first_frame_seen,
                 &client_facing_model,
@@ -4482,6 +4483,18 @@ where
                 Some(n) if drained.ends_with(pad) => drained[..n].to_vec(),
                 _ => drained,
             };
+            if let Some(win) = released.as_mut() {
+                // Completed with its terminator to be read as a frame, then
+                // handed back as the upstream sent it.
+                let mut framed = tail.clone();
+                framed.extend_from_slice(pad);
+                let mut out = win.hold.release_unscanned(&framed);
+                if out.ends_with(pad) {
+                    out.truncate(out.len() - pad.len());
+                }
+                win.sent(&mut guard, &out);
+                tail = out;
+            }
             if terminal {
                 if let Some(filled) = guard.counted_ahead().await {
                     tail = estimated_usage_into_sse(&tail, &filled);

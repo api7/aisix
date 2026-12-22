@@ -623,7 +623,9 @@ impl FrameWindow {
     /// for them, then `rest` unscanned, each frame repeating a channel's
     /// whole text reading as the client receives that channel.
     pub(crate) fn release_unscanned(&mut self, rest: &[u8]) -> Vec<u8> {
-        self.place_held_rewrites();
+        if !self.pending.is_empty() {
+            self.place_held_rewrites();
+        }
         for frame in split_frames(rest) {
             if let FrameClass::Text { slots, .. } = self.classify(&frame) {
                 for slot in slots {
@@ -716,7 +718,11 @@ impl FrameWindow {
                 .push_str(&slot.text);
             text.push_str(&slot.text);
         }
-        let changed = self.changed(Some(mask));
+        let changed = if held.iter().any(|h| h.class == FrameClass::Other) {
+            self.changed(Some(mask))
+        } else {
+            BTreeMap::new()
+        };
         let mut out = Vec::with_capacity(raw.len());
         for mut h in held {
             if h.class == FrameClass::Other {

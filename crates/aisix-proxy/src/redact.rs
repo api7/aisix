@@ -3640,7 +3640,10 @@ mod tests {
             "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"mail a@x.com ok\"}\n\n",
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"mail a@x.com ok\"}]},{\"type\":\"function_call\",\"name\":\"q\",\"arguments\":\"{\\\"q\\\":\\\"mail a@x.com ok\\\"}\"}]}}\n\n",
         );
-        let known = std::collections::BTreeSet::from(["mail a@x.com ok".to_owned()]);
+        // The tool name joins the held texts too: every string the completed
+        // event carries is then known, and only its item type keeps it in.
+        let known =
+            std::collections::BTreeSet::from(["mail a@x.com ok".to_owned(), "q".to_owned()]);
         let (out, _) =
             redact_responses_sse_after_deltas(chain.as_ref(), raw.as_bytes(), &known).unwrap();
         let out = String::from_utf8(out).unwrap();

@@ -696,6 +696,7 @@ describe("window mode: the content capture of a stopped stream holds no masked v
   let env: Awaited<ReturnType<typeof seedCases>>;
   let sls: MockSls | undefined;
   const LOGSTORE = "window-relays-capture";
+  const FLAT_LOGSTORE = "window-relays-capture-flat";
   const ROW = () => ({
     kind: "pii",
     detectors: [
@@ -760,6 +761,36 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     ),
   ];
   cases["resp-nat-toolopen"] = { relay: "resp-nat", frames: [...responses.slice(0, -1), ...respTool, ...responses.slice(-1)], rows: [OPEN_ROW] };
+  // A value a script masked on a window, before an unbroken token pushes
+  // what is held past a fail-open cap: the capture holds it masked too.
+  const CAP_MARKER = "capmaskmarker";
+  const CAP_SCRIPT = `
+export async function checkOutput(ctx) {
+  if (!ctx.segments.some((s) => s.includes(${JSON.stringify(CAP_MARKER)}))) return { action: "none" };
+  return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll(${JSON.stringify(CAP_MARKER)}, "[CUSTOM]")) };
+}`;
+  for (const r of ["resp-nat", "audio"]) {
+    // The cap is crossed in the first write; the frames repeating the whole
+    // text arrive after the release.
+    const all = RELAYS[r]!.frames([...pieces(`${FILLER.repeat(2)}The account is ${CAP_MARKER} as on file. ${FILLER}`, 7), "t".repeat(1_500), " end."]);
+    const cut = all.findIndex((f) => f.includes("t".repeat(1_500))) + 1;
+    cases[`${r}-capopen`] = {
+      relay: r,
+      frames: [all.slice(0, cut).join(""), ...all.slice(cut)],
+      gated: true,
+      rows: [
+        () => ({
+          kind: "custom",
+          script: CAP_SCRIPT,
+          timeout_ms: 5_000,
+          window_size: 200,
+          window_overlap_size: 100,
+          max_buffer_bytes: 1_000,
+          on_buffer_exceeded: "fail_open",
+        }),
+      ],
+    };
+  }
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -777,6 +808,19 @@ describe("window mode: the content capture of a stopped stream holds no masked v
           logstore: LOGSTORE,
           credential_ref: "wrcap",
           content_mode: "full",
+        });
+        // Too small for the structured output, so the flat capture text is
+        // what this one exports.
+        await seed.createObservabilityExporter({
+          name: "window-relays-capture-flat",
+          enabled: true,
+          kind: "aliyun_sls",
+          endpoint: sls!.url,
+          project: "aisix-e2e-obs",
+          logstore: FLAT_LOGSTORE,
+          credential_ref: "wrcap",
+          content_mode: "full",
+          content_max_bytes: 1_000,
         });
       },
     });
@@ -805,6 +849,27 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const scanned = env.calls[alias]![0]!;
     expect(scanned.some((t) => t.includes('"n2"')), JSON.stringify(scanned)).toBe(true);
     expect(scanned.some((t) => t.includes('"n3"')), JSON.stringify(scanned)).toBe(false);
+  });
+
+  test.for(["resp-nat-capopen", "audio-capopen"])("%s: past a fail-open cap the capture keeps the masks decided before it", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    expect(await sse.until((s) => relay.text(s.events()).includes("t".repeat(1_500)), 10_000), sse.raw).toBe(true);
+    env.gates[alias]!.open();
+    await sse.rest();
+    expect(relay.done(sse.events())).toBe(true);
+    expect(sse.raw).not.toContain(CAP_MARKER);
+    for (const store of [LOGSTORE, FLAT_LOGSTORE]) {
+      await waitForToken(sls, store, relay.body(alias) instanceof FormData ? alias : prompt, 20_000, from);
+      const captured = decodedTextFor(sls, store, from);
+      expect(captured, store).toContain("[CUSTOM]");
+      expect(captured, store).not.toContain(CAP_MARKER);
+    }
   });
 
   // The caller already has the 200 head and reads the refusal in-stream; the
@@ -869,7 +934,7 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     expect(captured).not.toContain(EMAIL);
   });
 
-  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-capopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;

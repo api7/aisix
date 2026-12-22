@@ -1164,20 +1164,25 @@ where
                     yield Ok(Bytes::from(win.hold.release_unscanned(&complete)));
                 }
                 if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                    // No frame to read: it goes out as it came.
                     yield Ok(Bytes::from(std::mem::take(&mut partial)));
                 }
                 continue;
             }
-            if released.is_some() && !partial.is_empty() {
-                yield Ok(Bytes::from(std::mem::take(&mut partial)));
+            if let Some(win) = released.as_mut() {
+                if !partial.is_empty() {
+                    yield Ok(Bytes::from(win.release_tail(std::mem::take(&mut partial))));
+                }
             }
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
             crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
         }
-        if released.is_some() && !partial.is_empty() {
-            yield Ok(Bytes::from(std::mem::take(&mut partial)));
+        if let Some(win) = released.as_mut() {
+            if !partial.is_empty() {
+                yield Ok(Bytes::from(win.release_tail(std::mem::take(&mut partial))));
+            }
         }
         if let Some(mut win) = window.take() {
             if let Some(mut d) = decoder.take() {
@@ -1270,6 +1275,23 @@ struct TranscriptWindow {
 }
 
 impl TranscriptWindow {
+    /// A final frame the upstream never terminated, past a fail-open cap:
+    /// read as a frame so a repeat of the whole text is rewritten, then
+    /// handed back without the terminator it lacked.
+    fn release_tail(&mut self, mut tail: Vec<u8>) -> Vec<u8> {
+        let pad: &[u8] = if tail.ends_with(b"\n") {
+            b"\n"
+        } else {
+            b"\n\n"
+        };
+        tail.extend_from_slice(pad);
+        let mut out = self.hold.release_unscanned(&tail);
+        if out.ends_with(pad) {
+            out.truncate(out.len() - pad.len());
+        }
+        out
+    }
+
     fn new(
         chain: &std::sync::Arc<aisix_guardrails::GuardrailChain>,
         content_cap: Option<u32>,
