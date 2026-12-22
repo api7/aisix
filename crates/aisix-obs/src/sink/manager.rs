@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::pipeline::DRAIN_RETRY_BUDGET;
 use super::{ObservabilitySink, PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot};
 use crate::metrics::Metrics;
 
@@ -46,6 +47,9 @@ struct Running {
 /// Manages the live set of per-exporter pipelines.
 pub struct ExporterPipelines {
     running: Mutex<HashMap<String, Running>>,
+    /// Workers of pipelines stopped by [`Self::retain`] or a rebuild, still
+    /// draining their queue. Kept so [`Self::shutdown`] waits for them too.
+    retiring: Mutex<Vec<JoinHandle<()>>>,
     cfg: PipelineConfig,
     metrics: Option<Metrics>,
     /// Where pipelines run. Unset, they run on the runtime of the caller
@@ -59,6 +63,7 @@ impl ExporterPipelines {
     pub fn new(cfg: PipelineConfig) -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
+            retiring: Mutex::new(Vec::new()),
             cfg,
             metrics: None,
             runtime: OnceLock::new(),
@@ -126,6 +131,7 @@ impl ExporterPipelines {
         // Config changed — stop the stale pipeline, then rebuild below.
         if let Some(old) = running.remove(key) {
             let _ = old.cancel.send(true);
+            self.retire(old.worker);
             tracing::info!(exporter = %key, "rebuilding reconfigured exporter pipeline");
         }
         let sink = build();
@@ -153,15 +159,26 @@ impl ExporterPipelines {
     /// aborted.
     pub fn retain(&self, live: &HashSet<String>) {
         let mut running = self.running.lock();
-        running.retain(|key, pipeline| {
-            if live.contains(key) {
-                true
-            } else {
+        let removed: Vec<String> = running
+            .keys()
+            .filter(|key| !live.contains(*key))
+            .cloned()
+            .collect();
+        for key in removed {
+            if let Some(pipeline) = running.remove(&key) {
                 let _ = pipeline.cancel.send(true);
+                self.retire(pipeline.worker);
                 tracing::info!(exporter = %key, "stopping removed exporter pipeline");
-                false
             }
-        });
+        }
+    }
+
+    /// Keep a stopped pipeline's worker until it has drained, so a shutdown
+    /// right after a configuration change still waits for it.
+    fn retire(&self, worker: JoinHandle<()>) {
+        let mut retiring = self.retiring.lock();
+        retiring.retain(|w| !w.is_finished());
+        retiring.push(worker);
     }
 
     /// Per-exporter delivery stats, keyed by exporter name (health/dashboard).
@@ -184,17 +201,26 @@ impl ExporterPipelines {
             .collect()
     }
 
-    /// Stop every pipeline and await its worker, each performing a final
-    /// drain first. The gateway does not call this on exit: what is still
-    /// queued at SIGTERM is dropped.
-    pub async fn shutdown(&self) {
+    /// Stop every pipeline and wait for its final drain, including the
+    /// pipelines a configuration change already stopped. Bounded by
+    /// [`DRAIN_RETRY_BUDGET`]: a receiver that is down or hangs cannot hold
+    /// the caller longer, and what has not been delivered by then is lost.
+    /// Returns whether every drain finished within the bound.
+    pub async fn shutdown(&self) -> bool {
         let pipelines: Vec<Running> = self.running.lock().drain().map(|(_, p)| p).collect();
-        for pipeline in &pipelines {
-            let _ = pipeline.cancel.send(true);
-        }
+        let mut workers: Vec<JoinHandle<()>> = std::mem::take(&mut *self.retiring.lock());
         for pipeline in pipelines {
-            let _ = pipeline.worker.await;
+            let _ = pipeline.cancel.send(true);
+            workers.push(pipeline.worker);
         }
+        let drained = async {
+            for worker in &mut workers {
+                let _ = worker.await;
+            }
+        };
+        tokio::time::timeout(DRAIN_RETRY_BUDGET, drained)
+            .await
+            .is_ok()
     }
 }
 
@@ -368,16 +394,11 @@ mod tests {
         };
         mgr.get_or_create("a", 1, build).try_enqueue(rec());
         mgr.get_or_create("a", 2, build).try_enqueue(rec());
-        // `shutdown` awaits only the rebuilt pipeline; the stale one drains
-        // on its own.
-        mgr.shutdown().await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while delivered_on.lock().len() < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("both pipelines deliver");
+        assert!(
+            mgr.shutdown().await,
+            "both pipelines drain within the bound"
+        );
+        assert_eq!(delivered_on.lock().len(), 2, "both pipelines deliver");
 
         let delivered_on = delivered_on.lock().clone();
         assert!(
@@ -399,5 +420,87 @@ mod tests {
         let live: HashSet<String> = ["a".to_string()].into_iter().collect();
         mgr.retain(&live);
         assert_eq!(mgr.len(), 1, "exporter b's pipeline was stopped");
+    }
+
+    /// A sink that takes `delay` to accept each batch, or never answers.
+    struct SlowSink {
+        delay: Option<std::time::Duration>,
+        delivered: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObservabilitySink for SlowSink {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn capabilities(&self) -> SinkCapabilities {
+            SinkCapabilities {
+                idempotency: IdempotencyScheme::None,
+                ordering: OrderingScope::None,
+                batch_unit: BatchUnit::Records,
+                max_batch_bytes: None,
+                supports_partial_batch: false,
+                supports_streaming_ingest: false,
+            }
+        }
+        async fn append_batch(
+            &self,
+            batch: &EventBatch,
+            _marker: &IdempotencyMarker,
+        ) -> SinkResult {
+            match self.delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending::<()>().await,
+            }
+            self.delivered.fetch_add(batch.len(), Ordering::Relaxed);
+            Ok(SinkAck {
+                accepted: batch.len(),
+                ..SinkAck::default()
+            })
+        }
+        async fn healthcheck(&self) -> SinkHealth {
+            SinkHealth::healthy()
+        }
+    }
+
+    fn slow(
+        delay: Option<std::time::Duration>,
+        delivered: &Arc<AtomicUsize>,
+    ) -> impl FnOnce() -> Arc<dyn ObservabilitySink> {
+        let delivered = Arc::clone(delivered);
+        move || Arc::new(SlowSink { delay, delivered }) as Arc<dyn ObservabilitySink>
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_pipelines_a_config_change_stopped() {
+        let mgr = manager();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let pause = Some(std::time::Duration::from_millis(500));
+        mgr.get_or_create("removed", 1, slow(pause, &delivered))
+            .try_enqueue(rec());
+        mgr.get_or_create("rebuilt", 1, slow(pause, &delivered))
+            .try_enqueue(rec());
+        mgr.get_or_create("rebuilt", 2, slow(pause, &delivered));
+        mgr.retain(&["rebuilt".to_string()].into_iter().collect());
+
+        assert!(mgr.shutdown().await);
+        assert_eq!(
+            delivered.load(Ordering::Relaxed),
+            2,
+            "what the stopped pipelines held was delivered before shutdown returned"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_gives_up_on_a_receiver_that_never_answers() {
+        let mgr = manager();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        mgr.get_or_create("silent", 1, slow(None, &delivered))
+            .try_enqueue(rec());
+
+        let started = tokio::time::Instant::now();
+        assert!(!mgr.shutdown().await, "the drain did not finish");
+        assert_eq!(started.elapsed(), DRAIN_RETRY_BUDGET);
+        assert_eq!(delivered.load(Ordering::Relaxed), 0);
     }
 }

@@ -1353,6 +1353,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     );
 
     // Clone shared trackers before consuming proxy_state in build_router.
+    let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
@@ -1676,6 +1677,17 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     telemetry::stop_after(proxy_serve, &usage_stop_tx)
         .await
         .map_err(|e| anyhow::anyhow!("proxy serve error: {e}"))?;
+    // Same moment as the control-plane usage stream above, and for the same
+    // reason: a request served during the drain, or a Realtime session that
+    // closed in it, has only just handed its event to an exporter pipeline,
+    // and pipelines flush on an interval. The control-plane worker drains in
+    // parallel while this waits.
+    if !exporter_fan_out.shutdown().await {
+        tracing::warn!(
+            "observability exporters did not finish draining before the shutdown bound; \
+             undelivered events were dropped"
+        );
+    }
     if let Some(handle) = admin_serve_handle {
         match handle.await {
             Ok(Ok(())) => {}
