@@ -2982,10 +2982,9 @@ fn build_anthropic_sse_stream(
         // a blocked response is signalled with a terminal `error` event.
         // A window hold scans as it goes and keeps none of it.
         let mut content_text = String::new();
-        // Also collect streamed tool-call fragments so tool-call output is
-        // scanned too (parity with the non-streaming path). Fragments are
-        // kept raw — the guardrail scans their serialized text, no need to
-        // reassemble by index.
+        // Also collect streamed tool calls so tool-call output is scanned
+        // too (parity with the non-streaming path), each call's argument
+        // fragments joined so a value split across them is scanned whole.
         let mut tool_call_fragments: Vec<serde_json::Value> = Vec::new();
         // Under a window, the tool-call text every window scans whole,
         // bounded by the policy's cap: past it the text is no longer
@@ -3115,8 +3114,8 @@ fn build_anthropic_sse_stream(
                             if let Some(t) = chunk.delta.content.as_deref() {
                                 content_text.push_str(t);
                             }
-                            if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                                tool_call_fragments.extend(tcs.iter().cloned());
+                            for tc in chunk.delta.tool_calls.iter().flatten() {
+                                merge_tool_call_delta(&mut tool_call_fragments, tc);
                             }
                         }
                     }
@@ -4212,6 +4211,28 @@ struct AnthropicStreamUsage {
 impl crate::attempt::RecordsStreamRefusal for AnthropicStreamUsage {
     fn refusal_slots(&mut self) -> (&mut bool, &mut Option<crate::attempt::StreamRefusal>) {
         (&mut self.guardrail_blocked, &mut self.refusal)
+    }
+}
+
+/// Fold one streamed chat tool-call delta into `calls`: a delta of a call
+/// already seen (same `index`) appends its argument fragment to that call.
+/// A delta that cannot be folded is kept as it came.
+fn merge_tool_call_delta(calls: &mut Vec<Value>, tc: &Value) {
+    let index = tc.get("index").and_then(Value::as_u64);
+    let args = tc
+        .get("function")
+        .and_then(|f| f.get("arguments"))
+        .and_then(Value::as_str);
+    let joined = index.zip(args).and_then(|(i, _)| {
+        calls
+            .iter_mut()
+            .find(|c| c.get("index").and_then(Value::as_u64) == Some(i))?
+            .get_mut("function")?
+            .get_mut("arguments")
+    });
+    match (joined, args) {
+        (Some(Value::String(joined)), Some(args)) => joined.push_str(args),
+        _ => calls.push(tc.clone()),
     }
 }
 

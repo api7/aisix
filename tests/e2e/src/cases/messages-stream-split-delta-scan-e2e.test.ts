@@ -19,6 +19,8 @@ import {
 // - a flagged phrase split across two text deltas of one block blocks;
 // - a flagged phrase split across two `partial_json` deltas of one tool call
 //   blocks;
+// - the same on a /v1/messages stream an OpenAI-shape upstream answers, its
+//   tool call's arguments split across two chunks;
 // - two blocks are separate texts: a phrase formed only by the end of one
 //   block and the start of the next is not flagged.
 
@@ -111,6 +113,25 @@ const STREAMS: Record<string, string[]> = {
   ],
 };
 
+// An OpenAI-shape upstream: one tool call whose arguments arrive in two
+// chunks.
+const chunk = (delta: object, finish: string | null = null) =>
+  JSON.stringify({
+    id: "chatcmpl-split",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-x",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  });
+const CHAT_SPLIT_TOOL_ARGS = [
+  chunk({ role: "assistant", content: null }),
+  chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "lookup", arguments: "" } }] }),
+  chunk({ tool_calls: [{ index: 0, function: { arguments: '{"q":"forbid' } }] }),
+  chunk({ tool_calls: [{ index: 0, function: { arguments: 'den-word"}' } }] }),
+  chunk({}, "tool_calls"),
+  "[DONE]",
+];
+
 describe("a streamed /v1/messages response judged whole by an output row", () => {
   const upstreams: OpenAiUpstream[] = [];
   let proxyUrl = "";
@@ -138,18 +159,22 @@ describe("a streamed /v1/messages response judged whole by an output row", () =>
       },
       { attach: false },
     );
-    for (const [name, events] of Object.entries(STREAMS)) {
+    const upstreamStreams: Array<[string, string, string[]]> = [
+      ...Object.entries(STREAMS).map(([name, events]): [string, string, string[]] => [name, "anthropic", events]),
+      ["bridged-tool-args", "openai", CHAT_SPLIT_TOOL_ARGS],
+    ];
+    for (const [name, provider, events] of upstreamStreams) {
       const upstream = await startOpenAiUpstream({ streamEvents: events, eventDelayMs: 2 });
       upstreams.push(upstream);
       const pk = await seed.createProviderKey({
         display_name: `msg-split-${name}-pk`,
-        api_key: "sk-anth-mock",
+        api_key: "sk-mock",
         api_base: upstream.baseUrl,
       });
       const model = await seed.createModel({
         display_name: `msg-split-${name}`,
-        provider: "anthropic",
-        model_name: "claude-x",
+        provider,
+        model_name: provider === "openai" ? "gpt-x" : "claude-x",
         provider_key_id: pk.id,
       });
       await seed.attachGuardrailToModel(guard.id, model.id);
@@ -190,6 +215,7 @@ describe("a streamed /v1/messages response judged whole by an output row", () =>
   test.for([
     ["msg-split-split-text", "forbid"],
     ["msg-split-split-tool-args", "forbid"],
+    ["msg-split-bridged-tool-args", "forbid"],
   ])("%s: a phrase split across one block's deltas is judged whole", async ([model, fragment], ctx) => {
     if (!etcdReachable || !spawned) return ctx.skip();
     const body = await stream(model!);
