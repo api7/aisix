@@ -40,7 +40,8 @@ const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLW9uZSJ9.c2lnbmF0dXJlLXZhbHVlL
 const SECRET_TEXT = `${FILLER.repeat(3)}Contact ${EMAIL} for access. ${FILLER.repeat(2)}The key is ${KEY} today. ${FILLER.repeat(2)}`;
 const MASKED_TEXT = SECRET_TEXT.replace(EMAIL, "[EMAIL_REDACTED]").replace(KEY, "[API_KEY_REDACTED]");
 const CLEAN_TEXT = FILLER.repeat(12);
-const LONG_CLEAN = FILLER.repeat(52);
+// Four times a 1,000-byte cap, with an address well past the first cap's worth.
+const LONG_TEXT = `${FILLER.repeat(40)}Contact ${EMAIL} for access. ${FILLER.repeat(12)}`;
 const BLOCK_TEXT = `${CLEAN_TEXT}Write to the address ${EMAIL} today. ${FILLER}`;
 const MASKERS = { detectors: ["email", "api_key"].map((type) => ({ type, action: "mask" })) };
 const BLOCKER = { detectors: [{ type: "email", action: "block" }], window_size: 24, window_overlap_size: 4 };
@@ -484,10 +485,10 @@ describe("window mode on every streaming relay", () => {
       rows: [() => ({ ...pii(), max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" })],
     };
     // The cap bounds what is still held, not the whole response: prose four
-    // times the cap streams through window by window.
+    // times the cap streams through window by window, still masked.
     cases[`${r}-long`] = {
       relay: r,
-      frames: RELAYS[r]!.frames(pieces(LONG_CLEAN, 50)),
+      frames: RELAYS[r]!.frames(pieces(LONG_TEXT, 50)),
       rows: [() => ({ ...pii(), max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" })],
     };
   }
@@ -625,7 +626,7 @@ describe("window mode on every streaming relay", () => {
     const sse = new Reader(res.body!.getReader());
     await sse.rest();
     expect(sse.raw).not.toContain("output_buffer_exceeded");
-    expect(relay.text(sse.events())).toBe(LONG_CLEAN);
+    expect(relay.text(sse.events())).toBe(LONG_TEXT.replace(EMAIL, "[EMAIL_REDACTED]"));
     expect(relay.done(sse.events())).toBe(true);
   });
 
