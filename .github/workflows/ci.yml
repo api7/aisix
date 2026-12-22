@@ -288,8 +288,11 @@ jobs:
             echo "::error::scripts/rust-unit-services.sh did not finish cleanly"
             exit 1
           fi
+      # The default build: every other feature is on by default or through
+      # the workspace's own dependencies. `--all-features` would also turn
+      # on `fips`, a different build with its own job (`fips` below).
       - name: unit tests with coverage
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov-unit.info
+        run: cargo llvm-cov --workspace --lcov --output-path lcov-unit.info
       - uses: actions/upload-artifact@v7
         with:
           name: coverage-unit
