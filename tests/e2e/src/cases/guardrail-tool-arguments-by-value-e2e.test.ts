@@ -230,7 +230,16 @@ const SURFACES: Surface[] = [
 // buffered response, the protocol's error event naming it on a stream that
 // already answered 200.
 const refusedBy = (scenario: string) => `response blocked by content policy (guardrail 'args-${scenario}')`;
-const refusal = (e: Record<string, any> | undefined) => e?.error?.message ?? (e?.type === "error" ? e.message : undefined);
+// The refusal's message, from an error marked as the content filter's: an
+// OpenAI or Anthropic `error` typed or coded `content_filter`, a Responses
+// `error` event so coded, Gemini's `INVALID_ARGUMENT`.
+const refusal = (e: Record<string, any> | undefined) => {
+  const err = e?.error;
+  if (err && (err.type === "content_filter" || err.code === "content_filter" || (err.code === 422 && err.status === "INVALID_ARGUMENT"))) {
+    return err.message;
+  }
+  return e?.type === "error" && e.code === "content_filter" ? e.message : undefined;
+};
 const blocked = (status: number, body: string, scenario: string) => {
   if (status === 422) {
     try {
