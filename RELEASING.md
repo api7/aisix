@@ -21,7 +21,9 @@ Pushing the tag triggers two workflows:
   header) and `X.Y.Z+sha-<short>` in its managed-mode heartbeat. Every tag
   is a `linux/amd64` + `linux/arm64` manifest list: one native runner per
   architecture, assembled and signed by the workflow's `merge` job, which
-  fails if a published tag is missing either platform.
+  fails if a published tag is missing either platform. Each of those tags
+  also ships a `-fips` twin (`:X.Y.Z-fips`, `:latest-fips`, ...), the FIPS
+  140-3 build, from its own legs of the same workflow.
 - **`release-draft.yml`** creates a **draft** GitHub Release for the tag. The
   draft already leads with a version-stamped **Get started + Download** header
   (from [`.github/release-notes-header.md`](.github/release-notes-header.md):
