@@ -346,16 +346,19 @@ function gate(): { wait: Promise<void>; open: () => void } {
   return { wait, open };
 }
 
-/** A mock Azure text moderation service that records what it was sent. */
-async function startModeration(): Promise<{ url: string; texts: string[]; close: () => Promise<void> }> {
+/** A mock Azure text moderation service that records what it was sent, and
+ * rates a text carrying `flag` at the highest severity. */
+async function startModeration(flag?: string): Promise<{ url: string; texts: string[]; close: () => Promise<void> }> {
   const texts: string[] = [];
   const server: Server = createServer((req, res) => {
     let body = "";
     req.on("data", (c: Buffer) => (body += c.toString("utf8")));
     req.on("end", () => {
-      texts.push((JSON.parse(body || "{}") as { text?: string }).text ?? "");
+      const text = (JSON.parse(body || "{}") as { text?: string }).text ?? "";
+      texts.push(text);
+      const severity = flag && text.includes(flag) ? 6 : 0;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity: 0 }], blocklistsMatch: [] }));
+      res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity }], blocklistsMatch: [] }));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -377,6 +380,8 @@ interface Case {
   rows: ((url: string) => Record<string, unknown>)[];
   gated?: boolean;
   disconnect?: number;
+  /** What the case's moderation services flag. */
+  flag?: string;
 }
 
 /** Seed one model (or the passthrough route) per case on a fresh gateway. */
@@ -429,7 +434,7 @@ async function seedCases(
       : undefined;
     calls[alias] = [];
     for (const [i, row] of c.rows.entries()) {
-      const service = await startModeration();
+      const service = await startModeration(c.flag);
       services.push(service);
       calls[alias]!.push(service.texts);
       const g = await seed.createGuardrail(
@@ -876,5 +881,169 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const captured = decodedTextFor(sls, LOGSTORE, from);
     expect(captured).toContain("[EMAIL_REDACTED]");
     expect(captured).not.toContain(EMAIL);
+  });
+});
+
+// The relays that forward the upstream's own frames (native /v1/messages,
+// verbatim /v1/responses, streamed transcriptions) apply the cap and its
+// fail-open release the way the chat-family relays do.
+describe("window mode: frame relays cap and fail open like every other relay", () => {
+  let env: Awaited<ReturnType<typeof seedCases>>;
+  const cases: Record<string, Case> = {};
+  const FLAG = "FORBIDDEN-PAYLOAD";
+  const THOUGHT = pieces(FILLER.repeat(30), 60);
+  const ANSWER = "Here is the report. ";
+
+  // Reasoning held behind a short answer, ten times past a 200-byte cap.
+  cases["msg-nat-reasoning"] = {
+    relay: "msg-nat",
+    frames: [
+      anth("message_start", {
+        message: { id: "msg_cap", type: "message", role: "assistant", content: [], model: "claude-3-5-haiku-20241022", stop_reason: null, usage: { input_tokens: 5, output_tokens: 1 } },
+      }),
+      anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: ANSWER } }),
+      anth("content_block_stop", { index: 0 }),
+      anth("content_block_start", { index: 1, content_block: { type: "thinking", thinking: "", signature: "" } }),
+      ...THOUGHT.map((thinking) => anth("content_block_delta", { index: 1, delta: { type: "thinking_delta", thinking } })),
+      anth("content_block_delta", { index: 1, delta: { type: "signature_delta", signature: SIGNATURE } }),
+      anth("content_block_stop", { index: 1 }),
+      anth("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 50 } }),
+      anth("message_stop", {}),
+    ],
+    rows: [() => ({ ...pii(), max_buffer_bytes: 200, on_buffer_exceeded: "fail_closed" })],
+  };
+  {
+    let seq = 0;
+    const ev = (type: string, body: Record<string, unknown>) =>
+      `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+    const message = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: ANSWER, annotations: [] }] };
+    const rs = { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: THOUGHT.join("") }] };
+    cases["resp-nat-reasoning"] = {
+      relay: "resp-nat",
+      frames: [
+        ev("response.created", { response: { id: "resp_cap", object: "response", created_at: 1, status: "in_progress", model: "gpt-4o-mini", output: [] } }),
+        ev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+        ev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: ANSWER }),
+        ev("response.output_item.done", { output_index: 0, item: message }),
+        ev("response.output_item.added", { output_index: 1, item: { id: "rs_1", type: "reasoning", summary: [] } }),
+        ...THOUGHT.map((delta) => ev("response.reasoning_summary_text.delta", { item_id: "rs_1", output_index: 1, summary_index: 0, delta })),
+        ev("response.output_item.done", { output_index: 1, item: rs }),
+        ev("response.completed", {
+          response: { id: "resp_cap", object: "response", created_at: 1, status: "completed", model: "gpt-4o-mini", output: [message, rs], usage: { input_tokens: 5, output_tokens: 50, total_tokens: 55 } },
+        }),
+      ],
+      rows: [() => ({ ...pii(), max_buffer_bytes: 200, on_buffer_exceeded: "fail_closed" })],
+    };
+  }
+
+  // A tool call whose arguments carry a flagged value inside a fail-open
+  // 200-byte cap and run past it: a block-only row still scans what it
+  // collected within the cap.
+  const ARGS = [`{"q":"${FLAG}",`, ...Array.from({ length: 11 }, (_, i) => `"n${i}":"${"a".repeat(30)}",`), `"end":1}`];
+  const OPEN_ROW = (u: string) => azure(u, 1_000, { max_buffer_bytes: 200, on_buffer_exceeded: "fail_open" });
+  const nat = RELAYS["msg-nat"]!.frames([ANSWER]);
+  cases["msg-nat-toolflag"] = {
+    relay: "msg-nat",
+    frames: [
+      ...nat.slice(0, -2),
+      anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "lookup", input: {} } }),
+      ...ARGS.map((partial_json) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json } })),
+      anth("content_block_stop", { index: 1 }),
+      ...nat.slice(-2),
+    ],
+    rows: [OPEN_ROW],
+    flag: FLAG,
+  };
+  const responses = RELAYS["resp-nat"]!.frames([ANSWER]);
+  cases["resp-nat-toolflag"] = {
+    relay: "resp-nat",
+    frames: [
+      ...responses.slice(0, -1),
+      `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "" } })}\n\n`,
+      ...ARGS.map(
+        (delta) =>
+          `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta })}\n\n`,
+      ),
+      ...responses.slice(-1),
+    ],
+    rows: [OPEN_ROW],
+    flag: FLAG,
+  };
+
+  // A value a script masked on a window, still held in that window's
+  // overlap when an unbroken token pushes what is held past a fail-open cap.
+  const MARKER = "custmaskmarker";
+  const MASK_HEAD = `${FILLER.repeat(2)}The account is ${MARKER} as on file. ${FILLER}`;
+  const MASKED_HEAD = MASK_HEAD.replace(MARKER, "[CUSTOM]");
+  const TOKEN = "t".repeat(1_500);
+  const MASK_SCRIPT = `
+export async function checkOutput(ctx) {
+  if (!ctx.segments.some((s) => s.includes(${JSON.stringify(MARKER)}))) return { action: "none" };
+  return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll(${JSON.stringify(MARKER)}, "[CUSTOM]")) };
+}`;
+  for (const r of ["msg-nat", "resp-nat", "audio"]) {
+    cases[`${r}-maskopen`] = {
+      relay: r,
+      frames: RELAYS[r]!.frames([...pieces(MASK_HEAD, 7), TOKEN, " end."]),
+      rows: [
+        () => ({
+          kind: "custom",
+          script: MASK_SCRIPT,
+          timeout_ms: 5_000,
+          stream_processing_mode: "window",
+          window_size: 200,
+          window_overlap_size: 100,
+          max_buffer_bytes: 1_000,
+          on_buffer_exceeded: "fail_open",
+        }),
+      ],
+    };
+  }
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+  });
+
+  test.for(["msg-nat-reasoning", "resp-nat-reasoning"])("%s: held reasoning counts toward max_buffer_bytes", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const res = await send(env.app, alias, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    expect(relay.done(sse.events())).toBe(false);
+  });
+
+  test.for(["msg-nat-toolflag", "resp-nat-toolflag"])("%s: past a fail-open cap, tool-call arguments within it are still scanned", async (alias, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const res = await send(env.app, alias, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(FLAG);
+    relay.refusal(sse.events());
+    expect(relay.done(sse.events())).toBe(false);
+  });
+
+  test.for(["msg-nat", "resp-nat", "audio"])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-maskopen`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(relay.done(sse.events())).toBe(true);
+    // Past the cap the rest goes out unscanned, so only the deltas, not a
+    // frame repeating the whole text, are bound to read masked.
+    expect(relay.text(sse.events())).toBe(`${MASKED_HEAD}${TOKEN} end.`);
   });
 });
