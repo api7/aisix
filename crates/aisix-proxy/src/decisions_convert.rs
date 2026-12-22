@@ -377,6 +377,7 @@ fn systemone_assets(doc: &Json) -> Result<Vec<(String, Asset)>, String> {
         Some(_) => return Err("`assets` must be an object of named images".into()),
     };
     let mut assets: Vec<(String, Asset)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for (name, asset) in entries {
         if name.trim().is_empty() {
             return Err("an asset name must not be blank".into());
@@ -392,8 +393,13 @@ fn systemone_assets(doc: &Json) -> Result<Vec<(String, Asset)>, String> {
             data_base64: field("data_base64")?,
         };
         // A repeated name is one asset, the last spelling winning.
-        assets.retain(|(n, _)| n != name);
-        assets.push((name.clone(), asset));
+        match index.get(name) {
+            Some(&i) => assets[i] = (name.clone(), asset),
+            None => {
+                index.insert(name.clone(), assets.len());
+                assets.push((name.clone(), asset));
+            }
+        }
     }
     Ok(assets)
 }
@@ -1052,38 +1058,33 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
 /// message whose text is split at every asset name, each name replaced by
 /// its image.
 fn assets_input(state: &str, req: &Request) -> Result<Json, String> {
-    // Longer names first, so the longer of two overlapping names wins.
-    let mut names: Vec<&(String, Asset)> = req.assets.iter().collect();
-    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    // Leftmost match first, and the longer of two names that start there.
+    let names = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(req.assets.iter().map(|(name, _)| name))
+        .map_err(|e| format!("the asset names cannot be matched: {e}"))?;
     for q in &req.questions {
-        if let Some((name, _)) = names
+        if let Some(hit) = question_texts(q)
             .iter()
-            .find(|(name, _)| question_texts(q).iter().any(|t| t.contains(name.as_str())))
+            .find_map(|t| names.find(t.as_str()))
         {
             return Err(format!(
-                "asset `{name}` is referenced by a question, which cannot carry an image when \
-                 the model is served by OpenAI; reference assets from `state` only"
+                "asset `{}` is referenced by a question, which cannot carry an image when \
+                 the model is served by OpenAI; reference assets from `state` only",
+                req.assets[hit.pattern().as_usize()].0
             ));
         }
     }
     let mut parts = Vec::new();
     let mut used = vec![false; req.assets.len()];
     let mut text_start = 0;
-    let mut at = 0;
-    while at < state.len() {
-        let hit = names
-            .iter()
-            .find(|(name, _)| state[at..].starts_with(name.as_str()));
-        let Some((name, asset)) = hit else {
-            at += state[at..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        };
-        if text_start < at {
-            parts.push(input_text(&state[text_start..at]));
+    for hit in names.find_iter(state) {
+        if text_start < hit.start() {
+            parts.push(input_text(&state[text_start..hit.start()]));
         }
-        if let Some(i) = req.assets.iter().position(|(n, _)| n == name) {
-            used[i] = true;
-        }
+        let i = hit.pattern().as_usize();
+        used[i] = true;
+        let asset = &req.assets[i].1;
         parts.push(Json::Object(vec![
             ("type".to_owned(), Json::str("input_image")),
             (
@@ -1095,8 +1096,7 @@ fn assets_input(state: &str, req: &Request) -> Result<Json, String> {
                 )),
             ),
         ]));
-        at += name.len();
-        text_start = at;
+        text_start = hit.end();
     }
     if text_start < state.len() {
         parts.push(input_text(&state[text_start..]));
