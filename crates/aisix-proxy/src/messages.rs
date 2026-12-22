@@ -4987,7 +4987,6 @@ where
                                 crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                             }
                             let held_text = w.held_text();
-                            crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, w.take_counts());
                             capture_text(guard.usage(), content_cap, &held_text);
                             let rest_text = w.text_of(&rest);
                             capture_text(guard.usage(), content_cap, &rest_text);
@@ -5138,7 +5137,6 @@ where
                         crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                     }
                     let held_text = w.held_text();
-                    crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, w.take_counts());
                     capture_text(guard.usage(), content_cap, &held_text);
                     let rest_text = w.text_of(&rest);
                     capture_text(guard.usage(), content_cap, &rest_text);

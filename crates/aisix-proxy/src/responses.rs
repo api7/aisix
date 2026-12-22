@@ -4001,7 +4001,6 @@ impl VerbatimWindow {
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
                 self.hold.place_held_rewrites();
-                crate::redact::merge_counts(&mut guard.outcome.redactions, self.hold.take_counts());
                 let mut unscanned = self.hold.take_held();
                 unscanned.extend(rest);
                 self.sent(guard, &unscanned);
