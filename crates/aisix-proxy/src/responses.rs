@@ -3823,10 +3823,21 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     // The tool call a piece belongs to: its arguments join across deltas,
     // apart from its name and from every other call.
-    let output_index = || {
-        v.get("output_index")
-            .and_then(Value::as_u64)
-            .map(|i| i.to_string())
+    let call_key = || {
+        v.get("item_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                v.get("item")
+                    .and_then(|i| i.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                v.get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i.to_string())
+            })
     };
     let delta = || {
         v.get("delta")
@@ -3873,7 +3884,7 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         "response.function_call_arguments.delta"
         | "response.mcp_call_arguments.delta"
         | "response.custom_tool_call_input.delta" => {
-            FrameClass::Tool(ToolPiece::of(output_index(), delta()))
+            FrameClass::Tool(ToolPiece::of(call_key(), delta()))
         }
         "response.output_text.done" | "response.refusal.done" => {
             let field = if ty == "response.output_text.done" {
@@ -3908,7 +3919,7 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
             Some(Value::String(name)) => FrameClass::Tool(ToolPiece::of(
-                output_index().map(|i| format!("{i}/name")),
+                call_key().map(|i| format!("{i}/name")),
                 name.clone(),
             )),
             _ => FrameClass::Other,
@@ -8413,6 +8424,23 @@ data: [DONE]\n\n";
             "delta": "{\"city\":\"SF\"}"
         }));
         assert_eq!(cap.into_text(), "hello \n{\"city\":\"SF\"}");
+    }
+
+    /// A call's argument deltas are keyed by their item, so they join even
+    /// when an upstream leaves `output_index` out.
+    #[test]
+    fn frame_class_keys_a_calls_deltas_by_item() {
+        use crate::sse_window::{FrameClass, ToolPiece};
+        let delta = serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "x"});
+        assert_eq!(
+            super::responses_frame_class(&delta),
+            FrameClass::Tool(ToolPiece::of(Some("fc_1".to_owned()), "x".to_owned()))
+        );
+        let added = serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "fc_1", "type": "function_call", "name": "f"}});
+        assert_eq!(
+            super::responses_frame_class(&added),
+            FrameClass::Tool(ToolPiece::of(Some("fc_1/name".to_owned()), "f".to_owned()))
+        );
     }
 
     /// Deltas of one part join as sent, so a value split across them is read

@@ -1386,10 +1386,9 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 .in_part(str_at("segment_id").map(str::to_owned))
         }
         (Some("transcript.text.segment"), _, Some(text)) => match str_at("id") {
-            // A segment its deltas did not carry is a text of its own.
             Some(id) => FrameClass::repeat(
                 ("transcript".to_owned(), id.to_owned()),
-                format!("segments/{id}"),
+                "segments".to_owned(),
                 text.to_owned(),
                 &["text"],
             ),

@@ -2018,47 +2018,32 @@ enum Dir {
 
 /// The text a guardrail reads on one Realtime event: its string values in
 /// order, one per line, never its JSON keys, syntax or escape sequences.
-/// The event's `type` names the wire shape, and base64 audio (an `audio`
-/// field, an audio `.delta`) is media, not text. A delta's text split
-/// across frames is read whole on the event that closes it
-/// (`response.output_text.done`, `response.output_audio_transcript.done`,
+/// Left out: a `type` discriminator (outside caller `metadata`), and base64
+/// audio — a string `audio` field, and the `delta` of an audio `.delta`
+/// event. A delta's text split across frames is read whole on the event that
+/// closes it (`response.output_text.done`,
+/// `response.output_audio_transcript.done`,
 /// `response.function_call_arguments.done`, `response.done`), which every
-/// response carries. A frame that is not one JSON document is read as sent.
+/// response carries. Duplicate keys are all read, as the relay forwards the
+/// frame as sent. A frame that is not one JSON document within the scanner's
+/// limits is read as sent.
 fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
-    fn walk(value: &Value, skip: &dyn Fn(&str) -> bool, out: &mut String) {
-        match value {
-            Value::String(s) if !s.is_empty() => {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(s);
-            }
-            Value::Array(items) => items.iter().for_each(|v| walk(v, skip, out)),
-            Value::Object(obj) => obj
-                .iter()
-                .filter(|(k, _)| !skip(k))
-                .for_each(|(_, v)| walk(v, skip, out)),
-            _ => {}
-        }
-    }
-    let Ok(event) = serde_json::from_str::<Value>(frame) else {
+    use crate::json_splice::{collect_string_values_where, PathSeg};
+    let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+    let Ok(types) = collect_string_values_where(
+        frame.as_bytes(),
+        |p| matches!(p, [only] if key(only, "type")),
+    ) else {
         return frame.into();
     };
-    let audio_delta = event
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.ends_with("audio.delta"));
-    let Value::Object(top) = &event else {
-        return frame.into();
-    };
-    let mut out = String::new();
-    for (k, v) in top {
-        if k == "type" || k == "audio" || audio_delta && k == "delta" {
-            continue;
-        }
-        walk(v, &|k| k == "type" || k == "audio", &mut out);
-    }
-    out.into()
+    let audio_delta = !types.is_empty() && types.lines().all(|t| t.ends_with("audio.delta"));
+    collect_string_values_where(frame.as_bytes(), |p| match p.split_last() {
+        Some((last, parents)) if key(last, "type") => parents.iter().any(|s| key(s, "metadata")),
+        Some((last, [])) if key(last, "delta") => !audio_delta,
+        Some((last, _)) => !key(last, "audio"),
+        None => true,
+    })
+    .map_or(frame.into(), Into::into)
 }
 
 /// Whole-frame guardrail scan (the `/passthrough` blob precedent applied
@@ -2185,6 +2170,27 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    /// Every value of a duplicated key is read; a nested `audio` object's
+    /// text is read while a base64 `audio` string is not; `type` is read only
+    /// inside caller metadata.
+    #[test]
+    fn frame_text_reads_values_not_framing() {
+        let frame = r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"prompt":"PROMPTMARK"}}}},"item":{"content":[{"type":"input_audio","audio":"QUJD"}]},"item":{"text":"FIRSTDUP"},"response":{"metadata":{"type":"METAMARK"}}}"#;
+        let text = super::realtime_frame_text(frame);
+        for want in ["PROMPTMARK", "FIRSTDUP", "METAMARK"] {
+            assert!(text.contains(want), "{want} missing: {text:?}");
+        }
+        for framing in ["session.update", "input_audio", "QUJD", "{"] {
+            assert!(!text.contains(framing), "{framing} scanned: {text:?}");
+        }
+        let audio =
+            super::realtime_frame_text(r#"{"type":"response.output_audio.delta","delta":"QUJD"}"#);
+        assert_eq!(audio, "");
+        let text =
+            super::realtime_frame_text(r#"{"type":"response.output_text.delta","delta":"hi"}"#);
+        assert_eq!(text, "hi");
+    }
+
     #[tokio::test]
     async fn realtime_generated_failure_keeps_diagnosis_out_of_websocket_events() {
         let (mut tx, mut rx) = futures::channel::mpsc::unbounded();

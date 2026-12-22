@@ -1109,19 +1109,20 @@ pub const TOOL_CALL_ID_KEYS: [&str; 4] = ["id", "call_id", "tool_use_id", "tool_
 
 /// The text a guardrail scans for a list of tool-call-bearing objects (an
 /// Anthropic `content` array included): the content of each one, never its
-/// wire framing. Every string value is read in order, one per line, so no
-/// function name, argument or provider-specific field escapes inspection,
-/// while object keys, JSON syntax and escape sequences are never scanned.
-/// Left out:
+/// wire framing. Every string and number value is read in order, one per
+/// line, so no function name, argument or provider-specific field escapes
+/// inspection, while object keys, JSON syntax and escape sequences are never
+/// scanned. Left out, on each object itself:
 ///
 /// * a tool-call id ([`TOOL_CALL_ID_KEYS`]): an opaque handle that links a
 ///   call to its result. Gemini ids carry hundreds of bytes of thought
 ///   signature, and upstream-generated ids are random strings a keyword
 ///   rule can match by chance.
-/// * a `type` discriminator, which names the wire shape, not content.
+/// * its `type` discriminator, which names the wire shape, not content.
 ///
-/// A structured `input` (an Anthropic `tool_use`) is the call's arguments,
-/// read as the JSON text the streamed form of the same call carries.
+/// A structured `input` (an Anthropic `tool_use`) or `arguments` is the
+/// call's arguments, read as the JSON text the streamed form of the same
+/// call carries.
 pub fn blocks_scan_text<'a>(blocks: impl IntoIterator<Item = &'a Value>) -> String {
     let mut out = String::new();
     for block in blocks {
@@ -1143,14 +1144,15 @@ fn push_line(out: &mut String, text: &str) {
 fn push_content_text(value: &Value, top: bool, out: &mut String) {
     match value {
         Value::String(s) => push_line(out, s),
+        Value::Number(n) => push_line(out, &n.to_string()),
         Value::Array(items) => items.iter().for_each(|v| push_content_text(v, false, out)),
         Value::Object(obj) => {
             for (k, v) in obj {
-                if k == "type" || top && TOOL_CALL_ID_KEYS.contains(&k.as_str()) {
+                if top && (k == "type" || TOOL_CALL_ID_KEYS.contains(&k.as_str())) {
                     continue;
                 }
                 match v {
-                    Value::Object(_) | Value::Array(_) if k == "input" => {
+                    Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
                         push_line(out, &v.to_string())
                     }
                     _ => push_content_text(v, false, out),
@@ -1697,6 +1699,12 @@ mod tests {
             json!({"type": "tool_use", "id": "toolu_x", "name": "f", "input": {"k": "v"}}),
         ]);
         assert_eq!(lines(&blocks), ["f", "hello", "{\"k\":\"v\"}"]);
+        // Arguments sent as an object are read whole, numbers and a nested
+        // `type` included.
+        let object_args = tool_calls_scan_text(&json!([
+            {"type": "function", "function": {"name": "f", "arguments": {"type": "T", "card": 4111}}}
+        ]));
+        assert_eq!(lines(&object_args), ["f", "{\"card\":4111,\"type\":\"T\"}"]);
         let legacy = tool_calls_scan_text(&json!({"name": "f", "arguments": "x"}));
         assert_eq!(lines(&legacy), ["f", "x"]);
     }

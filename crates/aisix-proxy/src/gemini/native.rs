@@ -342,9 +342,12 @@ fn project(candidate: &Value) -> ChatMessage {
         // Native code execution is a server tool. Each source/result string
         // needs its own rewritable argument slot, separate from prose.
         if let Some((key, child)) = super::request::execution_slot(part) {
-            calls.push(
-                json!({"type":"function","function":{"arguments":part[key][child].to_string()}}),
-            );
+            // A string is read as its text, not as its JSON literal.
+            let arguments = match &part[key][child] {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            calls.push(json!({"type":"function","function":{"arguments":arguments}}));
         }
         if let Some(call) = part.get("functionCall") {
             calls.push(json!({"type":"function", "function":{
@@ -683,9 +686,12 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
         for (j, part) in parts.iter().enumerate() {
             if let Some((key, child)) = super::request::execution_slot(part) {
                 if let Some(Some(now)) = calls.next() {
-                    let was = part[key][child].to_string();
+                    let (was, value) = match &part[key][child] {
+                        Value::String(text) => (text.clone(), Value::from(now).to_string()),
+                        other => (other.to_string(), json_text(now)),
+                    };
                     if now != was {
-                        values.push((part_path(c, j, &[key, child]), json_text(now)));
+                        values.push((part_path(c, j, &[key, child]), value));
                     }
                 }
             }
@@ -1230,6 +1236,12 @@ mod tests {
                 reasoning: 5,
                 echo: false,
             }
+        );
+        // Code is read as its text on the window and buffered paths alike.
+        let code = json!({"content":{"parts":[{"executableCode":{"language":"PYTHON","code":"a\nimport os"}}]}});
+        assert_eq!(
+            super::project(&code).extra["tool_calls"][0]["function"]["arguments"],
+            "a\nimport os"
         );
         assert!(matches!(
             class(json!({"candidates":[{"content":{"parts":[{"executableCode":{"code":"1"}}]}}]})),
