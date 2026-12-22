@@ -1353,6 +1353,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     );
 
     // Clone shared trackers before consuming proxy_state in build_router.
+    let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
@@ -1666,6 +1667,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Step 10: shutdown coordinator. Whichever of (signal, proxy, admin)
     // completes first triggers the rest.
+    let background_usage = livez_state.clone();
     let signal_task = tokio::spawn(wait_for_signal(
         cancel_tx.clone(),
         retire_tx,
@@ -1673,9 +1675,25 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         Duration::from_secs(cfg.shutdown.min_drain_secs),
     ));
 
-    telemetry::stop_after(proxy_serve, &usage_stop_tx)
+    // Work a request handed off to emit its usage later (a completed
+    // batch's attribution) still owes that event to both usage streams, so
+    // they close only once it has finished or its bound has passed. Under
+    // `proxy.thread_per_core` the workers already waited for it before
+    // their runtimes stopped, and this returns at once.
+    let serving = async move {
+        let served = proxy_serve.await;
+        background_usage.finish_background().await;
+        served
+    };
+    telemetry::stop_after(serving, &usage_stop_tx)
         .await
         .map_err(|e| anyhow::anyhow!("proxy serve error: {e}"))?;
+    // Same moment as the control-plane usage stream above, and for the same
+    // reason: a request served during the drain, or a Realtime session that
+    // closed in it, has only just handed its event to an exporter pipeline,
+    // and pipelines flush on an interval. Awaited with the other workers
+    // below, so its bound overlaps theirs rather than adding to them.
+    let exporters_drained = tokio::spawn(async move { exporter_fan_out.shutdown().await });
     if let Some(handle) = admin_serve_handle {
         match handle.await {
             Ok(Ok(())) => {}
@@ -1701,6 +1719,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     if let Some(task) = telemetry_task {
         let _ = task.await;
     }
+    let _ = exporters_drained.await;
     let _ = metrics_upkeep_task.await;
     let _ = background_check_task.await;
     tracing::info!("aisix shut down cleanly");
@@ -3629,6 +3648,12 @@ fn run_tpc_worker(
         // reported rather than parked.
         if served.is_ok() && *shutdown.cancel.borrow() {
             all_served.wait().await;
+            // A task a request spawned to emit its usage later runs on this
+            // runtime; it would die with it. Every worker waits for all of
+            // them, for the same shared-connection reason as above.
+            if let Some(drain) = &drain {
+                drain.finish_background().await;
+            }
         }
         served
     })

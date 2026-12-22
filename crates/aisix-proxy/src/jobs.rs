@@ -2514,7 +2514,8 @@ fn maybe_attribute_batch(
         .is_enabled()
         .then(crate::attribution::usage_request);
 
-    tokio::spawn(async move {
+    let livez = Arc::clone(&state.livez);
+    livez.spawn_background(async move {
         let _slot = slot;
         if let Err(e) = attribute_batch_usage(
             &state,

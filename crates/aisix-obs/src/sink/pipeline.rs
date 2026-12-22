@@ -600,7 +600,7 @@ impl SinkPipeline {
 /// It is what the drain could already spend before the budget became
 /// minutes — four retries of a ladder that doubled 200ms to a 5s cap — so
 /// shutdown is no slower than it was.
-const DRAIN_RETRY_BUDGET: Duration = Duration::from_secs(3);
+pub(crate) const DRAIN_RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 /// Wait out a backoff, returning early when shutdown is signalled so the
 /// caller re-decides under the drain budget.

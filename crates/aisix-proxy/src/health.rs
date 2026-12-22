@@ -47,6 +47,28 @@ pub struct LivezState {
     /// while `in_flight` falls is what tells an operator the load
     /// balancer has not stopped routing here yet (AISIX-Cloud#1394).
     connections: AtomicUsize,
+    /// Tasks spawned off a request that still owe a usage event, such as a
+    /// completed batch's usage attribution. Shutdown waits for them, within
+    /// [`BACKGROUND_USAGE_BOUND`], before the usage streams close.
+    background: AtomicUsize,
+    background_idle: tokio::sync::Notify,
+    background_cut_reported: AtomicBool,
+}
+
+/// How long shutdown waits for [`LivezState::spawn_background`] tasks once
+/// the proxy has stopped serving.
+pub const BACKGROUND_USAGE_BOUND: Duration = Duration::from_secs(3);
+
+/// Holds one [`LivezState::spawn_background`] task's count until the task
+/// finishes or is dropped with its runtime.
+struct BackgroundTask(Arc<LivezState>);
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        if self.0.background.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.background_idle.notify_waiters();
+        }
+    }
 }
 
 impl LivezState {
@@ -100,6 +122,49 @@ impl LivezState {
     /// Downstream connections open right now.
     pub fn open_connections(&self) -> usize {
         self.connections.load(Ordering::Relaxed)
+    }
+
+    /// Spawn `work`, which emits a usage event when it completes, so that a
+    /// graceful shutdown waits for it (see [`Self::finish_background`])
+    /// instead of exiting under it. A request's own events are covered by
+    /// the drain; this is for work that outlives the request.
+    pub fn spawn_background<F>(self: &Arc<Self>, work: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.background.fetch_add(1, Ordering::SeqCst);
+        let task = BackgroundTask(Arc::clone(self));
+        tokio::spawn(async move {
+            let _task = task;
+            work.await;
+        });
+    }
+
+    /// Wait until every [`Self::spawn_background`] task has finished, or
+    /// [`BACKGROUND_USAGE_BOUND`] has passed. Returns whether they all
+    /// finished; the first caller to give up logs how many were left.
+    pub async fn finish_background(&self) -> bool {
+        let settled = tokio::time::timeout(BACKGROUND_USAGE_BOUND, async {
+            loop {
+                let idle = self.background_idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.background.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await
+        .is_ok();
+        if !settled && !self.background_cut_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                remaining = self.background.load(Ordering::SeqCst),
+                "background usage tasks did not finish before the shutdown bound; \
+                 their usage events are dropped"
+            );
+        }
+        settled
     }
 
     fn shutdown_check(&self) -> Result<(), &'static str> {
@@ -1077,6 +1142,27 @@ impl ModelRuntimeStatusTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_background_waits_for_spawned_work_within_its_bound() {
+        let livez = Arc::new(LivezState::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        livez.spawn_background(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(livez.finish_background().await);
+        assert!(
+            done.load(Ordering::SeqCst),
+            "returned only after the task finished"
+        );
+
+        livez.spawn_background(std::future::pending());
+        let started = tokio::time::Instant::now();
+        assert!(!livez.finish_background().await);
+        assert_eq!(started.elapsed(), BACKGROUND_USAGE_BOUND);
+    }
     use axum::body::to_bytes;
     use std::thread;
 

@@ -565,10 +565,13 @@ impl OtlpHttpFanOut {
         self.inner.exporters.queue_depths()
     }
 
-    /// Stop and drain every exporter pipeline. The gateway does not call this
-    /// on exit: what is still queued at SIGTERM is dropped.
-    pub async fn shutdown(&self) {
-        self.inner.exporters.shutdown().await;
+    /// Stop every exporter pipeline and wait, within the drain bound, for
+    /// each to deliver what it has queued. The gateway calls this on exit
+    /// once the proxy has stopped serving, so the events of requests that
+    /// finished during the drain still go out. Returns whether every drain
+    /// finished within the bound.
+    pub async fn shutdown(&self) -> bool {
+        self.inner.exporters.shutdown().await
     }
 }
 
