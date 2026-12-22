@@ -226,11 +226,21 @@ const SURFACES: Surface[] = [
   },
 ];
 
-// A refusal by the scenario's own guardrail: a 422 on a buffered response,
-// the protocol's error event on a stream that already answered 200.
+// A refusal by the scenario's own guardrail: a 422 whose error names it on a
+// buffered response, the protocol's error event naming it on a stream that
+// already answered 200.
 const refusedBy = (scenario: string) => `response blocked by content policy (guardrail 'args-${scenario}')`;
-const blocked = (status: number, body: string, scenario: string) =>
-  (status === 422 || status === 200) && body.includes(refusedBy(scenario));
+const refusal = (e: Record<string, any> | undefined) => e?.error?.message ?? (e?.type === "error" ? e.message : undefined);
+const blocked = (status: number, body: string, scenario: string) => {
+  if (status === 422) {
+    try {
+      return refusal(JSON.parse(body)) === refusedBy(scenario);
+    } catch {
+      return false;
+    }
+  }
+  return status === 200 && events(body).some((e) => refusal(e) === refusedBy(scenario));
+};
 
 describe("output guardrails read tool-call arguments by value", () => {
   let app: SpawnedApp | undefined;
