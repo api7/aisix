@@ -226,7 +226,11 @@ const SURFACES: Surface[] = [
   },
 ];
 
-const blocked = (status: number, body: string) => status >= 400 || /content_filter|guardrail/i.test(body);
+// A refusal by the scenario's own guardrail: a 422 on a buffered response,
+// the protocol's error event on a stream that already answered 200.
+const refusedBy = (scenario: string) => `response blocked by content policy (guardrail 'args-${scenario}')`;
+const blocked = (status: number, body: string, scenario: string) =>
+  (status === 422 || status === 200) && body.includes(refusedBy(scenario));
 
 describe("output guardrails read tool-call arguments by value", () => {
   let app: SpawnedApp | undefined;
@@ -321,14 +325,14 @@ describe("output guardrails read tool-call arguments by value", () => {
       test(`${surface.name} (${mode}): a deny keyword naming a parameter refuses the call`, async (ctx) => {
         if (!etcdReachable || !app) return ctx.skip();
         const res = await call(surface.path(model("param")), surface.body(model("param"), stream));
-        expect(blocked(res.status, res.body), res.body).toBe(true);
+        expect(blocked(res.status, res.body, "param"), res.body).toBe(true);
         expect(res.body).not.toContain("Paris");
       });
 
       test(`${surface.name} (${mode}): a deny keyword matches a value sent escaped`, async (ctx) => {
         if (!etcdReachable || !app) return ctx.skip();
         const res = await call(surface.path(model("cjk")), surface.body(model("cjk"), stream));
-        expect(blocked(res.status, res.body), res.body).toBe(true);
+        expect(blocked(res.status, res.body, "cjk"), res.body).toBe(true);
         expect(res.body).not.toMatch(/\\u5317|北京/);
       });
 
@@ -336,7 +340,7 @@ describe("output guardrails read tool-call arguments by value", () => {
         if (!etcdReachable || !app) return ctx.skip();
         const res = await call(surface.path(model("mask")), surface.body(model("mask"), stream));
         expect(res.status, res.body).toBe(200);
-        expect(blocked(res.status, res.body), res.body).toBe(false);
+        expect(blocked(res.status, res.body, "mask"), res.body).toBe(false);
         expect(res.body).not.toContain(EMAIL);
         const args = JSON.parse(surface.args(res.body, stream) ?? "null");
         expect(args).toEqual({ to: MASKED, note: "你好" });
@@ -359,14 +363,14 @@ describe("output guardrails read tool-call arguments by value", () => {
   test("gemini partialArgs: a deny keyword naming a parameter refuses the call", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await call(gemini("param"), geminiBody);
-    expect(blocked(res.status, res.body), res.body).toBe(true);
+    expect(blocked(res.status, res.body, "param"), res.body).toBe(true);
     expect(res.body).not.toContain("Paris");
   });
 
   test("gemini partialArgs: a deny keyword matches a value streamed in pieces", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await call(gemini("cjk"), geminiBody);
-    expect(blocked(res.status, res.body), res.body).toBe(true);
+    expect(blocked(res.status, res.body, "cjk"), res.body).toBe(true);
     expect(partialStrings(res.body, "$.city")).not.toBe("北京");
   });
 
@@ -374,7 +378,7 @@ describe("output guardrails read tool-call arguments by value", () => {
     if (!etcdReachable || !app) return ctx.skip();
     const res = await call(gemini("mask"), geminiBody);
     expect(res.status, res.body).toBe(200);
-    expect(blocked(res.status, res.body), res.body).toBe(false);
+    expect(blocked(res.status, res.body, "mask"), res.body).toBe(false);
     expect(res.body).not.toContain("jane.doe@exa");
     expect(partialStrings(res.body, "$.to")).toBe(MASKED);
     // The call still reaches the caller whole: its name and its end.
