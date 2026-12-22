@@ -6408,6 +6408,7 @@ fn stream_response(
             uncounted: std::collections::HashSet::new(),
             cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
             overflowed: false,
+            in_held: 0,
         };
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
@@ -6673,6 +6674,7 @@ fn stream_response(
                         ..
                     } => {
                         let mut spans = Vec::new();
+                        let mut frame_args = 0;
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
                             append_stream_guardrail_text(
                                 &mut continuation_bufs,
@@ -6682,7 +6684,9 @@ fn stream_response(
                                 text,
                             );
                             if let Some(w) = window.as_mut() {
+                                let received = window_args.received;
                                 spans = push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                                frame_args = (window_args.received - received).min(held);
                             }
                         }
                         // A frame with no text goes out at once when nothing
@@ -6695,11 +6699,12 @@ fn stream_response(
                         }
                         held_content.hold(held, frame.len());
                         pending_held.add(frame.len());
-                        pending_spans.push(WindowFrame { spans, held, raw: frame.len() });
+                        pending_spans.push(WindowFrame { spans, held, raw: frame.len(), args: frame_args });
+                        window_args.in_held += frame_args;
                         pending.push((frame, captured));
                         // The arguments, kept to the end of the response for
                         // every window to read, count against the same cap.
-                        if held_content.exceeds(*max_buffer_bytes) || window_args.overflowed {
+                        if window_args.exceeds(&held_content, *max_buffer_bytes) {
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
@@ -6711,6 +6716,7 @@ fn stream_response(
                                 pending_spans.clear();
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
+                                window_args.in_held = 0;
                             } else {
                                 tracing::warn!(
                                     guardrail_name = crate::guardrail_stream::output_buffer_owner(&chain),
@@ -6764,6 +6770,7 @@ fn stream_response(
                                 for f in &pending_spans {
                                     held_content.hold(f.held, f.raw);
                                 }
+                                window_args.in_held = pending_spans.iter().map(|f| f.args).sum();
                                 pending_held.set(pending_spans.iter().map(|f| f.raw).sum());
                                 // The window holds what it still needs; the
                                 // carriers only track continuity from here.
@@ -7026,7 +7033,9 @@ fn stream_response(
                         text,
                     );
                     if let Some(w) = window.as_mut() {
+                        let received = window_args.received;
                         push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                        window_args.in_held += (window_args.received - received).min(held);
                     }
                 }
                 let rest = Bytes::from(rest);
@@ -7042,7 +7051,8 @@ fn stream_response(
                         on_exceeded_fail_open,
                     } if !fail_opened => {
                         held_content.hold(held, rest.len());
-                        (held_content.exceeds(*max_buffer_bytes) || window_args.overflowed)
+                        window_args
+                            .exceeds(&held_content, *max_buffer_bytes)
                             .then_some(*on_exceeded_fail_open)
                     }
                     _ => None,
@@ -7265,6 +7275,9 @@ struct WindowFrame {
     spans: Vec<(String, usize)>,
     held: usize,
     raw: usize,
+    /// Of `held`, the bytes of arguments [`WindowArguments::received`]
+    /// counted too.
+    args: usize,
 }
 
 /// The span key a held frame records for the tool-call arguments it
@@ -7287,9 +7300,20 @@ struct WindowArguments {
     cap: Option<usize>,
     /// The arguments passed the cap: no more of them are collected.
     overflowed: bool,
+    /// Bytes of [`Self::received`] the held frames' content counts too.
+    in_held: usize,
 }
 
 impl WindowArguments {
+    /// Whether what the window holds passes `cap`: the held frames'
+    /// content (its raw bound included) and the arguments kept for the
+    /// windows together, arguments the held frames carry counted once.
+    fn exceeds(&self, held: &crate::held_content::HeldBuffer, cap: usize) -> bool {
+        self.overflowed
+            || held.exceeds(cap)
+            || held.content().saturating_sub(self.in_held) + self.received > cap
+    }
+
     /// What a window scan reads of the arguments, and the bytes of
     /// [`Self::received`] it covers: a call whose arguments are still
     /// streaming is not read, so the frames carrying it stay held.

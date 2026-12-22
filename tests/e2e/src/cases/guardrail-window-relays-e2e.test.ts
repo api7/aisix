@@ -1528,6 +1528,20 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
       ],
       rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
     },
+    // A window releases the call, then an unbroken token stays held: the
+    // arguments kept for the windows and the held text count together,
+    // past the cap though neither is alone.
+    "route-args-held-text": {
+      relay: "route",
+      frames: [
+        chatEvent({ role: "assistant" }),
+        ...call(0, LONG_ARGS),
+        ...Array.from({ length: 8 }, () => chatEvent({ content: "t".repeat(50) })),
+        chatEvent({}, "tool_calls"),
+        "data: [DONE]\n\n",
+      ],
+      rows: [() => ({ ...pii(), window_size: 24, window_overlap_size: 4, max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" })],
+    },
   };
   Object.assign(cases, capped);
   let env: Awaited<ReturnType<typeof seedCases>>;

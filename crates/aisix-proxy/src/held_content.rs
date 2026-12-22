@@ -50,6 +50,11 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
+    /// The generated content held.
+    pub(crate) fn content(&self) -> usize {
+        self.content
+    }
+
     /// Whether admitting one more held frame would cross either bound.
     ///
     /// The relay uses this before decoding an unterminated terminal frame so
