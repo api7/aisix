@@ -4034,6 +4034,10 @@ impl VerbatimWindow {
             guard.outcome.hits.extend(hits);
             let mut seg_counts = crate::redact::RedactionCounts::new();
             let mut seg_hits = Vec::new();
+            // Masks are counted on the frames that carry the held text; the
+            // frames repeating a whole channel would count again what the
+            // windows already released masked.
+            let mut carriers = self.hold.carrier_frames(&held);
             let verdict = crate::redact::moderate_body(
                 self.chain.as_ref(),
                 crate::redact::Direction::Output,
@@ -4041,12 +4045,17 @@ impl VerbatimWindow {
                 verdict,
                 &mut seg_counts,
                 &mut seg_hits,
-                |g| match crate::redact::redact_responses_sse(g, &held) {
-                    Some((rewritten, counts)) => {
+                |g| {
+                    if let Some((rewritten, _)) = crate::redact::redact_responses_sse(g, &held) {
                         held = rewritten;
-                        counts
                     }
-                    None => crate::redact::RedactionCounts::new(),
+                    match crate::redact::redact_responses_sse(g, &carriers) {
+                        Some((rewritten, counts)) => {
+                            carriers = rewritten;
+                            counts
+                        }
+                        None => crate::redact::RedactionCounts::new(),
+                    }
                 },
             )
             .await;
@@ -4075,10 +4084,14 @@ impl VerbatimWindow {
                 }
                 return Some((guardrail_name, unavailable));
             }
-            if let Some((rewritten, counts)) =
+            if let Some((rewritten, _)) =
                 crate::redact::redact_responses_sse(self.chain.as_ref(), &held)
             {
                 held = rewritten;
+            }
+            if let Some((_, counts)) =
+                crate::redact::redact_responses_sse(self.chain.as_ref(), &carriers)
+            {
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
         }
@@ -8792,6 +8805,12 @@ data: [DONE]\n\n";
         assert!(body.contains("The quick brown fox "), "{body}");
         assert!(body.contains("response.completed"), "{body}");
         assert!(!event.guardrail_blocked);
+        assert_eq!(
+            event.redacted_entity_counts.get("email").copied(),
+            Some(1),
+            "{:?}",
+            event.redacted_entity_counts
+        );
     }
 
     #[tokio::test]
@@ -8835,6 +8854,47 @@ data: [DONE]\n\n";
         assert_eq!(
             event.guardrail_bypassed_reason,
             crate::error::TAG_OUTPUT_BUFFER_EXCEEDED
+        );
+    }
+
+    /// A value masked in a window that went out mid-stream is counted once,
+    /// though the end of the stream still holds frames that repeat it: here
+    /// only an argument-less tool call and `response.completed`.
+    #[tokio::test]
+    async fn verbatim_window_counts_a_released_mask_once_at_the_end() {
+        use serde_json::json;
+        let full: String = WINDOW_TEXT.concat();
+        let mut frames = vec![
+            json!({"type": "response.created", "response": {"id": "resp_w", "status": "in_progress", "output": []}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": []}}),
+        ];
+        for d in WINDOW_TEXT {
+            frames.push(json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": d}));
+        }
+        frames.extend([
+            json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": full}),
+            json!({"type": "response.content_part.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": full}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": full}]}}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "call_id": "c1", "name": "lookup", "arguments": ""}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "call_id": "c1", "name": "lookup", "arguments": ""}}),
+            json!({"type": "response.completed", "response": {"id": "resp_w", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": full}]},
+                {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": ""},
+            ], "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12}}}),
+        ]);
+        let (status, body, event) = verbatim_window_case(
+            &frames,
+            json!({"detectors": [{"type": "email", "action": "mask"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("example.com"), "{body}");
+        assert!(body.contains("response.completed"), "{body}");
+        assert_eq!(
+            event.redacted_entity_counts.get("email").copied(),
+            Some(1),
+            "{:?}",
+            event.redacted_entity_counts
         );
     }
 

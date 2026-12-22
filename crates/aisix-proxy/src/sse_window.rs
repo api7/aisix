@@ -444,6 +444,22 @@ impl FrameWindow {
             .collect()
     }
 
+    /// The frames of `raw` that carry their own text or a tool call, without
+    /// those repeating a channel's whole text (`response.completed` and the
+    /// like), which may repeat text a window already masked and counted.
+    pub(crate) fn carrier_frames(&self, raw: &[u8]) -> Vec<u8> {
+        split_frames(raw)
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    self.classify(f),
+                    FrameClass::Text { .. } | FrameClass::Tool(_)
+                )
+            })
+            .flatten()
+            .collect()
+    }
+
     /// The text the frames of `raw` carry, for the content capture of
     /// frames that go out unscanned.
     pub(crate) fn text_of(&self, raw: &[u8]) -> String {
