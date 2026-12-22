@@ -688,6 +688,8 @@ fn data_url_asset(url: &str) -> Option<Asset> {
     let data = data.trim_end_matches('=');
     if mime.is_empty()
         || data.is_empty()
+        // No base64 text has one character past a multiple of four.
+        || data.len() % 4 == 1
         || !data
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
@@ -2504,6 +2506,10 @@ mod tests {
             ),
             (
                 r#"[{"type":"input_image","image_url":"data:image/png;base64,A*A"}]"#,
+                "base64",
+            ),
+            (
+                r#"[{"type":"input_image","image_url":"data:image/png;base64,AAAAA="}]"#,
                 "base64",
             ),
             (
