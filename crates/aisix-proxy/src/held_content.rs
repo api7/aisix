@@ -963,6 +963,15 @@ pub(crate) fn responses_event(v: &Value) -> usize {
     responses_event_parts(v).held()
 }
 
+/// Held content in one streamed transcription event: the text deltas.
+/// `transcript.text.done` repeats them whole, so it counts nothing.
+pub(crate) fn transcript_event(v: &Value) -> usize {
+    match v.get("type").and_then(Value::as_str) {
+        Some("transcript.text.delta") => v.get("delta").and_then(Value::as_str).map_or(0, str::len),
+        _ => 0,
+    }
+}
+
 /// Held content across every SSE frame in `frames` (complete frames; an
 /// unterminated trailing fragment counts as one more frame).
 pub(crate) fn sse_frames(frames: &[u8], per_event: fn(&Value) -> usize) -> usize {

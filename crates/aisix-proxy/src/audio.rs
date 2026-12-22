@@ -844,7 +844,68 @@ pub async fn speech(
 /// so the response is carried live instead of as bytes.
 enum AudioUpstreamBody {
     Buffered(Bytes),
-    Live(reqwest::Response),
+    /// Relayed as it arrives. `released_unscanned` marks a held stream that
+    /// outgrew the chain's `max_buffer_bytes` under `fail_open`: what was
+    /// held goes out ahead of the rest, with no output scan.
+    Live {
+        body: UpstreamBytes,
+        released_unscanned: bool,
+    },
+    /// A held stream that outgrew the chain's `max_buffer_bytes` under
+    /// `fail_closed`: refused, with what was read so far.
+    OverCap(Bytes),
+}
+
+type UpstreamBytes = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+/// Read a transcription stream held back for an output scan, bounded by
+/// the chain's `max_buffer_bytes` the way every hold-back is: the
+/// transcript text held, and the raw bytes kept to hold it.
+async fn read_held_transcript(
+    resp: reqwest::Response,
+    (max_buffer_bytes, fail_open): (usize, bool),
+) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
+    use futures::StreamExt as _;
+    let frames =
+        |b: &[u8]| crate::held_content::sse_frames(b, crate::held_content::transcript_event);
+    let mut stream: UpstreamBytes = Box::pin(aisix_gateway::upstream_body_stream(resp));
+    let mut buf = Vec::new();
+    let mut buf_held = crate::held_content::HeldBytes::default();
+    let mut held = crate::held_content::HeldBuffer::default();
+    let mut counted_upto = 0usize;
+    let mut ended = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+        buf.extend_from_slice(&chunk);
+        buf_held.set(buf.len());
+        let end = counted_upto + crate::redact::last_frame_end(&buf[counted_upto..]);
+        held.hold(frames(&buf[counted_upto..end]), chunk.len());
+        counted_upto = end;
+        if held.exceeds(max_buffer_bytes) {
+            ended = false;
+            break;
+        }
+    }
+    // A final frame the upstream never terminated is held content too.
+    if ended && counted_upto < buf.len() {
+        held.hold(frames(&buf[counted_upto..]), 0);
+    }
+    if !held.exceeds(max_buffer_bytes) {
+        return Ok(AudioUpstreamBody::Buffered(buf.into()));
+    }
+    if !fail_open {
+        return Ok(AudioUpstreamBody::OverCap(buf.into()));
+    }
+    let prefix = futures::stream::once(std::future::ready(Ok(Bytes::from(buf))));
+    let body: UpstreamBytes = if ended {
+        Box::pin(prefix)
+    } else {
+        Box::pin(prefix.chain(stream))
+    };
+    Ok(AudioUpstreamBody::Live {
+        body,
+        released_unscanned: true,
+    })
 }
 
 /// Whether an upstream response is an SSE stream.
@@ -1719,6 +1780,9 @@ async fn multipart_dispatch(
         && (windowed
             || !(aisix_guardrails::Guardrail::runs_on_output(&resolved_chain)
                 && output_policy.holds_back()));
+    let hold_cap = output_policy
+        .hold_cap()
+        .unwrap_or((aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES, false));
     let mut redactions = crate::redact::RedactionCounts::new();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if !resolved_chain.is_empty() {
@@ -2030,7 +2094,25 @@ async fn multipart_dispatch(
                         // JSON transcript — is read whole, so the usage, duration
                         // and output-guardrail passes below still see a body.
                         if live_relay && is_event_stream(&upstream_headers) {
-                            return Ok((upstream_headers, AudioUpstreamBody::Live(resp)));
+                            let body = AudioUpstreamBody::Live {
+                                body: Box::pin(aisix_gateway::upstream_body_stream(resp)),
+                                released_unscanned: false,
+                            };
+                            return Ok((upstream_headers, body));
+                        }
+                        // A stream held back for an output scan is bounded by
+                        // the chain's buffer cap, like every other hold-back.
+                        if stream_requested && is_event_stream(&upstream_headers) {
+                            let body =
+                                read_held_transcript(resp, hold_cap).await.map_err(|be| {
+                                    crate::cooldown::note_failure(
+                                        tracker,
+                                        model_id,
+                                        cooldown_cfg,
+                                        be,
+                                    )
+                                })?;
+                            return Ok((upstream_headers, body));
                         }
                         let read = async {
                             match stream_budget.filter(|_| live_relay) {
@@ -2099,14 +2181,25 @@ async fn multipart_dispatch(
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);
 
+    let mut over_cap = false;
     let body_bytes = match upstream_body {
         AudioUpstreamBody::Buffered(bytes) => bytes,
+        AudioUpstreamBody::OverCap(held) => {
+            over_cap = true;
+            held
+        }
         // #998: forward the upstream's SSE frames as they arrive. The
         // caller sees the same wire bytes it would get straight from the
         // provider, at the same pace; a side-channel decoder reads the
         // terminal `transcript.text.done` off the same stream so the
         // request is still billed and attributed.
-        AudioUpstreamBody::Live(resp) => {
+        AudioUpstreamBody::Live {
+            body,
+            released_unscanned,
+        } => {
+            if released_unscanned {
+                crate::guardrail_stream::release_output_buffer_unscanned(&resolved_chain);
+            }
             // Duration cost basis (#457): what the terminal event's usage
             // reports, else what the uploaded file says — the buffered
             // path's precedence. Probed here, while `fields` is still in
@@ -2136,13 +2229,14 @@ async fn multipart_dispatch(
                 .then(|| TranscriptWindow::new(&chain, content_cap, &upstream_model))
                 .flatten();
             let eos_scan = (aisix_guardrails::Guardrail::runs_on_output(chain.as_ref())
-                && window.is_none())
-            .then(|| {
-                crate::guardrail_stream::EosOutputScan::new(
-                    std::sync::Arc::clone(&chain),
-                    upstream_model.clone(),
-                )
-            });
+                && window.is_none()
+                && !released_unscanned)
+                .then(|| {
+                    crate::guardrail_stream::EosOutputScan::new(
+                        std::sync::Arc::clone(&chain),
+                        upstream_model.clone(),
+                    )
+                });
 
             let state_c = state.clone();
             let request_id_c = request_id.to_string();
@@ -2172,7 +2266,7 @@ async fn multipart_dispatch(
             let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
             let relayed = transcription_relay(
                 crate::stream_timeout::with_read_timeout_bytes_signalled(
-                    aisix_gateway::upstream_body_stream(resp),
+                    body,
                     stream_budget,
                     read_timeout.clone(),
                 ),
@@ -2354,6 +2448,20 @@ async fn multipart_dispatch(
         // `(guardrail_name, unavailable)` for the refusal to answer with,
         // set by either arm below so the two share one exit.
         let mut refusal: Option<(Option<String>, Option<String>)> = None;
+        if over_cap {
+            tracing::warn!(
+                guardrail_name = crate::guardrail_stream::output_buffer_owner(&resolved_chain),
+                guardrail_hook = "output",
+                model = %model_name,
+                max_buffer_bytes = hold_cap.0,
+                "streaming audio transcript exceeded buffer cap; failing closed",
+            );
+            aisix_guardrails::Guardrail::record_output_buffer_exceeded(&resolved_chain);
+            refusal = Some((
+                None,
+                Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned()),
+            ));
+        }
         // A response the gateway cannot decode is scanned as a lossy copy,
         // so the bytes `from_utf8_lossy` replaced reach the caller having
         // been read by nothing. Refuse when a member of the chain both
@@ -2364,7 +2472,7 @@ async fn multipart_dispatch(
         // released unscreened in part, which is a bypass and is recorded
         // as one; the decodable text is still scanned below, so only the
         // undecodable bytes go unread.
-        if scan.undecodable {
+        if refusal.is_none() && scan.undecodable {
             if aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain) {
                 tracing::warn!(
                     guardrail_hook = "output",
@@ -2434,8 +2542,15 @@ async fn multipart_dispatch(
                 guardrail_blocked: true,
                 failure: Some(failure),
                 // The blocked transcript never reached the client — no
-                // content capture, matching the chat surface.
-                captured_content: None,
+                // content capture, matching the chat surface. A transcript
+                // refused at the buffer cap records the prompt alone, as
+                // every other route's cap refusal does.
+                captured_content: match (over_cap, &captured_prompt, content_cap) {
+                    (true, Some(prompt), Some(cap)) => {
+                        Some(CapturedContent::new(prompt, "", cap as usize))
+                    }
+                    _ => None,
+                },
             });
         }
     }
