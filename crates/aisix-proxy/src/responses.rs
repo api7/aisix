@@ -3816,6 +3816,7 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
 /// arguments (and a custom tool's input) are scanned whole with every
 /// window.
 fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
+    use crate::json_splice::PathSeg::{Index, Key};
     use crate::sse_window::FrameClass;
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     let delta = || {
@@ -3863,11 +3864,107 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         "response.function_call_arguments.delta"
         | "response.mcp_call_arguments.delta"
         | "response.custom_tool_call_input.delta" => FrameClass::Tool(delta()),
+        "response.output_text.done" | "response.refusal.done" => {
+            let field = if ty == "response.output_text.done" {
+                "text"
+            } else {
+                "refusal"
+            };
+            let text = v.get(field).and_then(Value::as_str).unwrap_or("");
+            FrameClass::summaries(vec![(
+                aggregate_key(v.get("item_id"), v),
+                text.to_owned(),
+                vec![Key(field.to_owned())],
+            )])
+        }
+        "response.content_part.added" | "response.content_part.done" => {
+            let mut slots = Vec::new();
+            part_texts(
+                v,
+                v.get("item_id"),
+                v.get("part"),
+                &[Key("part".into())],
+                &mut slots,
+            );
+            FrameClass::summaries(slots)
+        }
+        "response.output_item.added" | "response.output_item.done"
+            if item_type == Some("message") =>
+        {
+            let mut slots = Vec::new();
+            message_texts(v.get("item"), &[Key("item".into())], &mut slots);
+            FrameClass::summaries(slots)
+        }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
             Some(Value::String(name)) => FrameClass::Tool(name.clone()),
             _ => FrameClass::Other,
         },
-        _ => FrameClass::Other,
+        _ => match v
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(Value::as_array)
+        {
+            // `response.created` / `.in_progress` / `.completed` /
+            // `.incomplete` / `.failed` repeat the output so far.
+            Some(output) => {
+                let mut slots = Vec::new();
+                for (j, item) in output.iter().enumerate() {
+                    if item.get("type").and_then(Value::as_str) == Some("message") {
+                        let at = [Key("response".into()), Key("output".into()), Index(j)];
+                        message_texts(Some(item), &at, &mut slots);
+                    }
+                }
+                FrameClass::summaries(slots)
+            }
+            None => FrameClass::Other,
+        },
+    }
+}
+
+/// The channel an aggregate's text is scanned on when it repeats no text
+/// the stream carried: one per message part, apart from its deltas'.
+fn aggregate_key(item_id: Option<&Value>, at: &Value) -> String {
+    format!(
+        "aggregate/{}/{}",
+        item_id.and_then(Value::as_str).unwrap_or(""),
+        at.get("content_index").and_then(Value::as_u64).unwrap_or(0)
+    )
+}
+
+type AggregateSlot = (String, String, Vec<crate::json_splice::PathSeg>);
+
+/// The texts of a message item's content parts, at `at`.
+fn message_texts(
+    item: Option<&Value>,
+    at: &[crate::json_splice::PathSeg],
+    out: &mut Vec<AggregateSlot>,
+) {
+    use crate::json_splice::PathSeg::{Index, Key};
+    let Some(item) = item else { return };
+    let parts = item.get("content").and_then(Value::as_array);
+    for (i, part) in parts.into_iter().flatten().enumerate() {
+        let mut path = at.to_vec();
+        path.extend([Key("content".into()), Index(i)]);
+        let at_part = serde_json::json!({ "content_index": i });
+        part_texts(&at_part, item.get("id"), Some(part), &path, out);
+    }
+}
+
+/// The text (or refusal) of a content part at `at`.
+fn part_texts(
+    v: &Value,
+    item_id: Option<&Value>,
+    part: Option<&Value>,
+    at: &[crate::json_splice::PathSeg],
+    out: &mut Vec<AggregateSlot>,
+) {
+    let Some(part) = part else { return };
+    for field in ["text", "refusal"] {
+        if let Some(text) = part.get(field).and_then(Value::as_str) {
+            let mut path = at.to_vec();
+            path.push(crate::json_splice::PathSeg::Key(field.to_owned()));
+            out.push((aggregate_key(item_id, v), text.to_owned(), path));
+        }
     }
 }
 
@@ -4087,6 +4184,12 @@ impl VerbatimWindow {
             if let Some((rewritten, counts)) =
                 crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held, &whole)
             {
+                held = rewritten;
+                crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
+            }
+            // An aggregate repeating no text the stream carried is text of
+            // its own, which the wire redactor above leaves to the relay.
+            if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
                 held = rewritten;
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
