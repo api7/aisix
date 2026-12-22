@@ -963,6 +963,63 @@ pub(crate) fn responses_event(v: &Value) -> usize {
     responses_event_parts(v).held()
 }
 
+/// Transcript text held in a streamed transcription. The text deltas (or a
+/// chat-style chunk stream's `choices[].delta.content`), the diarized
+/// segments and the terminal `transcript.text.done` each carry the whole
+/// transcript, so what is held is the largest of the three.
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptHeld {
+    deltas: usize,
+    segments: usize,
+    done: usize,
+}
+
+impl TranscriptHeld {
+    /// Held content the SSE frames in `frames` add (complete frames; an
+    /// unterminated trailing fragment counts as one more frame).
+    pub(crate) fn observe_frames(&mut self, frames: &[u8]) -> usize {
+        let before = self.held();
+        let mut opaque = 0usize;
+        for payload in crate::redact::sse_frame_payloads(frames) {
+            let p = payload.trim();
+            if p.is_empty() || p == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(p) else {
+                opaque += p.len();
+                continue;
+            };
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map_or(0, str::len);
+            match v.get("type").and_then(Value::as_str) {
+                Some("transcript.text.delta") => self.deltas += text("delta"),
+                Some("transcript.text.segment") => self.segments += text("text"),
+                Some("transcript.text.done") => self.done += text("text"),
+                // A chat-style chunk (`transcription.chunk`): each choice's
+                // `delta.content` is transcript text.
+                _ => {
+                    for c in v
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.deltas += c
+                            .get("delta")
+                            .and_then(|d| d.get("content"))
+                            .and_then(Value::as_str)
+                            .map_or(0, str::len);
+                    }
+                }
+            }
+        }
+        self.held() - before + opaque
+    }
+
+    fn held(&self) -> usize {
+        self.deltas.max(self.segments).max(self.done)
+    }
+}
+
 /// Held content across every SSE frame in `frames` (complete frames; an
 /// unterminated trailing fragment counts as one more frame).
 pub(crate) fn sse_frames(frames: &[u8], per_event: fn(&Value) -> usize) -> usize {
@@ -1007,6 +1064,51 @@ pub(crate) fn responses_sse_held_frames(ledger: &mut ResponsesHeldContent, frame
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_transcript_counts_once_whichever_carrier_holds_it() {
+        let frame = |v: Value| format!("data: {v}\n\n");
+        let mut segments = TranscriptHeld::default();
+        let held = segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s0", "speaker": "A", "start": 0.0, "end": 1.0, "text": "hello "}))
+                .as_bytes(),
+        ) + segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s1", "speaker": "B", "start": 1.0, "end": 2.0, "text": "world"}))
+                .as_bytes(),
+        );
+        assert_eq!(held, 11, "diarized segments are the transcript");
+        let done = frame(json!({"type": "transcript.text.done", "text": "hello world"}));
+        assert_eq!(
+            segments.observe_frames(done.as_bytes()),
+            0,
+            "done repeats them"
+        );
+
+        let mut deltas = TranscriptHeld::default();
+        let both = [
+            frame(json!({"type": "transcript.text.delta", "delta": "hello world"})),
+            done,
+        ]
+        .concat();
+        assert_eq!(deltas.observe_frames(both.as_bytes()), 11);
+        assert_eq!(
+            deltas.observe_frames(b"data: not json\n\n"),
+            8,
+            "opaque payloads count whole"
+        );
+    }
+
+    #[test]
+    fn a_chat_style_transcript_chunk_counts_its_content() {
+        let mut chunks = TranscriptHeld::default();
+        let frames = concat!(
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(chunks.observe_frames(frames.as_bytes()), 11);
+    }
 
     #[test]
     fn chat_delta_counts_text_reasoning_and_tool_arguments_only() {

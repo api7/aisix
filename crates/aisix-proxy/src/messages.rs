@@ -2982,10 +2982,9 @@ fn build_anthropic_sse_stream(
         // a blocked response is signalled with a terminal `error` event.
         // A window hold scans as it goes and keeps none of it.
         let mut content_text = String::new();
-        // Also collect streamed tool-call fragments so tool-call output is
-        // scanned too (parity with the non-streaming path). Fragments are
-        // kept raw — the guardrail scans their serialized text, no need to
-        // reassemble by index.
+        // Also collect streamed tool calls so tool-call output is scanned
+        // too (parity with the non-streaming path), each call's argument
+        // fragments joined so a value split across them is scanned whole.
         let mut tool_call_fragments: Vec<serde_json::Value> = Vec::new();
         // Under a window, the tool-call text every window scans whole,
         // bounded by the policy's cap: past it the text is no longer
@@ -3115,8 +3114,8 @@ fn build_anthropic_sse_stream(
                             if let Some(t) = chunk.delta.content.as_deref() {
                                 content_text.push_str(t);
                             }
-                            if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                                tool_call_fragments.extend(tcs.iter().cloned());
+                            for tc in chunk.delta.tool_calls.iter().flatten() {
+                                merge_tool_call_delta(&mut tool_call_fragments, tc);
                             }
                         }
                     }
@@ -4178,6 +4177,10 @@ struct AnthropicStreamUsage {
     /// Assistant text accumulated from `content_block_delta` frames, for
     /// the end-of-stream output guardrail (#448).
     response_text: String,
+    /// The content block `response_text` last appended to. A delta of the
+    /// same block continues its text with no separator, so a value split
+    /// across deltas is scanned whole; a new block starts on a new line.
+    response_text_block: Option<u64>,
     /// Generated output (text + thinking + tool name/arguments)
     /// accumulated for the token-estimation fallback (AISIX-Cloud#1074).
     /// Separate from `response_text`, which belongs to the guardrail
@@ -4208,6 +4211,37 @@ struct AnthropicStreamUsage {
 impl crate::attempt::RecordsStreamRefusal for AnthropicStreamUsage {
     fn refusal_slots(&mut self) -> (&mut bool, &mut Option<crate::attempt::StreamRefusal>) {
         (&mut self.guardrail_blocked, &mut self.refusal)
+    }
+}
+
+/// Fold one streamed chat tool-call delta into `calls`: a delta of a call
+/// already seen (same `index`) appends its argument fragment to that call,
+/// whose first delta may carry no `arguments` yet. A delta that cannot be
+/// folded is kept as it came.
+fn merge_tool_call_delta(calls: &mut Vec<Value>, tc: &Value) {
+    let index = tc.get("index").and_then(Value::as_u64);
+    let args = tc
+        .get("function")
+        .and_then(|f| f.get("arguments"))
+        .and_then(Value::as_str);
+    let function = index.zip(args).and_then(|(i, _)| {
+        let call = calls
+            .iter_mut()
+            .find(|c| c.get("index").and_then(Value::as_u64) == Some(i))?
+            .as_object_mut()?;
+        call.entry("function")
+            .or_insert_with(|| Value::Object(Default::default()))
+            .as_object_mut()
+    });
+    match (function, args) {
+        (Some(function), Some(args)) => match function
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            Value::String(joined) => joined.push_str(args),
+            _ => calls.push(tc.clone()),
+        },
+        _ => calls.push(tc.clone()),
     }
 }
 
@@ -4292,24 +4326,32 @@ fn update_anthropic_usage(
             // streams its name in `content_block.{name,input}` on
             // content_block_start and its arguments as `delta.partial_json`
             // on input_json_delta — scan all of it.
+            let index = json.get("index").and_then(Value::as_u64);
             if let Some(delta) = json.get("delta") {
-                if let Some(t) = delta.get("text").and_then(Value::as_str) {
-                    acc.response_text.push('\n');
-                    acc.response_text.push_str(t);
-                }
-                if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
-                    acc.response_text.push_str(pj);
+                for key in ["text", "partial_json"] {
+                    if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                        if !acc.response_text.is_empty()
+                            && (index.is_none() || acc.response_text_block != index)
+                        {
+                            acc.response_text.push('\n');
+                        }
+                        acc.response_text.push_str(t);
+                        acc.response_text_block = index;
+                    }
                 }
             }
             if let Some(cb) = json.get("content_block") {
+                acc.response_text_block = None;
                 if let Some(name) = cb.get("name").and_then(Value::as_str) {
                     acc.response_text.push('\n');
                     acc.response_text.push_str(name);
+                    acc.response_text_block = index;
                 }
                 if let Some(input) = cb.get("input") {
                     if !input.is_null() {
                         acc.response_text.push('\n');
                         acc.response_text.push_str(&input.to_string());
+                        acc.response_text_block = index;
                     }
                 }
             }
@@ -4855,9 +4897,7 @@ where
         let mut released = false;
         // A whole-response hold sent nothing, so the content capture of a
         // stream that stops on a refusal or an upstream error is the held
-        // text, masked by the chain's local rules. Read off the held frames:
-        // `response_text` puts a separator between deltas, which a value
-        // split across them would slip through.
+        // text, masked by the chain's local rules, read off the held frames.
         macro_rules! mask_held_capture {
             () => {
                 if let (true, None, Some(c)) = (hold.is_some(), window.as_ref(), capture_chain.as_ref()) {
