@@ -287,8 +287,8 @@ impl FrameWindow {
     /// and the skipped scan is recorded.
     fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
         let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
-        self.tool_text.push_str(text);
-        if self.tool_text.len() <= max_buffer_bytes {
+        if self.tool_text.len() + text.len() <= max_buffer_bytes {
+            self.tool_text.push_str(text);
             return None;
         }
         if !fail_open {

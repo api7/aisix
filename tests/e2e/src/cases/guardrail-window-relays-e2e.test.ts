@@ -800,6 +800,11 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
     expect(log.get("guardrail_bypassed_reason")).toBe("output_buffer_exceeded");
     expect(log.get("guardrail_blocked") ?? "false").toBe("false");
+    // The tool name and arguments within the 200-byte cap are scanned; the
+    // fragment that crosses it (the fourth), and every one after, is not.
+    const scanned = env.calls[alias]![0]!;
+    expect(scanned.some((t) => t.includes('"n2"')), JSON.stringify(scanned)).toBe(true);
+    expect(scanned.some((t) => t.includes('"n3"')), JSON.stringify(scanned)).toBe(false);
   });
 
   // The caller already has the 200 head and reads the refusal in-stream; the
