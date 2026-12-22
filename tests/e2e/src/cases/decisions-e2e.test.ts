@@ -1206,7 +1206,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
 describe("System One assets to an OpenAI upstream count against proxy.request_body_limit_bytes", () => {
   // Each reference to an asset writes its image again into the upstream
   // body. Two references to this asset fit the limit with the inbound body;
-  // five take the request past it.
+  // four take the request past it only because the inbound body counts too.
   const LIMIT = 8192;
   const ASSET = "A".repeat(2000);
   const LIMIT_CALLER = "sk-decisions-e2e-body-limit";
@@ -1267,7 +1267,7 @@ describe("System One assets to an OpenAI upstream count against proxy.request_bo
     const content = JSON.parse(openai!.receivedRequests[0]!.body).input[0].content;
     expect(content.filter((p: { type: string }) => p.type === "input_image")).toHaveLength(2);
 
-    const tooLarge = await send(5);
+    const tooLarge = await send(4);
     expect(tooLarge.status).toBe(413);
     expect(tooLarge.body.error.message).toContain(`${LIMIT}`);
     expect(openai!.receivedRequests).toHaveLength(1);
