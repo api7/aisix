@@ -1767,3 +1767,82 @@ describe("window mode reads each diarized segment its deltas did not carry apart
     expect(scanned.some((t) => t.includes("GAMMADELTA")), JSON.stringify(scanned)).toBe(true);
   });
 });
+
+describe("window mode: past a fail-open cap on tool-call text, the rest still streams", () => {
+  // A call's arguments outgrow the cap before they close: collecting stops,
+  // and the call, cut off, never completes. What follows still goes out
+  // window by window, before the upstream ends.
+  const LONG = `{"q":"${"v".repeat(600)}`;
+  const T = "t".repeat(150);
+  const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
+  const chatHead = [
+    chatEvent({ role: "assistant" }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: LONG } }]),
+    chatEvent({ content: T }),
+  ];
+  const chatTail = [chatTool([{ index: 0, function: { arguments: '"}' } }]), chatEvent({}, "tool_calls"), "data: [DONE]\n\n"];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const msgHead = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: LONG } }),
+    anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: T } }),
+  ];
+  const msgTail = [
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: '"}' } }),
+    anth("content_block_stop", { index: 1 }),
+    anth("content_block_stop", { index: 0 }),
+    ...nat.slice(-2),
+  ];
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const rev = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const respHead = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+    rev("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
+    rev("response.output_item.added", { output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: LONG }),
+    rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: T }),
+  ];
+  const respTail = [rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: '"}' }), resp.at(-1)!];
+  const ROW = (u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_open" });
+  const WIRES: Record<string, [string[], string[]]> = {
+    chat: [chatHead, chatTail],
+    "msg-tr": [chatHead, chatTail],
+    "resp-br": [chatHead, chatTail],
+    "msg-nat": [msgHead, msgTail],
+    "resp-nat": [respHead, respTail],
+  };
+  const relays = Object.keys(WIRES);
+  const cases: Record<string, Case> = {};
+  for (const r of relays) {
+    const [head, tail] = WIRES[r]!;
+    cases[`overcap-${r}`] = { relay: r, frames: [head.join(""), ...tail], rows: [ROW], gated: true };
+  }
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    if (!env) return;
+    for (const g of Object.values(env.gates)) g.open();
+    await env.app.exit();
+    await Promise.all(env.upstreams.map((u) => u.close()));
+    await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(relays)("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `overcap-${r}`, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const early = await sse.until((s) => s.raw.includes(T), 5_000);
+    env.gates[`overcap-${r}`]!.open();
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    await sse.rest();
+  });
+});

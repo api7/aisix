@@ -861,7 +861,11 @@ impl FrameWindow {
         if !self.hold.due() {
             return FrameStep::Send(Vec::new());
         }
-        let (tool_text, covered) = self.tool_text.window_scan();
+        let (tool_text, covered) = crate::chunk_window::window_tool_scan(
+            self.tool_text.window_scan(),
+            self.tool_text.len(),
+            self.tool_text_cap.is_none(),
+        );
         let (verdict, h) = self
             .hold
             .scan_due(&tool_text, covered, synth)

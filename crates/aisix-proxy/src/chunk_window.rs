@@ -108,6 +108,22 @@ impl ChoiceTexts {
     }
 }
 
+/// A window's tool-call scan (`(text, covered)`, of `len` bytes collected):
+/// once collecting stopped past a fail-open cap, a call cut off mid-way
+/// never completes, so every byte collected counts as covered and the
+/// calls go out with the next window, unscanned past the cap.
+pub(crate) fn window_tool_scan(
+    scan: (String, usize),
+    len: usize,
+    stopped: bool,
+) -> (String, usize) {
+    if stopped {
+        (scan.0, len)
+    } else {
+        scan
+    }
+}
+
 /// Add the tool-call deltas of one chunk to `buf`: each call's arguments
 /// join across chunks, apart from its name and from every other call.
 pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_calls: &[Value]) {
