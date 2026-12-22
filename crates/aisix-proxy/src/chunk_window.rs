@@ -27,6 +27,8 @@ pub(crate) struct ChoiceTexts {
     pub(crate) texts: BTreeMap<(u32, u64), String>,
     /// A tool call's JSON-encoded arguments as received, per channel.
     arguments: BTreeMap<(u32, u64), crate::sse_window::StreamedArguments>,
+    /// A custom tool call's free-text input as received, per channel.
+    inputs: BTreeMap<(u32, u64), String>,
 }
 
 impl ChoiceTexts {
@@ -42,10 +44,18 @@ impl ChoiceTexts {
         }
     }
 
-    /// A tool-call delta on `channel`: its name on a line of its own, then
-    /// its arguments, which join across deltas and are read by
-    /// `aisix_gateway::tool_calls::arguments_scan_text`.
-    pub(crate) fn push_call(&mut self, choice: u32, channel: u64, name: &str, args: &str) {
+    /// A tool-call delta on `channel` ([`tool_call_parts`]): its name on a
+    /// line of its own, then its arguments, which join across deltas and are
+    /// read by `aisix_gateway::tool_calls::arguments_scan_text`, or a custom
+    /// tool's input, which joins across deltas and is read as sent.
+    pub(crate) fn push_call(&mut self, choice: u32, channel: u64, call: ToolCallParts<'_>) {
+        let ToolCallParts { name, args, input } = call;
+        if !input.is_empty() {
+            self.inputs
+                .entry((choice, channel))
+                .or_default()
+                .push_str(input);
+        }
         if !name.is_empty() {
             let text = self.texts.entry((choice, channel)).or_default();
             if !text.is_empty() {
@@ -85,13 +95,20 @@ impl ChoiceTexts {
     }
 
     fn scan(&self, window: bool) -> (String, usize) {
-        let keys: std::collections::BTreeSet<&(u32, u64)> =
-            self.texts.keys().chain(self.arguments.keys()).collect();
+        let keys: std::collections::BTreeSet<&(u32, u64)> = self
+            .texts
+            .keys()
+            .chain(self.arguments.keys())
+            .chain(self.inputs.keys())
+            .collect();
         let mut lines: Vec<std::borrow::Cow<'_, str>> = Vec::new();
         let mut covered = self.len();
         for k in keys {
             if let Some(text) = self.texts.get(k).filter(|t| !t.is_empty()) {
                 lines.push(text.as_str().into());
+            }
+            if let Some(input) = self.inputs.get(k).filter(|t| !t.is_empty()) {
+                lines.push(input.as_str().into());
             }
             if let Some(args) = self.arguments.get(k) {
                 if window && !args.complete() {
@@ -110,6 +127,7 @@ impl ChoiceTexts {
     /// Bytes pushed, as received.
     pub(crate) fn len(&self) -> usize {
         self.texts.values().map(String::len).sum::<usize>()
+            + self.inputs.values().map(String::len).sum::<usize>()
             + self
                 .arguments
                 .values()
@@ -149,19 +167,63 @@ pub(crate) fn streaming_calls(buf: &crate::sse_window::ScanText, stopped: bool) 
         .collect()
 }
 
-/// Add the tool-call deltas of one chunk to `buf`: each call's arguments
-/// join across chunks, apart from its name and from every other call.
+/// The text a guardrail reads in one tool-call delta: a function call's
+/// name and JSON-encoded arguments, or a custom tool call's name and
+/// free-text input. Absent pieces are empty.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ToolCallParts<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) args: &'a str,
+    pub(crate) input: &'a str,
+}
+
+impl ToolCallParts<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.name.len() + self.args.len() + self.input.len()
+    }
+}
+
+/// [`ToolCallParts`] of a Chat tool-call delta (`tc`) or of a legacy
+/// `function_call` object wrapped as `{"function": ...}`.
+pub(crate) fn tool_call_parts(tc: &Value) -> ToolCallParts<'_> {
+    let field = |obj: &str, key: &str| {
+        tc.get(obj)
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let name = match field("function", "name") {
+        "" => field("custom", "name"),
+        name => name,
+    };
+    ToolCallParts {
+        name,
+        args: field("function", "arguments"),
+        input: field("custom", "input"),
+    }
+}
+
+/// Add the tool-call deltas of one chunk to `buf`: each call's arguments,
+/// or a custom call's input, join across chunks, apart from its name and
+/// from every other call.
 pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_calls: &[Value]) {
     for tc in tool_calls {
-        let Some(function) = tc.get("function") else {
-            continue;
-        };
         let call = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
-        if let Some(name) = function.get("name").and_then(Value::as_str) {
-            buf.push(Some(&format!("{call}/name")), name);
+        if let Some(function) = tc.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                buf.push(Some(&format!("{call}/name")), name);
+            }
+            if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                buf.push_arguments(Some(&call.to_string()), args);
+            }
         }
-        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-            buf.push_arguments(Some(&call.to_string()), args);
+        if let Some(custom) = tc.get("custom") {
+            if let Some(name) = custom.get("name").and_then(Value::as_str) {
+                buf.push(Some(&format!("{call}/name")), name);
+            }
+            if let Some(input) = custom.get("input").and_then(Value::as_str) {
+                buf.push(Some(&format!("{call}/input")), input);
+            }
         }
     }
 }
