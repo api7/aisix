@@ -2347,25 +2347,29 @@ pub fn redact_responses_sse(
     chain: &dyn Guardrail,
     raw: &[u8],
 ) -> Option<(Vec<u8>, RedactionCounts)> {
-    redact_responses_sse_with(chain, raw, false)
+    redact_responses_sse_with(chain, raw, None)
 }
 
 /// [`redact_responses_sse`] over the frames a window relay still holds at the
 /// end of a stream, whose deltas before them went out (and were counted) as
-/// their windows cleared: the frames that repeat a whole text are masked as
-/// echoes and never counted, though none of the deltas they repeat is held.
+/// their windows cleared. A frame that repeats only texts of `held_whole`
+/// (each channel's whole text, as the relay received it) is left for the
+/// relay to rewrite to what the client received; any other frame repeating
+/// a whole text is masked as an echo and never counted.
 pub(crate) fn redact_responses_sse_after_deltas(
     chain: &dyn Guardrail,
     raw: &[u8],
+    held_whole: &std::collections::BTreeSet<String>,
 ) -> Option<(Vec<u8>, RedactionCounts)> {
-    redact_responses_sse_with(chain, raw, true)
+    redact_responses_sse_with(chain, raw, Some(held_whole))
 }
 
 fn redact_responses_sse_with(
     chain: &dyn Guardrail,
     raw: &[u8],
-    after_deltas: bool,
+    echoes_of: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<(Vec<u8>, RedactionCounts)> {
+    let after_deltas = echoes_of.is_some();
     if !chain.redacts_output() {
         return None;
     }
@@ -2520,82 +2524,24 @@ fn redact_responses_sse_with(
         let Some(data) = frame.data.as_mut() else {
             continue;
         };
-        let ty = data
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mut local = RedactionCounts::new();
-        match ty.as_str() {
-            "response.output_text.done" => {
-                apply_to_text_beside_logprobs(
-                    chain,
-                    aggregate,
-                    data,
-                    "text",
-                    Value::Array(Vec::new()),
-                    &mut local,
-                );
+        // A frame that only repeats texts the relay already holds whole is
+        // left as it is: the relay rewrites it to what the client received,
+        // and scanning it again would rescan the whole response once per
+        // such frame and count each value again.
+        if let Some(known) = echoes_of {
+            let collector = SegmentCollector::default();
+            redact_responses_aggregate(
+                &collector,
+                aggregate,
+                &mut data.clone(),
+                &mut RedactionCounts::new(),
+            );
+            if collector.take().iter().all(|s| known.contains(&s.text)) {
+                continue;
             }
-            "response.refusal.done" => {
-                if let Some(refusal) = data.get_mut("refusal") {
-                    apply_to_value_string(chain, aggregate, refusal, &mut local);
-                }
-            }
-            // The part union also carries `reasoning_text` (a reasoning
-            // item's content), which is generated reasoning and out of the
-            // output scope — the same part types `redact_responses_item`
-            // walks on a message, and no others.
-            "response.content_part.added" | "response.content_part.done" => {
-                let part = data.get_mut("part");
-                let field = part
-                    .as_deref()
-                    .and_then(|part| part.get("type"))
-                    .and_then(Value::as_str)
-                    .and_then(|kind| match kind {
-                        "output_text" | "text" | "input_text" => Some("text"),
-                        "refusal" => Some("refusal"),
-                        _ => None,
-                    });
-                if let (Some(field), Some(part)) = (field, part) {
-                    apply_to_text_beside_logprobs(
-                        chain,
-                        aggregate,
-                        part,
-                        field,
-                        Value::Array(Vec::new()),
-                        &mut local,
-                    );
-                }
-            }
-            "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
-                if let Some(Value::String(args)) = data.get_mut("arguments") {
-                    let mut owned = std::mem::take(args);
-                    redact_json_encoded(chain, aggregate, &mut owned, &mut local);
-                    *args = owned;
-                }
-            }
-            "response.custom_tool_call_input.done" => {
-                if let Some(input) = data.get_mut("input") {
-                    apply_to_value_string(chain, aggregate, input, &mut local);
-                }
-            }
-            "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = data.get_mut("item") {
-                    redact_responses_item(chain, aggregate, item, &mut local);
-                }
-            }
-            "response.completed" | "response.incomplete" | "response.failed" => {
-                if let Some(Value::Array(items)) =
-                    data.get_mut("response").and_then(|r| r.get_mut("output"))
-                {
-                    for item in items {
-                        redact_responses_item(chain, aggregate, item, &mut local);
-                    }
-                }
-            }
-            _ => {}
         }
+        let mut local = RedactionCounts::new();
+        redact_responses_aggregate(chain, aggregate, data, &mut local);
         if !local.is_empty() {
             frame.dirty = true;
             if counts.is_empty() && !after_deltas {
@@ -2615,6 +2561,91 @@ fn redact_responses_sse_with(
     }
     out.extend_from_slice(trailing);
     Some((out, counts))
+}
+
+/// Mask the complete texts a Responses aggregate event (`*.done`, a part,
+/// an item, the terminal response) carries.
+fn redact_responses_aggregate(
+    chain: &dyn Guardrail,
+    aggregate: Direction,
+    data: &mut Value,
+    local: &mut RedactionCounts,
+) {
+    let ty = data
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match ty.as_str() {
+        "response.output_text.done" => {
+            apply_to_text_beside_logprobs(
+                chain,
+                aggregate,
+                data,
+                "text",
+                Value::Array(Vec::new()),
+                local,
+            );
+        }
+        "response.refusal.done" => {
+            if let Some(refusal) = data.get_mut("refusal") {
+                apply_to_value_string(chain, aggregate, refusal, local);
+            }
+        }
+        // The part union also carries `reasoning_text` (a reasoning
+        // item's content), which is generated reasoning and out of the
+        // output scope — the same part types `redact_responses_item`
+        // walks on a message, and no others.
+        "response.content_part.added" | "response.content_part.done" => {
+            let part = data.get_mut("part");
+            let field = part
+                .as_deref()
+                .and_then(|part| part.get("type"))
+                .and_then(Value::as_str)
+                .and_then(|kind| match kind {
+                    "output_text" | "text" | "input_text" => Some("text"),
+                    "refusal" => Some("refusal"),
+                    _ => None,
+                });
+            if let (Some(field), Some(part)) = (field, part) {
+                apply_to_text_beside_logprobs(
+                    chain,
+                    aggregate,
+                    part,
+                    field,
+                    Value::Array(Vec::new()),
+                    local,
+                );
+            }
+        }
+        "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
+            if let Some(Value::String(args)) = data.get_mut("arguments") {
+                let mut owned = std::mem::take(args);
+                redact_json_encoded(chain, aggregate, &mut owned, local);
+                *args = owned;
+            }
+        }
+        "response.custom_tool_call_input.done" => {
+            if let Some(input) = data.get_mut("input") {
+                apply_to_value_string(chain, aggregate, input, local);
+            }
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            if let Some(item) = data.get_mut("item") {
+                redact_responses_item(chain, aggregate, item, local);
+            }
+        }
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            if let Some(Value::Array(items)) =
+                data.get_mut("response").and_then(|r| r.get_mut("output"))
+            {
+                for item in items {
+                    redact_responses_item(chain, aggregate, item, local);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

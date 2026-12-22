@@ -278,9 +278,7 @@ impl FrameWindow {
 
     /// Classify one complete frame (`raw`, with its terminator).
     pub(crate) fn classify(&self, raw: &[u8]) -> FrameClass {
-        crate::redact::frame_payload(raw)
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
-            .map_or(FrameClass::Other, |v| (self.classify)(&v))
+        parse_frame(raw).map_or(FrameClass::Other, |v| (self.classify)(&v))
     }
 
     /// Collect tool-call text for the window and end-of-stream scans, within
@@ -331,7 +329,11 @@ impl FrameWindow {
             }
             return FrameStep::Send(Vec::new());
         }
-        let class = self.classify(&raw);
+        let parsed = parse_frame(&raw);
+        if let Some(id) = parsed.as_ref().and_then(upstream_response_id) {
+            self.hold.note_upstream_id(id);
+        }
+        let class = parsed.map_or(FrameClass::Other, |v| (self.classify)(&v));
         let passes = self.pending.is_empty()
             && match &class {
                 FrameClass::Reasoning(_) | FrameClass::Other => true,
@@ -597,6 +599,13 @@ impl FrameWindow {
         self.hold.scan_rest(&self.tool_text, synth).await
     }
 
+    /// Each channel's whole text as the upstream sent it. A frame that only
+    /// repeats these needs no scan of its own: [`Self::finish`] rewrites it
+    /// to what the client received.
+    pub(crate) fn channel_texts(&self) -> std::collections::BTreeSet<String> {
+        self.sent.values().map(|s| s.upstream.clone()).collect()
+    }
+
     /// Whether a held frame carries text, which the end-of-stream segment
     /// pass reads even when no member had anything left to scan.
     pub(crate) fn holds_text(&self) -> bool {
@@ -696,6 +705,24 @@ impl FrameWindow {
         }
         (out, text)
     }
+}
+
+fn parse_frame(raw: &[u8]) -> Option<serde_json::Value> {
+    crate::redact::frame_payload(raw)
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
+}
+
+/// The upstream's id for the response a frame opens: an Anthropic
+/// `message_start`, a Responses `response.created`, or a Gemini chunk's
+/// `responseId`.
+fn upstream_response_id(v: &serde_json::Value) -> Option<&str> {
+    let id = match v.get("type").and_then(serde_json::Value::as_str) {
+        Some("message_start") => v.get("message")?.get("id"),
+        Some("response.created") => v.get("response")?.get("id"),
+        _ => v.get("responseId"),
+    };
+    id.and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 /// Rewrite every string of a frame's payload that `changed` names, and drop

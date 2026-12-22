@@ -4038,6 +4038,7 @@ impl VerbatimWindow {
         let rest = self.hold.scan_rest(&synth).await;
         let (mut held, _held_share) = self.hold.take_held_counted();
         let original = held.clone();
+        let whole = self.hold.channel_texts();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
                 rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -4051,7 +4052,7 @@ impl VerbatimWindow {
                 verdict,
                 &mut seg_counts,
                 &mut seg_hits,
-                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held) {
+                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held, &whole) {
                     Some((rewritten, counts)) => {
                         held = rewritten;
                         counts
@@ -4086,7 +4087,7 @@ impl VerbatimWindow {
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) =
-                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held)
+                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held, &whole)
             {
                 held = rewritten;
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
@@ -8485,8 +8486,8 @@ data: [DONE]\n\n";
             .await
             .expect("usage event was never emitted")
             .expect("usage_sink sender dropped");
-        // Two spans: the delta frame and the terminal event's repeat.
-        assert_masked_by_eda(&event, 2);
+        // One value: the terminal event's repeat of it is not counted again.
+        assert_masked_by_eda(&event, 1);
     }
 
     /// The live `/v1/responses` relay reads each frame to find the terminal

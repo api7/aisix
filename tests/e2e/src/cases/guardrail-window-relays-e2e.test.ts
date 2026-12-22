@@ -5,14 +5,17 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   decodedTextFor,
   EtcdClient,
+  MASK_MARKER,
   ProxyClient,
   SeedClient,
   spawnApp,
+  startAigMock,
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
   waitForSlsLog,
   waitForToken,
+  type AigMock,
   type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -1134,5 +1137,118 @@ export async function checkOutput(ctx) {
     // ...and the mask is on the request's record.
     const log = await waitForSlsLog(sls!, LOGSTORE, (l) => l.get("requested_model") === `${r}-maskopen`, r);
     expect(JSON.parse(log.get("redacted_entity_counts") ?? "{}")).toEqual({ custom: 1 });
+  });
+});
+
+// An `aliyun_ai_guardrail` row in window mode on every streaming relay: the
+// windows of one response share one Aliyun session, a text the service
+// would refuse as blank is never sent, and the end-of-stream pass of a
+// verbatim /v1/responses stream neither rescans the events that repeat the
+// whole text nor counts their masks again.
+describe("window mode: an Aliyun AI guardrail row on every streaming relay", () => {
+  let env: Awaited<ReturnType<typeof seedCases>>;
+  let aig: AigMock | undefined;
+  let sls: MockSls | undefined;
+  const LOGSTORE = "window-relays-aliyun";
+  const aliyun = (window: number, overlap: number) => () => ({
+    kind: "aliyun_ai_guardrail",
+    region: "cn-shanghai",
+    endpoint: aig!.baseUrl,
+    access_key_id: "LTAI_E2E",
+    access_key_secret: "e2e-secret",
+    window_size: window,
+    window_overlap_size: overlap,
+  });
+  const SESSION_RELAYS = ["msg-tr", "msg-nat", "resp-nat", "resp-br", "audio", "chat", "gemini", "route"];
+  // The id each native wire's upstream gives its response.
+  const UPSTREAM_ID: Record<string, string> = { "msg-nat": "msg_relays", "resp-nat": "resp_relays", gemini: "gemini-relays" };
+  const cases: Record<string, Case> = {};
+  for (const r of SESSION_RELAYS) {
+    cases[`${r}-session`] = { relay: r, frames: RELAYS[r]!.frames(pieces(CLEAN_TEXT, 30)), rows: [aliyun(200, 20)] };
+  }
+  // 2,001 chars in one window, ending in a line break: split at the
+  // service's 2,000-char limit, what is left is whitespace only.
+  const BLANK_TAIL_TEXT = `${FILLER.repeat(30).slice(0, 1_998)}.\n\n`;
+  cases["chat-blank"] = { relay: "chat", frames: RELAYS.chat!.frames([BLANK_TAIL_TEXT]), rows: [aliyun(2_000, 0)] };
+  const MASK_TEXT = `${FILLER.repeat(2)}The account is ${MASK_MARKER} and mail ${EMAIL} today. ${FILLER.repeat(10)}`;
+  cases["resp-nat-mask"] = { relay: "resp-nat", frames: RELAYS["resp-nat"]!.frames(pieces(MASK_TEXT, 30)), rows: [pii, aliyun(200, 20)] };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    aig = await startAigMock();
+    sls = await startMockSls();
+    env = await seedCases(cases, {
+      env: { SLS_CRED_WRALI_AK_ID: "mock-akid", SLS_CRED_WRALI_AK_SECRET: "mock-secret" },
+      onSeed: async (seed) => {
+        await seed.createObservabilityExporter({
+          name: "window-relays-aliyun",
+          enabled: true,
+          kind: "aliyun_sls",
+          endpoint: sls!.url,
+          project: "aisix-e2e-obs",
+          logstore: LOGSTORE,
+          credential_ref: "wrali",
+          content_mode: "metadata_only",
+        });
+      },
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+    await aig?.close();
+    await sls?.close();
+  });
+
+  const run = async (alias: string) => {
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const from = aig!.requests.length;
+    const res = await send(env!.app, alias, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    return { relay, sse, calls: aig!.requests.slice(from) };
+  };
+
+  test.for(SESSION_RELAYS)("%s: every window of one response carries one session id", async (r, ctx) => {
+    if (!env || !aig) return ctx.skip();
+    const { relay, sse, calls } = await run(`${r}-session`);
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+    const windows = calls.filter((c) => c.sessionId !== undefined);
+    expect(windows.length, JSON.stringify(calls.map((c) => c.sessionId))).toBeGreaterThan(1);
+    const ids = new Set(windows.map((c) => c.sessionId));
+    expect([...ids], "one session per response").toHaveLength(1);
+    expect(windows.every((c) => c.chatId === c.sessionId)).toBe(true);
+    if (UPSTREAM_ID[r]) expect([...ids][0]).toBe(UPSTREAM_ID[r]);
+  });
+
+  test("chat: a window whose split leaves only whitespace is not refused", async (ctx) => {
+    if (!env || !aig) return ctx.skip();
+    const { relay, sse, calls } = await run("chat-blank");
+    expect(calls.some((c) => c.content.trim() === ""), "a blank text was sent").toBe(false);
+    expect(relay.done(sse.events()), sse.raw).toBe(true);
+    expect(relay.text(sse.events())).toBe(BLANK_TAIL_TEXT);
+  });
+
+  test("resp-nat: the end of the stream rescans nothing the windows read, and counts each mask once", async (ctx) => {
+    if (!env || !aig || !sls) return ctx.skip();
+    const { relay, sse, calls } = await run("resp-nat-mask");
+    expect(relay.done(sse.events()), sse.raw).toBe(true);
+    // Neither the deltas nor the events repeating the whole text leak.
+    expect(sse.raw).not.toContain(MASK_MARKER);
+    expect(sse.raw).not.toContain(EMAIL);
+    const done = sse.events().find((e) => e.type === "response.output_text.done");
+    expect(done?.text).toBe(relay.text(sse.events()));
+    // Each window reads its share plus the overlap; nothing reads the whole
+    // response again.
+    const sent = calls.reduce((n, c) => n + c.content.length, 0);
+    expect(sent, JSON.stringify(calls.map((c) => [c.sessionId, c.content.length]))).toBeLessThan(MASK_TEXT.length * 1.5);
+    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === "resp-nat-mask", "resp-nat-mask");
+    const hits = JSON.parse(log.get("guardrail_enforced_hits") ?? "[]") as { guardrail_name: string; counts?: Record<string, number> }[];
+    const counts = Object.fromEntries(hits.map((h) => [h.guardrail_name, h.counts]));
+    expect(counts).toEqual({ "resp-nat-mask-0": { email: 1 }, "resp-nat-mask-1": { "1814": 1 } });
   });
 });
