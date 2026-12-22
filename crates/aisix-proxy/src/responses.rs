@@ -3950,7 +3950,8 @@ fn message_texts(
     }
 }
 
-/// The text (or refusal) of a content part at `at`.
+/// The text of an `output_text` content part at `at`, or a `refusal`
+/// part's refusal. Reasoning parts are not output text.
 fn part_texts(
     v: &Value,
     item_id: Option<&Value>,
@@ -3959,12 +3960,15 @@ fn part_texts(
     out: &mut Vec<AggregateSlot>,
 ) {
     let Some(part) = part else { return };
-    for field in ["text", "refusal"] {
-        if let Some(text) = part.get(field).and_then(Value::as_str) {
-            let mut path = at.to_vec();
-            path.push(crate::json_splice::PathSeg::Key(field.to_owned()));
-            out.push((aggregate_key(item_id, v), text.to_owned(), path));
-        }
+    let field = match part.get("type").and_then(Value::as_str) {
+        Some("output_text") => "text",
+        Some("refusal") => "refusal",
+        _ => return,
+    };
+    if let Some(text) = part.get(field).and_then(Value::as_str) {
+        let mut path = at.to_vec();
+        path.push(crate::json_splice::PathSeg::Key(field.to_owned()));
+        out.push((aggregate_key(item_id, v), text.to_owned(), path));
     }
 }
 
