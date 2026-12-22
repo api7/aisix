@@ -3838,8 +3838,8 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         })
     };
     match ty {
-        "response.output_text.delta" | "response.refusal.delta" => FrameClass::Text {
-            key: format!(
+        "response.output_text.delta" | "response.refusal.delta" => FrameClass::text(
+            format!(
                 "{ty}/{}/{}",
                 v.get("item_id")
                     .and_then(Value::as_str)
@@ -3851,9 +3851,9 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         .to_string()),
                 v.get("content_index").and_then(Value::as_u64).unwrap_or(0)
             ),
-            text: delta(),
-            path: &["delta"],
-        },
+            delta(),
+            &["delta"],
+        ),
         t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>

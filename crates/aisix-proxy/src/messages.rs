@@ -2963,7 +2963,7 @@ fn build_anthropic_sse_stream(
     // others hold the whole response.
     let mut window = output_guardrail.as_ref().and_then(|chain| {
         let chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
-        crate::chunk_window::ChunkWindow::new(&chain, &stream_policy, None)
+        crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
     });
     // Masks the content capture's held text; records nothing on the request.
     let capture_chain = output_guardrail
@@ -4708,11 +4708,9 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         Some("content_block_delta") => {
             let delta = v.get("delta");
             match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
-                Some("text_delta") => FrameClass::Text {
-                    key,
-                    text: str_at(delta, "text"),
-                    path: &["delta", "text"],
-                },
+                Some("text_delta") => {
+                    FrameClass::text(key, str_at(delta, "text"), &["delta", "text"])
+                }
                 Some("input_json_delta") => FrameClass::Tool(str_at(delta, "partial_json")),
                 Some("thinking_delta" | "signature_delta") => {
                     FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
@@ -4723,11 +4721,9 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         Some("content_block_start") => {
             let block = v.get("content_block");
             match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
-                Some("text") => FrameClass::Text {
-                    key,
-                    text: str_at(block, "text"),
-                    path: &["content_block", "text"],
-                },
+                Some("text") => {
+                    FrameClass::text(key, str_at(block, "text"), &["content_block", "text"])
+                }
                 Some("thinking" | "redacted_thinking") => {
                     FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
                 }

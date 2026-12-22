@@ -230,7 +230,8 @@ impl SseFrameSplitter {
         }
     }
 
-    fn at_frame_boundary(&self) -> bool {
+    /// Whether nothing of a frame is buffered.
+    pub fn at_frame_boundary(&self) -> bool {
         self.buf.is_empty() || (self.after_cr && self.buf.as_slice() == b"\n")
     }
 
@@ -450,7 +451,9 @@ impl SseDecoder {
     }
 }
 
-fn decode_event(frame: &[u8]) -> Option<SseEvent> {
+/// The event one complete frame carries, as [`SseDecoder`] reads it:
+/// `None` for a frame with no `data`, or only empty `data`.
+pub fn decode_event(frame: &[u8]) -> Option<SseEvent> {
     let data = parse_frame(frame).data?;
     if data.is_empty() {
         return None;

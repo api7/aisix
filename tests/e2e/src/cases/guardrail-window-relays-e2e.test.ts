@@ -890,6 +890,7 @@ describe("window mode: the content capture of a stopped stream holds no masked v
 describe("window mode: frame relays cap and fail open like every other relay", () => {
   let env: Awaited<ReturnType<typeof seedCases>>;
   const cases: Record<string, Case> = {};
+  const FRAME_RELAYS = ["msg-nat", "resp-nat", "audio", "gemini"];
   const FLAG = "FORBIDDEN-PAYLOAD";
   const THOUGHT = pieces(FILLER.repeat(30), 60);
   const ANSWER = "Here is the report. ";
@@ -967,6 +968,19 @@ describe("window mode: frame relays cap and fail open like every other relay", (
     };
   }
 
+  const gem = (parts: Record<string, unknown>[], finish = false) =>
+    `data: ${JSON.stringify({
+      candidates: [{ index: 0, content: { role: "model", parts }, ...(finish ? { finishReason: "STOP" } : {}) }],
+      usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 50, totalTokenCount: 55 },
+      modelVersion: "gemini-upstream",
+      responseId: "gemini-cap",
+    })}\n\n`;
+  cases["gemini-reasoning"] = {
+    relay: "gemini",
+    frames: [gem([{ text: ANSWER }]), ...THOUGHT.map((text) => gem([{ text, thought: true }])), gem([{ text: "Done." }], true)],
+    rows: [() => ({ ...pii(), max_buffer_bytes: 200, on_buffer_exceeded: "fail_closed" })],
+  };
+
   // A tool call whose arguments carry a flagged value inside a fail-open
   // 200-byte cap and run past it: a block-only row still scans what it
   // collected within the cap.
@@ -1001,6 +1015,17 @@ describe("window mode: frame relays cap and fail open like every other relay", (
     flag: FLAG,
   };
 
+  cases["gemini-toolflag"] = {
+    relay: "gemini",
+    frames: [
+      gem([{ text: ANSWER }]),
+      gem([{ functionCall: { name: "lookup", args: { q: FLAG } } }]),
+      gem([{ functionCall: { name: "lookup", args: { pad: "a".repeat(300) } } }], true),
+    ],
+    rows: [OPEN_ROW],
+    flag: FLAG,
+  };
+
   // A value a script masked on a window, still held in that window's
   // overlap when an unbroken token pushes what is held past a fail-open cap.
   const MARKER = "custmaskmarker";
@@ -1012,7 +1037,7 @@ export async function checkOutput(ctx) {
   if (!ctx.segments.some((s) => s.includes(${JSON.stringify(MARKER)}))) return { action: "none" };
   return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll(${JSON.stringify(MARKER)}, "[CUSTOM]")) };
 }`;
-  for (const r of ["msg-nat", "resp-nat", "audio"]) {
+  for (const r of FRAME_RELAYS) {
     cases[`${r}-maskopen`] = {
       relay: r,
       frames: RELAYS[r]!.frames([...pieces(MASK_HEAD, 7), TOKEN, " end."]),
@@ -1041,7 +1066,7 @@ export async function checkOutput(ctx) {
     await Promise.all(env?.services.map((s) => s.close()) ?? []);
   });
 
-  test.for(["msg-nat-reasoning", "resp-nat-reasoning"])("%s: held reasoning counts toward max_buffer_bytes", async (alias, ctx) => {
+  test.for(["msg-nat-reasoning", "resp-nat-reasoning", "gemini-reasoning"])("%s: held reasoning counts toward max_buffer_bytes", async (alias, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const res = await send(env.app, alias, relay);
@@ -1063,7 +1088,7 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(true);
   });
 
-  test.for(["msg-nat-toolflag", "resp-nat-toolflag"])("%s: past a fail-open cap, tool-call arguments within it are still scanned", async (alias, ctx) => {
+  test.for(["msg-nat-toolflag", "resp-nat-toolflag", "gemini-toolflag"])("%s: past a fail-open cap, tool-call arguments within it are still scanned", async (alias, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const res = await send(env.app, alias, relay);
@@ -1075,7 +1100,7 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(false);
   });
 
-  test.for(["msg-nat", "resp-nat", "audio"])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
+  test.for(FRAME_RELAYS)("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[r]!;
     const res = await send(env.app, `${r}-maskopen`, relay);

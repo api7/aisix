@@ -26,17 +26,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::{BridgeError, ChatChunkStream};
+use aisix_gateway::BridgeError;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 
-/// Wrap a [`ChatChunkStream`] so each `next()` is bounded by `per_chunk`.
+/// A typed upstream stream: [`ChatChunkStream`], or a native relay's frames.
+pub(crate) type TypedStream<T> =
+    std::pin::Pin<Box<dyn Stream<Item = Result<T, BridgeError>> + Send>>;
+
+/// Wrap a [`TypedStream`] so each `next()` is bounded by `per_chunk`.
 /// On elapse, yield a single [`BridgeError::Timeout`] and end the stream.
 /// `None` returns the stream unchanged (zero overhead on the hot path).
-pub(crate) fn with_read_timeout(
-    upstream: ChatChunkStream,
+pub(crate) fn with_read_timeout<T: Send + 'static>(
+    upstream: TypedStream<T>,
     per_chunk: Option<Duration>,
-) -> ChatChunkStream {
+) -> TypedStream<T> {
     let Some(d) = per_chunk else {
         return upstream;
     };

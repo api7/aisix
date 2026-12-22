@@ -21,8 +21,8 @@ import {
 // releases a streamed response window by window instead of holding it until
 // the model finishes, and still masks (or blocks on) a value split across
 // chunks and windows as a whole — on /v1/chat/completions and on the native
-// Gemini streamGenerateContent passthrough, whose frames are re-rendered from
-// the upstream's own candidates. `stream_processing_mode: buffer_full` keeps
+// Gemini streamGenerateContent passthrough, whose frames are the upstream's
+// own with the masks spliced in. `stream_processing_mode: buffer_full` keeps
 // the whole-response hold.
 //
 // Each streaming upstream writes its first SSE write (several events), then

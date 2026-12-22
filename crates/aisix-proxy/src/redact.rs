@@ -1444,13 +1444,12 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
     }
     // A choice whose text this rewrites loses the log probabilities of
     // that text.
-    let mut rewritten: Vec<usize> = Vec::new();
     let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
         resp.more_choices
             .iter_mut()
             .map(|c| (&mut c.message, &mut c.logprobs)),
     );
-    for (position, (message, logprobs)) in choices.enumerate() {
+    for (message, logprobs) in choices {
         let before = (
             message.content.clone(),
             message.content_blocks.clone(),
@@ -1486,15 +1485,11 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
             &message.content_blocks,
             message.extra.get("refusal"),
         );
-        if (&before.0, &before.1, before.2.as_ref()) != after {
-            if logprobs.as_ref().is_some_and(|v| !v.is_null()) {
-                *logprobs = Some(Value::Null);
-            }
-            rewritten.push(position);
+        if (&before.0, &before.1, before.2.as_ref()) != after
+            && logprobs.as_ref().is_some_and(|v| !v.is_null())
+        {
+            *logprobs = Some(Value::Null);
         }
-    }
-    for position in rewritten {
-        crate::gemini::native::drop_native_logprobs(&mut resp.message.extra, position);
     }
     counts
 }
@@ -1502,12 +1497,11 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
 
 /// A chunk whose text an output rewrite changed loses the log probabilities
-/// of that text: `null` on the chunk, and none on a native Gemini candidate.
+/// of that text: `null` on the chunk.
 pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
     if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
         chunk.logprobs = Some(Value::Null);
     }
-    crate::gemini::native::drop_native_logprobs(&mut chunk.delta.extra, 0);
 }
 
 /// Mask a fully-buffered stream of normalised [`ChatChunk`]s in place —
