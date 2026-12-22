@@ -107,20 +107,15 @@ fn verify_fips_module() -> Result<(), String> {
     let default = CryptoProvider::get_default()
         .ok_or("no process-default TLS crypto provider is installed")?;
     require_fips("the process-default TLS crypto provider", default.fips())?;
+    // The AWS SDK's connector is built by the SDK, from the crypto mode we
+    // hand it; in `AwsLcFips` mode the SDK itself refuses a provider that
+    // is not FIPS-approved.
     #[cfg(feature = "aws")]
-    {
-        // What the AWS SDK's connector builds with `CryptoMode::AwsLcFips`
-        // when no handshake policy is set: the FIPS provider, its cipher
-        // suites narrowed, the library's protocol versions.
-        let sdk = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::default_fips_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("the AWS SDK's TLS configuration: {e}"))?
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-        require_fips("the AWS SDK's TLS configuration", sdk.fips())?;
-    }
+    require_fips(
+        "the AWS SDK's TLS connector",
+        crate::upstream_tls::AWS_CRYPTO_MODE
+            == aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLcFips,
+    )?;
     Ok(())
 }
 

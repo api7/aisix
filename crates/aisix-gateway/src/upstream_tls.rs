@@ -1325,10 +1325,10 @@ pub fn build_aws_http_client() -> aws_smithy_runtime_api::client::http::SharedHt
 /// The AWS SDK connector's crypto library: the FIPS module in the FIPS
 /// build.
 #[cfg(all(feature = "aws", not(feature = "fips")))]
-const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+pub(crate) const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
     aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc;
 #[cfg(all(feature = "aws", feature = "fips"))]
-const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+pub(crate) const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
     aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLcFips;
 
 #[cfg(feature = "aws")]
