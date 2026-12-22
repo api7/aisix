@@ -633,9 +633,11 @@ pub enum StreamOutputPolicy {
     EndOfStreamCheck,
     /// Sliding window: release a window of content only after it scans
     /// clean; `overlap_chars` is carried between windows so a span split
-    /// across a boundary is still caught. A relay that cannot release by
-    /// window holds the whole response instead, under `max_buffer_bytes`
-    /// and `on_exceeded_fail_open` exactly as [`Self::BufferFull`] does.
+    /// across a boundary is still caught. `max_buffer_bytes` and
+    /// `on_exceeded_fail_open` bound the tool-call text a relay keeps for the
+    /// window scans, and — under `hold_tail`, or with a member that rewrites
+    /// its window — what the relay still holds; a passthrough route bounds
+    /// everything it holds.
     ///
     /// `hold_tail` is set when a member must not release part of a match
     /// before the match is decided (`kind: pii`, which also masks): a
@@ -670,8 +672,8 @@ impl StreamOutputPolicy {
         !matches!(self, StreamOutputPolicy::EndOfStreamCheck)
     }
 
-    /// The cap on held content and the overflow policy past it, for a relay
-    /// that holds the whole response; `None` when the policy holds nothing.
+    /// The cap on held content and the overflow policy past it; `None` when
+    /// the policy holds nothing.
     pub fn hold_cap(&self) -> Option<(usize, bool)> {
         match *self {
             StreamOutputPolicy::EndOfStreamCheck => None,

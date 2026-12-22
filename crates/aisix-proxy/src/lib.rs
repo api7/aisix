@@ -5900,9 +5900,9 @@ data: [DONE]\n\n";
         .await;
     }
 
-    /// `stream: true` with a block-capable output guardrail holds the whole
-    /// SSE response back and scans it before release — buffered, like the
-    /// non-streaming path.
+    /// `stream: true` with a block-capable output guardrail holds the
+    /// response back until it scans clean — a reply shorter than the
+    /// guardrail's window is held to the end-of-stream scan.
     #[tokio::test]
     async fn responses_held_back_stream_hangup_during_output_check_counts_against_tpm() {
         let completed = serde_json::json!({

@@ -738,9 +738,9 @@ impl Guardrail for GuardrailChain {
     /// The strictest streamed-output policy across the chain's
     /// **output-hook** members. Only guardrails that actually inspect the
     /// output influence hold-back; an input-only member must not force the
-    /// response to buffer (#466). If any output member wants hold-back, the
-    /// whole stream holds back and the full chain's `check_output` runs on
-    /// the held content.
+    /// response to buffer (#466). A `BufferFull` member holds the whole
+    /// stream back for the full chain's `check_output`; a chain of `Window`
+    /// members releases it window by window ([`Self::stream_window_members`]).
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         self.members
             .iter()

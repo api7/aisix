@@ -470,7 +470,7 @@ impl Guardrail for SemanticGuardrail {
         }))
     }
 
-    /// Always whole-response hold-back, like kind=pii and kind=presidio.
+    /// Always whole-response hold-back, like kind=presidio.
     /// A similarity judgement is only meaningful on a complete text: a
     /// sliding window would both score partial prose against whole-text
     /// prototypes and release the opening of a response before the

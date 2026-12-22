@@ -168,7 +168,7 @@ pub(crate) fn splice_sse_frame(
 /// Restamp every frame of a COMPLETE, already-buffered SSE document.
 ///
 /// The streaming relays splice frame-by-frame as they drain, but a
-/// block-capable output guardrail buffers the whole response and returns it
+/// `buffer_full` output guardrail buffers the whole response and returns it
 /// as one body without ever reaching the relay — so that branch needs the
 /// same pass applied in one go, or the identical request answers with the
 /// upstream id whenever such a guardrail is attached.

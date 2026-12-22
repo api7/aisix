@@ -1565,8 +1565,7 @@ async fn responses_to_target(
             // count the model-generated content as it arrives (#513) and,
             // past the cap, fail closed — or, under fail-open, release it
             // unscanned. The cap and the overflow policy are the chain's
-            // folded `max_buffer_bytes` / `on_buffer_exceeded`, whether it
-            // resolved to a window or a whole-response hold.
+            // folded `max_buffer_bytes` / `on_buffer_exceeded`.
             let (max_buffer_bytes, on_exceeded_fail_open) = output_policy
                 .hold_cap()
                 .unwrap_or((aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES, false));
@@ -1930,7 +1929,7 @@ async fn responses_to_target(
                 }
                 None => buf,
             };
-            // A block-capable output guardrail buffers the whole response and
+            // A `BufferFull` output chain buffers the whole response and
             // returns it here, never reaching the live relay that splices
             // frame-by-frame — so the same pass runs once over the buffer.
             // Without it, attaching such a guardrail would silently change
@@ -2628,10 +2627,11 @@ async fn responses_cross_provider_to_target(
         .with_provider_key(&provider_key_id)
         .with_envelope_key(envelope_key.clone());
         // Only an output-hook guardrail needs the streamed response text.
-        // When attached with a hold-back policy (Window/BufferFull — any
-        // block-capable chain), the bridge buffers the SSE and scans before
-        // releasing it (#719 secure default); cap the buffer the same way the
-        // verbatim path does so a huge response can't OOM the gateway. A
+        // When attached with a hold-back policy (any block-capable chain),
+        // the bridge holds the output until it scans clean (#719 secure
+        // default): window by window under `Window`, the whole response
+        // under `BufferFull`, capped the same way the verbatim path is so a
+        // huge response can't OOM the gateway. A
         // monitor-only chain resolves to EndOfStreamCheck — it can never
         // block, so the bridge forwards live and scans at end-of-stream for
         // observation only (AISIX-Cloud#1010).
@@ -3345,7 +3345,7 @@ fn has_complete_responses_sse_event(bytes: &[u8]) -> bool {
 }
 
 /// Scan a fully-buffered Responses-API SSE body for the terminal event's
-/// usage block (#808). Used by the buffered output-guardrail path, which
+/// usage block (#808). Used by the `BufferFull` output-guardrail path, which
 /// already holds the whole response. Returns `None` (skip emission, matching
 /// the non-streaming gate) when no terminal event carried a usage block.
 fn responses_sse_usage(bytes: &[u8]) -> Option<ResponseUsage> {
@@ -7517,10 +7517,10 @@ data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"service_tier\"
         assert!(super::responses_sse_usage(created_only).is_none());
     }
 
-    /// The buffered-SSE reader (the output-guardrail path holds the whole
-    /// response) must find the id on `response.created` even when no terminal
-    /// frame carried usage — that combination produces no `ResponseUsage` at
-    /// all, which is exactly where the id used to vanish.
+    /// The buffered-SSE reader (the `BufferFull` output-guardrail path holds
+    /// the whole response) must find the id on `response.created` even when
+    /// no terminal frame carried usage — that combination produces no
+    /// `ResponseUsage` at all, which is exactly where the id used to vanish.
     #[test]
     fn buffered_sse_id_survives_a_stream_with_no_terminal_usage_1289() {
         let body = b"\
