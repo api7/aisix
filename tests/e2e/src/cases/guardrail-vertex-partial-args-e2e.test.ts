@@ -58,13 +58,8 @@ const events = (body: string): Record<string, any>[] =>
     .filter((l) => l.startsWith("data:"))
     .map((l) => l.slice(5).trim())
     .filter(Boolean)
-    .flatMap((l) => {
-      try {
-        return [JSON.parse(l)];
-      } catch {
-        return [];
-      }
-    });
+    // Every frame the gateway sends must parse.
+    .map((l) => JSON.parse(l));
 
 // Each call's strings, joined per `jsonPath`, in stream order.
 const calls = (body: string) => {
@@ -189,8 +184,8 @@ describe("output guardrails over Vertex AI streamed function-call arguments", ()
           expect(got[1]!["$.body"]).toMatch(/^Hi Carol,/);
           expect(body).not.toMatch(/alice@|carol@/);
         } else {
-          // Nothing flagged: the calls go out as the upstream sent them.
-          expect(got.length).toBeGreaterThan(0);
+          // Nothing flagged: every call goes out as the upstream sent it.
+          expect(got).toEqual(calls(fixture(c.fixture)));
         }
       });
     }

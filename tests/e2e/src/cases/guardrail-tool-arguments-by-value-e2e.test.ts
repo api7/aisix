@@ -160,13 +160,8 @@ const events = (body: string): Record<string, any>[] =>
     .filter((l) => l.startsWith("data:"))
     .map((l) => l.slice(5).trim())
     .filter((l) => l && l !== "[DONE]")
-    .flatMap((l) => {
-      try {
-        return [JSON.parse(l)];
-      } catch {
-        return [];
-      }
-    });
+    // Every frame the gateway sends must parse.
+    .map((l) => JSON.parse(l));
 
 const chatArgs = (body: string, stream: boolean) =>
   stream

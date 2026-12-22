@@ -1557,7 +1557,8 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     const sse = new Reader(res.body!.getReader());
     await sse.rest();
     expect(sse.raw).toContain("output_buffer_exceeded");
-    expect(RELAYS.route!.done(sse.events())).toBe(false);
+    // Refused, not completed: no call reaches its finish.
+    expect(sse.events().some((e) => at(e, "choices", "0", "finish_reason") === "tool_calls"), sse.raw).toBe(false);
   });
 
   test.for(Object.keys(cases).filter((c) => !(c in flagged) && !(c in capped)))("%s", async (alias, ctx) => {
