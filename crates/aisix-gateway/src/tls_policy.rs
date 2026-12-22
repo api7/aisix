@@ -38,6 +38,10 @@ const GROUP_NAMES: &[(&str, NamedGroup)] = &[
 ];
 
 /// The crypto provider every TLS connection of this build is built on.
+///
+/// Every provider the gateway uses derives from this one, through
+/// [`TlsPolicy::provider`]: one built anywhere else escapes the
+/// configured handshake policy.
 pub fn base_provider() -> CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }

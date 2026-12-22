@@ -4239,6 +4239,48 @@ admin:
         out
     }
 
+    /// The required string fields of every block on the way to `key`
+    /// (`proxy.tls.cert_file` for `proxy.tls.key_exchange_groups`): an
+    /// optional block an env var brings into existence must still
+    /// deserialize.
+    fn required_strings_on_the_way(key: &str) -> Vec<String> {
+        fn resolve<'a>(
+            mut v: &'a serde_json::Value,
+            defs: &'a serde_json::Value,
+        ) -> &'a serde_json::Value {
+            loop {
+                if let Some(r) = v.get("$ref").and_then(|r| r.as_str()) {
+                    v = &defs[r.trim_start_matches("#/definitions/")];
+                } else if let Some(one) = ["allOf", "anyOf"].iter().find_map(|k| {
+                    v.get(*k)
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.iter().find(|x| x["type"] != "null"))
+                }) {
+                    v = one;
+                } else {
+                    return v;
+                }
+            }
+        }
+        let root = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+        let defs = &root["definitions"];
+        let resolve = |v| resolve(v, defs);
+        let segments: Vec<&str> = key.split('.').collect();
+        let mut out = Vec::new();
+        let mut v = resolve(&root);
+        for depth in 0..segments.len() - 1 {
+            v = resolve(&v["properties"][segments[depth]]);
+            let prefix = segments[..=depth].join(".");
+            for field in v["required"].as_array().into_iter().flatten() {
+                let field = field.as_str().unwrap();
+                if resolve(&v["properties"][field])["type"] == "string" {
+                    out.push(format!("{prefix}.{field}"));
+                }
+            }
+        }
+        out
+    }
+
     /// The env value that sets a two-element (scalar) or one-element
     /// (struct) sequence, and the serialized value it must produce.
     fn env_sample(key: &str, item: &serde_json::Value) -> (String, serde_json::Value) {
@@ -4321,6 +4363,15 @@ admin:
                 }
             }
             child.env("AISIX_PROXY__ADDR", "0.0.0.0:3000");
+            for key in samples
+                .iter()
+                .flat_map(|(key, _, _)| required_strings_on_the_way(key))
+            {
+                child.env(
+                    format!("AISIX_{}", key.to_uppercase().replace('.', "__")),
+                    "x",
+                );
+            }
             for (key, env, _) in &samples {
                 child.env(
                     format!("AISIX_{}", key.to_uppercase().replace('.', "__")),
