@@ -208,6 +208,7 @@ describe("guardrails read a custom tool call's input", () => {
     const res = await chat("ct-deny", { messages: ask("deny") });
     const text = await res.text();
     expect(res.status).toBe(422);
+    expect(JSON.parse(text).error?.type).toBe("content_filter");
     expect(text).not.toContain(KEYWORD);
   });
 
@@ -234,8 +235,8 @@ describe("guardrails read a custom tool call's input", () => {
     const before = upstream.received.length;
     const res = await chat("ct-in-deny", { messages: replay(DENY_INPUT) });
     const text = await res.text();
-    expect(res.status).toBeGreaterThanOrEqual(400);
-    expect(res.status).toBeLessThan(500);
+    expect(res.status).toBe(422);
+    expect(JSON.parse(text).error?.type).toBe("content_filter");
     expect(text).not.toContain(KEYWORD);
     expect(upstream.received.length).toBe(before);
   });
