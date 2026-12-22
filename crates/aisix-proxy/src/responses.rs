@@ -9015,6 +9015,12 @@ data: [DONE]\n\n";
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("example.com"), "{body}");
         assert!(body.contains("response.completed"), "{body}");
+        // A tool call's empty arguments are never rewritten with the text.
+        let item_done = body
+            .split("\n\n")
+            .find(|f| f.contains("response.output_item.done") && f.contains("fc_1"))
+            .expect("the tool call's item.done went out");
+        assert!(item_done.contains(r#""arguments":"""#), "{item_done}");
         assert_eq!(
             event.redacted_entity_counts.get("email").copied(),
             Some(1),
