@@ -250,6 +250,10 @@ A new or changed startup-config key — a field of `Config` in `crates/aisix-cor
 
 `config.reference.json` at the repository root is the machine-readable half of that contract: every startup key, including the sub-keys of optional blocks and list elements, with the value the gateway uses when the file writes its block but not the key; an optional block that is off unless written is `null` in `defaults`, which is how the chart lists it too. The chart's drift check compares sub-keys too: a new sub-key there fails the chart's CI until the chart's `config-policy.yaml` accounts for it, and one that holds a secret must be added to that file's `secrets` list. `config_reference_matches_the_defaults` fails when it is stale; regenerate it with `UPDATE_CONFIG_REFERENCE=1 cargo test -p aisix-core config_reference` and commit it.
 
+## The Gateway's Own Cryptography Runs on aws-lc-rs
+
+The `fips` cargo feature (the `-fips` images) runs TLS and every security-relevant operation of the gateway's own on the AWS-LC FIPS module. That only holds while those operations go through `aws_lc_rs`: sealing, MACs, key derivation, digests that authenticate a caller or a flow (API key hashing, PKCE), and random bytes that become a secret, a token or a nonce. Reaching for `ring`, a RustCrypto crate or `rand` there compiles fine in both builds and silently takes the operation out of the module. A new `rustls` client or server config must pass `tls_policy::require_fips` (as `upstream_tls` and the server's listeners do), so a FIPS build fails at startup rather than serve a non-approved handshake. A sealed value whose format changes (ids, cursors, owner tokens, the reasoning envelope, MCP session tokens) gets a distinguishable new marker, and the default build keeps opening the earlier format behind `#[cfg(not(feature = "fips"))]` — such values are long-lived in clients and providers' metadata.
+
 ## AISIX Product Terminology
 
 Use the following terms in public prose, generated API descriptions, release

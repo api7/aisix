@@ -46,6 +46,10 @@ aws-smithy-json.workspace = true
 aws-smithy-runtime-api.workspace = true
 aws-smithy-types.workspace = true
 
+[features]
+# SigV4 signing on the AWS-LC FIPS module.
+fips = ["aisix-gateway/fips", "aws-sigv4/aws-lc-rs-fips"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 wiremock.workspace = true

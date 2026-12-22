@@ -6,7 +6,9 @@
 #   main-built  versions whose tags are all `sha-*` / `dev`: the MAIN_KEEP
 #               newest by creation time and the one carrying `dev` are kept,
 #               the rest deleted. Any other tag (X.Y.Z, X.Y.Z-rc.N, latest,
-#               ...) protects the whole version.
+#               ...) protects the whole version. The `-fips` variant
+#               (`sha-*-fips` / `dev-fips`) is counted on its own, so each
+#               variant keeps its MAIN_KEEP newest.
 #   ci-test     versions whose tags are all `ci-test-*`, deleted once older
 #               than CI_TEST_MAX_AGE_DAYS.
 #   children    untagged manifests a deleted index lists, unless a surviving
@@ -193,11 +195,17 @@ for image in $IMAGES; do
   awk -F'\t' '$4 == ""' "$dir/versions.tsv" > "$dir/untagged.tsv"
   # Versions whose tags all match the pattern.
   only_tags() { awk -F'\t' -v re="$1" '{ n = split($4, t, ","); ok = 1; for (i = 1; i <= n; i++) if (t[i] !~ re) ok = 0; if (ok) print }' "$dir/tagged.tsv"; }
-  only_tags '^(sha-.*|dev)$' | sort -t$'\t' -k3,3r -k1,1nr > "$dir/main.tsv"
+  only_tags '^(sha-.*|dev(-fips)?)$' | sort -t$'\t' -k3,3r -k1,1nr > "$dir/main.tsv"
   # `dev` is a consumer pointer (other repositories' CI pulls it), so its
-  # version stays even when newer sha-only builds push it out of the newest few.
-  awk -F'\t' -v keep="$MAIN_KEEP" 'NR <= keep || $4 ~ /(^|,)dev(,|$)/' "$dir/main.tsv" > "$dir/main_kept.tsv"
-  awk -F'\t' -v keep="$MAIN_KEEP" 'NR > keep && $4 !~ /(^|,)dev(,|$)/' "$dir/main.tsv" > "$dir/main_del.tsv"
+  # version stays even when newer sha-only builds push it out of the newest
+  # few; `dev-fips` likewise.
+  rank_main() { awk -F'\t' -v keep="$MAIN_KEEP" -v want="$1" '{
+      v = ($4 ~ /-fips(,|$)/) ? "fips" : "default"
+      kept = ++n[v] <= keep || $4 ~ /(^|,)dev(-fips)?(,|$)/
+      if (kept == want) print
+    }' "$dir/main.tsv"; }
+  rank_main 1 > "$dir/main_kept.tsv"
+  rank_main 0 > "$dir/main_del.tsv"
   only_tags '^ci-test-' > "$dir/ci_all.tsv"
   awk -F'\t' -v c="$ci_cutoff" '$3 < c' "$dir/ci_all.tsv" > "$dir/ci_del.tsv"
   cat "$dir/main_del.tsv" "$dir/ci_del.tsv" > "$dir/indexes.tsv"

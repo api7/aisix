@@ -5,11 +5,16 @@
 #   bin/aisix-<amd64|arm64>               the binary
 #   bin/pgo-verified-<amd64|arm64>.json   PGO proof marker (pgo mode only)
 #
-# Usage: scripts/build-image-binary.sh <thin|release|pgo>
+# Usage: scripts/build-image-binary.sh <thin|release|pgo> [fips]
 #
 #   thin     `release-thin` profile (thin LTO) — main/:dev images, local images
 #   release  `release` profile (fat LTO, codegen-units 1) — `-rc.N` tags
 #   pgo      `release` profile, profile-guided (#967) — stable `vX.Y.Z` tags
+#
+#   fips     the `-fips` image's binary: the `fips` feature, with the AWS
+#            SDK's own crypto restricted to its AWS-LC FIPS backend
+#            (`--cfg aws_sdk_fips_only`), in every phase of every mode.
+#            Building the AWS-LC FIPS module needs CMake and Go on the host.
 #
 # The version stamps are read from the environment and compiled in:
 # AISIX_BUILD_SHA (short sha) and AISIX_BUILD_VERSION (release tags only); see
@@ -31,7 +36,13 @@
 # binary, so a pgo build must run natively on the target architecture.
 set -euo pipefail
 
-MODE="${1:?usage: build-image-binary.sh <thin|release|pgo>}"
+MODE="${1:?usage: build-image-binary.sh <thin|release|pgo> [fips]}"
+VARIANT="${2:-}"
+case "$VARIANT" in
+    "") FEATURES=(); CFG="" ;;
+    fips) FEATURES=(--features fips); CFG="--cfg aws_sdk_fips_only" ;;
+    *) echo "unsupported variant: '$VARIANT' (use fips or nothing)" >&2; exit 2 ;;
+esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 cd "$ROOT"
 
@@ -52,9 +63,9 @@ if [ "$ARCH" = arm64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi
 export AISIX_BUILD_SHA="${AISIX_BUILD_SHA:-}"
 export AISIX_BUILD_VERSION="${AISIX_BUILD_VERSION:-}"
 export CARGO_TARGET_DIR="$ROOT/target"
-# Set-but-empty, so a developer's cargo config `build.rustflags` (say
-# -Ctarget-cpu=native) cannot reach an image; the PGO phases set their own.
-export RUSTFLAGS=""
+# Set explicitly, so a developer's cargo config `build.rustflags` (say
+# -Ctarget-cpu=native) cannot reach an image; the PGO phases add their own.
+export RUSTFLAGS="$CFG"
 unset CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 
 OUT="$ROOT/bin"
@@ -64,11 +75,11 @@ rm -f "$OUT/aisix-$ARCH" "$OUT/pgo-verified-$ARCH.json"
 # `--locked` fails fast on a stale Cargo.lock instead of resolving fresh deps.
 case "$MODE" in
     thin)
-        cargo build --locked --profile release-thin --bin aisix
+        cargo build --locked --profile release-thin --bin aisix "${FEATURES[@]}"
         install -m 0755 target/release-thin/aisix "$OUT/aisix-$ARCH"
         ;;
     release)
-        cargo build --locked --release --bin aisix
+        cargo build --locked --release --bin aisix "${FEATURES[@]}"
         install -m 0755 target/release/aisix "$OUT/aisix-$ARCH"
         ;;
     pgo)
@@ -84,14 +95,14 @@ case "$MODE" in
         # builds with LLVM's defaults. x86 has no default outlining, so amd64
         # is unaffected. Measured and checked against LLVM's source on Rust
         # 1.93.1 (LLVM 21); recheck on a toolchain bump.
-        RUSTFLAGS="-Cprofile-generate=$PGO_DIR -Cllvm-args=-enable-machine-outliner=never" CARGO_TARGET_DIR="$ROOT/target-pgo-gen" \
-            cargo build --locked --release --bin aisix
+        RUSTFLAGS="$CFG -Cprofile-generate=$PGO_DIR -Cllvm-args=-enable-machine-outliner=never" CARGO_TARGET_DIR="$ROOT/target-pgo-gen" \
+            cargo build --locked --release --bin aisix "${FEATURES[@]}"
         CARGO_TARGET_DIR="$ROOT/bench/pgo-training/trainer/target" cargo build --locked --release \
             --manifest-path bench/pgo-training/trainer/Cargo.toml
         bash bench/pgo-training/train.sh "$ROOT/target-pgo-gen/release/aisix" "$PGO_DIR"
         PROFDATA="$(ls "$PGO_DIR"/merged-*.profdata)"
-        RUSTFLAGS="-Cprofile-use=$PROFDATA" CARGO_TARGET_DIR="$ROOT/target-pgo" \
-            cargo build --locked --release --bin aisix
+        RUSTFLAGS="$CFG -Cprofile-use=$PROFDATA" CARGO_TARGET_DIR="$ROOT/target-pgo" \
+            cargo build --locked --release --bin aisix "${FEATURES[@]}"
         install -m 0755 target-pgo/release/aisix "$OUT/aisix-$ARCH"
         install -m 0644 "$PGO_DIR/train-manifest.json" "$OUT/pgo-verified-$ARCH.json"
         ;;

@@ -320,7 +320,7 @@ describe("an answer whose content is an array of parts", () => {
         {
           type: "thinking",
           thinking: THINKING,
-          signature: signed ? expect.stringMatching(/^aisix_enc_v1:state_v1\./) : "",
+          signature: signed ? expect.stringMatching(/^aisix_enc_v1:state_v2\./) : "",
         },
         { type: "text", text: ANSWER },
       ]);

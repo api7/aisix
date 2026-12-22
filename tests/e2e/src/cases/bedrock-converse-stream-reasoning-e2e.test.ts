@@ -136,7 +136,16 @@ const CONVERSE_REPLY = {
 const PROMPT = "What is 17 * 23?";
 const CONVERSE_MODEL = "bedrock-deepseek-reasoning";
 
-describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
+// With a TLS handshake policy set on `upstream.tls`, the AWS SDK sends
+// through the gateway's own HTTP client instead of the SDK's; every case
+// runs over both.
+describe.each([
+  { client: "the SDK's HTTP client", extra: undefined },
+  {
+    client: "the TLS-policy HTTP client",
+    extra: { upstream: { tls: { min_version: "TLSv1.2" } } },
+  },
+])("Bedrock: streamed reasoning matches the non-streamed reply, over $client", ({ extra }) => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
   let etcdReachable = false;
@@ -171,7 +180,7 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");
 
-    app = await spawnApp();
+    app = await spawnApp({ extra });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({
       display_name: "bedrock-stream-reasoning-pk",
@@ -341,7 +350,7 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     // envelope the reasoning item carries for the caller to replay, so they
     // are readable nowhere in the stream.
     const reasoning = completed.response.output.find((i: any) => i.type === "reasoning");
-    expect(reasoning.encrypted_content).toMatch(/^aisix_enc_v1:state_v1\.[A-Za-z0-9_-]+$/);
+    expect(reasoning.encrypted_content).toMatch(/^aisix_enc_v1:state_v2\.[A-Za-z0-9_-]+$/);
     expectNoOpaqueReasoning(raw);
     expect(raw).not.toContain(Buffer.from(REDACTED, "base64").toString());
   });

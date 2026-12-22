@@ -521,6 +521,8 @@ async fn connect_upstream_within(
         };
         tokio_tungstenite::client_async_with_config(request, stream, None).await
     };
+    // The error type is the WebSocket library's own.
+    #[allow(clippy::result_large_err)]
     let outcome = match budget {
         None => dial.await,
         Some(budget) => tokio::time::timeout(budget, dial)
@@ -2575,6 +2577,7 @@ mod tests {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let hs2 = hs.clone();
+            #[allow(clippy::result_large_err)] // The WebSocket library's callback type.
             let ws = tokio_tungstenite::accept_hdr_async(
                 stream,
                 move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,

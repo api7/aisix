@@ -28,7 +28,7 @@ exclude = ["bench/pgo-training/trainer", "bench/metrics-scale"]
 # Placeholder, never reported: see crates/aisix-core/src/version.rs.
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.93"
+rust-version = "1.94.1"
 license = "Apache-2.0"
 repository = "https://github.com/moonming/ai-gateway"
 authors = ["moonming"]
@@ -183,6 +183,10 @@ percent-encoding = "2"
 # Crypto (M6 v3 CP register flow + ApiKey hash auth)
 sha2 = "0.10"
 ring = "0.17"
+# The gateway's own security-relevant cryptography (sealed ids, tokens and
+# envelopes, API key hashing, script HMACs). The same library rustls runs on,
+# so the `fips` build performs these inside the validated module too.
+aws-lc-rs = "1"
 sha1 = "0.10"
 hmac = "0.12"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
@@ -224,7 +228,7 @@ aws-credential-types = "1"
 aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio"] }
 # Signs the Bedrock requests the SDK has no operation for (the runtime's
 # OpenAI-compatible Chat Completions endpoint).
-aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
+aws-sigv4 = { version = "1.7", default-features = false, features = ["sign-http", "http1"] }
 aws-smithy-async = { version = "1", features = ["rt-tokio"] }
 aws-smithy-json = "0.62.7"
 aws-smithy-runtime-api = "1"

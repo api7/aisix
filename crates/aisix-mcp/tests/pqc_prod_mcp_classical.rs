@@ -53,6 +53,7 @@ async fn production_mcp_shared_http_client_negotiates_classical_x25519() {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         },
         ..Default::default()
     })

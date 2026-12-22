@@ -883,8 +883,8 @@ fn install_host(
         .set("__hostBase64", host_base64)
         .map_err(|_| ScriptFailure::Engine)?;
 
-    let host_uuid = rquickjs::Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())
-        .map_err(|_| ScriptFailure::Engine)?;
+    let host_uuid =
+        rquickjs::Function::new(ctx.clone(), random_uuid).map_err(|_| ScriptFailure::Engine)?;
     globals
         .set("__hostUuid", host_uuid)
         .map_err(|_| ScriptFailure::Engine)?;
@@ -944,7 +944,7 @@ struct CryptoResult {
 }
 
 fn hmac_hex(alg: &str, key: &str, key_encoding: &str, data: &str, out: &str) -> Option<String> {
-    use hmac::Mac;
+    use aws_lc_rs::hmac;
     let key_bytes: Vec<u8> = match key_encoding {
         "hex" => hex::decode(key).ok()?,
         "base64" => {
@@ -953,33 +953,32 @@ fn hmac_hex(alg: &str, key: &str, key_encoding: &str, data: &str, out: &str) -> 
         }
         _ => key.as_bytes().to_vec(),
     };
-    let digest: Vec<u8> = match alg {
-        "sha1" => {
-            let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(&key_bytes).ok()?;
-            mac.update(data.as_bytes());
-            mac.finalize().into_bytes().to_vec()
-        }
-        "sha256" => {
-            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key_bytes).ok()?;
-            mac.update(data.as_bytes());
-            mac.finalize().into_bytes().to_vec()
-        }
+    let alg = match alg {
+        "sha1" => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        "sha256" => hmac::HMAC_SHA256,
         _ => return None,
     };
-    Some(encode_digest(&digest, out))
+    let tag = hmac::sign(&hmac::Key::new(alg, &key_bytes), data.as_bytes());
+    Some(encode_digest(tag.as_ref(), out))
 }
 
 fn hash_hex(alg: &str, data: &[u8], out: &str) -> Option<String> {
-    use sha2::Digest as _;
-    let digest: Vec<u8> = match alg {
-        "sha1" => {
-            use sha1::Digest as _;
-            sha1::Sha1::digest(data).to_vec()
-        }
-        "sha256" => sha2::Sha256::digest(data).to_vec(),
+    use aws_lc_rs::digest;
+    let alg = match alg {
+        "sha1" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        "sha256" => &digest::SHA256,
         _ => return None,
     };
-    Some(encode_digest(&digest, out))
+    Some(encode_digest(digest::digest(alg, data).as_ref(), out))
+}
+
+/// A version 4 UUID drawn from the crypto module's random generator.
+fn random_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).expect("the crypto module's random generator");
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 fn encode_digest(digest: &[u8], out: &str) -> String {

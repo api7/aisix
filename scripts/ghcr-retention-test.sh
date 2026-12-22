@@ -89,6 +89,7 @@ run() {
   for i in 1 2 3 4 5; do
     printf '%s\t%s\t%s\tsha-%s\n' "$i" "$(digest "$i")" "$(date -u -d "$((20 - i)) days ago" +%Y-%m-%dT%H:%M:%SZ)" "$i"
   done > "$FIXTURE/img.tsv"
+  printf '%s' "${EXTRA_IMG:-}" >> "$FIXTURE/img.tsv"
   {
     for i in 1 2; do
       printf '%s\t%s\t%s\t%s\n' "10$i" "sha256:$(printf '%064d' "$((900 + i))")" "$old" "sha256-$(printf '%064d' "$i").sig"
@@ -133,5 +134,17 @@ run delete-conn-then-ok 0 "101 1 102 102 2" delete-102=conn
 run delete-502-exhausted 1 "101 101 101" delete-101="502 502 502"
 run delete-403-not-retried 1 "101" delete-101=403
 run delete-429-stops 0 "101 1 102" delete-102=429
+
+# The `-fips` variant's main builds are kept by their own count: five more,
+# ids 11-15, each built beside its default twin, the oldest carrying
+# `dev-fips`. MAIN_KEEP=3 of them stay, the `dev-fips` one with them, so only
+# id 12 goes besides the default variant's two.
+fips_rows=""
+for i in 1 2 3 4 5; do
+  tags="sha-$i-fips"
+  [ "$i" = 1 ] && tags="$tags,dev-fips"
+  fips_rows+=$(printf '%s\t%s\t%s\t%s' "1$i" "$(digest "1$i")" "$(date -u -d "$((20 - i)) days ago" +%Y-%m-%dT%H:%M:%SZ)" "$tags")$'\n'
+done
+EXTRA_IMG="$fips_rows" run fips-variant 0 "101 1 102 2 12"
 
 exit "$fail"

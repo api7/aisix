@@ -5,16 +5,20 @@
 //! per environment, kept in the shared store so every gateway of the
 //! environment reads the same one, and held in memory after that: a request
 //! with a session token costs no store round trip once a gateway has the key.
+//!
+//! The sealing is AES-256-GCM with a nonce the crypto module draws itself;
+//! what it writes starts with [`SEALED_PREFIX`]. Every build but the FIPS
+//! one still opens the earlier ChaCha20-Poly1305 sealing, so a token issued
+//! before the upgrade keeps working until it expires.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::hkdf;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
-use ring::hkdf;
 use serde::{Deserialize, Serialize};
 
 use super::flow::FlowState;
@@ -80,57 +84,122 @@ pub struct SessionKeys {
     secret: Vec<u8>,
     /// When the store will drop the secret, if it said.
     expires_at: Option<i64>,
-    access: LessSafeKey,
-    refresh: LessSafeKey,
-    flow: LessSafeKey,
+    access: SealingKey,
+    refresh: SealingKey,
+    flow: SealingKey,
 }
 
-fn derive(secret: &[u8], purpose: &'static [u8]) -> LessSafeKey {
-    let info = [purpose];
-    let unbound: UnboundKey = hkdf::Salt::new(hkdf::HKDF_SHA256, b"aisix-mcp-oauth")
-        .extract(secret)
-        .expand(&info, &CHACHA20_POLY1305)
-        .expect("an HKDF output of one AEAD key is within bounds")
-        .into();
-    LessSafeKey::new(unbound)
+/// What a sealed token or cookie of the current format starts with, after
+/// its own prefix. The earlier format is bare base64url, which never
+/// contains a `~`; a `.` is avoided so that no token reads as a JWT.
+const SEALED_PREFIX: &str = "v2~";
+
+const KDF_SALT: &[u8] = b"aisix-mcp-oauth";
+
+/// One purpose's key, in the current format and (outside the FIPS build)
+/// the earlier one.
+struct SealingKey {
+    key: RandomizedNonceKey,
+    #[cfg(not(feature = "fips"))]
+    legacy: legacy::Key,
 }
 
-fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> String {
-    let mut nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let mut sealed = plaintext.to_vec();
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(aad),
-        &mut sealed,
-    )
-    .expect("a token or a cookie is far below the AEAD's length limit");
-    let mut out = nonce.to_vec();
-    out.append(&mut sealed);
-    URL_SAFE_NO_PAD.encode(out)
-}
-
-fn open(key: &LessSafeKey, aad: &[u8], encoded: &str) -> Option<Vec<u8>> {
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    if bytes.len() < NONCE_LEN {
-        return None;
+impl SealingKey {
+    fn derive(secret: &[u8], purpose: &'static [u8]) -> Self {
+        let mut bytes = [0u8; 32];
+        hkdf::Salt::new(hkdf::HKDF_SHA256, KDF_SALT)
+            .extract(secret)
+            .expand(&[purpose, b"/aes-256-gcm"], &AES_256_GCM)
+            .and_then(|okm| okm.fill(&mut bytes))
+            .expect("an HKDF output of one AEAD key is within bounds");
+        Self {
+            key: RandomizedNonceKey::new(&AES_256_GCM, &bytes).expect("a 32-byte AES-256 key"),
+            #[cfg(not(feature = "fips"))]
+            legacy: legacy::Key::derive(secret, purpose),
+        }
     }
-    let (nonce, sealed) = bytes.split_at(NONCE_LEN);
-    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-    let mut sealed = sealed.to_vec();
-    let plaintext = key
-        .open_in_place(nonce, Aad::from(aad), &mut sealed)
-        .ok()?
-        .to_vec();
-    Some(plaintext)
+
+    /// `v2~` and the base64url of `nonce || ciphertext || tag`.
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> String {
+        let mut sealed = plaintext.to_vec();
+        let nonce = self
+            .key
+            .seal_in_place_append_tag(Aad::from(aad), &mut sealed)
+            .expect("a token or a cookie is far below the AEAD's length limit");
+        let mut out = nonce.as_ref().to_vec();
+        out.append(&mut sealed);
+        format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(out))
+    }
+
+    fn open(&self, aad: &[u8], encoded: &str) -> Option<Vec<u8>> {
+        let Some(encoded) = encoded.strip_prefix(SEALED_PREFIX) else {
+            #[cfg(not(feature = "fips"))]
+            return self.legacy.open(aad, encoded);
+            #[cfg(feature = "fips")]
+            return None;
+        };
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        if bytes.len() < NONCE_LEN {
+            return None;
+        }
+        let (nonce, sealed) = bytes.split_at(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let mut sealed = sealed.to_vec();
+        let plaintext = self
+            .key
+            .open_in_place(nonce, Aad::from(aad), &mut sealed)
+            .ok()?
+            .to_vec();
+        Some(plaintext)
+    }
+}
+
+/// The earlier sealing: ChaCha20-Poly1305 with a random nonce. Opened so
+/// that tokens issued before the upgrade keep working; never written. The
+/// FIPS build has no ChaCha20-Poly1305 and does not open it.
+#[cfg(not(feature = "fips"))]
+mod legacy {
+    use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+    use aws_lc_rs::hkdf;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    pub(super) struct Key(LessSafeKey);
+
+    impl Key {
+        pub(super) fn derive(secret: &[u8], purpose: &'static [u8]) -> Self {
+            let unbound: UnboundKey = hkdf::Salt::new(hkdf::HKDF_SHA256, super::KDF_SALT)
+                .extract(secret)
+                .expand(&[purpose], &CHACHA20_POLY1305)
+                .expect("an HKDF output of one AEAD key is within bounds")
+                .into();
+            Self(LessSafeKey::new(unbound))
+        }
+
+        pub(super) fn open(&self, aad: &[u8], encoded: &str) -> Option<Vec<u8>> {
+            let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+            if bytes.len() < NONCE_LEN {
+                return None;
+            }
+            let (nonce, sealed) = bytes.split_at(NONCE_LEN);
+            let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+            let mut sealed = sealed.to_vec();
+            let plaintext = self
+                .0
+                .open_in_place(nonce, Aad::from(aad), &mut sealed)
+                .ok()?
+                .to_vec();
+            Some(plaintext)
+        }
+    }
 }
 
 impl SessionKeys {
     fn new(secret: Vec<u8>, expires_at: Option<i64>) -> Self {
         Self {
-            access: derive(&secret, b"session-access"),
-            refresh: derive(&secret, b"session-refresh"),
-            flow: derive(&secret, b"flow-cookie"),
+            access: SealingKey::derive(&secret, b"session-access"),
+            refresh: SealingKey::derive(&secret, b"session-refresh"),
+            flow: SealingKey::derive(&secret, b"flow-cookie"),
             secret,
             expires_at,
         }
@@ -156,7 +225,7 @@ impl SessionKeys {
             TokenKind::Refresh => (&self.refresh, REFRESH_TOKEN_PREFIX),
         };
         let plaintext = serde_json::to_vec(payload).expect("a session token serializes");
-        format!("{prefix}{}", seal(key, prefix.as_bytes(), &plaintext))
+        format!("{prefix}{}", key.seal(prefix.as_bytes(), &plaintext))
     }
 
     /// A new access and refresh token for a client of `server`.
@@ -196,7 +265,7 @@ impl SessionKeys {
             TokenKind::Refresh => (&self.refresh, REFRESH_TOKEN_PREFIX),
         };
         let encoded = token.strip_prefix(prefix)?;
-        let plaintext = open(key, prefix.as_bytes(), encoded)?;
+        let plaintext = key.open(prefix.as_bytes(), encoded)?;
         let payload: SessionToken = serde_json::from_slice(&plaintext).ok()?;
         (payload.kind == kind && payload.exp > unix_now()).then_some(payload)
     }
@@ -215,14 +284,14 @@ impl SessionKeys {
     /// The value of a flow cookie named after `flow.handle`.
     pub fn seal_flow(&self, flow: &FlowState) -> String {
         let plaintext = serde_json::to_vec(flow).expect("a flow state serializes");
-        seal(&self.flow, flow.handle.as_bytes(), &plaintext)
+        self.flow.seal(flow.handle.as_bytes(), &plaintext)
     }
 
     /// The flow in a cookie named after `handle`, unless it has expired. The
     /// handle binds the value to its name, so a value cannot be replayed under
     /// another flow's name.
     pub fn open_flow(&self, handle: &str, value: &str) -> Option<FlowState> {
-        let plaintext = open(&self.flow, handle.as_bytes(), value)?;
+        let plaintext = self.flow.open(handle.as_bytes(), value)?;
         let flow: FlowState = serde_json::from_slice(&plaintext).ok()?;
         (flow.expires_at > unix_now()).then_some(flow)
     }
@@ -302,7 +371,7 @@ impl UserOAuthManager {
             return Ok(keys);
         }
         let mut secret = vec![0u8; SESSION_KEY_BYTES];
-        rand::thread_rng().fill_bytes(&mut secret);
+        aws_lc_rs::rand::fill(&mut secret).expect("the crypto module's random generator");
         match self
             .store
             .put(
@@ -590,6 +659,89 @@ mod tests {
             keys.open_access_token(&pair.access_token).unwrap().jti,
             keys.open_refresh_token(&pair.refresh_token).unwrap().jti
         );
+    }
+
+    /// A token and a flow cookie sealed the way a release before the
+    /// current format did still open, each only as what it was issued as;
+    /// the FIPS build opens neither.
+    #[test]
+    fn a_token_and_a_cookie_of_the_earlier_format_open_except_in_the_fips_build() {
+        let keys = SessionKeys::new(vec![1u8; SESSION_KEY_BYTES], None);
+        let now = unix_now();
+        let token = SessionToken {
+            kind: TokenKind::Access,
+            server: "s".to_owned(),
+            client_id: "c".to_owned(),
+            provider: "p".to_owned(),
+            identity: "i".to_owned(),
+            jti: "j".to_owned(),
+            iat: now,
+            exp: now + 60,
+            claims: serde_json::json!({}),
+        };
+        let current = keys.mint(TokenKind::Access, &token);
+        assert!(current.starts_with(&format!("{ACCESS_TOKEN_PREFIX}{SEALED_PREFIX}")));
+        assert!(keys.open_access_token(&current).is_some());
+
+        // Sealed with the key and associated data a release before the
+        // current format used: ChaCha20-Poly1305 under HKDF-SHA256 of the
+        // secret with salt `aisix-mcp-oauth` and the purpose as info.
+        let earlier = |purpose: &'static [u8], aad: &[u8], plaintext: &[u8]| {
+            use aws_lc_rs::aead::{LessSafeKey, UnboundKey, CHACHA20_POLY1305};
+            let key: UnboundKey = hkdf::Salt::new(hkdf::HKDF_SHA256, b"aisix-mcp-oauth")
+                .extract(&[1u8; SESSION_KEY_BYTES])
+                .expand(&[purpose], &CHACHA20_POLY1305)
+                .unwrap()
+                .into();
+            let mut nonce = [0u8; NONCE_LEN];
+            aws_lc_rs::rand::fill(&mut nonce).unwrap();
+            let mut sealed = plaintext.to_vec();
+            LessSafeKey::new(key)
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    &mut sealed,
+                )
+                .unwrap();
+            let mut out = nonce.to_vec();
+            out.append(&mut sealed);
+            URL_SAFE_NO_PAD.encode(out)
+        };
+        let plaintext = serde_json::to_vec(&token).unwrap();
+        let access = format!(
+            "{ACCESS_TOKEN_PREFIX}{}",
+            earlier(
+                b"session-access",
+                ACCESS_TOKEN_PREFIX.as_bytes(),
+                &plaintext
+            )
+        );
+        let flow = FlowState {
+            handle: "aa".to_owned(),
+            expires_at: now + 60,
+            server_id: "s".to_owned(),
+            server_name: "s".to_owned(),
+            client_id: "c".to_owned(),
+            redirect_uri: "http://127.0.0.1/cb".to_owned(),
+            client_state: None,
+            code_challenge: "x".to_owned(),
+            csrf: "y".to_owned(),
+            stage: FlowStage::Consent {
+                signed_in: None,
+                relayed: None,
+            },
+        };
+        let cookie = earlier(b"flow-cookie", b"aa", &serde_json::to_vec(&flow).unwrap());
+
+        if cfg!(feature = "fips") {
+            assert!(keys.open_access_token(&access).is_none());
+            assert!(keys.open_flow("aa", &cookie).is_none());
+            return;
+        }
+        assert_eq!(keys.open_access_token(&access).unwrap().jti, "j");
+        assert!(keys.open_refresh_token(&access).is_none());
+        assert!(keys.open_flow("aa", &cookie).is_some());
+        assert!(keys.open_flow("bb", &cookie).is_none());
     }
 
     #[test]
