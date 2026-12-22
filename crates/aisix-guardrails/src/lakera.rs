@@ -236,13 +236,13 @@ impl LakeraGuardrail {
         texts: &[String],
         fail_open: bool,
     ) -> SegmentsOutcome {
-        // Lakera rejects empty message content; send only non-empty slots
+        // Lakera rejects empty message content; send only non-blank slots
         // and keep a map from message position back to slot index so the
         // response's `message_id` lands on the right slot.
         let slot_of_message: Vec<usize> = texts
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.is_empty())
+            .filter(|(_, t)| !crate::chunk::is_blank(t))
             .map(|(i, _)| i)
             .collect();
         let messages: Vec<GuardMessage<'_>> = slot_of_message
@@ -539,7 +539,7 @@ impl Guardrail for LakeraGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.guard_blob("user", text, self.fail_open).await
@@ -550,7 +550,7 @@ impl Guardrail for LakeraGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.guard_blob("assistant", text, self.output_fail_open)

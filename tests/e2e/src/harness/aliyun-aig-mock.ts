@@ -60,6 +60,14 @@ export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> 
         // leave defaults
       }
       requests.push({ action, service, sessionId, chatId, content, raw });
+      // The real service refuses whitespace-only content as a business
+      // error on an HTTP 200.
+      if (content.trim() === "") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ Code: 400, Message: "content is blank", RequestId: "mock-aig-blank" }));
+        return;
+      }
 
       const bare = content.includes(BARE_MASK_MARKER);
       const suggestion = content.includes(RISKY_MARKER)

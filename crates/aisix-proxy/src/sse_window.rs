@@ -50,15 +50,17 @@ pub(crate) enum Logprobs {
 /// What a frame carries, as the relay's [`Classify`] reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FrameClass {
-    /// Text, possibly on several channels, and the text of a tool call the
-    /// same frame carries, if any.
+    /// Text, possibly on several channels, the text of a tool call the
+    /// same frame carries, if any, and the bytes of reasoning it carries.
     Text {
         slots: Vec<TextSlot>,
         tool: Option<String>,
+        reasoning: usize,
     },
-    /// Reasoning (thinking), which no output guardrail reads: it waits for
-    /// nothing but what is held ahead of it.
-    Reasoning,
+    /// Reasoning (thinking) of this many bytes, which no output guardrail
+    /// reads: it waits for nothing but what is held ahead of it, and counts
+    /// toward the cap while held.
+    Reasoning(usize),
     /// Tool-call text, scanned whole with every window; the frame goes out
     /// once every member has scanned it, or at the end of the response when
     /// the window holds its tail.
@@ -79,6 +81,7 @@ impl FrameClass {
                 logprobs: Logprobs::Beside,
             }],
             tool: None,
+            reasoning: 0,
         }
     }
 
@@ -86,6 +89,14 @@ impl FrameClass {
         match self {
             Self::Text { slots, .. } => slots,
             _ => &[],
+        }
+    }
+
+    /// The reasoning bytes the frame carries.
+    fn reasoning(&self) -> usize {
+        match self {
+            Self::Reasoning(n) | Self::Text { reasoning: n, .. } => *n,
+            _ => 0,
         }
     }
 
@@ -122,6 +133,7 @@ impl Held {
     fn content_len(&self) -> usize {
         self.slots().iter().map(|s| s.text.len()).sum::<usize>()
             + self.class.tool().map_or(0, str::len)
+            + self.class.reasoning()
     }
 
     fn slots(&self) -> &[TextSlot] {
@@ -266,18 +278,17 @@ impl FrameWindow {
 
     /// Classify one complete frame (`raw`, with its terminator).
     pub(crate) fn classify(&self, raw: &[u8]) -> FrameClass {
-        crate::redact::frame_payload(raw)
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
-            .map_or(FrameClass::Other, |v| (self.classify)(&v))
+        parse_frame(raw).map_or(FrameClass::Other, |v| (self.classify)(&v))
     }
 
-    /// Collect tool-call text for the end-of-stream scan, within the cap.
-    /// Past a fail-closed cap the stream is refused; past a fail-open one the
-    /// text is no longer collected, and the skipped scan is recorded.
+    /// Collect tool-call text for the window and end-of-stream scans, within
+    /// the cap. Past a fail-closed cap the stream is refused; past a fail-open
+    /// one collecting stops, the text already collected is still scanned,
+    /// and the skipped scan is recorded.
     fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
         let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
-        self.tool_text.push_str(text);
-        if self.tool_text.len() <= max_buffer_bytes {
+        if self.tool_text.len() + text.len() <= max_buffer_bytes {
+            self.tool_text.push_str(text);
             return None;
         }
         if !fail_open {
@@ -287,7 +298,6 @@ impl FrameWindow {
             });
         }
         self.tool_text_cap = None;
-        self.tool_text.clear();
         crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
         if bypass.is_empty() {
             *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
@@ -319,11 +329,15 @@ impl FrameWindow {
             }
             return FrameStep::Send(Vec::new());
         }
-        let class = self.classify(&raw);
+        let parsed = parse_frame(&raw);
+        if let Some(id) = parsed.as_ref().and_then(upstream_response_id) {
+            self.hold.note_upstream_id(id);
+        }
+        let class = parsed.map_or(FrameClass::Other, |v| (self.classify)(&v));
         let passes = self.pending.is_empty()
             && match &class {
-                FrameClass::Reasoning | FrameClass::Other => true,
-                FrameClass::Text { slots, tool } => {
+                FrameClass::Reasoning(_) | FrameClass::Other => true,
+                FrameClass::Text { slots, tool, .. } => {
                     tool.is_none() && slots.iter().all(|s| s.text.is_empty())
                 }
                 FrameClass::Tool(_) => false,
@@ -549,7 +563,7 @@ impl FrameWindow {
 
     /// Write what a rewriting member masked and is still held over the held
     /// frames.
-    fn place_held_rewrites(&mut self) {
+    pub(crate) fn place_held_rewrites(&mut self) {
         let (views, counts) = self.hold.held_rewrites();
         crate::redact::merge_counts(&mut self.counts, counts);
         for (key, view) in views {
@@ -585,6 +599,13 @@ impl FrameWindow {
         self.hold.scan_rest(&self.tool_text, synth).await
     }
 
+    /// Each channel's whole text as the upstream sent it. A frame that only
+    /// repeats these needs no scan of its own: [`Self::finish`] rewrites it
+    /// to what the client received.
+    pub(crate) fn channel_texts(&self) -> std::collections::BTreeSet<String> {
+        self.sent.values().map(|s| s.upstream.clone()).collect()
+    }
+
     /// Whether a held frame carries text, which the end-of-stream segment
     /// pass reads even when no member had anything left to scan.
     pub(crate) fn holds_text(&self) -> bool {
@@ -596,6 +617,29 @@ impl FrameWindow {
     /// Whether the stream carried any text or tool call, held or sent.
     pub(crate) fn saw_output(&self) -> bool {
         self.holds_text() || !self.sent.is_empty() || !self.tool_text.is_empty()
+    }
+
+    /// Past a fail-open cap: the held frames with the masks already decided
+    /// for them, then `rest` unscanned, each frame repeating a channel's
+    /// whole text reading as the client receives that channel.
+    pub(crate) fn release_unscanned(&mut self, rest: &[u8]) -> Vec<u8> {
+        if !self.pending.is_empty() {
+            self.place_held_rewrites();
+        }
+        for frame in split_frames(rest) {
+            if let FrameClass::Text { slots, .. } = self.classify(&frame) {
+                for slot in slots {
+                    self.sent
+                        .entry(slot.key)
+                        .or_default()
+                        .upstream
+                        .push_str(&slot.text);
+                }
+            }
+        }
+        let mut raw = self.take_held();
+        raw.extend_from_slice(rest);
+        self.finish(&raw, &|_| None).0
     }
 
     /// The held frames, for the end-of-stream segment pass to rewrite.
@@ -651,7 +695,7 @@ impl FrameWindow {
         was.into_iter()
             .zip(now)
             .flat_map(|(a, b)| match a.class {
-                FrameClass::Text { tool: None, .. } | FrameClass::Reasoning => a.raw,
+                FrameClass::Text { tool: None, .. } | FrameClass::Reasoning(_) => a.raw,
                 _ => b.raw,
             })
             .collect()
@@ -674,7 +718,11 @@ impl FrameWindow {
                 .push_str(&slot.text);
             text.push_str(&slot.text);
         }
-        let changed = self.changed(Some(mask));
+        let changed = if held.iter().any(|h| h.class == FrameClass::Other) {
+            self.changed(Some(mask))
+        } else {
+            BTreeMap::new()
+        };
         let mut out = Vec::with_capacity(raw.len());
         for mut h in held {
             if h.class == FrameClass::Other {
@@ -684,6 +732,24 @@ impl FrameWindow {
         }
         (out, text)
     }
+}
+
+fn parse_frame(raw: &[u8]) -> Option<serde_json::Value> {
+    crate::redact::frame_payload(raw)
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
+}
+
+/// The upstream's id for the response a frame opens: an Anthropic
+/// `message_start`, a Responses `response.created`, or a Gemini chunk's
+/// `responseId`.
+fn upstream_response_id(v: &serde_json::Value) -> Option<&str> {
+    let id = match v.get("type").and_then(serde_json::Value::as_str) {
+        Some("message_start") => v.get("message")?.get("id"),
+        Some("response.created") => v.get("response")?.get("id"),
+        _ => v.get("responseId"),
+    };
+    id.and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 /// Rewrite every string of a frame's payload that `changed` names, and drop

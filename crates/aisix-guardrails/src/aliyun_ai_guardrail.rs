@@ -74,7 +74,7 @@ use crate::aliyun::{
     ACS_REQUEST_ID_HEADER, MAX_ERROR_BODY_PARSE_BYTES,
 };
 use crate::call_error::{CallClock, CallFailure};
-use crate::chunk::chunk_text;
+use crate::chunk::{chunk_text, is_blank};
 use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
 
 const ACTION: &str = "MultiModalGuard";
@@ -188,6 +188,9 @@ impl AliyunAiGuardrail {
         fail_open: bool,
     ) -> GuardrailVerdict {
         for content in chunk_text(text, MAX_CONTENT_CHARS) {
+            if is_blank(&content) {
+                continue;
+            }
             match self
                 .moderate_chunk(service, &content, session_id, fail_open)
                 .await
@@ -291,7 +294,7 @@ impl AliyunAiGuardrail {
             self.fail_open
         };
         let joined = texts.join("\n");
-        if joined.is_empty() {
+        if is_blank(&joined) {
             return SegmentsOutcome::allow();
         }
         // Every cap-sized chunk of the joined text is submitted. Clipping
@@ -301,6 +304,10 @@ impl AliyunAiGuardrail {
         let mut scanned: Vec<ScannedChunk> = Vec::new();
         let mut needs_mask = false;
         for content in chunk_text(&joined, MAX_CONTENT_CHARS) {
+            if is_blank(&content) {
+                scanned.push(ScannedChunk::blank(content));
+                continue;
+            }
             let (outcome, diag) = self.call(service, &content, session_id).await;
             let reply = match outcome {
                 Ok(r) => r,
@@ -412,6 +419,10 @@ impl AliyunAiGuardrail {
             }
             let mut segment = String::with_capacity(text.len());
             for content in chunk_text(text, MAX_CONTENT_CHARS) {
+                if is_blank(&content) {
+                    segment.push_str(&content);
+                    continue;
+                }
                 let (outcome, diag) = self.call(service, &content, session_id).await;
                 let reply = match outcome {
                     Ok(r) => r,
@@ -606,7 +617,8 @@ impl AliyunAiGuardrail {
                 aliyun_request_id = %diag.request_id,
                 http_status = status.as_u16(),
                 aliyun_code = %diag.code,
-                "aliyun MultiModalGuard returned 4xx — check region/access keys configuration",
+                "aliyun MultiModalGuard returned {}",
+                crate::aliyun::http_4xx_meaning(status),
             );
             return (Err(clock.fail(AliyunFailure::ConfigError)), diag);
         }
@@ -654,7 +666,7 @@ impl AliyunAiGuardrail {
                 );
                 Err(AliyunFailure::ConfigError)
             }
-            401 | 403 | 400 => {
+            401 | 403 => {
                 tracing::error!(
                     guardrail_name = %self.row_name,
                     aliyun_request_id = %diag.request_id,
@@ -662,6 +674,17 @@ impl AliyunAiGuardrail {
                     aliyun_message = %diag.message_field(),
                     "aliyun MultiModalGuard auth/permission error — check access keys and \
                      the RAM policy (yundun-greenweb:MultiModalGuard)",
+                );
+                Err(AliyunFailure::ConfigError)
+            }
+            400 => {
+                tracing::error!(
+                    guardrail_name = %self.row_name,
+                    aliyun_request_id = %diag.request_id,
+                    aliyun_code = %diag.code,
+                    aliyun_message = %diag.message_field(),
+                    "aliyun MultiModalGuard {}",
+                    crate::aliyun::BODY_CODE_400_MEANING,
                 );
                 Err(AliyunFailure::ConfigError)
             }
@@ -736,6 +759,20 @@ struct ScannedChunk {
     content: String,
     reply: CallReply,
     diag: AigDiagnostics,
+}
+
+impl ScannedChunk {
+    /// A blank chunk, never submitted: it passes as it is.
+    fn blank(content: String) -> Self {
+        Self {
+            content,
+            reply: CallReply {
+                suggestion: "pass".to_owned(),
+                desensitization: None,
+            },
+            diag: AigDiagnostics::default(),
+        }
+    }
 }
 
 /// What one `MultiModalGuard` call reported about itself, for operator

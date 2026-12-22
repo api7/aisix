@@ -3828,6 +3828,15 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         .get("item")
         .and_then(|i| i.get("type"))
         .and_then(Value::as_str);
+    // Counted from its deltas, as text is: the `.done`, part and item
+    // events repeat what the deltas carried.
+    let reasoning = || {
+        FrameClass::Reasoning(if ty.ends_with(".delta") {
+            delta().len()
+        } else {
+            0
+        })
+    };
     match ty {
         "response.output_text.delta" | "response.refusal.delta" => FrameClass::text(
             format!(
@@ -3845,11 +3854,11 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             delta(),
             &["delta"],
         ),
-        t if t.starts_with("response.reasoning") => FrameClass::Reasoning,
+        t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>
         {
-            FrameClass::Reasoning
+            reasoning()
         }
         "response.function_call_arguments.delta"
         | "response.mcp_call_arguments.delta"
@@ -3991,8 +4000,7 @@ impl VerbatimWindow {
             }
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
-                let mut unscanned = self.hold.take_held();
-                unscanned.extend(rest);
+                let unscanned = self.hold.release_unscanned(&rest);
                 self.sent(guard, &unscanned);
                 out.extend(unscanned);
                 live = true;
@@ -4028,6 +4036,7 @@ impl VerbatimWindow {
         let rest = self.hold.scan_rest(&synth).await;
         let (mut held, _held_share) = self.hold.take_held_counted();
         let original = held.clone();
+        let whole = self.hold.channel_texts();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
                 rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
@@ -4041,7 +4050,7 @@ impl VerbatimWindow {
                 verdict,
                 &mut seg_counts,
                 &mut seg_hits,
-                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held) {
+                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held, &whole) {
                     Some((rewritten, counts)) => {
                         held = rewritten;
                         counts
@@ -4076,7 +4085,7 @@ impl VerbatimWindow {
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) =
-                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held)
+                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held, &whole)
             {
                 held = rewritten;
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
@@ -4232,6 +4241,9 @@ where
         };
         futures::pin_mut!(upstream);
         let mut buf: Vec<u8> = Vec::new();
+        // The window a fail-open cap released: it no longer holds or scans,
+        // only rewrites the frames that repeat a whole text.
+        let mut released: Option<VerbatimWindow> = None;
         let mut first_frame_seen = upstream_ttft_ms.is_some();
         while let Some(item) = upstream.next().await {
             if let Ok(bytes) = &item {
@@ -4246,7 +4258,7 @@ where
                 let terminal = drain_responses_sse_frames(
                     &mut buf,
                     usage_acc,
-                    capture.filter(|_| window.is_none()),
+                    capture.filter(|_| window.is_none() && released.is_none()),
                     attempt_started,
                     &mut first_frame_seen,
                     &client_facing_model,
@@ -4301,7 +4313,7 @@ where
                 if let Some(win) = window.as_mut() {
                     let (out, refusal, live) = win.offer(&mut guard, &forward).await;
                     if live {
-                        window = None;
+                        released = window.take();
                     }
                     if !out.is_empty() {
                         let mut out = out;
@@ -4337,6 +4349,12 @@ where
                 if acc.downstream_latency_ms == 0 {
                     acc.downstream_latency_ms =
                         crate::attempt::measured_ms(started.elapsed());
+                }
+                // Past a fail-open cap, a frame repeating a whole text reads
+                // as the client received it, masks decided before included.
+                if let Some(win) = released.as_mut() {
+                    forward = win.hold.release_unscanned(&forward);
+                    win.sent(&mut guard, &forward);
                 }
                 // The terminal event reports the usage the record gets,
                 // estimate included, so it is counted before it is released.
@@ -4453,7 +4471,7 @@ where
             let terminal = drain_responses_sse_frames(
                 &mut buf,
                 usage_acc,
-                capture,
+                capture.filter(|_| released.is_none()),
                 attempt_started,
                 &mut first_frame_seen,
                 &client_facing_model,
@@ -4465,6 +4483,18 @@ where
                 Some(n) if drained.ends_with(pad) => drained[..n].to_vec(),
                 _ => drained,
             };
+            if let Some(win) = released.as_mut() {
+                // Completed with its terminator to be read as a frame, then
+                // handed back as the upstream sent it.
+                let mut framed = tail.clone();
+                framed.extend_from_slice(pad);
+                let mut out = win.hold.release_unscanned(&framed);
+                if out.ends_with(pad) {
+                    out.truncate(out.len() - pad.len());
+                }
+                win.sent(&mut guard, &out);
+                tail = out;
+            }
             if terminal {
                 if let Some(filled) = guard.counted_ahead().await {
                     tail = estimated_usage_into_sse(&tail, &filled);
@@ -8475,8 +8505,8 @@ data: [DONE]\n\n";
             .await
             .expect("usage event was never emitted")
             .expect("usage_sink sender dropped");
-        // Two spans: the delta frame and the terminal event's repeat.
-        assert_masked_by_eda(&event, 2);
+        // One value: the terminal event's repeat of it is not counted again.
+        assert_masked_by_eda(&event, 1);
     }
 
     /// The live `/v1/responses` relay reads each frame to find the terminal

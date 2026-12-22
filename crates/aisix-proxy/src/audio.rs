@@ -1082,6 +1082,9 @@ where
         }
         // Under a window: the bytes of a frame still arriving.
         let mut partial: Vec<u8> = Vec::new();
+        // The window a fail-open cap released: it no longer holds or scans,
+        // only rewrites the frames that repeat a whole text.
+        let mut released: Option<TranscriptWindow> = None;
         while let Some(item) = upstream.next().await {
             if matches!(&item, Ok(bytes) if !bytes.is_empty()) {
                 guard
@@ -1145,18 +1148,41 @@ where
                 }
                 if live {
                     // A fail-open cap let out what was held: the rest goes
-                    // out as it arrives.
-                    window = None;
-                    if !partial.is_empty() {
-                        yield Ok(Bytes::from(std::mem::take(&mut partial)));
-                    }
+                    // out as it arrives, a frame repeating the whole text
+                    // read as the client received it.
+                    released = window.take();
                 }
                 continue;
+            }
+            if let (Some(win), Ok(bytes)) = (released.as_mut(), &item) {
+                partial.extend_from_slice(bytes);
+                let mut complete: Vec<u8> = Vec::new();
+                while let Some(end) = aisix_gateway::sse::find_frame_end(&partial) {
+                    complete.extend(partial.drain(..end));
+                }
+                if !complete.is_empty() {
+                    yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
+                }
+                if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                    // No frame to read: it goes out as it came.
+                    yield Ok(Bytes::from(std::mem::take(&mut partial)));
+                }
+                continue;
+            }
+            if let Some(win) = released.as_mut() {
+                if !partial.is_empty() {
+                    yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
+                }
             }
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
             crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
+        }
+        if let Some(win) = released.as_mut() {
+            if !partial.is_empty() {
+                yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
+            }
         }
         if let Some(mut win) = window.take() {
             if let Some(mut d) = decoder.take() {
@@ -1249,6 +1275,30 @@ struct TranscriptWindow {
 }
 
 impl TranscriptWindow {
+    /// Frames past a fail-open cap: out unscanned, their text joining the
+    /// transcript the capture records.
+    fn release(&mut self, obs: &mut StreamedTranscript, raw: &[u8]) -> Vec<u8> {
+        obs.push_wire(&self.hold.text_of(raw), self.content_cap);
+        self.hold.release_unscanned(raw)
+    }
+
+    /// A final frame the upstream never terminated, past a fail-open cap:
+    /// read as a frame so a repeat of the whole text is rewritten, then
+    /// handed back without the terminator it lacked.
+    fn release_tail(&mut self, obs: &mut StreamedTranscript, mut tail: Vec<u8>) -> Vec<u8> {
+        let pad: &[u8] = if tail.ends_with(b"\n") {
+            b"\n"
+        } else {
+            b"\n\n"
+        };
+        tail.extend_from_slice(pad);
+        let mut out = self.release(obs, &tail);
+        if out.ends_with(pad) {
+            out.truncate(out.len() - pad.len());
+        }
+        out
+    }
+
     fn new(
         chain: &std::sync::Arc<aisix_guardrails::GuardrailChain>,
         content_cap: Option<u32>,
@@ -1335,8 +1385,7 @@ impl TranscriptWindow {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
                 obs.push_wire(&self.hold.held_text(), self.content_cap);
                 obs.push_wire(&self.hold.text_of(&rest), self.content_cap);
-                out.extend(self.hold.take_held());
-                out.extend(rest);
+                out.extend(self.hold.release_unscanned(&rest));
                 live = true;
                 None
             }
