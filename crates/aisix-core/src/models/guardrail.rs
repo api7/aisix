@@ -322,8 +322,8 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// still scanned by window but tool calls are no longer fully scanned.
     /// Counts the assistant text and tool-call arguments that are held, and
     /// held reasoning everywhere except in `window` mode on a native
-    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
-    /// JSON framing is not counted.
+    /// Anthropic Messages stream or a Responses stream relayed as is, outside
+    /// passthrough routes; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -462,8 +462,8 @@ pub struct AliyunTextModerationConfig {
     /// still scanned by window but tool calls are no longer fully scanned.
     /// Counts the assistant text and tool-call arguments that are held, and
     /// held reasoning everywhere except in `window` mode on a native
-    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
-    /// JSON framing is not counted.
+    /// Anthropic Messages stream or a Responses stream relayed as is, outside
+    /// passthrough routes; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -569,8 +569,8 @@ pub struct AliyunAiGuardrailConfig {
     /// still scanned by window but tool calls are no longer fully scanned.
     /// Counts the assistant text and tool-call arguments that are held, and
     /// held reasoning everywhere except in `window` mode on a native
-    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
-    /// JSON framing is not counted.
+    /// Anthropic Messages stream or a Responses stream relayed as is, outside
+    /// passthrough routes; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -692,8 +692,8 @@ pub struct PiiConfig {
     /// still scanned by window but tool calls are no longer fully scanned.
     /// Counts the assistant text and tool-call arguments that are held, and
     /// held reasoning everywhere except in `window` mode on a native
-    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
-    /// JSON framing is not counted.
+    /// Anthropic Messages stream or a Responses stream relayed as is, outside
+    /// passthrough routes; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1196,8 +1196,8 @@ pub struct CustomConfig {
     /// still scanned by window but tool calls are no longer fully scanned.
     /// Counts the assistant text and tool-call arguments that are held, and
     /// held reasoning everywhere except in `window` mode on a native
-    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
-    /// JSON framing is not counted.
+    /// Anthropic Messages stream or a Responses stream relayed as is, outside
+    /// passthrough routes; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
