@@ -510,9 +510,8 @@ impl Guardrail for PresidioGuardrail {
         !self.output_fail_open
     }
 
-    /// Masking a streamed response requires the whole response held back —
-    /// a masked span can cross any chunk boundary. Cap + overflow policy
-    /// come from the row config, like kind=pii.
+    /// This kind does not moderate a stream by window, so it holds the whole
+    /// response back. Cap + overflow policy come from the row config.
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         StreamOutputPolicy::BufferFull {
             max_buffer_bytes: self.max_buffer_bytes,

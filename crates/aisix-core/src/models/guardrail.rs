@@ -294,13 +294,29 @@ pub struct AzureContentSafetyTextModerationConfig {
     #[serde(default = "default_acs_window_overlap_size")]
     pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies: in `buffer_full` mode, and in
-    /// `window` mode wherever output is held whole (the whole stream on
-    /// `/v1/messages` and `/v1/responses`, and tool-call arguments on
-    /// `/v1/chat/completions`) and no output guardrail in the chain uses
-    /// `buffer_full`, whose rows alone then set the cap. Counts assistant
-    /// text, reasoning, and tool-call arguments; SSE and JSON framing is not
-    /// counted.
+    /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
+    /// whole response, which is held until it is scanned. In `window` mode it
+    /// caps the tool-call arguments, which are kept to the end of the
+    /// response so that every window scan reads them, and, when a `pii` row
+    /// or a masking row (`aliyun_ai_guardrail` or `custom` in `window` mode)
+    /// also applies, the text held after a clean scan and the tool calls,
+    /// which are then held until the response ends. Text held only for rows
+    /// that block is not capped: each such row scans its own `window_size`,
+    /// and the text goes out once every row has scanned it. On a passthrough
+    /// route the cap applies to everything held, in either mode.
+    /// One cap applies per request, taken from the output guardrails that
+    /// can block or mask (a row with `enforcement_mode: monitor` sets none):
+    /// when any of them holds the whole response — a row in `buffer_full`
+    /// mode, or a kind that always does (`lakera`, `presidio`, `semantic`,
+    /// and at 262,144 bytes `keyword`, `bedrock`, `azure_content_safety` and
+    /// `openai_moderation`) — the smallest `max_buffer_bytes` among those
+    /// rows applies and the `window` rows' caps do not; otherwise the
+    /// smallest among the `window` rows applies. Past the cap the response is
+    /// refused, unless every one of those rows sets `on_buffer_exceeded` to
+    /// `fail_open`; then the output goes out without the scans the cap cut
+    /// short.
+    /// Counts assistant text, reasoning, and tool-call arguments; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -411,13 +427,29 @@ pub struct AliyunTextModerationConfig {
     #[serde(default = "default_aliyun_window_overlap_size")]
     pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies: in `buffer_full` mode, and in
-    /// `window` mode wherever output is held whole (the whole stream on
-    /// `/v1/messages` and `/v1/responses`, and tool-call arguments on
-    /// `/v1/chat/completions`) and no output guardrail in the chain uses
-    /// `buffer_full`, whose rows alone then set the cap. Counts assistant
-    /// text, reasoning, and tool-call arguments; SSE and JSON framing is not
-    /// counted.
+    /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
+    /// whole response, which is held until it is scanned. In `window` mode it
+    /// caps the tool-call arguments, which are kept to the end of the
+    /// response so that every window scan reads them, and, when a `pii` row
+    /// or a masking row (`aliyun_ai_guardrail` or `custom` in `window` mode)
+    /// also applies, the text held after a clean scan and the tool calls,
+    /// which are then held until the response ends. Text held only for rows
+    /// that block is not capped: each such row scans its own `window_size`,
+    /// and the text goes out once every row has scanned it. On a passthrough
+    /// route the cap applies to everything held, in either mode.
+    /// One cap applies per request, taken from the output guardrails that
+    /// can block or mask (a row with `enforcement_mode: monitor` sets none):
+    /// when any of them holds the whole response — a row in `buffer_full`
+    /// mode, or a kind that always does (`lakera`, `presidio`, `semantic`,
+    /// and at 262,144 bytes `keyword`, `bedrock`, `azure_content_safety` and
+    /// `openai_moderation`) — the smallest `max_buffer_bytes` among those
+    /// rows applies and the `window` rows' caps do not; otherwise the
+    /// smallest among the `window` rows applies. Past the cap the response is
+    /// refused, unless every one of those rows sets `on_buffer_exceeded` to
+    /// `fail_open`; then the output goes out without the scans the cap cut
+    /// short.
+    /// Counts assistant text, reasoning, and tool-call arguments; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -498,13 +530,26 @@ pub struct AliyunAiGuardrailConfig {
     #[serde(default = "default_aliyun_window_overlap_size")]
     pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies: in `buffer_full` mode, and in
-    /// `window` mode wherever output is held whole (the whole stream on
-    /// `/v1/messages` and `/v1/responses`, and tool-call arguments on
-    /// `/v1/chat/completions`) and no output guardrail in the chain uses
-    /// `buffer_full`, whose rows alone then set the cap. Counts assistant
-    /// text, reasoning, and tool-call arguments; SSE and JSON framing is not
-    /// counted.
+    /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
+    /// whole response, which is held until it is scanned. In `window` mode it
+    /// caps the text held after a clean scan — this row holds the last
+    /// `window_overlap_size` characters of each window until its next window
+    /// has scanned them, so that its mask can still replace them — and the
+    /// tool-call arguments, which are held until the response ends. On a
+    /// passthrough route the cap applies to everything held, in either mode.
+    /// One cap applies per request, taken from the output guardrails that
+    /// can block or mask (a row with `enforcement_mode: monitor` sets none):
+    /// when any of them holds the whole response — a row in `buffer_full`
+    /// mode, or a kind that always does (`lakera`, `presidio`, `semantic`,
+    /// and at 262,144 bytes `keyword`, `bedrock`, `azure_content_safety` and
+    /// `openai_moderation`) — the smallest `max_buffer_bytes` among those
+    /// rows applies and the `window` rows' caps do not; otherwise the
+    /// smallest among the `window` rows applies. Past the cap the response is
+    /// refused, unless every one of those rows sets `on_buffer_exceeded` to
+    /// `fail_open`; then the output goes out without the scans the cap cut
+    /// short.
+    /// Counts assistant text, reasoning, and tool-call arguments; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -604,10 +649,24 @@ pub struct PiiConfig {
     #[serde(default = "default_pii_window_overlap_size")]
     pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies: the whole response in `buffer_full`
-    /// mode, and in `window` mode the text not yet released (tool-call
-    /// arguments are held until the response ends). Counts assistant text,
-    /// reasoning, and tool-call arguments; SSE and JSON framing is not counted.
+    /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
+    /// whole response, which is held until it is scanned. In `window` mode it
+    /// caps the text not yet released — the end of each window, held back
+    /// and scanned again with the next one — and the tool-call arguments,
+    /// which are held until the response ends.
+    /// One cap applies per request, taken from the output guardrails that
+    /// can block or mask (a row with `enforcement_mode: monitor` sets none):
+    /// when any of them holds the whole response — a row in `buffer_full`
+    /// mode, or a kind that always does (`lakera`, `presidio`, `semantic`,
+    /// and at 262,144 bytes `keyword`, `bedrock`, `azure_content_safety` and
+    /// `openai_moderation`) — the smallest `max_buffer_bytes` among those
+    /// rows applies and the `window` rows' caps do not; otherwise the
+    /// smallest among the `window` rows applies. Past the cap the response is
+    /// refused, unless every one of those rows sets `on_buffer_exceeded` to
+    /// `fail_open`; then the output goes out without the scans the cap cut
+    /// short.
+    /// Counts assistant text, reasoning, and tool-call arguments; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -703,9 +762,8 @@ pub struct LakeraConfig {
     pub output_fail_open: bool,
 
     // --- streaming-output controls (consumed by aisix-proxy) ---
-    // Masking a streamed response requires the whole response held back
-    // (a masked span can cross any chunk boundary), so kind=lakera always
-    // uses the buffer_full policy on the output hook.
+    // kind=lakera does not moderate a stream by window, so it always uses
+    // the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
     /// and tool-call arguments; SSE and JSON framing is not counted.
@@ -835,9 +893,8 @@ pub struct PresidioConfig {
     pub output_fail_open: bool,
 
     // --- streaming-output controls (consumed by aisix-proxy) ---
-    // Masking a streamed response requires the whole response held back,
-    // so kind=presidio always uses the buffer_full policy on the output
-    // hook.
+    // kind=presidio does not moderate a stream by window, so it always
+    // uses the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
     /// and tool-call arguments; SSE and JSON framing is not counted.
@@ -1087,13 +1144,26 @@ pub struct CustomConfig {
     #[serde(default = "default_acs_window_overlap_size")]
     pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies: in `buffer_full` mode, and in
-    /// `window` mode wherever output is held whole (the whole stream on
-    /// `/v1/messages` and `/v1/responses`, and tool-call arguments on
-    /// `/v1/chat/completions`) and no output guardrail in the chain uses
-    /// `buffer_full`, whose rows alone then set the cap. Counts assistant
-    /// text, reasoning, and tool-call arguments; SSE and JSON framing is not
-    /// counted.
+    /// before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the
+    /// whole response, which is held until it is scanned. In `window` mode it
+    /// caps the text held after a clean scan — this row holds the last
+    /// `window_overlap_size` characters of each window until its next window
+    /// has scanned them, so that its mask can still replace them — and the
+    /// tool-call arguments, which are held until the response ends. On a
+    /// passthrough route the cap applies to everything held, in either mode.
+    /// One cap applies per request, taken from the output guardrails that
+    /// can block or mask (a row with `enforcement_mode: monitor` sets none):
+    /// when any of them holds the whole response — a row in `buffer_full`
+    /// mode, or a kind that always does (`lakera`, `presidio`, `semantic`,
+    /// and at 262,144 bytes `keyword`, `bedrock`, `azure_content_safety` and
+    /// `openai_moderation`) — the smallest `max_buffer_bytes` among those
+    /// rows applies and the `window` rows' caps do not; otherwise the
+    /// smallest among the `window` rows applies. Past the cap the response is
+    /// refused, unless every one of those rows sets `on_buffer_exceeded` to
+    /// `fail_open`; then the output goes out without the scans the cap cut
+    /// short.
+    /// Counts assistant text, reasoning, and tool-call arguments; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1192,7 +1262,7 @@ pub enum GuardrailKind {
     AliyunAiGuardrail(AliyunAiGuardrailConfig),
     /// Built-in sensitive-data detection and redaction inside AISIX. Built-in
     /// detectors and custom regex patterns can mask matched spans or block
-    /// traffic on input, output, or both, including buffered streaming output.
+    /// traffic on input, output, or both, including streaming output.
     /// Always available and does not call an external service.
     Pii(PiiConfig),
     /// Lakera Guard screening via `POST /v2/guard`. Prompt-injection,
