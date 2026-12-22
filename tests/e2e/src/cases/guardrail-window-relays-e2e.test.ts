@@ -1589,3 +1589,109 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     }
   });
 });
+
+describe("window mode reads a streamed call only once its arguments are whole", () => {
+  // Text arrives between two pieces of a call's arguments, so a window is
+  // due while the call is still streaming. A scan then reads none of it:
+  // no key, quote or brace of the partial document, and the events carrying
+  // it wait until a scan has read the arguments whole.
+  const HEAD = '{"q":"SPLIT';
+  const TAIL = 'VALUE"}';
+  const T1 = "t".repeat(40);
+  const T2 = "u".repeat(40);
+  const T3 = "w".repeat(40);
+  const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
+  const chatFramesMid = [
+    chatEvent({ role: "assistant" }),
+    chatEvent({ content: T1 }),
+    chatTool([{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }]),
+    chatTool([{ index: 0, function: { arguments: HEAD } }]),
+    chatEvent({ content: T2 }),
+    chatTool([{ index: 0, function: { arguments: TAIL } }]),
+    chatEvent({ content: T3 }),
+    chatEvent({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const msgNatMid = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+    anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: T1 } }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: HEAD } }),
+    anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: T2 } }),
+    anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: TAIL } }),
+    anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: T3 } }),
+    anth("content_block_stop", { index: 1 }),
+    anth("content_block_stop", { index: 0 }),
+    ...nat.slice(-2),
+  ];
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const rev = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const text = (delta: string) => rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta });
+  const respNatMid = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+    rev("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
+    text(T1),
+    rev("response.output_item.added", { output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: HEAD }),
+    text(T2),
+    rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: TAIL }),
+    text(T3),
+    resp.at(-1)!,
+  ];
+  const ROW = (u: string) => azure(u, 20);
+  const FRAMES: Record<string, string[]> = {
+    chat: chatFramesMid,
+    "msg-tr": chatFramesMid,
+    "resp-br": chatFramesMid,
+    "msg-nat": msgNatMid,
+    "resp-nat": respNatMid,
+    route: chatFramesMid,
+  };
+  const relays = Object.keys(FRAMES);
+  const cases: Record<string, Case> = {};
+  for (const r of relays) {
+    cases[`mid-${r}`] = { relay: r, frames: FRAMES[r]!, rows: [ROW] };
+    // Flagged only whole: a scan that read the first piece alone would let
+    // it out.
+    cases[`mid-${r}-flag`] = { relay: r, frames: FRAMES[r]!, rows: [ROW], flag: "SPLITVALUE" };
+  }
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+  });
+
+  test.for(relays)("%s: no window reads a partial argument document", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `mid-${r}`, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("do_foo");
+    expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
+    const scanned = env.calls[`mid-${r}`]![0]!;
+    // More than one scan: a window ran while the call was streaming.
+    expect(scanned.length, JSON.stringify(scanned)).toBeGreaterThan(1);
+    expect(scanned.some((t) => t.includes("SPLITVALUE")), JSON.stringify(scanned)).toBe(true);
+    for (const t of scanned) expect(t, "JSON syntax of the arguments").not.toMatch(/[{}"]/);
+  });
+
+  test.for(relays)("%s: a value flagged only whole is refused before any of it goes out", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `mid-${r}-flag`, relay);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    relay.refusal(sse.events());
+    expect(sse.raw).not.toContain("SPLIT");
+  });
+});

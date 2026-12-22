@@ -6727,8 +6727,9 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            let (args_text, args_covered) = window_args.window_scan();
                             let scanned = w
-                                .scan_due(&window_args.text.text(), window_args.received, route_synth(&route_name))
+                                .scan_due(&args_text, args_covered, route_synth(&route_name))
                                 .await;
                             if let Some((verdict, hits)) = scanned {
                                 telemetry.monitor_hits.extend(hits);
@@ -7286,6 +7287,22 @@ struct WindowArguments {
     cap: Option<usize>,
     /// The arguments passed the cap: no more of them are collected.
     overflowed: bool,
+}
+
+impl WindowArguments {
+    /// What a window scan reads of the arguments, and the bytes of
+    /// [`Self::received`] it covers: a call whose arguments are still
+    /// streaming is not read, so the frames carrying it stay held.
+    fn window_scan(&self) -> (String, usize) {
+        let (text, _) = self.text.window_scan();
+        let streaming: usize = self
+            .text
+            .streaming_arguments()
+            .filter(|(key, _)| !self.uncounted.contains(*key))
+            .map(|(_, len)| len)
+            .sum();
+        (text, self.received.saturating_sub(streaming))
+    }
 }
 
 /// Push a frame's scan text into the window, one channel per source

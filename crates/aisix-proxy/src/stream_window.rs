@@ -472,9 +472,10 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// Scan every member whose window is due, in chain order, on its own
     /// text plus `extra` (text the relay scans whole on every window, such
     /// as tool-call arguments), `synth` building the response it reads.
-    /// `extra_len` counts the bytes the relay collected for `extra` as
-    /// received ([`Self::vouches_for_extra`] compares it), which only grows
-    /// while `extra` itself may read shorter once a call's arguments parse.
+    /// `extra_len` counts the bytes, of those the relay collected for
+    /// `extra` as received, that `extra` covers ([`Self::vouches_for_extra`]
+    /// compares it with all of them): a call still streaming is not read
+    /// yet, so the events carrying it wait for a scan that reads it whole.
     /// Stops at the first block; otherwise a bypass, if any, is the
     /// verdict. `None` when no member was due.
     pub(crate) async fn scan_due(

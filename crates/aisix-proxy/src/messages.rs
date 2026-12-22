@@ -3189,7 +3189,7 @@ fn build_anthropic_sse_stream(
                             let mut counts = crate::redact::RedactionCounts::new();
                             let mut hits = Vec::new();
                             let step = w
-                                .hold(&mut held_chunks, chunk, || tool_text.text().into_owned(), tool_text.len(), synth, &mut counts, &mut hits, &mut bypass)
+                                .hold(&mut held_chunks, chunk, || tool_text.window_scan(), tool_text.len(), synth, &mut counts, &mut hits, &mut bypass)
                                 .await;
                             {
                                 let comp = guard.comp();

@@ -33,8 +33,10 @@ use crate::stream_window::{Released, WindowHold};
 ///
 /// A tool call's JSON-encoded arguments ([`Self::push_arguments`]) join per
 /// call wherever their pieces arrive, and are read by
-/// `aisix_gateway::tool_calls::arguments_scan_text` once whole: until the
-/// document parses (a call still streaming) they are read as sent.
+/// `aisix_gateway::tool_calls::arguments_scan_text` once whole. A window
+/// scan ([`Self::window_scan`]) reads a streamed call only once its
+/// arguments parse; at the end of the response ([`Self::text`]) every call
+/// is complete, and arguments that still do not parse are read as sent.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScanText {
     text: String,
@@ -87,23 +89,49 @@ impl ScanText {
         &self.text
     }
 
-    /// The text to scan.
+    /// The text to scan once the response has ended: every call's
+    /// arguments are complete.
     pub(crate) fn text(&self) -> Cow<'_, str> {
         if self.arguments.is_empty() {
             return Cow::Borrowed(&self.text);
         }
+        Cow::Owned(self.scan(false).0)
+    }
+
+    /// The text a window scan reads while the response streams, and the
+    /// bytes received ([`Self::len`]) it covers. A call whose arguments are
+    /// still streaming (they do not parse yet) adds nothing, and its bytes
+    /// are not covered, so the events carrying them stay held until a scan
+    /// reads them whole. Arguments pushed whole (with no key) are complete.
+    pub(crate) fn window_scan(&self) -> (String, usize) {
+        self.scan(true)
+    }
+
+    /// Each call whose arguments are still streaming, with the bytes of
+    /// them received: what [`Self::window_scan`] does not read.
+    pub(crate) fn streaming_arguments(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.arguments.iter().filter_map(|(key, raw)| {
+            let key = key.as_deref()?;
+            (!arguments_complete(raw)).then_some((key, raw.len()))
+        })
+    }
+
+    fn scan(&self, window: bool) -> (String, usize) {
         let mut out = self.text.clone();
-        for (i, (_, raw)) in self.arguments.iter().enumerate() {
-            // The same arguments read twice (a carrier's two branches)
-            // add nothing to the scan.
-            if self.arguments[..i]
-                .iter()
-                .any(|(_, earlier)| earlier == raw)
-            {
+        let mut covered = self.len;
+        for (i, (key, raw)) in self.arguments.iter().enumerate() {
+            if window && key.is_some() && !arguments_complete(raw) {
+                covered -= raw.len();
                 continue;
             }
             let text = aisix_gateway::tool_calls::arguments_scan_text(raw);
-            if text.is_empty() {
+            // The same arguments read twice (a carrier's two branches)
+            // add nothing to the scan.
+            if text.is_empty()
+                || self.arguments[..i]
+                    .iter()
+                    .any(|(_, earlier)| earlier == raw)
+            {
                 continue;
             }
             if !out.is_empty() {
@@ -111,7 +139,7 @@ impl ScanText {
             }
             out.push_str(&text);
         }
-        Cow::Owned(out)
+        (out, covered)
     }
 
     /// Bytes of the arguments pushed under `key` so far.
@@ -150,6 +178,12 @@ impl ScanText {
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
+
+/// Whether a streamed call's JSON-encoded arguments are whole: a call's
+/// arguments are one JSON object, which parses only once it is closed.
+pub(crate) fn arguments_complete(raw: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok()
 }
 
 /// A piece of tool-call text a frame carries: part of call `call`'s text,
@@ -805,9 +839,10 @@ impl FrameWindow {
         if !self.hold.due() {
             return FrameStep::Send(Vec::new());
         }
+        let (tool_text, covered) = self.tool_text.window_scan();
         let (verdict, h) = self
             .hold
-            .scan_due(&self.tool_text.text(), self.tool_text.len(), synth)
+            .scan_due(&tool_text, covered, synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);

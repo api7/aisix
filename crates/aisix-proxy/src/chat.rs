@@ -6889,7 +6889,7 @@ where
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
-                        .hold(&mut pending, chunk, || tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default(), tc_len, synth, &mut counts, &mut hits, &mut bypass)
+                        .hold(&mut pending, chunk, || tool_calls_buf.as_ref().map(ChoiceTexts::window_scan).unwrap_or_default(), tc_len, synth, &mut counts, &mut hits, &mut bypass)
                         .await;
                     {
                         let comp = guard.comp();

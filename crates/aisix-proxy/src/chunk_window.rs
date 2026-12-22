@@ -61,22 +61,41 @@ impl ChoiceTexts {
         }
     }
 
+    /// The text to scan once the response has ended: every call's
+    /// arguments are complete, and those that do not parse are read as sent.
     pub(crate) fn joined(&self) -> String {
+        self.scan(false).0
+    }
+
+    /// The text a window scan reads while the response streams, and the
+    /// bytes received ([`Self::len`]) it covers: a call whose arguments are
+    /// still streaming (they do not parse yet) adds nothing and is not
+    /// covered, so the chunks carrying it stay held.
+    pub(crate) fn window_scan(&self) -> (String, usize) {
+        self.scan(true)
+    }
+
+    fn scan(&self, window: bool) -> (String, usize) {
         let keys: std::collections::BTreeSet<&(u32, u64)> =
             self.texts.keys().chain(self.arguments.keys()).collect();
         let mut lines: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+        let mut covered = self.len();
         for k in keys {
             if let Some(text) = self.texts.get(k).filter(|t| !t.is_empty()) {
                 lines.push(text.as_str().into());
             }
             if let Some(args) = self.arguments.get(k) {
+                if window && !crate::sse_window::arguments_complete(args) {
+                    covered -= args.len();
+                    continue;
+                }
                 let args = aisix_gateway::tool_calls::arguments_scan_text(args);
                 if !args.is_empty() {
                     lines.push(args);
                 }
             }
         }
-        lines.join("\n")
+        (lines.join("\n"), covered)
     }
 
     /// Bytes pushed, as received.
@@ -362,9 +381,11 @@ impl ChunkWindow {
 
     /// Hold `chunk` in `pending` (counted against the cap when tool calls
     /// are held too), and scan whatever window is now due over the held
-    /// text plus `tool_text()`, the relay's whole-scanned tool-call text
-    /// (`tool_text_len` bytes of it collected as received), rendered only
-    /// when a window is due: it reparses every call's arguments. Mask
+    /// text plus the relay's whole-scanned tool-call text, as `tool_text()`
+    /// renders it for a window with the bytes of it covered
+    /// (`ScanText::window_scan`), out of `tool_text_len` bytes collected
+    /// as received. It is rendered only when a window is due: it reparses
+    /// every call's arguments. Mask
     /// counts of a release go to `counts`, monitor observations to `hits`, a
     /// bypass reason to `bypass` (when empty).
     #[allow(clippy::too_many_arguments)]
@@ -372,7 +393,7 @@ impl ChunkWindow {
         &mut self,
         pending: &mut Vec<ChatChunk>,
         chunk: ChatChunk,
-        tool_text: impl FnOnce() -> String,
+        tool_text: impl FnOnce() -> (String, usize),
         tool_text_len: usize,
         synth: impl Fn(String) -> ChatResponse,
         counts: &mut RedactionCounts,
@@ -399,9 +420,10 @@ impl ChunkWindow {
         if !self.hold.due() {
             return WindowStep::Held;
         }
+        let (tool_text, covered) = tool_text();
         let (verdict, h) = self
             .hold
-            .scan_due(&tool_text(), tool_text_len, synth)
+            .scan_due(&tool_text, covered, synth)
             .await
             .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
