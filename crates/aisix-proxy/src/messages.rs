@@ -3008,6 +3008,8 @@ fn build_anthropic_sse_stream(
         let mut released = false;
         // Set once the held text is in the content capture.
         let mut held_captured = false;
+        // The upstream sent its finish reason.
+        let mut answer_finished = false;
         // Content capture: the response as it goes out, bounded to the cap,
         // only when an exporter wants full content.
         macro_rules! capture_chunk {
@@ -3076,6 +3078,7 @@ fn build_anthropic_sse_stream(
                     }
                     if let Some(fr) = chunk.finish_reason.as_ref() {
                         comp.finish_reason = finish_reason_label(fr);
+                        answer_finished |= chunk.choice_index == 0;
                     }
                     if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
                         comp.prompt_tokens = comp.prompt_tokens.max(u.prompt_tokens);
@@ -3309,6 +3312,18 @@ fn build_anthropic_sse_stream(
                     }
                 }
                 Err(e) => {
+                    // The upstream had already finished its answer: nothing
+                    // the caller asked for is missing, so the response
+                    // completes on the usage known so far, estimated if need
+                    // be.
+                    if answer_finished {
+                        tracing::warn!(
+                            model = %model_label,
+                            error = %e,
+                            "upstream stream failed after its finish reason; completing the response",
+                        );
+                        break;
+                    }
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
                     // Hold-back: the held (unscanned) chunks are dropped —
                     // fail closed; only the error frame reaches the client.

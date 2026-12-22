@@ -1983,7 +1983,6 @@ pub struct ResponsesSseEncoder {
     pending_status: Option<&'static str>,
     pending_reason: Option<&'static str>,
     // Accumulated usage (max semantics, robust to double-emit).
-    usage_seen: bool,
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
@@ -2049,7 +2048,6 @@ impl ResponsesSseEncoder {
             tool_calls: std::collections::BTreeMap::new(),
             pending_status: None,
             pending_reason: None,
-            usage_seen: false,
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
@@ -2204,7 +2202,6 @@ impl ResponsesSseEncoder {
 
     fn accumulate_usage(&mut self, chunk: &ChatChunk) {
         if let Some(u) = chunk.usage.as_ref() {
-            self.usage_seen = true;
             self.prompt_tokens = self.prompt_tokens.max(u.prompt_tokens);
             self.completion_tokens = self.completion_tokens.max(u.completion_tokens);
             self.total_tokens = self.total_tokens.max(u.total_tokens);
@@ -2408,6 +2405,7 @@ impl ResponsesSseEncoder {
         if self.finished {
             return Vec::new();
         }
+        let trailing_usage = chunk.is_usage_only();
         // A Responses response is one answer.
         let chunk = &*chunk.first_choice_only();
         self.accumulate_usage(chunk);
@@ -2415,10 +2413,11 @@ impl ResponsesSseEncoder {
             self.service_tier = Some(tier.to_owned());
         }
 
-        // Terminal status withheld for a trailing usage frame: release it
-        // once usage lands. Post-finish chunks carry no renderable content.
+        // Terminal status withheld for the trailing usage-only frame:
+        // release it once that lands. Post-finish chunks carry no
+        // renderable content.
         if let Some(status) = self.pending_status {
-            if self.usage_seen {
+            if trailing_usage {
                 self.pending_status = None;
                 let reason = self.pending_reason.take();
                 return vec![self.completed_event(status, reason)];
@@ -2662,14 +2661,12 @@ impl ResponsesSseEncoder {
         // ── Finish ──
         if let Some(fr) = chunk.finish_reason.as_ref() {
             events.extend(self.close_items());
+            // Hold response.completed until the trailing usage-only frame or
+            // the end of the stream: usage reported up to here is
+            // provisional (vLLM's running counts carry no cache hit).
             let (status, reason) = responses_status(fr);
-            if self.usage_seen {
-                events.push(self.completed_event(status, reason));
-            } else {
-                // Hold response.completed until the trailing usage frame.
-                self.pending_status = Some(status);
-                self.pending_reason = reason;
-            }
+            self.pending_status = Some(status);
+            self.pending_reason = reason;
         }
 
         events
@@ -2855,12 +2852,6 @@ impl ResponsesSseEncoder {
     /// a usage-only frame, is not an answer.
     pub fn has_output(&self) -> bool {
         self.sent_created
-    }
-
-    /// The upstream sent its finish reason and the terminal event is being
-    /// held for the trailing usage frame.
-    pub fn awaiting_usage(&self) -> bool {
-        !self.finished && self.pending_status.is_some()
     }
 
     /// Flush a clean close when the upstream stream ended without a finish
@@ -3159,6 +3150,8 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
+        // The upstream sent its finish reason.
+        let mut answer_finished = false;
         'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
@@ -3183,6 +3176,7 @@ pub fn build_responses_bridge_stream(
                         }
                         if let Some(fr) = chunk.finish_reason.as_ref() {
                             comp.finish_reason = finish_reason_label(fr);
+                            answer_finished |= chunk.choice_index == 0;
                         }
                         // Content capture (AISIX-Cloud#947): assemble the
                         // assistant text for the observability fan-out,
@@ -3410,17 +3404,16 @@ pub fn build_responses_bridge_stream(
                     }
                 }
                 Err(e) => {
-                    // The upstream had already finished its answer and the
-                    // connection dropped before the usage frame or `[DONE]`:
-                    // nothing the caller asked for is missing, so the
-                    // response completes, on estimated usage if need be.
-                    if matches!(
-                        e,
-                        aisix_gateway::BridgeError::Transport(_)
-                        | aisix_gateway::BridgeError::TransportWithDiagnostic { .. }
-                    )
-                        && encoder.awaiting_usage()
-                    {
+                    // The upstream had already finished its answer: nothing
+                    // the caller asked for is missing, so the response
+                    // completes on the usage known so far, estimated if need
+                    // be.
+                    if answer_finished {
+                        tracing::warn!(
+                            model = %model_label,
+                            error = %e,
+                            "upstream stream failed after its finish reason; completing the response",
+                        );
                         break;
                     }
                     let message = e.stream_frame_message();
@@ -5012,6 +5005,14 @@ mod tests {
         }
     }
 
+    /// The events of the finish chunk and of the end of the stream after it.
+    fn finish(enc: &mut ResponsesSseEncoder, chunk: &ChatChunk) -> Vec<ResponsesSseEvent> {
+        let mut events = enc.next_events(chunk);
+        assert!(!enc.is_finished());
+        events.extend(enc.force_finish());
+        events
+    }
+
     fn types_of(events: &[ResponsesSseEvent]) -> Vec<&'static str> {
         events.iter().map(|e| e.event_type).collect()
     }
@@ -5023,17 +5024,20 @@ mod tests {
         all.extend(enc.next_events(&content_chunk("Hel")));
         all.extend(enc.next_events(&content_chunk("lo")));
         // Finish chunk carrying usage (Anthropic attaches it here).
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Some(UsageStats::new(5, 2)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::Stop),
+                usage: Some(UsageStats::new(5, 2)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert_eq!(
             types,
@@ -5135,17 +5139,20 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert!(types.contains(&"response.output_item.added"));
         assert!(types.contains(&"response.function_call_arguments.delta"));
@@ -5198,17 +5205,20 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
 
         assert_eq!(
             types_of(&all),
@@ -5364,17 +5374,20 @@ mod tests {
             finish_reason: None,
             usage: None,
             service_tier: None, accounting_usage: None, });
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert!(types.contains(&"response.function_call_arguments.delta"));
         assert!(types.contains(&"response.function_call_arguments.done"));
@@ -5478,17 +5491,20 @@ mod tests {
         fn closing_usage(usage: UsageStats) -> Value {
             let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
             let _ = enc.next_events(&content_chunk("hi"));
-            let done = enc.next_events(&ChatChunk {
-                choice_index: 0,
-                logprobs: None,
-                id: "c".into(),
-                model: "m".into(),
-                delta: ChatDelta::default(),
-                finish_reason: Some(FinishReason::Stop),
-                usage: Some(usage),
-                service_tier: None,
-                accounting_usage: None,
-            });
+            let done = finish(
+                &mut enc,
+                &ChatChunk {
+                    choice_index: 0,
+                    logprobs: None,
+                    id: "c".into(),
+                    model: "m".into(),
+                    delta: ChatDelta::default(),
+                    finish_reason: Some(FinishReason::Stop),
+                    usage: Some(usage),
+                    service_tier: None,
+                    accounting_usage: None,
+                },
+            );
             done.last().unwrap().data["response"]["usage"].clone()
         }
 
@@ -5521,17 +5537,20 @@ mod tests {
     fn streaming_length_finish_emits_incomplete_with_reason() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let _ = enc.next_events(&content_chunk("partial"));
-        let done = enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Length),
-            usage: Some(UsageStats::new(3, 9)),
-            service_tier: None,
-            accounting_usage: None,
-        });
+        let done = finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::Length),
+                usage: Some(UsageStats::new(3, 9)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        );
         let completed = done.last().unwrap();
         assert_eq!(completed.event_type, "response.incomplete");
         assert_eq!(completed.data["response"]["status"], "incomplete");
@@ -5834,7 +5853,7 @@ mod tests {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let mut all = enc.next_events(&reasoning_chunk("think"));
         all.extend(enc.next_events(&reasoning_chunk("ing")));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(4, 6)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(4, 6)))));
         assert_eq!(
             types_of(&all),
             vec![
@@ -5900,7 +5919,7 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(1, 2)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(1, 2)))));
         assert_eq!(
             types_of(&all),
             vec![
@@ -5946,7 +5965,7 @@ mod tests {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let mut all = enc.next_events(&content_chunk("first"));
         all.extend(enc.next_events(&reasoning_chunk("second thoughts")));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(1, 1)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(1, 1)))));
         let reasoning_added: Vec<&ResponsesSseEvent> = all
             .iter()
             .filter(|e| {
@@ -6447,22 +6466,25 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         });
-        events.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta {
-                tool_calls: Some(vec![
-                    json!({"index": 0, "function": {"arguments": "\"x\"}"}}),
-                ]),
-                ..Default::default()
+        events.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta {
+                    tool_calls: Some(vec![
+                        json!({"index": 0, "function": {"arguments": "\"x\"}"}}),
+                    ]),
+                    ..Default::default()
+                },
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(3, 2)),
+                service_tier: None,
+                accounting_usage: None,
             },
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(3, 2)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        ));
         let item_of = |t: &str| {
             events
                 .iter()
@@ -6610,7 +6632,7 @@ mod tests {
             let mut first = content_chunk("hi");
             first.service_tier = tier;
             let mut events = enc.next_events(&first);
-            events.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(3, 1)))));
+            events.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(3, 1)))));
             events
                 .iter()
                 .filter_map(|e| e.data.get("response"))
@@ -6639,7 +6661,7 @@ mod tests {
             ResponsesReplyContext::from_request(&json!({"instructions": "sys"})),
         );
         let mut events = enc.next_events(&content_chunk("hi"));
-        events.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(3, 1)))));
+        events.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(3, 1)))));
         let lifecycle: Vec<&ResponsesSseEvent> = events
             .iter()
             .filter(|e| e.data.get("response").is_some())
@@ -6790,6 +6812,40 @@ mod tests {
         assert_eq!(names.last(), Some(&"response.completed"));
         assert!(!names.contains(&"error"));
         assert!(comp.reached_end);
+    }
+
+    /// Every way the upstream can fail while the terminal event waits for the
+    /// trailing usage frame completes the response, on the usage reported so
+    /// far.
+    #[tokio::test]
+    async fn a_failure_after_the_finish_reason_keeps_the_usage_reported_so_far() {
+        use aisix_gateway::BridgeError;
+        for failure in [
+            BridgeError::Transport("unexpected EOF".into()),
+            BridgeError::Timeout {
+                elapsed_ms: 1,
+                cause: String::new(),
+            },
+            BridgeError::UpstreamDecode("not a chunk".into()),
+        ] {
+            let (events, comp) = relay(vec![
+                Ok(content_chunk("whole answer")),
+                Ok(finish_chunk(Some(UsageStats::new(4823, 8)))),
+                Err(failure),
+            ])
+            .await;
+            let names = event_names(&events);
+            assert_eq!(
+                names.iter().filter(|n| **n == "response.completed").count(),
+                1
+            );
+            assert!(!names.contains(&"error"));
+            let usage = &events.last().unwrap().1["response"]["usage"];
+            assert_eq!(usage["input_tokens"], 4823);
+            assert_eq!(usage["output_tokens"], 8);
+            assert!(comp.reached_end && comp.failure.is_none());
+            assert_eq!((comp.prompt_tokens, comp.completion_tokens), (4823, 8));
+        }
     }
 
     /// The same drop BEFORE the finish reason is a failure: the flat error
@@ -7124,10 +7180,13 @@ mod tests {
                 "function": {"name": "tool_search", "arguments": "{\"query\""}}),
             None,
         ));
-        all.extend(enc.next_events(&tool_chunk(
-            json!({"index": 0, "function": {"arguments": ":\"docs\"}"}}),
-            Some(FinishReason::ToolCalls),
-        )));
+        all.extend(finish(
+            &mut enc,
+            &tool_chunk(
+                json!({"index": 0, "function": {"arguments": ":\"docs\"}"}}),
+                Some(FinishReason::ToolCalls),
+            ),
+        ));
         assert_eq!(
             types_of(&all),
             [
