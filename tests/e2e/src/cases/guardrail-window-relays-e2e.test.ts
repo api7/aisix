@@ -156,6 +156,21 @@ const parse = (events: string[]) =>
 const at = (v: unknown, ...path: string[]) =>
   path.reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Ev)[k] : undefined), v);
 
+/** Every tool-call argument delta the client received, in order, on any of
+ * the Chat, Messages and Responses wires: the arguments of a stream that
+ * carries one call. */
+const deliveredArguments = (events: Ev[]) =>
+  events
+    .flatMap((e) => {
+      if (e.type === "response.function_call_arguments.delta") return [e.delta as string];
+      if (e.type === "content_block_delta" && at(e, "delta", "type") === "input_json_delta") {
+        return [at(e, "delta", "partial_json") as string];
+      }
+      const calls = at(e, "choices", "0", "delta", "tool_calls");
+      return Array.isArray(calls) ? calls.map((c) => (at(c, "function", "arguments") as string | undefined) ?? "") : [];
+    })
+    .join("");
+
 interface Relay {
   provider: "openai" | "anthropic";
   apis?: Record<string, Record<string, never>>;
@@ -2028,6 +2043,7 @@ describe("window mode: what a call whose arguments never parse holds back counts
     await sse.rest();
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
     for (const t of T) expect(sse.raw).toContain(t);
+    expect(deliveredArguments(sse.events())).toBe([...BAD, ...LATE_ARGS].join(""));
     const scanned = env.calls[alias]![0]!.join("\n");
     for (const t of T) expect(scanned).toContain(t);
     const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
@@ -2119,8 +2135,7 @@ describe("window mode: only the held pieces of a still-streaming call are left t
     await sse.rest();
     expect(sse.raw).not.toContain("output_buffer_exceeded");
     expect(sse.raw).toContain(TEXT);
-    expect(sse.raw).toContain("a".repeat(200));
-    expect(sse.raw).toContain("b".repeat(188));
+    expect(deliveredArguments(sse.events())).toBe(PIECES.join(""));
   });
 
   test.for(relays)("%s: arguments already released are not left out of the cap", async (r, ctx) => {
@@ -2197,10 +2212,10 @@ describe("window mode: a long call streamed in small deltas is not refused below
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     await sse.until(() => false, 55_000);
-    expect(sse.raw.length, sse.raw.slice(-600)).toBeGreaterThan(ARGS.length);
     expect(sse.raw).not.toContain("output_buffer_exceeded");
-    const got = deltas(ARGS).filter((d) => sse.raw.includes(`${JSON.stringify(d).slice(0, -1)}"`)).length;
-    expect(got).toBe(deltas(ARGS).length);
+    const got = deliveredArguments(sse.events());
+    expect(got.length).toBe(ARGS.length);
+    expect(got === ARGS).toBe(true);
     expect(sse.raw).toMatch(/\[DONE\]|response\.completed/);
   });
 });
