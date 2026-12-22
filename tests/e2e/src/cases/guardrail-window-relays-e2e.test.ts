@@ -277,6 +277,18 @@ const RELAYS: Record<string, Relay> = {
     done: () => false,
     refusal: openAiRefusal,
   },
+  // A route whose body has no known envelope: each frame is a bare JSON
+  // string, scanned decoded and captured as its JSON source.
+  "route-raw": {
+    provider: "openai",
+    route: true,
+    frames: (parts) => parts.map((text) => `data: ${JSON.stringify(text)}\n\n`),
+    path: "/generate",
+    body: (model) => json({ query: "report", target: model, stream: true }),
+    text: (ev) => ev.map((e) => (typeof e === "string" ? e : "")).join(""),
+    done: () => false,
+    refusal: openAiRefusal,
+  },
 };
 
 /** Reads an SSE body as it arrives: the data events, and the raw text. */
@@ -694,6 +706,9 @@ describe("window mode: the content capture of a stopped stream holds no masked v
   const routeText = pieces(`${FILLER.repeat(6)}Mail ${EMAIL} and the token ${JWT} now. ${FILLER.repeat(5)}`, 7);
   cases["route-refuse"] = { relay: "route", frames: RELAYS.route!.frames(routeText), rows: [ROUTE_ROW] };
   cases["route-full-refuse"] = { relay: "route", frames: RELAYS.route!.frames(routeText), rows: [() => ({ ...ROUTE_ROW(), stream_processing_mode: "buffer_full" })] };
+  // Held raw frames are captured by their decoded values, so the address
+  // split across them is masked whole.
+  cases["route-raw-refuse"] = { relay: "route-raw", frames: RELAYS["route-raw"]!.frames(routeText), rows: [ROUTE_ROW] };
   // Tool-call arguments past a fail-open cap go out unscanned, on the
   // record. A block-only row holds no text tail, so only the arguments it
   // collects for its end-of-stream scan reach the cap.
@@ -780,9 +795,9 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     expect(log.get("status_code")).toBe("422");
   });
 
-  test.for(["route-refuse", "route-full-refuse"])("(f) %s: the capture holds what was sent and the refused text masked", async (alias, ctx) => {
+  test.for(["route-refuse", "route-full-refuse", "route-raw-refuse"])("(f) %s: the capture holds what was sent and the refused text masked", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
-    const relay = RELAYS.route!;
+    const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
     const from = sls.requests.length;
     const res = await send(env.app, alias, relay, prompt);
@@ -796,9 +811,10 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const captured = decodedTextFor(sls, LOGSTORE, from);
     expect(captured).not.toContain(EMAIL);
     expect(captured).toContain("[EMAIL_REDACTED]");
-    expect(captured).toContain(sent);
-    if (alias === "route-refuse") expect(sent.length).toBeGreaterThan(0);
-    else expect(sent).toBe("");
+    // A raw frame goes out, and is captured, as its JSON source.
+    expect(captured).toContain(alias === "route-raw-refuse" ? JSON.stringify(routeText[0]) : sent);
+    if (alias === "route-full-refuse") expect(sent).toBe("");
+    else expect(sent.length).toBeGreaterThan(0);
   });
 
   test.for(Object.keys(cases).filter((c) => c.includes("-full-") && !c.startsWith("route-")))("(f) buffer_full %s: the capture masks the held text", async (alias, ctx) => {
