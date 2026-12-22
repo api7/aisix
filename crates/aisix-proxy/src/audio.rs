@@ -1399,10 +1399,7 @@ where
                     }
                 };
                 partial.extend_from_slice(bytes);
-                let mut complete: Vec<u8> = Vec::new();
-                while let Some(end) = aisix_gateway::sse::find_frame_end(&partial) {
-                    complete.extend(partial.drain(..end));
-                }
+                let complete: Vec<u8> = partial.drain(..crate::redact::last_frame_end(&partial)).collect();
                 let (out, mut refusal, live) = win.offer(guard.observed(), &complete).await;
                 if !out.is_empty() {
                     yield Ok(Bytes::from(out));
@@ -1432,10 +1429,7 @@ where
             }
             if let (Some(win), Ok(bytes)) = (released.as_mut(), &item) {
                 partial.extend_from_slice(bytes);
-                let mut complete: Vec<u8> = Vec::new();
-                while let Some(end) = aisix_gateway::sse::find_frame_end(&partial) {
-                    complete.extend(partial.drain(..end));
-                }
+                let complete: Vec<u8> = partial.drain(..crate::redact::last_frame_end(&partial)).collect();
                 if !complete.is_empty() {
                     yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
                 }

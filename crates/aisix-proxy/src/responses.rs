@@ -3460,8 +3460,13 @@ fn drain_responses_sse_frames(
     finish: &mut AnswerFinish,
 ) -> DrainedFrames {
     let mut terminal = false;
-    while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
-        let frame: Vec<u8> = buf.drain(..end).collect();
+    // Frames are read in place and their bytes dropped from `buf` once, at
+    // the end: a chunk of many frames would otherwise shift its remainder
+    // down once per frame.
+    let mut taken = 0;
+    while let Some(end) = aisix_gateway::sse::find_frame_end(&buf[taken..]) {
+        let frame = buf[taken..taken + end].to_vec();
+        taken += end;
         let restamped = crate::model_echo::restamp_sse_frame(
             &frame,
             client_facing_model,
@@ -3564,6 +3569,7 @@ fn drain_responses_sse_frames(
             }
         }
     }
+    buf.drain(..taken);
     DrainedFrames {
         terminal,
         late_failure: false,
@@ -8919,6 +8925,39 @@ data: [DONE]\n\n";
         assert!(drain(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n"
         ));
+    }
+
+    /// Draining a chunk of many frames is linear in its bytes: shifting the
+    /// remainder of `buf` down once per frame would move ~n²/2 bytes here,
+    /// terabytes, where reading in place takes about a second unoptimised.
+    /// Every complete frame is forwarded and the unfinished one stays.
+    #[test]
+    fn draining_one_large_chunk_is_linear() {
+        let frame: &[u8] = b": keep-alive ping from the upstream\n\n";
+        let count = 1_000_000;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = frame.repeat(count);
+            buf.extend_from_slice(b"data: {\"type\"");
+            let mut out = Vec::new();
+            super::drain_responses_sse_frames(
+                &mut buf,
+                &mut None,
+                None,
+                std::time::Instant::now(),
+                &mut false,
+                "client-facing",
+                &Default::default(),
+                &mut out,
+                &mut super::AnswerFinish::single("client-facing"),
+            );
+            let _ = tx.send((buf, out));
+        });
+        let (buf, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("draining a large chunk did not finish in linear time");
+        assert_eq!(buf, b"data: {\"type\"");
+        assert_eq!(out, frame.repeat(count));
     }
 
     /// The same drain on a CRLF-framed stream with no `[DONE]` sentinel —
