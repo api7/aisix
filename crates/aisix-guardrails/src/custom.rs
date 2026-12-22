@@ -1528,7 +1528,7 @@ mod tests {
     async fn a_detached_job_that_exhausts_the_budget_is_a_timeout_not_an_allow() {
         // The hook returns a verdict, but a job it queued spins past the
         // deadline. The engine cancels the hook, so the verdict never arrives.
-        let cfg = config(
+        let mut cfg = config(
             "export async function checkInput() {
                  const p = Promise.resolve();
                  p.then(() => { while (true) {} });
@@ -1537,11 +1537,30 @@ mod tests {
                  return { action: 'none' };
              }",
         );
+        cfg.timeout_ms = 200;
         let verdict = guardrail(&cfg, false).check_input(&request("hello")).await;
         let GuardrailVerdict::Block { unavailable, .. } = verdict else {
             panic!("expected Block, got {verdict:?}");
         };
         assert_eq!(unavailable.as_deref(), Some("custom_timeout"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_microtask_that_throws_fails_the_hook() {
+        // Unlike a promise callback, a microtask's throw is not settled into
+        // a promise: it fails the job, which cancels the hook mid-await.
+        let cfg = config(
+            "export async function checkInput() {
+                 queueMicrotask(() => { throw new Error('boom'); });
+                 await null;
+                 return { action: 'none' };
+             }",
+        );
+        let verdict = guardrail(&cfg, false).check_input(&request("hello")).await;
+        let GuardrailVerdict::Block { unavailable, .. } = verdict else {
+            panic!("expected Block, got {verdict:?}");
+        };
+        assert_eq!(unavailable.as_deref(), Some("custom_script_error"));
     }
 
     #[tokio::test]
