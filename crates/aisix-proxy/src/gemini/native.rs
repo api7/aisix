@@ -1035,10 +1035,12 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
 /// The tool-call text a function call's `partialArgs` carry: its
 /// arguments streamed value by value (Vertex AI's
 /// `functionCallingConfig.streamFunctionCallArguments`). A `stringValue`
-/// streamed in pieces (`willContinue: true`) joins across frames on its
-/// candidate and `jsonPath`. Once a value is complete, the parameter names
-/// its `jsonPath` selects and a `numberValue` are read on
-/// lines of their own, as a whole call's `args` are read.
+/// streamed in pieces (`willContinue: true`, ended by an empty piece
+/// without it) joins across frames on its candidate and `jsonPath`. Once a
+/// value is complete, the parameter names its `jsonPath` selects and a
+/// `numberValue` are read on lines of their own, as a whole call's `args`
+/// are read; an entry closing an object or array (`$.a{}`, `$.a[]`) adds
+/// only its names.
 /// <https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming-function-call-arguments>
 fn partial_args_pieces(candidate: &str, call: &Value, out: &mut Vec<crate::sse_window::ToolPiece>) {
     use crate::sse_window::ToolPiece;
@@ -1078,9 +1080,14 @@ fn partial_arg_labels(arg: &Value) -> Vec<String> {
 }
 
 /// The member names a JSONPath (`$.a.b[0]['c']`) selects, in order; array
-/// indices are not names.
+/// indices are not names. A trailing `{}` or `[]` marks the entry that
+/// closes that object or array, and is not part of a name.
 fn json_path_names(path: &str) -> Vec<String> {
     let mut names = Vec::new();
+    let path = path
+        .strip_suffix("{}")
+        .or_else(|| path.strip_suffix("[]"))
+        .unwrap_or(path);
     let mut rest = path.strip_prefix('$').unwrap_or(path);
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('.') {
@@ -1329,6 +1336,12 @@ mod tests {
             json_path_names("$.a.b[0]['c d'][\"e\"].f"),
             ["a", "b", "c d", "e", "f"]
         );
+        assert_eq!(
+            json_path_names("$.customer.address{}"),
+            ["customer", "address"]
+        );
+        assert_eq!(json_path_names("$.items[0]{}"), ["items"]);
+        assert_eq!(json_path_names("$.tags[]"), ["tags"]);
         assert_eq!(json_path_names("$"), Vec::<String>::new());
     }
 
@@ -1336,15 +1349,21 @@ mod tests {
     /// path's names and a number are read on lines of their own.
     #[test]
     fn partial_args_are_read_by_value() {
+        // As Vertex AI streams them: the name alone first, a string split
+        // anywhere and ended by an empty piece, numbers and booleans whole,
+        // a container's closing entry, and a last frame without
+        // `willContinue`.
         let frames = [
-            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f",
-                "partialArgs":[{"jsonPath":"$.n","numberValue":5},{"jsonPath":"$.b","boolValue":true},
-                    {"jsonPath":"$.z","nullValue":null},{"jsonPath":"$.s","stringValue":"ab","willContinue":true}],
-                "willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","id":"x","willContinue":true}}]}}]}),
             json!({"candidates":[{"content":{"parts":[{"functionCall":{
-                "partialArgs":[{"jsonPath":"$.s","stringValue":"cd","willContinue":true}],"willContinue":true}}]}}]}),
+                "partialArgs":[{"jsonPath":"$.o.s","stringValue":"ab","willContinue":true}],"willContinue":true}}]}}]}),
             json!({"candidates":[{"content":{"parts":[{"functionCall":{
-                "partialArgs":[{"jsonPath":"$.s"}],"willContinue":true}}]}}]}),
+                "partialArgs":[{"jsonPath":"$.o.s","stringValue":"cd","willContinue":true}],"willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{
+                "partialArgs":[{"jsonPath":"$.o.s","stringValue":""}],"willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{
+                "partialArgs":[{"jsonPath":"$.o{}"},{"jsonPath":"$.n[0]","numberValue":5},
+                    {"jsonPath":"$.b","boolValue":true},{"jsonPath":"$.z","nullValue":null}]}}]}}]}),
         ];
         let mut text = crate::sse_window::ScanText::default();
         for frame in &frames {
@@ -1353,7 +1372,7 @@ mod tests {
             }
         }
         // A boolean or null is not read; its name is.
-        assert_eq!(text.text(), "f\nn\n5\nb\nz\nabcd\ns");
+        assert_eq!(text.text(), "f\nabcd\no\ns\no\nn\n5\nb\nz");
     }
 
     #[test]

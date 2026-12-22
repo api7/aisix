@@ -118,8 +118,9 @@ function responsesReply(args: string, stream: boolean): string {
 }
 
 // Gemini `partialArgs`, as Vertex AI streams a call's arguments: the call's
-// name with its first piece, more pieces of one string, the string's closing
-// entry, and an empty `functionCall` ending the call.
+// name alone, the string's pieces, its closing empty piece, and a last frame
+// without `willContinue`; the full live shape is in
+// guardrail-vertex-partial-args-e2e.test.ts.
 const PARTIAL: Record<string, { path: string; pieces: string[] }> = {
   param: { path: "$.location", pieces: ["Paris"] },
   cjk: { path: "$.city", pieces: ["北", "京"] },
@@ -127,22 +128,17 @@ const PARTIAL: Record<string, { path: string; pieces: string[] }> = {
 };
 function geminiReply(scenario: string): string {
   const { path, pieces } = PARTIAL[scenario]!;
-  const frame = (functionCall: Record<string, unknown>, last = false) => ({
-    candidates: [{ index: 0, content: { role: "model", parts: [{ functionCall }] }, ...(last ? { finishReason: "STOP" } : {}) }],
+  const frame = (part: Record<string, unknown>, last = false) => ({
+    candidates: [{ index: 0, content: { role: "model", parts: [part] }, ...(last ? { finishReason: "STOP" } : {}) }],
     usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
     modelVersion: "gemini-3-pro-preview",
     responseId: "gemini-partial",
   });
   return sse([
-    ...pieces.map((stringValue, i) =>
-      frame({
-        ...(i === 0 ? { name: TOOL } : {}),
-        partialArgs: [{ jsonPath: path, stringValue, willContinue: true }],
-        willContinue: true,
-      }),
-    ),
-    frame({ partialArgs: [{ jsonPath: path }], willContinue: true }),
-    frame({}, true),
+    frame({ functionCall: { name: TOOL, id: "call-1", willContinue: true } }),
+    ...pieces.map((stringValue) => frame({ functionCall: { partialArgs: [{ jsonPath: path, stringValue, willContinue: true }], willContinue: true } })),
+    frame({ functionCall: { partialArgs: [{ jsonPath: path, stringValue: "" }] } }),
+    frame({ text: "" }, true),
   ]);
 }
 
