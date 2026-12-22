@@ -971,7 +971,7 @@ impl Guardrail for BedrockGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             // Empty content is a no-op — Bedrock would 400 on it
             // and we'd needlessly burn a call.
             return GuardrailVerdict::Allow;
@@ -987,7 +987,7 @@ impl Guardrail for BedrockGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.apply(GuardrailContentSource::Output, text).await
@@ -1007,7 +1007,7 @@ impl Guardrail for BedrockGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        if texts.iter().all(|t| t.is_empty()) {
+        if texts.iter().all(|t| crate::chunk::is_blank(t)) {
             // Nothing to scan — Bedrock would 400 on empty content.
             return SegmentsOutcome::allow();
         }
@@ -1022,7 +1022,7 @@ impl Guardrail for BedrockGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        if texts.iter().all(|t| t.is_empty()) {
+        if texts.iter().all(|t| crate::chunk::is_blank(t)) {
             return SegmentsOutcome::allow();
         }
         self.apply_segments(GuardrailContentSource::Output, texts)

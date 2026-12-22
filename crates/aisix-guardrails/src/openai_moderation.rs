@@ -382,7 +382,7 @@ impl Guardrail for OpenaiModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(&text, self.fail_open).await
@@ -393,7 +393,7 @@ impl Guardrail for OpenaiModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(&text, self.output_fail_open).await

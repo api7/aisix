@@ -155,6 +155,9 @@ impl AliyunTextModerationGuardrail {
         fail_open: bool,
     ) -> GuardrailVerdict {
         for content in chunk_text(text, MAX_CONTENT_CHARS) {
+            if crate::chunk::is_blank(&content) {
+                continue;
+            }
             match self
                 .moderate_chunk(service, &content, session_id, fail_open)
                 .await
@@ -360,7 +363,8 @@ impl AliyunTextModerationGuardrail {
                 aliyun_request_id = %diag.request_id,
                 http_status = status.as_u16(),
                 aliyun_code = %diag.code,
-                "aliyun TextModerationPlus returned 4xx — check region/access keys configuration",
+                "aliyun TextModerationPlus returned {}",
+                http_4xx_meaning(status),
             );
             return (Err(clock.fail(AliyunFailure::ConfigError)), diag);
         }
@@ -385,13 +389,24 @@ impl AliyunTextModerationGuardrail {
             } else {
                 diag.risk_level.to_lowercase()
             }),
-            408 | 401 | 403 | 400 => {
+            408 | 401 | 403 => {
                 tracing::error!(
                     guardrail_name = %self.row_name,
                     aliyun_request_id = %diag.request_id,
                     aliyun_code = %diag.code,
                     aliyun_message = %diag.message_field(),
                     "aliyun TextModerationPlus auth/permission error — check access keys",
+                );
+                Err(AliyunFailure::ConfigError)
+            }
+            400 => {
+                tracing::error!(
+                    guardrail_name = %self.row_name,
+                    aliyun_request_id = %diag.request_id,
+                    aliyun_code = %diag.code,
+                    aliyun_message = %diag.message_field(),
+                    "aliyun TextModerationPlus {}",
+                    BODY_CODE_400_MEANING,
                 );
                 Err(AliyunFailure::ConfigError)
             }
@@ -579,6 +594,22 @@ impl AliyunFailure {
             Self::MalformedResponse => "aliyun_bad_response",
             Self::ConfigError => "aliyun_config_error",
         }
+    }
+}
+
+/// What a body `Code: 400` means: the call's parameters were refused (an
+/// invalid `service`, or content the service will not take), not its
+/// credentials. `aliyun_message` names which.
+pub(crate) const BODY_CODE_400_MEANING: &str =
+    "rejected the call's parameters (Code 400) — see aliyun_message; check the service and region";
+
+/// What an HTTP 4xx from an Aliyun RPC endpoint means, for the log: 401 and
+/// 403 are the credentials or the RAM policy, any other 4xx a request the
+/// endpoint refused.
+pub(crate) fn http_4xx_meaning(status: reqwest::StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 | 403 => "an auth/permission error (HTTP 4xx) — check the access keys and RAM policy",
+        _ => "a 4xx refusing the request — see aliyun_code; check the region and endpoint",
     }
 }
 
@@ -781,7 +812,7 @@ impl Guardrail for AliyunTextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(SERVICE_INPUT, &text, None, self.fail_open)
@@ -796,7 +827,7 @@ impl Guardrail for AliyunTextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // The upstream provider's request id is stable across all windows

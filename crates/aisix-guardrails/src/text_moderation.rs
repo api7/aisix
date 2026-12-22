@@ -136,6 +136,9 @@ impl TextModerationGuardrail {
     /// `Allow` when every chunk is clean; the fail-open mapping on error.
     async fn scan(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_TEXT_CHARS) {
+            if crate::chunk::is_blank(&chunk) {
+                continue;
+            }
             match self.analyze(&chunk).await {
                 Ok(resp) => {
                     if let Some(reason) = self.violation_reason(&resp) {
@@ -406,7 +409,7 @@ impl Guardrail for TextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = self.collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.scan(&text, self.fail_open).await
@@ -420,7 +423,7 @@ impl Guardrail for TextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // Output uses its own fail policy (default fail-closed) so an

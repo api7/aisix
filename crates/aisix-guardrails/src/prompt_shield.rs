@@ -125,6 +125,9 @@ impl PromptShieldGuardrail {
     /// `attackDetected=true`; returns `Allow` when all chunks pass.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
+            if crate::chunk::is_blank(&chunk) {
+                continue;
+            }
             match self.call_api(&chunk).await {
                 Ok(true) => {
                     return GuardrailVerdict::block(format!(
@@ -330,7 +333,7 @@ impl Guardrail for PromptShieldGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.shield(&text, self.fail_open).await
@@ -344,7 +347,7 @@ impl Guardrail for PromptShieldGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // Output hook follows its own fail policy (default fail-closed) so an
