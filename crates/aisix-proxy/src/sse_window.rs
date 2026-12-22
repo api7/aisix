@@ -33,9 +33,10 @@ pub(crate) enum FrameClass {
         text: String,
         path: &'static [&'static str],
     },
-    /// Reasoning (thinking), which no output guardrail reads: it waits for
-    /// nothing but what is held ahead of it.
-    Reasoning,
+    /// Reasoning (thinking) of this many bytes, which no output guardrail
+    /// reads: it waits for nothing but what is held ahead of it, and counts
+    /// toward the cap while held.
+    Reasoning(usize),
     /// Tool-call text, scanned whole with every window; the frame goes out
     /// once every member has scanned it, or at the end of the response when
     /// the window holds its tail.
@@ -69,7 +70,8 @@ impl Held {
     fn content_len(&self) -> usize {
         match &self.class {
             FrameClass::Text { text, .. } | FrameClass::Tool(text) => text.len(),
-            _ => 0,
+            FrameClass::Reasoning(n) => *n,
+            FrameClass::Other => 0,
         }
     }
 
@@ -182,9 +184,10 @@ impl FrameWindow {
             .map_or(FrameClass::Other, |v| (self.classify)(&v))
     }
 
-    /// Collect tool-call text for the end-of-stream scan, within the cap.
-    /// Past a fail-closed cap the stream is refused; past a fail-open one the
-    /// text is no longer collected, and the skipped scan is recorded.
+    /// Collect tool-call text for the window and end-of-stream scans, within
+    /// the cap. Past a fail-closed cap the stream is refused; past a fail-open
+    /// one collecting stops, the text already collected is still scanned,
+    /// and the skipped scan is recorded.
     fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
         let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
         self.tool_text.push_str(text);
@@ -198,7 +201,6 @@ impl FrameWindow {
             });
         }
         self.tool_text_cap = None;
-        self.tool_text.clear();
         crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
         if bypass.is_empty() {
             *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
@@ -232,7 +234,7 @@ impl FrameWindow {
         }
         let class = self.classify(&raw);
         let passes = match &class {
-            FrameClass::Reasoning | FrameClass::Other => self.pending.is_empty(),
+            FrameClass::Reasoning(_) | FrameClass::Other => self.pending.is_empty(),
             FrameClass::Text { text, .. } => text.is_empty() && self.pending.is_empty(),
             FrameClass::Tool(_) => false,
         };
@@ -464,7 +466,7 @@ impl FrameWindow {
 
     /// Write what a rewriting member masked and is still held over the held
     /// frames.
-    fn place_held_rewrites(&mut self) {
+    pub(crate) fn place_held_rewrites(&mut self) {
         let (views, counts) = self.hold.held_rewrites();
         crate::redact::merge_counts(&mut self.counts, counts);
         for (key, view) in views {
@@ -595,7 +597,7 @@ impl FrameWindow {
         was.into_iter()
             .zip(now)
             .flat_map(|(a, b)| match a.class {
-                FrameClass::Text { .. } | FrameClass::Reasoning => a.raw,
+                FrameClass::Text { .. } | FrameClass::Reasoning(_) => a.raw,
                 _ => b.raw,
             })
             .collect()

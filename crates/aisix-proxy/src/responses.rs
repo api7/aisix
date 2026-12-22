@@ -3828,6 +3828,8 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         .get("item")
         .and_then(|i| i.get("type"))
         .and_then(Value::as_str);
+    let reasoning =
+        || FrameClass::Reasoning(crate::held_content::responses_event_parts(v).reasoning);
     match ty {
         "response.output_text.delta" | "response.refusal.delta" => FrameClass::Text {
             key: format!(
@@ -3845,11 +3847,11 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             text: delta(),
             path: &["delta"],
         },
-        t if t.starts_with("response.reasoning") => FrameClass::Reasoning,
+        t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>
         {
-            FrameClass::Reasoning
+            reasoning()
         }
         "response.function_call_arguments.delta"
         | "response.mcp_call_arguments.delta"
@@ -3991,6 +3993,8 @@ impl VerbatimWindow {
             }
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
+                self.hold.place_held_rewrites();
+                crate::redact::merge_counts(&mut guard.outcome.redactions, self.hold.take_counts());
                 let mut unscanned = self.hold.take_held();
                 unscanned.extend(rest);
                 self.sent(guard, &unscanned);

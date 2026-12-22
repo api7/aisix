@@ -4714,7 +4714,9 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                     path: &["delta", "text"],
                 },
                 Some("input_json_delta") => FrameClass::Tool(str_at(delta, "partial_json")),
-                Some("thinking_delta" | "signature_delta") => FrameClass::Reasoning,
+                Some("thinking_delta" | "signature_delta") => {
+                    FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
+                }
                 _ => FrameClass::Other,
             }
         }
@@ -4726,7 +4728,9 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                     text: str_at(block, "text"),
                     path: &["content_block", "text"],
                 },
-                Some("thinking" | "redacted_thinking") => FrameClass::Reasoning,
+                Some("thinking" | "redacted_thinking") => {
+                    FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
+                }
                 Some(_) if block.and_then(|b| b.get("name")).is_some() => {
                     let input = block
                         .and_then(|b| b.get("input"))
