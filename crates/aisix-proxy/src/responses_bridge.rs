@@ -3127,7 +3127,10 @@ pub fn build_responses_bridge_stream(
                 }
             };
         }
-        let mut upstream = upstream;
+        let mut upstream = crate::answer_finish::complete_chunks(
+            upstream,
+            crate::answer_finish::AnswerFinish::single(&model_label),
+        );
         let mut first_chunk_seen = false;
         let mut buffering = output_guardrail.is_some() && hold_back && !windowed;
         guard.comp().capture_refused = windowed;
@@ -3150,8 +3153,6 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        // The upstream sent its finish reason.
-        let mut answer_finished = false;
         'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
@@ -3176,7 +3177,6 @@ pub fn build_responses_bridge_stream(
                         }
                         if let Some(fr) = chunk.finish_reason.as_ref() {
                             comp.finish_reason = finish_reason_label(fr);
-                            answer_finished |= chunk.choice_index == 0;
                         }
                         // Content capture (AISIX-Cloud#947): assemble the
                         // assistant text for the observability fan-out,
@@ -3404,18 +3404,6 @@ pub fn build_responses_bridge_stream(
                     }
                 }
                 Err(e) => {
-                    // The upstream had already finished its answer: nothing
-                    // the caller asked for is missing, so the response
-                    // completes on the usage known so far, estimated if need
-                    // be.
-                    if answer_finished {
-                        tracing::warn!(
-                            model = %model_label,
-                            error = %e,
-                            "upstream stream failed after its finish reason; completing the response",
-                        );
-                        break;
-                    }
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
                     if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {

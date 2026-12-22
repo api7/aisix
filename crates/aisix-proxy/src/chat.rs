@@ -85,6 +85,7 @@ impl DispatchFailure {
 // Per-attempt cooldown decision lives in `crate::cooldown` so every
 // dispatch path (chat, messages, responses, audio, rerank) shares the
 // same logic. See cooldown.rs for the audit context (#264 H-1).
+use crate::answer_finish::{complete_chunks, complete_frames, AnswerFinish};
 use crate::cooldown::decide_cooldown;
 
 enum ChatTarget<'a> {
@@ -2664,6 +2665,7 @@ async fn dispatch(
             // Same lifetime for the least_busy in-flight count.
             drop(in_flight_hold);
         };
+        let answer_finish = AnswerFinish::for_request(&req.model, req);
         let response = match upstream {
             Upstream::Chunks(upstream) => {
                 let upstream = if wire == Wire::OpenAi {
@@ -2671,6 +2673,7 @@ async fn dispatch(
                 } else {
                     upstream
                 };
+                let upstream = complete_chunks(upstream, answer_finish);
                 let sse_stream = build_sse_stream(
                     wire,
                     upstream,
@@ -2694,7 +2697,7 @@ async fn dispatch(
             }
             Upstream::Native(frames) => {
                 let relay = build_native_relay(
-                    frames,
+                    complete_frames(frames, answer_finish),
                     stream_guardrail,
                     started,
                     winner_attempt_started,
@@ -4471,7 +4474,8 @@ async fn dispatch_ensemble(
         );
         let sse_stream = build_sse_stream(
             Wire::for_target(client, false),
-            judge_stream,
+            // The judge writes one answer, whatever `n` the caller sent.
+            complete_chunks(judge_stream, AnswerFinish::single(&req.model)),
             created_ts,
             stream_guardrail,
             started,

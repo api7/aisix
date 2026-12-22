@@ -598,7 +598,7 @@ describe("usage reported before the trailing usage frame is provisional", () => 
     await expectUsageEvent(requestId, cached);
   });
 
-  test.concurrent.for(matrix.filter(([, shape]) => SHAPES[shape]!.then === "eof"))("/v1/chat/completions, %s, %s", async ([guard, shape], ctx) => {
+  test.concurrent.for(matrix)("/v1/chat/completions, %s, %s", async ([guard, shape], ctx) => {
     if (!app) return ctx.skip();
     const { cached } = SHAPES[shape]!;
     const { frames, requestId } = await send("/v1/chat/completions", {
