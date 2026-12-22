@@ -1334,6 +1334,7 @@ impl TranscriptWindow {
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
                 obs.push_wire(&self.hold.held_text(), self.content_cap);
+                crate::redact::merge_counts(&mut obs.output_redactions, self.hold.take_counts());
                 obs.push_wire(&self.hold.text_of(&rest), self.content_cap);
                 out.extend(self.hold.take_held());
                 out.extend(rest);

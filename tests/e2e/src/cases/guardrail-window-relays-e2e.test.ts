@@ -889,6 +889,8 @@ describe("window mode: the content capture of a stopped stream holds no masked v
 // fail-open release the way the chat-family relays do.
 describe("window mode: frame relays cap and fail open like every other relay", () => {
   let env: Awaited<ReturnType<typeof seedCases>>;
+  let sls: MockSls | undefined;
+  const LOGSTORE = "window-relays-parity";
   const cases: Record<string, Case> = {};
   const FRAME_RELAYS = ["msg-nat", "resp-nat", "audio", "gemini"];
   const FLAG = "FORBIDDEN-PAYLOAD";
@@ -1057,13 +1059,31 @@ export async function checkOutput(ctx) {
   }
 
   beforeAll(async () => {
-    env = await seedCases(cases);
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    sls = await startMockSls();
+    env = await seedCases(cases, {
+      env: { SLS_CRED_WRPAR_AK_ID: "mock-akid", SLS_CRED_WRPAR_AK_SECRET: "mock-secret" },
+      onSeed: async (seed) => {
+        await seed.createObservabilityExporter({
+          name: "window-relays-parity",
+          enabled: true,
+          kind: "aliyun_sls",
+          endpoint: sls!.url,
+          project: "aisix-e2e-obs",
+          logstore: LOGSTORE,
+          credential_ref: "wrpar",
+          content_mode: "metadata_only",
+        });
+      },
+    });
   }, 120_000);
 
   afterAll(async () => {
     await env?.app.exit();
     await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
     await Promise.all(env?.services.map((s) => s.close()) ?? []);
+    await sls?.close();
   });
 
   test.for(["msg-nat-reasoning", "resp-nat-reasoning", "gemini-reasoning"])("%s: held reasoning counts toward max_buffer_bytes", async (alias, ctx) => {
@@ -1111,5 +1131,8 @@ export async function checkOutput(ctx) {
     // Past the cap the rest goes out unscanned, so only the deltas, not a
     // frame repeating the whole text, are bound to read masked.
     expect(relay.text(sse.events())).toBe(`${MASKED_HEAD}${TOKEN} end.`);
+    // ...and the mask is on the request's record.
+    const log = await waitForSlsLog(sls!, LOGSTORE, (l) => l.get("requested_model") === `${r}-maskopen`, r);
+    expect(JSON.parse(log.get("redacted_entity_counts") ?? "{}")).toEqual({ custom: 1 });
   });
 });

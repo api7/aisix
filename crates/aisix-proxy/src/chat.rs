@@ -7653,6 +7653,7 @@ where
                             comp.bypass_reason = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
                         }
                         push_capture(&mut comp.response_text, content_cap, &w.held_text());
+                        crate::redact::merge_counts(&mut comp.redacted_entity_counts, w.take_counts());
                         push_capture(&mut comp.response_text, content_cap, &w.text_of(&rest));
                         out.extend(w.take_held());
                         out.extend(rest);
