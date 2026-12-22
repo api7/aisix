@@ -85,6 +85,7 @@ impl DispatchFailure {
 // Per-attempt cooldown decision lives in `crate::cooldown` so every
 // dispatch path (chat, messages, responses, audio, rerank) shares the
 // same logic. See cooldown.rs for the audit context (#264 H-1).
+use crate::answer_finish::{complete_chunks, complete_frames, AnswerFinish};
 use crate::cooldown::decide_cooldown;
 
 enum ChatTarget<'a> {
@@ -2664,6 +2665,7 @@ async fn dispatch(
             // Same lifetime for the least_busy in-flight count.
             drop(in_flight_hold);
         };
+        let answer_finish = AnswerFinish::for_request(&req.model, req);
         let response = match upstream {
             Upstream::Chunks(upstream) => {
                 let upstream = if wire == Wire::OpenAi {
@@ -2671,6 +2673,7 @@ async fn dispatch(
                 } else {
                     upstream
                 };
+                let upstream = complete_chunks(upstream, answer_finish);
                 let sse_stream = build_sse_stream(
                     wire,
                     upstream,
@@ -2694,7 +2697,7 @@ async fn dispatch(
             }
             Upstream::Native(frames) => {
                 let relay = build_native_relay(
-                    frames,
+                    complete_frames(frames, answer_finish),
                     stream_guardrail,
                     started,
                     winner_attempt_started,
@@ -4471,7 +4474,8 @@ async fn dispatch_ensemble(
         );
         let sse_stream = build_sse_stream(
             Wire::for_target(client, false),
-            judge_stream,
+            // The judge writes one answer, whatever `n` the caller sent.
+            complete_chunks(judge_stream, AnswerFinish::single(&req.model)),
             created_ts,
             stream_guardrail,
             started,
@@ -7005,13 +7009,13 @@ where
         guard.comp().reached_end = true;
         // The `include_usage` chunk. An ensemble's (#617) is the judge's
         // field-wise max plus the panel sum, as reported, like the buffered
-        // ensemble's body; a single upstream's is the last report with the
+        // ensemble's body, whether or not the judge reported any; a single upstream's is the last report with the
         // counters it left at zero estimated (`apply_estimated_usage`).
         // Stamped like the last chunk.
         let final_usage = if !client_requested_usage || wire == Wire::Native {
             None
         } else if let Some(base_usage) = base_usage.as_ref() {
-            stream_usage.map(|u| u.saturating_add(base_usage))
+            Some(stream_usage.unwrap_or_default().saturating_add(base_usage))
         } else if errored {
             last_usage
         } else {

@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use crate::answer_finish::AnswerFinish;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
     RoutingTelemetry,
@@ -1584,26 +1585,41 @@ async fn responses_to_target(
             let mut responses_held_content = crate::held_content::ResponsesHeldContent::default();
             let mut counted_upto = 0usize;
             let mut exceeded = false;
+            let mut finish = AnswerFinish::single(requested_model);
             loop {
                 // #554: bound each read so a stalled upstream fails over —
                 // the buffer path hasn't sent anything to the client yet, so
                 // a read timeout is a retryable failure, not a truncation.
-                let next = match read_to {
-                    Some(d) => tokio::time::timeout(d, stream.next())
-                        .await
-                        .map_err(|_| {
-                            crate::cooldown::note_failure(
-                                &state.runtime_status,
-                                model_id,
-                                model.cooldown.as_ref(),
-                                aisix_gateway::BridgeError::Timeout {
-                                    elapsed_ms: d.as_millis() as u64,
-                                    cause: String::new(),
-                                },
-                            )
-                        })
-                        .map_err(ProxyError::Bridge)?,
-                    None => stream.next().await,
+                let read = match read_to {
+                    Some(d) => tokio::time::timeout(d, stream.next()).await.map_err(|_| {
+                        aisix_gateway::BridgeError::Timeout {
+                            elapsed_ms: d.as_millis() as u64,
+                            cause: String::new(),
+                        }
+                    }),
+                    None => Ok(stream.next().await),
+                };
+                let next = read.and_then(|chunk| {
+                    chunk
+                        .transpose()
+                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                });
+                let next = match next {
+                    Ok(next) => next,
+                    // The held answer is whole: it is released like any
+                    // other, not retried.
+                    Err(err) if finish.completes_despite(&err) => {
+                        buf.truncate(counted_upto);
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(ProxyError::Bridge(crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            model_id,
+                            model.cooldown.as_ref(),
+                            err,
+                        )));
+                    }
                 };
                 let Some(chunk) = next else {
                     // #554: an upstream that returns 200 then closes with zero
@@ -1623,16 +1639,6 @@ async fn responses_to_target(
                     break;
                 };
                 saw_chunk = true;
-                let chunk = chunk
-                    .map_err(|e| {
-                        crate::cooldown::note_failure(
-                            &state.runtime_status,
-                            model_id,
-                            model.cooldown.as_ref(),
-                            aisix_gateway::upstream_body_read_error(&e),
-                        )
-                    })
-                    .map_err(ProxyError::Bridge)?;
                 buf.extend_from_slice(&chunk);
                 buf_held.set(buf.len());
                 if upstream_ttft_ms == 0 && has_complete_responses_sse_event(&buf) {
@@ -1647,11 +1653,24 @@ async fn responses_to_target(
                     ),
                     chunk.len(),
                 );
-                counted_upto = end;
+                let arrived_from = std::mem::replace(&mut counted_upto, end);
                 if held_content.exceeds(max_buffer_bytes) {
                     exceeded = true;
                     break;
                 }
+                if let Some(at) = late_failure_frame(&buf[arrived_from..end], &mut finish) {
+                    counted_upto = arrived_from + at;
+                    buf.truncate(counted_upto);
+                    break;
+                }
+            }
+            // Nor need a late failure's own frame be terminated.
+            if !exceeded
+                && crate::redact::frame_payload(&buf[counted_upto..])
+                    .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+                    .is_some_and(|event| is_late_failure(&event, &mut finish))
+            {
+                buf.truncate(counted_upto);
             }
             // A final frame the upstream never terminated is held content too.
             if !exceeded && counted_upto < buf.len() {
@@ -3433,7 +3452,8 @@ fn drain_responses_sse_frames(
     client_facing_model: &str,
     mark: &crate::responses_affinity::ResponseMark,
     out: &mut Vec<u8>,
-) -> bool {
+    finish: &mut AnswerFinish,
+) -> DrainedFrames {
     let mut terminal = false;
     while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
         let frame: Vec<u8> = buf.drain(..end).collect();
@@ -3443,6 +3463,7 @@ fn drain_responses_sse_frames(
             crate::model_echo::responses_snapshot_model,
         );
         let forwarded = restamped.as_deref().unwrap_or(&frame);
+        let forwarded_from = out.len();
         match mark.apply_to_sse_frame(forwarded) {
             Some(tagged) => out.extend_from_slice(&tagged),
             None => out.extend_from_slice(forwarded),
@@ -3460,6 +3481,14 @@ fn drain_responses_sse_frames(
                 continue;
             }
             if let Ok(json) = serde_json::from_str::<Value>(data) {
+                if is_late_failure(&json, finish) {
+                    out.truncate(forwarded_from);
+                    buf.clear();
+                    return DrainedFrames {
+                        terminal,
+                        late_failure: true,
+                    };
+                }
                 terminal |= is_terminal_response_event(&json);
                 // First parsed frame of ANY type (`response.created`
                 // included) → upstream TTFT. The industry convention
@@ -3530,7 +3559,44 @@ fn drain_responses_sse_frames(
             }
         }
     }
-    terminal
+    DrainedFrames {
+        terminal,
+        late_failure: false,
+    }
+}
+
+/// What [`drain_responses_sse_frames`] met beside the frames it forwarded.
+struct DrainedFrames {
+    terminal: bool,
+    /// An error event after the finished answer: it and whatever follows it
+    /// are not forwarded.
+    late_failure: bool,
+}
+
+/// Note in `finish` the event that ends a finished answer, and tell whether
+/// `event` is a failure reported after one.
+fn is_late_failure(event: &Value, finish: &mut AnswerFinish) -> bool {
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
+        finish.finished_with(0, "stop");
+    }
+    responses_in_band_error(event).is_some_and(|err| finish.completes_despite(&err))
+}
+
+/// Where in `frames`, whole SSE frames, a late failure's own frame begins.
+fn late_failure_frame(frames: &[u8], finish: &mut AnswerFinish) -> Option<usize> {
+    let mut at = 0;
+    while let Some(len) = aisix_gateway::sse::find_frame_end(&frames[at..]) {
+        let event = crate::redact::frame_payload(&frames[at..at + len])
+            .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok());
+        if event.is_some_and(|event| is_late_failure(&event, finish)) {
+            return Some(at);
+        }
+        at += len;
+    }
+    None
 }
 
 /// The upstream failure a Responses-API stream event reports, if it is one:
@@ -4353,7 +4419,11 @@ where
         // only rewrites the frames that repeat a whole text.
         let mut released: Option<VerbatimWindow> = None;
         let mut first_frame_seen = upstream_ttft_ms.is_some();
-        while let Some(item) = upstream.next().await {
+        let mut finish = AnswerFinish::single(&client_facing_model);
+        // The upstream failed after its finished answer: the response ends
+        // here.
+        let mut late_failure = false;
+        while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // Accumulate, then drain every COMPLETE frame — restamped with
                 // the caller's model name — into `forward`. The client receives
@@ -4363,7 +4433,7 @@ where
                 let mut forward: Vec<u8> = Vec::new();
                 let (usage_acc, capture) = guard.parts();
                 // Under a window the capture reads what goes out.
-                let terminal = drain_responses_sse_frames(
+                let drained = drain_responses_sse_frames(
                     &mut buf,
                     usage_acc,
                     capture.filter(|_| window.is_none() && released.is_none()),
@@ -4372,7 +4442,10 @@ where
                     &client_facing_model,
                     &mark,
                     &mut forward,
+                    &mut finish,
                 );
+                let terminal = drained.terminal;
+                late_failure = drained.late_failure;
                 // Bound the frame buffer: the happy path drains complete frames
                 // above so `buf` only holds a partial trailing frame. A
                 // non-conformant upstream streaming bytes without a blank-line
@@ -4476,10 +4549,15 @@ where
             }
             // A mid-stream Err is forwarded as-is.
             if let Err(e) = &item {
+                let err = crate::dispatch::reqwest_error_to_bridge(e, attempt_started);
+                if finish.completes_despite(&err) {
+                    late_failure = true;
+                    break;
+                }
                 let (usage_acc, _) = guard.parts();
                 crate::attempt::StreamFailure::record(
                     &mut usage_acc.get_or_insert_with(Default::default).failure,
-                    &crate::dispatch::reqwest_error_to_bridge(e, attempt_started),
+                    &err,
                 );
             }
             if let Some(win) = window.as_mut() {
@@ -4490,11 +4568,20 @@ where
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
-            let (usage_acc, _) = guard.parts();
-            crate::attempt::StreamFailure::record(
-                &mut usage_acc.get_or_insert_with(Default::default).failure,
-                &e,
-            );
+            if finish.completes_despite(&e) {
+                late_failure = true;
+            } else {
+                let (usage_acc, _) = guard.parts();
+                crate::attempt::StreamFailure::record(
+                    &mut usage_acc.get_or_insert_with(Default::default).failure,
+                    &e,
+                );
+            }
+        }
+        if late_failure {
+            // The terminal event already went by; a frame left unfinished
+            // after it is part of the failure.
+            buf.clear();
         }
         // A non-conformant upstream can end without terminating its last
         // frame. Those bytes were never forwarded (they are still the partial
@@ -4523,6 +4610,7 @@ where
                     &client_facing_model,
                     &mark,
                     &mut tail,
+                    &mut finish,
                 );
                 tail.append(&mut buf);
             }
@@ -4576,7 +4664,7 @@ where
             buf.extend_from_slice(pad);
             let mut drained: Vec<u8> = Vec::new();
             let (usage_acc, capture) = guard.parts();
-            let terminal = drain_responses_sse_frames(
+            let DrainedFrames { terminal, .. } = drain_responses_sse_frames(
                 &mut buf,
                 usage_acc,
                 capture.filter(|_| released.is_none()),
@@ -4585,6 +4673,7 @@ where
                 &client_facing_model,
                 &mark,
                 &mut drained,
+                &mut finish,
             );
             let mut tail = match drained.len().checked_sub(pad.len()) {
                 // Drop only the bytes this branch appended.
@@ -8646,6 +8735,7 @@ data: [DONE]\n\n";
             "client-facing",
             &Default::default(),
             &mut out,
+            &mut super::AnswerFinish::single("client-facing"),
         );
         let usage = acc.expect("the terminal frame must be parsed");
         assert_eq!(usage.prompt_tokens, 4321);
@@ -8666,7 +8756,9 @@ data: [DONE]\n\n";
                 "client-facing",
                 &Default::default(),
                 &mut Vec::new(),
+                &mut super::AnswerFinish::single("client-facing"),
             )
+            .terminal
         };
         assert!(!drain(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n"
@@ -8697,6 +8789,7 @@ data: [DONE]\n\n";
             "client-facing",
             &Default::default(),
             &mut out,
+            &mut super::AnswerFinish::single("client-facing"),
         );
         let usage = acc.expect("a CRLF terminal frame must be parsed");
         assert_eq!(usage.prompt_tokens, 11);

@@ -6,7 +6,9 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  metricDelta,
   pickFreePort,
+  scrapeMetrics,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -160,7 +162,7 @@ async function startMockDatadog(): Promise<MockDatadog> {
 }
 
 /**
- * Poll the intake for a UsageEvent of one model. `/v1/messages` does not
+ * Poll the intake for a UsageEvent, by default of one model. `/v1/messages` does not
  * emit the `x-aisix-call-id` response header the chat handler does, so the
  * streaming and non-streaming legs use a model each and match on that —
  * every event for a given model came from the same canned upstream, so any
@@ -168,7 +170,8 @@ async function startMockDatadog(): Promise<MockDatadog> {
  */
 async function waitForUsageEvent(
   dd: MockDatadog,
-  model: string,
+  value: string,
+  field = "aisix.requested_model",
   timeoutMs = 15_000,
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
@@ -177,12 +180,12 @@ async function waitForUsageEvent(
       // A body the mock could not decode is a harness/wire failure, not a
       // slow event — fail on it as itself instead of waiting out the poll.
       if (req.decodeError) throw new Error(req.decodeError);
-      const hit = req.logs.find((l) => l["aisix.requested_model"] === model);
+      const hit = req.logs.find((l) => l[field] === value);
       if (hit) return hit;
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`no usage event for model ${model} within ${timeoutMs}ms`);
+  throw new Error(`no usage event with ${field}=${value} within ${timeoutMs}ms`);
 }
 
 async function postMessages(
@@ -350,5 +353,289 @@ describe("/v1/messages keeps an OpenAI upstream's prompt-cache hit (AISIX-Cloud#
     expect(event["aisix.cached_prompt_tokens"]).toBe(CACHED_TOKENS);
     expect(event["gen_ai.usage.output_tokens"]).toBe(COMPLETION_TOKENS);
     expect(event["aisix.cache_read_tokens"]).toBeUndefined();
+  });
+});
+
+// An OpenAI-compatible upstream may report usage before the frame that
+// completes it. vLLM started with `--enable-force-include-usage` puts a
+// `usage` on every chunk, without `prompt_tokens_details`, and only its last
+// frame — `choices: []`, after the finish chunk — carries the cache hit. So
+// usage seen up to the finish chunk is provisional: the converted stream
+// closes on the trailing frame, or on the end of the stream when none comes.
+//
+// Every shape is driven through the endpoints that convert a chat stream
+// (`/v1/messages`, `/v1/responses`), without an output guardrail and with
+// one that holds the stream (by window, and whole), plus
+// `/v1/chat/completions`, which relays it.
+
+const P = 4823;
+const C = 4352;
+const O = 8;
+const PROVISIONAL = {
+  prompt_tokens: P,
+  total_tokens: P + O,
+  completion_tokens: O,
+  completion_tokens_details: { reasoning_tokens: O },
+};
+const FINAL = { ...PROVISIONAL, prompt_tokens_details: { cached_tokens: C, created_cache_tokens: 0 } };
+const running = (n: number) => ({ prompt_tokens: P, total_tokens: P + n, completion_tokens: n });
+
+const vllm = (choices: unknown[], usage?: unknown) =>
+  `data: ${chunk({ model: "vllm", choices, ...(usage ? { usage } : {}) })}\n\n`;
+const delta = (d: Record<string, unknown>, finish: string | null = null) => [
+  { index: 0, delta: d, finish_reason: finish },
+];
+const DONE = "data: [DONE]\n\n";
+const ANSWER = "the whole answer";
+const HEAD = [vllm(delta({ role: "assistant", content: "" })), vllm(delta({ content: ANSWER }))];
+const FINISH = vllm(delta({}, "length"), PROVISIONAL);
+
+interface Shape {
+  frames: string[];
+  /** What follows the frames: the end of the stream, a dropped connection, or silence. */
+  then: "eof" | "drop" | "stall";
+  cached: boolean;
+}
+const SHAPES: Record<string, Shape> = {
+  "finish-then-trailing": {
+    frames: [...HEAD, FINISH, vllm([], FINAL), DONE],
+    then: "eof",
+    cached: true,
+  },
+  "every-chunk": {
+    frames: [
+      vllm(delta({ role: "assistant", content: "" }), running(0)),
+      vllm(delta({ content: ANSWER }), running(4)),
+      FINISH,
+      vllm([], FINAL),
+      DONE,
+    ],
+    then: "eof",
+    cached: true,
+  },
+  "finish-only-done": { frames: [...HEAD, FINISH, DONE], then: "eof", cached: false },
+  "finish-only-eof": { frames: [...HEAD, FINISH], then: "eof", cached: false },
+  "finish-then-drop": { frames: [...HEAD, FINISH], then: "drop", cached: false },
+  "finish-then-stall": { frames: [...HEAD, FINISH], then: "stall", cached: false },
+};
+const GUARDS: Record<string, Record<string, unknown> | undefined> = {
+  plain: undefined,
+  window: { stream_processing_mode: "window" },
+  held: { stream_processing_mode: "buffer_full" },
+};
+const modelOf = (guard: string, shape: string) => `trailing-usage-${guard}-${shape}`;
+
+/** Serves the shape the request's `model` names. */
+async function startShapedUpstream(): Promise<{ baseUrl: string; close(): Promise<void> }> {
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
+    req.on("end", () => {
+      const shape = SHAPES[(JSON.parse(raw) as { model: string }).model]!;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(shape.frames.join(""));
+      if (shape.then === "eof") res.end();
+      // Let the frames leave before the connection resets.
+      if (shape.then === "drop") setTimeout(() => res.destroy(), 200);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function sseData(sse: string): Record<string, any>[] {
+  return sse
+    .split("\n")
+    .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+    .map((l) => JSON.parse(l.slice(6)) as Record<string, any>);
+}
+
+describe("usage reported before the trailing usage frame is provisional", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: Awaited<ReturnType<typeof startShapedUpstream>> | undefined;
+  let dd: MockDatadog | undefined;
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    upstream = await startShapedUpstream();
+    dd = await startMockDatadog();
+    app = await spawnApp({
+      admin: false,
+      extraEnv: { [`DD_CRED_${CREDENTIAL_REF.toUpperCase()}_API_KEY`]: DD_API_KEY },
+    });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "trailing-usage-datadog",
+      enabled: true,
+      kind: "datadog",
+      site: dd.site,
+      credential_ref: CREDENTIAL_REF,
+      service: "aisix-e2e",
+      content_mode: "metadata_only",
+    });
+    // An empty `apis` map: the endpoint has no `/v1/responses`, so that
+    // ingress is converted to Chat Completions.
+    const pk = await seed.createProviderKey({
+      display_name: "trailing-usage-pk",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+      provider: "openai",
+      adapter: "openai",
+      apis: {},
+    });
+    const models: string[] = [];
+    for (const [guard, policy] of Object.entries(GUARDS)) {
+      const guardrail = policy
+        ? await seed.createGuardrail(
+            {
+              name: `trailing-usage-${guard}`,
+              enabled: true,
+              kind: "pii",
+              hook_point: "output",
+              detectors: [{ type: "email", action: "block" }],
+              ...policy,
+            },
+            { attach: false },
+          )
+        : undefined;
+      for (const shape of Object.keys(SHAPES)) {
+        const model = await seed.createModel({
+          display_name: modelOf(guard, shape),
+          provider: "openai",
+          model_name: shape,
+          provider_key_id: pk.id,
+          stream_timeout: 1_500,
+        });
+        if (guardrail) await seed.attachGuardrailToModel(guardrail.id, model.id);
+        models.push(modelOf(guard, shape));
+      }
+    }
+    await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: models });
+    const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+    await dd?.close();
+  });
+
+  async function send(path: string, body: Record<string, unknown>) {
+    const res = await fetch(`${app!.proxyUrl}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_PLAINTEXT}` },
+      body: JSON.stringify({ stream: true, ...body }),
+    });
+    expect(res.status).toBe(200);
+    const requestId = res.headers.get("x-aisix-request-id");
+    expect(requestId).toBeTruthy();
+    return { frames: sseData(await res.text()), requestId: requestId! };
+  }
+
+  async function expectUsageEvent(requestId: string, cached: boolean) {
+    const event = await waitForUsageEvent(dd!, requestId, "aisix.request_id");
+    expect(event["http.response.status_code"]).toBe(200);
+    expect(event["gen_ai.usage.input_tokens"]).toBe(P);
+    expect(event["gen_ai.usage.output_tokens"]).toBe(O);
+    expect(event["aisix.cached_prompt_tokens"]).toBe(cached ? C : undefined);
+  }
+
+  const matrix = Object.keys(GUARDS).flatMap((guard) =>
+    Object.keys(SHAPES).map((shape) => [guard, shape] as const),
+  );
+
+  test.concurrent.for(matrix)("/v1/messages, %s, %s", async ([guard, shape], ctx) => {
+    if (!app) return ctx.skip();
+    const { cached } = SHAPES[shape]!;
+    const { frames, requestId } = await send("/v1/messages", {
+      model: modelOf(guard, shape),
+      max_tokens: 8,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    // One closing pair, and nothing after it.
+    expect(frames.map((f) => f.type)).toEqual([
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop",
+    ]);
+    expect(frames[2]!.delta.text).toBe(ANSWER);
+    expect(frames[4]!.delta.stop_reason).toBe("max_tokens");
+    expect(frames[4]!.usage).toEqual(
+      cached
+        ? { input_tokens: P - C, cache_read_input_tokens: C, output_tokens: O }
+        : { input_tokens: P, output_tokens: O },
+    );
+    await expectUsageEvent(requestId, cached);
+  });
+
+  test.concurrent.for(matrix)("/v1/responses, %s, %s", async ([guard, shape], ctx) => {
+    if (!app) return ctx.skip();
+    const { cached } = SHAPES[shape]!;
+    const { frames, requestId } = await send("/v1/responses", {
+      model: modelOf(guard, shape),
+      input: "hi",
+    });
+    const types = frames.map((f) => f.type);
+    expect(types.filter((t) => t === "response.incomplete")).toHaveLength(1);
+    expect(types.at(-1)).toBe("response.incomplete");
+    expect(types).not.toContain("error");
+    const usage = frames.at(-1)!.response.usage;
+    expect(usage.input_tokens).toBe(P);
+    expect(usage.output_tokens).toBe(O);
+    expect(usage.input_tokens_details?.cached_tokens ?? 0).toBe(cached ? C : 0);
+    await expectUsageEvent(requestId, cached);
+  });
+
+  test.concurrent.for(matrix)("/v1/chat/completions, %s, %s", async ([guard, shape], ctx) => {
+    if (!app) return ctx.skip();
+    const { cached } = SHAPES[shape]!;
+    const { frames, requestId } = await send("/v1/chat/completions", {
+      model: modelOf(guard, shape),
+      messages: [{ role: "user", content: "hi" }],
+      stream_options: { include_usage: true },
+    });
+    const reports = frames.filter((f) => f.usage);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.usage.prompt_tokens).toBe(P);
+    expect(reports[0]!.usage.prompt_tokens_details?.cached_tokens).toBe(cached ? C : undefined);
+    await expectUsageEvent(requestId, cached);
+  });
+
+  test("the cached-token metric counts the trailing frame's hit", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const path of ["/v1/messages", "/v1/responses"]) {
+      const model = modelOf("plain", "finish-then-trailing");
+      const before = await scrapeMetrics(app.metricsUrl);
+      await send(
+        path,
+        path === "/v1/messages"
+          ? { model, max_tokens: 8, messages: [{ role: "user", content: "hi" }] }
+          : { model, input: "hi" },
+      );
+      await expect
+        .poll(
+          async () =>
+            metricDelta(
+              before,
+              await scrapeMetrics(app!.metricsUrl),
+              "aisix_llm_cached_input_tokens_total",
+              { model },
+            ),
+          { timeout: 5_000 },
+        )
+        .toBe(C);
+    }
   });
 });

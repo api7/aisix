@@ -1528,7 +1528,7 @@ impl VertexBridge {
             let mut decoder = SseDecoder::new();
             let mut byte_stream = Box::pin(byte_stream);
 
-            while let Some(item) = byte_stream.next().await {
+            'outer: while let Some(item) = byte_stream.next().await {
                 let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
@@ -1543,7 +1543,7 @@ impl VertexBridge {
                         }
                         // OpenAI shim terminates with `data: [DONE]`;
                         // stop emitting on the sentinel.
-                        SseEvent::Done => {}
+                        SseEvent::Done => break 'outer,
                     }
                 }
             }
@@ -1774,7 +1774,7 @@ impl VertexBridge {
             let mut decoder = SseDecoder::new();
             let mut byte_stream = Box::pin(byte_stream);
 
-            while let Some(item) = byte_stream.next().await {
+            'outer: while let Some(item) = byte_stream.next().await {
                 let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
@@ -1789,7 +1789,7 @@ impl VertexBridge {
                         }
                         // OpenAI-compatible upstreams (Mistral / AI21)
                         // terminate with `data: [DONE]`; stop on the sentinel.
-                        SseEvent::Done => {}
+                        SseEvent::Done => break 'outer,
                     }
                 }
             }
@@ -3550,6 +3550,49 @@ mod tests {
             Some("mistral-large-2411"),
             "model id kept in the body (and the URL) on the stream path: {body}"
         );
+    }
+
+    /// `data: [DONE]` ends the stream even when the upstream leaves the
+    /// connection open: a consumer that finishes its response at the end of
+    /// the stream must not wait for the socket.
+    #[tokio::test]
+    async fn openai_shaped_streams_end_at_done_on_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for model in ["meta/llama-3.3-70b-instruct-maas", "mistral-large-2411"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let upstream = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 8192]).await;
+                let chunk = serde_json::json!({
+                    "id": "c", "object": "chat.completion.chunk", "model": "m",
+                    "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]
+                });
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+                     data: {chunk}\n\ndata: [DONE]\n\n"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                std::future::pending::<()>().await;
+            });
+
+            let bridge = VertexBridge::new().with_api_base_override(base);
+            let ctx = BridgeContext::new(
+                "req-1",
+                sample_model_with(model),
+                sample_pk_with_secret(valid_secret_json()),
+            );
+            let req = ChatFormat::new("alias", vec![ChatMessage::user("hi")]);
+            let stream = bridge.chat_stream(&req, &ctx).await.unwrap();
+            let chunks = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{model}: the stream did not end at [DONE]"));
+            assert_eq!(chunks.len(), 1);
+            upstream.abort();
+        }
     }
 
     /// D5.4 — AI21 streaming symmetry: same shared rail as Mistral, but

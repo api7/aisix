@@ -78,10 +78,10 @@ const BLOCKED_PHRASE = "a phrase the upstream never says";
 const AUDIO_ERROR_MESSAGE = "Audio transcription upstream is overloaded";
 const audioFailureStream = (text: string): OpenAiUpstreamOptions => ({
   rawStreamFrames: [
-    `data: ${JSON.stringify({ type: "transcript.text.delta", delta: text })}\r\n\r\n`,
+    // No `transcript.text.done`: an error after it no longer fails the request.
     `data: ${JSON.stringify({
-      type: "transcript.text.done",
-      text,
+      type: "transcript.text.delta",
+      delta: text,
       usage: { type: "tokens", input_tokens: 26, output_tokens: 12, total_tokens: 38 },
     })}\r\n\r\n`,
     `event: error\r\ndata: {"type":"error",\r\ndata: "error":{"code":429,"message":"${AUDIO_ERROR_MESSAGE}"}}\r\n\r\n`,

@@ -224,13 +224,23 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
     });
   }
 
-  for (const prompt of ["missing finish", "missing usage", "partial next frame", "wrong length", "missing final chunk", "gzip length"]) {
-    test(`keeps a transport error for ${prompt}`, async (ctx) => {
+  test("keeps a transport error for missing finish", async (ctx) => {
+    if (!app) return ctx.skip();
+    const body = await chat("missing finish");
+    expect(body).toContain(TEXT);
+    expect(body).toContain('"type":"transport_error"');
+    expect(body).not.toContain("data: [DONE]");
+  });
+
+  // The candidate finished before the response broke off.
+  for (const prompt of ["missing usage", "partial next frame", "wrong length", "missing final chunk", "gzip length"]) {
+    test(`finishes a finished answer despite ${prompt}`, async (ctx) => {
       if (!app) return ctx.skip();
       const body = await chat(prompt, prompt === "gzip length" ? COMPRESSED_MODEL : MODEL);
       expect(body).toContain(TEXT);
-      expect(body).toContain('"type":"transport_error"');
-      expect(body).not.toContain("data: [DONE]");
+      expect(body).toMatch(prompt === "missing usage" ? /"total_tokens":[1-9]/ : /"total_tokens":5/);
+      expect(body).toContain("data: [DONE]");
+      expect(body).not.toContain("event: error");
       if (prompt === "gzip length") expect(encoding).toBe("gzip");
     });
   }

@@ -96,6 +96,11 @@ impl ReadTimeoutSignal {
             }),
         }
     }
+
+    /// Take back an elapsed timeout that turned out not to be a failure.
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 
 /// [`with_read_timeout_bytes`], recording an elapsed read timeout on
