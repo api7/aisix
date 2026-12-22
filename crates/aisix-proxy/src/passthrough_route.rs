@@ -2058,11 +2058,15 @@ fn decoded_json_string_values_vec_where(
 
 /// The string values of a typed carrier in order; a tool call's
 /// `arguments` among them read by value
-/// ([`aisix_gateway::tool_calls::arguments_scan_text`]).
+/// ([`aisix_gateway::tool_calls::arguments_scan_text`]), never a caller
+/// `metadata` value of that name.
 fn collect_carrier_values(body: &[u8]) -> Result<String, crate::json_splice::SpliceError> {
     use crate::json_splice::PathSeg;
+    let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
     crate::json_splice::collect_scan_values_where(body, |path| {
-        Some(matches!(path.last(), Some(PathSeg::Key(k)) if k == "arguments"))
+        Some(path.split_last().is_some_and(|(last, parents)| {
+            key(last, "arguments") && !parents.iter().any(|s| key(s, "metadata"))
+        }))
     })
 }
 

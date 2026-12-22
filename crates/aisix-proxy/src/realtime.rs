@@ -2039,15 +2039,18 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
     };
     let audio_delta = !types.is_empty() && types.lines().all(|t| t.ends_with("audio.delta"));
     collect_scan_values_where(frame.as_bytes(), |p| {
+        // Caller metadata is free text under any key.
+        let metadata = p
+            .split_last()
+            .is_some_and(|(_, parents)| parents.iter().any(|s| key(s, "metadata")));
         let include = match p.split_last() {
-            Some((last, parents)) if key(last, "type") => {
-                parents.iter().any(|s| key(s, "metadata"))
-            }
+            _ if metadata => true,
+            Some((last, _)) if key(last, "type") => false,
             Some((last, [])) if key(last, "delta") => !audio_delta,
             Some((last, _)) => !key(last, "audio"),
             None => true,
         };
-        include.then(|| p.last().is_some_and(|last| key(last, "arguments")))
+        include.then(|| !metadata && p.last().is_some_and(|last| key(last, "arguments")))
     })
     .map_or(frame.into(), Into::into)
 }
@@ -2200,6 +2203,11 @@ mod tests {
             r#"{"type":"response.function_call_arguments.done","name":"f","arguments":"{\"q\":\"\\u5317\"}"}"#,
         );
         assert_eq!(args, "f\nq\n北");
+        // Caller metadata is read as sent, whatever its keys.
+        let meta = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"metadata":{"audio":"A","arguments":"true","type":"T"}}}"#,
+        );
+        assert_eq!(meta, "A\ntrue\nT");
     }
 
     #[tokio::test]
