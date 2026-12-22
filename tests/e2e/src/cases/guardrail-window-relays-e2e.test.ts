@@ -40,6 +40,7 @@ const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLW9uZSJ9.c2lnbmF0dXJlLXZhbHVlL
 const SECRET_TEXT = `${FILLER.repeat(3)}Contact ${EMAIL} for access. ${FILLER.repeat(2)}The key is ${KEY} today. ${FILLER.repeat(2)}`;
 const MASKED_TEXT = SECRET_TEXT.replace(EMAIL, "[EMAIL_REDACTED]").replace(KEY, "[API_KEY_REDACTED]");
 const CLEAN_TEXT = FILLER.repeat(12);
+const LONG_CLEAN = FILLER.repeat(52);
 const BLOCK_TEXT = `${CLEAN_TEXT}Write to the address ${EMAIL} today. ${FILLER}`;
 const MASKERS = { detectors: ["email", "api_key"].map((type) => ({ type, action: "mask" })) };
 const BLOCKER = { detectors: [{ type: "email", action: "block" }], window_size: 24, window_overlap_size: 4 };
@@ -482,6 +483,13 @@ describe("window mode on every streaming relay", () => {
       frames: RELAYS[r]!.frames(pieces(`${FILLER.repeat(4)}${"t".repeat(3_000)} end. `, 50)),
       rows: [() => ({ ...pii(), max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" })],
     };
+    // The cap bounds what is still held, not the whole response: prose four
+    // times the cap streams through window by window.
+    cases[`${r}-long`] = {
+      relay: r,
+      frames: RELAYS[r]!.frames(pieces(LONG_CLEAN, 50)),
+      rows: [() => ({ ...pii(), max_buffer_bytes: 1_000, on_buffer_exceeded: "fail_closed" })],
+    };
   }
   // (d) 100 chars, short of a window: held, while the headers and a
   // heartbeat already went out.
@@ -607,6 +615,18 @@ describe("window mode on every streaming relay", () => {
     expect(relay.text(sse.events()).length).toBeGreaterThan(0);
     expect(sse.raw).not.toContain("t".repeat(1_000));
     expect(relay.done(sse.events())).toBe(false);
+  });
+
+  test.for(WINDOWED)("%s: a response longer than max_buffer_bytes goes out whole when each window releases", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `${r}-long`, relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain("output_buffer_exceeded");
+    expect(relay.text(sse.events())).toBe(LONG_CLEAN);
+    expect(relay.done(sse.events())).toBe(true);
   });
 
   test.for(["resp-nat", "audio"])("(d) %s: status, headers and a heartbeat before the upstream ends", async (r, ctx) => {

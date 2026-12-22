@@ -65,6 +65,14 @@ struct Held {
 }
 
 impl Held {
+    /// The generated content this frame holds, as `max_buffer_bytes` counts it.
+    fn content_len(&self) -> usize {
+        match &self.class {
+            FrameClass::Text { text, .. } | FrameClass::Tool(text) => text.len(),
+            _ => 0,
+        }
+    }
+
     fn text(&self) -> Option<(&str, &str)> {
         match &self.class {
             FrameClass::Text { key, text, .. } => Some((key, text)),
@@ -258,15 +266,12 @@ impl FrameWindow {
             }
             return FrameStep::Send(out);
         }
+        let held = Held { raw, class };
         if self.hold_tools {
-            let content = match &class {
-                FrameClass::Text { text, .. } | FrameClass::Tool(text) => text.len(),
-                _ => 0,
-            };
-            self.held.hold(content, raw.len());
+            self.held.hold(held.content_len(), held.raw.len());
         }
-        self.gauge.add(raw.len());
-        self.pending.push(Held { raw, class });
+        self.gauge.add(held.raw.len());
+        self.pending.push(held);
         if let Some((max_buffer_bytes, fail_open)) = self
             .cap
             .filter(|(cap, _)| self.hold_tools && self.held.exceeds(*cap))
@@ -380,6 +385,7 @@ impl FrameWindow {
         let (whole, _) = walk(&limits);
         let frames: Vec<Held> = self.pending.drain(..whole).collect();
         self.sync_gauge();
+        self.sync_held();
         self.emit(frames, &released)
     }
 
@@ -475,6 +481,17 @@ impl FrameWindow {
             }
         }
         self.sync_gauge();
+    }
+
+    /// The cap counts what is still held, not what has gone out.
+    fn sync_held(&mut self) {
+        if !self.hold_tools {
+            return;
+        }
+        self.held = HeldBuffer::default();
+        for h in &self.pending {
+            self.held.hold(h.content_len(), h.raw.len());
+        }
     }
 
     fn sync_gauge(&mut self) {
@@ -836,5 +853,61 @@ mod tests {
             distribute(&texts, "x [E] y z [E]"),
             vec!["x [E] y ", "z [E]"]
         );
+    }
+
+    fn text_class(v: &serde_json::Value) -> FrameClass {
+        match v.get("t").and_then(serde_json::Value::as_str) {
+            Some(t) => FrameClass::Text {
+                key: "0".to_owned(),
+                text: t.to_owned(),
+                path: &["t"],
+            },
+            None => FrameClass::Other,
+        }
+    }
+
+    fn synth(text: String) -> ChatResponse {
+        ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: String::new(),
+            model: String::new(),
+            message: aisix_gateway::ChatMessage::assistant(text),
+            finish_reason: aisix_gateway::FinishReason::Stop,
+            usage: aisix_gateway::UsageStats::new(0, 0),
+            service_tier: None,
+        }
+    }
+
+    /// Under a `hold_tail` window the cap bounds what is still held, so a
+    /// response many times the cap streams through when each window
+    /// releases.
+    #[tokio::test]
+    async fn the_cap_counts_what_is_still_held_not_what_went_out() {
+        use aisix_core::models::GuardrailHookPoint;
+        use aisix_guardrails::{builtin_rule, PiiAction, PiiGuardrail};
+        let cap = 64;
+        let chain: Arc<dyn Guardrail> = Arc::new(
+            PiiGuardrail::new(
+                vec![builtin_rule("email", PiiAction::Mask).unwrap()],
+                GuardrailHookPoint::Output,
+                cap,
+                false,
+            )
+            .with_stream_window(16, 4),
+        );
+        let policy = chain.stream_output_policy();
+        let mut w = FrameWindow::new(&chain, &policy, text_class).unwrap();
+        let (mut hits, mut bypass) = (Vec::new(), String::new());
+        let mut sent = 0;
+        for _ in 0..40 {
+            let frame = format!("data: {}\n\n", serde_json::json!({"t": "hello world "}));
+            let (out, end) = w
+                .offer_all(frame.as_bytes(), synth, &mut hits, &mut bypass)
+                .await;
+            assert!(end.is_none(), "refused after {sent} bytes went out");
+            sent += out.len();
+        }
+        assert!(sent > cap * 4, "only {sent} bytes went out");
     }
 }
