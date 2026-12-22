@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   agentClaims,
   EtcdClient,
+  legacyIds,
   SeedClient,
   spawnApp,
   startMockIdp,
@@ -16,7 +17,9 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // E2E: files, batches, fine-tuning jobs and videos belong to the API key
 // that created them. An id the gateway hands out works for that key and for
 // other keys of its team, and for nobody else; a provider's raw id and the
-// unsigned id shape of earlier releases are not accepted at all. Lists are
+// unsigned id shape of earlier releases are not accepted at all. One object
+// keeps one id across create, retrieve and list, and the ids, owner tokens
+// and cursors the previous sealing issued keep working. Lists are
 // narrowed the same way, `GET /v1/files` is refused, a completed batch is
 // billed to its creator whoever observes it, and without a signing key the
 // surface is unavailable rather than open.
@@ -51,6 +54,8 @@ interface StoredBatch {
 interface JobsUpstream {
   baseUrl: string;
   received: { method: string; path: string; query: string; body: string }[];
+  /** A batch the provider holds, newest first, as if created elsewhere. */
+  addBatch(batch: StoredBatch): void;
   close(): Promise<void>;
 }
 
@@ -176,6 +181,7 @@ async function startJobsUpstream(): Promise<JobsUpstream> {
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     received,
+    addBatch: (batch) => void batches.unshift(batch),
     close: () =>
       new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
   };
@@ -189,6 +195,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
   let etcdReachable = false;
   const keyIds = {} as Record<Caller, string>;
   let jwtKeyId = "";
+  let videoModelId = "";
 
   const call = (who: Caller, method: string, path: string, body?: unknown) =>
     fetch(`${app!.proxyUrl}${path}`, {
@@ -263,12 +270,12 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
         provider_key_id: pk.id,
       });
     }
-    await seed.createModel({
+    videoModelId = (await seed.createModel({
       display_name: "owner-video",
       provider: "openai",
       model_name: "sora-2-mock",
       provider_key_id: pk.id,
-    });
+    })).id;
     // A token caller of team-1, whose `department` tag its token sets.
     idp = await startMockIdp();
     await seed.createOidcProvider({
@@ -377,9 +384,10 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     if (!etcdReachable || !app) return ctx.skip();
     const unsigned = `aisix-${Buffer.from("file-1;model,owner-m").toString("base64url")}`;
     const genuine = await upload("a", "owner-m");
-    const sealed = Buffer.from(genuine.slice("aisix-".length), "base64url");
+    expect(genuine).toMatch(/^aisix-v2\.[A-Za-z0-9_-]+$/);
+    const sealed = Buffer.from(genuine.slice("aisix-v2.".length), "base64url");
     sealed[sealed.length - 1] ^= 1;
-    const tampered = `aisix-${sealed.toString("base64url")}`;
+    const tampered = `aisix-v2.${sealed.toString("base64url")}`;
 
     const refused = await upstreamCallsDuring(async () => {
       for (const id of ["file-1", unsigned, tampered]) {
@@ -459,7 +467,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     const sentToProvider = upstream!.received.filter((r) => r.method === "POST" && r.path === "/v1/batches").at(-1)!;
     const ownerToken: string = JSON.parse(sentToProvider.body).metadata.aisix_owner;
     for (const opaque of [batch.id.slice("aisix-".length), ownerToken]) {
-      const decoded = Buffer.from(opaque, "base64url").toString("latin1");
+      const decoded = Buffer.from(opaque.replace(/^v2\./, ""), "base64url").toString("latin1");
       for (const identity of ["alice", "owner-idp", "claim-dept", jwtKeyId]) {
         expect(decoded, opaque).not.toContain(identity);
       }
@@ -571,6 +579,85 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
 
     // Another key's id is not a cursor.
     expect((await call("e", "GET", `/v1/batches?model=owner-m&after=${encodeURIComponent(teamA.id)}`)).status).toBe(404);
+  });
+
+  test("an object keeps one id across create, retrieve and list", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const file = await upload("a", "owner-m");
+    const retrievedFile = await call("a", "GET", `/v1/files/${file}`);
+    expect(retrievedFile.status).toBe(200);
+    expect(((await retrievedFile.json()) as { id: string }).id).toBe(file);
+
+    const batch = await createBatch("a", file);
+    for (const who of ["a", "b"] as const) {
+      const retrieved = await call(who, "GET", `/v1/batches/${batch.id}`);
+      expect(retrieved.status, who).toBe(200);
+      expect(((await retrieved.json()) as { id: string }).id, who).toBe(batch.id);
+    }
+    const listed = await call("b", "GET", "/v1/batches?model=owner-m");
+    expect(listed.status).toBe(200);
+    const ids = ((await listed.json()) as { data: { id: string }[] }).data.map((b) => b.id);
+    expect(ids.filter((id) => id === batch.id)).toHaveLength(1);
+  });
+
+  test("ids, owner tokens and cursors the previous sealing issued keep working", async (ctx) => {
+    if (!etcdReachable || !app || !upstream) return ctx.skip();
+    // A file id, a batch id and a video id handed to key A (team-1) before
+    // the upgrade.
+    const file = legacyIds.jobId("file-legacy-1", "owner-m", keyIds.a, "team-1", SECRET);
+    const video = legacyIds.videoId(videoModelId, "owner-video", "video_legacy_1", keyIds.a, "team-1", SECRET);
+    const reached = await upstreamCallsDuring(async () => {
+      for (const who of ["a", "b"] as const) {
+        expect((await call(who, "GET", `/v1/files/${file}`)).status, who).toBe(200);
+        expect((await call(who, "GET", `/v1/videos/${video}`)).status, who).toBe(200);
+      }
+    });
+    expect(reached.map((r) => r.path)).toEqual([
+      "/v1/files/file-legacy-1",
+      "/v1/videos/video_legacy_1",
+      "/v1/files/file-legacy-1",
+      "/v1/videos/video_legacy_1",
+    ]);
+    // Still owned: another team's key is refused.
+    const refused = await upstreamCallsDuring(async () => {
+      expect((await call("d", "GET", `/v1/files/${file}`)).status).toBe(404);
+      expect((await call("d", "GET", `/v1/videos/${video}`)).status).toBe(404);
+    });
+    expect(refused).toEqual([]);
+
+    // A batch key C created before the upgrade, listed by its owner token.
+    const listOfC = async () => {
+      const res = await call("c", "GET", "/v1/batches?model=owner-m");
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { data: { id: string }[] }).data.map((b) => b.id);
+    };
+    const before = await listOfC();
+    upstream.addBatch({
+      id: "batch-legacy-owner",
+      object: "batch",
+      status: "in_progress",
+      endpoint: "/v1/chat/completions",
+      input_file_id: "file-legacy-2",
+      output_file_id: "file-out-legacy-2",
+      metadata: { aisix_owner: legacyIds.ownerToken("owner-m", keyIds.c, null, SECRET) },
+    });
+    const added = (await listOfC()).filter((id) => !before.includes(id));
+    expect(added).toHaveLength(1);
+    const retrieved = await upstreamCallsDuring(async () => {
+      expect((await call("c", "GET", `/v1/batches/${added[0]}`)).status).toBe(200);
+    });
+    expect(retrieved.map((r) => r.path)).toEqual(["/v1/batches/batch-legacy-owner"]);
+    const listD = await call("d", "GET", "/v1/batches?model=owner-m");
+    expect(((await listD.json()) as { data: unknown[] }).data).toEqual([]);
+
+    // A list cursor issued to key C resumes where it pointed.
+    const cursor = legacyIds.cursor("batch-legacy-owner", keyIds.c, SECRET);
+    const resumed = await upstreamCallsDuring(async () => {
+      const res = await call("c", "GET", `/v1/batches?model=owner-m&after=${encodeURIComponent(cursor)}`);
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+    });
+    expect(new URLSearchParams(resumed[0]!.query).get("after")).toBe("batch-legacy-owner");
   });
 
   test("a list that observes a completed batch bills it to its creator", async (ctx) => {

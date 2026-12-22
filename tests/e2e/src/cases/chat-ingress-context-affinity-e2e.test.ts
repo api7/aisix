@@ -315,7 +315,7 @@ describe("context affinity on every chat ingress", () => {
     test(`${path}: state carried in an envelope keeps the conversation on the key that issued it`, async (ctx) => {
       if (!app) return ctx.skip();
       const first = await post(path, carried.first);
-      expect(carried.envelope(first)).toMatch(/^aisix_enc_v1:state_v1\./);
+      expect(carried.envelope(first)).toMatch(/^aisix_enc_v1:state_v2\./);
       const origin = received.at(-1)!.member;
       for (let i = 0; i < FOLLOW_UPS; i++) {
         const sent = received.length;
@@ -368,7 +368,7 @@ describe("context affinity on every chat ingress", () => {
     if (!app) return ctx.skip();
     const first = await post("/v1/responses", INGRESSES["/v1/responses"].first("claude-group"));
     const reasoning = first.output.find((i: any) => i.type === "reasoning");
-    expect(reasoning?.encrypted_content).toMatch(/^aisix_enc_v1:state_v1\./);
+    expect(reasoning?.encrypted_content).toMatch(/^aisix_enc_v1:state_v2\./);
     const sent = received.length;
     for (let i = 0; i < FOLLOW_UPS; i++) {
       await post("/v1/responses", INGRESSES["/v1/responses"].followUp("claude-group", first));

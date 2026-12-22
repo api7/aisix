@@ -350,7 +350,7 @@ describe.each([
     // envelope the reasoning item carries for the caller to replay, so they
     // are readable nowhere in the stream.
     const reasoning = completed.response.output.find((i: any) => i.type === "reasoning");
-    expect(reasoning.encrypted_content).toMatch(/^aisix_enc_v1:state_v1\.[A-Za-z0-9_-]+$/);
+    expect(reasoning.encrypted_content).toMatch(/^aisix_enc_v1:state_v2\.[A-Za-z0-9_-]+$/);
     expectNoOpaqueReasoning(raw);
     expect(raw).not.toContain(Buffer.from(REDACTED, "base64").toString());
   });

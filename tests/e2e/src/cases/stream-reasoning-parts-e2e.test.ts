@@ -300,7 +300,7 @@ describe("streamed reasoning content parts", () => {
       // The upstream's signature is not a Claude signature; the block
       // carries it sealed for the provider key that returned it.
       expect(messagesBlocks(raw), raw).toEqual([
-        { type: "thinking", thinking: THINKING, signature: expect.stringMatching(/^aisix_enc_v1:state_v1\./) },
+        { type: "thinking", thinking: THINKING, signature: expect.stringMatching(/^aisix_enc_v1:state_v2\./) },
         { type: "text", text: ANSWER },
       ]);
     },
