@@ -1068,10 +1068,7 @@ fn assets_input(state: &Json, req: &Request) -> Result<Json, String> {
         .build(req.assets.iter().map(|(name, _)| name))
         .map_err(|e| format!("the asset names cannot be matched: {e}"))?;
     for q in &req.questions {
-        if let Some(hit) = question_texts(q)
-            .iter()
-            .find_map(|t| names.find(t.as_str()))
-        {
+        if let Some(hit) = question_texts(q).into_iter().find_map(|t| names.find(t)) {
             return Err(format!(
                 "asset `{}` is referenced by a question, which cannot carry an image when \
                  the model is served by OpenAI; reference assets from `state` only",
@@ -1202,27 +1199,32 @@ fn input_text(text: &str) -> Json {
     ])
 }
 
-/// The question's own text: its instructions and criteria.
-fn question_texts(q: &Question) -> Vec<String> {
-    let mut texts: Vec<String> = q.instructions.iter().map(Json::text).collect();
-    match &q.kind {
-        Kind::Predicate { criteria } => texts.extend(
-            criteria
-                .iter()
-                .flatten()
-                .filter(|(_, rule)| !matches!(rule, Json::Null))
-                .map(|(_, rule)| rule.text()),
-        ),
-        Kind::Choice(options) => {
-            for o in options {
-                texts.push(o.value.key());
-                texts.extend(o.description.iter().map(Json::text));
-            }
+/// The string values of a question's instructions and criteria, at any
+/// depth. Object keys, including choice options, are not among them.
+fn question_texts(q: &Question) -> Vec<&str> {
+    fn strings<'a>(v: &'a Json, out: &mut Vec<&'a str>) {
+        match v {
+            Json::String(s) => out.push(s),
+            Json::Array(items) => items.iter().for_each(|i| strings(i, out)),
+            Json::Object(members) => members.iter().for_each(|(_, v)| strings(v, out)),
+            _ => {}
         }
+    }
+    let mut texts = Vec::new();
+    q.instructions.iter().for_each(|i| strings(i, &mut texts));
+    match &q.kind {
+        Kind::Predicate { criteria } => criteria
+            .iter()
+            .flatten()
+            .for_each(|(_, rule)| strings(rule, &mut texts)),
+        Kind::Choice(options) => options
+            .iter()
+            .filter_map(|o| o.description.as_ref())
+            .for_each(|d| strings(d, &mut texts)),
         Kind::Score(levels) => {
             for l in levels {
-                texts.push(l.label.text());
-                texts.extend(l.description.clone());
+                strings(&l.label, &mut texts);
+                texts.extend(l.description.as_deref());
             }
         }
         Kind::Box => {}
@@ -2608,13 +2610,44 @@ mod tests {
 
     #[test]
     fn systemone_assets_a_question_names_or_nothing_names_are_refused() {
-        let in_question = parse_systemone_request(&parse(
-            r#"{"state":"see img1","assets":{"img1":{"format":"png","data_base64":"iVBO"}},
-                "questions":{"q":{"type":"choice","criteria":{"like img1":null,"other":null}}}}"#,
-        ))
-        .unwrap();
-        let err = to_decisions_request("gpt", &in_question).unwrap_err();
-        assert!(err.contains("`img1`") && err.contains("question"), "{err}");
+        // A string value anywhere in a question's instructions or criteria.
+        for question in [
+            r#"{"type":"choice","criteria":{"like":"as in img1","other":null}}"#,
+            r#"{"type":"noul","instructions":{"hint":["see img1"]}}"#,
+            r#"{"type":"score","criteria":["low","img1"]}"#,
+        ] {
+            let in_question = parse_systemone_request(&parse(&format!(
+                r#"{{"state":"see img1","assets":{{"img1":{{"format":"png","data_base64":"iVBO"}}}},
+                    "questions":{{"q":{question}}}}}"#
+            )))
+            .unwrap();
+            let err = to_decisions_request("gpt", &in_question).unwrap_err();
+            assert!(
+                err.contains("`img1`") && err.contains("question"),
+                "{question}: {err}"
+            );
+        }
+
+        // Object keys are not references: a choice option or an instructions
+        // key naming an asset stays text.
+        let key_only = |state: &str| {
+            parse_systemone_request(&parse(&format!(
+                r#"{{"state":"{state}","assets":{{"img1":{{"format":"png","data_base64":"iVBO"}}}},
+                    "questions":{{"q":{{"type":"choice","instructions":{{"img1":"pick"}},
+                    "criteria":{{"like img1":null,"other":null}}}}}}}}"#
+            )))
+            .unwrap()
+        };
+        let out = to_value(&to_decisions_request("gpt", &key_only("see img1")).unwrap());
+        assert_eq!(
+            out["questions"][0]["choices"][0]["value"], "like img1",
+            "{out}"
+        );
+        let err = to_decisions_request("gpt", &key_only("no image")).unwrap_err();
+        assert!(
+            err.contains("`img1`") && err.contains("not referenced"),
+            "{err}"
+        );
 
         let unreferenced = parse_systemone_request(&parse(
             r#"{"state":"see img1","assets":{"img1":{"format":"png","data_base64":"iVBO"},
