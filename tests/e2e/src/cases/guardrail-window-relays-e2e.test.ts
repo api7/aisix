@@ -282,6 +282,16 @@ const RELAYS: Record<string, Relay> = {
     done: () => false,
     refusal: openAiRefusal,
   },
+  "route-resp": {
+    provider: "openai",
+    route: true,
+    frames: responsesFrames,
+    path: "/v1/responses",
+    body: (model) => json({ model, stream: true, input: "report" }),
+    text: responsesText,
+    done: (ev) => ev.some((e) => e.type === "response.completed"),
+    refusal: responsesRefusal,
+  },
   // A route whose body has no known envelope: each frame is a bare JSON
   // string, scanned decoded and captured as its JSON source.
   "route-raw": {
@@ -1466,6 +1476,22 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     },
   };
   Object.assign(cases, flagged);
+  // A Responses call's `.done` repeats the arguments its deltas carried:
+  // they count once against the cap, which they fit once but not twice.
+  const LONG_ARGS = JSON.stringify({ q: "v".repeat(300) });
+  cases["route-resp-done"] = {
+    relay: "route-resp",
+    frames: [
+      resp[0]!,
+      rev("response.output_item.added", { output_index: 0, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_foo", arguments: "" } }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: LONG_ARGS.slice(0, 100) }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: LONG_ARGS.slice(100) }),
+      rev("response.function_call_arguments.done", { item_id: "fc_1", output_index: 0, name: "do_foo", arguments: LONG_ARGS }),
+      rev("response.output_item.added", { output_index: 1, item: { id: "fc_2", type: "function_call", call_id: "call_2", name: "bar_x", arguments: "" } }),
+      resp.at(-1)!,
+    ],
+    rows: [(u: string) => azure(u, 1_000, { max_buffer_bytes: 500 })],
+  };
   let env: Awaited<ReturnType<typeof seedCases>>;
 
   beforeAll(async () => {
@@ -1499,6 +1525,7 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     expect(sse.raw).toContain("bar_x");
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
     const scanned = env.calls[alias]![0]!;
+    if (alias === "route-resp-done") return;
     // A passthrough route scans each source carrier on its own.
     if (alias === "route-tools") expect(scanned, JSON.stringify(scanned)).toEqual(expect.arrayContaining(["do_foo", "bar_x", "q\nSPLITVALUE"]));
     else expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
