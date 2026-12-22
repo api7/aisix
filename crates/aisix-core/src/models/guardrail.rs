@@ -318,11 +318,10 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where only the
-    /// tool calls past the cap go out unscanned and text is still scanned by
-    /// window. Counts the generated content that is held (assistant text,
-    /// tool-call arguments, and reasoning when it is held); SSE and JSON
-    /// framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where the tool
+    /// calls go out unscanned and text is still scanned by window. Counts
+    /// the assistant text and tool-call arguments that are held, and in
+    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -457,11 +456,10 @@ pub struct AliyunTextModerationConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where only the
-    /// tool calls past the cap go out unscanned and text is still scanned by
-    /// window. Counts the generated content that is held (assistant text,
-    /// tool-call arguments, and reasoning when it is held); SSE and JSON
-    /// framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where the tool
+    /// calls go out unscanned and text is still scanned by window. Counts
+    /// the assistant text and tool-call arguments that are held, and in
+    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -563,11 +561,10 @@ pub struct AliyunAiGuardrailConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where only the
-    /// tool calls past the cap go out unscanned and text is still scanned by
-    /// window. Counts the generated content that is held (assistant text,
-    /// tool-call arguments, and reasoning when it is held); SSE and JSON
-    /// framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where the tool
+    /// calls go out unscanned and text is still scanned by window. Counts
+    /// the assistant text and tool-call arguments that are held, and in
+    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -685,11 +682,10 @@ pub struct PiiConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where only the
-    /// tool calls past the cap go out unscanned and text is still scanned by
-    /// window. Counts the generated content that is held (assistant text,
-    /// tool-call arguments, and reasoning when it is held); SSE and JSON
-    /// framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where the tool
+    /// calls go out unscanned and text is still scanned by window. Counts
+    /// the assistant text and tool-call arguments that are held, and in
+    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1188,11 +1184,10 @@ pub struct CustomConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where only the
-    /// tool calls past the cap go out unscanned and text is still scanned by
-    /// window. Counts the generated content that is held (assistant text,
-    /// tool-call arguments, and reasoning when it is held); SSE and JSON
-    /// framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where the tool
+    /// calls go out unscanned and text is still scanned by window. Counts
+    /// the assistant text and tool-call arguments that are held, and in
+    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
