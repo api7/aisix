@@ -2524,12 +2524,12 @@ fn redact_responses_sse_with(
         let Some(data) = frame.data.as_mut() else {
             continue;
         };
-        // A frame that only repeats texts the relay already holds whole, each
-        // as a string of its own, is left as it is: the relay rewrites such a
-        // string to what the client received, and scanning it again would
-        // rescan the whole response once per such frame and count each value
-        // again. A text inside another string (encoded tool arguments) is
-        // beyond that rewrite, so its frame is masked here.
+        // A frame that only repeats message texts the relay already holds
+        // whole is left as it is: the relay rewrites each to what the client
+        // received, and scanning it again would rescan the whole response
+        // once per such frame and count each value again. A frame carrying a
+        // tool call is masked here, since that rewrite cannot reach a text
+        // inside its encoded arguments.
         if let Some(known) = echoes_of {
             let collector = SegmentCollector::default();
             redact_responses_aggregate(
@@ -2538,12 +2538,8 @@ fn redact_responses_sse_with(
                 &mut data.clone(),
                 &mut RedactionCounts::new(),
             );
-            let mut strings = std::collections::HashSet::new();
-            string_values(data, &mut strings);
-            if collector
-                .take()
-                .iter()
-                .all(|s| known.contains(&s.text) && strings.contains(s.text.as_str()))
+            if repeats_only_message_text(data)
+                && collector.take().iter().all(|s| known.contains(&s.text))
             {
                 continue;
             }
@@ -2571,15 +2567,30 @@ fn redact_responses_sse_with(
     Some((out, counts))
 }
 
-/// Every string value in `v`.
-fn string_values<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
-    match v {
-        Value::String(s) => {
-            out.insert(s);
+/// Whether a Responses aggregate event carries text only where a message
+/// does (its text and refusal parts), never inside a tool call's input or
+/// encoded arguments.
+fn repeats_only_message_text(data: &Value) -> bool {
+    let is_message = |item: &Value| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("message" | "reasoning")
+        )
+    };
+    match data.get("type").and_then(Value::as_str).unwrap_or("") {
+        "response.output_text.done"
+        | "response.refusal.done"
+        | "response.content_part.added"
+        | "response.content_part.done" => true,
+        "response.output_item.added" | "response.output_item.done" => {
+            data.get("item").is_some_and(is_message)
         }
-        Value::Array(items) => items.iter().for_each(|i| string_values(i, out)),
-        Value::Object(map) => map.values().for_each(|i| string_values(i, out)),
-        _ => {}
+        "response.completed" | "response.incomplete" | "response.failed" => data
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().all(is_message)),
+        _ => false,
     }
 }
 
@@ -3627,14 +3638,20 @@ mod tests {
         let raw = concat!(
             "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"\\\"mail a@x.com ok\\\"\"}\n\n",
             "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"mail a@x.com ok\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"mail a@x.com ok\"}]},{\"type\":\"function_call\",\"name\":\"q\",\"arguments\":\"{\\\"q\\\":\\\"mail a@x.com ok\\\"}\"}]}}\n\n",
         );
         let known = std::collections::BTreeSet::from(["mail a@x.com ok".to_owned()]);
         let (out, _) =
             redact_responses_sse_after_deltas(chain.as_ref(), raw.as_bytes(), &known).unwrap();
         let out = String::from_utf8(out).unwrap();
-        let (args, text) = out.split_once("response.output_text.done").unwrap();
+        let (args, rest) = out.split_once("response.output_text.done").unwrap();
+        let (text, completed) = rest.split_once("response.completed").unwrap();
         assert!(!args.contains("a@x.com"), "the arguments are masked: {out}");
-        // The repeated text is left for the relay to rewrite.
+        assert!(
+            !completed.contains("a@x.com"),
+            "the completed tool call is masked: {out}"
+        );
+        // The repeated message text is left for the relay to rewrite.
         assert!(text.contains("mail a@x.com ok"), "{out}");
     }
 
