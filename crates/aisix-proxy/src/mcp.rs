@@ -2105,7 +2105,9 @@ mod tests {
         assert_eq!(read(serde_json::json!("SECRET")), vec!["SECRET"]);
         assert_eq!(read(serde_json::json!(["a", {"b": "c"}])), vec!["a", "c"]);
         assert_eq!(
-            read(serde_json::json!({"content": [{"type": "image", "data": "QUJD"}], "structuredContent": {"n": 7}})),
+            read(
+                serde_json::json!({"content": [{"type": "image", "data": "QUJD"}], "structuredContent": {"n": 7}})
+            ),
             vec!["7"]
         );
     }
