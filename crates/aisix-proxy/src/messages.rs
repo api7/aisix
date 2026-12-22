@@ -4586,8 +4586,13 @@ fn drain_anthropic_sse_frames_sealed(
     finish: &mut crate::answer_finish::AnswerFinish,
 ) -> DrainedFrames {
     let mut message_stop = false;
-    while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
-        let frame: Vec<u8> = buf.drain(..end).collect();
+    // Frames are read in place and their bytes dropped from `buf` once, at
+    // the end: a chunk of many frames would otherwise shift its remainder
+    // down once per frame.
+    let mut taken = 0;
+    while let Some(end) = aisix_gateway::sse::find_frame_end(&buf[taken..]) {
+        let frame = buf[taken..taken + end].to_vec();
+        taken += end;
         // The frame's WHOLE payload, not just its first `data:` line: this
         // is what feeds `response_text`, the text the end-of-stream output
         // guardrail scans, and a payload split over several `data:` lines
@@ -4642,6 +4647,7 @@ fn drain_anthropic_sse_frames_sealed(
             None => out.extend_from_slice(&frame),
         }
     }
+    buf.drain(..taken);
     DrainedFrames {
         message_stop,
         late_failure: false,
@@ -7517,6 +7523,38 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         assert!(drain(
             b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         ));
+    }
+
+    /// Draining a chunk of many frames is linear in its bytes: shifting the
+    /// remainder of `buf` down once per frame would move ~n²/2 bytes here,
+    /// terabytes, where reading in place takes about a second unoptimised.
+    /// Every complete frame is forwarded and the unfinished one stays.
+    #[test]
+    fn draining_one_large_chunk_is_linear() {
+        use super::{drain_anthropic_sse_frames, AnthropicStreamUsage};
+
+        let frame: &[u8] = b": keep-alive ping from the upstream\n\n";
+        let count = 1_000_000;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = frame.repeat(count);
+            buf.extend_from_slice(b"data: {\"type\"");
+            let mut out = Vec::new();
+            drain_anthropic_sse_frames(
+                &mut buf,
+                &mut AnthropicStreamUsage::default(),
+                std::time::Instant::now(),
+                &mut false,
+                "gw-alias",
+                &mut out,
+            );
+            let _ = tx.send((buf, out));
+        });
+        let (buf, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("draining a large chunk did not finish in linear time");
+        assert_eq!(buf, b"data: {\"type\"");
+        assert_eq!(out, frame.repeat(count));
     }
 
     #[test]
