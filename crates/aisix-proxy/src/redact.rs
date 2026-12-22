@@ -573,6 +573,37 @@ fn apply_to_string(
     }
 }
 
+/// Replace the token log probabilities an object carries beside a text an
+/// output rewrite changed, so a masked value does not come back through
+/// them: `empty` is the wire's empty value (`null` where the field is
+/// nullable, `[]` where it is an array). An absent or `null` field is left
+/// as it is.
+pub(crate) fn drop_logprobs_beside(obj: &mut Value, empty: Value) {
+    if let Some(slot) = obj.get_mut("logprobs").filter(|v| !v.is_null()) {
+        *slot = empty;
+    }
+}
+
+/// [`apply_to_value_string`] on `obj[key]`, then [`drop_logprobs_beside`]
+/// when it changed the text.
+fn apply_to_text_beside_logprobs(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    obj: &mut Value,
+    key: &str,
+    empty: Value,
+    counts: &mut RedactionCounts,
+) {
+    let Some(text) = obj.get_mut(key) else {
+        return;
+    };
+    let before = text.as_str().map(str::to_owned);
+    apply_to_value_string(chain, dir, text, counts);
+    if before.as_deref() != text.as_str() {
+        drop_logprobs_beside(obj, empty);
+    }
+}
+
 /// Rewrite a `Value::String` in place (helper for JSON-tree walking).
 fn apply_to_value_string(
     chain: &dyn Guardrail,
@@ -1086,8 +1117,23 @@ fn redact_responses_item(
                         }
                         _ => None,
                     };
-                    if let Some(field) = field.and_then(|field| part.get_mut(field)) {
-                        apply_to_value_string(chain, dir, field, counts);
+                    match field {
+                        // A response part whose text this rewrites loses the
+                        // log probabilities of that text.
+                        Some(field) if !dir.is_input() => apply_to_text_beside_logprobs(
+                            chain,
+                            dir,
+                            part,
+                            field,
+                            Value::Array(Vec::new()),
+                            counts,
+                        ),
+                        Some(field) => {
+                            if let Some(slot) = part.get_mut(field) {
+                                apply_to_value_string(chain, dir, slot, counts);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1339,9 +1385,14 @@ pub fn redact_transcription_response(
     }
     let mut counts = RedactionCounts::new();
     if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
-        if let Some(text) = json.get_mut("text") {
-            apply_to_value_string(chain, Direction::Output, text, &mut counts);
-        }
+        apply_to_text_beside_logprobs(
+            chain,
+            Direction::Output,
+            &mut json,
+            "text",
+            Value::Array(Vec::new()),
+            &mut counts,
+        );
         if let Some(Value::Array(segments)) = json.get_mut("segments") {
             for seg in segments {
                 if let Some(text) = seg.get_mut("text") {
@@ -1367,9 +1418,14 @@ pub fn redact_completions_response(chain: &dyn Guardrail, body: &mut Value) -> R
     }
     if let Some(Value::Array(choices)) = body.get_mut("choices") {
         for choice in choices {
-            if let Some(text) = choice.get_mut("text") {
-                apply_to_value_string(chain, Direction::Output, text, &mut counts);
-            }
+            apply_to_text_beside_logprobs(
+                chain,
+                Direction::Output,
+                choice,
+                "text",
+                Value::Null,
+                &mut counts,
+            );
         }
     }
     counts
@@ -1386,7 +1442,20 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
     if !chain.redacts_output() {
         return counts;
     }
-    for message in resp.messages_mut() {
+    // A choice whose text this rewrites loses the log probabilities of
+    // that text.
+    let mut rewritten: Vec<usize> = Vec::new();
+    let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
+        resp.more_choices
+            .iter_mut()
+            .map(|c| (&mut c.message, &mut c.logprobs)),
+    );
+    for (position, (message, logprobs)) in choices.enumerate() {
+        let before = (
+            message.content.clone(),
+            message.content_blocks.clone(),
+            message.extra.get("refusal").cloned(),
+        );
         if let Some(content) = message.content.as_mut() {
             apply_to_string(chain, Direction::Output, content, &mut counts);
         } else if let Some(parts) = message.content_blocks.as_mut() {
@@ -1412,11 +1481,34 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
                 *s = owned;
             }
         }
+        let after = (
+            &message.content,
+            &message.content_blocks,
+            message.extra.get("refusal"),
+        );
+        if (&before.0, &before.1, before.2.as_ref()) != after {
+            if logprobs.as_ref().is_some_and(|v| !v.is_null()) {
+                *logprobs = Some(Value::Null);
+            }
+            rewritten.push(position);
+        }
+    }
+    for position in rewritten {
+        crate::gemini::native::drop_native_logprobs(&mut resp.message.extra, position);
     }
     counts
 }
 
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
+
+/// A chunk whose text an output rewrite changed loses the log probabilities
+/// of that text: `null` on the chunk, and none on a native Gemini candidate.
+pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
+    if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
+        chunk.logprobs = Some(Value::Null);
+    }
+    crate::gemini::native::drop_native_logprobs(&mut chunk.delta.extra, 0);
+}
 
 /// Mask a fully-buffered stream of normalised [`ChatChunk`]s in place —
 /// the hold-back release path (BufferFull), where the whole response is
@@ -1457,6 +1549,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 } else {
                     String::new()
                 });
+                drop_chunk_logprobs(&mut chunks[i]);
             }
             merge_counts(&mut counts, r.counts);
         }
@@ -1492,6 +1585,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                     .delta
                     .extra
                     .insert("refusal".into(), Value::String(text));
+                drop_chunk_logprobs(&mut chunks[i]);
             }
             merge_counts(&mut counts, r.counts);
         }
@@ -2259,6 +2353,25 @@ pub fn redact_responses_sse(
     chain: &dyn Guardrail,
     raw: &[u8],
 ) -> Option<(Vec<u8>, RedactionCounts)> {
+    redact_responses_sse_with(chain, raw, false)
+}
+
+/// [`redact_responses_sse`] over the frames a window relay still holds at the
+/// end of a stream, whose deltas before them went out (and were counted) as
+/// their windows cleared: the frames that repeat a whole text are masked as
+/// echoes and never counted, though none of the deltas they repeat is held.
+pub(crate) fn redact_responses_sse_after_deltas(
+    chain: &dyn Guardrail,
+    raw: &[u8],
+) -> Option<(Vec<u8>, RedactionCounts)> {
+    redact_responses_sse_with(chain, raw, true)
+}
+
+fn redact_responses_sse_with(
+    chain: &dyn Guardrail,
+    raw: &[u8],
+    after_deltas: bool,
+) -> Option<(Vec<u8>, RedactionCounts)> {
     if !chain.redacts_output() {
         return None;
     }
@@ -2346,14 +2459,17 @@ pub fn redact_responses_sse(
         let mut first = true;
         for &fi in sites {
             let frame = &mut frames[fi];
-            if let Some(slot) = frame.data.as_mut().and_then(|d| d.get_mut("delta")) {
-                *slot = Value::String(if first {
-                    first = false;
-                    new_text.clone()
-                } else {
-                    String::new()
-                });
-                frame.dirty = true;
+            if let Some(data) = frame.data.as_mut() {
+                if let Some(slot) = data.get_mut("delta") {
+                    *slot = Value::String(if first {
+                        first = false;
+                        new_text.clone()
+                    } else {
+                        String::new()
+                    });
+                    drop_logprobs_beside(data, Value::Array(Vec::new()));
+                    frame.dirty = true;
+                }
             }
         }
     };
@@ -2401,7 +2517,7 @@ pub fn redact_responses_sse(
     // wire occurrence). Only count them when the delta channel was absent
     // (e.g. a `.done`-only encoder). A collector is told the same thing,
     // so a monitor preview counts what this pass counts.
-    let aggregate = if text_channels.is_empty() && args_channels.is_empty() {
+    let aggregate = if !after_deltas && text_channels.is_empty() && args_channels.is_empty() {
         Direction::Output
     } else {
         Direction::OutputEcho
@@ -2418,9 +2534,14 @@ pub fn redact_responses_sse(
         let mut local = RedactionCounts::new();
         match ty.as_str() {
             "response.output_text.done" => {
-                if let Some(text) = data.get_mut("text") {
-                    apply_to_value_string(chain, aggregate, text, &mut local);
-                }
+                apply_to_text_beside_logprobs(
+                    chain,
+                    aggregate,
+                    data,
+                    "text",
+                    Value::Array(Vec::new()),
+                    &mut local,
+                );
             }
             "response.refusal.done" => {
                 if let Some(refusal) = data.get_mut("refusal") {
@@ -2442,10 +2563,15 @@ pub fn redact_responses_sse(
                         "refusal" => Some("refusal"),
                         _ => None,
                     });
-                if let Some(slot) =
-                    field.and_then(|field| part.and_then(|part| part.get_mut(field)))
-                {
-                    apply_to_value_string(chain, aggregate, slot, &mut local);
+                if let (Some(field), Some(part)) = (field, part) {
+                    apply_to_text_beside_logprobs(
+                        chain,
+                        aggregate,
+                        part,
+                        field,
+                        Value::Array(Vec::new()),
+                        &mut local,
+                    );
                 }
             }
             "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
@@ -2478,7 +2604,7 @@ pub fn redact_responses_sse(
         }
         if !local.is_empty() {
             frame.dirty = true;
-            if counts.is_empty() {
+            if counts.is_empty() && !after_deltas {
                 merge_counts(&mut counts, local);
             }
         }

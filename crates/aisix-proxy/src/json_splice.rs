@@ -159,8 +159,27 @@ pub(crate) fn is_json_number(token: &[u8]) -> bool {
 /// the spliced document otherwise.
 pub fn rewrite_string_values(
     input: &[u8],
+    should_rewrite: impl FnMut(&[PathSeg]) -> bool,
+    rewrite: impl FnMut(&str) -> Option<String>,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, should_rewrite, rewrite, |_| None)
+}
+
+/// Replace each whole value of `input` — of any type — whose path `replace`
+/// answers with the JSON text it returns (which must itself be valid JSON),
+/// leaving every other byte untouched. `Ok(None)` when nothing changed.
+pub(crate) fn replace_values(
+    input: &[u8],
+    replace: impl FnMut(&[PathSeg]) -> Option<String>,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, |_| false, |_| None, replace)
+}
+
+fn splice_values(
+    input: &[u8],
     mut should_rewrite: impl FnMut(&[PathSeg]) -> bool,
     mut rewrite: impl FnMut(&str) -> Option<String>,
+    mut replace: impl FnMut(&[PathSeg]) -> Option<String>,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
     enum Frame {
         Object,
@@ -176,6 +195,9 @@ pub fn rewrite_string_values(
     let mut path: Vec<PathSeg> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut pos = 0usize;
+    // A value being replaced whole: its start, the container depth it sits
+    // at, and its replacement.
+    let mut replacing: Option<(usize, usize, String)> = None;
 
     let skip_ws = |pos: &mut usize| {
         while *pos < input.len() && matches!(input[*pos], b' ' | b'\t' | b'\n' | b'\r') {
@@ -221,6 +243,11 @@ pub fn rewrite_string_values(
     'value: loop {
         skip_ws(&mut pos);
         let b = *input.get(pos).ok_or_else(|| err(pos))?;
+        if replacing.is_none() {
+            if let Some(new) = replace(&path) {
+                replacing = Some((pos, frames.len(), new));
+            }
+        }
         match b {
             b'{' => {
                 frames.push(Frame::Object);
@@ -273,7 +300,7 @@ pub fn rewrite_string_values(
             }
             b'"' => {
                 let end = scan_string(pos)?;
-                if should_rewrite(&path) {
+                if replacing.is_none() && should_rewrite(&path) {
                     let decoded = decode_str(pos..end)?;
                     if let Some(new) = rewrite(&decoded) {
                         // to_string of a String is infallible.
@@ -307,6 +334,13 @@ pub fn rewrite_string_values(
         // A value just ended: unwind closers, then either continue with
         // the next member/element or finish.
         loop {
+            if replacing
+                .as_ref()
+                .is_some_and(|(_, depth, _)| *depth == frames.len())
+            {
+                let (start, _, new) = replacing.take().expect("checked above");
+                splices.push((start..pos, new));
+            }
             skip_ws(&mut pos);
             let Some(frame) = frames.last() else {
                 // Root value complete: only trailing whitespace may follow.
@@ -481,6 +515,24 @@ mod tests {
         rewrite_string_values(input.as_bytes(), |_| true, f)
             .unwrap()
             .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    #[test]
+    fn replaces_whole_values_of_any_type_in_place() {
+        let doc = "{\"t\": \"x\", \"logprobs\" : [ {\"token\":\"a\",\"top\":[1, {\"logprobs\":2}]} ] ,\"n\":{\"logprobs\": null}, \"e\":{\"logprobs\":{}}, \"z\": 1e3 }";
+        let out = replace_values(doc.as_bytes(), |p| {
+            p.last()
+                .is_some_and(|s| s.is_key("logprobs"))
+                .then(|| "[]".to_owned())
+        })
+        .unwrap()
+        .map(|b| String::from_utf8(b).unwrap())
+        .unwrap();
+        assert_eq!(
+            out,
+            "{\"t\": \"x\", \"logprobs\" : [] ,\"n\":{\"logprobs\": []}, \"e\":{\"logprobs\":[]}, \"z\": 1e3 }"
+        );
+        assert_eq!(replace_values(b"{\"a\":[1]}", |_| None).unwrap(), None);
     }
 
     #[test]

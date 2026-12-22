@@ -672,6 +672,24 @@ fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeEr
     })
 }
 
+/// Drop the token log probabilities a native candidate carries once an
+/// output rewrite changed its text: on a streamed chunk's candidate, or on
+/// candidate `position` of a response's frame. A no-op elsewhere.
+pub(crate) fn drop_native_logprobs(extra: &mut serde_json::Map<String, Value>, position: usize) {
+    if let Some(candidate) = extra.get_mut(CANDIDATE) {
+        if let Some(c) = candidate.as_object_mut() {
+            c.remove("logprobsResult");
+        }
+    } else if let Some(c) = extra
+        .get_mut(FRAME)
+        .and_then(|f| f.get_mut("candidates"))
+        .and_then(|c| c.get_mut(position))
+        .and_then(Value::as_object_mut)
+    {
+        c.remove("logprobsResult");
+    }
+}
+
 pub(crate) fn render_response(resp: &ChatResponse) -> Value {
     let mut frame = resp.message.extra[FRAME].clone();
     if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {

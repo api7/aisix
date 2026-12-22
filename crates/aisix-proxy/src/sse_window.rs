@@ -444,22 +444,6 @@ impl FrameWindow {
             .collect()
     }
 
-    /// The frames of `raw` that carry their own text or a tool call, without
-    /// those repeating a channel's whole text (`response.completed` and the
-    /// like), which may repeat text a window already masked and counted.
-    pub(crate) fn carrier_frames(&self, raw: &[u8]) -> Vec<u8> {
-        split_frames(raw)
-            .into_iter()
-            .filter(|f| {
-                matches!(
-                    self.classify(f),
-                    FrameClass::Text { .. } | FrameClass::Tool(_)
-                )
-            })
-            .flatten()
-            .collect()
-    }
-
     /// The text the frames of `raw` carry, for the content capture of
     /// frames that go out unscanned.
     pub(crate) fn text_of(&self, raw: &[u8]) -> String {
@@ -631,19 +615,60 @@ impl FrameWindow {
     }
 }
 
-/// Rewrite every string of a frame's payload that `changed` names.
+/// Rewrite every string of a frame's payload that `changed` names, and drop
+/// the log probabilities beside each one it rewrote.
 fn fix_aggregate(raw: &mut Vec<u8>, changed: &BTreeMap<String, String>) {
     if changed.is_empty() {
         return;
     }
+    let mut parents: Vec<Vec<PathSeg>> = Vec::new();
     let rewritten = crate::model_echo::splice_sse_frame(raw, |payload| {
-        crate::json_splice::rewrite_string_values(payload, |_| true, |s| changed.get(s).cloned())
-            .ok()
-            .flatten()
+        let at = std::cell::RefCell::new(Vec::new());
+        crate::json_splice::rewrite_string_values(
+            payload,
+            |p| {
+                *at.borrow_mut() = p.to_vec();
+                true
+            },
+            |s| {
+                let new = changed.get(s).cloned();
+                if new.is_some() {
+                    let at = at.borrow();
+                    parents.push(at[..at.len().saturating_sub(1)].to_vec());
+                }
+                new
+            },
+        )
+        .ok()
+        .flatten()
     });
     if let Some(r) = rewritten {
-        *raw = r;
+        *raw = drop_frame_logprobs(r, &parents);
     }
+}
+
+fn path_of(keys: &[&str]) -> Vec<PathSeg> {
+    keys.iter().map(|k| PathSeg::Key((*k).to_owned())).collect()
+}
+
+/// Replace with `[]` the `logprobs` member of each object at `parents` in a
+/// frame's payload: they describe a text an output rewrite changed, and the
+/// wires that stream them (Responses text events, transcript events) type
+/// the field as an array.
+fn drop_frame_logprobs(raw: Vec<u8>, parents: &[Vec<PathSeg>]) -> Vec<u8> {
+    if parents.is_empty() {
+        return raw;
+    }
+    crate::model_echo::splice_sse_frame(&raw, |payload| {
+        crate::json_splice::replace_values(payload, |p| {
+            let (last, parent) = p.split_last()?;
+            (last.is_key("logprobs") && parents.iter().any(|q| q.as_slice() == parent))
+                .then(|| "[]".to_owned())
+        })
+        .ok()
+        .flatten()
+    })
+    .unwrap_or(raw)
 }
 
 /// Split `raw` into its SSE frames, each with its terminator; a trailing
@@ -735,7 +760,7 @@ fn set_text(h: &mut Held, new: String) {
     });
     match spliced {
         Some(raw) => {
-            h.raw = raw;
+            h.raw = drop_frame_logprobs(raw, &[path_of(&path[..path.len() - 1])]);
             *text = new;
         }
         // A payload the splice cannot read: no text of it goes out.

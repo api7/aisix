@@ -191,6 +191,14 @@ fn take_window_release(
             service_tier: rest.service_tier.clone(),
             accounting_usage: None,
         };
+        // The rest keeps the log probabilities of the whole chunk, so they
+        // go once its front is released rewritten.
+        if part
+            .iter()
+            .any(|(k, n)| *n > 0 && release.get(k).is_some_and(|r| r.masked.is_some()))
+        {
+            crate::redact::drop_chunk_logprobs(rest);
+        }
         for ((_, channel), n) in part {
             if channel == ChoiceTexts::CONTENT {
                 if let Some(text) = rest.delta.content.as_mut().filter(|_| n > 0) {
@@ -238,6 +246,7 @@ pub(crate) fn place_channel_texts(chunks: &mut [ChatChunk], texts: &BTreeMap<Win
                 } else {
                     String::new()
                 };
+                crate::redact::drop_chunk_logprobs(chunk);
             }
         }
     }

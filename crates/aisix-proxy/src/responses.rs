@@ -4034,10 +4034,6 @@ impl VerbatimWindow {
             guard.outcome.hits.extend(hits);
             let mut seg_counts = crate::redact::RedactionCounts::new();
             let mut seg_hits = Vec::new();
-            // Masks are counted on the frames that carry the held text; the
-            // frames repeating a whole channel would count again what the
-            // windows already released masked.
-            let mut carriers = self.hold.carrier_frames(&held);
             let verdict = crate::redact::moderate_body(
                 self.chain.as_ref(),
                 crate::redact::Direction::Output,
@@ -4045,17 +4041,12 @@ impl VerbatimWindow {
                 verdict,
                 &mut seg_counts,
                 &mut seg_hits,
-                |g| {
-                    if let Some((rewritten, _)) = crate::redact::redact_responses_sse(g, &held) {
+                |g| match crate::redact::redact_responses_sse_after_deltas(g, &held) {
+                    Some((rewritten, counts)) => {
                         held = rewritten;
+                        counts
                     }
-                    match crate::redact::redact_responses_sse(g, &carriers) {
-                        Some((rewritten, counts)) => {
-                            carriers = rewritten;
-                            counts
-                        }
-                        None => crate::redact::RedactionCounts::new(),
-                    }
+                    None => crate::redact::RedactionCounts::new(),
                 },
             )
             .await;
@@ -4084,14 +4075,10 @@ impl VerbatimWindow {
                 }
                 return Some((guardrail_name, unavailable));
             }
-            if let Some((rewritten, _)) =
-                crate::redact::redact_responses_sse(self.chain.as_ref(), &held)
+            if let Some((rewritten, counts)) =
+                crate::redact::redact_responses_sse_after_deltas(self.chain.as_ref(), &held)
             {
                 held = rewritten;
-            }
-            if let Some((_, counts)) =
-                crate::redact::redact_responses_sse(self.chain.as_ref(), &carriers)
-            {
                 crate::redact::merge_counts(&mut guard.outcome.redactions, counts);
             }
         }
