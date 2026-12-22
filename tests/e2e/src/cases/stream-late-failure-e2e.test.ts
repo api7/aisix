@@ -27,6 +27,8 @@ interface Scenario {
    *  `open-error` leaves without its blank line. */
   then?: "drop" | "stall" | "error" | "open-error";
   guard?: "window" | "held";
+  /** Sent with a `Content-Length` that counts a frame after the answer. */
+  sized?: boolean;
 }
 const SCENARIOS: Record<string, Scenario> = {
   usage: { usage: true },
@@ -42,6 +44,12 @@ const SCENARIOS: Record<string, Scenario> = {
   "held-in-band": { usage: true, guard: "held", then: "error" },
   "held-block": { usage: true, guard: "held", text: `write to ${EMAIL} now` },
   cut: { finish: "cut" },
+  "cut-stall": { finish: "cut", then: "stall" },
+  "cut-window-stall": { finish: "cut", guard: "window", then: "stall" },
+  "cut-sized-stall": { finish: "cut", then: "stall", sized: true },
+  sized: { usage: true, sized: true },
+  "sized-stall": { usage: true, then: "stall", sized: true },
+  "sized-in-band": { usage: true, then: "error", sized: true },
   "cut-held": { finish: "cut", guard: "held" },
   "cut-held-stall": { finish: "cut", guard: "held", then: "stall" },
 };
@@ -174,7 +182,10 @@ async function startUpstream() {
       }
       const { answer, error } = script(wire, model, s);
       const then: string = name === "backup" ? "end" : (s.then ?? "drop");
-      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        ...(s.sized ? { "content-length": Buffer.byteLength(answer + error) } : {}),
+      });
       res.write(answer);
       if (then === "end") res.end();
       // Let the answer leave before what follows it.
@@ -512,7 +523,7 @@ describe("an upstream failure after the finished answer", () => {
   const audio = Object.keys(AUDIO) as (keyof typeof AUDIO)[];
   // Synthesized speech carries no text for an output guardrail to hold.
   const audioCompletes = audio.flatMap((wire) =>
-    ["usage", "stall", "in-band", "open-in-band", ...(wire === "speech" ? [] : ["window", "held", "held-stall", "held-in-band"])]
+    ["usage", "stall", "in-band", "open-in-band", ...(wire === "speech" ? ["sized", "sized-stall", "sized-in-band"] : ["window", "held", "held-stall", "held-in-band"])]
       .map((name) => [wire, name] as const));
   test.concurrent.for(audioCompletes)("audio %s completes: %s", async ([wire, name], ctx) => {
     if (!app) return ctx.skip();
@@ -527,10 +538,13 @@ describe("an upstream failure after the finished answer", () => {
   });
 
   const audioCuts = audio.flatMap((wire) =>
-    ["cut", ...(wire === "speech" ? [] : ["cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
+    ["cut", "cut-stall", ...(wire === "speech" ? ["cut-sized-stall"] : ["cut-window-stall", "cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
   test.concurrent.for(audioCuts)("audio %s: a failure before the finish is an error: %s", async ([wire, name], ctx) => {
     if (!app) return ctx.skip();
-    await expectFailure(await sendAudio(wire, `${wire}__${name}`));
+    const sent = await sendAudio(wire, `${wire}__${name}`);
+    await expectFailure(sent);
+    // A body cut short of the length its upstream declared is a broken one.
+    if (name === "cut-sized-stall") expect(sent.aborted).toBe(true);
   });
 
   test("audio: a guardrail block still wins", async (ctx) => {

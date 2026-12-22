@@ -688,6 +688,7 @@ pub async fn speech(
             let SpeechDispatchSuccess {
                 mut response,
                 body,
+                length_withheld,
                 read_timeout,
                 provider,
                 model_id,
@@ -712,44 +713,53 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
-            let relayed = speech_relay(body, read_timeout, expected_len, move |outcome| {
-                // A stream can outlive several config generations, so the
-                // emit reads a FRESH snapshot (#941).
-                let snap = state_c.snapshot.load();
-                let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &provider_key_id);
-                let winner = winner.map(|mut w| {
-                    w.latency_ms = crate::attempt::ms_since(attempt_started);
-                    w
-                });
-                emit_usage_event(
-                    &state_c,
-                    &snap,
-                    &pk,
-                    &request_id_c,
-                    &model_id,
-                    &model_name_c,
-                    &api_key_id_c,
-                    "/v1/audio/speech",
-                    crate::operation::SPEECH,
-                    &provider,
-                    &upstream_model,
-                    &applied_guardrails,
-                    crate::attempt::stream_status(outcome.reached_end, outcome.failure.as_ref()),
-                    started.elapsed(),
-                    &UsageStats::default(),
-                    // TTS is billed per input character, not by the length
-                    // of the audio it produced — no duration cost basis here.
-                    0.0,
-                    &client_c,
-                    redactions,
-                    monitor_hits,
-                    /* guardrail_blocked */ false,
-                    captured_content.as_ref(),
-                    &audit,
-                    outcome.failure.as_ref(),
-                    winner.as_ref(),
-                );
-            });
+            let relayed = speech_relay(
+                body,
+                read_timeout,
+                expected_len,
+                length_withheld,
+                move |outcome| {
+                    // A stream can outlive several config generations, so the
+                    // emit reads a FRESH snapshot (#941).
+                    let snap = state_c.snapshot.load();
+                    let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &provider_key_id);
+                    let winner = winner.map(|mut w| {
+                        w.latency_ms = crate::attempt::ms_since(attempt_started);
+                        w
+                    });
+                    emit_usage_event(
+                        &state_c,
+                        &snap,
+                        &pk,
+                        &request_id_c,
+                        &model_id,
+                        &model_name_c,
+                        &api_key_id_c,
+                        "/v1/audio/speech",
+                        crate::operation::SPEECH,
+                        &provider,
+                        &upstream_model,
+                        &applied_guardrails,
+                        crate::attempt::stream_status(
+                            outcome.reached_end,
+                            outcome.failure.as_ref(),
+                        ),
+                        started.elapsed(),
+                        &UsageStats::default(),
+                        // TTS is billed per input character, not by the length
+                        // of the audio it produced — no duration cost basis here.
+                        0.0,
+                        &client_c,
+                        redactions,
+                        monitor_hits,
+                        /* guardrail_blocked */ false,
+                        captured_content.as_ref(),
+                        &audit,
+                        outcome.failure.as_ref(),
+                        winner.as_ref(),
+                    );
+                },
+            );
             *response.body_mut() = axum::body::Body::from_stream(relayed);
             response
         }
@@ -1240,8 +1250,11 @@ fn speech_relay<S, F>(
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
     expected_len: Option<u64>,
+    // The upstream sent a `Content-Length` that is not relayed: a stall has to
+    // break the body, which no short length does for it.
+    length_withheld: bool,
     on_complete: F,
-) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send
+) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(StreamedTranscript) + Send + 'static,
@@ -1271,14 +1284,18 @@ where
                     &crate::dispatch::reqwest_error_to_bridge(e, started),
                 ),
             }
-            yield item;
+            yield item.map_err(Into::into);
         }
-        if let Some(e) = read_timeout.fired() {
-            crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
+        let stalled = read_timeout.fired();
+        if let Some(e) = &stalled {
+            crate::attempt::StreamFailure::record(&mut guard.observed().failure, e);
         }
         guard.observed().reached_end = true;
         if let Some((f, observed)) = guard.slot.take() {
             f(observed);
+        }
+        if let Some(e) = stalled.filter(|_| length_withheld) {
+            yield Err(e.into());
         }
     })
 }
@@ -3016,6 +3033,8 @@ struct SpeechDispatchSuccess {
     /// The upstream audio, bounded by the per-chunk read timeout and
     /// holding the key's concurrency slot until it ends.
     body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    /// The upstream's `Content-Length` is not among the headers.
+    length_withheld: bool,
     /// Set when `body` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     provider: String,
@@ -3405,6 +3424,7 @@ async fn speech_dispatch(
     Ok(SpeechDispatchSuccess {
         response: out,
         body,
+        length_withheld: events && upstream_headers.contains_key(header::CONTENT_LENGTH),
         read_timeout,
         provider: provider_label,
         model_id: target.id.clone(),
@@ -3854,6 +3874,40 @@ fn emit_access_log(
 // from there to avoid creating multiple global Clients.
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn audio_events_survive_every_chunking() {
+        use futures::StreamExt as _;
+        let delta = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"h\u{e9}\"}\r\n\r\n";
+        let done = "data: {\"type\":\"transcript.text.done\",\"text\":\"h\u{e9}\"}\r\n\r\n";
+        let error = "event: error\r\ndata: {\"error\":{\"message\":\"late\"}}\r\n\r\n";
+        let tail = "data: {\"type\":\"x\"}";
+        for (wire, want) in [
+            (format!("{delta}{done}{error}"), format!("{delta}{done}")),
+            // Not terminated, and nothing an error either: passed on.
+            (
+                format!("{delta}{done}{tail}"),
+                format!("{delta}{done}{tail}"),
+            ),
+            (format!("{delta}{error}"), format!("{delta}{error}")),
+        ] {
+            let bytes = wire.as_bytes();
+            for i in 0..=bytes.len() {
+                for j in [i, (i + 1).min(bytes.len()), (i + 40).min(bytes.len())] {
+                    let chunks = [&bytes[..i], &bytes[i..j], &bytes[j..]]
+                        .map(|c| Ok(super::Bytes::copy_from_slice(c)));
+                    let out: Vec<_> = super::complete_audio_events(
+                        futures::stream::iter(chunks),
+                        Default::default(),
+                        super::AudioFinish::new("m"),
+                    )
+                    .map(|c| c.unwrap())
+                    .collect()
+                    .await;
+                    assert_eq!(out.concat(), want.as_bytes(), "split at {i} and {j}");
+                }
+            }
+        }
+    }
 
     use aisix_core::resource::ResourceEntry;
     use aisix_core::snapshot::SnapshotHandle;
