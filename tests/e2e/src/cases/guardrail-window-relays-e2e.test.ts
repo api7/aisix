@@ -1906,10 +1906,52 @@ describe("window mode: what a call whose arguments never parse holds back counts
     "msg-nat": (t) => anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: t } }),
     "resp-nat": (t) => rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: t }),
   };
+  // A call already whole but not yet scanned (no window was due) when a
+  // second call's first piece trips the cap: it is scanned before the cut
+  // releases anything.
+  const WHOLE = `{"q":"${FLAG} ${"p".repeat(420)}"}`;
+  const OPENING = '{"q":';
+  const SHORT = "s".repeat(70);
+  const WHOLE_FIRST: Record<string, string[]> = {
+    chat: [
+      chatEvent({ role: "assistant" }),
+      chatTool([{ index: 0, id: "call_0", type: "function", function: { name: "do_foo", arguments: WHOLE } }]),
+      chatEvent({ content: SHORT }),
+      chatTool([{ index: 1, id: "call_1", type: "function", function: { name: "do_bar", arguments: OPENING } }]),
+      ...chatTail,
+    ],
+    "msg-nat": [
+      nat[0]!,
+      anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_0", name: "do_foo", input: {} } }),
+      anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: WHOLE } }),
+      anth("content_block_stop", { index: 1 }),
+      anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: SHORT } }),
+      anth("content_block_start", { index: 2, content_block: { type: "tool_use", id: "toolu_1", name: "do_bar", input: {} } }),
+      anth("content_block_delta", { index: 2, delta: { type: "input_json_delta", partial_json: OPENING } }),
+      anth("content_block_stop", { index: 2 }),
+      anth("content_block_stop", { index: 0 }),
+      ...nat.slice(-2),
+    ],
+    "resp-nat": [
+      resp[0]!,
+      rev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+      rev("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }),
+      rev("response.output_item.added", { output_index: 1, item: { id: "fc_0", type: "function_call", call_id: "call_0", name: "do_foo", arguments: "" } }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_0", output_index: 1, delta: WHOLE }),
+      rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: SHORT }),
+      rev("response.output_item.added", { output_index: 2, item: { id: "fc_1", type: "function_call", call_id: "call_1", name: "do_bar", arguments: "" } }),
+      rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 2, delta: OPENING }),
+      ...respTail,
+    ],
+  };
+  WHOLE_FIRST["msg-tr"] = WHOLE_FIRST.chat!;
+  WHOLE_FIRST["resp-br"] = WHOLE_FIRST.chat!;
   const relays = Object.keys(WIRES);
   const cases: Record<string, Case> = {};
   for (const r of relays) {
     const [head, tail] = WIRES[r]!;
+    cases[`badargs-${r}-whole`] = { relay: r, frames: WHOLE_FIRST[r]!, rows: [row("fail_open")], flag: FLAG };
     cases[`badargs-${r}-closed`] = { relay: r, frames: [...head, ...tail], rows: [row("fail_closed")] };
     cases[`badargs-${r}-open`] = { relay: r, frames: [head.join(""), ...tail], rows: [row("fail_open")], gated: true };
     cases[`badargs-${r}-flag`] = {
@@ -1978,6 +2020,16 @@ describe("window mode: what a call whose arguments never parse holds back counts
     const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
     expect(log.get("guardrail_bypassed_reason")).toBe("output_buffer_exceeded");
     expect(log.get("guardrail_blocked") ?? "false").toBe("false");
+  });
+
+  test.for(relays)("%s: fail_open scans a call already whole before the cut releases it", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `badargs-${r}-whole`, relay);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(FLAG);
+    relay.refusal(sse.events());
   });
 
   test.for(relays)("%s: fail_open still refuses flagged text after the cap", async (r, ctx) => {

@@ -6702,9 +6702,7 @@ fn stream_response(
                         pending_held.add(frame.len());
                         pending_spans.push(WindowFrame { spans, held, raw: frame.len(), args: frame_args });
                         window_args.in_held += frame_args;
-                        if frame_args > 0 {
-                            window_args.in_held_raw += frame.len();
-                        }
+                        window_args.in_held_raw += args_raw(frame.len(), frame_args);
                         pending.push((frame, captured));
                         // The arguments, kept to the end of the response for
                         // every window to read, count against the same cap.
@@ -6777,7 +6775,7 @@ fn stream_response(
                                 }
                                 window_args.in_held = pending_spans.iter().map(|f| f.args).sum();
                                 window_args.in_held_raw =
-                                    pending_spans.iter().filter(|f| f.args > 0).map(|f| f.raw).sum();
+                                    pending_spans.iter().map(|f| args_raw(f.raw, f.args)).sum();
                                 pending_held.set(pending_spans.iter().map(|f| f.raw).sum());
                                 // The window holds what it still needs; the
                                 // carriers only track continuity from here.
@@ -7044,9 +7042,7 @@ fn stream_response(
                         push_window_text(w, text, &mut supplemental_seq, &mut window_args);
                         let args = (window_args.received - received).min(held);
                         window_args.in_held += args;
-                        if args > 0 {
-                            window_args.in_held_raw += rest.len();
-                        }
+                        window_args.in_held_raw += args_raw(rest.len(), args);
                     }
                 }
                 let rest = Bytes::from(rest);
@@ -7313,9 +7309,17 @@ struct WindowArguments {
     overflowed: bool,
     /// Bytes of [`Self::received`] the held frames' content counts too.
     in_held: usize,
-    /// Raw bytes of the held frames that carry arguments: their content
-    /// counts against the cap in full, so the raw bound leaves them out.
+    /// Raw bytes of the held frames that carry arguments ([`args_raw`]):
+    /// their content counts against the cap in full, so the raw bound
+    /// leaves them out.
     in_held_raw: usize,
+}
+
+/// The raw bytes of a held frame of `raw` bytes carrying `args` bytes of
+/// arguments that the raw-byte guard leaves out: only up to the guard's
+/// share of those arguments, so padded framing still counts.
+fn args_raw(raw: usize, args: usize) -> usize {
+    raw.min(args.saturating_mul(crate::held_content::RAW_HOLD_FACTOR))
 }
 
 impl WindowArguments {

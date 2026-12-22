@@ -193,7 +193,12 @@ pub(crate) fn arguments_complete(raw: &str) -> bool {
 /// long call streamed in small deltas is not reparsed on every one: a value
 /// still open (inside a string, object or array) cannot parse, a closed
 /// one is parsed once as it closes, and anything but whitespace after it
-/// can never parse.
+/// can never parse. A bare literal (a number, `true`, ...) has no close to
+/// wait for, so it is reparsed on every piece up to
+/// [`BARE_LITERAL_MAX`] bytes; past that it counts as never whole, and the
+/// events carrying it wait for the end of the response or the cap.
+const BARE_LITERAL_MAX: usize = 64;
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct StreamedArguments {
     raw: String,
@@ -230,7 +235,7 @@ impl StreamedArguments {
                 }
                 continue;
             }
-            if b.is_ascii_whitespace() {
+            if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
                 continue;
             }
             if self.closed {
@@ -264,7 +269,10 @@ impl StreamedArguments {
                 }
             }
         }
-        if closes || self.started == Some(false) {
+        if self.started == Some(false) && self.raw.len() > BARE_LITERAL_MAX {
+            self.broken = true;
+            self.complete = false;
+        } else if closes || self.started == Some(false) {
             self.complete = arguments_complete(&self.raw);
             if closes && !self.complete {
                 self.broken = true;
@@ -499,7 +507,14 @@ fn hold_calls(calls: &mut BTreeMap<String, (usize, usize)>, held: &Held) {
         if let (true, Some(call)) = (t.arguments, t.call.as_deref()) {
             let c = calls.entry(call.to_owned()).or_default();
             c.0 += t.text.len();
-            c.1 += held.raw.len();
+            // Only up to the raw-byte guard's share of the arguments it
+            // carries, so leaving it out of that guard cannot let padded
+            // framing through.
+            c.1 += held.raw.len().min(
+                t.text
+                    .len()
+                    .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
+            );
         }
     }
 }
@@ -964,6 +979,7 @@ impl FrameWindow {
         hold_calls(&mut self.held_calls, &held);
         self.gauge.add(held.raw.len());
         self.pending.push(held);
+        let mut cut_now = false;
         if let Some((max_buffer_bytes, fail_open)) =
             self.cap.filter(|(cap, _)| self.held.exceeds(*cap))
         {
@@ -987,16 +1003,14 @@ impl FrameWindow {
                     }
                     // Fail-open: the call is taken as read, its arguments
                     // past the cap going out unscanned as on the tool-call
-                    // text cap, and the text goes on by window.
+                    // text cap, and the text goes on by window. Every call
+                    // already whole is scanned before anything is released.
                     self.cut_tool_text(bypass);
-                    self.hold.vouch_extra(self.tool_text.len());
-                    if !self.hold.due() {
-                        return FrameStep::Send(self.release());
-                    }
+                    cut_now = true;
                 }
             }
         }
-        if !self.hold.due() {
+        if !cut_now && !self.hold.due() {
             return FrameStep::Send(Vec::new());
         }
         let (tool_text, covered) = crate::chunk_window::window_tool_scan(
@@ -1004,11 +1018,12 @@ impl FrameWindow {
             self.tool_text.len(),
             self.tool_text_cap.is_none(),
         );
-        let (verdict, h) = self
-            .hold
-            .scan_due(&tool_text, covered, synth)
-            .await
-            .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
+        let scanned = if cut_now {
+            self.hold.scan_for_extra(&tool_text, covered, synth).await
+        } else {
+            self.hold.scan_due(&tool_text, covered, synth).await
+        };
+        let (verdict, h) = scanned.unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
         match verdict {
             GuardrailVerdict::Block {
@@ -1782,6 +1797,8 @@ mod tests {
             "true",
             "",
             r#"{"q":"\u00e9\\"}"#,
+            "{\"a\":1}\u{0C}",
+            "{\"a\":1}\n\t\r ",
         ];
         for raw in cases {
             let mut whole = StreamedArguments::default();

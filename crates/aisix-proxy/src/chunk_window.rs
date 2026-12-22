@@ -398,7 +398,10 @@ pub(crate) struct ToolTextCut<'a> {
 }
 
 /// What the held chunks carry of each call's arguments: the argument bytes
-/// and the raw bytes of the chunks carrying them, per (choice, call).
+/// and the raw bytes of the chunks carrying them, per (choice, call). A
+/// chunk's raw bytes count only up to the raw-byte guard's share of the
+/// arguments it carries, so leaving them out of that guard cannot let
+/// padded framing through.
 #[derive(Default)]
 struct HeldCalls(BTreeMap<WindowKey, (usize, usize)>);
 
@@ -415,7 +418,10 @@ impl HeldCalls {
             let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
             let held = self.0.entry((chunk.choice_index, index)).or_default();
             held.0 += args.len();
-            held.1 += raw;
+            held.1 += raw.min(
+                args.len()
+                    .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
+            );
         }
     }
 
@@ -489,6 +495,7 @@ impl ChunkWindow {
         self.held.hold(content, raw);
         self.held_calls.hold(&chunk, raw);
         pending.push(chunk);
+        let mut cut_now = false;
         if let Some((max_buffer_bytes, fail_open)) =
             self.cap.filter(|(cap, _)| self.held.exceeds(*cap))
         {
@@ -513,28 +520,27 @@ impl ChunkWindow {
                 }
                 // Fail-open: the call is taken as read, its arguments
                 // past the cap going out unscanned as on the tool-call text
-                // cap, and the text goes on by window.
+                // cap, and the text goes on by window. Every call already
+                // whole is scanned before anything is released.
                 *cut.stopped = true;
                 *cut.cap = None;
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
                 if bypass.is_empty() {
                     *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
                 }
-                self.hold.vouch_extra(tool_text_len);
-                if !self.hold.due() {
-                    return WindowStep::Released(self.release(pending, tool_text_len, counts));
-                }
+                cut_now = true;
             }
         }
-        if !self.hold.due() {
+        if !cut_now && !self.hold.due() {
             return WindowStep::Held;
         }
         let (tool_text, covered) = tool_text(*cut.stopped);
-        let (verdict, h) = self
-            .hold
-            .scan_due(&tool_text, covered, synth)
-            .await
-            .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
+        let scanned = if cut_now {
+            self.hold.scan_for_extra(&tool_text, covered, synth).await
+        } else {
+            self.hold.scan_due(&tool_text, covered, synth).await
+        };
+        let (verdict, h) = scanned.unwrap_or((GuardrailVerdict::Allow, Vec::new()));
         hits.extend(h);
         match verdict {
             GuardrailVerdict::Block {

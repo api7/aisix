@@ -484,8 +484,36 @@ impl<K: Ord + Clone> WindowHold<K> {
         extra_len: usize,
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.scan(extra, extra_len, synth, false).await
+    }
+
+    /// [`Self::scan_due`], and every member that can refuse and has not
+    /// read `extra_len` bytes of `extra` scans now, due or not: the relay
+    /// is about to release the events carrying them.
+    pub(crate) async fn scan_for_extra(
+        &mut self,
+        extra: &str,
+        extra_len: usize,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.scan(extra, extra_len, synth, true).await
+    }
+
+    async fn scan(
+        &mut self,
+        extra: &str,
+        extra_len: usize,
+        synth: impl Fn(String) -> ChatResponse,
+        for_extra: bool,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         let due: Vec<usize> = (0..self.members.len())
-            .filter(|&i| self.member_due(i))
+            .filter(|&i| {
+                let m = &self.members[i];
+                self.member_due(i)
+                    || (for_extra
+                        && m.extra < extra_len
+                        && !matches!(m.vouch, WindowVouch::Observes | WindowVouch::Rewrites))
+            })
             .collect();
         if due.is_empty() {
             return None;
@@ -653,15 +681,6 @@ impl<K: Ord + Clone> WindowHold<K> {
             .iter()
             .filter(|m| m.vouch != WindowVouch::Observes)
             .all(|m| m.extra >= extra_len)
-    }
-
-    /// Take the relay's whole-scanned text as read up to `extra_len` bytes
-    /// for every member: past a fail-open cap, the events carrying it go
-    /// out unscanned.
-    pub(crate) fn vouch_extra(&mut self, extra_len: usize) {
-        for m in &mut self.members {
-            m.extra = m.extra.max(extra_len);
-        }
     }
 
     /// The held text of each channel a rewriting member masked, as
