@@ -817,6 +817,8 @@ pub(crate) struct FrameWindow {
     /// What the held frames carry of each call's arguments: the argument
     /// bytes and the raw bytes of the frames carrying them.
     held_calls: BTreeMap<String, (usize, usize)>,
+    /// The scan at the tool-call text's fail-open cut has run.
+    cut_read: bool,
     seen: Seen,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
@@ -844,6 +846,7 @@ impl FrameWindow {
             tool_text: ScanText::default(),
             tool_text_cap: policy.hold_cap(),
             held_calls: BTreeMap::new(),
+            cut_read: false,
             seen: Seen::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
@@ -1003,19 +1006,28 @@ impl FrameWindow {
                 }
             }
         }
+        // However tool-call text stopped collecting past a fail-open cap
+        // (its own cap, or what a streaming call held back), the calls
+        // already whole are scanned once, at once.
+        let stopped = self.cap.is_some() && self.tool_text_cap.is_none() && !self.hold_tools;
+        if stopped && !self.cut_read {
+            self.cut_read = true;
+            cut_now = true;
+        }
         if !cut_now && !self.hold.due() {
             // Once tool-call text has stopped collecting past a fail-open
             // cap, a call's events need no further scan: they go out as
             // they arrive, behind whatever text still waits for its window.
-            if self.cap.is_some() && self.tool_text_cap.is_none() && !self.hold_tools {
+            if stopped {
                 return FrameStep::Send(self.release());
             }
             return FrameStep::Send(Vec::new());
         }
         let (tool_text, covered) = crate::chunk_window::window_tool_scan(
-            self.tool_text.window_scan(),
-            self.tool_text.len(),
             self.tool_text_cap.is_none(),
+            self.tool_text.len(),
+            || self.tool_text.text().into_owned(),
+            || self.tool_text.window_scan(),
         );
         let scanned = if cut_now {
             self.hold.scan_for_extra(&tool_text, covered, synth).await

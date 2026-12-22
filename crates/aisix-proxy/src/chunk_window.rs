@@ -119,18 +119,21 @@ impl ChoiceTexts {
 }
 
 /// A window's tool-call scan (`(text, covered)`, of `len` bytes collected):
-/// once collecting stopped past a fail-open cap, a call cut off mid-way
-/// never completes, so every byte collected counts as covered and the
-/// calls go out with the next window, unscanned past the cap.
+/// once collecting stopped past a fail-open cap, what was collected is all
+/// there will be, so it is read as at the end of the response, a call cut
+/// off mid-way as sent, and every byte collected counts as covered; the
+/// calls go out once scanned, unscanned past the cap. `whole` renders that
+/// reading, `window` the one while collecting goes on.
 pub(crate) fn window_tool_scan(
-    scan: (String, usize),
-    len: usize,
     stopped: bool,
+    len: usize,
+    whole: impl FnOnce() -> String,
+    window: impl FnOnce() -> (String, usize),
 ) -> (String, usize) {
     if stopped {
-        (scan.0, len)
+        (whole(), len)
     } else {
-        scan
+        window()
     }
 }
 
@@ -388,6 +391,8 @@ pub(crate) struct ChunkWindow {
     cap: Option<(usize, bool)>,
     held: HeldBuffer,
     held_calls: HeldCalls,
+    /// The scan at the tool-call text's fail-open cut has run.
+    cut_read: bool,
 }
 
 /// A relay's collection of tool-call text for the window scans: its own
@@ -442,6 +447,7 @@ impl ChunkWindow {
             cap: policy.hold_cap(),
             held: HeldBuffer::default(),
             held_calls: HeldCalls::default(),
+            cut_read: false,
         })
     }
 
@@ -528,6 +534,13 @@ impl ChunkWindow {
                 }
                 cut_now = true;
             }
+        }
+        // However tool-call text stopped collecting past a fail-open cap
+        // (its own cap, or what a streaming call held back), the calls
+        // already whole are scanned once, at once.
+        if *cut.stopped && !self.hold_tools && !self.cut_read {
+            self.cut_read = true;
+            cut_now = true;
         }
         if !cut_now && !self.hold.due() {
             // Once tool-call text has stopped collecting past a fail-open

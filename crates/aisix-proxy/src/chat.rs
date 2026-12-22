@@ -6889,7 +6889,7 @@ where
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
-                        .hold(&mut pending, chunk, |stopped| tool_calls_buf.as_ref().map(|b| window_tool_scan(b.window_scan(), tc_len, stopped)).unwrap_or_default(), tc_len, |stopped| match tool_calls_buf.as_ref() { Some(b) if !stopped => b.streaming_calls(), _ => Vec::new() }, crate::chunk_window::ToolTextCut { cap: &mut window_tool_calls_cap, stopped: &mut tool_calls_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
+                        .hold(&mut pending, chunk, |stopped| tool_calls_buf.as_ref().map(|b| window_tool_scan(stopped, tc_len, || b.joined(), || b.window_scan())).unwrap_or_default(), tc_len, |stopped| match tool_calls_buf.as_ref() { Some(b) if !stopped => b.streaming_calls(), _ => Vec::new() }, crate::chunk_window::ToolTextCut { cap: &mut window_tool_calls_cap, stopped: &mut tool_calls_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
                         .await;
                     {
                         let comp = guard.comp();

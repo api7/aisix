@@ -1829,6 +1829,14 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
   ];
   const respTail = [rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: '"}' }), resp.at(-1)!];
   const ROW = (u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_open" });
+  const LATE_PIECE = "LATEPIECEMARK";
+  const LATE: Record<string, string> = {
+    chat: chatTool([{ index: 0, function: { arguments: LATE_PIECE } }]),
+    "msg-nat": anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: LATE_PIECE } }),
+    "resp-nat": rev("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 1, delta: LATE_PIECE }),
+  };
+  LATE["msg-tr"] = LATE.chat!;
+  LATE["resp-br"] = LATE.chat!;
   const WIRES: Record<string, [string[], string[]]> = {
     chat: [chatHead, chatTail],
     "msg-tr": [chatHead, chatTail],
@@ -1841,6 +1849,8 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
   for (const r of relays) {
     const [head, tail] = WIRES[r]!;
     cases[`overcap-${r}`] = { relay: r, frames: [head.join(""), ...tail], rows: [ROW], gated: true };
+    // The call streams on past the cap with no text behind it.
+    cases[`overcap-${r}-notext`] = { relay: r, frames: [[...head.slice(0, -1), LATE[r]!].join(""), ...tail], rows: [ROW], gated: true };
   }
   let env: Awaited<ReturnType<typeof seedCases>>;
 
@@ -1854,6 +1864,18 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     await env.app.exit();
     await Promise.all(env.upstreams.map((u) => u.close()));
     await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(relays)("%s: with no text after it, the call goes out before the upstream ends", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const alias = `overcap-${r}-notext`;
+    const res = await send(env.app, alias, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const early = await sse.until((s) => deliveredArguments(s.events()) === [...LONG, LATE_PIECE].join(""), 5_000);
+    env.gates[alias]!.open();
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    await sse.rest();
   });
 
   test.for(relays)("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
@@ -2149,12 +2171,13 @@ describe("window mode: only the held pieces of a still-streaming call are left t
 });
 
 describe("window mode: a long call streamed in small deltas is not refused below the tool-call text cap", () => {
-  // An agent writing a whole file through a call: 200 KB of arguments in
+  // An agent writing a whole file through a call: 50 KB of arguments in
   // two-character deltas, each inside the provider's full chunk framing, so
   // the frames held for the call run past 128 times their content. The
+  // ratio, not the size, is what the raw-byte guard measures. The
   // call's own frames are bounded by the tool-call text cap, not by the
   // raw-byte guard.
-  const BODY = "abcdefghij".repeat(20_000);
+  const BODY = "abcdefghij".repeat(5_000);
   const ARGS = `{"content":"${BODY}"}`;
   const deltas = (s: string) => Array.from({ length: Math.ceil(s.length / 2) }, (_, i) => s.slice(i * 2, i * 2 + 2));
   const created = 1_766_400_000;
@@ -2188,7 +2211,7 @@ describe("window mode: a long call streamed in small deltas is not refused below
     rev("response.function_call_arguments.done", { item_id: ITEM, output_index: 0, arguments: ARGS }),
     resp.at(-1)!,
   ];
-  const row = (u: string) => azure(u, 100, { max_buffer_bytes: 205_000, on_buffer_exceeded: "fail_closed" });
+  const row = (u: string) => azure(u, 100, { max_buffer_bytes: 55_000, on_buffer_exceeded: "fail_closed" });
   const WIRES: Record<string, string[]> = { chat: chatWire, route: chatWire, "resp-nat": respWire };
   const relays = Object.keys(WIRES);
   const cases: Record<string, Case> = {};
