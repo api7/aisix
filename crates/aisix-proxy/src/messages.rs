@@ -4178,6 +4178,10 @@ struct AnthropicStreamUsage {
     /// Assistant text accumulated from `content_block_delta` frames, for
     /// the end-of-stream output guardrail (#448).
     response_text: String,
+    /// The content block `response_text` last appended to. A delta of the
+    /// same block continues its text with no separator, so a value split
+    /// across deltas is scanned whole; a new block starts on a new line.
+    response_text_block: Option<u64>,
     /// Generated output (text + thinking + tool name/arguments)
     /// accumulated for the token-estimation fallback (AISIX-Cloud#1074).
     /// Separate from `response_text`, which belongs to the guardrail
@@ -4292,24 +4296,32 @@ fn update_anthropic_usage(
             // streams its name in `content_block.{name,input}` on
             // content_block_start and its arguments as `delta.partial_json`
             // on input_json_delta — scan all of it.
+            let index = json.get("index").and_then(Value::as_u64);
             if let Some(delta) = json.get("delta") {
-                if let Some(t) = delta.get("text").and_then(Value::as_str) {
-                    acc.response_text.push('\n');
-                    acc.response_text.push_str(t);
-                }
-                if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
-                    acc.response_text.push_str(pj);
+                for key in ["text", "partial_json"] {
+                    if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                        if !acc.response_text.is_empty()
+                            && (index.is_none() || acc.response_text_block != index)
+                        {
+                            acc.response_text.push('\n');
+                        }
+                        acc.response_text.push_str(t);
+                        acc.response_text_block = index;
+                    }
                 }
             }
             if let Some(cb) = json.get("content_block") {
+                acc.response_text_block = None;
                 if let Some(name) = cb.get("name").and_then(Value::as_str) {
                     acc.response_text.push('\n');
                     acc.response_text.push_str(name);
+                    acc.response_text_block = index;
                 }
                 if let Some(input) = cb.get("input") {
                     if !input.is_null() {
                         acc.response_text.push('\n');
                         acc.response_text.push_str(&input.to_string());
+                        acc.response_text_block = index;
                     }
                 }
             }
@@ -4855,9 +4867,7 @@ where
         let mut released = false;
         // A whole-response hold sent nothing, so the content capture of a
         // stream that stops on a refusal or an upstream error is the held
-        // text, masked by the chain's local rules. Read off the held frames:
-        // `response_text` puts a separator between deltas, which a value
-        // split across them would slip through.
+        // text, masked by the chain's local rules, read off the held frames.
         macro_rules! mask_held_capture {
             () => {
                 if let (true, None, Some(c)) = (hold.is_some(), window.as_ref(), capture_chain.as_ref()) {
