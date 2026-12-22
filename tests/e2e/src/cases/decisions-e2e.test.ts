@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   awaitWindowHeadroom,
@@ -176,6 +177,76 @@ function decisionsBody(model: string, extra: Record<string, unknown> = {}) {
   };
 }
 
+/** A one-pixel GIF, as a data URL. */
+const GIF_B64 = "R0lGODlhAQABAAAAACw=";
+/** The bytes the local image server answers with, as `image/png`. */
+const PNG_BYTES = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const OPT_IN = { "TypeSafe-Danger-Zone-Images": "true" };
+
+/** A System One box answer for the question `mug`. */
+const SYSTEMONE_BOX_ANSWER = {
+  model: "jev-1.13.0",
+  answers: {
+    mug: {
+      type: "box",
+      box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.6, unit: "ratio" },
+      confidence: 0.8,
+      found: 0.95,
+    },
+  },
+  usage: { input_tokens: 900, output_tokens: 12 },
+};
+
+/** The same answer from an OpenAI Decisions upstream. */
+const DECISIONS_BOX_ANSWER = {
+  model: "gpt-6-luna",
+  answers: [
+    {
+      type: "box",
+      name: "mug",
+      box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.6 },
+      confidence: 0.7,
+    },
+  ],
+  usage: { input_tokens: 900, output_tokens: 12, total_tokens: 912 },
+};
+
+/** A Decisions request asking about two images, one of them twice. */
+function imageDecisionsBody(model: string, imageUrl: string) {
+  return {
+    model,
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "first photo:" },
+          { type: "input_image", image_url: `data:image/gif;base64,${GIF_B64}`, detail: "low" },
+          { type: "input_text", text: "second photo:" },
+          { type: "input_image", image_url: imageUrl },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "input_image", image_url: `data:image/gif;base64,${GIF_B64}` }],
+      },
+    ],
+    questions: [{ type: "predicate", name: "is_bug", instructions: "Is there a cat?" }],
+  };
+}
+
+/** What a System One upstream receives for {@link imageDecisionsBody}. */
+function imageSystemOneRequest(model: string) {
+  return {
+    model,
+    state: "first photo:\n\naisix_image_1\n\nsecond photo:\n\naisix_image_2\n\naisix_image_1",
+    assets: {
+      aisix_image_1: { type: "image", format: "gif", data_base64: GIF_B64 },
+      aisix_image_2: { type: "image", format: "png", data_base64: PNG_BYTES.toString("base64") },
+    },
+    questions: { is_bug: { type: "noul", instructions: "Is there a cat?" } },
+  };
+}
+
 interface Posted {
   status: number;
   body: any;
@@ -198,12 +269,26 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
   let partial: OpenAiUpstream | undefined;
   let openaiNoConfidence: OpenAiUpstream | undefined;
   let openaiNoUsage: OpenAiUpstream | undefined;
+  let typesafeBox: OpenAiUpstream | undefined;
+  let openaiBox: OpenAiUpstream | undefined;
+  let media: Server | undefined;
+  let mediaPort = 0;
 
-  async function post(path: string, body: unknown, caller = CALLER): Promise<Posted> {
+  async function post(
+    path: string,
+    body: unknown,
+    caller = CALLER,
+    headers: Record<string, string> = {},
+  ): Promise<Posted> {
+    const form = body instanceof FormData;
     const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${caller}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
+      headers: {
+        authorization: `Bearer ${caller}`,
+        ...(form ? {} : { "content-type": "application/json" }),
+        ...headers,
+      },
+      body: form ? body : JSON.stringify(body),
     });
     const text = await res.text();
     let parsed: unknown = text;
@@ -278,9 +363,20 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
         }),
       },
     });
+    typesafeBox = await startOpenAiUpstream({ nonStreamBody: SYSTEMONE_BOX_ANSWER });
+    openaiBox = await startOpenAiUpstream({ nonStreamBody: DECISIONS_BOX_ANSWER });
     sls = await startMockSls();
+    // Serves the image a request names by URL, on loopback: allow-listed
+    // for the gateway's download.
+    media = createServer((_req, res) => {
+      res.setHeader("content-type", "image/png");
+      res.end(PNG_BYTES);
+    });
+    await new Promise<void>((resolve) => media!.listen(0, "127.0.0.1", resolve));
+    mediaPort = (media.address() as { port: number }).port;
 
     app = await spawnApp({
+      extra: { outbound: { ssrf_protection: { allowed_hosts: [`localhost:${mediaPort}`] } } },
       extraEnv: {
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_SECRET`]: "mock-secret",
@@ -334,6 +430,24 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       provider: "openrouter",
       api_key: "sk-or",
       api_base: `${openrouter.baseUrl}/api/v1`,
+    });
+    await direct("dec-typesafe-opted-in", "jev-latest", {
+      provider: "typesafe",
+      adapter: undefined,
+      api_key: "ts-secret",
+      api_base: typesafe.baseUrl,
+      request: { default_headers: OPT_IN },
+    });
+    await direct("dec-typesafe-box", "jev-latest", {
+      provider: "typesafe",
+      adapter: undefined,
+      api_key: "ts-secret",
+      api_base: typesafeBox.baseUrl,
+    });
+    await direct("dec-openai-box", "gpt-6-luna", {
+      provider: "openai",
+      api_key: "sk-openai",
+      api_base: `${openaiBox.baseUrl}/v1`,
     });
     await direct("dec-failing", "jev-latest", {
       provider: "typesafe",
@@ -443,10 +557,13 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       partial,
       openaiNoConfidence,
       openaiNoUsage,
+      typesafeBox,
+      openaiBox,
     ]) {
       await u?.close();
     }
     await sls?.close();
+    await new Promise<void>((resolve) => (media ? media.close(() => resolve()) : resolve()));
   });
 
   const ready = (ctx: { skip: () => void }) => {
@@ -691,22 +808,6 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     const tsFrom = typesafe!.receivedRequests.length;
     const oaFrom = openai!.receivedRequests.length;
 
-    const image = await post("/v1/decisions", {
-      model: "dec-typesafe",
-      input: [
-        {
-          role: "user",
-          content: [
-            { type: "input_text", text: "is this a cat?" },
-            { type: "input_image", image_url: "data:image/png;base64,AAAA" },
-          ],
-        },
-      ],
-      questions: [{ type: "predicate", instructions: "Is it a cat?" }],
-    });
-    expect(image.status).toBe(400);
-    expect(image.body.error.message).toContain("input_image");
-
     const sid = await post("/v1/decisions", decisionsBody("dec-typesafe", { safety_identifier: "u1" }));
     expect(sid.status).toBe(400);
     expect(sid.body.error.message).toContain("safety_identifier");
@@ -721,6 +822,236 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
 
     expect(typesafe!.receivedRequests.length).toBe(tsFrom);
     expect(openai!.receivedRequests.length).toBe(oaFrom);
+  });
+
+  test("Decisions images reach a System One upstream as named assets under the opt-in header", async (ctx) => {
+    if (!ready(ctx)) return;
+    const from = typesafe!.receivedRequests.length;
+    const url = `http://localhost:${mediaPort}/cat`;
+    const res = await post("/v1/decisions", imageDecisionsBody("dec-typesafe", url), CALLER, {
+      "TypeSafe-Danger-Zone-Images": "true",
+      "typesafe-danger-zone-experiments": "on",
+    });
+
+    expect(res.status).toBe(200);
+    const call = onlyCallSince(typesafe!, from);
+    // Each image stands in the state under its asset name; the repeated
+    // GIF is one asset; the URL was downloaded and inlined; a GIF is sent
+    // as it is, for the upstream to judge.
+    expect(JSON.parse(call.body)).toEqual(imageSystemOneRequest("jev-latest"));
+    expect(call.headers["typesafe-danger-zone-images"]).toBe("true");
+    expect(call.headers["typesafe-danger-zone-experiments"]).toBe("on");
+    expect(res.body.answers).toEqual([{ type: "predicate", name: "is_bug", probability: 0.92 }]);
+  });
+
+  test("Decisions images without the opt-in header are refused naming it", async (ctx) => {
+    if (!ready(ctx)) return;
+    const from = typesafe!.receivedRequests.length;
+    const body = imageDecisionsBody("dec-typesafe", `data:image/png;base64,${GIF_B64}`);
+    for (const headers of [{}, { "TypeSafe-Danger-Zone-Images": "false" }] as Record<string, string>[]) {
+      const res = await post("/v1/decisions", body, CALLER, headers);
+      expect(res.status).toBe(400);
+      expect(res.body.error.type).toBe("invalid_request_error");
+      expect(res.body.error.message).toContain("TypeSafe-Danger-Zone-Images: true");
+    }
+    expect(typesafe!.receivedRequests.length).toBe(from);
+
+    // The Provider Key's own header opts in as well.
+    const opted = await post("/v1/decisions", { ...body, model: "dec-typesafe-opted-in" });
+    expect(opted.status).toBe(200);
+    const call = onlyCallSince(typesafe!, from);
+    expect(call.headers["typesafe-danger-zone-images"]).toBe("true");
+    expect(Object.keys(JSON.parse(call.body).assets)).toEqual(["aisix_image_1", "aisix_image_2"]);
+  });
+
+  test("System One assets reach a System One upstream verbatim, with the opt-in header", async (ctx) => {
+    if (!ready(ctx)) return;
+    const from = typesafe!.receivedRequests.length;
+    const sent = {
+      model: "dec-typesafe",
+      state: "photo",
+      assets: { photo: { type: "image", format: "gif", data_base64: GIF_B64 } },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    };
+    const res = await post("/v1/systemone", sent, CALLER, OPT_IN);
+
+    expect(res.status).toBe(200);
+    const call = onlyCallSince(typesafe!, from);
+    expect(JSON.parse(call.body)).toEqual({ ...sent, model: "jev-latest" });
+    expect(call.headers["typesafe-danger-zone-images"]).toBe("true");
+
+    // Never to an OpenAI upstream, which does not speak the header.
+    const oaFrom = openai!.receivedRequests.length;
+    const dec = await post("/v1/decisions", decisionsBody("dec-openai"), CALLER, OPT_IN);
+    expect(dec.status).toBe(200);
+    expect(onlyCallSince(openai!, oaFrom).headers["typesafe-danger-zone-images"]).toBeUndefined();
+  });
+
+  test("a multipart System One request reaches the upstream as JSON with its assets inlined", async (ctx) => {
+    if (!ready(ctx)) return;
+    const from = typesafe!.receivedRequests.length;
+    const request = {
+      model: "dec-typesafe",
+      state: "look at photo",
+      assets: { photo: { type: "image", part: "file_1", format: "jpg" } },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    };
+    const form = new FormData();
+    form.append("request", JSON.stringify(request));
+    form.append("file_1", new Blob([PNG_BYTES], { type: "application/octet-stream" }), "p.bin");
+    const res = await post("/v1/systemone", form, CALLER, OPT_IN);
+
+    expect(res.status).toBe(200);
+    const call = onlyCallSince(typesafe!, from);
+    expect(call.headers["content-type"]).toBe("application/json");
+    // The format comes from the bytes, which are a PNG.
+    expect(JSON.parse(call.body)).toEqual({
+      ...request,
+      model: "jev-latest",
+      assets: {
+        photo: { type: "image", format: "png", data_base64: PNG_BYTES.toString("base64") },
+      },
+    });
+
+    const unmatched = new FormData();
+    unmatched.append("request", JSON.stringify(request));
+    unmatched.append("file_2", new Blob([PNG_BYTES]), "p.png");
+    const bad = await post("/v1/systemone", unmatched, CALLER, OPT_IN);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.message).toContain("file_1");
+    expect(typesafe!.receivedRequests.length).toBe(from + 1);
+  });
+
+  test("System One assets reach an OpenAI upstream as input_image parts where the state names them", async (ctx) => {
+    if (!ready(ctx)) return;
+    const from = openai!.receivedRequests.length;
+    const res = await post("/v1/systemone", {
+      model: "dec-openai",
+      state: "before img_a and img_b, then img_a",
+      assets: {
+        img_a: { type: "image", format: "jpg", data_base64: "/9j/4A==" },
+        img_b: { format: "gif", data_base64: GIF_B64 },
+      },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    });
+
+    expect(res.status).toBe(200);
+    const sent = JSON.parse(onlyCallSince(openai!, from).body);
+    const img = (url: string) => ({ type: "input_image", image_url: url });
+    const text = (t: string) => ({ type: "input_text", text: t });
+    expect(sent.input).toEqual([
+      {
+        role: "user",
+        content: [
+          text("before "),
+          img("data:image/jpeg;base64,/9j/4A=="),
+          text(" and "),
+          img(`data:image/gif;base64,${GIF_B64}`),
+          text(", then "),
+          img("data:image/jpeg;base64,/9j/4A=="),
+        ],
+      },
+    ]);
+
+    // In an object state only string values name assets; keys stay text.
+    const objFrom = openai!.receivedRequests.length;
+    const obj = await post("/v1/systemone", {
+      model: "dec-openai",
+      state: { img_a: "img_a", note: "a cat" },
+      assets: { img_a: { format: "png", data_base64: "iVBO" } },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    });
+    expect(obj.status).toBe(200);
+    expect(JSON.parse(onlyCallSince(openai!, objFrom).body).input).toEqual([
+      {
+        role: "user",
+        content: [text('{"img_a":'), img("data:image/png;base64,iVBO"), text(',"note":"a cat"}')],
+      },
+    ]);
+
+    const inQuestion = await post("/v1/systemone", {
+      model: "dec-openai",
+      state: "img_a",
+      assets: { img_a: { format: "png", data_base64: "iVBO" } },
+      questions: { is_bug: { type: "noul", instructions: "Is img_a a cat?" } },
+    });
+    expect(inQuestion.status).toBe(400);
+    expect(inQuestion.body.error.message).toContain("img_a");
+    const unreferenced = await post("/v1/systemone", {
+      model: "dec-openai",
+      state: "img_a",
+      assets: {
+        img_a: { format: "png", data_base64: "iVBO" },
+        img_z: { format: "png", data_base64: "iVBO" },
+      },
+      questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+    });
+    expect(unreferenced.status).toBe(400);
+    expect(unreferenced.body.error.message).toContain("img_z");
+    expect(openai!.receivedRequests.length).toBe(from + 2);
+  });
+
+  test("box questions and answers convert in both directions", async (ctx) => {
+    if (!ready(ctx)) return;
+    const tsFrom = typesafeBox!.receivedRequests.length;
+    const boxQuestion = { type: "box", name: "mug", instructions: "the coffee mug" };
+    const refused = await post("/v1/decisions", {
+      model: "dec-typesafe-box",
+      input: "a kitchen",
+      questions: [boxQuestion],
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.body.error.message).toContain("TypeSafe-Danger-Zone-Images: true");
+
+    const dec = await post(
+      "/v1/decisions",
+      { model: "dec-typesafe-box", input: "a kitchen", questions: [boxQuestion] },
+      CALLER,
+      OPT_IN,
+    );
+    expect(dec.status).toBe(200);
+    expect(JSON.parse(onlyCallSince(typesafeBox!, tsFrom).body).questions).toEqual({
+      mug: { type: "box", instructions: "the coffee mug" },
+    });
+    expect(dec.body.answers).toEqual([
+      {
+        type: "box",
+        name: "mug",
+        box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.6, unit: "ratio" },
+        confidence: 0.8,
+        found: 0.95,
+      },
+    ]);
+
+    const oaFrom = openaiBox!.receivedRequests.length;
+    const s1 = await post("/v1/systemone", {
+      model: "dec-openai-box",
+      state: "a kitchen",
+      questions: { mug: { type: "box", instructions: { find: "the coffee mug" } } },
+    });
+    expect(s1.status).toBe(200);
+    expect(JSON.parse(onlyCallSince(openaiBox!, oaFrom).body).questions).toEqual([
+      { type: "box", name: "mug", instructions: '{"find":"the coffee mug"}' },
+    ]);
+    expect(s1.body.answers).toEqual({
+      mug: { type: "box", box: { top: 0.1, bottom: 0.5, left: 0.2, right: 0.6 }, confidence: 0.7 },
+    });
+  });
+
+  test("Microsoft Foundry and OpenRouter convert images exactly as TypeSafe does", async (ctx) => {
+    if (!ready(ctx)) return;
+    const url = `http://localhost:${mediaPort}/cat`;
+    for (const [model, upstream, upstreamModel] of [
+      ["dec-foundry", foundry!, "jev-foundry-deployment"],
+      ["dec-openrouter", openrouter!, "typesafe/jev-1.13"],
+    ] as const) {
+      const from = upstream.receivedRequests.length;
+      const res = await post("/v1/decisions", imageDecisionsBody(model, url), CALLER, OPT_IN);
+      expect(res.status, model).toBe(200);
+      const call = onlyCallSince(upstream, from);
+      expect(JSON.parse(call.body)).toEqual(imageSystemOneRequest(upstreamModel));
+      expect(call.headers["typesafe-danger-zone-images"]).toBe("true");
+    }
   });
 
   test("Microsoft Foundry: derived endpoint, api-key auth, deployment as model", async (ctx) => {
@@ -869,5 +1200,76 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     expect(first.status).toBe(200);
     const second = await post("/v1/systemone", systemOneBody("dec-typesafe"), TPM_CALLER);
     expect(second.status).toBe(429);
+  });
+});
+
+describe("System One assets to an OpenAI upstream count against proxy.request_body_limit_bytes", () => {
+  // Each reference to an asset writes its image again into the upstream
+  // body. Two references to this asset fit the limit with the inbound body;
+  // four take the request past it only because the inbound body counts too.
+  const LIMIT = 8192;
+  const ASSET = "A".repeat(2000);
+  const LIMIT_CALLER = "sk-decisions-e2e-body-limit";
+  let app: SpawnedApp | undefined;
+  let openai: OpenAiUpstream | undefined;
+  let etcdReachable = false;
+
+  beforeAll(async () => {
+    etcdReachable = await new EtcdClient().ping();
+    if (!etcdReachable) return;
+    openai = await startOpenAiUpstream({ nonStreamBody: DECISIONS_ANSWER });
+    app = await spawnApp({ requestBodyLimitBytes: LIMIT });
+    const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "dec-limit-openai-pk",
+      provider: "openai",
+      api_key: "sk-openai",
+      api_base: `${openai.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "dec-limit-openai",
+      provider: "openai",
+      model_name: "gpt-6-luna",
+      provider_key_id: pk.id,
+    });
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(LIMIT_CALLER).digest("hex"),
+      allowed_models: ["dec-limit-openai"],
+    });
+    const probe = new ProxyClient(app.proxyUrl, LIMIT_CALLER);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await openai?.close();
+  });
+
+  const send = async (references: number) => {
+    const res = await fetch(`${app!.proxyUrl}/v1/systemone`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${LIMIT_CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "dec-limit-openai",
+        state: Array(references).fill("img_a").join(" "),
+        assets: { img_a: { format: "png", data_base64: ASSET } },
+        questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  test("a request within the limit is forwarded and one past it is a 413", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const ok = await send(2);
+    expect(ok.status).toBe(200);
+    expect(openai!.receivedRequests).toHaveLength(1);
+    const content = JSON.parse(openai!.receivedRequests[0]!.body).input[0].content;
+    expect(content.filter((p: { type: string }) => p.type === "input_image")).toHaveLength(2);
+
+    const tooLarge = await send(4);
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.body.error.message).toContain(`${LIMIT}`);
+    expect(openai!.receivedRequests).toHaveLength(1);
   });
 });

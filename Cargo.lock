@@ -429,6 +429,7 @@ dependencies = [
 name = "aisix-proxy"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "aisix-a2a",
  "aisix-cache",
  "aisix-core",

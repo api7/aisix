@@ -284,6 +284,7 @@ impl BridgeContext {
             // A Bridge speaks HTTP to its upstream and owns no header
             // name the shared lists do not already cover.
             surface_blocked: &[],
+            forwarded_prefixes: &[],
         }
     }
 }

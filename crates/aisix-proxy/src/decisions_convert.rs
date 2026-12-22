@@ -5,15 +5,20 @@
 //!   OpenRouter): `{model, state, questions: {<name>: noul | choice | score}}`
 //!   answered by `{model, answers: {<name>: …}, usage}`.
 //! - **Decisions** (OpenAI's format): `{model, input, questions: [predicate |
-//!   choice | score]}` answered by `{model, answers: [...in question order],
+//!   choice | score | box]}` answered by `{model, answers: [...in question order],
 //!   usage}`.
 //!
 //! Both directions go through one intermediate shape ([`Request`] and
 //! [`Answer`]), so each format has exactly one reader and one writer. The
 //! mapping follows the mainstream gateway convention for these two formats:
 //!
-//! - message input becomes a `state` string joined with blank lines, and an
-//!   image part cannot reach a System One upstream;
+//! - message input becomes a `state` string joined with blank lines; each
+//!   `input_image` becomes a System One asset whose name stands in the
+//!   state where the image stood, and only when the outbound request carries
+//!   `TypeSafe-Danger-Zone-Images: true` (the opt-in TypeSafe requires for
+//!   image input), as box questions do;
+//! - System One `assets` go the other way as `input_image` parts of one user
+//!   message, each where the state names it;
 //! - System One keys are the question names when every question has a
 //!   distinct one, else `"0".."n-1"` for all of them, mapped back by position;
 //! - a noul question's `true` / `false` criteria fold into the predicate's
@@ -37,9 +42,13 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::Value;
+
+use crate::error::ProxyError;
 
 /// A JSON value whose objects keep their members in document order.
 #[derive(Debug, Clone, PartialEq)]
@@ -208,6 +217,8 @@ impl<'de> Deserialize<'de> for Json {
 
 pub(crate) struct Request {
     input: Input,
+    /// System One's named images, which the state references by name.
+    assets: Vec<(String, Asset)>,
     questions: Vec<Question>,
     safety_identifier: Option<String>,
     /// System One's embedded media clips; there is no Decisions equivalent.
@@ -222,7 +233,49 @@ enum Input {
 
 enum Part {
     Text(String),
-    Image,
+    /// An `input_image`, or why it cannot become an asset; the reason is
+    /// only reported once the opt-in header is known to be there.
+    Image(Result<Image, String>),
+}
+
+enum Image {
+    Inline(Asset),
+    /// An `http(s)` URL the gateway downloads, with where the request
+    /// names it.
+    Remote {
+        url: String,
+        location: String,
+    },
+}
+
+/// A System One image asset.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Asset {
+    format: String,
+    data_base64: String,
+}
+
+/// The header a System One upstream requires before it accepts images or
+/// box questions.
+pub(crate) const DANGER_ZONE_IMAGES: &str = "typesafe-danger-zone-images";
+
+/// What the image input of one System One upstream call has to work with.
+#[derive(Default)]
+pub(crate) struct Images<'a> {
+    /// The outbound request carries `TypeSafe-Danger-Zone-Images: true`.
+    pub opted_in: bool,
+    /// The downloads of the request's `http(s)` image URLs.
+    pub fetched: Option<&'a aisix_gateway::media_fetch::FetchedMedia>,
+}
+
+impl Images<'_> {
+    /// Whether `headers` opt in to image input.
+    pub(crate) fn opted_in(headers: &axum::http::HeaderMap) -> bool {
+        headers.get_all(DANGER_ZONE_IMAGES).iter().any(|v| {
+            v.to_str()
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        })
+    }
 }
 
 struct Question {
@@ -238,6 +291,8 @@ enum Kind {
     },
     Choice(Vec<ChoiceOption>),
     Score(Vec<Level>),
+    /// A bounding-box question about an image.
+    Box,
 }
 
 struct ChoiceOption {
@@ -309,11 +364,46 @@ pub(crate) fn parse_systemone_request(doc: &Json) -> Result<Request, String> {
         .collect::<Result<_, _>>()?;
     Ok(Request {
         input: Input::State(state),
+        assets: systemone_assets(doc)?,
         questions,
         safety_identifier: None,
         audio: doc.field("audio").cloned(),
         videos: doc.field("videos").cloned(),
     })
+}
+
+fn systemone_assets(doc: &Json) -> Result<Vec<(String, Asset)>, String> {
+    let entries = match doc.field("assets") {
+        None => return Ok(Vec::new()),
+        Some(Json::Object(entries)) => entries,
+        Some(_) => return Err("`assets` must be an object of named images".into()),
+    };
+    let mut assets: Vec<(String, Asset)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (name, asset) in entries {
+        if name.trim().is_empty() {
+            return Err("an asset name must not be blank".into());
+        }
+        let field = |key: &str| match asset.get(key) {
+            Some(Json::String(s)) if !s.is_empty() => Ok(s.clone()),
+            _ => Err(format!(
+                "asset `{name}`: `{key}` must be a non-empty string"
+            )),
+        };
+        let asset = Asset {
+            format: field("format")?,
+            data_base64: field("data_base64")?,
+        };
+        // A repeated name is one asset, the last spelling winning.
+        match index.get(name) {
+            Some(&i) => assets[i] = (name.clone(), asset),
+            None => {
+                index.insert(name.clone(), assets.len());
+                assets.push((name.clone(), asset));
+            }
+        }
+    }
+    Ok(assets)
 }
 
 fn systemone_question(name: &str, q: &Json) -> Result<Question, String> {
@@ -379,9 +469,17 @@ fn systemone_question(name: &str, q: &Json) -> Result<Question, String> {
                 ))
             }
         },
+        Some("box") => {
+            if instructions.is_none() {
+                return Err(format!(
+                    "question `{name}`: a box question needs instructions"
+                ));
+            }
+            Kind::Box
+        }
         _ => {
             return Err(format!(
-                "question `{name}` has an unsupported type; expected noul, choice or score"
+                "question `{name}` has an unsupported type; expected noul, choice, score or box"
             ))
         }
     };
@@ -390,6 +488,98 @@ fn systemone_question(name: &str, q: &Json) -> Result<Question, String> {
         instructions,
         kind,
     })
+}
+
+/// A multipart `/v1/systemone` request with every file part inlined into
+/// the asset whose `part` names it: `data_base64` from the bytes, `format`
+/// from the bytes' signature or else the asset's own, and `part` dropped.
+/// Every file part must be named by exactly one asset, and every asset's
+/// `part` must name a file part.
+pub(crate) fn inline_form_assets(
+    doc: Json,
+    files: Vec<(String, bytes::Bytes)>,
+) -> Result<Json, String> {
+    let Json::Object(mut members) = doc else {
+        return Err(NOT_AN_OBJECT.into());
+    };
+    let mut files: HashMap<String, bytes::Bytes> = {
+        let mut map = HashMap::new();
+        for (name, data) in files {
+            if map.insert(name.clone(), data).is_some() {
+                return Err(format!("multipart part `{name}` is repeated"));
+            }
+        }
+        map
+    };
+    let unclaimed = |files: &HashMap<String, bytes::Bytes>| {
+        let mut names: Vec<&String> = files.keys().collect();
+        names.sort();
+        format!(
+            "multipart parts {names:?} are not named by any asset's `part`; every part besides \
+             `request` must be named by exactly one asset"
+        )
+    };
+    let Some((_, Json::Object(assets))) = members.iter_mut().rev().find(|(k, _)| k == "assets")
+    else {
+        return if files.is_empty() {
+            Ok(Json::Object(members))
+        } else {
+            Err(unclaimed(&files))
+        };
+    };
+    for (name, asset) in assets.iter_mut() {
+        let Json::Object(fields) = asset else {
+            continue;
+        };
+        let part = match fields.iter().rev().find(|(k, _)| k == "part") {
+            None => continue,
+            Some((_, Json::String(part))) => part.clone(),
+            Some(_) => return Err(format!("asset `{name}`: `part` must be a string")),
+        };
+        let data = files.remove(&part).ok_or_else(|| {
+            format!("asset `{name}` names multipart part `{part}`, which the body does not have or another asset already names")
+        })?;
+        let own_format = fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "format")
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_owned);
+        let format = sniff_image_format(&data)
+            .map(str::to_owned)
+            .or(own_format)
+            .ok_or_else(|| {
+                format!(
+                    "asset `{name}`: the format of part `{part}` cannot be told from its bytes; \
+                     set the asset's `format`"
+                )
+            })?;
+        fields.retain(|(k, _)| !matches!(k.as_str(), "part" | "format" | "data_base64"));
+        fields.push(("format".to_owned(), Json::str(format)));
+        fields.push((
+            "data_base64".to_owned(),
+            Json::str(base64::engine::general_purpose::STANDARD.encode(&data)),
+        ));
+    }
+    if !files.is_empty() {
+        return Err(unclaimed(&files));
+    }
+    Ok(Json::Object(members))
+}
+
+/// The image format a file's signature shows.
+fn sniff_image_format(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if data.starts_with(b"GIF8") && data.get(5) == Some(&b'a') {
+        Some("gif")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpeg")
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 /// Read a `/v1/decisions` request body.
@@ -426,6 +616,7 @@ pub(crate) fn parse_decisions_request(doc: &Json) -> Result<Request, String> {
     };
     Ok(Request {
         input,
+        assets: Vec::new(),
         questions,
         safety_identifier,
         audio: doc.field("audio").cloned(),
@@ -438,13 +629,17 @@ fn input_message(i: usize, m: &Json) -> Result<Vec<Part>, String> {
         Some(Json::String(s)) => Ok(vec![Part::Text(s.clone())]),
         Some(Json::Array(parts)) => parts
             .iter()
-            .map(|p| match p.get("type").and_then(Json::as_str) {
+            .enumerate()
+            .map(|(j, p)| match p.get("type").and_then(Json::as_str) {
                 Some("input_text") => p
                     .get("text")
                     .and_then(Json::as_str)
                     .map(|t| Part::Text(t.to_owned()))
                     .ok_or_else(|| format!("`input[{i}]`: an input_text part needs `text`")),
-                Some("input_image") => Ok(Part::Image),
+                Some("input_image") => Ok(Part::Image(input_image(
+                    p,
+                    &format!("input[{i}].content[{j}]"),
+                ))),
                 _ => Err(format!(
                     "`input[{i}]`: content parts must be input_text or input_image"
                 )),
@@ -453,6 +648,91 @@ fn input_message(i: usize, m: &Json) -> Result<Vec<Part>, String> {
         _ => Err(format!(
             "`input[{i}].content` must be a string or an array of content parts"
         )),
+    }
+}
+
+fn input_image(p: &Json, location: &str) -> Result<Image, String> {
+    let Some(Json::String(url)) = p.field("image_url") else {
+        return Err(format!(
+            "`{location}`: an input_image part needs an `image_url` string to reach this \
+             model's upstream; a `file_id` cannot be sent to it"
+        ));
+    };
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return data_url_asset(url).map(Image::Inline).ok_or_else(|| {
+            format!("`{location}`: a data URL image_url must be `data:<media type>;base64,<data>`")
+        });
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(Image::Remote {
+            url: url.clone(),
+            location: location.to_owned(),
+        });
+    }
+    Err(format!(
+        "`{location}`: image_url must be a base64 data URL or an http(s) URL"
+    ))
+}
+
+/// The asset a `data:<mime>;base64,<data>` URL holds, its data in the
+/// standard, padded base64 alphabet.
+fn data_url_asset(url: &str) -> Option<Asset> {
+    let (meta, data) = url.get(5..)?.split_once(',')?;
+    let mut params = meta.split(';');
+    let mime = params.next()?.trim();
+    if !params
+        .next_back()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    let data = data.trim_end_matches('=');
+    if mime.is_empty()
+        || data.is_empty()
+        // No base64 text has one character past a multiple of four.
+        || data.len() % 4 == 1
+        || !data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let mut data: String = data
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    while !data.len().is_multiple_of(4) {
+        data.push('=');
+    }
+    Some(Asset {
+        format: image_format(mime),
+        data_base64: data,
+    })
+}
+
+/// The System One `format` of an image media type.
+fn image_format(mime: &str) -> String {
+    let mime = mime.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => "png".into(),
+        "image/jpeg" | "image/jpg" => "jpg".into(),
+        _ => mime
+            .split_once('/')
+            .map_or(mime.as_str(), |(_, subtype)| subtype)
+            .to_owned(),
+    }
+}
+
+/// The media type a System One image `format` names.
+fn format_mime(format: &str) -> String {
+    match format.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg".into(),
+        other => format!("image/{other}"),
     }
 }
 
@@ -521,9 +801,10 @@ fn decisions_question(i: usize, q: &Json) -> Result<Question, String> {
                     .collect::<Result<_, String>>()?,
             )
         }
+        Some("box") => Kind::Box,
         _ => {
             return Err(format!(
-                "`questions[{i}].type` must be predicate, choice or score"
+                "`questions[{i}].type` must be predicate, choice, score or box"
             ))
         }
     };
@@ -554,45 +835,115 @@ fn systemone_keys(questions: &[Question]) -> Vec<String> {
     }
 }
 
+/// The `http(s)` image URLs a Decisions request names, once per part, for
+/// the gateway to download before [`to_systemone_request`].
+pub(crate) fn remote_images(req: &Request) -> Vec<aisix_gateway::media_fetch::MediaUrl> {
+    let Input::Messages(messages) = &req.input else {
+        return Vec::new();
+    };
+    messages
+        .iter()
+        .flatten()
+        .filter_map(|p| match p {
+            Part::Image(Ok(Image::Remote { url, location })) => {
+                Some(aisix_gateway::media_fetch::MediaUrl {
+                    uri: url.clone(),
+                    mime_type: None,
+                    location: location.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the request holds anything a System One upstream takes only
+/// under the `TypeSafe-Danger-Zone-Images` opt-in.
+pub(crate) fn needs_image_opt_in(req: &Request) -> bool {
+    let images = match &req.input {
+        Input::Messages(messages) => messages
+            .iter()
+            .flatten()
+            .any(|p| matches!(p, Part::Image(_))),
+        Input::State(_) => false,
+    };
+    images || req.questions.iter().any(|q| matches!(q.kind, Kind::Box))
+}
+
 /// Write the request a System One upstream receives.
-pub(crate) fn to_systemone_request(model: &str, req: &Request) -> Result<Json, String> {
+pub(crate) fn to_systemone_request(
+    model: &str,
+    req: &Request,
+    images: &Images<'_>,
+) -> Result<Json, String> {
     if req.safety_identifier.is_some() {
         return Err(
             "`safety_identifier` is supported only when the model is served by OpenAI".into(),
         );
     }
+    if needs_image_opt_in(req) && !images.opted_in {
+        return Err(
+            "input_image parts and box questions reach this model's upstream only when the \
+             request opts in to image input: send the header `TypeSafe-Danger-Zone-Images: true`"
+                .into(),
+        );
+    }
+    let mut assets: Vec<(String, Asset)> = Vec::new();
     let state = match &req.input {
         Input::State(state) => state.clone(),
         Input::Messages(messages) => {
-            if messages.iter().flatten().any(|p| matches!(p, Part::Image)) {
-                return Err(
-                    "input_image content parts are not supported because this model's \
-                            upstream accepts text input only"
-                        .into(),
-                );
+            let parts: Vec<&Part> = messages.iter().flatten().collect();
+            let count = parts.iter().filter(|p| matches!(p, Part::Image(_))).count();
+            let width = count.to_string().len();
+            let mut position = 0;
+            let mut texts = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    Part::Text(t) => texts.push(t.clone()),
+                    Part::Image(image) => {
+                        position += 1;
+                        let asset = image_asset(image.as_ref().map_err(Clone::clone)?, images)?;
+                        // An image the request repeats is one asset, under
+                        // the name of its first position.
+                        let name = match assets.iter().find(|(_, a)| *a == asset) {
+                            Some((name, _)) => name.clone(),
+                            None => {
+                                let name = format!("aisix_image_{position:0width$}");
+                                assets.push((name.clone(), asset));
+                                name
+                            }
+                        };
+                        texts.push(name);
+                    }
+                }
             }
-            Json::str(
-                messages
-                    .iter()
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|p| match p {
-                                Part::Text(t) => Some(t.as_str()),
-                                Part::Image => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            )
+            Json::str(texts.join("\n\n"))
         }
     };
     let mut out = vec![
         ("model".to_owned(), Json::str(model)),
         ("state".to_owned(), state),
     ];
+    if !assets.is_empty() {
+        out.push((
+            "assets".to_owned(),
+            Json::Object(
+                assets
+                    .into_iter()
+                    .map(|(name, a)| {
+                        (
+                            name,
+                            Json::Object(vec![
+                                ("type".to_owned(), Json::str("image")),
+                                ("format".to_owned(), Json::str(a.format)),
+                                ("data_base64".to_owned(), Json::str(a.data_base64)),
+                            ]),
+                        )
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     for (key, media) in [("audio", &req.audio), ("videos", &req.videos)] {
         if let Some(media) = media {
             out.push((key.to_owned(), media.clone()));
@@ -607,12 +958,32 @@ pub(crate) fn to_systemone_request(model: &str, req: &Request) -> Result<Json, S
     Ok(Json::Object(out))
 }
 
+fn image_asset(image: &Image, images: &Images<'_>) -> Result<Asset, String> {
+    match image {
+        Image::Inline(asset) => Ok(asset.clone()),
+        Image::Remote { url, location } => {
+            let fetched = images.fetched.and_then(|f| f.take(url)).ok_or_else(|| {
+                format!(
+                    "`{location}`: the gateway did not download {} \
+                         (upstream.media_fetch is off); send the image as a base64 data URL",
+                    aisix_gateway::content_part::display_uri(url)
+                )
+            })?;
+            Ok(Asset {
+                format: image_format(&fetched.mime_type),
+                data_base64: fetched.data.into_base64(),
+            })
+        }
+    }
+}
+
 fn systemone_question_json(q: &Question) -> Json {
     let mut out = Vec::new();
     let kind = match &q.kind {
         Kind::Predicate { .. } => "noul",
         Kind::Choice(_) => "choice",
         Kind::Score(_) => "score",
+        Kind::Box => "box",
     };
     out.push(("type".to_owned(), Json::str(kind)));
     if let Some(instructions) = &q.instructions {
@@ -645,32 +1016,45 @@ fn systemone_question_json(q: &Question) -> Json {
                     .collect(),
             ),
         )),
+        Kind::Box => {}
     }
     Json::Object(out)
 }
 
 /// Write the request an OpenAI Decisions upstream receives.
-pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, String> {
+///
+/// `body_limit` is `proxy.request_body_limit_bytes` (`0` is no limit): the
+/// inbound body of `inbound_len` bytes and the image data written for every
+/// asset reference share it, so repeating one asset cannot expand a small
+/// request without bound.
+pub(crate) fn to_decisions_request(
+    model: &str,
+    req: &Request,
+    body_limit: usize,
+    inbound_len: usize,
+) -> Result<Json, ProxyError> {
+    let invalid = |msg: &str| Err(ProxyError::InvalidRequest(msg.to_owned()));
     if req.audio.is_some() || req.videos.is_some() {
-        return Err(
-            "audio and video input are not supported when the model is served by OpenAI".into(),
+        return invalid(
+            "audio and video input are not supported when the model is served by OpenAI",
         );
     }
     if req.questions.iter().any(|q| match &q.kind {
         Kind::Choice(options) => options.len() < 2,
         Kind::Score(levels) => levels.len() < 2,
-        Kind::Predicate { .. } => false,
+        Kind::Predicate { .. } | Kind::Box => false,
     }) {
-        return Err(
-            "OpenAI needs at least 2 choices or levels on every choice or score question".into(),
+        return invalid(
+            "OpenAI needs at least 2 choices or levels on every choice or score question",
         );
     }
     let input = match &req.input {
-        Input::State(state) => Json::str(state.text()),
+        Input::State(state) if req.assets.is_empty() => Json::str(state.text()),
+        Input::State(state) => assets_input(state, req, body_limit, inbound_len)?,
         // A Decisions request never reaches here: it is forwarded verbatim
         // to a Decisions upstream.
         Input::Messages(_) => {
-            return Err("message input cannot be converted for this model's upstream".into())
+            return invalid("message input cannot be converted for this model's upstream")
         }
     };
     let questions = req.questions.iter().map(decisions_question_json).collect();
@@ -683,6 +1067,203 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
         out.push(("safety_identifier".to_owned(), Json::str(id.clone())));
     }
     Ok(Json::Object(out))
+}
+
+/// The Decisions `input` of a System One state that names assets: one user
+/// message carrying the state as text, with every asset name found in a
+/// string of the state replaced by its image. An object state is rendered as
+/// compact JSON; only its string values are searched, never its keys, and a
+/// value that is exactly an asset name is replaced whole.
+fn assets_input(
+    state: &Json,
+    req: &Request,
+    body_limit: usize,
+    inbound_len: usize,
+) -> Result<Json, ProxyError> {
+    // Leftmost match first, and the longer of two names that start there.
+    let names = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(req.assets.iter().map(|(name, _)| name))
+        .map_err(|e| {
+            ProxyError::InvalidRequest(format!("the asset names cannot be matched: {e}"))
+        })?;
+    for q in &req.questions {
+        if let Some(hit) = question_texts(q).into_iter().find_map(|t| names.find(t)) {
+            return Err(ProxyError::InvalidRequest(format!(
+                "asset `{}` is referenced by a question, which cannot carry an image when \
+                 the model is served by OpenAI; reference assets from `state` only",
+                req.assets[hit.pattern().as_usize()].0
+            )));
+        }
+    }
+    let mut parts = AssetParts {
+        names: &names,
+        req,
+        parts: Vec::new(),
+        text: String::new(),
+        used: vec![false; req.assets.len()],
+        body_limit,
+        size: inbound_len,
+    };
+    match state {
+        Json::String(s) => parts.split(s, |t| t.to_owned()),
+        other => parts.render(other),
+    }
+    if !parts.text.is_empty() {
+        let text = std::mem::take(&mut parts.text);
+        parts.parts.push(input_text(&text));
+    }
+    if body_limit > 0 && parts.size > body_limit {
+        return Err(ProxyError::RequestTooLarge {
+            limit_bytes: body_limit,
+        });
+    }
+    if let Some(i) = parts.used.iter().position(|u| !u) {
+        return Err(ProxyError::InvalidRequest(format!(
+            "asset `{}` is not referenced by `state`; every asset must be named where its \
+             image belongs",
+            req.assets[i].0
+        )));
+    }
+    Ok(Json::Array(vec![Json::Object(vec![
+        ("role".to_owned(), Json::str("user")),
+        ("content".to_owned(), Json::Array(parts.parts)),
+    ])]))
+}
+
+/// The content parts of [`assets_input`], built in rendering order.
+struct AssetParts<'a> {
+    names: &'a aho_corasick::AhoCorasick,
+    req: &'a Request,
+    parts: Vec<Json>,
+    /// Text not yet flushed into a part.
+    text: String,
+    used: Vec<bool>,
+    body_limit: usize,
+    /// The inbound body plus the image data written so far.
+    size: usize,
+}
+
+impl AssetParts<'_> {
+    /// Render a non-top-level-string state as compact JSON, as [`Json::text`]
+    /// would, searching string values only.
+    fn render(&mut self, v: &Json) {
+        match v {
+            Json::String(s) => match self.names.find(s.as_str()) {
+                Some(hit) if hit.start() == 0 && hit.end() == s.len() => {
+                    self.image(hit.pattern().as_usize())
+                }
+                _ => {
+                    self.text.push('"');
+                    self.split(s, |t| {
+                        let quoted = serde_json::to_string(t).unwrap_or_default();
+                        quoted[1..quoted.len() - 1].to_owned()
+                    });
+                    self.text.push('"');
+                }
+            },
+            Json::Array(items) => {
+                self.text.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.text.push(',');
+                    }
+                    self.render(item);
+                }
+                self.text.push(']');
+            }
+            Json::Object(members) => {
+                self.text.push('{');
+                for (i, (k, v)) in members.iter().enumerate() {
+                    if i > 0 {
+                        self.text.push(',');
+                    }
+                    self.text
+                        .push_str(&serde_json::to_string(k).unwrap_or_default());
+                    self.text.push(':');
+                    self.render(v);
+                }
+                self.text.push('}');
+            }
+            scalar => self.text.push_str(&scalar.text()),
+        }
+    }
+
+    /// Append `s` split at every asset name, each name replaced by its image
+    /// and the text between them passed through `encode`.
+    fn split(&mut self, s: &str, encode: impl Fn(&str) -> String) {
+        let mut start = 0;
+        for hit in self.names.find_iter(s) {
+            self.text.push_str(&encode(&s[start..hit.start()]));
+            self.image(hit.pattern().as_usize());
+            start = hit.end();
+        }
+        self.text.push_str(&encode(&s[start..]));
+    }
+
+    fn image(&mut self, i: usize) {
+        if !self.text.is_empty() {
+            let text = std::mem::take(&mut self.text);
+            self.parts.push(input_text(&text));
+        }
+        self.used[i] = true;
+        let asset = &self.req.assets[i].1;
+        let mime = format_mime(&asset.format);
+        self.size = self
+            .size
+            .saturating_add("data:;base64,".len() + mime.len() + asset.data_base64.len());
+        if self.body_limit > 0 && self.size > self.body_limit {
+            // Refused once rendering ends; build nothing more.
+            return;
+        }
+        self.parts.push(Json::Object(vec![
+            ("type".to_owned(), Json::str("input_image")),
+            (
+                "image_url".to_owned(),
+                Json::str(format!("data:{mime};base64,{}", asset.data_base64)),
+            ),
+        ]));
+    }
+}
+
+fn input_text(text: &str) -> Json {
+    Json::Object(vec![
+        ("type".to_owned(), Json::str("input_text")),
+        ("text".to_owned(), Json::str(text)),
+    ])
+}
+
+/// The string values of a question's instructions and criteria, at any
+/// depth. Object keys, including choice options, are not among them.
+fn question_texts(q: &Question) -> Vec<&str> {
+    fn strings<'a>(v: &'a Json, out: &mut Vec<&'a str>) {
+        match v {
+            Json::String(s) => out.push(s),
+            Json::Array(items) => items.iter().for_each(|i| strings(i, out)),
+            Json::Object(members) => members.iter().for_each(|(_, v)| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    q.instructions.iter().for_each(|i| strings(i, &mut texts));
+    match &q.kind {
+        Kind::Predicate { criteria } => criteria
+            .iter()
+            .flatten()
+            .for_each(|(_, rule)| strings(rule, &mut texts)),
+        Kind::Choice(options) => options
+            .iter()
+            .filter_map(|o| o.description.as_ref())
+            .for_each(|d| strings(d, &mut texts)),
+        Kind::Score(levels) => {
+            for l in levels {
+                strings(&l.label, &mut texts);
+                texts.extend(l.description.as_deref());
+            }
+        }
+        Kind::Box => {}
+    }
+    texts
 }
 
 fn decisions_question_json(q: &Question) -> Json {
@@ -715,6 +1296,7 @@ fn decisions_question_json(q: &Question) -> Json {
             instructions_or("Which choice best fits the input?"),
         ),
         Kind::Score(_) => ("score", instructions_or("Which level best fits the input?")),
+        Kind::Box => ("box", instructions_or("")),
     };
     out.push(("type".to_owned(), Json::str(kind)));
     if let Some(name) = &q.name {
@@ -753,6 +1335,7 @@ fn decisions_question_json(q: &Question) -> Json {
                     .collect(),
             ),
         )),
+        Kind::Box => {}
     }
     Json::Object(out)
 }
@@ -774,6 +1357,13 @@ pub(crate) enum Answer {
         confidence: f64,
         /// `(level index, label, probability)`.
         probabilities: Vec<(i64, Json, f64)>,
+    },
+    Box {
+        /// `{top, bottom, left, right, …}` as the upstream sent it, `None`
+        /// when it found no such object.
+        found_box: Option<Json>,
+        confidence: Option<f64>,
+        found: Option<f64>,
     },
     Refusal,
 }
@@ -909,6 +1499,36 @@ fn check_decisions_envelope(body: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn number_or_null(v: &Value) -> bool {
+    v.is_number() || v.is_null()
+}
+
+/// A box answer's `box` is an object of its four edges, or `null`; a box
+/// comes with its `confidence`.
+fn check_box_answer(a: &Value, path: &str) -> Result<(), String> {
+    require(a, path, "box", "an object or null", |v| {
+        v.is_null() || v.is_object()
+    })?;
+    if a["box"].is_object() {
+        for edge in ["top", "bottom", "left", "right"] {
+            require(
+                &a["box"],
+                &format!("{path}.box"),
+                edge,
+                "a number",
+                Value::is_number,
+            )?;
+        }
+        require(a, path, "confidence", "a number", Value::is_number)?;
+    }
+    for field in ["confidence", "found"] {
+        if a.get(field).is_some() {
+            require(a, path, field, "a number", number_or_null)?;
+        }
+    }
+    Ok(())
+}
+
 fn string_or_bool(v: &Value) -> bool {
     v.is_string() || v.is_boolean()
 }
@@ -945,8 +1565,9 @@ fn check_systemone_answer(a: &Value, path: &str) -> Result<(), String> {
             need("legend", "an object", Value::is_object)?;
             need("probabilities", "an object of numbers", number_map)
         }
+        Some("box") => check_box_answer(a, path),
         _ => Err(format!(
-            "{UNEXPECTED}: `{path}.type` is missing or not one of noul, choice, score"
+            "{UNEXPECTED}: `{path}.type` is missing or not one of noul, choice, score, box"
         )),
     }
 }
@@ -955,7 +1576,10 @@ fn check_systemone_answer(a: &Value, path: &str) -> Result<(), String> {
 fn check_decisions_answer(a: &Value, path: &str) -> Result<(), String> {
     let need = |field, want, ok| require(a, path, field, want, ok);
     let kind = a.get("type").and_then(Value::as_str);
-    if matches!(kind, Some("predicate" | "choice" | "score" | "refusal")) {
+    if matches!(
+        kind,
+        Some("predicate" | "choice" | "score" | "box" | "refusal")
+    ) {
         need("name", "a string or null", |v| v.is_string() || v.is_null())?;
     }
     match kind {
@@ -977,10 +1601,11 @@ fn check_decisions_answer(a: &Value, path: &str) -> Result<(), String> {
             })?;
             need("confidence", "a number", Value::is_number)
         }
+        Some("box") => check_box_answer(a, path),
         Some("refusal") => Ok(()),
         _ => Err(format!(
             "{UNEXPECTED}: `{path}.type` is missing or not one of predicate, choice, score, \
-             refusal"
+             box, refusal"
         )),
     }
 }
@@ -1069,7 +1694,16 @@ fn systemone_answer(q: &Question, a: &Value) -> Option<Answer> {
                     .collect(),
             })
         }
+        (Kind::Box, "box") => Some(box_answer(a)),
         _ => None,
+    }
+}
+
+fn box_answer(a: &Value) -> Answer {
+    Answer::Box {
+        found_box: a.get("box").filter(|b| b.is_object()).map(Json::from),
+        confidence: a.get("confidence").and_then(Value::as_f64),
+        found: a.get("found").and_then(Value::as_f64),
     }
 }
 
@@ -1137,6 +1771,7 @@ fn decisions_answer(q: &Question, a: &Value) -> Option<Answer> {
                 })
                 .collect(),
         }),
+        (Kind::Box, "box") => Some(box_answer(a)),
         _ => None,
     }
 }
@@ -1251,6 +1886,23 @@ pub(crate) fn to_decisions_response(
                         ],
                     )
                 }
+                (
+                    Kind::Box,
+                    Answer::Box {
+                        found_box,
+                        confidence,
+                        found,
+                    },
+                ) => {
+                    let mut rest = vec![
+                        ("box", found_box.clone().unwrap_or(Json::Null)),
+                        ("confidence", confidence.map_or(Json::Null, Json::number)),
+                    ];
+                    if let Some(found) = found {
+                        rest.push(("found", Json::number(*found)));
+                    }
+                    entry("box", rest)
+                }
                 _ => entry("refusal", vec![]),
             }
         })
@@ -1348,6 +2000,23 @@ pub(crate) fn to_systemone_response(
                         ),
                     ),
                 ],
+                Answer::Box {
+                    found_box,
+                    confidence,
+                    found,
+                } => {
+                    let mut answer = vec![
+                        ("type".to_owned(), Json::str("box")),
+                        ("box".to_owned(), found_box.clone().unwrap_or(Json::Null)),
+                    ];
+                    if let Some(confidence) = confidence {
+                        answer.push(("confidence".to_owned(), Json::number(*confidence)));
+                    }
+                    if let Some(found) = found {
+                        answer.push(("found".to_owned(), Json::number(*found)));
+                    }
+                    answer
+                }
                 Answer::Refusal => return None,
             };
             Some((key, Json::Object(answer)))
@@ -1396,7 +2065,7 @@ mod tests {
                 "alpha":{"type":"choice","criteria":{"b":"B","a":null}}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt-x", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt-x", &req, 0, 0).unwrap());
         assert_eq!(out["questions"][0]["name"], "zeta");
         assert_eq!(out["questions"][1]["name"], "alpha");
         assert_eq!(
@@ -1414,7 +2083,7 @@ mod tests {
                 "bare":{"type":"noul","criteria":{"true":null}}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("m", &req).unwrap());
+        let out = to_value(&to_decisions_request("m", &req, 0, 0).unwrap());
         assert_eq!(out["input"], r#"{"ticket":1}"#);
         assert_eq!(
             out["questions"][0]["instructions"],
@@ -1435,7 +2104,7 @@ mod tests {
                             {"type":"predicate","instructions":"Q?"}]}"#,
         ))
         .unwrap();
-        let out = to_value(&to_systemone_request("jev", &req).unwrap());
+        let out = to_value(&to_systemone_request("jev", &req, &Images::default()).unwrap());
         assert_eq!(out["state"], "a\n\nb\n\nc");
         assert_eq!(
             out["questions"],
@@ -1464,7 +2133,7 @@ mod tests {
                  "choices":[{"value":true,"description":"yes"},{"value":false}]}]}"#,
         ))
         .unwrap();
-        let out = to_value(&to_systemone_request("jev", &req).unwrap());
+        let out = to_value(&to_systemone_request("jev", &req, &Images::default()).unwrap());
         assert_eq!(
             out["questions"]["ok"]["criteria"],
             json!({"true":"yes","false":null})
@@ -1506,7 +2175,7 @@ mod tests {
                  "levels":[{"label":"low","description":"cosmetic"},{"label":"mid"},{"label":"high"}]}]}"#,
         ))
         .unwrap();
-        let out = to_value(&to_systemone_request("jev", &req).unwrap());
+        let out = to_value(&to_systemone_request("jev", &req, &Images::default()).unwrap());
         assert_eq!(
             out["questions"]["sev"]["criteria"],
             json!(["low: cosmetic", "mid", "high"])
@@ -1739,7 +2408,7 @@ mod tests {
                 "r":{"type":"noul","instructions":"R?"},"q":{"type":"noul","instructions":"new"}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
         assert_eq!(
             out["questions"],
             json!([{"type":"predicate","name":"r","instructions":"R?"},
@@ -1758,20 +2427,11 @@ mod tests {
 
     #[test]
     fn lossy_requests_are_refused_rather_than_degraded() {
-        let image = parse_decisions_request(&parse(
-            r#"{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:x"}]}],
-               "questions":[{"type":"predicate","instructions":"?"}]}"#,
-        ))
-        .unwrap();
-        assert!(to_systemone_request("jev", &image)
-            .unwrap_err()
-            .contains("input_image"));
-
         let sid = parse_decisions_request(&parse(
             r#"{"input":"x","safety_identifier":"u1","questions":[{"type":"predicate","instructions":"?"}]}"#,
         ))
         .unwrap();
-        assert!(to_systemone_request("jev", &sid)
+        assert!(to_systemone_request("jev", &sid, &Images::default())
             .unwrap_err()
             .contains("safety_identifier"));
 
@@ -1779,8 +2439,395 @@ mod tests {
             r#"{"state":"x","questions":{"c":{"type":"choice","criteria":{"only":null}}}}"#,
         ))
         .unwrap();
-        assert!(to_decisions_request("gpt", &single)
+        assert!(to_decisions_request("gpt", &single, 0, 0)
             .unwrap_err()
+            .to_string()
             .contains("at least 2"));
+    }
+
+    const OPTED_IN: Images<'static> = Images {
+        opted_in: true,
+        fetched: None,
+    };
+
+    fn image_request(content: &str, questions: &str) -> Request {
+        parse_decisions_request(&parse(&format!(
+            r#"{{"input":[{{"role":"user","content":{content}}}],"questions":{questions}}}"#
+        )))
+        .unwrap()
+    }
+
+    const PREDICATE: &str = r#"[{"type":"predicate","instructions":"Cat?"}]"#;
+
+    #[test]
+    fn images_become_named_assets_in_their_place() {
+        let req = image_request(
+            r#"[{"type":"input_text","text":"first"},
+                {"type":"input_image","image_url":"data:image/png;base64,iVBO-_w","detail":"high"},
+                {"type":"input_text","text":"then"},
+                {"type":"input_image","image_url":"DATA:Image/JPEG;BASE64,/9j/"},
+                {"type":"input_image","image_url":"data:image/png;base64,iVBO+/w=="}]"#,
+            PREDICATE,
+        );
+        let out = to_value(&to_systemone_request("jev", &req, &OPTED_IN).unwrap());
+        // The repeat (URL-safe and standard spellings of one image) shares
+        // the first one's asset and name.
+        assert_eq!(
+            out["state"],
+            "first\n\naisix_image_1\n\nthen\n\naisix_image_2\n\naisix_image_1"
+        );
+        assert_eq!(
+            out["assets"],
+            json!({
+                "aisix_image_1": {"type":"image","format":"png","data_base64":"iVBO+/w="},
+                "aisix_image_2": {"type":"image","format":"jpg","data_base64":"/9j/"},
+            })
+        );
+    }
+
+    #[test]
+    fn image_names_share_the_width_of_the_image_count() {
+        let parts: Vec<String> = (0..10)
+            .map(|i| {
+                format!(r#"{{"type":"input_image","image_url":"data:image/gif;base64,R0lG{i}A"}}"#)
+            })
+            .collect();
+        let req = image_request(&format!("[{}]", parts.join(",")), PREDICATE);
+        let out = to_value(&to_systemone_request("jev", &req, &OPTED_IN).unwrap());
+        let assets = out["assets"].as_object().unwrap();
+        assert_eq!(assets.len(), 10);
+        assert!(assets.contains_key("aisix_image_01") && assets.contains_key("aisix_image_10"));
+        // No gateway format check: the upstream decides about a GIF.
+        assert_eq!(assets["aisix_image_01"]["format"], "gif");
+    }
+
+    #[test]
+    fn images_and_box_questions_need_the_opt_in_header() {
+        let image = image_request(
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]"#,
+            PREDICATE,
+        );
+        let boxq = parse_decisions_request(&parse(
+            r#"{"input":"x","questions":[{"type":"box","name":"mug","instructions":"the mug"}]}"#,
+        ))
+        .unwrap();
+        for req in [&image, &boxq] {
+            let err = to_systemone_request("jev", req, &Images::default()).unwrap_err();
+            assert!(err.contains("TypeSafe-Danger-Zone-Images: true"), "{err}");
+            assert!(to_systemone_request("jev", req, &OPTED_IN).is_ok());
+        }
+        // The header gate is reported before what is wrong with a part.
+        let file = image_request(r#"[{"type":"input_image","file_id":"file-1"}]"#, PREDICATE);
+        let err = to_systemone_request("jev", &file, &Images::default()).unwrap_err();
+        assert!(err.contains("TypeSafe-Danger-Zone-Images"), "{err}");
+
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!Images::opted_in(&headers));
+        headers.insert("typesafe-danger-zone-images", " TRUE ".parse().unwrap());
+        assert!(Images::opted_in(&headers));
+        headers.insert("typesafe-danger-zone-images", "yes".parse().unwrap());
+        assert!(!Images::opted_in(&headers));
+    }
+
+    #[test]
+    fn an_image_part_that_cannot_be_an_asset_is_refused() {
+        for (content, want) in [
+            (r#"[{"type":"input_image","file_id":"file-1"}]"#, "file_id"),
+            (
+                r#"[{"type":"input_image","image_url":{"url":"data:image/png;base64,AA"}}]"#,
+                "file_id",
+            ),
+            (
+                r#"[{"type":"input_image","image_url":"data:image/png,AAAA"}]"#,
+                "base64",
+            ),
+            (
+                r#"[{"type":"input_image","image_url":"data:image/png;base64,A*A"}]"#,
+                "base64",
+            ),
+            (
+                r#"[{"type":"input_image","image_url":"data:image/png;base64,AAAAA="}]"#,
+                "base64",
+            ),
+            (
+                r#"[{"type":"input_image","image_url":"ftp://h/x.png"}]"#,
+                "http(s)",
+            ),
+        ] {
+            let req = image_request(content, PREDICATE);
+            let err = to_systemone_request("jev", &req, &OPTED_IN).unwrap_err();
+            assert!(
+                err.contains("input[0].content[0]") && err.contains(want),
+                "{content}: {err}"
+            );
+        }
+        // Not downloaded (media fetch off): refused, naming the part.
+        let remote = image_request(
+            r#"[{"type":"input_image","image_url":"https://example.com/cat.png"}]"#,
+            PREDICATE,
+        );
+        assert_eq!(remote_images(&remote).len(), 1);
+        let err = to_systemone_request("jev", &remote, &OPTED_IN).unwrap_err();
+        assert!(err.contains("did not download"), "{err}");
+    }
+
+    #[test]
+    fn systemone_assets_become_input_images_where_the_state_names_them() {
+        let req = parse_systemone_request(&parse(
+            r#"{"state":"compare photo_a with photo_ab, then photo_a again",
+                "assets":{"photo_a":{"format":"jpg","data_base64":"/9j/"},
+                          "photo_ab":{"type":"image","format":"png","data_base64":"iVBO"}},
+                "questions":{"same":{"type":"noul","instructions":"Same object?"}}}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
+        let img = |url: &str| json!({"type":"input_image","image_url":url});
+        let text = |t: &str| json!({"type":"input_text","text":t});
+        assert_eq!(
+            out["input"],
+            json!([{"role":"user","content":[
+                text("compare "),
+                img("data:image/jpeg;base64,/9j/"),
+                text(" with "),
+                img("data:image/png;base64,iVBO"),
+                text(", then "),
+                img("data:image/jpeg;base64,/9j/"),
+                text(" again"),
+            ]}])
+        );
+
+        let exact = parse_systemone_request(&parse(
+            r#"{"state":"p","assets":{"p":{"format":"webp","data_base64":"UklG"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_decisions_request("gpt", &exact, 0, 0).unwrap());
+        assert_eq!(
+            out["input"],
+            json!([{"role":"user","content":[img("data:image/webp;base64,UklG")]}])
+        );
+    }
+
+    #[test]
+    fn an_object_state_names_assets_in_its_string_values_only() {
+        let req = parse_systemone_request(&parse(
+            r#"{"state":{"cat":"cat","rows":[1,["see cat \"here\"",{"cat":null}]]},
+                "assets":{"cat":{"format":"png","data_base64":"iVBO"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
+        let img = json!({"type":"input_image","image_url":"data:image/png;base64,iVBO"});
+        let text = |t: &str| json!({"type":"input_text","text":t});
+        assert_eq!(
+            out["input"],
+            json!([{"role":"user","content":[
+                text(r#"{"cat":"#),
+                img,
+                text(r#","rows":[1,["see "#),
+                img,
+                text(r#" \"here\"",{"cat":null}]]}"#),
+            ]}])
+        );
+
+        let key_only = parse_systemone_request(&parse(
+            r#"{"state":{"cat":"a dog"},
+                "assets":{"cat":{"format":"png","data_base64":"iVBO"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let err = to_decisions_request("gpt", &key_only, 0, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`cat`") && err.contains("not referenced"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn systemone_assets_a_question_names_or_nothing_names_are_refused() {
+        // A string value anywhere in a question's instructions or criteria.
+        for question in [
+            r#"{"type":"choice","criteria":{"like":"as in img1","other":null}}"#,
+            r#"{"type":"noul","instructions":{"hint":["see img1"]}}"#,
+            r#"{"type":"score","criteria":["low","img1"]}"#,
+        ] {
+            let in_question = parse_systemone_request(&parse(&format!(
+                r#"{{"state":"see img1","assets":{{"img1":{{"format":"png","data_base64":"iVBO"}}}},
+                    "questions":{{"q":{question}}}}}"#
+            )))
+            .unwrap();
+            let err = to_decisions_request("gpt", &in_question, 0, 0)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("`img1`") && err.contains("question"),
+                "{question}: {err}"
+            );
+        }
+
+        // Object keys are not references: a choice option or an instructions
+        // key naming an asset stays text.
+        let key_only = |state: &str| {
+            parse_systemone_request(&parse(&format!(
+                r#"{{"state":"{state}","assets":{{"img1":{{"format":"png","data_base64":"iVBO"}}}},
+                    "questions":{{"q":{{"type":"choice","instructions":{{"img1":"pick"}},
+                    "criteria":{{"like img1":null,"other":null}}}}}}}}"#
+            )))
+            .unwrap()
+        };
+        let out = to_value(&to_decisions_request("gpt", &key_only("see img1"), 0, 0).unwrap());
+        assert_eq!(
+            out["questions"][0]["choices"][0]["value"], "like img1",
+            "{out}"
+        );
+        let err = to_decisions_request("gpt", &key_only("no image"), 0, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`img1`") && err.contains("not referenced"),
+            "{err}"
+        );
+
+        let unreferenced = parse_systemone_request(&parse(
+            r#"{"state":"see img1","assets":{"img1":{"format":"png","data_base64":"iVBO"},
+                "img2":{"format":"png","data_base64":"iVBO"}},
+                "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
+        ))
+        .unwrap();
+        let err = to_decisions_request("gpt", &unreferenced, 0, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`img2`") && err.contains("not referenced"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn box_questions_and_answers_convert_both_ways() {
+        let dreq = parse_decisions_request(&parse(
+            r#"{"input":"x","questions":[{"type":"box","name":"mug","instructions":"the mug"}]}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_systemone_request("jev", &dreq, &OPTED_IN).unwrap());
+        assert_eq!(
+            out["questions"],
+            json!({"mug":{"type":"box","instructions":"the mug"}})
+        );
+        let answers = answers_from_systemone(
+            &json!({"answers":{"mug":{"type":"box","confidence":0.8,"found":0.9,
+                "box":{"top":0.1,"bottom":0.5,"left":0.2,"right":0.6,"unit":"ratio"}}}}),
+            &dreq,
+        )
+        .unwrap();
+        let resp = to_value(&to_decisions_response(
+            "alias",
+            &dreq,
+            &answers,
+            &DecisionUsage::default(),
+        ));
+        assert_eq!(
+            resp["answers"][0],
+            json!({"type":"box","name":"mug","confidence":0.8,"found":0.9,
+                   "box":{"top":0.1,"bottom":0.5,"left":0.2,"right":0.6,"unit":"ratio"}})
+        );
+        // A box needs its confidence; no box needs none.
+        let err = answers_from_systemone(
+            &json!({"answers":{"mug":{"type":"box","box":{"top":0,"bottom":1,"left":0,"right":1}}}}),
+            &dreq,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("answers.mug.confidence"), "{err}");
+        let none =
+            answers_from_systemone(&json!({"answers":{"mug":{"type":"box","box":null}}}), &dreq)
+                .unwrap();
+        let resp = to_value(&to_decisions_response(
+            "a",
+            &dreq,
+            &none,
+            &DecisionUsage::default(),
+        ));
+        assert_eq!(
+            resp["answers"][0],
+            json!({"type":"box","name":"mug","box":null,"confidence":null})
+        );
+
+        let sreq = parse_systemone_request(&parse(
+            r#"{"state":"x","questions":{"mug":{"type":"box","instructions":{"find":"mug"}}}}"#,
+        ))
+        .unwrap();
+        let out = to_value(&to_decisions_request("gpt", &sreq, 0, 0).unwrap());
+        assert_eq!(
+            out["questions"],
+            json!([{"type":"box","name":"mug","instructions":"{\"find\":\"mug\"}"}])
+        );
+        let body = json!({"model":"gpt","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},
+            "answers":[{"type":"box","name":"mug","confidence":0.7,
+                        "box":{"top":1,"bottom":2,"left":3,"right":4}}]});
+        let answers = answers_from_decisions(&body, &sreq).unwrap();
+        let resp = to_value(&to_systemone_response(
+            "a",
+            &sreq,
+            &answers,
+            &DecisionUsage::default(),
+        ));
+        assert_eq!(
+            resp["answers"],
+            json!({"mug":{"type":"box","box":{"top":1,"bottom":2,"left":3,"right":4},"confidence":0.7}})
+        );
+    }
+
+    #[test]
+    fn multipart_parts_are_inlined_into_the_assets_that_name_them() {
+        let png = bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\nrest");
+        let doc = parse(
+            r#"{"model":"m","state":"photo","assets":{
+                "photo":{"type":"image","part":"file1","format":"jpg"},
+                "raw":{"part":"file2","format":"jpg"},
+                "inline":{"format":"png","data_base64":"iVBO"}},"questions":{}}"#,
+        );
+        let out = to_value(
+            &inline_form_assets(
+                doc.clone(),
+                vec![
+                    ("file1".into(), png.clone()),
+                    ("file2".into(), bytes::Bytes::from_static(b"\x00\x01")),
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            out["assets"],
+            json!({
+                "photo":{"type":"image","format":"png","data_base64":"iVBORw0KGgpyZXN0"},
+                "raw":{"format":"jpg","data_base64":"AAE="},
+                "inline":{"format":"png","data_base64":"iVBO"},
+            })
+        );
+        for files in [
+            vec![("file1".to_owned(), png.clone())],
+            vec![
+                ("file1".to_owned(), png.clone()),
+                ("file2".to_owned(), png.clone()),
+                ("file3".to_owned(), png.clone()),
+            ],
+            vec![
+                ("file1".to_owned(), png.clone()),
+                ("file1".to_owned(), png.clone()),
+                ("file2".to_owned(), png.clone()),
+            ],
+        ] {
+            assert!(inline_form_assets(doc.clone(), files).is_err());
+        }
+        let no_format = parse(r#"{"assets":{"a":{"part":"f"}}}"#);
+        let err = inline_form_assets(
+            no_format,
+            vec![("f".into(), bytes::Bytes::from_static(b"?"))],
+        )
+        .unwrap_err();
+        assert!(err.contains("format"), "{err}");
     }
 }
