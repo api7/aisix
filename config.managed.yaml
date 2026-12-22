@@ -125,6 +125,10 @@ proxy:
   # tls:
   #   cert_file: "/etc/aisix/tls/proxy.crt"
   #   key_file:  "/etc/aisix/tls/proxy.key"
+  #   # min_version: "TLSv1.3"                 # unset: TLS 1.2 and 1.3
+  #   # key_exchange_groups: ["X25519MLKEM768"] # IANA names, preferred first;
+  #   #   no fallback to other groups; unset: the TLS library's defaults.
+  #   #   See config.example.yaml. Also on proxy.listeners[].tls.
   # Several proxy listeners, each with its own optional TLS — HTTPS and
   # plaintext HTTP served at the same time. Set, this is the COMPLETE set
   # of proxy listeners: only the addresses listed here are bound, `addr`
@@ -302,6 +306,12 @@ upstream:
   #   ca_file: "/etc/aisix/tls/private-ca.pem"
   #   # client_cert_file / client_key_file for mutual TLS
   #   # verify: true   # false accepts ANY certificate — test use only
+  #   # Handshake policy for EVERY outbound TLS connection — upstreams,
+  #   # Redis, etcd, the control plane (dp-manager), object stores, AWS SDK:
+  #   # min_version: "TLSv1.3"                 # unset: TLS 1.2 and 1.3
+  #   # key_exchange_groups: ["X25519MLKEM768"] # IANA names, preferred first;
+  #   #   no fallback to other groups; unset: the TLS library's defaults.
+  #   #   See config.example.yaml.
   # Media URLs an upstream cannot read itself (Bedrock, Claude on Vertex,
   # http:// toward Anthropic / Gemini) are downloaded and sent inline,
   # through HTTP(S)_PROXY like any upstream call and verified per

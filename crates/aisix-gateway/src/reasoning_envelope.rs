@@ -11,12 +11,16 @@
 //! fields: what it does not render rides along.
 //!
 //! Wire shape: [`PREFIX`] followed by the URL-safe, unpadded base64 of a
-//! 12-byte random nonce and the ChaCha20-Poly1305 sealing of the JSON of a
-//! [`TurnState`], under a key derived (HKDF-SHA256) from the environment's
-//! `id_signing_key`, with the prefix as associated data. The client can
-//! neither read nor forge it; one that does not open (tampered, sealed in
-//! another environment, unknown version) carries nothing. Without a key no
-//! envelope is written and none is read.
+//! 12-byte nonce the crypto module drew and the AES-256-GCM sealing of the
+//! JSON of a [`TurnState`], under a key derived (HKDF-SHA256) from the
+//! environment's `id_signing_key`, with the prefix as associated data. The
+//! client can neither read nor forge it; one that does not open (tampered,
+//! sealed in another environment, unknown version) carries nothing. Without
+//! a key no envelope is written and none is read.
+//!
+//! Every build but the FIPS one also opens the earlier `state_v1.` shape —
+//! the same layout sealed with ChaCha20-Poly1305 — so a conversation begun
+//! before the upgrade keeps its reasoning.
 //!
 //! The prefix stays inside the context-affinity family (`aisix_enc_v1:`)
 //! and the sealed part never contains `;`: gateways that predate the
@@ -28,9 +32,11 @@
 //! An envelope never reaches an upstream: it is unpacked on a converting
 //! ingress and removed from a body forwarded natively.
 
+use std::sync::Arc;
+
+use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::hkdf;
 use base64::Engine as _;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -38,7 +44,14 @@ use crate::chat::ChatMessage;
 use crate::reasoning_state::{RawWire, ReasoningBlock, ReasoningItem};
 
 /// The prefix of every envelope this release writes.
-pub const PREFIX: &str = "aisix_enc_v1:state_v1.";
+pub const PREFIX: &str = "aisix_enc_v1:state_v2.";
+
+/// The prefix of the earlier, ChaCha20-Poly1305 envelope.
+#[cfg(not(feature = "fips"))]
+const LEGACY_PREFIX: &str = "aisix_enc_v1:state_v1.";
+
+/// The salt every key derived from the environment's secret shares.
+const KDF_SALT: &[u8] = b"aisix/id-signing-key";
 
 /// What every envelope version starts with: a later version is still
 /// recognised (and removed) here even though it does not open.
@@ -56,7 +69,11 @@ pub fn is_envelope(value: &str) -> bool {
 /// The key envelopes are sealed under, derived from the environment's
 /// signing secret.
 #[derive(Clone)]
-pub struct EnvelopeKey(LessSafeKey);
+pub struct EnvelopeKey {
+    key: Arc<RandomizedNonceKey>,
+    #[cfg(not(feature = "fips"))]
+    legacy: Arc<aws_lc_rs::aead::LessSafeKey>,
+}
 
 impl std::fmt::Debug for EnvelopeKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -66,15 +83,27 @@ impl std::fmt::Debug for EnvelopeKey {
 
 impl EnvelopeKey {
     pub fn derive(secret: &[u8]) -> Self {
-        // The salt every key derived from this secret shares; the label
-        // keeps this key apart from the job-id keys derived beside it.
-        let unbound: UnboundKey =
-            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"aisix/id-signing-key")
-                .extract(secret)
-                .expand(&[b"aisix/reasoning-state/aead-key/v1"], &CHACHA20_POLY1305)
+        // The label keeps this key apart from the job-id keys derived
+        // beside it.
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, KDF_SALT).extract(secret);
+        let mut bytes = [0u8; 32];
+        prk.expand(&[b"aisix/reasoning-state/aead-key/v2"], &AES_256_GCM)
+            .and_then(|okm| okm.fill(&mut bytes))
+            .expect("an HKDF output of one AEAD key is within bounds");
+        Self {
+            key: Arc::new(
+                RandomizedNonceKey::new(&AES_256_GCM, &bytes).expect("a 32-byte AES-256 key"),
+            ),
+            #[cfg(not(feature = "fips"))]
+            legacy: Arc::new(aws_lc_rs::aead::LessSafeKey::new(
+                prk.expand(
+                    &[b"aisix/reasoning-state/aead-key/v1"],
+                    &aws_lc_rs::aead::CHACHA20_POLY1305,
+                )
                 .expect("an HKDF output of one AEAD key is within bounds")
-                .into();
-        Self(LessSafeKey::new(unbound))
+                .into(),
+            )),
+        }
     }
 }
 
@@ -184,16 +213,11 @@ impl TurnState {
             }
         }
         let mut sealed = serde_json::to_vec(&state).ok()?;
-        let mut nonce = [0u8; NONCE_LEN];
-        SystemRandom::new().fill(&mut nonce).ok()?;
-        key.0
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(PREFIX.as_bytes()),
-                &mut sealed,
-            )
+        let nonce = key
+            .key
+            .seal_in_place_append_tag(Aad::from(PREFIX.as_bytes()), &mut sealed)
             .ok()?;
-        let mut out = nonce.to_vec();
+        let mut out = nonce.as_ref().to_vec();
         out.append(&mut sealed);
         Some(format!("{PREFIX}{}", b64().encode(out)))
     }
@@ -201,19 +225,26 @@ impl TurnState {
     /// The state an envelope sealed under `key` carries; `None` for any
     /// other string and for an envelope that does not open.
     pub fn open(value: &str, key: &EnvelopeKey) -> Option<Self> {
-        let bytes = b64().decode(value.strip_prefix(PREFIX)?).ok()?;
-        if bytes.len() < NONCE_LEN {
+        let Some(sealed) = value.strip_prefix(PREFIX) else {
+            #[cfg(not(feature = "fips"))]
+            return Self::open_legacy(value, key);
+            #[cfg(feature = "fips")]
             return None;
-        }
-        let (nonce, sealed) = bytes.split_at(NONCE_LEN);
-        let mut sealed = sealed.to_vec();
+        };
+        let (nonce, mut sealed) = split_nonce(sealed)?;
         let plain = key
-            .0
-            .open_in_place(
-                Nonce::try_assume_unique_for_key(nonce).ok()?,
-                Aad::from(PREFIX.as_bytes()),
-                &mut sealed,
-            )
+            .key
+            .open_in_place(nonce, Aad::from(PREFIX.as_bytes()), &mut sealed)
+            .ok()?;
+        serde_json::from_slice(plain).ok()
+    }
+
+    #[cfg(not(feature = "fips"))]
+    fn open_legacy(value: &str, key: &EnvelopeKey) -> Option<Self> {
+        let (nonce, mut sealed) = split_nonce(value.strip_prefix(LEGACY_PREFIX)?)?;
+        let plain = key
+            .legacy
+            .open_in_place(nonce, Aad::from(LEGACY_PREFIX.as_bytes()), &mut sealed)
             .ok()?;
         serde_json::from_slice(plain).ok()
     }
@@ -243,6 +274,19 @@ impl TurnState {
             }
         }
     }
+}
+
+/// The nonce and the sealed bytes of an envelope's base64 part.
+fn split_nonce(encoded: &str) -> Option<(Nonce, Vec<u8>)> {
+    let bytes = b64().decode(encoded).ok()?;
+    if bytes.len() < NONCE_LEN {
+        return None;
+    }
+    let (nonce, sealed) = bytes.split_at(NONCE_LEN);
+    Some((
+        Nonce::try_assume_unique_for_key(nonce).ok()?,
+        sealed.to_vec(),
+    ))
 }
 
 #[cfg(test)]
@@ -284,6 +328,8 @@ mod tests {
         assert_eq!(TurnState::open(&env, &key()), Some(s));
         assert_eq!(TurnState::default().seal(&key()), None);
         assert_eq!(TurnState::open("gAAAA", &key()), None);
+        assert!(env.starts_with("aisix_enc_v1:state_v2."));
+        assert_eq!(TurnState::open("aisix_enc_v1:state_v2.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:state_v1.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:abc;x", &key()), None);
     }
@@ -318,6 +364,43 @@ mod tests {
         );
         assert!(!is_envelope(&unsealed_v1));
         assert_eq!(TurnState::open(&unsealed_v1, &key()), None);
+    }
+
+    /// An envelope a release before the current format sealed
+    /// (ChaCha20-Poly1305, `state_v1.`) still carries its state, except in
+    /// the FIPS build.
+    #[test]
+    fn an_envelope_of_the_earlier_format_opens_except_in_the_fips_build() {
+        use aws_lc_rs::aead::{LessSafeKey, UnboundKey, CHACHA20_POLY1305};
+        let legacy_prefix = "aisix_enc_v1:state_v1.";
+        let unbound: UnboundKey = hkdf::Salt::new(hkdf::HKDF_SHA256, b"aisix/id-signing-key")
+            .extract(b"environment-secret")
+            .expand(&[b"aisix/reasoning-state/aead-key/v1"], &CHACHA20_POLY1305)
+            .unwrap()
+            .into();
+        let mut sealed = serde_json::to_vec(&state()).unwrap();
+        let nonce = [7u8; NONCE_LEN];
+        LessSafeKey::new(unbound)
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(legacy_prefix.as_bytes()),
+                &mut sealed,
+            )
+            .unwrap();
+        let mut raw = nonce.to_vec();
+        raw.append(&mut sealed);
+        let envelope = format!("{legacy_prefix}{}", b64().encode(raw));
+        assert!(is_envelope(&envelope));
+        let opened = TurnState::open(&envelope, &key());
+        if cfg!(feature = "fips") {
+            assert_eq!(opened, None);
+        } else {
+            assert_eq!(opened, Some(state()));
+        }
+        // A current envelope relabelled as the earlier version opens as neither.
+        let current = state().seal(&key()).unwrap();
+        let relabelled = current.replacen(PREFIX, legacy_prefix, 1);
+        assert_eq!(TurnState::open(&relabelled, &key()), None);
     }
 
     /// The answer a client was shown, masked or not, is never repeated in

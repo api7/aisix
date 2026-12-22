@@ -1,14 +1,14 @@
-import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
-  E2E_ID_SIGNING_KEY,
   EtcdClient,
   SeedClient,
   spawnApp,
   waitConfigPropagation,
   type SpawnedApp,
 } from "../harness/index.js";
+import { ENVELOPE_PREFIX, openEnvelope } from "../harness/reasoning-envelope.js";
 
 // E2E: on `/v1/messages`, the reasoning state an upstream returns that the
 // Anthropic Messages API has no place for rides back to the client sealed
@@ -28,19 +28,6 @@ import {
 // Anthropic-compatible endpoint, the readable reasoning text elsewhere. No
 // mock upstream ever receives an envelope. Without an `id_signing_key` the
 // gateway answers exactly as before.
-
-const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
-
-function openEnvelope(envelope: string, secret = E2E_ID_SIGNING_KEY): string {
-  const key = Buffer.from(
-    hkdfSync("sha256", secret, "aisix/id-signing-key", "aisix/reasoning-state/aead-key/v1", 32),
-  );
-  const raw = Buffer.from(envelope.slice(ENVELOPE_PREFIX.length), "base64url");
-  const decipher = createDecipheriv("chacha20-poly1305", key, raw.subarray(0, 12), { authTagLength: 16 });
-  decipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: raw.length - 28 });
-  decipher.setAuthTag(raw.subarray(raw.length - 16));
-  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString();
-}
 
 const isEnvelope = (v: unknown) => typeof v === "string" && v.startsWith(ENVELOPE_PREFIX);
 

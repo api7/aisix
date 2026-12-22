@@ -38,7 +38,7 @@ pub use config::{
     DebugListenerConfig, EtcdConfig, EtcdTlsConfig, HeapProfilingConfig, HistogramBucketsConfig,
     ManagedConfig, ObservabilityConfig, ProxyConfig, ProxyListener, RateLimitBackend,
     RateLimitConfig, RealIpConfig, RedisConnConfig, RedisMode, RequestIdConfig, TlsConfig,
-    UrlRewriteRule, CREDENTIAL_HEADERS,
+    TlsMinVersion, UpstreamTlsConfig, UrlRewriteRule, CREDENTIAL_HEADERS,
 };
 pub use config_status::{
     hash_entries, AppliedSnapshot, ConfigMetricsView, ConfigRejectionSnapshot, ConfigState,

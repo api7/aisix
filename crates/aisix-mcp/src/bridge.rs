@@ -94,7 +94,7 @@ pub(crate) fn build_http_client_for(
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);
     }
-    if !cfg.tls.post_quantum_key_exchange {
+    if !cfg.tls.uses_library_handshake() {
         // `tls_backend_preconfigured` bypasses `add_root_certificate`,
         // `identity`, and `danger_accept_invalid_certs`, so all trust
         // roots, optional mTLS identity, verification policy, and ALPN
@@ -102,7 +102,7 @@ pub(crate) fn build_http_client_for(
         // Never fall back to PQC-enabled default TLS or `Client::new()`.
         let rustls_cfg = if std::ptr::eq(&cfg.tls, &aisix_gateway::upstream_http::config().tls) {
             if let Some(cached) =
-                &aisix_gateway::upstream_tls::reqwest_material().classical_mcp_client_config
+                &aisix_gateway::upstream_tls::reqwest_material().policy_mcp_client_config
             {
                 cached.clone()
             } else {
@@ -110,7 +110,7 @@ pub(crate) fn build_http_client_for(
                     &cfg.tls,
                     None,
                     cfg.tls.verify,
-                    false,
+                    cfg.tls.post_quantum_key_exchange,
                     true,
                     vec![b"h2".to_vec(), b"http/1.1".to_vec()],
                 )?
@@ -120,7 +120,7 @@ pub(crate) fn build_http_client_for(
                 &cfg.tls,
                 None,
                 cfg.tls.verify,
-                false,
+                cfg.tls.post_quantum_key_exchange,
                 true,
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             )?
@@ -166,7 +166,7 @@ fn shared_http_client() -> rmcp_reqwest::Client {
     CLIENT
         .get_or_init(|| {
             let cfg = aisix_gateway::upstream_http::config();
-            if !cfg.tls.post_quantum_key_exchange {
+            if !cfg.tls.uses_library_handshake() {
                 build_http_client_for(cfg).expect("configured MCP HTTP client builds")
             } else {
                 build_http_client_for(cfg).unwrap_or_else(|_| rmcp_reqwest::Client::new())
@@ -1986,6 +1986,7 @@ mod tests {
                 client_identity: None,
                 verify: true,
                 post_quantum_key_exchange: false,
+                policy: Default::default(),
             },
             ..Default::default()
         };
@@ -2003,6 +2004,7 @@ mod tests {
                 })),
                 verify: true,
                 post_quantum_key_exchange: false,
+                policy: Default::default(),
             },
             ..Default::default()
         };

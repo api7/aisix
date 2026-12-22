@@ -19,7 +19,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
 use crate::bridge::{OAuthClientConfig, DEFAULT_UPSTREAM_TIMEOUT};
@@ -62,7 +61,10 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
 /// length-prefixed so no crafted field value can shift a boundary and make
 /// two distinct configs collide.
 fn cache_key(cfg: &OAuthClientConfig) -> String {
-    let secret_digest = hex::encode(Sha256::digest(cfg.client_secret.as_bytes()));
+    let secret_digest = hex::encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        cfg.client_secret.as_bytes(),
+    ));
     let joined_scopes = cfg.scopes.join(" ");
     format!(
         "{:?}\x1f{}:{}\x1f{}:{}\x1f{}\x1f{}:{}",

@@ -47,6 +47,7 @@ pub mod sse;
 pub mod sse_observe;
 pub mod ssrf;
 pub mod structured_output;
+pub mod tls_policy;
 pub mod tool_calls;
 pub mod upstream_dial;
 pub mod upstream_headers;

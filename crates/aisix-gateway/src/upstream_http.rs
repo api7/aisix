@@ -118,16 +118,16 @@ pub fn caller_chosen_peer_client_builder() -> reqwest::ClientBuilder {
 
 /// Fallible core of [`caller_chosen_peer_client_builder`] accepting explicit
 /// `TlsSettings`. Never falls back to PQC-enabled default TLS when
-/// `tls.post_quantum_key_exchange` is `false`.
+/// `tls` departs from the library's handshake defaults.
 pub fn caller_chosen_peer_client_builder_for(
     tls: &TlsSettings,
 ) -> Result<reqwest::ClientBuilder, String> {
     let mut b = base_client_builder();
-    if !tls.post_quantum_key_exchange {
+    if !tls.uses_library_handshake() {
         // Never send the upstream mTLS client identity to a caller-chosen peer.
         let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
             if let Some(cfg) =
-                &crate::upstream_tls::reqwest_material().classical_caller_chosen_client_config
+                &crate::upstream_tls::reqwest_material().policy_caller_chosen_client_config
             {
                 cfg.clone()
             } else {
@@ -135,7 +135,7 @@ pub fn caller_chosen_peer_client_builder_for(
                     tls,
                     None,
                     tls.verify,
-                    false,
+                    tls.post_quantum_key_exchange,
                     false,
                     vec![b"http/1.1".to_vec()],
                 )?
@@ -145,7 +145,7 @@ pub fn caller_chosen_peer_client_builder_for(
                 tls,
                 None,
                 tls.verify,
-                false,
+                tls.post_quantum_key_exchange,
                 false,
                 vec![b"http/1.1".to_vec()],
             )?
@@ -205,21 +205,21 @@ pub(crate) fn apply_tls(b: reqwest::ClientBuilder, tls: &TlsSettings) -> reqwest
 }
 
 /// Fallible core of [`apply_tls`]. Never falls back to PQC-enabled default TLS
-/// when `tls.post_quantum_key_exchange` is `false`.
+/// when `tls` departs from the library's handshake defaults.
 pub fn apply_tls_checked(
     mut b: reqwest::ClientBuilder,
     tls: &TlsSettings,
 ) -> Result<reqwest::ClientBuilder, String> {
-    if !tls.post_quantum_key_exchange {
+    if !tls.uses_library_handshake() {
         let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
-            if let Some(cfg) = &crate::upstream_tls::reqwest_material().classical_client_config {
+            if let Some(cfg) = &crate::upstream_tls::reqwest_material().policy_client_config {
                 cfg.clone()
             } else {
                 crate::upstream_tls::build_rustls_client_config_for(
                     tls,
                     None,
                     tls.verify,
-                    false,
+                    tls.post_quantum_key_exchange,
                     true,
                     vec![b"http/1.1".to_vec()],
                 )?
@@ -229,7 +229,7 @@ pub fn apply_tls_checked(
                 tls,
                 None,
                 tls.verify,
-                false,
+                tls.post_quantum_key_exchange,
                 true,
                 vec![b"http/1.1".to_vec()],
             )?
@@ -1432,6 +1432,7 @@ mod tests {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let err = apply_tls_checked(base_client_builder(), &bad_ca)
             .expect_err("malformed ca_file with PQC disabled must fail closed");
@@ -1450,6 +1451,7 @@ mod tests {
             })),
             verify: true,
             post_quantum_key_exchange: false,
+            policy: Default::default(),
         };
         let err = apply_tls_checked(base_client_builder(), &bad_identity)
             .expect_err("malformed client_identity with PQC disabled must fail closed");

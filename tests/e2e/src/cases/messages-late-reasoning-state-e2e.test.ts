@@ -1,14 +1,14 @@
-import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
-  E2E_ID_SIGNING_KEY,
   EtcdClient,
   SeedClient,
   spawnApp,
   waitConfigPropagation,
   type SpawnedApp,
 } from "../harness/index.js";
+import { openEnvelope } from "../harness/reasoning-envelope.js";
 
 // E2E: a streamed `/v1/messages` turn translated from another protocol ends
 // with its answer. Headless agent clients (Claude Code's `-p` / SDK mode)
@@ -26,19 +26,6 @@ import {
 //   names no tool call; one naming a tool call is still carried.
 // - Annotations (URL citations from a Chat Completions or a Responses
 //   upstream) arrive after the answer started and are not carried either.
-
-const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
-
-function openEnvelope(envelope: string): string {
-  const key = Buffer.from(
-    hkdfSync("sha256", E2E_ID_SIGNING_KEY, "aisix/id-signing-key", "aisix/reasoning-state/aead-key/v1", 32),
-  );
-  const raw = Buffer.from(envelope.slice(ENVELOPE_PREFIX.length), "base64url");
-  const decipher = createDecipheriv("chacha20-poly1305", key, raw.subarray(0, 12), { authTagLength: 16 });
-  decipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: raw.length - 28 });
-  decipher.setAuthTag(raw.subarray(raw.length - 16));
-  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString();
-}
 
 const CALLER = "sk-messages-late-reasoning-state";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");

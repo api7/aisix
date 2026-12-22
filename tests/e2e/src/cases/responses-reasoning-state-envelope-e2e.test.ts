@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
@@ -10,6 +10,13 @@ import {
   waitConfigPropagation,
   type SpawnedApp,
 } from "../harness/index.js";
+import {
+  ENVELOPE_PREFIX,
+  LEGACY_ENVELOPE_PREFIX,
+  openEnvelope,
+  sealEnvelope,
+  sealLegacyEnvelope,
+} from "../harness/reasoning-envelope.js";
 
 // E2E: on `/v1/responses` served by translating to another protocol, the
 // opaque reasoning state an upstream returns on a turn rides back to the
@@ -34,31 +41,6 @@ import {
 // The client can neither read nor write an envelope: a tampered one, one
 // sealed under another key and a hand-written unsealed one carry nothing,
 // and without an `id_signing_key` no envelope is written or read.
-
-const ENVELOPE_PREFIX = "aisix_enc_v1:state_v1.";
-
-function envelopeKey(secret: string): Buffer {
-  return Buffer.from(hkdfSync("sha256", secret, "aisix/id-signing-key", "aisix/reasoning-state/aead-key/v1", 32));
-}
-
-function sealEnvelope(state: unknown, secret: string): string {
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("chacha20-poly1305", envelopeKey(secret), nonce, { authTagLength: 16 });
-  const plain = Buffer.from(JSON.stringify(state));
-  cipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: plain.length });
-  const sealed = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
-  return ENVELOPE_PREFIX + Buffer.concat([nonce, sealed]).toString("base64url");
-}
-
-function openEnvelope(envelope: string, secret: string): string {
-  const raw = Buffer.from(envelope.slice(ENVELOPE_PREFIX.length), "base64url");
-  const decipher = createDecipheriv("chacha20-poly1305", envelopeKey(secret), raw.subarray(0, 12), {
-    authTagLength: 16,
-  });
-  decipher.setAAD(Buffer.from(ENVELOPE_PREFIX), { plaintextLength: raw.length - 28 });
-  decipher.setAuthTag(raw.subarray(raw.length - 16));
-  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString();
-}
 
 const CALLER = "sk-responses-reasoning-envelope";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -728,6 +710,17 @@ describe("reasoning state rides a /v1/responses turn in an envelope", () => {
       expect(sent).not.toHaveProperty("encrypted_content");
       expect(sent).not.toHaveProperty("x_future_field");
       expect(sent.reasoning_content).toBe(PLAN);
+    });
+
+    test("an envelope the previous sealing wrote still carries its state", async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const legacy = sealLegacyEnvelope(carried(), E2E_ID_SIGNING_KEY);
+      expect(legacy.startsWith(LEGACY_ENVELOPE_PREFIX)).toBe(true);
+      expect((await carriedTo(legacy)).reasoning_details).toEqual(REASONING_DETAILS);
+      // Still sealed: another environment's is refused like any forgery.
+      const foreign = await carriedTo(sealLegacyEnvelope(carried(), "another-environment-signing-key-0123456789"));
+      expect(foreign).not.toHaveProperty("reasoning_details");
+      expect(foreign.reasoning_content).toBe(PLAN);
     });
 
     test("carries nothing when sealed under another key or written by hand", async (ctx) => {

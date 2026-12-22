@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::discovery::Endpoints;
 use super::http::{send, Gate, HttpFailure};
@@ -131,7 +130,10 @@ pub fn pkce_pair() -> (String, String) {
 }
 
 fn pkce_challenge(verifier: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        verifier.as_bytes(),
+    ))
 }
 
 #[derive(Serialize, Deserialize)]

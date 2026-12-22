@@ -1,5 +1,6 @@
 import { createServer, type Server } from "node:http";
 import { createServer as createTlsServer } from "node:https";
+import type { SecureVersion } from "node:tls";
 import { pickFreePort } from "./ports.js";
 
 export interface OpenAiUpstreamOptions {
@@ -84,7 +85,14 @@ export interface OpenAiUpstreamOptions {
    * an upstream whose certificate is signed by a private CA the gateway
    * does not trust out of the box.
    */
-  tls?: { key: string | Buffer; cert: string | Buffer };
+  tls?: {
+    key: string | Buffer;
+    cert: string | Buffer;
+    /** Node's `ecdhCurve`: the key-exchange groups the server accepts. */
+    ecdhCurve?: string;
+    /** The highest TLS version the server negotiates. */
+    maxVersion?: SecureVersion;
+  };
 }
 
 export interface OpenAiUpstreamStep {
@@ -330,7 +338,15 @@ export async function startOpenAiUpstream(
   };
 
   const server: Server = opts.tls
-    ? createTlsServer({ key: opts.tls.key, cert: opts.tls.cert }, handler)
+    ? createTlsServer(
+        {
+          key: opts.tls.key,
+          cert: opts.tls.cert,
+          ...(opts.tls.ecdhCurve ? { ecdhCurve: opts.tls.ecdhCurve } : {}),
+          ...(opts.tls.maxVersion ? { maxVersion: opts.tls.maxVersion } : {}),
+        },
+        handler,
+      )
     : createServer(handler);
   // Node's default closes an idle connection after a few seconds, which a test
   // pausing that long races against the gateway reusing it from its pool: the

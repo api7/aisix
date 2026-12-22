@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
@@ -88,6 +88,36 @@ const oauthError = async (res: Response) => ((await res.json()) as { error: stri
 const errorCode = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
 
 /** A whole browser pass and the code exchange, as a client without an SDK runs them. */
+const sessionKey = (secret: Buffer, info: string) =>
+  Buffer.from(hkdfSync("sha256", secret, "aisix-mcp-oauth", info, 32));
+
+/**
+ * What a session token says: AES-256-GCM under HKDF-SHA256 of the
+ * environment's session key (salt `aisix-mcp-oauth`, info the purpose and
+ * `/aes-256-gcm`), after the token prefix and a `v2~` marker, with the
+ * prefix as associated data.
+ */
+function openSessionToken(token: string, prefix: string, purpose: string, secret: Buffer): Buffer {
+  const raw = Buffer.from(token.slice(`${prefix}v2~`.length), "base64url");
+  const decipher = createDecipheriv("aes-256-gcm", sessionKey(secret, `${purpose}/aes-256-gcm`), raw.subarray(0, 12));
+  decipher.setAAD(Buffer.from(prefix));
+  decipher.setAuthTag(raw.subarray(raw.length - 16));
+  return Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]);
+}
+
+/**
+ * The same claims as releases before the current format sealed them:
+ * ChaCha20-Poly1305 under HKDF-SHA256 with the purpose alone as info, no
+ * marker.
+ */
+function sealAsPrevious(claims: Buffer, prefix: string, purpose: string, secret: Buffer): string {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("chacha20-poly1305", sessionKey(secret, purpose), nonce, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from(prefix), { plaintextLength: claims.length });
+  const sealed = Buffer.concat([cipher.update(claims), cipher.final(), cipher.getAuthTag()]);
+  return prefix + Buffer.concat([nonce, sealed]).toString("base64url");
+}
+
 async function signInByHand(serverUrl: string, browser = new Browser()): Promise<Tokens> {
   const stop = await browser.walk(authorizeUrl(serverUrl));
   if (stop.kind !== "landed") throw new Error(`stopped: ${stop.status} ${stop.text}`);
@@ -563,6 +593,32 @@ describe("keyless sign-in on managed gateways", () => {
     const forged = await mcpPost(url(0), bearer("aisix_mcp_at_AAAA"));
     expect(forged.status).toBe(401);
     expect(forged.headers.get("www-authenticate")).toContain("resource_metadata");
+  });
+
+  test("session tokens the previous sealing issued keep working", async () => {
+    if (!etcdReachable) return;
+    provider.claims = claimsOf("nora");
+    upstream.user = "up-nora";
+    const tokens = await signInByHand(url(0));
+    expect(tokens.access_token).toMatch(/^aisix_mcp_at_v2~[A-Za-z0-9_-]+$/);
+    const stored = [...cp.store].find(([id]) => id.startsWith("mcp_oauth_session_key/"))!;
+    const secret = Buffer.from(stored[1].value, "base64");
+
+    const previous = (token: string, prefix: string, purpose: string, under = secret) =>
+      sealAsPrevious(openSessionToken(token, prefix, purpose, secret), prefix, purpose, under);
+    const access = previous(tokens.access_token, "aisix_mcp_at_", "session-access");
+    expect((await mcpPost(url(0), bearer(access))).status).toBe(200);
+    // Still bound to its server, and still sealed: another key's is refused.
+    expect((await mcpPost(url(0, "other"), bearer(access))).status).toBe(401);
+    const foreign = previous(tokens.access_token, "aisix_mcp_at_", "session-access", randomBytes(32));
+    expect((await mcpPost(url(0), bearer(foreign))).status).toBe(401);
+
+    const refresh = previous(tokens.refresh_token, "aisix_mcp_rt_", "session-refresh");
+    const rotated = await tokenRequest(url(0), { grant_type: "refresh_token", refresh_token: refresh, client_id: "client" });
+    expect(rotated.status).toBe(200);
+    const next = (await rotated.json()) as Tokens;
+    expect(next.access_token).toMatch(/^aisix_mcp_at_v2~/);
+    expect((await mcpPost(url(0), bearer(next.access_token))).status).toBe(200);
   });
 
   test("a session beats a key on the same request, and is attributed like a JWT caller", async () => {

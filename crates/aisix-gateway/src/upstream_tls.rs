@@ -26,9 +26,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::LocalKey;
 
-use aisix_core::config::OutboundTlsConfig;
+use aisix_core::config::{OutboundTlsConfig, UpstreamTlsConfig};
 use aisix_core::models::provider_key::UpstreamConnection;
 
+use crate::tls_policy::TlsPolicy;
 use crate::upstream_http::error_with_causes;
 
 /// PEM material and verification policy shared by every outbound client.
@@ -58,6 +59,9 @@ pub struct TlsSettings {
     /// key exchange to classical ECDHE groups (`X25519`, `secp256r1`,
     /// `secp384r1`).
     pub post_quantum_key_exchange: bool,
+    /// `min_version` and `key_exchange_groups`, which every outbound
+    /// handshake obeys.
+    pub policy: TlsPolicy,
 }
 
 impl Default for TlsSettings {
@@ -67,6 +71,7 @@ impl Default for TlsSettings {
             client_identity: None,
             verify: true,
             post_quantum_key_exchange: true,
+            policy: TlsPolicy::default(),
         }
     }
 }
@@ -79,6 +84,32 @@ impl TlsSettings {
             && self.client_identity.is_none()
             && self.verify
             && self.post_quantum_key_exchange
+            && self.policy.is_default()
+    }
+
+    /// Whether a client may keep its TLS library's own handshake defaults.
+    /// Otherwise it must be built on a `rustls::ClientConfig` from
+    /// [`build_rustls_client_config_for`], which enforces the key-exchange
+    /// toggle and [`Self::policy`].
+    pub fn uses_library_handshake(&self) -> bool {
+        self.post_quantum_key_exchange && self.policy.is_default()
+    }
+
+    /// The post-quantum toggle in force for a connection whose Provider
+    /// Key may override it. While `key_exchange_groups` is set the
+    /// configured groups are used whatever the key says, so a key's
+    /// `false` is ignored — and said so once per process.
+    pub fn effective_post_quantum(&self, conn: Option<&UpstreamConnection>) -> bool {
+        let key = conn
+            .and_then(|c| c.tls.as_ref())
+            .and_then(|t| t.post_quantum_key_exchange);
+        if self.policy.pins_groups() {
+            if key == Some(false) {
+                warn_key_override_ignored();
+            }
+            return true;
+        }
+        key.unwrap_or(self.post_quantum_key_exchange)
     }
 
     /// Read the configured PEM files off disk and validate them.
@@ -135,7 +166,27 @@ impl TlsSettings {
             client_identity,
             verify: cfg.verify,
             post_quantum_key_exchange: cfg.post_quantum_key_exchange,
+            policy: TlsPolicy::default(),
         })
+    }
+
+    /// [`Self::load`] for `upstream.tls`, which also carries the
+    /// handshake policy.
+    pub fn load_upstream(cfg: &UpstreamTlsConfig) -> Result<Self, String> {
+        let mut settings = Self::load("upstream.tls", &cfg.trust())?;
+        settings.policy = TlsPolicy::for_upstream(cfg)?;
+        Ok(settings)
+    }
+}
+
+fn warn_key_override_ignored() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "provider_key.tls.post_quantum_key_exchange=false is ignored: \
+             upstream.tls.key_exchange_groups is set, and its groups apply to every \
+             outbound connection"
+        );
     }
 }
 
@@ -184,15 +235,17 @@ pub fn extra_ca_pem() -> Option<Arc<Vec<u8>>> {
 pub struct ReqwestTlsMaterial {
     pub roots: Vec<reqwest::Certificate>,
     pub identity: Option<reqwest::Identity>,
-    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = true`,
-    /// ALPN `["http/1.1"]`) cached at boot when `upstream.tls.post_quantum_key_exchange = false`.
-    pub classical_client_config: Option<rustls::ClientConfig>,
-    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = false`,
-    /// ALPN `["http/1.1"]`) for caller-chosen peers.
-    pub classical_caller_chosen_client_config: Option<rustls::ClientConfig>,
-    /// Pre-built classical-only `rustls::ClientConfig` (`include_client_identity = true`,
-    /// ALPN `["h2", "http/1.1"]`) for `aisix-mcp`'s `rmcp-reqwest` client.
-    pub classical_mcp_client_config: Option<rustls::ClientConfig>,
+    /// Pre-built `rustls::ClientConfig` (`include_client_identity = true`,
+    /// ALPN `["http/1.1"]`) cached at boot when `upstream.tls` departs from
+    /// the library's handshake defaults
+    /// ([`TlsSettings::uses_library_handshake`]).
+    pub policy_client_config: Option<rustls::ClientConfig>,
+    /// The same with `include_client_identity = false`, for caller-chosen
+    /// peers.
+    pub policy_caller_chosen_client_config: Option<rustls::ClientConfig>,
+    /// The same with ALPN `["h2", "http/1.1"]`, for `aisix-mcp`'s
+    /// `rmcp-reqwest` client.
+    pub policy_mcp_client_config: Option<rustls::ClientConfig>,
 }
 
 static REQWEST_TLS: OnceLock<ReqwestTlsMaterial> = OnceLock::new();
@@ -222,63 +275,60 @@ pub(crate) fn init_reqwest_material(settings: &TlsSettings) -> Result<(), String
         })?),
         None => None,
     };
-    let (
-        classical_client_config,
-        classical_caller_chosen_client_config,
-        classical_mcp_client_config,
-    ) = if !settings.post_quantum_key_exchange {
-        // Build and validate all three classical configs BEFORE publishing
-        // `REQWEST_TLS` so a broken CA bundle or client certificate/key
-        // pair fails boot cleanly rather than panicking or falling back at
-        // request time.
-        let client_cfg = build_rustls_client_config_for(
-            settings,
-            None,
-            settings.verify,
-            false,
-            true,
-            vec![b"http/1.1".to_vec()],
-        )?;
-        let caller_chosen_cfg = build_rustls_client_config_for(
-            settings,
-            None,
-            settings.verify,
-            false,
-            false,
-            vec![b"http/1.1".to_vec()],
-        )?;
-        let mcp_cfg = build_rustls_client_config_for(
-            settings,
-            None,
-            settings.verify,
-            false,
-            true,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        )?;
-        (Some(client_cfg), Some(caller_chosen_cfg), Some(mcp_cfg))
-    } else {
-        if settings.client_identity.is_some() {
-            // Validate BEFORE publishing `REQWEST_TLS` so a broken client
-            // certificate/key pair fails boot cleanly (rather than
-            // panicking later on `/v1/realtime` or mutating global state on
-            // a failed boot).
-            build_rustls_client_config_for(
+    let (policy_client_config, policy_caller_chosen_client_config, policy_mcp_client_config) =
+        if !settings.uses_library_handshake() {
+            // Build and validate all three configs BEFORE publishing
+            // `REQWEST_TLS` so a broken CA bundle or client certificate/key
+            // pair fails boot cleanly rather than panicking or falling back at
+            // request time.
+            let client_cfg = build_rustls_client_config_for(
                 settings,
                 None,
                 settings.verify,
-                true,
+                settings.post_quantum_key_exchange,
                 true,
                 vec![b"http/1.1".to_vec()],
             )?;
-        }
-        (None, None, None)
-    };
+            let caller_chosen_cfg = build_rustls_client_config_for(
+                settings,
+                None,
+                settings.verify,
+                settings.post_quantum_key_exchange,
+                false,
+                vec![b"http/1.1".to_vec()],
+            )?;
+            let mcp_cfg = build_rustls_client_config_for(
+                settings,
+                None,
+                settings.verify,
+                settings.post_quantum_key_exchange,
+                true,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            )?;
+            (Some(client_cfg), Some(caller_chosen_cfg), Some(mcp_cfg))
+        } else {
+            if settings.client_identity.is_some() {
+                // Validate BEFORE publishing `REQWEST_TLS` so a broken client
+                // certificate/key pair fails boot cleanly (rather than
+                // panicking later on `/v1/realtime` or mutating global state on
+                // a failed boot).
+                build_rustls_client_config_for(
+                    settings,
+                    None,
+                    settings.verify,
+                    true,
+                    true,
+                    vec![b"http/1.1".to_vec()],
+                )?;
+            }
+            (None, None, None)
+        };
     let _ = REQWEST_TLS.set(ReqwestTlsMaterial {
         roots,
         identity,
-        classical_client_config,
-        classical_caller_chosen_client_config,
-        classical_mcp_client_config,
+        policy_client_config,
+        policy_caller_chosen_client_config,
+        policy_mcp_client_config,
     });
     Ok(())
 }
@@ -726,9 +776,7 @@ fn build_provider_key_client_with_settings(
         .and_then(|t| t.ca_cert.as_deref())
         .filter(|p| !p.trim().is_empty());
     let effective_verify = settings.verify && pk_tls.is_none_or(|t| t.verify);
-    let effective_pq = pk_tls
-        .and_then(|t| t.post_quantum_key_exchange)
-        .unwrap_or(settings.post_quantum_key_exchange);
+    let effective_pq = settings.effective_post_quantum(Some(conn));
 
     // Validate per-ProviderKey CA PEM upfront for BOTH PQC-enabled and
     // classical paths (even when `effective_verify` is false) so corrupt DER
@@ -737,7 +785,7 @@ fn build_provider_key_client_with_settings(
         parse_usable_ca_certs(pem.as_bytes(), "provider_key.tls.ca_cert", false)?;
     }
 
-    if effective_pq {
+    if effective_pq && settings.policy.is_default() {
         // Layer the key's override ON TOP of the deployment settings rather
         // than replacing them: a deployment CA and a per-key CA are both
         // trust roots, and a client presenting the deployment's mTLS
@@ -786,7 +834,7 @@ fn build_provider_key_client_with_settings(
             settings,
             pk_ca_pem.map(str::as_bytes),
             effective_verify,
-            false,
+            effective_pq,
             true,
             vec![b"http/1.1".to_vec()],
         )?;
@@ -881,20 +929,21 @@ pub fn client_builder_with_mtls_override_for(
         combined_ca.extend_from_slice(pem);
     }
 
-    if !settings.post_quantum_key_exchange {
+    if !settings.uses_library_handshake() {
         let override_settings = TlsSettings {
             extra_ca_pem: settings.extra_ca_pem.clone(),
             client_identity: Some(Arc::new(client_id)),
             // Managed DP->CP clients always verify the server certificate.
             verify: true,
-            post_quantum_key_exchange: false,
+            post_quantum_key_exchange: settings.post_quantum_key_exchange,
+            policy: settings.policy.clone(),
         };
         let extra_ca = (!combined_ca.is_empty()).then_some(combined_ca.as_slice());
         let rustls_cfg = build_rustls_client_config_for(
             &override_settings,
             extra_ca,
             true,
-            false,
+            settings.post_quantum_key_exchange,
             true,
             alpn_protocols,
         )?;
@@ -963,38 +1012,19 @@ fn parse_usable_ca_certs(
     Ok(certs)
 }
 
-/// Active default `CryptoProvider` (`aws-lc-rs`, which prioritizes hybrid
-/// post-quantum `X25519MLKEM768` for TLS 1.3 key exchange).
+/// The library default `CryptoProvider` with no policy applied
+/// (`aws-lc-rs`, which prioritizes hybrid post-quantum `X25519MLKEM768`
+/// for TLS 1.3 key exchange).
 pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    TlsPolicy::default().provider_arc(true)
 }
 
-/// `aws-lc-rs` `CryptoProvider` restricted to classical ECDHE key-exchange
-/// groups (`X25519`, `secp256r1`, `secp384r1`, `secp521r1`), excluding hybrid
-/// and pure post-quantum ML-KEM groups.
+/// The library default `CryptoProvider` restricted to classical ECDHE
+/// key-exchange groups (`X25519`, `secp256r1`, `secp384r1`, `secp521r1`),
+/// excluding hybrid and pure post-quantum ML-KEM groups, with no policy
+/// applied.
 pub fn classical_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    static CLASSICAL: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    CLASSICAL
-        .get_or_init(|| {
-            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-            provider.kx_groups.retain(|g| {
-                matches!(
-                    g.name(),
-                    rustls::NamedGroup::X25519
-                        | rustls::NamedGroup::secp256r1
-                        | rustls::NamedGroup::secp384r1
-                        | rustls::NamedGroup::secp521r1
-                )
-            });
-            assert!(
-                !provider.kx_groups.is_empty(),
-                "aws-lc-rs default provider must include at least one classical key-exchange group"
-            );
-            Arc::new(provider)
-        })
-        .clone()
+    TlsPolicy::default().provider_arc(false)
 }
 
 /// Build a `rustls::ClientConfig` with explicit key-exchange policy, trust
@@ -1037,11 +1067,7 @@ pub fn build_rustls_client_config_for(
         None => None,
     };
 
-    let provider = if effective_post_quantum_key_exchange {
-        default_crypto_provider()
-    } else {
-        classical_crypto_provider()
-    };
+    let provider = tls.policy.provider_arc(effective_post_quantum_key_exchange);
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?;
@@ -1101,6 +1127,7 @@ pub fn build_rustls_client_config_for(
     };
 
     config.alpn_protocols = alpn_protocols;
+    crate::tls_policy::require_fips("upstream TLS client", config.fips())?;
     Ok(config)
 }
 
@@ -1295,6 +1322,15 @@ pub fn build_aws_http_client() -> aws_smithy_runtime_api::client::http::SharedHt
     build_aws_clients().proxied
 }
 
+/// The AWS SDK connector's crypto library: the FIPS module in the FIPS
+/// build.
+#[cfg(all(feature = "aws", not(feature = "fips")))]
+pub(crate) const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+    aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc;
+#[cfg(all(feature = "aws", feature = "fips"))]
+pub(crate) const AWS_CRYPTO_MODE: aws_smithy_http_client::tls::rustls_provider::CryptoMode =
+    aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLcFips;
+
 #[cfg(feature = "aws")]
 fn build_aws_clients() -> AwsClients {
     use aws_smithy_http_client::proxy::ProxyConfig;
@@ -1311,6 +1347,17 @@ fn build_aws_clients() -> AwsClients {
         .build()
         .expect("TLS context from a bundle validated at boot");
 
+    if !tls_cfg.policy.is_default() {
+        // The SDK's own connector builds its rustls configuration from the
+        // library default provider and takes no other, so a handshake
+        // policy needs a client of ours.
+        return aws_clients_with(|proxied| {
+            aws_smithy_runtime_api::client::http::SharedHttpClient::new(
+                aws_reqwest::PolicyHttpClient::new(proxied),
+            )
+        });
+    }
+
     // The connector-level builder, because the client-level one has no
     // proxy setting. Built per connector-settings key and cached by the
     // returned client, as `Builder::build_https` would.
@@ -1324,18 +1371,31 @@ fn build_aws_clients() -> AwsClients {
                     builder.set_sleep_impl(components.sleep_impl());
                 }
                 builder
-                    .tls_provider(tls::Provider::rustls(
-                        tls::rustls_provider::CryptoMode::AwsLc,
-                    ))
+                    .tls_provider(tls::Provider::rustls(AWS_CRYPTO_MODE))
                     .tls_context(context.clone())
                     .build()
             },
         )
     };
-    let proxied = client(ProxyConfig::from_env());
+    aws_clients_with(|proxied| {
+        client(if proxied {
+            ProxyConfig::from_env()
+        } else {
+            ProxyConfig::disabled()
+        })
+    })
+}
+
+/// The three AWS clients, from a builder taking whether the client follows
+/// the proxy environment.
+#[cfg(feature = "aws")]
+fn aws_clients_with(
+    client: impl Fn(bool) -> aws_smithy_runtime_api::client::http::SharedHttpClient,
+) -> AwsClients {
+    let proxied = client(true);
     // A second client because the smithy proxy setting cannot add hosts
     // to the environment's `NO_PROXY`.
-    let direct = client(ProxyConfig::disabled());
+    let direct = client(false);
     let mut hosts: Vec<String> = AWS_CREDENTIAL_ENDPOINT_HOSTS
         .iter()
         .map(|h| h.to_string())
@@ -1475,6 +1535,136 @@ mod aws_split {
     }
 }
 
+/// The AWS SDK's HTTP client when `upstream.tls` sets a handshake policy:
+/// the SDK's requests sent through a reqwest client whose rustls
+/// configuration carries that policy.
+///
+/// Everything else stays as the SDK's own client has it: the trust roots
+/// (`upstream.tls.ca_file` on top of the built-in ones), the proxy
+/// environment, the pool idle timeout, and the per-operation connect and
+/// read timeouts; the certificate is always verified and no client
+/// certificate is presented, as [`warn_unsupported_for_aws`] says. HTTP/1.1
+/// only, which every SDK operation the gateway calls supports.
+#[cfg(feature = "aws")]
+mod aws_reqwest {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    use aws_smithy_runtime_api::client::http::{
+        HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+    use aws_smithy_types::body::SdkBody;
+
+    type TimeoutKey = (Option<Duration>, Option<Duration>);
+
+    #[derive(Debug)]
+    pub(super) struct PolicyHttpClient {
+        proxied: bool,
+        clients: Mutex<HashMap<TimeoutKey, reqwest::Client>>,
+    }
+
+    impl PolicyHttpClient {
+        pub(super) fn new(proxied: bool) -> Self {
+            Self {
+                proxied,
+                clients: Mutex::default(),
+            }
+        }
+
+        fn client(&self, key: TimeoutKey) -> reqwest::Client {
+            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            clients
+                .entry(key)
+                .or_insert_with(|| build(self.proxied, key))
+                .clone()
+        }
+    }
+
+    fn build(proxied: bool, (connect, read): TimeoutKey) -> reqwest::Client {
+        let tls = &crate::upstream_http::config().tls;
+        let rustls_cfg = super::build_rustls_client_config_for(
+            tls,
+            None,
+            true,
+            true,
+            false,
+            vec![b"http/1.1".to_vec()],
+        )
+        .expect("validated upstream.tls builds the AWS SDK's TLS configuration");
+        // The SDK reads the encoded body and its headers itself, and never
+        // follows a redirect.
+        let mut b = crate::upstream_http::base_client_builder()
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .use_preconfigured_tls(rustls_cfg);
+        if !proxied {
+            b = b.no_proxy();
+        }
+        if let Some(d) = connect {
+            b = b.connect_timeout(d);
+        }
+        if let Some(d) = read {
+            b = b.read_timeout(d);
+        }
+        b.build()
+            .expect("validated upstream.tls builds the AWS SDK's HTTP client")
+    }
+
+    impl HttpClient for PolicyHttpClient {
+        fn http_connector(
+            &self,
+            settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(Connector(
+                self.client((settings.connect_timeout(), settings.read_timeout())),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Connector(reqwest::Client);
+
+    impl HttpConnector for Connector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let client = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                let request = request
+                    .try_into_http1x()
+                    .map_err(|e| ConnectorError::user(e.into()))?;
+                let (parts, body) = request.into_parts();
+                let request = reqwest::Request::try_from(http::Request::from_parts(
+                    parts,
+                    reqwest::Body::wrap(body),
+                ))
+                .map_err(|e| ConnectorError::user(e.into()))?;
+                let response = client.execute(request).await.map_err(connector_error)?;
+                let (parts, body) = http::Response::<reqwest::Body>::from(response).into_parts();
+                HttpResponse::try_from(http::Response::from_parts(
+                    parts,
+                    SdkBody::from_body_1_x(body),
+                ))
+                .map_err(|e| ConnectorError::other(e.into(), None))
+            })
+        }
+    }
+
+    fn connector_error(e: reqwest::Error) -> ConnectorError {
+        if e.is_timeout() {
+            ConnectorError::timeout(e.into())
+        } else if e.is_connect() || e.is_request() || e.is_body() {
+            ConnectorError::io(e.into())
+        } else {
+            ConnectorError::other(e.into(), None)
+        }
+    }
+}
+
 /// Say out loud which `upstream.tls` knobs the AWS SDK stack cannot
 /// honour. An operator who set one and then sees a Bedrock TLS failure
 /// should read the reason in the log rather than conclude the setting is
@@ -1497,9 +1687,9 @@ fn warn_unsupported_for_aws(tls: &TlsSettings) {
     }
     if !tls.post_quantum_key_exchange {
         tracing::warn!(
-            "upstream.tls.post_quantum_key_exchange=false does not apply to Bedrock: the AWS \
-             SDK's HTTP stack does not expose custom rustls key-exchange group configuration, \
-             so Bedrock connections keep the default aws-lc-rs key-exchange groups."
+            "upstream.tls.post_quantum_key_exchange=false does not apply to Bedrock: AWS SDK \
+             connections (Bedrock, STS, the credential chain) keep the default key-exchange \
+             groups, hybrid post-quantum included."
         );
     }
 }
@@ -1818,6 +2008,60 @@ mod tests {
             .is_some_and(|cache| cache.contains_key(conn))
     }
 
+    /// `min_version` alone with `post_quantum_key_exchange: false`: the
+    /// classical groups over TLS 1.3 only, and a Provider Key can still
+    /// turn post-quantum back on, since no groups are pinned.
+    #[test]
+    fn min_version_alone_keeps_the_post_quantum_toggle_and_its_key_override() {
+        let tls = TlsSettings {
+            post_quantum_key_exchange: false,
+            policy: crate::tls_policy::TlsPolicy::parse(
+                "upstream.tls",
+                Some(aisix_core::TlsMinVersion::Tls13),
+                None,
+                false,
+            )
+            .unwrap(),
+            ..TlsSettings::default()
+        };
+        assert!(!tls.uses_library_handshake());
+        let provider_of = |pq: bool| {
+            build_rustls_client_config_for(&tls, None, true, pq, false, Vec::new())
+                .unwrap()
+                .crypto_provider()
+                .clone()
+        };
+        let groups = |p: &rustls::crypto::CryptoProvider| -> Vec<rustls::NamedGroup> {
+            p.kx_groups.iter().map(|g| g.name()).collect()
+        };
+
+        let classical = provider_of(tls.effective_post_quantum(None));
+        assert!(
+            !groups(&classical).contains(&rustls::NamedGroup::X25519MLKEM768),
+            "{:?}",
+            groups(&classical)
+        );
+        assert!(classical
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
+
+        let key = tls_conn(ProviderKeyTls {
+            ca_cert: None,
+            verify: true,
+            post_quantum_key_exchange: Some(true),
+        });
+        let overridden = provider_of(tls.effective_post_quantum(Some(&key)));
+        assert_eq!(
+            groups(&overridden).first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(overridden
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
+    }
+
     /// A key carrying only `tls`, in the shape the dispatch sites derive.
     fn tls_conn(tls: ProviderKeyTls) -> UpstreamConnection {
         UpstreamConnection {
@@ -2067,7 +2311,13 @@ mod tests {
         let provider = classical_crypto_provider();
         assert!(!provider.kx_groups.is_empty());
         let names: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
-        assert!(names.contains(&rustls::NamedGroup::X25519), "{names:?}");
+        // X25519 is outside the FIPS module, so the FIPS build's classical
+        // groups are the NIST curves alone.
+        assert_eq!(
+            names.contains(&rustls::NamedGroup::X25519),
+            !crate::tls_policy::FIPS_BUILD,
+            "{names:?}"
+        );
         assert!(names.contains(&rustls::NamedGroup::secp256r1), "{names:?}");
         assert!(names.contains(&rustls::NamedGroup::secp384r1), "{names:?}");
         assert!(
@@ -2152,6 +2402,7 @@ mod tests {
                     client_identity: None,
                     verify,
                     post_quantum_key_exchange: pq,
+                    policy: Default::default(),
                 };
                 let err = build_rustls_client_config_for(
                     &settings,

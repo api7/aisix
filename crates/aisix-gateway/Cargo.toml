@@ -26,8 +26,10 @@ http.workspace = true
 dashmap.workspace = true
 tracing.workspace = true
 base64.workspace = true
-# Sealing the reasoning-state envelope (`reasoning_envelope`).
-ring.workspace = true
+# Sealing the reasoning-state envelope (`reasoning_envelope`), and the FIPS
+# module checks (`tls_policy`).
+aws-lc-rs.workspace = true
+hex.workspace = true
 url.workspace = true
 # The environment-proxy matcher reqwest itself uses, so `ssrf` knows which
 # caller-supplied URLs a proxy will take, and the CONNECT tunnel reqwest
@@ -52,10 +54,17 @@ aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true, features = ["http-body-1-x"] }
 
 [features]
 default = []
+# The FIPS 140-3 build: rustls, the AWS SDK's connector and the gateway's
+# own cryptography all run on the AWS-LC FIPS module.
+fips = [
+    "rustls/fips",
+    "aws-lc-rs/fips",
+    "aws-smithy-http-client?/rustls-aws-lc-fips",
+]
 # Enables `upstream_tls::aws_http_client`, so Bedrock clients share the
 # deployment's outbound trust roots. Turned on by the crates that build
 # AWS SDK clients (aisix-provider-bedrock, aisix-guardrails/bedrock).
@@ -76,4 +85,8 @@ tempfile.workspace = true
 
 [[test]]
 name = "aws_credential_endpoints_direct"
+required-features = ["aws"]
+
+[[test]]
+name = "tls_policy_handshake"
 required-features = ["aws"]
