@@ -4215,23 +4215,32 @@ impl crate::attempt::RecordsStreamRefusal for AnthropicStreamUsage {
 }
 
 /// Fold one streamed chat tool-call delta into `calls`: a delta of a call
-/// already seen (same `index`) appends its argument fragment to that call.
-/// A delta that cannot be folded is kept as it came.
+/// already seen (same `index`) appends its argument fragment to that call,
+/// whose first delta may carry no `arguments` yet. A delta that cannot be
+/// folded is kept as it came.
 fn merge_tool_call_delta(calls: &mut Vec<Value>, tc: &Value) {
     let index = tc.get("index").and_then(Value::as_u64);
     let args = tc
         .get("function")
         .and_then(|f| f.get("arguments"))
         .and_then(Value::as_str);
-    let joined = index.zip(args).and_then(|(i, _)| {
-        calls
+    let function = index.zip(args).and_then(|(i, _)| {
+        let call = calls
             .iter_mut()
             .find(|c| c.get("index").and_then(Value::as_u64) == Some(i))?
-            .get_mut("function")?
-            .get_mut("arguments")
+            .as_object_mut()?;
+        call.entry("function")
+            .or_insert_with(|| Value::Object(Default::default()))
+            .as_object_mut()
     });
-    match (joined, args) {
-        (Some(Value::String(joined)), Some(args)) => joined.push_str(args),
+    match (function, args) {
+        (Some(function), Some(args)) => match function
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            Value::String(joined) => joined.push_str(args),
+            _ => calls.push(tc.clone()),
+        },
         _ => calls.push(tc.clone()),
     }
 }

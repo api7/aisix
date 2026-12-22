@@ -58,7 +58,15 @@ const segmentStream = (texts: string[]) =>
     })),
   );
 
+// An OpenAI-compatible server streaming the transcript as chat-style chunks.
+const chunkStream = (texts: string[]) =>
+  frames([
+    ...texts.map((content) => ({ object: "transcription.chunk", choices: [{ delta: { content } }] })),
+    { object: "transcription.chunk", choices: [], usage: { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 } },
+  ]);
+
 const STREAMS: Record<string, string[]> = {
+  "chunk-transcriber-long": chunkStream([...PIECES, TAIL]),
   "gpt-4o-transcribe-long": deltaStream([...PIECES, TAIL]),
   "gpt-4o-transcribe-diarize-long": segmentStream([...PIECES, TAIL]),
   "gpt-4o-transcribe-short": deltaStream(["hello", TAIL]),
@@ -160,6 +168,7 @@ describe("a held streamed transcription is bounded by max_buffer_bytes", () => {
       ["audio-cap-closed", "gpt-4o-transcribe-long", failClosed],
       ["audio-cap-open", "gpt-4o-transcribe-long", failOpen],
       ["audio-cap-closed-segments", "gpt-4o-transcribe-diarize-long", failClosed],
+      ["audio-cap-closed-chunks", "chunk-transcriber-long", failClosed],
       ["audio-cap-under", "gpt-4o-transcribe-short", failClosed],
     ] as const) {
       const model = await seed.createModel({
@@ -239,6 +248,16 @@ describe("a held streamed transcription is bounded by max_buffer_bytes", () => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
 
     const res = await transcribe("audio-cap-closed-segments");
+    expect(res.status).toBe(422);
+    const text = await res.text();
+    expect(text).toContain("output_buffer_exceeded");
+    expect(text, "nothing held reaches the caller").not.toContain(PIECES[0]);
+  });
+
+  test("fail_closed counts a chat-style chunk stream's content toward the cap", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+
+    const res = await transcribe("audio-cap-closed-chunks");
     expect(res.status).toBe(422);
     const text = await res.text();
     expect(text).toContain("output_buffer_exceeded");

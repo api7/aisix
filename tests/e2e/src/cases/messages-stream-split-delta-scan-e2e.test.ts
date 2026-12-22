@@ -131,6 +131,13 @@ const CHAT_SPLIT_TOOL_ARGS = [
   chunk({}, "tool_calls"),
   "[DONE]",
 ];
+// The same, with the call's first delta naming it and carrying no
+// `arguments` key, as some OpenAI-compatible servers send it.
+const CHAT_SPLIT_TOOL_ARGS_NAMED_FIRST = [
+  chunk({ role: "assistant", content: null }),
+  chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "lookup" } }] }),
+  ...CHAT_SPLIT_TOOL_ARGS.slice(2),
+];
 
 describe("a streamed /v1/messages response judged whole by an output row", () => {
   const upstreams: OpenAiUpstream[] = [];
@@ -162,6 +169,7 @@ describe("a streamed /v1/messages response judged whole by an output row", () =>
     const upstreamStreams: Array<[string, string, string[]]> = [
       ...Object.entries(STREAMS).map(([name, events]): [string, string, string[]] => [name, "anthropic", events]),
       ["bridged-tool-args", "openai", CHAT_SPLIT_TOOL_ARGS],
+      ["bridged-named-first", "openai", CHAT_SPLIT_TOOL_ARGS_NAMED_FIRST],
     ];
     for (const [name, provider, events] of upstreamStreams) {
       const upstream = await startOpenAiUpstream({ streamEvents: events, eventDelayMs: 2 });
@@ -216,6 +224,7 @@ describe("a streamed /v1/messages response judged whole by an output row", () =>
     ["msg-split-split-text", "forbid"],
     ["msg-split-split-tool-args", "forbid"],
     ["msg-split-bridged-tool-args", "forbid"],
+    ["msg-split-bridged-named-first", "forbid"],
   ])("%s: a phrase split across one block's deltas is judged whole", async ([model, fragment], ctx) => {
     if (!etcdReachable || !spawned) return ctx.skip();
     const body = await stream(model!);

@@ -963,9 +963,10 @@ pub(crate) fn responses_event(v: &Value) -> usize {
     responses_event_parts(v).held()
 }
 
-/// Transcript text held in a streamed transcription. The text deltas, the
-/// diarized segments and the terminal `transcript.text.done` each carry the
-/// whole transcript, so what is held is the largest of the three.
+/// Transcript text held in a streamed transcription. The text deltas (or a
+/// chat-style chunk stream's `choices[].delta.content`), the diarized
+/// segments and the terminal `transcript.text.done` each carry the whole
+/// transcript, so what is held is the largest of the three.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptHeld {
     deltas: usize,
@@ -993,7 +994,22 @@ impl TranscriptHeld {
                 Some("transcript.text.delta") => self.deltas += text("delta"),
                 Some("transcript.text.segment") => self.segments += text("text"),
                 Some("transcript.text.done") => self.done += text("text"),
-                _ => {}
+                // A chat-style chunk (`transcription.chunk`): each choice's
+                // `delta.content` is transcript text.
+                _ => {
+                    for c in v
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.deltas += c
+                            .get("delta")
+                            .and_then(|d| d.get("content"))
+                            .and_then(Value::as_str)
+                            .map_or(0, str::len);
+                    }
+                }
             }
         }
         self.held() - before + opaque
@@ -1080,6 +1096,18 @@ mod tests {
             8,
             "opaque payloads count whole"
         );
+    }
+
+    #[test]
+    fn a_chat_style_transcript_chunk_counts_its_content() {
+        let mut chunks = TranscriptHeld::default();
+        let frames = concat!(
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(chunks.observe_frames(frames.as_bytes()), 11);
     }
 
     #[test]
