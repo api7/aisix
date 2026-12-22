@@ -105,7 +105,7 @@ impl TlsSettings {
             .and_then(|t| t.post_quantum_key_exchange);
         if self.policy.pins_groups() {
             if key == Some(false) {
-                warn_key_override_ignored(conn.expect("a key override implies a connection"));
+                warn_key_override_ignored();
             }
             return true;
         }
@@ -179,15 +179,9 @@ impl TlsSettings {
     }
 }
 
-fn warn_key_override_ignored(conn: &UpstreamConnection) {
-    static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<UpstreamConnection>>> =
-        OnceLock::new();
-    let first = WARNED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(conn.clone());
-    if first {
+fn warn_key_override_ignored() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "provider_key.tls.post_quantum_key_exchange=false is ignored: \
              upstream.tls.key_exchange_groups is set, and its groups apply to every \
@@ -1685,9 +1679,9 @@ fn warn_unsupported_for_aws(tls: &TlsSettings) {
     }
     if !tls.post_quantum_key_exchange {
         tracing::warn!(
-            "upstream.tls.post_quantum_key_exchange=false does not apply to Bedrock: the AWS \
-             SDK's HTTP stack does not expose custom rustls key-exchange group configuration, \
-             so Bedrock connections keep the default aws-lc-rs key-exchange groups."
+            "upstream.tls.post_quantum_key_exchange=false does not apply to Bedrock: AWS SDK \
+             connections (Bedrock, STS, the credential chain) keep the default key-exchange \
+             groups, hybrid post-quantum included."
         );
     }
 }
@@ -2004,6 +1998,60 @@ mod tests {
         RAW_PK_CLIENTS
             .get()
             .is_some_and(|cache| cache.contains_key(conn))
+    }
+
+    /// `min_version` alone with `post_quantum_key_exchange: false`: the
+    /// classical groups over TLS 1.3 only, and a Provider Key can still
+    /// turn post-quantum back on, since no groups are pinned.
+    #[test]
+    fn min_version_alone_keeps_the_post_quantum_toggle_and_its_key_override() {
+        let tls = TlsSettings {
+            post_quantum_key_exchange: false,
+            policy: crate::tls_policy::TlsPolicy::parse(
+                "upstream.tls",
+                Some(aisix_core::TlsMinVersion::Tls13),
+                None,
+                false,
+            )
+            .unwrap(),
+            ..TlsSettings::default()
+        };
+        assert!(!tls.uses_library_handshake());
+        let provider_of = |pq: bool| {
+            build_rustls_client_config_for(&tls, None, true, pq, false, Vec::new())
+                .unwrap()
+                .crypto_provider()
+                .clone()
+        };
+        let groups = |p: &rustls::crypto::CryptoProvider| -> Vec<rustls::NamedGroup> {
+            p.kx_groups.iter().map(|g| g.name()).collect()
+        };
+
+        let classical = provider_of(tls.effective_post_quantum(None));
+        assert!(
+            !groups(&classical).contains(&rustls::NamedGroup::X25519MLKEM768),
+            "{:?}",
+            groups(&classical)
+        );
+        assert!(classical
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
+
+        let key = tls_conn(ProviderKeyTls {
+            ca_cert: None,
+            verify: true,
+            post_quantum_key_exchange: Some(true),
+        });
+        let overridden = provider_of(tls.effective_post_quantum(Some(&key)));
+        assert_eq!(
+            groups(&overridden).first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(overridden
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
     }
 
     /// A key carrying only `tls`, in the shape the dispatch sites derive.

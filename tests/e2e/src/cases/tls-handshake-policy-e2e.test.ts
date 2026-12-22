@@ -119,7 +119,7 @@ async function chat(app: SpawnedApp, caller: string, model: string): Promise<{ s
   return { status: res.status, body: await res.text() };
 }
 
-/** Seed a caller key and one model per `apiBase`, then wait until each dispatches. */
+/** Seed one model per `apiBase`, then the caller key, and wait until the key authenticates. */
 async function seedRoutes(app: SpawnedApp, caller: string, routes: Record<string, { apiBase: string; apiKey: string; modelName: string }>): Promise<void> {
   const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
   for (const [model, route] of Object.entries(routes)) {
@@ -131,12 +131,13 @@ async function seedRoutes(app: SpawnedApp, caller: string, routes: Record<string
     await seed.createModel({ display_name: model, provider: "openai", model_name: route.modelName, provider_key_id: pk.id });
   }
   await seed.createApiKey({ key_hash: keyHash(caller), allowed_models: Object.keys(routes) });
-  for (const model of Object.keys(routes)) {
-    await waitConfigPropagation(async () => {
-      const { status } = await chat(app, caller, model);
-      return status === 200 || status === 502;
-    });
-  }
+  // Seeded last, so the key authenticating implies every model has
+  // reached the gateway's snapshot.
+  await waitConfigPropagation(async () => {
+    const res = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${caller}` } });
+    await res.text();
+    return res.status === 200;
+  });
 }
 
 describe("TLS handshake policy", () => {
