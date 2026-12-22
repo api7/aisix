@@ -85,7 +85,13 @@ export interface AppOverrides {
    * serves plain HTTP on.
    */
   proxyListeners?: Array<{
-    tls?: { cert_file: string; key_file: string };
+    /** The entry's `tls` block, written as given. */
+    tls?: {
+      cert_file: string;
+      key_file: string;
+      min_version?: string;
+      key_exchange_groups?: string[];
+    };
     /** Bind host; defaults to `127.0.0.1`. `::` binds dual-stack, still reached at 127.0.0.1. */
     host?: string;
   }>;
