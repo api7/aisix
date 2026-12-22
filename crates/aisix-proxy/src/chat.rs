@@ -39,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{attempt_error_message, routing_error_class, AttemptRecord, RoutingTelemetry};
 use crate::auth::AuthenticatedKey;
+use crate::chunk_window::{capture_held, push_captured, ChoiceTexts};
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
@@ -1690,6 +1691,12 @@ async fn dispatch(
     // the MVP-era env-injected re-wrap that used to lose this handle is
     // gone.
     *audit_out = resolved.audit_log();
+    // Masks text only an exporter reads, so it records nothing on the request.
+    let capture_chain: Option<std::sync::Arc<dyn aisix_guardrails::Guardrail>> =
+        content_cap.map(|_| {
+            std::sync::Arc::new(resolved.without_audit())
+                as std::sync::Arc<dyn aisix_guardrails::Guardrail>
+        });
     let resolved_chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> =
         std::sync::Arc::new(resolved);
 
@@ -2402,6 +2409,7 @@ async fn dispatch(
         } else {
             Some(StreamGuardrailContext {
                 chain: Arc::clone(&resolved_chain),
+                capture_chain: capture_chain.clone(),
                 model_name: req.model.clone(),
             })
         };
@@ -4318,6 +4326,8 @@ async fn dispatch_ensemble(
         } else {
             Some(StreamGuardrailContext {
                 chain: Arc::clone(resolved_chain),
+                // The ensemble's stream captures no content.
+                capture_chain: None,
                 model_name: req.model.clone(),
             })
         };
@@ -5585,15 +5595,14 @@ impl crate::attempt::RecordsStreamRefusal for StreamCompletion {
     }
 }
 
-/// The terminal usage-event status of a chat stream. A guardrail block keeps
-/// what it recorded before upstream failures were told apart: `200` once the
-/// stream ran to its end, `499` if the caller left first.
+/// The terminal usage-event status of a chat stream; see
+/// [`crate::attempt::guarded_stream_status`].
 fn stream_terminal_status(comp: &StreamCompletion) -> u16 {
-    if comp.guardrail_blocked {
-        crate::attempt::stream_status(comp.reached_end, None)
-    } else {
-        crate::attempt::stream_status(comp.reached_end, comp.failure.as_ref())
-    }
+    crate::attempt::guarded_stream_status(
+        comp.guardrail_blocked,
+        comp.reached_end,
+        comp.failure.as_ref(),
+    )
 }
 
 /// Parameters needed to run output-guardrail evaluation at
@@ -5604,6 +5613,9 @@ fn stream_terminal_status(comp: &StreamCompletion) -> u16 {
 /// would still leak prefix bytes 1..N-1 by the time chunk N matches).
 struct StreamGuardrailContext {
     chain: Arc<dyn aisix_guardrails::Guardrail>,
+    /// `chain` without the request's audit log, for masking the content
+    /// capture; `None` when nothing captures content.
+    capture_chain: Option<Arc<dyn aisix_guardrails::Guardrail>>,
     /// Surface in tracing only; the wire envelope is intentionally
     /// generic per #153 ("response blocked by content policy").
     model_name: String,
@@ -6298,69 +6310,6 @@ impl<F: FnOnce(StreamCompletion)> Drop for CompleteOnDrop<F> {
     }
 }
 
-/// Output-guardrail scan text kept per choice and channel, so a
-/// multi-choice stream's interleaved deltas never splice one choice's text
-/// into another's: a literal split across one choice's deltas reassembles,
-/// and none forms across two. A scan reads one channel per line.
-#[derive(Default)]
-struct ChoiceTexts {
-    texts: std::collections::BTreeMap<(u32, u64), String>,
-    /// Chars pushed since the last [`Self::keep_tails`].
-    fresh: usize,
-    /// The overlap the last [`Self::keep_tails`] kept as context.
-    kept: usize,
-}
-
-impl ChoiceTexts {
-    const CONTENT: u64 = 0;
-    const REFUSAL: u64 = 1;
-
-    fn push(&mut self, choice: u32, channel: u64, text: &str) {
-        if !text.is_empty() {
-            self.fresh += text.chars().count();
-            self.texts
-                .entry((choice, channel))
-                .or_default()
-                .push_str(text);
-        }
-    }
-
-    fn joined(&self) -> String {
-        self.texts
-            .values()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn len(&self) -> usize {
-        self.texts.values().map(String::len).sum()
-    }
-
-    /// Whether a window of `window` chars is due: as much new text as the
-    /// window holds beyond the context kept from the last one.
-    fn window_full(&self, window: usize) -> bool {
-        self.fresh >= window.saturating_sub(self.kept)
-    }
-
-    /// After a window scan, keep each channel's trailing `overlap` chars —
-    /// short of a whole window, so the held text stays bounded — as context
-    /// for the next one. A channel shorter than that is kept whole: its
-    /// text may be the start of a literal the next window completes.
-    fn keep_tails(&mut self, overlap: usize, window: usize) {
-        let keep = overlap.min(window.saturating_sub(1));
-        let mut kept = 0;
-        self.texts.retain(|_, text| {
-            let cc = text.chars().count();
-            *text = text.chars().skip(cc.saturating_sub(keep)).collect();
-            kept = kept.max(cc.min(keep));
-            !text.is_empty()
-        });
-        self.fresh = 0;
-        self.kept = kept;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_sse_stream<F>(
     wire: Wire,
@@ -6462,9 +6411,6 @@ where
             .map(|ctx| ctx.chain.stream_output_policy())
             .unwrap_or_default();
         let hold_back = stream_policy.holds_back();
-        // A window already judged and released the text, so an empty final
-        // scan does not mean the response generated none.
-        let mut window_scanned = false;
         let mut window_tool_calls_cap = match stream_policy {
             aisix_guardrails::StreamOutputPolicy::Window { .. } => stream_policy.hold_cap(),
             _ => None,
@@ -6481,12 +6427,21 @@ where
         // held chunks before they are rendered + serialised at drain time.
         let mut pending: Vec<aisix_gateway::ChatChunk> = Vec::new();
         let mut pending_bytes = crate::held_content::HeldBytes::default();
-        // Content accumulated since the last window flush (Window mode);
-        // bounded to ~window_size, unlike content_buffer (whole response).
-        let mut window_buf = ChoiceTexts::default();
+        // Window mode: the text since the last release plus the context kept
+        // from it, per channel; bounded to ~window_size (plus a held tail
+        // under `hold_tail`), unlike content_buffer (whole response).
+        let mut window = output_guardrail.as_ref().and_then(|ctx| {
+            crate::chunk_window::ChunkWindow::new(
+                &ctx.chain,
+                &stream_policy,
+                (wire == Wire::Native).then_some(gemini::native::split_front as crate::chunk_window::SplitFront),
+            )
+        });
         // Set when a BufferFull cap is exceeded with fail-open: stop
         // holding and forward the remainder live.
         let mut cap_released = false;
+        // Set once the held text is in the content capture.
+        let mut held_captured = false;
         // Accumulate the upstream's `usage` block + per-chunk metadata
         // across the stream. Providers typically populate `usage` on
         // the terminal chunk only; using "max" rather than "last" makes
@@ -6527,9 +6482,40 @@ where
                         crate::attempt::measured_ms(started.elapsed());
                 }
                 let mut chunk = $chunk;
+                // Content capture: the response as it goes out, for the
+                // observability fan-out, bounded to the cap so a long stream
+                // can't grow the buffer without limit. Only when an exporter
+                // wants full content.
+                if let Some(cap) = content_cap {
+                    push_captured(&mut guard.comp().response_text, &chunk, cap as usize);
+                }
                 stream_id.stamp(&mut chunk.id);
                 encoder.chunk(wire, created, chunk, &client_facing_model)
             }};
+        }
+        // A block or an upstream error left text held: the content capture
+        // ends with it as the mask rules rewrite it (a window member's
+        // rewrites first; they never went out, so they count for nothing),
+        // never as generated. Taken before the refusal or error frame, since
+        // a client that closes on it drops the stream at that yield.
+        macro_rules! capture_held_once {
+            () => {
+                if let (Some(cap), Some(chain), false) = (
+                    content_cap,
+                    output_guardrail.as_ref().and_then(|ctx| ctx.capture_chain.as_ref()),
+                    pending.is_empty() || held_captured,
+                ) {
+                    if let Some(w) = window.as_mut() {
+                        w.held_rewrites(&mut pending);
+                    }
+                    capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
+                    // Unread after the last call site.
+                    #[allow(unused_assignments)]
+                    {
+                        held_captured = true;
+                    }
+                }
+            };
         }
         while let Some(item) = upstream.next().await {
             let maybe_chunk = match item {
@@ -6581,23 +6567,14 @@ where
                         (ChoiceTexts::CONTENT, chunk.delta.content.as_deref()),
                         (ChoiceTexts::REFUSAL, refusal),
                     ];
-                    for (channel, text) in channels {
-                        let Some(text) = text else { continue };
-                        if matches!(
-                            stream_policy,
-                            aisix_guardrails::StreamOutputPolicy::Window { .. }
-                        ) {
-                            window_buf.push(chunk.choice_index, channel, text);
-                        } else if let Some(buf) = content_buffer.as_mut() {
-                            buf.push(chunk.choice_index, channel, text);
-                        }
-                        // Content capture: assemble the response for the
-                        // observability fan-out, bounded to the cap so a long
-                        // stream can't grow the buffer without limit. Only when
-                        // an exporter wants full content.
-                        if let Some(cap) = content_cap {
-                            if comp.response_text.len() < cap as usize {
-                                comp.response_text.push_str(text);
+                    if cap_released {
+                        // Past a fail-open cap the rest goes out unscanned.
+                    } else if let Some(w) = window.as_mut() {
+                        w.push_text(&chunk);
+                    } else if let Some(buf) = content_buffer.as_mut() {
+                        for (channel, text) in channels {
+                            if let Some(text) = text {
+                                buf.push(chunk.choice_index, channel, text);
                             }
                         }
                     }
@@ -6756,6 +6733,7 @@ where
                 Err(err) => {
                     errored = true;
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &err);
+                    capture_held_once!();
                     let etype = err.error_type();
                     yield Ok::<_, Infallible>(gemini::stream_error(
                         wire, err.http_status(), error_frame_payload(etype, &err.stream_frame_message()),
@@ -6790,6 +6768,7 @@ where
                     errored = true;
                     guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                     ctx.chain.record_output_buffer_exceeded();
+                    capture_held_once!();
                     yield Ok::<_, Infallible>(gemini::guardrail_event(
                         wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
                     ));
@@ -6805,160 +6784,133 @@ where
                 if let Some(ev) = chunk_event!(chunk) {
                     yield Ok::<_, Infallible>(ev);
                 }
+            } else if window.as_ref().is_some_and(|w| w.passes(&pending, &chunk)) {
+                if let Some(ev) = chunk_event!(chunk) {
+                    yield Ok::<_, Infallible>(ev);
+                }
             } else {
                 // Hold-back: withhold this chunk until its window (or the
                 // whole response) scans clean.
-                let chunk_content = crate::held_content::chat_delta(&chunk.delta);
                 let chunk_raw = crate::held_content::chat_chunk_raw(&chunk);
-                let chunk_images_raw = matches!(stream_policy, aisix_guardrails::StreamOutputPolicy::BufferFull { .. })
-                    .then(|| crate::held_content::chat_chunk_images_raw(&chunk))
-                    .unwrap_or_default();
                 pending_bytes.add(chunk_raw);
-                pending.push(chunk);
-                match &stream_policy {
-                    aisix_guardrails::StreamOutputPolicy::Window {
-                        size_chars,
-                        overlap_chars,
-                        ..
-                    } => {
-                        if window_buf.window_full(*size_chars) {
-                            if let Some(ctx) = output_guardrail.as_ref() {
-                                let synthesized = {
-                                    let comp = guard.comp();
-                                    aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
-                                        id: comp.provider_request_id.clone(),
-                                        model: comp.provider_model_version.clone(),
-                                        // Fold tool-call text into the window
-                                        // scan (#558) so a blocked tool-call
-                                        // arg is caught BEFORE this window's
-                                        // held events (which include the
-                                        // tool-call chunks) are released —
-                                        // otherwise Window mode would leak
-                                        // tool-call args ahead of the
-                                        // end-of-stream check.
-                                        message: aisix_gateway::ChatMessage::assistant({
-                                            let w = window_buf.joined();
-                                            let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined);
-                                            match tc.as_deref() {
-                                                Some(tc) if !tc.is_empty() && !w.is_empty() => {
-                                                    format!("{w}\n{tc}")
-                                                }
-                                                Some(tc) if !tc.is_empty() => tc.to_string(),
-                                                _ => w,
-                                            }
-                                        }),
-                                        finish_reason: aisix_gateway::FinishReason::Stop,
-                                        usage: aisix_gateway::UsageStats::new(
-                                            comp.prompt_tokens,
-                                            comp.completion_tokens,
-                                        ),
-                                        service_tier: None,
-                                    }
-                                };
-                                let (verdict, hits) =
-                                    ctx.chain.check_output_observed(&synthesized).await;
-                                guard.comp().monitor_hits.extend(hits);
-                                match verdict {
-                                    aisix_guardrails::GuardrailVerdict::Block {
-                                        reason,
-                                        guardrail_name,
-                                        unavailable,
-                                    } => {
-                                        tracing::warn!(
-                                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                                            guardrail_hook = "output",
-                                            model = %ctx.model_name,
-                                            reason = %reason,
-                                            "guardrail blocked streaming response (window)",
-                                        );
-                                        errored = true;
-                                        guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                        yield Ok::<_, Infallible>(gemini::guardrail_event(
-                                            wire, guardrail_name.as_deref(), unavailable.as_deref(),
-                                        ));
-                                        break;
-                                    }
-                                    aisix_guardrails::GuardrailVerdict::Bypass { reason } => {
-                                        let comp = guard.comp();
-                                        if comp.bypass_reason.is_empty() {
-                                            comp.bypass_reason = reason;
-                                        }
-                                    }
-                                    _ => {}
+                let mut over_cap: Option<(usize, bool)> = None;
+                if let (Some(w), Some(ctx)) = (window.as_mut(), output_guardrail.as_ref()) {
+                    // Tool-call text is folded into every window scan (#558)
+                    // so a blocked tool-call arg is caught BEFORE the held
+                    // events carrying it are released.
+                    let tc = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
+                    let synth = {
+                        let comp = guard.comp();
+                        let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
+                        let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
+                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                            id: id.clone(),
+                            model: model.clone(),
+                            message: aisix_gateway::ChatMessage::assistant(text),
+                            finish_reason: aisix_gateway::FinishReason::Stop,
+                            usage: usage.clone(),
+                            service_tier: None,
+                        }
+                    };
+                    let mut bypass = std::mem::take(&mut guard.comp().bypass_reason);
+                    let mut counts = crate::redact::RedactionCounts::new();
+                    let mut hits = Vec::new();
+                    let step = w
+                        .hold(&mut pending, chunk, &tc, synth, &mut counts, &mut hits, &mut bypass)
+                        .await;
+                    {
+                        let comp = guard.comp();
+                        comp.bypass_reason = bypass;
+                        comp.monitor_hits.extend(hits);
+                        crate::redact::merge_counts(&mut comp.redacted_entity_counts, counts);
+                    }
+                    match step {
+                        crate::chunk_window::WindowStep::Held => {}
+                        crate::chunk_window::WindowStep::OverCap { max_buffer_bytes, fail_open } => {
+                            over_cap = Some((max_buffer_bytes, fail_open));
+                        }
+                        crate::chunk_window::WindowStep::Blocked { reason, guardrail_name, unavailable } => {
+                            tracing::warn!(
+                                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                guardrail_hook = "output",
+                                model = %ctx.model_name,
+                                reason = %reason,
+                                "guardrail blocked streaming response (window)",
+                            );
+                            errored = true;
+                            guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                            capture_held_once!();
+                            yield Ok::<_, Infallible>(gemini::guardrail_event(
+                                wire, guardrail_name.as_deref(), unavailable.as_deref(),
+                            ));
+                            break;
+                        }
+                        crate::chunk_window::WindowStep::Released(chunks) => {
+                            for chunk in chunks {
+                                if let Some(ev) = chunk_event!(chunk) {
+                                    yield Ok::<_, Infallible>(ev);
                                 }
-                                // Clean (Allow / Bypass): release
-                                // this window's chunks, then keep the
-                                // trailing overlap as scan context for the
-                                // next window (its chunks were already sent).
-                                // No mask rewrite here: a redacting (PII)
-                                // guardrail always folds the chain to
-                                // BufferFull, so Window mode implies no
-                                // redactor in the chain.
-                                for chunk in pending.drain(..) {
-                                    if let Some(ev) = chunk_event!(chunk) {
-                                        yield Ok::<_, Infallible>(ev);
-                                    }
-                                }
-                                pending_bytes.clear();
-                                // Clamp the retained overlap to cc-1 so a
-                                // misconfigured overlap >= window can't keep
-                                // the whole buffer and re-scan every
-                                // subsequent token (cost/latency guard).
-                                window_buf.keep_tails(*overlap_chars, *size_chars);
-                                window_scanned = true;
                             }
+                            pending_bytes.set(pending.iter().map(crate::held_content::chat_chunk_raw).sum());
                         }
                     }
-                    aisix_guardrails::StreamOutputPolicy::BufferFull {
-                        max_buffer_bytes,
-                        on_exceeded_fail_open,
-                    } => {
-                        held.hold(chunk_content, chunk_raw.saturating_sub(chunk_images_raw));
-                        if held.exceeds(*max_buffer_bytes) {
-                            if *on_exceeded_fail_open {
-                                // Fail-open overflow releases the held
-                                // chunks unscanned AND unmasked — the
-                                // operator opted into that trade-off via
-                                // `on_buffer_exceeded: fail_open`.
-                                cap_released = true;
-                                {
-                                    let comp = guard.comp();
-                                    if comp.bypass_reason.is_empty() {
-                                        comp.bypass_reason =
-                                            crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
-                                    }
-                                }
-                                if let Some(ctx) = output_guardrail.as_ref() {
-                                    crate::guardrail_stream::release_output_buffer_unscanned(
-                                        ctx.chain.as_ref(),
-                                    );
-                                }
-                                for chunk in pending.drain(..) {
-                                    if let Some(ev) = chunk_event!(chunk) {
-                                        yield Ok::<_, Infallible>(ev);
-                                    }
-                                }
-                                pending_bytes.clear();
-                            } else {
-                                tracing::warn!(
-                                    guardrail_name = output_guardrail.as_ref().and_then(|ctx| crate::guardrail_stream::output_buffer_owner(ctx.chain.as_ref())),
-                                    guardrail_hook = "output",
-                                    max_buffer_bytes = *max_buffer_bytes,
-                                    "streaming response exceeded max_buffer_bytes; failing closed",
-                                );
-                                errored = true;
-                                guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                                if let Some(ctx) = output_guardrail.as_ref() {
-                                    ctx.chain.record_output_buffer_exceeded();
-                                }
-                                yield Ok::<_, Infallible>(gemini::guardrail_event(
-                                    wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
-                                ));
-                                break;
+                } else if let aisix_guardrails::StreamOutputPolicy::BufferFull {
+                    max_buffer_bytes,
+                    on_exceeded_fail_open,
+                } = &stream_policy
+                {
+                    held.hold(
+                        crate::held_content::chat_delta(&chunk.delta),
+                        chunk_raw.saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
+                    );
+                    pending.push(chunk);
+                    if held.exceeds(*max_buffer_bytes) {
+                        over_cap = Some((*max_buffer_bytes, *on_exceeded_fail_open));
+                    }
+                }
+                if let Some((max_buffer_bytes, on_exceeded_fail_open)) = over_cap {
+                    if on_exceeded_fail_open {
+                        // Fail-open overflow releases the held
+                        // chunks unscanned AND unmasked — the
+                        // operator opted into that trade-off via
+                        // `on_buffer_exceeded: fail_open`.
+                        cap_released = true;
+                        {
+                            let comp = guard.comp();
+                            if comp.bypass_reason.is_empty() {
+                                comp.bypass_reason =
+                                    crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
                             }
                         }
+                        if let Some(ctx) = output_guardrail.as_ref() {
+                            crate::guardrail_stream::release_output_buffer_unscanned(
+                                ctx.chain.as_ref(),
+                            );
+                        }
+                        for chunk in pending.drain(..) {
+                            if let Some(ev) = chunk_event!(chunk) {
+                                yield Ok::<_, Infallible>(ev);
+                            }
+                        }
+                        pending_bytes.clear();
+                    } else {
+                        tracing::warn!(
+                            guardrail_name = output_guardrail.as_ref().and_then(|ctx| crate::guardrail_stream::output_buffer_owner(ctx.chain.as_ref())),
+                            guardrail_hook = "output",
+                            max_buffer_bytes,
+                            "streaming response exceeded max_buffer_bytes; failing closed",
+                        );
+                        errored = true;
+                        guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
+                        if let Some(ctx) = output_guardrail.as_ref() {
+                            ctx.chain.record_output_buffer_exceeded();
+                        }
+                        capture_held_once!();
+                        yield Ok::<_, Infallible>(gemini::guardrail_event(
+                            wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
+                        ));
+                        break;
                     }
-                    aisix_guardrails::StreamOutputPolicy::EndOfStreamCheck => {}
                 }
             }
             // Delivery is counted by the outer DeliveryCounter wrapper
@@ -7046,43 +6998,52 @@ where
                 // or — for BufferFull — the whole response), then release
                 // the held events if it scans clean.
                 if let Some(ctx) = output_guardrail.as_ref() {
-                    let content_part = match &stream_policy {
-                        aisix_guardrails::StreamOutputPolicy::Window { .. } => window_buf.joined(),
-                        _ => content_buffer.as_ref().map(ChoiceTexts::joined).unwrap_or_default(),
-                    };
                     // Scan content + tool-call text together (#448 streaming
                     // parity) so blocked content in tool-call arguments can't
                     // leak. Joined with a newline; either part may be empty.
                     let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                    let final_text = if tc_part.is_empty() {
-                        content_part
-                    } else if content_part.is_empty() {
-                        tc_part.to_string()
-                    } else {
-                        format!("{content_part}\n{tc_part}")
+                    let synth = {
+                        let comp = guard.comp();
+                        let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
+                        let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
+                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                            id: id.clone(),
+                            model: model.clone(),
+                            message: aisix_gateway::ChatMessage::assistant(text),
+                            finish_reason: aisix_gateway::FinishReason::Stop,
+                            usage: usage.clone(),
+                            service_tier: None,
+                        }
                     };
-                    // Consulted with no text as well: a `custom` row decides for itself.
-                    let blocked = if final_text.is_empty() && window_scanned {
-                        false
-                    } else {
-                        let synthesized = {
-                            let comp = guard.comp();
-                            aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
-                                id: comp.provider_request_id.clone(),
-                                model: comp.provider_model_version.clone(),
-                                message: aisix_gateway::ChatMessage::assistant(final_text),
-                                finish_reason: aisix_gateway::FinishReason::Stop,
-                                usage: aisix_gateway::UsageStats::new(
-                                    comp.prompt_tokens,
-                                    comp.completion_tokens,
-                                ),
-                                service_tier: None,
-                            }
-                        };
-                        let (verdict, hits) = ctx
-                            .chain
-                            .check_output_non_segment_observed(&synthesized)
-                            .await;
+                    // What a window member rewrote and is still held goes
+                    // into the end-of-stream pass as rewritten.
+                    if let Some(w) = window.as_mut() {
+                        let counts = w.held_rewrites(&mut pending);
+                        crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                    }
+                    // Each window member scans what it has not; otherwise the
+                    // whole response. Consulted with no text as well: a
+                    // `custom` row decides for itself.
+                    let rest = match window.as_mut() {
+                        Some(w) => w.scan_rest(&tc_part, &synth).await,
+                        None => {
+                            let content_part = content_buffer.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
+                            let final_text = if tc_part.is_empty() {
+                                content_part
+                            } else if content_part.is_empty() {
+                                tc_part.to_string()
+                            } else {
+                                format!("{content_part}\n{tc_part}")
+                            };
+                            Some(ctx.chain.check_output_non_segment_observed(&synth(final_text)).await)
+                        }
+                    };
+                    // The segment pass still reads text a member holds even
+                    // when no member had anything left to scan.
+                    let held_text = crate::chunk_window::holds_text(&pending);
+                    let blocked = if rest.is_some() || held_text {
+                        let (verdict, hits) =
+                            rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
                         guard.comp().monitor_hits.extend(hits);
                         let mut seg_counts = crate::redact::RedactionCounts::new();
                         let mut seg_hits = Vec::new();
@@ -7097,29 +7058,12 @@ where
                         )
                         .await;
                         guard.comp().monitor_hits.extend(seg_hits);
-                        if !seg_counts.is_empty() {
-                            // Bedrock masked the held chunks — rebuild the
-                            // content-capture accumulator from the masked
-                            // content channel (the sync redactor below can't
-                            // reproduce a provider-side mask), keeping the
-                            // original soft cap (#932 × AISIX-Cloud#947).
-                            if let Some(cap) = content_cap {
-                                let mut rebuilt = String::new();
-                                for c in pending.iter() {
-                                    if rebuilt.len() >= cap as usize {
-                                        break;
-                                    }
-                                    if let Some(t) = c.delta.content.as_deref() {
-                                        rebuilt.push_str(t);
-                                    }
-                                }
-                                guard.comp().response_text = rebuilt;
-                            }
-                            crate::redact::merge_counts(
-                                &mut guard.comp().redacted_entity_counts,
-                                seg_counts,
-                            );
-                        }
+                        // A remote mask rewrote the held chunks; the capture
+                        // reads them as they go out.
+                        crate::redact::merge_counts(
+                            &mut guard.comp().redacted_entity_counts,
+                            seg_counts,
+                        );
                         match verdict {
                             aisix_guardrails::GuardrailVerdict::Block {
                                 reason,
@@ -7135,6 +7079,7 @@ where
                                 );
                                 errored = true;
                                 guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                                capture_held_once!();
                                 yield Ok::<_, Infallible>(gemini::guardrail_event(
                                     wire, guardrail_name.as_deref(), unavailable.as_deref(),
                                 ));
@@ -7149,6 +7094,8 @@ where
                             }
                             _ => false,
                         }
+                    } else {
+                        false
                     };
                     if !blocked {
                         // #932: the whole response is held here, so mask-
@@ -7158,20 +7105,10 @@ where
                         if let Some(ctx) = output_guardrail.as_ref() {
                             let counts =
                                 crate::redact::redact_chat_chunks(ctx.chain.as_ref(), &mut pending);
-                            if !counts.is_empty() {
-                                // The wire chunks were masked — mask the
-                                // content-capture accumulator too, or the
-                                // exported content would carry PII the client
-                                // never saw (#932 × AISIX-Cloud#947).
-                                crate::redact::redact_captured_output(
-                                    ctx.chain.as_ref(),
-                                    &mut guard.comp().response_text,
-                                );
-                                crate::redact::merge_counts(
-                                    &mut guard.comp().redacted_entity_counts,
-                                    counts,
-                                );
-                            }
+                            crate::redact::merge_counts(
+                                &mut guard.comp().redacted_entity_counts,
+                                counts,
+                            );
                         }
                         for chunk in pending.drain(..) {
                             if let Some(ev) = chunk_event!(chunk) {
@@ -7287,6 +7224,7 @@ where
                 }
             }
         }
+        capture_held_once!();
         // Stream completed normally. Yield [DONE] BEFORE the guard
         // drops at end-of-scope so the SSE sentinel reaches the
         // client before the on_complete telemetry fan-out. (Any
@@ -7380,35 +7318,6 @@ fn error_frame_payload(error_type: &str, message: &str) -> String {
     .unwrap_or_else(|_| {
         r#"{"error":{"message":"error","type":"internal_error"}}"#.into()
     })
-}
-
-#[cfg(test)]
-mod choice_texts_tests {
-    use super::ChoiceTexts;
-
-    #[test]
-    fn a_short_channel_keeps_its_text_across_a_window_another_filled() {
-        let mut w = ChoiceTexts::default();
-        w.push(0, ChoiceTexts::CONTENT, "b");
-        w.push(1, ChoiceTexts::CONTENT, &"x".repeat(10));
-        assert!(w.window_full(10));
-        w.keep_tails(4, 10);
-        w.push(0, ChoiceTexts::CONTENT, "omb");
-        assert!(w.joined().contains("bomb"), "{}", w.joined());
-    }
-
-    #[test]
-    fn one_channel_scans_every_window_less_its_overlap() {
-        let mut w = ChoiceTexts::default();
-        w.push(0, ChoiceTexts::CONTENT, &"a".repeat(10));
-        assert!(w.window_full(10));
-        w.keep_tails(4, 10);
-        assert_eq!(w.joined(), "aaaa");
-        w.push(0, ChoiceTexts::CONTENT, &"b".repeat(5));
-        assert!(!w.window_full(10));
-        w.push(0, ChoiceTexts::CONTENT, "b");
-        assert!(w.window_full(10));
-    }
 }
 
 #[cfg(test)]
@@ -8384,5 +8293,137 @@ mod delivery_counter_tests {
             out.chunks_delivered, 4,
             "exact match — DeliveryCounter fires on every Ready(Some)"
         );
+    }
+}
+
+#[cfg(test)]
+mod refusal_capture_tests {
+    use super::*;
+    use aisix_guardrails::{GuardrailChain, GuardrailVerdict, StreamOutputPolicy};
+    use async_trait::async_trait;
+    use futures::StreamExt;
+
+    /// Blocks any window that reads "bomb".
+    struct Bomb;
+
+    #[async_trait]
+    impl aisix_guardrails::Guardrail for Bomb {
+        fn name(&self) -> &'static str {
+            "bomb"
+        }
+        fn stream_output_policy(&self) -> StreamOutputPolicy {
+            StreamOutputPolicy::Window {
+                size_chars: 8,
+                overlap_chars: 2,
+                max_buffer_bytes: 1 << 20,
+                on_exceeded_fail_open: false,
+                hold_tail: false,
+            }
+        }
+        async fn check_output(&self, resp: &aisix_gateway::ChatResponse) -> GuardrailVerdict {
+            if resp.guardrail_output_text().contains("bomb") {
+                GuardrailVerdict::block("bomb")
+            } else {
+                GuardrailVerdict::Allow
+            }
+        }
+    }
+
+    fn pii() -> Arc<dyn aisix_guardrails::Guardrail> {
+        Arc::new(
+            aisix_guardrails::PiiGuardrail::new(
+                vec![
+                    aisix_guardrails::builtin_rule("email", aisix_guardrails::PiiAction::Mask)
+                        .unwrap(),
+                ],
+                aisix_core::models::GuardrailHookPoint::Output,
+                1 << 20,
+                false,
+            )
+            .with_stream_window(8, 2),
+        )
+    }
+
+    fn chunk(text: &str) -> Result<aisix_gateway::ChatChunk, BridgeError> {
+        Ok(aisix_gateway::ChatChunk {
+            id: "chatcmpl-x".to_owned(),
+            model: "m".to_owned(),
+            choice_index: 0,
+            delta: serde_json::from_value(serde_json::json!({ "content": text })).unwrap(),
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        })
+    }
+
+    /// The content capture of a stream refused on "bomb", read up to the
+    /// refusal frame and then closed there (as a client closing on the frame
+    /// does) or read to its end.
+    async fn capture(close_at_refusal: bool) -> String {
+        let chain: Arc<dyn aisix_guardrails::Guardrail> =
+            Arc::new(GuardrailChain::new(vec![Arc::new(Bomb), pii()]));
+        let upstream: aisix_gateway::ChatChunkStream = futures::stream::iter(vec![
+            chunk("hello "),
+            chunk("world "),
+            chunk("ka"),
+            chunk("bomb jo@example.com!"),
+            chunk(" never sent"),
+        ])
+        .chain(futures::stream::pending())
+        .boxed();
+        let captured = Arc::new(std::sync::Mutex::new(None::<String>));
+        let slot = Arc::clone(&captured);
+        let sse = build_sse_stream(
+            gemini::Wire::OpenAi,
+            upstream,
+            0,
+            Some(StreamGuardrailContext {
+                chain: Arc::clone(&chain),
+                capture_chain: Some(chain),
+                model_name: "m".to_owned(),
+            }),
+            Instant::now(),
+            Instant::now(),
+            "m".to_owned(),
+            Some(1 << 16),
+            false,
+            None,
+            None,
+            move |c: StreamCompletion| *slot.lock().unwrap() = Some(c.response_text.clone()),
+        );
+        let mut sse = Box::pin(sse);
+        let refused = async {
+            loop {
+                let ev = sse.next().await.expect("the stream ended before refusing");
+                if format!("{:?}", ev.unwrap()).contains("content_filter") {
+                    break;
+                }
+            }
+            if !close_at_refusal {
+                while sse.next().await.is_some() {}
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), refused)
+            .await
+            .expect("no refusal frame, or no end after it");
+        drop(sse);
+        let text = captured.lock().unwrap().clone();
+        text.expect("no completion")
+    }
+
+    #[tokio::test]
+    async fn the_held_text_is_captured_once_before_a_refusal_frame() {
+        for close_at_refusal in [true, false] {
+            // The held text, its email masked, exactly once.
+            let text = capture(close_at_refusal).await;
+            let once = |s: &str| text.matches(s).count() == 1;
+            assert!(
+                once("bomb") && once("[EMAIL_REDACTED]"),
+                "{close_at_refusal}: {text:?}"
+            );
+            assert!(!text.contains("jo@example.com"), "{text:?}");
+        }
     }
 }

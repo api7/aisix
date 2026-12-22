@@ -1,0 +1,1218 @@
+//! Window-by-window release of a streamed response under an output guardrail
+//! chain whose policy is [`StreamOutputPolicy::Window`].
+//!
+//! [`WindowHold`] keeps the scan text per output channel (a choice's content,
+//! an Anthropic content block, a Responses output part — whatever the relay
+//! keys it by) and scans it member by member: each output member of the chain
+//! ([`Guardrail::stream_window_members`]) scans on its own `window_size` and
+//! `window_overlap_size`, so a remote member is called once per its own
+//! window whatever the other members' windows are. Text goes out only once
+//! every member that can refuse it has vouched for it, so a chain releases
+//! at the cadence of its largest window. The relay keeps its own held events
+//! and maps the decision back onto them:
+//!
+//! 1. [`WindowHold::push`] each channel's new text as its event is held;
+//! 2. when [`WindowHold::due`], [`WindowHold::scan_due`]; a block ends the
+//!    stream with nothing more released;
+//! 3. otherwise [`WindowHold::release`] with a `fit` callback that says how
+//!    many bytes of each channel the relay's held events can give out in
+//!    order within the given limits — an event that crosses a limit is split
+//!    there, one that must stay held (a tool call under `hold_tail`) stops
+//!    the walk;
+//! 4. emit exactly the returned byte counts per channel, the channel's text
+//!    replaced by `masked` when set;
+//! 5. at the end of the stream, write [`WindowHold::held_rewrites`] over the
+//!    held events, then [`WindowHold::scan_rest`].
+//!
+//! A member vouches for what it scanned clean, a `hold_tail` member (`pii`)
+//! only up to its [`Guardrail::stream_release_point`]; that member's text
+//! past it stays held and is scanned again with its next window. A member
+//! that cannot refuse (monitor mode) vouches for nothing and is not waited
+//! for. Each member keeps its trailing `overlap` chars as context for its
+//! next scan. Under `hold_tail` the relay caps what its events still hold by
+//! the policy's `max_buffer_bytes` (`crate::held_content::HeldBuffer`), as
+//! for `BufferFull`. An event carrying only reasoning, which no output
+//! guardrail reads, need not wait for a window ([`WindowHold::passes_reasoning`]).
+//!
+//! A [`WindowVouch::Rewrites`] member (a remote kind that masks) vouches short
+//! of its trailing `overlap` chars as well, so all it scans is still held,
+//! and its mask is kept as a rewrite of the channel's held text: offsets stay
+//! those of the text as received, a release never ends inside a rewrite, and
+//! the released bytes go out as rewritten. It scans the text as rewritten,
+//! and only what every rewriting member before it in the chain has vouched
+//! for, so rewrites compose in chain order as at the end of the stream; the
+//! local masks (`pii`) apply after them, when the text is released. It does
+//! not read the relay's whole-scanned text (tool-call arguments): having one
+//! holds tool calls until the response ends, where the relay's segment pass
+//! masks them.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::ChatResponse;
+use aisix_guardrails::{
+    Guardrail, GuardrailVerdict, RewriteSpan, StreamOutputPolicy, StreamWindowMember, WindowVouch,
+};
+
+use crate::redact::RedactionCounts;
+
+/// One channel's part of a [`WindowHold::release`].
+#[derive(Debug, PartialEq)]
+pub(crate) struct Released {
+    /// Bytes of the channel's held text released, from its start.
+    pub(crate) bytes: usize,
+    /// What those bytes read as once masked; `None` when nothing was masked
+    /// and the relay emits its events' text as is.
+    pub(crate) masked: Option<String>,
+}
+
+/// Bytes `start..end` of a channel's text (as received) read as `text`.
+struct Rewrite {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// A channel's text from `base` on; offsets elsewhere count from the
+/// channel's first byte.
+#[derive(Default)]
+struct Channel {
+    text: String,
+    base: usize,
+    /// End of what has been released.
+    released: usize,
+    /// In order, none overlapping, none released or partly released.
+    rewrites: Vec<Rewrite>,
+}
+
+impl Channel {
+    fn end(&self) -> usize {
+        self.base + self.text.len()
+    }
+
+    /// `at`, or the start of the rewrite it falls inside.
+    fn snap(&self, at: usize) -> usize {
+        self.rewrites
+            .iter()
+            .find(|r| r.start < at && at < r.end)
+            .map_or(at, |r| r.start)
+    }
+
+    fn rewrites_in(&self, from: usize, to: usize) -> impl Iterator<Item = &Rewrite> {
+        self.rewrites
+            .iter()
+            .filter(move |r| r.start >= from && r.end <= to)
+    }
+
+    /// `from..to` (neither inside a rewrite) as rewritten.
+    fn view(&self, from: usize, to: usize) -> String {
+        let mut out = String::with_capacity(to - from);
+        let mut at = from;
+        for r in self.rewrites_in(from, to) {
+            out.push_str(&self.text[at - self.base..r.start - self.base]);
+            out.push_str(&r.text);
+            at = r.end;
+        }
+        out.push_str(&self.text[at - self.base..to - self.base]);
+        out
+    }
+
+    /// Record that `from..to`, which read as `seen`, reads as `new`, `spans`
+    /// aligning the two.
+    fn rewrite(&mut self, from: usize, to: usize, spans: &[RewriteSpan], new: &str) {
+        // `seen` in pieces: (raw range, view range, rewritten).
+        let mut pieces: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+        let (mut raw, mut at) = (from, 0);
+        for r in self.rewrites_in(from, to) {
+            if r.start > raw {
+                pieces.push((raw, r.start, at, at + r.start - raw, false));
+                at += r.start - raw;
+            }
+            pieces.push((r.start, r.end, at, at + r.text.len(), true));
+            at += r.text.len();
+            raw = r.end;
+        }
+        if to > raw {
+            pieces.push((raw, to, at, at + to - raw, false));
+        }
+        // Each span widened to the earlier rewrites it touches, which it
+        // replaces whole; spans that then meet join.
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        for s in spans {
+            let (mut vs, mut ve) = (s.from.start, s.from.end);
+            for p in pieces.iter().filter(|p| p.4) {
+                let touches = (p.2 < ve && p.3 > vs) || (p.2 == p.3 && vs < p.2 && p.2 < ve);
+                if touches {
+                    vs = vs.min(p.2);
+                    ve = ve.max(p.3);
+                }
+            }
+            match clusters.last_mut() {
+                Some(last) if vs <= last.1 => last.1 = last.1.max(ve),
+                _ => clusters.push((vs, ve)),
+            }
+        }
+        // Where a view offset outside every span lands in `new`.
+        let shifted = |x: usize| {
+            spans
+                .iter()
+                .filter(|s| s.from.end <= x)
+                .fold(x as isize, |acc, s| {
+                    acc + s.to.len() as isize - s.from.len() as isize
+                }) as usize
+        };
+        let raw_from = |x: usize| {
+            pieces
+                .iter()
+                .find_map(|p| match p.4 {
+                    false if p.2 <= x && x <= p.3 => Some(p.0 + x - p.2),
+                    true if x == p.2 => Some(p.0),
+                    _ => None,
+                })
+                .unwrap_or(to)
+        };
+        let raw_to = |x: usize| {
+            pieces
+                .iter()
+                .rev()
+                .find_map(|p| match p.4 {
+                    false if p.2 <= x && x <= p.3 => Some(p.0 + x - p.2),
+                    true if x == p.3 => Some(p.1),
+                    _ => None,
+                })
+                .unwrap_or(from)
+        };
+        for (vs, ve) in clusters {
+            let (start, end) = (raw_from(vs), raw_to(ve));
+            let text = new[shifted(vs)..shifted(ve)].to_owned();
+            self.rewrites.retain(|r| r.end <= start || r.start >= end);
+            if text != self.text[start - self.base..end - self.base] {
+                let at = self.rewrites.partition_point(|r| r.end <= start);
+                self.rewrites.insert(at, Rewrite { start, end, text });
+            }
+        }
+    }
+}
+
+/// One member's scanning state. What it scanned but not every member has
+/// vouched for is still held, so a verdict it returns on that text could
+/// still be applied to it before it goes out.
+struct Member<K> {
+    guardrail: Arc<dyn Guardrail>,
+    size: usize,
+    /// Scanned text kept as context for its next scan: the overlap, short of
+    /// a whole window so the scanned text stays bounded.
+    keep: usize,
+    vouch: WindowVouch,
+    /// Per channel: where its next scan starts, where its last one ended, and
+    /// how far it vouched.
+    from: BTreeMap<K, usize>,
+    scanned: BTreeMap<K, usize>,
+    vouched: BTreeMap<K, usize>,
+    /// Chars pushed since its last scan.
+    fresh: usize,
+    /// Most chars any channel kept for its next scan.
+    kept: usize,
+    /// Set when its last scan vouched for nothing new: its next window waits
+    /// for as much new text as it keeps, so text held for long is not
+    /// rescanned every window.
+    backoff: usize,
+    scans: usize,
+    /// Bytes of the relay's whole-scanned text (`extra`) its last scan read.
+    extra: usize,
+}
+
+impl<K: Ord + Clone> Member<K> {
+    fn due(&self) -> bool {
+        self.fresh
+            >= self
+                .size
+                .saturating_sub(self.kept.min(self.keep))
+                .max(self.backoff)
+    }
+}
+
+pub(crate) struct WindowHold<K> {
+    chain: Arc<dyn Guardrail>,
+    members: Vec<Member<K>>,
+    hold_tail: bool,
+    channels: BTreeMap<K, Channel>,
+    /// Masks a rewriting member applied, reported with the next release.
+    rewritten: RedactionCounts,
+    /// Set for a relay that forwards what it releases unmodified: see
+    /// [`WindowHold::unmaskable`].
+    unmaskable: bool,
+}
+
+impl<K: Ord + Clone> WindowHold<K> {
+    /// `None` unless `policy` — `chain`'s — is a window.
+    pub(crate) fn new(chain: &Arc<dyn Guardrail>, policy: &StreamOutputPolicy) -> Option<Self> {
+        let StreamOutputPolicy::Window {
+            size_chars,
+            overlap_chars,
+            hold_tail,
+            ..
+        } = *policy
+        else {
+            return None;
+        };
+        let mut members = chain.stream_window_members();
+        if members.is_empty() {
+            members.push(StreamWindowMember {
+                guardrail: Arc::clone(chain),
+                size_chars,
+                overlap_chars,
+                vouch: if hold_tail {
+                    WindowVouch::ReleasePoint
+                } else if chain.rewrites_stream_window() {
+                    WindowVouch::Rewrites
+                } else {
+                    WindowVouch::Scanned
+                },
+            });
+        }
+        let hold_tail = hold_tail || members.iter().any(|m| m.vouch == WindowVouch::Rewrites);
+        Some(Self {
+            chain: Arc::clone(chain),
+            members: members
+                .into_iter()
+                .map(|m| Member {
+                    guardrail: m.guardrail,
+                    size: m.size_chars,
+                    keep: m.overlap_chars.min(m.size_chars.saturating_sub(1)),
+                    vouch: m.vouch,
+                    from: BTreeMap::new(),
+                    scanned: BTreeMap::new(),
+                    vouched: BTreeMap::new(),
+                    fresh: 0,
+                    kept: 0,
+                    backoff: 0,
+                    scans: 0,
+                    extra: 0,
+                })
+                .collect(),
+            hold_tail,
+            channels: BTreeMap::new(),
+            rewritten: RedactionCounts::new(),
+            unmaskable: false,
+        })
+    }
+
+    /// For a relay that forwards the frames it releases unmodified: nothing
+    /// is masked (a matching mask rule is reported as unsupported, as
+    /// [`Guardrail::check_output_unmaskable_observed`] does), and each
+    /// channel is scanned on its own, so text from unrelated carriers never
+    /// forms one guardrail input.
+    pub(crate) fn unmaskable(mut self) -> Self {
+        for m in &mut self.members {
+            if m.vouch == WindowVouch::Rewrites {
+                m.vouch = WindowVouch::Scanned;
+            }
+        }
+        self.hold_tail = self
+            .members
+            .iter()
+            .any(|m| m.vouch == WindowVouch::ReleasePoint);
+        self.unmaskable = true;
+        self
+    }
+
+    /// Scan `guardrail` unmaskably over each of member `i`'s channel texts
+    /// and `extra` on its own (once over nothing when all are empty).
+    async fn scan_apart(
+        &self,
+        i: usize,
+        guardrail: &Arc<dyn Guardrail>,
+        extra: &str,
+        synth: &impl Fn(String) -> ChatResponse,
+        hits: &mut Vec<GuardrailMonitorHit>,
+    ) -> GuardrailVerdict {
+        let m = &self.members[i];
+        let mut texts: Vec<&str> = self
+            .channels
+            .iter()
+            .map(|(k, c)| &c.text[m.from.get(k).copied().unwrap_or(0) - c.base..])
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !extra.is_empty() {
+            texts.push(extra);
+        }
+        if texts.is_empty() {
+            texts.push("");
+        }
+        // Readings of one carrier that agree are one guardrail input.
+        let mut seen = std::collections::HashSet::new();
+        texts.retain(|t| seen.insert(*t));
+        let mut verdict = GuardrailVerdict::Allow;
+        for t in texts {
+            let (v, h) = guardrail
+                .check_output_unmaskable_observed(&synth(t.to_owned()))
+                .await;
+            hits.extend(h);
+            if v.is_block() {
+                return v;
+            }
+            verdict = verdict.merged_with(v);
+        }
+        verdict
+    }
+
+    /// Whether text is held past a clean scan, and so tool-call arguments
+    /// until the response ends.
+    pub(crate) fn holds_tail(&self) -> bool {
+        self.hold_tail
+    }
+
+    /// Whether an event carrying only reasoning goes out as it arrives.
+    /// Output guardrails neither scan nor mask reasoning, so holding it
+    /// protects nothing; it waits only behind text of its own choice (or
+    /// message) still held, `held_ahead`, so the order within it holds.
+    pub(crate) fn passes_reasoning(&self, held_ahead: bool) -> bool {
+        !held_ahead
+    }
+
+    pub(crate) fn push(&mut self, key: K, text: &str) {
+        if !text.is_empty() {
+            let chars = text.chars().count();
+            for m in &mut self.members {
+                m.fresh += chars;
+            }
+            self.channels.entry(key).or_default().text.push_str(text);
+        }
+    }
+
+    /// [`Self::push`] text that is another reading of text already pushed
+    /// for this event: held and scanned, but not counted toward a window.
+    pub(crate) fn push_again(&mut self, key: K, text: &str) {
+        if !text.is_empty() {
+            self.channels.entry(key).or_default().text.push_str(text);
+        }
+    }
+
+    /// Whether some member's window is due: as much new text as its window
+    /// holds beyond the context it kept from its last scan.
+    pub(crate) fn due(&self) -> bool {
+        (0..self.members.len()).any(|i| self.member_due(i))
+    }
+
+    fn member_due(&self, i: usize) -> bool {
+        let m = &self.members[i];
+        m.due()
+            && (m.vouch != WindowVouch::Rewrites
+                || self
+                    .channels
+                    .keys()
+                    .any(|k| self.scan_end(i, k) > m.scanned.get(k).copied().unwrap_or(0)))
+    }
+
+    /// Where member `i`'s scan of channel `k` ends: the channel's end, and
+    /// for a rewriting member no further than every rewriting member before
+    /// it has vouched.
+    fn scan_end(&self, i: usize, k: &K) -> usize {
+        let end = self.channels[k].end();
+        if self.members[i].vouch != WindowVouch::Rewrites {
+            return end;
+        }
+        self.members[..i]
+            .iter()
+            .filter(|m| m.vouch == WindowVouch::Rewrites)
+            .map(|m| m.vouched.get(k).copied().unwrap_or(0))
+            .fold(end, usize::min)
+    }
+
+    /// What member `i` scans next: each channel's text from where its next
+    /// scan starts, one per line, then `extra`.
+    fn member_text(&self, i: usize, extra: &str) -> String {
+        let m = &self.members[i];
+        let mut parts: Vec<&str> = self
+            .channels
+            .iter()
+            .map(|(k, c)| &c.text[m.from.get(k).copied().unwrap_or(0) - c.base..])
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !extra.is_empty() {
+            parts.push(extra);
+        }
+        parts.join("\n")
+    }
+
+    /// Scan every member whose window is due, in chain order, on its own
+    /// text plus `extra` (text the relay scans whole on every window, such
+    /// as tool-call arguments), `synth` building the response it reads.
+    /// Stops at the first block; otherwise a bypass, if any, is the
+    /// verdict. `None` when no member was due.
+    pub(crate) async fn scan_due(
+        &mut self,
+        extra: &str,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        let due: Vec<usize> = (0..self.members.len())
+            .filter(|&i| self.member_due(i))
+            .collect();
+        if due.is_empty() {
+            return None;
+        }
+        let mut verdict = GuardrailVerdict::Allow;
+        let mut hits = Vec::new();
+        for i in due {
+            let guardrail = Arc::clone(&self.members[i].guardrail);
+            if self.members[i].vouch == WindowVouch::Rewrites {
+                let v = self
+                    .scan_rewriting(i, &guardrail, &synth(String::new()).id, &mut hits)
+                    .await;
+                if v.is_block() {
+                    return Some((v, hits));
+                }
+                verdict = verdict.merged_with(v);
+                continue;
+            }
+            let v = if self.unmaskable {
+                self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
+                    .await
+            } else {
+                let resp = synth(self.member_text(i, extra));
+                let (v, h) = guardrail.check_output_observed(&resp).await;
+                hits.extend(h);
+                v
+            };
+            if v.is_block() {
+                return Some((v, hits));
+            }
+            verdict = verdict.merged_with(v);
+            let ends = self
+                .channels
+                .iter()
+                .map(|(k, c)| (k.clone(), c.end()))
+                .collect();
+            self.scanned(i, ends);
+            self.members[i].extra = extra.len();
+        }
+        Some((verdict, hits))
+    }
+
+    /// Scan rewriting member `i` over each channel's text as rewritten, and
+    /// keep its mask as a rewrite of it.
+    async fn scan_rewriting(
+        &mut self,
+        i: usize,
+        guardrail: &Arc<dyn Guardrail>,
+        stream_id: &str,
+        hits: &mut Vec<GuardrailMonitorHit>,
+    ) -> GuardrailVerdict {
+        let mut spans: Vec<(K, usize, usize)> = Vec::new();
+        let mut ends = BTreeMap::new();
+        for (k, c) in &self.channels {
+            let to = self.scan_end(i, k);
+            let from = c.snap(
+                self.members[i]
+                    .from
+                    .get(k)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(c.base),
+            );
+            ends.insert(k.clone(), to.max(from));
+            if to > from {
+                spans.push((k.clone(), from, to));
+            }
+        }
+        let texts: Vec<String> = spans
+            .iter()
+            .map(|(k, from, to)| self.channels[k].view(*from, *to))
+            .collect();
+        let mut verdict = GuardrailVerdict::Allow;
+        if !texts.is_empty() {
+            let mut outcome = guardrail.moderate_output_window(&texts, stream_id).await;
+            hits.append(&mut outcome.monitor_hits);
+            if outcome.verdict.is_block() {
+                return outcome.verdict;
+            }
+            if let Some(masked) = outcome.masked {
+                // The chain refuses a mask it cannot place; a guardrail
+                // handed out on its own is held to the same.
+                let unplaceable = || GuardrailVerdict::block("mask cannot be written back");
+                if masked.len() != texts.len() {
+                    return unplaceable();
+                }
+                for ((k, from, to), (seen, new)) in spans.iter().zip(texts.iter().zip(&masked)) {
+                    let Some(aligned) = aisix_guardrails::align_rewrite(seen, new) else {
+                        return unplaceable();
+                    };
+                    if !aligned.is_empty() {
+                        self.channels
+                            .get_mut(k)
+                            .expect("scanned channel")
+                            .rewrite(*from, *to, &aligned, new);
+                    }
+                }
+                crate::redact::merge_counts(&mut self.rewritten, outcome.counts);
+            }
+            verdict = outcome.verdict;
+        }
+        self.scanned(i, ends);
+        verdict
+    }
+
+    /// End of stream: every member scans what it has not, as
+    /// [`Guardrail::check_output_non_segment_observed`] (the relay's segment
+    /// pass covers the rest). A member that has scanned before and has
+    /// nothing new is not consulted. `None` when no member was.
+    pub(crate) async fn scan_rest(
+        &mut self,
+        extra: &str,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        let mut consulted = false;
+        let mut verdict = GuardrailVerdict::Allow;
+        let mut hits = Vec::new();
+        for i in 0..self.members.len() {
+            let m = &self.members[i];
+            if m.scans > 0 && m.fresh == 0 && extra.is_empty() {
+                continue;
+            }
+            consulted = true;
+            let v = if self.unmaskable {
+                let guardrail = Arc::clone(&m.guardrail);
+                self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
+                    .await
+            } else {
+                let resp = synth(self.member_text(i, extra));
+                let (v, h) = m.guardrail.check_output_non_segment_observed(&resp).await;
+                hits.extend(h);
+                v
+            };
+            if v.is_block() {
+                return Some((v, hits));
+            }
+            verdict = verdict.merged_with(v);
+        }
+        consulted.then_some((verdict, hits))
+    }
+
+    /// Whether every member that can refuse has scanned `extra_len` bytes of
+    /// the relay's whole-scanned text — the events carrying it (tool calls)
+    /// may go out only then, since a member scans it on its own window.
+    pub(crate) fn vouches_for_extra(&self, extra_len: usize) -> bool {
+        self.members
+            .iter()
+            .filter(|m| m.vouch != WindowVouch::Observes)
+            .all(|m| m.extra >= extra_len)
+    }
+
+    /// The held text of each channel a rewriting member masked, as
+    /// rewritten, for the relay to write over its held events at the end of
+    /// the stream; and the masks applied to it, which no release reported.
+    pub(crate) fn held_rewrites(&mut self) -> (BTreeMap<K, String>, RedactionCounts) {
+        let views = self
+            .channels
+            .iter()
+            .filter(|(_, c)| !c.rewrites.is_empty())
+            .map(|(k, c)| (k.clone(), c.view(c.released, c.end())))
+            .collect();
+        (views, std::mem::take(&mut self.rewritten))
+    }
+
+    /// Record a clean scan of member `i` over each channel's text up to
+    /// `ends`.
+    fn scanned(&mut self, i: usize, ends: BTreeMap<K, usize>) {
+        let m = &mut self.members[i];
+        let mut advanced = false;
+        let mut kept = 0;
+        let mut unscanned = 0;
+        for (k, c) in &self.channels {
+            let end = ends.get(k).copied().unwrap_or(c.base);
+            let seen = &c.text[..end - c.base];
+            let vouched = match m.vouch {
+                WindowVouch::ReleasePoint => {
+                    c.base + m.guardrail.stream_release_point(seen, seen.len())
+                }
+                WindowVouch::Rewrites => c.snap(c.base + tail_start(seen, m.keep)),
+                WindowVouch::Scanned | WindowVouch::Observes => end,
+            };
+            advanced |= vouched > m.vouched.get(k).copied().unwrap_or(0);
+            let from = vouched.min(c.base + tail_start(seen, m.keep));
+            kept = kept.max(c.text[from - c.base..end - c.base].chars().count());
+            unscanned += c.text[end - c.base..].chars().count();
+            m.vouched.insert(k.clone(), vouched);
+            m.scanned.insert(k.clone(), end);
+            m.from.insert(k.clone(), from);
+        }
+        m.kept = kept;
+        m.fresh = unscanned;
+        m.backoff = if advanced { 0 } else { kept };
+        m.scans += 1;
+    }
+
+    /// How far channel `k` may go out, at most `upto` bytes of its held
+    /// text: no further than every vouching member scanned, as far as each
+    /// rewriting member vouched, at a point each `hold_tail` member clears
+    /// within what it scanned, and never inside a rewrite.
+    fn allowed(&self, k: &K, upto: usize) -> usize {
+        let c = &self.channels[k];
+        let mut p = self
+            .members
+            .iter()
+            .filter(|m| m.vouch != WindowVouch::Observes)
+            .map(|m| match m.vouch {
+                WindowVouch::Rewrites => m.vouched.get(k).copied().unwrap_or(0),
+                _ => m.scanned.get(k).copied().unwrap_or(0),
+            })
+            .fold(c.released + upto, usize::min);
+        // A point one member clears may split another's match: settle on one
+        // every member clears. Points only move back, so this ends.
+        loop {
+            let before = p;
+            p = c.snap(p);
+            for m in self
+                .members
+                .iter()
+                .filter(|m| m.vouch == WindowVouch::ReleasePoint)
+            {
+                if p <= c.released {
+                    return 0;
+                }
+                let seen = &c.text[..m.scanned.get(k).copied().unwrap_or(0) - c.base];
+                p = p.min(c.base + m.guardrail.stream_release_point(seen, p - c.base));
+            }
+            if p == before {
+                return p.saturating_sub(c.released);
+            }
+        }
+    }
+
+    /// Release what every member has vouched for; see the module docs for
+    /// `fit`. Returns the bytes to emit per channel and the mask counts.
+    pub(crate) fn release(
+        &mut self,
+        mut fit: impl FnMut(&BTreeMap<K, usize>) -> BTreeMap<K, usize>,
+    ) -> (BTreeMap<K, Released>, RedactionCounts) {
+        let mut limits: BTreeMap<K, usize> = self
+            .channels
+            .iter()
+            .map(|(k, c)| (k.clone(), self.allowed(k, c.end() - c.released)))
+            .collect();
+        // What the relay can give out in order may stop short of a limit —
+        // at a point the members did not clear. Pull that channel back to a
+        // point they do clear and ask again; limits only shrink, so this
+        // ends, at worst with nothing released.
+        loop {
+            let got = fit(&limits);
+            let mut settled = true;
+            for (k, limit) in limits.iter_mut() {
+                let g = got.get(k).copied().unwrap_or(0);
+                if g < *limit {
+                    *limit = self.allowed(k, g);
+                    settled = false;
+                }
+            }
+            if settled {
+                break;
+            }
+        }
+        let redacts = !self.unmaskable && self.chain.redacts_output();
+        let mut counts = std::mem::take(&mut self.rewritten);
+        let mut out = BTreeMap::new();
+        for (k, bytes) in limits {
+            let c = self.channels.get_mut(&k).expect("limit per channel");
+            let (from, to) = (c.released, c.released + bytes);
+            let rewritten = c.rewrites_in(from, to).next().is_some();
+            let text = c.view(from, to);
+            let masked = match (redacts && bytes > 0)
+                .then(|| self.chain.redact_output_text(&text))
+                .flatten()
+            {
+                Some(r) => {
+                    crate::redact::merge_counts(&mut counts, r.counts);
+                    Some(r.text)
+                }
+                None => rewritten.then_some(text),
+            };
+            c.released = to;
+            c.rewrites.retain(|r| r.start >= to);
+            // Drop what is out and no member reads again.
+            let base = self
+                .members
+                .iter()
+                .map(|m| m.from.get(&k).copied().unwrap_or(0))
+                .fold(c.released, usize::min);
+            c.text.drain(..base - c.base);
+            c.base = base;
+            out.insert(k, Released { bytes, masked });
+        }
+        (out, counts)
+    }
+}
+
+/// Byte offset of the last `chars` chars of `text` (0 when shorter).
+fn tail_start(text: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return text.len();
+    }
+    text.char_indices()
+        .rev()
+        .nth(chars - 1)
+        .map_or(0, |(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aisix_core::models::GuardrailHookPoint;
+    use aisix_guardrails::{
+        builtin_rule, GuardrailChain, PiiAction, PiiGuardrail, SegmentsOutcome,
+    };
+    use async_trait::async_trait;
+
+    /// A remote-style member: block-only, on its own window, counting calls.
+    struct Remote {
+        size: usize,
+        overlap: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Guardrail for Remote {
+        fn name(&self) -> &'static str {
+            "remote"
+        }
+        fn stream_output_policy(&self) -> StreamOutputPolicy {
+            StreamOutputPolicy::Window {
+                size_chars: self.size,
+                overlap_chars: self.overlap,
+                max_buffer_bytes: 1 << 20,
+                on_exceeded_fail_open: false,
+                hold_tail: false,
+            }
+        }
+        async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if resp.guardrail_output_text().contains("bomb") {
+                GuardrailVerdict::block("bomb")
+            } else {
+                GuardrailVerdict::Allow
+            }
+        }
+    }
+
+    fn remote(size: usize, overlap: usize) -> (Arc<dyn Guardrail>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let g = Remote {
+            size,
+            overlap,
+            calls: Arc::clone(&calls),
+        };
+        (Arc::new(g), calls)
+    }
+
+    /// A remote-style member that masks on its own window, rewriting `from`
+    /// as `to`; `None` for `to` answers a rewrite that adds text ahead of
+    /// what it was given.
+    struct Masker {
+        size: usize,
+        overlap: usize,
+        from: &'static str,
+        to: Option<&'static str>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Guardrail for Masker {
+        fn name(&self) -> &'static str {
+            "masker"
+        }
+        fn stream_output_policy(&self) -> StreamOutputPolicy {
+            StreamOutputPolicy::Window {
+                size_chars: self.size,
+                overlap_chars: self.overlap,
+                max_buffer_bytes: 1 << 20,
+                on_exceeded_fail_open: false,
+                hold_tail: false,
+            }
+        }
+        async fn check_output(&self, _resp: &ChatResponse) -> GuardrailVerdict {
+            GuardrailVerdict::Allow
+        }
+        fn moderates_segments(&self) -> bool {
+            true
+        }
+        fn rewrites_stream_window(&self) -> bool {
+            true
+        }
+        async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
+            self.seen.lock().unwrap().extend(texts.iter().cloned());
+            if !texts.iter().any(|t| t.contains(self.from)) {
+                return SegmentsOutcome::allow();
+            }
+            let masked = texts
+                .iter()
+                .map(|t| match self.to {
+                    Some(to) => t.replace(self.from, to),
+                    None => format!("earlier text {t}"),
+                })
+                .collect();
+            SegmentsOutcome {
+                verdict: GuardrailVerdict::Allow,
+                masked: Some(masked),
+                counts: [(self.name().to_owned(), 1)].into(),
+                monitor_hits: Vec::new(),
+            }
+        }
+    }
+
+    fn masker(
+        size: usize,
+        overlap: usize,
+        from: &'static str,
+        to: Option<&'static str>,
+    ) -> (Arc<dyn Guardrail>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = Masker {
+            size,
+            overlap,
+            from,
+            to,
+            seen: Arc::clone(&seen),
+        };
+        (Arc::new(g), seen)
+    }
+
+    /// The client's text: each release's masked text, or the held text's
+    /// bytes as received.
+    fn emitted(received: &str, released: &[Released]) -> String {
+        let mut at = 0;
+        let mut out = String::new();
+        for r in released {
+            match &r.masked {
+                Some(m) => out.push_str(m),
+                None => out.push_str(&received[at..at + r.bytes]),
+            }
+            at += r.bytes;
+        }
+        out
+    }
+
+    fn pii(size: usize, overlap: usize) -> Arc<dyn Guardrail> {
+        Arc::new(
+            PiiGuardrail::new(
+                vec![builtin_rule("email", PiiAction::Mask).unwrap()],
+                GuardrailHookPoint::Output,
+                1 << 20,
+                false,
+            )
+            .with_stream_window(size, overlap),
+        )
+    }
+
+    fn hold(chain: Arc<dyn Guardrail>) -> WindowHold<u32> {
+        let policy = chain.stream_output_policy();
+        WindowHold::new(&chain, &policy).unwrap()
+    }
+
+    fn synth(text: String) -> ChatResponse {
+        ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: String::new(),
+            model: String::new(),
+            message: aisix_gateway::ChatMessage::assistant(text),
+            finish_reason: aisix_gateway::FinishReason::Stop,
+            usage: aisix_gateway::UsageStats::new(0, 0),
+            service_tier: None,
+        }
+    }
+
+    /// Scan what is due and release all the relay can give out.
+    async fn step(w: &mut WindowHold<u32>) -> BTreeMap<u32, Released> {
+        let (verdict, _) = w.scan_due("", synth).await.expect("a member is due");
+        assert!(!verdict.is_block());
+        w.release(|l| l.clone()).0
+    }
+
+    #[tokio::test]
+    async fn without_hold_tail_everything_scanned_goes_and_the_overlap_stays_as_context() {
+        let (g, _) = remote(10, 3);
+        let mut w = hold(g);
+        w.push(0, "abcdefghij");
+        assert!(w.due());
+        let out = step(&mut w).await;
+        assert_eq!(
+            out[&0],
+            Released {
+                bytes: 10,
+                masked: None
+            }
+        );
+        assert_eq!(w.member_text(0, ""), "hij");
+        w.push(0, "klmnop");
+        assert!(!w.due());
+        w.push(0, "q");
+        assert!(w.due());
+    }
+
+    #[tokio::test]
+    async fn a_short_channel_keeps_its_text_across_a_window_another_filled() {
+        let (g, _) = remote(10, 4);
+        let mut w = hold(g);
+        w.push(0, "b");
+        w.push(1, &"x".repeat(10));
+        step(&mut w).await;
+        w.push(0, "omb");
+        assert!(
+            w.member_text(0, "").contains("bomb"),
+            "{}",
+            w.member_text(0, "")
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_tail_masks_a_match_split_across_windows_whole() {
+        let mut w = hold(pii(16, 4));
+        w.push(0, "write to jane.doe@exa");
+        let (out, counts) = {
+            w.scan_due("", synth).await.unwrap();
+            w.release(|l| l.clone())
+        };
+        // The unfinished address is held, not released in part.
+        assert_eq!(
+            out[&0],
+            Released {
+                bytes: "write to ".len(),
+                masked: None
+            }
+        );
+        assert!(counts.is_empty());
+        assert_eq!(w.member_text(0, ""), "jane.doe@exa");
+        w.push(0, "mple.com, thanks a lot");
+        w.scan_due("", synth).await.unwrap();
+        let (out, counts) = w.release(|l| l.clone());
+        assert_eq!(
+            out[&0],
+            Released {
+                bytes: "jane.doe@example.com, thanks a".len(),
+                masked: Some("[EMAIL_REDACTED], thanks a".into()),
+            }
+        );
+        assert_eq!(counts.get("email"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_vouches_for_nothing_waits_for_as_much_new_text_as_is_held() {
+        let mut w = hold(pii(16, 4));
+        w.push(0, &"t".repeat(40));
+        assert_eq!(step(&mut w).await[&0].bytes, 0);
+        w.push(0, &"t".repeat(39));
+        assert!(!w.due());
+        w.push(0, "t");
+        assert!(w.due());
+    }
+
+    #[tokio::test]
+    async fn a_channel_the_relay_cannot_reach_is_pulled_back_to_a_point_the_members_clear() {
+        let mut w = hold(pii(16, 0));
+        w.push(0, "aa bb@cc.dd ee ");
+        w.push(1, "x");
+        w.scan_due("", synth).await.unwrap();
+        // The relay stops channel 0 inside the address: nothing of it goes.
+        let (out, _) = w.release(|l| {
+            l.iter()
+                .map(|(k, v)| (*k, if *k == 0 { (*v).min(5) } else { *v }))
+                .collect()
+        });
+        assert_eq!(out[&0].bytes, 3);
+    }
+
+    #[tokio::test]
+    async fn each_member_scans_on_its_own_window_and_text_waits_for_both() {
+        let (r, calls) = remote(40, 0);
+        let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![pii(16, 4), r]));
+        let mut w = hold(chain);
+        w.push(0, "one two three four five ");
+        // pii's window is due, the remote one's is not: nothing goes yet.
+        assert_eq!(step(&mut w).await[&0].bytes, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        w.push(0, "six seven eight nine ten ");
+        // 49 chars: the remote member's first window; pii holds its overlap.
+        let out = step(&mut w).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(out[&0].bytes > 0 && out[&0].bytes <= 49 - 4, "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn two_remote_members_are_called_at_their_own_cadence() {
+        let (small, small_calls) = remote(10, 0);
+        let (large, large_calls) = remote(25, 0);
+        let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![small, large]));
+        let mut w = hold(chain);
+        let mut released = 0;
+        for _ in 0..10 {
+            w.push(0, "abcde");
+            if w.due() {
+                released += step(&mut w).await.get(&0).map_or(0, |r| r.bytes);
+            }
+        }
+        assert_eq!(small_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(large_calls.load(Ordering::SeqCst), 2);
+        // Released only as far as the larger window has scanned.
+        assert_eq!(released, 50);
+    }
+
+    #[tokio::test]
+    async fn a_block_from_either_member_stops_the_release() {
+        let (r, _) = remote(8, 0);
+        let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![pii(64, 4), r]));
+        let mut w = hold(chain);
+        w.push(0, "a bomb!!");
+        let (verdict, _) = w.scan_due("", synth).await.unwrap();
+        assert!(verdict.is_block());
+    }
+
+    /// Push `text` in `piece`-char chunks, scanning and releasing as windows
+    /// fall due; then release what is left as the end of the stream would.
+    async fn stream(
+        w: &mut WindowHold<u32>,
+        text: &str,
+        piece: usize,
+    ) -> (Vec<Released>, Option<GuardrailVerdict>) {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        for c in chars.chunks(piece) {
+            w.push(0, &c.iter().collect::<String>());
+            if w.due() {
+                let (v, _) = w.scan_due("", synth).await.unwrap();
+                if v.is_block() {
+                    return (out, Some(v));
+                }
+                out.extend(w.release(|l| l.clone()).0.remove(&0));
+            }
+        }
+        (out, None)
+    }
+
+    #[tokio::test]
+    async fn a_rewriting_member_masks_mid_stream_and_holds_its_overlap() {
+        let (g, _) = masker(20, 6, "SECRET", Some("[X]"));
+        let mut w = hold(g);
+        assert!(w.holds_tail());
+        let text = "abcdefgh SECRET ijklmnopqrstuvwxyz0123456789";
+        let (out, block) = stream(&mut w, text, 4).await;
+        assert!(block.is_none());
+        let released: usize = out.iter().map(|r| r.bytes).sum();
+        assert!(released > "abcdefgh SECRET".len(), "{out:?}");
+        // Its trailing overlap is still held.
+        assert!(released <= text.len() - 6, "{out:?}");
+        let sent = emitted(text, &out);
+        assert!(sent.starts_with("abcdefgh [X] "), "{sent}");
+        assert!(!sent.contains("SECRET"));
+        // The rest, as the end of the stream sees it.
+        let (held, counts) = w.held_rewrites();
+        assert!(held.is_empty(), "nothing rewritten is still held");
+        assert!(counts.is_empty(), "counted on release");
+    }
+
+    #[tokio::test]
+    async fn a_value_straddling_the_window_boundary_is_masked_whole() {
+        let (g, seen) = masker(16, 8, "SECRET", Some("[X]"));
+        let mut w = hold(g);
+        // The first window ends inside the value.
+        let text = "0123456789 SECRET tail text goes on and on";
+        let (out, block) = stream(&mut w, text, 1).await;
+        assert!(block.is_none());
+        let windows = seen.lock().unwrap().clone();
+        assert!(
+            windows[0].contains("SEC") && !windows[0].contains("SECRET"),
+            "{windows:?}"
+        );
+        let sent = emitted(text, &out);
+        assert!(sent.starts_with("0123456789 [X] "), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn rewrites_compose_in_chain_order_and_local_masks_apply_after() {
+        // The second member masks what the first one's mask reads as, though
+        // its window is the smaller.
+        let (first, _) = masker(30, 4, "SECRET", Some("[X] a@b.io"));
+        let (second, seen) = masker(8, 2, "[X]", Some("[Y]"));
+        let chain: Arc<dyn Guardrail> =
+            Arc::new(GuardrailChain::new(vec![first, second, pii(10, 4)]));
+        let mut w = hold(chain);
+        let text = "lead SECRET and then a long enough tail for every window to scan";
+        let (out, block) = stream(&mut w, text, 3).await;
+        assert!(block.is_none());
+        assert!(
+            seen.lock().unwrap().iter().all(|t| !t.contains("SECRET")),
+            "the second member reads the first one's mask"
+        );
+        let sent = emitted(text, &out);
+        assert!(sent.starts_with("lead [Y] [EMAIL_REDACTED] and"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_that_does_not_align_with_the_window_blocks() {
+        let (g, _) = masker(16, 4, "SECRET", None);
+        let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![g]));
+        let mut w = hold(chain);
+        let (out, block) = stream(&mut w, "clean text here. SECRET then more", 4).await;
+        // Refused by the chain, which names the row.
+        let Some(GuardrailVerdict::Block { guardrail_name, .. }) = block else {
+            panic!("blocked: {block:?}");
+        };
+        assert!(guardrail_name.is_some());
+        assert!(!emitted("clean text here. SECRET then more", &out).contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn the_held_rewritten_text_goes_to_the_end_of_the_stream_rewritten() {
+        let (g, _) = masker(16, 8, "SECRET", Some("[X]"));
+        let mut w = hold(g);
+        // Its second window ends on the value: scanned and masked, but in
+        // its overlap, so still held.
+        let text = "0123456789abcdefxxSECRET";
+        let (out, _) = stream(&mut w, text, 1).await;
+        assert_eq!(emitted(text, &out), "0123456789abcdef");
+        let (held, counts) = w.held_rewrites();
+        assert_eq!(held[&0], "xx[X]");
+        assert!(
+            counts.is_empty(),
+            "reported with the release after the scan"
+        );
+    }
+
+    #[test]
+    fn rewrites_meeting_at_an_earlier_deletion_both_stay() {
+        // "D" deleted and "NN" rewritten by an earlier scan: "ab[N]cd".
+        let mut c = Channel {
+            text: "abDNNcd".into(),
+            rewrites: vec![
+                Rewrite {
+                    start: 2,
+                    end: 3,
+                    text: String::new(),
+                },
+                Rewrite {
+                    start: 3,
+                    end: 5,
+                    text: "[N]".into(),
+                },
+            ],
+            ..Channel::default()
+        };
+        assert_eq!(c.view(0, 7), "ab[N]cd");
+        // The next scan masks "b" and rewrites "[N]": spans that meet where
+        // "D" was.
+        let spans = [
+            RewriteSpan {
+                from: 1..2,
+                to: 1..2,
+            },
+            RewriteSpan {
+                from: 3..4,
+                to: 3..4,
+            },
+        ];
+        c.rewrite(0, 7, &spans, "a*[M]cd");
+        assert_eq!(c.view(0, 7), "a*[M]cd");
+    }
+}

@@ -587,13 +587,27 @@ pub struct PiiConfig {
     pub default_action: String,
 
     // --- streaming-output controls (consumed by aisix-proxy) ---
-    // Masking a streamed response requires the whole response to be held
-    // back (the mask spans chunk boundaries), so kind=pii always uses the
-    // buffer_full policy on the output hook. These knobs mirror the ACS/
-    // Aliyun buffer_full parameters.
+    /// Streaming output mode. `window` releases a streamed response in
+    /// windows as each scans clean, and holds back the end of each window
+    /// that a detector could still match once more text arrives; `buffer_full`
+    /// holds the whole response until it is scanned.
+    #[serde(default = "default_pii_stream_processing_mode")]
+    pub stream_processing_mode: String,
+    /// Window size in characters for `window` mode.
+    #[serde(default = "default_pii_window_size")]
+    #[schemars(range(min = 1))]
+    pub window_size: u32,
+    /// Characters at the end of each window that are held back and scanned
+    /// again with the next window in `window` mode, so a match split across
+    /// windows is masked or blocked whole. A custom pattern whose match is
+    /// longer than this can be released in part before it is complete.
+    #[serde(default = "default_pii_window_overlap_size")]
+    pub window_overlap_size: u32,
     /// Max bytes of model-generated content held back from a streamed response
-    /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
-    /// and tool-call arguments; SSE and JSON framing is not counted.
+    /// before `on_buffer_exceeded` applies: the whole response in `buffer_full`
+    /// mode, and in `window` mode the text not yet released (tool-call
+    /// arguments are held until the response ends). Counts assistant text,
+    /// reasoning, and tool-call arguments; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -604,6 +618,18 @@ pub struct PiiConfig {
 
 fn default_pii_action() -> String {
     "mask".to_owned()
+}
+
+fn default_pii_stream_processing_mode() -> String {
+    "window".to_owned()
+}
+
+fn default_pii_window_size() -> u32 {
+    256
+}
+
+fn default_pii_window_overlap_size() -> u32 {
+    64
 }
 
 fn default_aliyun_window_size() -> u32 {
@@ -679,7 +705,7 @@ pub struct LakeraConfig {
     // --- streaming-output controls (consumed by aisix-proxy) ---
     // Masking a streamed response requires the whole response held back
     // (a masked span can cross any chunk boundary), so kind=lakera always
-    // uses the buffer_full policy on the output hook, like kind=pii.
+    // uses the buffer_full policy on the output hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
     /// and tool-call arguments; SSE and JSON framing is not counted.
@@ -811,7 +837,7 @@ pub struct PresidioConfig {
     // --- streaming-output controls (consumed by aisix-proxy) ---
     // Masking a streamed response requires the whole response held back,
     // so kind=presidio always uses the buffer_full policy on the output
-    // hook, like kind=pii.
+    // hook.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
     /// and tool-call arguments; SSE and JSON framing is not counted.
@@ -947,7 +973,7 @@ pub struct SemanticConfig {
     // --- streaming-output controls (consumed by aisix-proxy) ---
     // A semantic judgement needs the whole text, so this kind always
     // uses the buffer_full policy on the output hook, like
-    // kind=pii and kind=presidio.
+    // kind=presidio.
     /// Max bytes of model-generated content held back from a streamed response
     /// before `on_buffer_exceeded` applies. Counts assistant text, reasoning,
     /// and tool-call arguments; SSE and JSON framing is not counted.
@@ -2153,6 +2179,9 @@ mod tests {
                 assert_eq!(c.detectors[1].action.as_deref(), Some("block"));
                 assert!(c.custom_patterns.is_empty());
                 assert_eq!(c.default_action, "mask");
+                assert_eq!(c.stream_processing_mode, "window");
+                assert_eq!(c.window_size, 256);
+                assert_eq!(c.window_overlap_size, 64);
                 assert_eq!(c.max_buffer_bytes, 262_144);
                 assert_eq!(c.on_buffer_exceeded, "fail_closed");
             }
@@ -2170,12 +2199,18 @@ mod tests {
                 { "name": "employee_id", "regex": "\\bEMP-\\d{6}\\b", "action": "mask" },
                 { "name": "eda_version", "regex": "version: (\\S+)", "action": "mask", "replacement": "***" }
             ],
+            "stream_processing_mode": "buffer_full",
+            "window_size": 1000,
+            "window_overlap_size": 0,
             "max_buffer_bytes": 1024,
             "on_buffer_exceeded": "fail_open"
         });
         let g: Guardrail = serde_json::from_value(v).unwrap();
         match g.config {
             GuardrailKind::Pii(ref c) => {
+                assert_eq!(c.stream_processing_mode, "buffer_full");
+                assert_eq!(c.window_size, 1000);
+                assert_eq!(c.window_overlap_size, 0, "explicit 0 overlap must survive");
                 assert!(c.detectors.is_empty());
                 assert_eq!(c.custom_patterns.len(), 2);
                 assert_eq!(c.custom_patterns[0].name, "employee_id");

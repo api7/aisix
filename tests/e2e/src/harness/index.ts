@@ -73,3 +73,13 @@ export {
 } from "./mcp-oauth-client.js";
 export { droppedRows, fileId, keyHash } from "./resources-file.js";
 export { PLACEHOLDER_THOUGHT_SIGNATURE, TAGGED_THOUGHT_SIGNATURE_PREFIX, taggedThoughtSignature } from "./thought-signatures.js";
+export {
+  BARE_MASK_MARKER,
+  MASK_MARKER,
+  RISKY_MARKER,
+  SESSION_MASK_MARKER,
+  WATCH_MARKER,
+  startAigMock,
+  type AigMock,
+  type AigMockRequest,
+} from "./aliyun-aig-mock.js";

@@ -146,6 +146,20 @@ export class SeedClient {
     return this.put("claim_mappings", mapping);
   }
 
+  /** Route-scope attachment: the guardrail applies to one passthrough route's traffic. */
+  async attachGuardrailToRoute(
+    guardrailID: string,
+    routeID: string,
+    priority = 100,
+  ): Promise<{ id: string; value: Record<string, unknown> }> {
+    return this.put("guardrail_attachments", {
+      guardrail_id: guardrailID,
+      scope_type: "passthrough_route",
+      scope_id: routeID,
+      priority,
+    });
+  }
+
   async createPassthroughRoute(
     route: Record<string, unknown>,
   ): Promise<{ id: string; value: Record<string, unknown> }> {

@@ -432,13 +432,15 @@ describe("passthrough guardrail scan coverage", () => {
         { kind: "literal", value: ESCAPED_CJK },
       ],
     });
-    // Folds the output chain's hold-back cap down to CAP, fail-closed.
+    // Folds the output chain's hold-back cap down to CAP, fail-closed: a
+    // `buffer_full` row, as the chain's keyword row is.
     await seed.createGuardrail({
       name: "pt-scan-cap",
       enabled: true,
       hook_point: "output",
       kind: "pii",
       detectors: [{ type: "email", action: "block" }],
+      stream_processing_mode: "buffer_full",
       max_buffer_bytes: CAP,
       on_buffer_exceeded: "fail_closed",
     });

@@ -410,6 +410,11 @@ fn build_one_inner(
                 on_exceeded_fail_open,
             )
             .with_fail_open(row.fail_open);
+            let g = if cfg.stream_processing_mode == "buffer_full" {
+                g
+            } else {
+                g.with_stream_window(cfg.window_size as usize, cfg.window_overlap_size as usize)
+            };
             Ok(Some(Arc::new(g)))
         }
         #[cfg(feature = "bedrock")]
@@ -1057,6 +1062,19 @@ impl Guardrail for MonitorGuardrail {
         StreamOutputPolicy::EndOfStreamCheck
     }
 
+    /// The wrapped row's own window: a monitor row observing a windowed
+    /// stream calls its service at the cadence it was configured for.
+    fn stream_observe_window(&self) -> Option<(usize, usize)> {
+        match self.inner.stream_output_policy() {
+            StreamOutputPolicy::Window {
+                size_chars,
+                overlap_chars,
+                ..
+            } => Some((size_chars, overlap_chars)),
+            _ => None,
+        }
+    }
+
     fn runs_on_output(&self) -> bool {
         self.inner.runs_on_output()
     }
@@ -1239,6 +1257,14 @@ impl Guardrail for LiveGuardrailChain {
     /// members' hooks.
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         self.current().stream_output_policy()
+    }
+
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.current().stream_release_point(text, upto)
+    }
+
+    fn stream_window_members(&self) -> Vec<crate::StreamWindowMember> {
+        self.current().stream_window_members()
     }
 
     fn runs_on_output(&self) -> bool {
@@ -2007,6 +2033,46 @@ mod tests {
             Err(other) => panic!("wrong error: {other:?}"),
             Ok(_) => panic!("an empty script must not build"),
         }
+    }
+
+    /// A monitor row beside a smaller window observes on its own window,
+    /// so its service is called at the cadence it was configured for.
+    #[test]
+    fn a_monitor_row_observes_on_its_own_window() {
+        let row = |name: &str, mode: &str, size: usize, overlap: usize| {
+            parse(&format!(
+                r#"{{
+                    "name": "{name}",
+                    "kind": "pii",
+                    "hook_point": "output",
+                    "enforcement_mode": "{mode}",
+                    "window_size": {size},
+                    "window_overlap_size": {overlap},
+                    "detectors": [{{ "type": "email", "action": "mask" }}]
+                }}"#
+            ))
+        };
+        let none = GuardrailEmbedderSlot::none();
+        let chain = crate::GuardrailChain::new(vec![
+            build_one(&row("enforced", "block", 256, 64), None, &none)
+                .unwrap()
+                .unwrap(),
+            build_one(&row("observer", "monitor", 1000, 100), None, &none)
+                .unwrap()
+                .unwrap(),
+        ]);
+        let members: Vec<_> = chain
+            .stream_window_members()
+            .into_iter()
+            .map(|m| (m.size_chars, m.overlap_chars, m.vouch))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                (256, 64, crate::WindowVouch::ReleasePoint),
+                (1000, 100, crate::WindowVouch::Observes),
+            ]
+        );
     }
 
     fn parse(json: &str) -> DomainGuardrail {

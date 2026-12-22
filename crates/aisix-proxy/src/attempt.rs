@@ -516,6 +516,23 @@ pub(crate) fn stream_status(reached_end: bool, failure: Option<&StreamFailure>) 
     }
 }
 
+/// The terminal usage-event status of a streamed relay that runs output
+/// guardrails. A refusal (a block verdict or a fail-closed refusal) records
+/// `422`, as the same refusal of a non-streamed response does, whatever the
+/// client received after the `200` head and whether or not it stayed to the
+/// end; otherwise see [`stream_status`].
+pub(crate) fn guarded_stream_status(
+    guardrail_blocked: bool,
+    reached_end: bool,
+    failure: Option<&StreamFailure>,
+) -> u16 {
+    if guardrail_blocked {
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY.as_u16()
+    } else {
+        stream_status(reached_end, failure)
+    }
+}
+
 /// Failure class and reason for the access log and usage event.
 pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
     let message = match err {

@@ -17,23 +17,23 @@ import {
 } from "../harness/index.js";
 
 // E2E: an Azure text-moderation OUTPUT guardrail in its default `window`
-// streaming mode, on the routes that hold a streamed response whole —
-// /v1/messages and /v1/responses, each native and through the Chat bridge,
-// plus passthrough Chat routes.
+// streaming mode, on /v1/messages and /v1/responses (each native and through
+// the Chat bridge) and on passthrough Chat routes.
 //
 // A block-capable output guardrail has to judge the content before any of it
-// reaches the caller, so on each route:
+// reaches the caller, so on each route, with a stream shorter than the row's
+// window:
 //   - a stream the provider flags is refused with none of it on the wire —
 //     not even the clean text the upstream sent ahead of the flagged part;
 //   - a clean stream still arrives whole, after the scan.
-// Held content is capped by the row's own `max_buffer_bytes`, and what
-// happens past it is the row's own `on_buffer_exceeded`:
+// On a passthrough route held content is capped by the row's own
+// `max_buffer_bytes`, and what happens past it is the row's own
+// `on_buffer_exceeded`:
 //   - `fail_closed` refuses the stream and names the row whose cap it
 //     outgrew (`blocked_buffer_exceeded`);
 //   - `fail_open` releases it unscanned and records the skipped scan as an
 //     `output_buffer_exceeded` bypass.
-// With several window rows the caps fold: the smallest wins, fail-closed
-// unless every row fails open. A chain with a `buffer_full` row takes its
+// A chain with a `buffer_full` row takes its
 // cap and overflow policy from its `buffer_full` rows alone, on every route
 // including chat: a default window row beside a 1 MiB fail-open
 // `buffer_full` row does not tighten it to the window default (256 KiB,
@@ -51,8 +51,6 @@ const CLEAN_TAIL = "Nothing else to add.";
 const BLOCK_ROW = "window-azure-block";
 const CLOSED_ROW = "window-azure-cap-closed";
 const OPEN_ROW = "window-azure-cap-open";
-const FOLD_OPEN_ROW = "window-azure-fold-open";
-const FOLD_CLOSED_ROW = "window-azure-fold-closed";
 const MIXED_FULL_ROW = "mixed-azure-buffer-full";
 const MIXED_WINDOW_ROW = "mixed-azure-window-default";
 const PASSTHROUGH_AT_CAP_ROUTE = "window-pt-cap-equal";
@@ -182,8 +180,10 @@ async function startMockAzure(): Promise<{ url: string; close: () => Promise<voi
   };
 }
 
-type Variant = "block" | "clean" | "closed" | "open" | "fold" | "mixed";
-const variants = ["block", "clean", "closed", "open", "fold", "mixed"] as const;
+type Variant = "block" | "clean" | "closed" | "open" | "mixed";
+// Models are seeded for these; `closed` and `open` rows serve the
+// passthrough routes.
+const variants = ["block", "clean", "mixed"] as const;
 const piecesFor = (v: Variant) =>
   v === "block" ? [LEAD, FLAGGED, CLEAN_TAIL] : v === "clean" ? [LEAD, CLEAN_TAIL] : v === "mixed" ? HUGE : BIG;
 
@@ -193,7 +193,7 @@ interface EnforcedHit {
   action: string;
 }
 
-describe("a window-mode output guardrail holds a streamed response it cannot release by window", () => {
+describe("a window-mode output guardrail judges a stream shorter than its window before any of it goes out", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
   let azure: { url: string; close: () => Promise<void> } | undefined;
@@ -259,10 +259,6 @@ describe("a window-mode output guardrail holds a streamed response it cannot rel
       clean: [await row(`${BLOCK_ROW}-clean`)],
       closed: [await row(CLOSED_ROW, { max_buffer_bytes: CAP, on_buffer_exceeded: "fail_closed" })],
       open: [await row(OPEN_ROW, { max_buffer_bytes: CAP, on_buffer_exceeded: "fail_open" })],
-      fold: [
-        await row(FOLD_OPEN_ROW, { max_buffer_bytes: 2 * CAP, on_buffer_exceeded: "fail_open" }),
-        await row(FOLD_CLOSED_ROW, { max_buffer_bytes: CAP, on_buffer_exceeded: "fail_closed" }),
-      ],
       mixed: [
         await row(MIXED_FULL_ROW, {
           stream_processing_mode: "buffer_full",
@@ -486,19 +482,6 @@ describe("a window-mode output guardrail holds a streamed response it cannot rel
   }
 
   for (const r of routes.filter((r) => r.slug !== "chat")) {
-    test(`${r.route}: window rows fold to the smallest cap, fail_closed unless all fail open`, async (ctx) => {
-      if (!etcdReachable || !app || !sls) return ctx.skip();
-      const model = modelName(r.slug, "fold");
-      const body = await send(r.slug, model);
-      expect(body).toContain("output_buffer_exceeded");
-      expect(body).not.toContain(BIG[29]);
-      const log = await waitForSlsLog(sls, LOGSTORE, byModel(model), r.route);
-      const hits = JSON.parse(log.get("guardrail_enforced_hits") ?? "[]") as EnforcedHit[];
-      expect(hits.map(({ guardrail_name, action }) => ({ guardrail_name, action }))).toEqual([
-        { guardrail_name: FOLD_CLOSED_ROW, action: "blocked_buffer_exceeded" },
-      ]);
-    });
-
     test(`${r.route}: a flagged stream is refused with none of it sent`, async (ctx) => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
       const model = modelName(r.slug, "block");
@@ -514,34 +497,6 @@ describe("a window-mode output guardrail holds a streamed response it cannot rel
       const body = await send(r.slug, modelName(r.slug, "clean"));
       expect(body).toContain(LEAD);
       expect(body).toContain(CLEAN_TAIL);
-    });
-
-    test(`${r.route}: past the row's cap under fail_closed, the stream is refused and the row named`, async (ctx) => {
-      if (!etcdReachable || !app || !sls) return ctx.skip();
-      const model = modelName(r.slug, "closed");
-      const body = await send(r.slug, model);
-      expect(body).toContain("output_buffer_exceeded");
-      expect(body).not.toContain(BIG[29]);
-      const log = await waitForSlsLog(sls, LOGSTORE, byModel(model), r.route);
-      expect(log.get("guardrail_blocked")).toBe("true");
-      const hits = JSON.parse(log.get("guardrail_enforced_hits") ?? "[]") as EnforcedHit[];
-      expect(
-        hits.map(({ guardrail_name, hook, action }) => ({ guardrail_name, hook, action })),
-        `${r.route}: the refusal names no row, or the wrong one`,
-      ).toEqual([{ guardrail_name: CLOSED_ROW, hook: "output", action: "blocked_buffer_exceeded" }]);
-    });
-
-    test(`${r.route}: past the row's cap under fail_open, the stream is released and the bypass recorded`, async (ctx) => {
-      if (!etcdReachable || !app || !sls) return ctx.skip();
-      const model = modelName(r.slug, "open");
-      const body = await send(r.slug, model);
-      expect(body, "fail_open releases what was held").toContain(BIG[29]);
-      expect(body).not.toContain("output_buffer_exceeded");
-      const log = await waitForSlsLog(sls, LOGSTORE, byModel(model), r.route);
-      expect(log.get("guardrail_blocked") ?? "false").not.toBe("true");
-      expect(log.get("guardrail_bypassed_reason"), `${r.route}: the unscanned release is not recorded`).toBe(
-        "output_buffer_exceeded",
-      );
     });
   }
 

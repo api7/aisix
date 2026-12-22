@@ -1193,7 +1193,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies: the whole response in `buffer_full` mode, and in `window` mode the text not yet released (tool-call arguments are held until the response ends). Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1207,6 +1207,29 @@
           "default": "fail_closed",
           "description": "Buffer-overflow policy for streamed output when the buffer cap is hit.",
           "type": "string"
+        },
+        "stream_processing_mode": {
+          "default": "window",
+          "description": "Streaming output mode. `window` releases a streamed response in windows as each scans clean, and holds back the end of each window that a detector could still match once more text arrives; `buffer_full` holds the whole response until it is scanned.",
+          "enum": [
+            "window",
+            "buffer_full"
+          ],
+          "type": "string"
+        },
+        "window_overlap_size": {
+          "default": 64,
+          "description": "Characters at the end of each window that are held back and scanned again with the next window in `window` mode, so a match split across windows is masked or blocked whole. A custom pattern whose match is longer than this can be released in part before it is complete.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "window_size": {
+          "default": 256,
+          "description": "Window size in characters for `window` mode.",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": "integer"
         }
       },
       "required": [

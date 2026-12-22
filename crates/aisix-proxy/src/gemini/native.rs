@@ -672,6 +672,24 @@ fn response(mut raw: Value, provider_key: &str) -> Result<ChatResponse, BridgeEr
     })
 }
 
+/// Drop the token log probabilities a native candidate carries once an
+/// output rewrite changed its text: on a streamed chunk's candidate, or on
+/// candidate `position` of a response's frame. A no-op elsewhere.
+pub(crate) fn drop_native_logprobs(extra: &mut serde_json::Map<String, Value>, position: usize) {
+    if let Some(candidate) = extra.get_mut(CANDIDATE) {
+        if let Some(c) = candidate.as_object_mut() {
+            c.remove("logprobsResult");
+        }
+    } else if let Some(c) = extra
+        .get_mut(FRAME)
+        .and_then(|f| f.get_mut("candidates"))
+        .and_then(|c| c.get_mut(position))
+        .and_then(Value::as_object_mut)
+    {
+        c.remove("logprobsResult");
+    }
+}
+
 pub(crate) fn render_response(resp: &ChatResponse) -> Value {
     let mut frame = resp.message.extra[FRAME].clone();
     if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {
@@ -808,6 +826,41 @@ fn chunks(
     last.usage = usage;
     last.delta.extra.insert(FRAME.into(), frame);
     Ok(out)
+}
+
+/// Make `front`, the first part of `rest`'s text split off for an earlier
+/// release, render as a frame of its own: a candidate with `rest`'s index,
+/// role and answer-text parts only, in a frame naming the response. `rest`
+/// keeps everything else — finish reason, thoughts, tool calls, metadata.
+pub(crate) fn split_front(front: &mut ChatChunk, rest: &ChatChunk) {
+    let Some(candidate) = rest.delta.extra.get(CANDIDATE) else {
+        return;
+    };
+    let parts: Vec<Value> = candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p["thought"] != true && p.get("text").is_some_and(Value::is_u64))
+        .map(|p| json!({"text": p["text"]}))
+        .collect();
+    let mut content = json!({"parts": parts});
+    if let Some(role) = candidate.pointer("/content/role") {
+        content["role"] = role.clone();
+    }
+    let mut front_candidate = json!({"content": content});
+    if let Some(index) = candidate.get("index") {
+        front_candidate["index"] = index.clone();
+    }
+    let frame = rest.delta.extra.get(FRAME);
+    let mut front_frame = json!({});
+    for key in ["responseId", "modelVersion"] {
+        if let Some(v) = frame.and_then(|f| f.get(key)) {
+            front_frame[key] = v.clone();
+        }
+    }
+    front.delta.extra.insert(CANDIDATE.into(), front_candidate);
+    front.delta.extra.insert(FRAME.into(), front_frame);
 }
 
 #[derive(Default)]

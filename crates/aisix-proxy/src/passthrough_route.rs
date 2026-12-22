@@ -6283,8 +6283,17 @@ fn stream_response(
     } else {
         chain.stream_output_policy()
     };
+    // A window policy scans each member on its own window and releases the
+    // held frames, whole, once every member that can refuse their text has
+    // scanned it; released frames go out unmodified.
+    let mut window = {
+        let window_chain: Arc<dyn aisix_guardrails::Guardrail> = Arc::new(chain.clone());
+        crate::stream_window::WindowHold::<String>::new(&window_chain, &policy)
+            .map(crate::stream_window::WindowHold::unmaskable)
+    };
     let route_name = telemetry.route_name.clone();
     let capture_cap = telemetry.content_cap;
+    let capture_chain = capture_cap.map(|_| chain.without_audit());
     let splitter_cap = policy
         .hold_cap()
         .map(|(cap, _)| cap.saturating_mul(crate::held_content::RAW_HOLD_FACTOR))
@@ -6303,8 +6312,13 @@ fn stream_response(
             read_timeout.clone(),
         ));
         let mut splitter = SseFrameSplitter::with_max_frame_bytes(splitter_cap);
-        // Held-back frames (Window / BufferFull) not yet released.
-        let mut pending: Vec<Bytes> = Vec::new();
+        // Held-back frames (Window / BufferFull) not yet released, each with
+        // what it adds to the content capture once it is sent.
+        let mut pending: Vec<(Bytes, FrameCapture)> = Vec::new();
+        // Under a window, per held frame: the text it carries per channel
+        // and the content it holds.
+        let mut pending_spans: Vec<WindowFrame> = Vec::new();
+        let mut supplemental_seq = 0usize;
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
         // caps (the SSE framing is not counted), and the raw frame bytes it
@@ -6343,6 +6357,7 @@ fn stream_response(
                 biased;
                 _ = wait_for_stream_lease_loss(&mut lease_loss) => {
                     telemetry.record_rate_limit_lease_lost();
+                    capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                     telemetry.stream_reached_end = true;
                     telemetry.emit();
                     return;
@@ -6385,7 +6400,8 @@ fn stream_response(
                             if on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for pending_frame in pending.drain(..) {
+                                for (pending_frame, captured) in pending.drain(..) {
+                                    telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(pending_frame);
                                 }
@@ -6404,6 +6420,7 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
+                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -6439,13 +6456,9 @@ fn stream_response(
                 if let Some(u) = usage {
                     merge_usage(&mut telemetry.usage, u);
                 }
-                if capture_cap.is_some() {
-                    push_capped(
-                        &mut telemetry.response_text,
-                        &frame_capture_text(protocol, &frame, &delta),
-                        capture_cap,
-                    );
-                }
+                // Captured once it is sent, so a refusal never exports text
+                // the client did not receive.
+                let captured = frame_capture(capture_cap, protocol, &frame, &delta);
                 // Source-preserving selectors impose their own bounded
                 // collection cap. A visible delta that already exceeds the
                 // configured hold cap is not an unscannable carrier: the
@@ -6457,12 +6470,14 @@ fn stream_response(
                             if on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for pending_frame in pending.drain(..) {
+                                for (pending_frame, captured) in pending.drain(..) {
+                                    telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(pending_frame);
                                 }
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
+                                telemetry.capture_sent(&captured);
                                 telemetry.mark_first_delivery();
                                 yield Ok(Bytes::from(frame));
                                 continue;
@@ -6476,6 +6491,7 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
+                            capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -6516,6 +6532,7 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
+                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         blocked = true;
@@ -6542,6 +6559,7 @@ fn stream_response(
                 let frame = Bytes::from(frame);
                 match &policy {
                     _ if fail_opened => {
+                        telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok::<_, std::convert::Infallible>(frame);
                     }
@@ -6555,15 +6573,16 @@ fn stream_response(
                                 text,
                             );
                         }
+                        telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(frame);
                     }
                     StreamOutputPolicy::Window {
-                        size_chars,
-                        overlap_chars,
                         max_buffer_bytes,
                         on_exceeded_fail_open,
+                        ..
                     } => {
+                        let mut spans = Vec::new();
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
                             append_stream_guardrail_text(
                                 &mut continuation_bufs,
@@ -6572,18 +6591,32 @@ fn stream_response(
                                 &mut closed_continuation_prefixes,
                                 text,
                             );
+                            if let Some(w) = window.as_mut() {
+                                spans = push_window_text(w, text, &mut supplemental_seq);
+                            }
+                        }
+                        // A frame with no text goes out at once when nothing
+                        // is held ahead of it.
+                        if spans.is_empty() && pending.is_empty() {
+                            telemetry.capture_sent(&captured);
+                            telemetry.mark_first_delivery();
+                            yield Ok(frame);
+                            continue;
                         }
                         held_content.hold(held, frame.len());
                         pending_held.add(frame.len());
-                        pending.push(frame);
+                        pending_spans.push(WindowFrame { spans, held, raw: frame.len() });
+                        pending.push((frame, captured));
                         if held_content.exceeds(*max_buffer_bytes) {
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for f in pending.drain(..) {
+                                for (f, captured) in pending.drain(..) {
+                                    telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
                                 }
+                                pending_spans.clear();
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
                             } else {
@@ -6595,38 +6628,22 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
+                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
                                 yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
-                        } else if continuation_bufs
-                            .iter()
-                            .any(|continuation| continuation.text.chars().count() >= *size_chars)
-                            || supplemental_buf
-                                .iter()
-                                .map(|value| value.chars().count())
-                                .sum::<usize>()
-                                >= *size_chars
-                        {
-                            let candidates = stream_guardrail_scan_text(
-                                &continuation_tails,
-                                &continuation_bufs,
-                                &supplemental_buf,
-                            );
-                            match scan_output_candidates(
-                                &chain,
-                                &route_name,
-                                &candidates,
-                                &mut telemetry,
-                            )
-                            .await
-                            {
-                                GuardrailVerdict::Block {
+                        } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            let scanned = w.scan_due("", route_synth(&route_name)).await;
+                            if let Some((verdict, hits)) = scanned {
+                                telemetry.monitor_hits.extend(hits);
+                                if let GuardrailVerdict::Block {
                                     reason,
                                     guardrail_name,
                                     unavailable,
-                                } => {
+                                } = verdict
+                                {
                                     tracing::warn!(
                                         guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                                         guardrail_hook = "output",
@@ -6636,48 +6653,33 @@ fn stream_response(
                                     );
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                                    capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                     yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
-                                _ => {
-                                    for f in pending.drain(..) {
-                                        telemetry.mark_first_delivery();
-                                        yield Ok(f);
-                                    }
-                                    pending_held.clear();
-                                    held_content = crate::held_content::HeldBuffer::default();
-                                    for continuation in &mut continuation_bufs {
-                                        let tail = continuation_tails
-                                            .iter()
-                                            .find(|tail| tail.key == continuation.key)
-                                            .map(|tail| tail.text.as_str())
-                                            .unwrap_or_default();
-                                        let combined = format!("{tail}{}", continuation.text);
-                                        let next_tail = tail_chars(&combined, *overlap_chars);
-                                        if let Some(tail) = continuation_tails
-                                            .iter_mut()
-                                            .find(|tail| tail.key == continuation.key)
-                                        {
-                                            tail.text = next_tail;
-                                        } else {
-                                            continuation_tails.push(StreamContinuation {
-                                                key: continuation.key.clone(),
-                                                family: continuation.family.clone(),
-                                                identity: continuation.identity.clone(),
-                                                identity_is_ambiguous: continuation
-                                                    .identity_is_ambiguous,
-                                                text: next_tail,
-                                            });
-                                        }
-                                        continuation.text.clear();
-                                    }
-                                    supplemental_buf.clear();
-                                    retire_scanned_stream_continuations(
-                                        &mut continuation_bufs,
-                                        &mut continuation_tails,
-                                        &mut closed_continuation_prefixes,
-                                    );
+                                let whole = release_window_frames(w, &pending_spans);
+                                for (f, captured) in pending.drain(..whole) {
+                                    telemetry.capture_sent(&captured);
+                                    telemetry.mark_first_delivery();
+                                    yield Ok(f);
                                 }
+                                pending_spans.drain(..whole);
+                                held_content = crate::held_content::HeldBuffer::default();
+                                for f in &pending_spans {
+                                    held_content.hold(f.held, f.raw);
+                                }
+                                pending_held.set(pending_spans.iter().map(|f| f.raw).sum());
+                                // The window holds what it still needs; the
+                                // carriers only track continuity from here.
+                                for continuation in &mut continuation_bufs {
+                                    continuation.text.clear();
+                                }
+                                supplemental_buf.clear();
+                                retire_scanned_stream_continuations(
+                                    &mut continuation_bufs,
+                                    &mut continuation_tails,
+                                    &mut closed_continuation_prefixes,
+                                );
                             }
                         }
                     }
@@ -6693,12 +6695,13 @@ fn stream_response(
                         }
                         held_content.hold(held, frame.len());
                         pending_held.add(frame.len());
-                        pending.push(frame);
+                        pending.push((frame, captured));
                         if held_content.exceeds(*max_buffer_bytes) {
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for f in pending.drain(..) {
+                                for (f, captured) in pending.drain(..) {
+                                    telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
                                 }
@@ -6713,6 +6716,7 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
+                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
@@ -6762,6 +6766,7 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
+                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -6773,7 +6778,8 @@ fn stream_response(
                     Some(true) => {
                         fail_opened = true;
                         crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                        for frame in pending.drain(..) {
+                        for (frame, captured) in pending.drain(..) {
+                            telemetry.capture_sent(&captured);
                             telemetry.mark_first_delivery();
                             yield Ok(frame);
                         }
@@ -6807,13 +6813,7 @@ fn stream_response(
                 if let Some(u) = usage {
                     merge_usage(&mut telemetry.usage, u);
                 }
-                if capture_cap.is_some() {
-                    push_capped(
-                        &mut telemetry.response_text,
-                        &frame_capture_text(protocol, &rest, &delta),
-                        capture_cap,
-                    );
-                }
+                let captured = frame_capture(capture_cap, protocol, &rest, &delta);
 
                 // The raw cap was checked above before decoding. The regular
                 // held-frame path below additionally applies the decoded
@@ -6840,6 +6840,7 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
+                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -6851,11 +6852,13 @@ fn stream_response(
                     Some(true) => {
                         fail_opened = true;
                         crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                        for frame in pending.drain(..) {
+                        for (frame, captured) in pending.drain(..) {
+                            telemetry.capture_sent(&captured);
                             telemetry.mark_first_delivery();
                             yield Ok(frame);
                         }
                         pending_held.clear();
+                        telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(Bytes::from(rest));
                     }
@@ -6893,6 +6896,7 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
+                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
@@ -6925,6 +6929,9 @@ fn stream_response(
                         &mut closed_continuation_prefixes,
                         text,
                     );
+                    if let Some(w) = window.as_mut() {
+                        push_window_text(w, text, &mut supplemental_seq);
+                    }
                 }
                 let rest = Bytes::from(rest);
                 // The tail is held like any frame, under the same cap.
@@ -6953,6 +6960,7 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
+                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -6964,19 +6972,22 @@ fn stream_response(
                     Some(true) => {
                         fail_opened = true;
                         crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                        for f in pending.drain(..) {
+                        for (f, captured) in pending.drain(..) {
+                            telemetry.capture_sent(&captured);
                             telemetry.mark_first_delivery();
                             yield Ok(f);
                         }
                         pending_held.clear();
+                        telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(rest);
                     }
                     None if policy.holds_back() && !fail_opened => {
                         pending_held.add(rest.len());
-                        pending.push(rest)
+                        pending.push((rest, captured))
                     }
                     None => {
+                        telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(rest);
                     }
@@ -6986,7 +6997,39 @@ fn stream_response(
                 }
                 }
             }
-            if output_guardrail_active && !fail_opened {
+            if let (Some(w), true, false) = (
+                window.as_mut(),
+                matches!(policy, StreamOutputPolicy::Window { .. }),
+                fail_opened,
+            ) {
+                // Each member scans what it has not; then what is held goes
+                // out.
+                if let Some((verdict, hits)) = w.scan_rest("", route_synth(&route_name)).await {
+                    telemetry.monitor_hits.extend(hits);
+                    if let GuardrailVerdict::Block {
+                        reason,
+                        guardrail_name,
+                        unavailable,
+                    } = verdict
+                    {
+                        tracing::warn!(
+                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                            guardrail_hook = "output",
+                            route = %route_name,
+                            reason = %reason,
+                            "guardrail blocked passthrough-route stream (end)",
+                        );
+                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
+                        pending.clear();
+                        pending_held.clear();
+                        telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                        telemetry.stream_reached_end = true;
+                        telemetry.emit();
+                        return;
+                    }
+                }
+            } else if output_guardrail_active && !fail_opened {
                 if !scan_budget_exhausted {
                     let candidates = stream_guardrail_scan_text(
                         &continuation_tails,
@@ -7021,6 +7064,7 @@ fn stream_response(
                             // Held frames are dropped (fail closed); content already
                             // forwarded under EndOfStreamCheck cannot be unsent —
                             // the error frame is the caller-visible signal either way.
+                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -7032,7 +7076,8 @@ fn stream_response(
                     }
                 }
             }
-            for f in pending.drain(..) {
+            for (f, captured) in pending.drain(..) {
+                telemetry.capture_sent(&captured);
                 telemetry.mark_first_delivery();
                 yield Ok(f);
             }
@@ -7070,6 +7115,139 @@ fn stream_response(
             .insert(header::HeaderName::from_static("x-aisix-request-id"), hv);
     }
     response
+}
+
+/// What a relayed frame adds to the content capture: `sent` once it goes
+/// out, `held` (Raw frames, whose sent form is JSON source) if the stream
+/// stops before it does.
+#[derive(Default)]
+struct FrameCapture {
+    sent: String,
+    held: Option<String>,
+}
+
+fn frame_capture(
+    cap: Option<usize>,
+    protocol: PassthroughProtocol,
+    frame: &[u8],
+    scan: &str,
+) -> FrameCapture {
+    if cap.is_none() {
+        return FrameCapture::default();
+    }
+    let sent = frame_capture_text(protocol, frame, scan);
+    // A Raw frame is captured as its JSON source, where a value split across
+    // frames never reads whole; held, it gives its decoded string values
+    // instead so the mask rules can find such a value.
+    let held = matches!(protocol, PassthroughProtocol::Raw)
+        .then(|| decoded_json_string_values(sent.as_bytes()))
+        .flatten();
+    FrameCapture { sent, held }
+}
+
+fn held_captures(pending: &[(Bytes, FrameCapture)]) -> impl Iterator<Item = &FrameCapture> {
+    pending.iter().map(|(_, captured)| captured)
+}
+
+/// Append the text of frames a stopped stream never sent to its content
+/// capture, masked whole by the chain's local mask rules.
+fn capture_held<'a>(
+    telemetry: &mut RouteTelemetry,
+    held: impl Iterator<Item = &'a FrameCapture>,
+    chain: Option<&aisix_guardrails::GuardrailChain>,
+) {
+    let Some(chain) = chain else {
+        return;
+    };
+    let mut text: String = held.map(|c| c.held.as_deref().unwrap_or(&c.sent)).collect();
+    crate::redact::redact_captured_output(chain, &mut text);
+    push_capped(&mut telemetry.response_text, &text, telemetry.content_cap);
+}
+
+/// A frame a window holds: its text per channel, and what it holds of the
+/// content and raw caps.
+struct WindowFrame {
+    spans: Vec<(String, usize)>,
+    held: usize,
+    raw: usize,
+}
+
+/// Push a frame's scan text into the window, one channel per source
+/// carrier and one per supplementary value, returning what it carries.
+fn push_window_text(
+    w: &mut crate::stream_window::WindowHold<String>,
+    text: &StreamGuardrailText,
+    supplemental_seq: &mut usize,
+) -> Vec<(String, usize)> {
+    let mut spans = Vec::new();
+    let mut carriers: Vec<&str> = Vec::new();
+    for c in text.continuations.iter().filter(|c| !c.text.is_empty()) {
+        // A carrier is read more than once (a duplicated JSON key's first
+        // and last value); its text counts toward a window once.
+        let carrier = c
+            .key
+            .rsplit_once(':')
+            .map_or(c.key.as_str(), |(base, _)| base);
+        if carriers.contains(&carrier) {
+            w.push_again(c.key.clone(), &c.text);
+        } else {
+            carriers.push(carrier);
+            w.push(c.key.clone(), &c.text);
+        }
+        spans.push((c.key.clone(), c.text.len()));
+    }
+    for v in text.supplemental.iter().filter(|v| !v.is_empty()) {
+        // Never a carrier key, which is a protocol path.
+        let key = format!("\0supplemental/{supplemental_seq}");
+        *supplemental_seq += 1;
+        w.push(key.clone(), v);
+        spans.push((key, v.len()));
+    }
+    spans
+}
+
+/// Release what every member has vouched for, whole frames only; returns
+/// how many of the held frames go out.
+fn release_window_frames(
+    w: &mut crate::stream_window::WindowHold<String>,
+    frames: &[WindowFrame],
+) -> usize {
+    let walk = |limits: &std::collections::BTreeMap<String, usize>| {
+        let mut used: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut whole = 0;
+        for f in frames {
+            let mut next = used.clone();
+            for (key, len) in &f.spans {
+                *next.entry(key.clone()).or_default() += len;
+            }
+            if next
+                .iter()
+                .any(|(key, n)| *n > limits.get(key).copied().unwrap_or(0))
+            {
+                break;
+            }
+            used = next;
+            whole += 1;
+        }
+        (whole, used)
+    };
+    let (released, _) = w.release(|limits| walk(limits).1);
+    let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
+    walk(&limits).0
+}
+
+/// The response a window scan reads.
+fn route_synth(route_name: &str) -> impl Fn(String) -> aisix_gateway::ChatResponse + '_ {
+    move |text| aisix_gateway::ChatResponse {
+        logprobs: None,
+        more_choices: Vec::new(),
+        id: String::new(),
+        model: route_name.to_string(),
+        message: aisix_gateway::ChatMessage::assistant(text),
+        finish_reason: aisix_gateway::FinishReason::Stop,
+        usage: aisix_gateway::UsageStats::default(),
+        service_tier: None,
+    }
 }
 
 /// One output scan over `text`, folding monitor hits into the telemetry.
@@ -7114,15 +7292,6 @@ async fn scan_output_candidates(
         }
     }
     aisix_guardrails::GuardrailVerdict::Allow
-}
-
-/// The last `n` chars of `s` (whole string when shorter).
-fn tail_chars(s: &str, n: usize) -> String {
-    let count = s.chars().count();
-    if count <= n {
-        return s.to_string();
-    }
-    s.chars().skip(count - n).collect()
 }
 
 /// Append `delta` to `buf`, bounded by `cap` bytes (capture accumulation
@@ -7280,8 +7449,8 @@ impl RouteTelemetry {
 
     /// Record the guardrail refusal that ended a streamed relay after its
     /// head went out, with the text of the error frame it ends on. The
-    /// stream keeps its status; the refusal names the event over any
-    /// upstream failure recorded before it.
+    /// refusal sets the event's status and names it over any upstream
+    /// failure recorded before it.
     fn record_refusal(&mut self, guardrail_name: Option<&str>, unavailable: Option<&str>) {
         if self.guardrail_blocked {
             return;
@@ -7328,6 +7497,11 @@ impl RouteTelemetry {
         }
     }
 
+    /// Capture a frame's text as it goes out on the wire.
+    fn capture_sent(&mut self, captured: &FrameCapture) {
+        push_capped(&mut self.response_text, &captured.sent, self.content_cap);
+    }
+
     fn emit(&mut self) {
         if self.emitted {
             return;
@@ -7338,8 +7512,13 @@ impl RouteTelemetry {
         // to the request, so record the same 499 the typed streaming
         // endpoints do rather than a success the caller never received.
         // One an upstream failure ended records that failure's status
-        // instead, unless a guardrail refused it.
-        match self.failure_status.filter(|_| !self.guardrail_blocked) {
+        // instead, and one a guardrail refused the 422 the typed streaming
+        // endpoints record for it.
+        match self.failure_status {
+            _ if self.guardrail_blocked => {
+                self.status =
+                    crate::attempt::guarded_stream_status(true, self.stream_reached_end, None)
+            }
             Some(status) => self.status = status,
             None if self.streaming && !self.stream_reached_end => {
                 self.status = crate::CLIENT_CLOSED_REQUEST
@@ -12074,5 +12253,106 @@ data: [DONE]\n\n";
         let v = relayed_refusal_frame(MALFORMED_SUPPLEMENTAL_SSE, OUTPUT_FAIL_OPEN).await;
         assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
         assert_eq!(v["error"]["code"], "guardrail_unavailable", "{v}");
+    }
+
+    /// A chat stream over an `openai_chat` passthrough route under a `pii`
+    /// row in `window` mode: what the caller reads and the usage event.
+    async fn route_window_case(parts: &[&str]) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        use aisix_obs::UsageSink;
+        let mut sse = String::new();
+        for c in parts {
+            sse.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+                    "choices": [{"index": 0, "delta": {"content": c}, "finish_reason": null}]})
+            ));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("POST"))
+            .and(wm_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys
+            .insert(provider_key_entry("http://unused"));
+        snap.apikeys.insert(apikey_entry("sk-caller", Some(&["*"])));
+        snap.passthrough_routes.insert(route_entry(
+            "route-1",
+            serde_json::json!({
+                "name": "openai-tunnel",
+                "path_prefix": "/passthrough/openai",
+                "target_url": upstream.uri(),
+                "provider_key_id": PK_ID,
+                "protocol": "openai_chat",
+            }),
+        ));
+        let g: aisix_core::Guardrail = serde_json::from_value(serde_json::json!({
+            "name": "window-row", "enabled": true, "hook_point": "output", "kind": "pii",
+            "detectors": [{"type": "jwt", "action": "block"}],
+            "stream_processing_mode": "window", "window_size": 24, "window_overlap_size": 4,
+        }))
+        .unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-1", g, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = crate::build_router(
+            crate::ProxyState::new(SnapshotHandle::new(snap), Arc::new(Hub::new()), &cfg())
+                .without_cache()
+                .with_usage_sink(UsageSink::new(tx)),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/passthrough/openai/v1/chat/completions")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"model": "x", "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage_sink sender dropped");
+        (status, body, ev)
+    }
+
+    const ROUTE_WINDOW_TEXT: [&str; 6] = [
+        "The quick brown fox ",
+        "jumps over the dog. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "And then some more. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn route_window_releases_a_clean_stream_whole() {
+        let (status, body, ev) = route_window_case(&ROUTE_WINDOW_TEXT).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for part in ROUTE_WINDOW_TEXT {
+            assert!(body.contains(part), "{part} missing: {body}");
+        }
+        assert!(body.contains("[DONE]"), "{body}");
+        assert!(!ev.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn route_window_block_keeps_earlier_windows_and_withholds_the_blocking_one() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = ROUTE_WINDOW_TEXT.to_vec();
+        parts.insert(4, JWT);
+        parts.insert(5, " after. ");
+        let (status, body, ev) = route_window_case(&parts).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(!body.contains(JWT), "{body}");
+        assert!(!body.contains("The end. "), "{body}");
+        assert!(ev.guardrail_blocked);
     }
 }

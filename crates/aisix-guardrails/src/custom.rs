@@ -35,11 +35,15 @@
 //! A script can allow, block, OR rewrite. Rewriting rides the same async
 //! segment pass the built-in remote redacting kinds use
 //! ([`Guardrail::moderate_input_segments`]): the script receives the text
-//! slots as `ctx.segments` and returns a replacement per slot. On a call
-//! site that cannot substitute text back, a `mask` decision becomes a
-//! Block rather than an Allow — releasing the original would honor half
-//! the policy, which is the bug class #963 names. Same posture as
-//! kind=presidio.
+//! slots as `ctx.segments` and returns a replacement per slot — on a
+//! non-streaming body, at the end of a streamed one, and on each window of
+//! a stream a relay releases with write-back
+//! ([`Guardrail::moderate_output_window`]), which holds the window's
+//! trailing `window_overlap_size` chars until the next window has scanned
+//! them. On a call site that cannot substitute text back, a `mask`
+//! decision becomes a Block rather than an Allow — releasing the original
+//! would honor half the policy, which is the bug class #963 names. Same
+//! posture as kind=presidio.
 //!
 //! Scripts also get the primitives the built-in kinds need in order to
 //! reach their own providers, so the kind can express what they express:
@@ -312,10 +316,16 @@ impl CustomGuardrail {
         model: Option<&str>,
         fail_open: bool,
     ) -> SegmentsOutcome {
+        // The response side is the assistant's, as `check_output` says.
+        let role = if hook == "output" {
+            aisix_gateway::Role::Assistant
+        } else {
+            aisix_gateway::Role::User
+        };
         let messages: Vec<ScriptMessage> = texts
             .iter()
             .map(|t| ScriptMessage {
-                role: aisix_gateway::Role::User,
+                role,
                 text: t.clone(),
             })
             .collect();
@@ -613,9 +623,9 @@ impl Guardrail for CustomGuardrail {
         !self.output_fail_open
     }
 
-    /// Detection-only, so a streamed response does not have to be held whole
-    /// the way a masking kind does: the sliding window is the default, and
-    /// content is released as each window scans clean.
+    /// The sliding window is the default: content is released as each
+    /// window scans clean, with the script's mask written in place where the
+    /// relay can ([`Guardrail::rewrites_stream_window`]).
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         match self.stream_processing_mode.as_str() {
             "buffer_full" => StreamOutputPolicy::BufferFull {
@@ -628,6 +638,7 @@ impl Guardrail for CustomGuardrail {
                 overlap_chars: self.window_overlap_size,
                 max_buffer_bytes: self.max_buffer_bytes,
                 on_exceeded_fail_open: self.on_buffer_exceeded_fail_open,
+                hold_tail: false,
             },
         }
     }
@@ -676,11 +687,11 @@ impl Guardrail for CustomGuardrail {
         }
         let text = resp.guardrail_output_text();
         // Same rule as `check_input`: an empty response still gets a
-        // verdict. This hook is reached once per response by the call
-        // sites that use the plain `check_output` fold (jobs, passthrough,
-        // realtime frames) — the LLM and streaming families route a
-        // segment moderator through `moderate_output_segments` instead —
-        // so it adds at most one sandbox run to a response with no text.
+        // verdict. This hook serves the call sites that cannot write a
+        // mask back (jobs, passthrough, realtime frames, and the windows of
+        // a streaming relay that does not release by window with
+        // write-back); the others route a segment moderator through
+        // `moderate_output_segments` / `moderate_output_window` instead.
         let messages = [ScriptMessage {
             role: aisix_gateway::Role::Assistant,
             text: text.clone(),
@@ -730,6 +741,10 @@ impl Guardrail for CustomGuardrail {
         }
         self.run_segment_hook("checkOutput", texts, "output", None, self.output_fail_open)
             .await
+    }
+
+    fn rewrites_stream_window(&self) -> bool {
+        true
     }
 }
 
@@ -1790,6 +1805,25 @@ mod tests {
         );
         assert_eq!(outcome.counts.get("custom"), Some(&1));
         assert!(!outcome.counts.contains_key("US_SSN"));
+    }
+
+    #[tokio::test]
+    async fn output_segments_and_windows_read_as_the_assistant_s() {
+        let cfg = config(
+            "export function checkOutput(ctx) {
+               return ctx.messages.every(m => m.role === 'assistant')
+                 ? { action: 'block', reason: 'assistant' }
+                 : { action: 'none' };
+             }",
+        );
+        let g = guardrail(&cfg, false);
+        let texts = ["a reply".to_owned()];
+        assert!(g.moderate_output_segments(&texts).await.verdict.is_block());
+        assert!(g
+            .moderate_output_window(&texts, "s")
+            .await
+            .verdict
+            .is_block());
     }
 
     #[tokio::test]

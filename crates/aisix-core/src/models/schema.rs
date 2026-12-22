@@ -1981,6 +1981,11 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                 }
                 "pii" => {
                     set_property_enum(b, "default_action", json!(["mask", "block"]));
+                    set_property_enum(
+                        b,
+                        "stream_processing_mode",
+                        json!(["window", "buffer_full"]),
+                    );
                 }
                 "openai_moderation" => {
                     set_property_additional_properties_description(

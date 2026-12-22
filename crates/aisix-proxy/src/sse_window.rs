@@ -1,0 +1,840 @@
+//! Window-by-window release of a relay that forwards an upstream's own SSE
+//! frames: the native `/v1/messages` passthrough, the `/v1/responses`
+//! verbatim relay and the streamed audio transcription. [`FrameWindow`]
+//! holds the frames whole and drives [`WindowHold`] over the text the relay's
+//! [`Classify`] finds in them, so these relays release, mask, refuse and pass
+//! reasoning the same way.
+//!
+//! A frame goes out byte for byte unless a mask changes its text: a release
+//! ends on a frame boundary (never splitting a frame), and a masked value is
+//! spliced into the frame(s) that carried it, every other byte kept. A frame
+//! that repeats a channel's whole text (`response.output_text.done`,
+//! `response.completed`, `transcript.text.done`) reads, once a mask changed
+//! that channel, as the client received it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::ChatResponse;
+use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+
+use crate::held_content::HeldBuffer;
+use crate::json_splice::PathSeg;
+use crate::redact::RedactionCounts;
+use crate::stream_window::{Released, WindowHold};
+
+/// What a frame carries, as the relay's [`Classify`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FrameClass {
+    /// Text on channel `key`, at the string `path` selects in the payload.
+    Text {
+        key: String,
+        text: String,
+        path: &'static [&'static str],
+    },
+    /// Reasoning (thinking), which no output guardrail reads: it waits for
+    /// nothing but what is held ahead of it.
+    Reasoning,
+    /// Tool-call text, scanned whole with every window; the frame goes out
+    /// once every member has scanned it, or at the end of the response when
+    /// the window holds its tail.
+    Tool(String),
+    /// Anything else: no text, goes out in order.
+    Other,
+}
+
+/// A frame whose payload is not one JSON document: nothing can mask it, so
+/// it never goes out, but its text is scanned with every window.
+fn unscannable(raw: &[u8]) -> Option<String> {
+    let payload = crate::redact::frame_payload(raw)?;
+    let p = payload.trim();
+    (!p.is_empty() && p != "[DONE]" && serde_json::from_str::<serde_json::Value>(p).is_err())
+        .then(|| p.to_owned())
+}
+
+/// Reads a frame's parsed payload.
+pub(crate) type Classify = fn(&serde_json::Value) -> FrameClass;
+
+/// The chain's local mask of a whole text, `None` when nothing matched.
+pub(crate) type Mask<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+struct Held {
+    raw: Vec<u8>,
+    class: FrameClass,
+}
+
+impl Held {
+    fn text(&self) -> Option<(&str, &str)> {
+        match &self.class {
+            FrameClass::Text { key, text, .. } => Some((key, text)),
+            _ => None,
+        }
+    }
+}
+
+/// A channel's text as the upstream sent it and as the client received it.
+#[derive(Default)]
+struct Sent {
+    upstream: String,
+    client: String,
+}
+
+/// What [`FrameWindow::offer`] decided for the frame it was handed.
+enum FrameStep {
+    /// These frames go out now, in order (possibly none).
+    Send(Vec<u8>),
+    /// A window was refused: end the stream with the wire's refusal frame.
+    Blocked {
+        reason: String,
+        guardrail_name: Option<String>,
+        unavailable: Option<String>,
+    },
+    /// The held content outgrew the policy's `max_buffer_bytes`.
+    OverCap {
+        max_buffer_bytes: usize,
+        fail_open: bool,
+    },
+}
+
+/// How [`FrameWindow::offer_all`] ended a stream.
+pub(crate) enum FrameEnd {
+    Blocked {
+        reason: String,
+        guardrail_name: Option<String>,
+        unavailable: Option<String>,
+    },
+    OverCap {
+        max_buffer_bytes: usize,
+        fail_open: bool,
+        rest: Vec<u8>,
+    },
+}
+
+/// The frames a relay holds under a [`StreamOutputPolicy::Window`] chain.
+pub(crate) struct FrameWindow {
+    hold: WindowHold<String>,
+    chain: Arc<dyn Guardrail>,
+    hold_tools: bool,
+    cap: Option<(usize, bool)>,
+    classify: Classify,
+    pending: Vec<Held>,
+    held: HeldBuffer,
+    /// `pending`'s share of the process-wide hold-back gauge.
+    gauge: crate::held_content::HeldBytes,
+    tool_text: String,
+    tool_text_cap: Option<(usize, bool)>,
+    sent: BTreeMap<String, Sent>,
+    /// Masks applied by releases, not yet taken by the relay.
+    counts: RedactionCounts,
+    /// Text of the frames that went out, not yet taken by the relay.
+    wire_text: String,
+}
+
+impl FrameWindow {
+    /// `None` unless `policy` — `chain`'s — is a window.
+    pub(crate) fn new(
+        chain: &Arc<dyn Guardrail>,
+        policy: &StreamOutputPolicy,
+        classify: Classify,
+    ) -> Option<Self> {
+        let hold = WindowHold::new(chain, policy)?;
+        Some(Self {
+            hold_tools: hold.holds_tail(),
+            hold,
+            chain: Arc::clone(chain),
+            cap: policy.hold_cap(),
+            classify,
+            pending: Vec::new(),
+            held: HeldBuffer::default(),
+            gauge: crate::held_content::HeldBytes::default(),
+            tool_text: String::new(),
+            tool_text_cap: policy.hold_cap(),
+            sent: BTreeMap::new(),
+            counts: RedactionCounts::new(),
+            wire_text: String::new(),
+        })
+    }
+
+    /// Masks applied to what went out since the last call.
+    pub(crate) fn take_counts(&mut self) -> RedactionCounts {
+        std::mem::take(&mut self.counts)
+    }
+
+    /// The text of the frames that went out since the last call, for the
+    /// content capture.
+    pub(crate) fn take_wire_text(&mut self) -> String {
+        std::mem::take(&mut self.wire_text)
+    }
+
+    /// Classify one complete frame (`raw`, with its terminator).
+    pub(crate) fn classify(&self, raw: &[u8]) -> FrameClass {
+        crate::redact::frame_payload(raw)
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
+            .map_or(FrameClass::Other, |v| (self.classify)(&v))
+    }
+
+    /// Collect tool-call text for the end-of-stream scan, within the cap.
+    /// Past a fail-closed cap the stream is refused; past a fail-open one the
+    /// text is no longer collected, and the skipped scan is recorded.
+    fn push_tool_text(&mut self, text: &str, bypass: &mut String) -> Option<FrameStep> {
+        let (max_buffer_bytes, fail_open) = self.tool_text_cap?;
+        self.tool_text.push_str(text);
+        if self.tool_text.len() <= max_buffer_bytes {
+            return None;
+        }
+        if !fail_open {
+            return Some(FrameStep::OverCap {
+                max_buffer_bytes,
+                fail_open,
+            });
+        }
+        self.tool_text_cap = None;
+        self.tool_text.clear();
+        crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
+        if bypass.is_empty() {
+            *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
+        }
+        None
+    }
+
+    /// Hold the complete frame `raw` and scan whatever window is now due.
+    /// `synth` builds the response a scan reads; monitor observations go to
+    /// `hits`, a bypass reason to `bypass` (when empty). A frame that need
+    /// not wait goes out at once, with whatever a release frees.
+    async fn offer(
+        &mut self,
+        raw: Vec<u8>,
+        synth: impl Fn(String) -> ChatResponse,
+        hits: &mut Vec<GuardrailMonitorHit>,
+        bypass: &mut String,
+    ) -> FrameStep {
+        if let Some(text) = unscannable(&raw) {
+            tracing::warn!(
+                guardrail_hook = "output",
+                dropped = raw.len(),
+                "streamed response carried an SSE frame whose payload is not one JSON \
+                 document; dropping it rather than releasing it past the output guardrail \
+                 (its text is still scanned)",
+            );
+            if let Some(over) = self.push_tool_text(&text, bypass) {
+                return over;
+            }
+            return FrameStep::Send(Vec::new());
+        }
+        let class = self.classify(&raw);
+        let passes = match &class {
+            FrameClass::Reasoning | FrameClass::Other => self.pending.is_empty(),
+            FrameClass::Text { text, .. } => text.is_empty() && self.pending.is_empty(),
+            FrameClass::Tool(_) => false,
+        };
+        match &class {
+            FrameClass::Text { key, text, .. } => {
+                self.hold.push(key.clone(), text);
+                self.sent
+                    .entry(key.clone())
+                    .or_default()
+                    .upstream
+                    .push_str(text);
+            }
+            FrameClass::Tool(text) => {
+                if let Some(over) = self.push_tool_text(text, bypass) {
+                    return over;
+                }
+            }
+            _ => {}
+        }
+        if passes {
+            let mut out = raw;
+            if class == FrameClass::Other {
+                self.fix_aggregate(&mut out);
+            }
+            if let FrameClass::Text { key, text, .. } = &class {
+                self.sent
+                    .entry(key.clone())
+                    .or_default()
+                    .client
+                    .push_str(text);
+            }
+            return FrameStep::Send(out);
+        }
+        if self.hold_tools {
+            let content = match &class {
+                FrameClass::Text { text, .. } | FrameClass::Tool(text) => text.len(),
+                _ => 0,
+            };
+            self.held.hold(content, raw.len());
+        }
+        self.gauge.add(raw.len());
+        self.pending.push(Held { raw, class });
+        if let Some((max_buffer_bytes, fail_open)) = self
+            .cap
+            .filter(|(cap, _)| self.hold_tools && self.held.exceeds(*cap))
+        {
+            return FrameStep::OverCap {
+                max_buffer_bytes,
+                fail_open,
+            };
+        }
+        if !self.hold.due() {
+            return FrameStep::Send(Vec::new());
+        }
+        let (verdict, h) = self
+            .hold
+            .scan_due(&self.tool_text, synth)
+            .await
+            .unwrap_or((GuardrailVerdict::Allow, Vec::new()));
+        hits.extend(h);
+        match verdict {
+            GuardrailVerdict::Block {
+                reason,
+                guardrail_name,
+                unavailable,
+            } => {
+                return FrameStep::Blocked {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                }
+            }
+            GuardrailVerdict::Bypass { reason } if bypass.is_empty() => *bypass = reason,
+            _ => {}
+        }
+        FrameStep::Send(self.release())
+    }
+
+    /// [`Self::offer`] each complete frame of `raw` in turn. Returns what
+    /// goes out, and how the stream ends if a frame ended it: after a
+    /// block, nothing more; past the cap, the frames not yet offered
+    /// (`rest`) with it.
+    pub(crate) async fn offer_all(
+        &mut self,
+        raw: &[u8],
+        synth: impl Fn(String) -> ChatResponse,
+        hits: &mut Vec<GuardrailMonitorHit>,
+        bypass: &mut String,
+    ) -> (Vec<u8>, Option<FrameEnd>) {
+        let mut out = Vec::new();
+        let mut frames = split_frames(raw).into_iter();
+        while let Some(frame) = frames.next() {
+            match self.offer(frame, &synth, hits, bypass).await {
+                FrameStep::Send(b) => out.extend_from_slice(&b),
+                FrameStep::Blocked {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                } => {
+                    return (
+                        out,
+                        Some(FrameEnd::Blocked {
+                            reason,
+                            guardrail_name,
+                            unavailable,
+                        }),
+                    )
+                }
+                FrameStep::OverCap {
+                    max_buffer_bytes,
+                    fail_open,
+                } => {
+                    return (
+                        out,
+                        Some(FrameEnd::OverCap {
+                            max_buffer_bytes,
+                            fail_open,
+                            rest: frames.flatten().collect(),
+                        }),
+                    )
+                }
+            }
+        }
+        (out, None)
+    }
+
+    /// Release what every member has vouched for, whole frames only.
+    fn release(&mut self) -> Vec<u8> {
+        let hold_calls = self.hold_tools || !self.hold.vouches_for_extra(self.tool_text.len());
+        let pending = &self.pending;
+        let walk = |limits: &BTreeMap<String, usize>| {
+            let mut used: BTreeMap<String, usize> = BTreeMap::new();
+            let mut whole = 0;
+            for h in pending {
+                if hold_calls && matches!(h.class, FrameClass::Tool(_)) {
+                    break;
+                }
+                if let Some((key, text)) = h.text() {
+                    let room =
+                        limits.get(key).copied().unwrap_or(0) - used.get(key).copied().unwrap_or(0);
+                    if text.len() > room {
+                        break;
+                    }
+                    *used.entry(key.to_owned()).or_default() += text.len();
+                }
+                whole += 1;
+            }
+            (whole, used)
+        };
+        let (released, counts) = self.hold.release(|limits| walk(limits).1);
+        crate::redact::merge_counts(&mut self.counts, counts);
+        let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
+        let (whole, _) = walk(&limits);
+        let frames: Vec<Held> = self.pending.drain(..whole).collect();
+        self.sync_gauge();
+        self.emit(frames, &released)
+    }
+
+    /// The released `frames` as the client receives them: each channel's
+    /// masked text spliced into the frames that carried it.
+    fn emit(&mut self, mut frames: Vec<Held>, released: &BTreeMap<String, Released>) -> Vec<u8> {
+        for (key, r) in released {
+            let Some(masked) = r.masked.as_deref() else {
+                continue;
+            };
+            let at: Vec<usize> = (0..frames.len())
+                .filter(|&i| frames[i].text().is_some_and(|(k, _)| k == key))
+                .collect();
+            let texts: Vec<&str> = at.iter().map(|&i| frames[i].text().unwrap().1).collect();
+            let parts = distribute(&texts, masked);
+            for (i, part) in at.into_iter().zip(parts) {
+                set_text(&mut frames[i], part);
+            }
+        }
+        let mut out = Vec::new();
+        for mut h in frames {
+            if let Some((key, text)) = h.text() {
+                let client = &mut self.sent.entry(key.to_owned()).or_default().client;
+                client.push_str(text);
+                self.wire_text.push_str(text);
+            } else if h.class == FrameClass::Other {
+                self.fix_aggregate(&mut h.raw);
+            }
+            out.extend_from_slice(&h.raw);
+        }
+        out
+    }
+
+    /// Each channel a mask changed: its upstream text (and that text as
+    /// `mask` rewrites it, when given) → the text the client received.
+    fn changed(&self, mask: Option<Mask<'_>>) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for s in self.sent.values().filter(|s| s.upstream != s.client) {
+            if let Some(m) = mask.and_then(|mask| mask(&s.upstream)) {
+                out.insert(m, s.client.clone());
+            }
+            out.insert(s.upstream.clone(), s.client.clone());
+        }
+        out
+    }
+
+    /// Rewrite a frame that repeats a channel's whole text to the text the
+    /// client received, for each channel a mask changed.
+    fn fix_aggregate(&self, raw: &mut Vec<u8>) {
+        fix_aggregate(raw, &self.changed(None));
+    }
+
+    /// The text of the held frames, as the client's capture would read it
+    /// before any end-of-stream mask: for the content capture of a stream
+    /// that ends on a block or an error.
+    pub(crate) fn held_text(&mut self) -> String {
+        self.place_held_rewrites();
+        self.pending
+            .iter()
+            .filter_map(Held::text)
+            .map(|(_, t)| t)
+            .collect()
+    }
+
+    /// The text the frames of `raw` carry, for the content capture of
+    /// frames that go out unscanned.
+    pub(crate) fn text_of(&self, raw: &[u8]) -> String {
+        split_frames(raw)
+            .iter()
+            .filter_map(|f| match self.classify(f) {
+                FrameClass::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Write what a rewriting member masked and is still held over the held
+    /// frames.
+    fn place_held_rewrites(&mut self) {
+        let (views, counts) = self.hold.held_rewrites();
+        crate::redact::merge_counts(&mut self.counts, counts);
+        for (key, view) in views {
+            let at: Vec<usize> = (0..self.pending.len())
+                .filter(|&i| self.pending[i].text().is_some_and(|(k, _)| *k == key))
+                .collect();
+            let texts: Vec<&str> = at
+                .iter()
+                .map(|&i| self.pending[i].text().unwrap().1)
+                .collect();
+            let parts = distribute(&texts, &view);
+            for (i, part) in at.into_iter().zip(parts) {
+                set_text(&mut self.pending[i], part);
+            }
+        }
+        self.sync_gauge();
+    }
+
+    fn sync_gauge(&mut self) {
+        self.gauge
+            .set(self.pending.iter().map(|h| h.raw.len()).sum());
+    }
+
+    /// End of stream: write the held rewrites over the held frames, then
+    /// each member scans what it has not. `None` when no member had
+    /// anything to scan.
+    pub(crate) async fn scan_rest(
+        &mut self,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.place_held_rewrites();
+        self.hold.scan_rest(&self.tool_text, synth).await
+    }
+
+    /// Whether a held frame carries text, which the end-of-stream segment
+    /// pass reads even when no member had anything left to scan.
+    pub(crate) fn holds_text(&self) -> bool {
+        self.pending.iter().any(|h| {
+            h.text().is_some_and(|(_, t)| !t.is_empty()) || matches!(h.class, FrameClass::Tool(_))
+        })
+    }
+
+    /// Whether the stream carried any text or tool call, held or sent.
+    pub(crate) fn saw_output(&self) -> bool {
+        self.holds_text() || !self.sent.is_empty() || !self.tool_text.is_empty()
+    }
+
+    /// The held frames, for the end-of-stream segment pass to rewrite.
+    pub(crate) fn take_held(&mut self) -> Vec<u8> {
+        self.gauge.clear();
+        self.pending.drain(..).flat_map(|h| h.raw).collect()
+    }
+
+    /// [`Self::take_held`] for the end-of-stream pass, with the held bytes'
+    /// share of the hold-back gauge: the caller keeps the frames until the
+    /// pass ends, and gives the share back when it drops it.
+    pub(crate) fn take_held_counted(&mut self) -> (Vec<u8>, crate::held_content::HeldBytes) {
+        let gauge = std::mem::take(&mut self.gauge);
+        (self.pending.drain(..).flat_map(|h| h.raw).collect(), gauge)
+    }
+
+    /// The held frames `raw`, as the end-of-stream pass left them, ready to
+    /// go out: each frame repeating a channel's whole text reads as the
+    /// client received that channel, whether that pass left it as the
+    /// upstream sent it or rewrote it with `mask` (the chain's local mask).
+    /// Also returns the text frames' text, for the content capture.
+    /// Keep the bytes a wire redactor need not have changed: each text
+    /// channel's masked text goes back over the frames of `original` that
+    /// carried it, and reasoning frames stay as they were; every other frame
+    /// is taken from `rewritten`. `rewritten` as is when the frames no
+    /// longer line up.
+    pub(crate) fn keep_frames(&self, original: &[u8], rewritten: Vec<u8>) -> Vec<u8> {
+        let mut was: Vec<Held> = split_frames(original)
+            .into_iter()
+            .map(|f| Held {
+                class: self.classify(&f),
+                raw: f,
+            })
+            .collect();
+        let now: Vec<Held> = split_frames(&rewritten)
+            .into_iter()
+            .map(|f| Held {
+                class: self.classify(&f),
+                raw: f,
+            })
+            .collect();
+        if was.len() != now.len()
+            || was
+                .iter()
+                .zip(&now)
+                .any(|(a, b)| a.text().map(|(k, _)| k) != b.text().map(|(k, _)| k))
+        {
+            return rewritten;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for h in &was {
+            if let Some((k, _)) = h.text() {
+                if !keys.iter().any(|x| x == k) {
+                    keys.push(k.to_owned());
+                }
+            }
+        }
+        for key in keys {
+            let at: Vec<usize> = (0..was.len())
+                .filter(|&i| was[i].text().is_some_and(|(k, _)| k == key))
+                .collect();
+            let masked: String = at.iter().map(|&i| now[i].text().unwrap().1).collect();
+            let texts: Vec<&str> = at.iter().map(|&i| was[i].text().unwrap().1).collect();
+            if texts.concat() == masked {
+                continue;
+            }
+            let parts = distribute(&texts, &masked);
+            for (i, part) in at.into_iter().zip(parts) {
+                set_text(&mut was[i], part);
+            }
+        }
+        was.into_iter()
+            .zip(now)
+            .flat_map(|(a, b)| match a.class {
+                FrameClass::Text { .. } | FrameClass::Reasoning => a.raw,
+                _ => b.raw,
+            })
+            .collect()
+    }
+
+    pub(crate) fn finish(&mut self, raw: &[u8], mask: Mask<'_>) -> (Vec<u8>, String) {
+        let held: Vec<Held> = split_frames(raw)
+            .into_iter()
+            .map(|f| Held {
+                class: self.classify(&f),
+                raw: f,
+            })
+            .collect();
+        let mut text = String::new();
+        for h in &held {
+            if let Some((key, t)) = h.text() {
+                self.sent
+                    .entry(key.to_owned())
+                    .or_default()
+                    .client
+                    .push_str(t);
+                text.push_str(t);
+            }
+        }
+        let changed = self.changed(Some(mask));
+        let mut out = Vec::with_capacity(raw.len());
+        for mut h in held {
+            if h.class == FrameClass::Other {
+                fix_aggregate(&mut h.raw, &changed);
+            }
+            out.extend_from_slice(&h.raw);
+        }
+        (out, text)
+    }
+}
+
+/// Rewrite every string of a frame's payload that `changed` names, and drop
+/// the log probabilities beside each one it rewrote.
+fn fix_aggregate(raw: &mut Vec<u8>, changed: &BTreeMap<String, String>) {
+    if changed.is_empty() {
+        return;
+    }
+    let mut parents: Vec<Vec<PathSeg>> = Vec::new();
+    let rewritten = crate::model_echo::splice_sse_frame(raw, |payload| {
+        let at = std::cell::RefCell::new(Vec::new());
+        crate::json_splice::rewrite_string_values(
+            payload,
+            |p| {
+                *at.borrow_mut() = p.to_vec();
+                true
+            },
+            |s| {
+                let new = changed.get(s).cloned();
+                if new.is_some() {
+                    let at = at.borrow();
+                    parents.push(at[..at.len().saturating_sub(1)].to_vec());
+                }
+                new
+            },
+        )
+        .ok()
+        .flatten()
+    });
+    if let Some(r) = rewritten {
+        *raw = drop_frame_logprobs(r, &parents);
+    }
+}
+
+fn path_of(keys: &[&str]) -> Vec<PathSeg> {
+    keys.iter().map(|k| PathSeg::Key((*k).to_owned())).collect()
+}
+
+/// Replace with `[]` the `logprobs` member of each object at `parents` in a
+/// frame's payload: they describe a text an output rewrite changed, and the
+/// wires that stream them (Responses text events, transcript events) type
+/// the field as an array.
+fn drop_frame_logprobs(raw: Vec<u8>, parents: &[Vec<PathSeg>]) -> Vec<u8> {
+    if parents.is_empty() {
+        return raw;
+    }
+    crate::model_echo::splice_sse_frame(&raw, |payload| {
+        crate::json_splice::replace_values(payload, |p| {
+            let (last, parent) = p.split_last()?;
+            (last.is_key("logprobs") && parents.iter().any(|q| q.as_slice() == parent))
+                .then(|| "[]".to_owned())
+        })
+        .ok()
+        .flatten()
+    })
+    .unwrap_or(raw)
+}
+
+/// Split `raw` into its SSE frames, each with its terminator; a trailing
+/// fragment is a frame of its own.
+pub(crate) fn split_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(end) = aisix_gateway::sse::find_frame_end(rest) {
+        out.push(rest[..end].to_vec());
+        rest = &rest[end..];
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_vec());
+    }
+    out
+}
+
+/// Mask each text channel of `raw` whole with `chain`'s output mask rules,
+/// the masked text spread back over the frames that carried it. For a wire
+/// with no redactor of its own; `None` when nothing was masked.
+pub(crate) fn redact_frames(
+    raw: &[u8],
+    classify: Classify,
+    chain: &dyn aisix_guardrails::Guardrail,
+) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
+    if !chain.redacts_output() {
+        return None;
+    }
+    let mut frames: Vec<Held> = split_frames(raw)
+        .into_iter()
+        .map(|f| {
+            let class = crate::redact::frame_payload(&f)
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
+                .map_or(FrameClass::Other, |v| classify(&v));
+            Held { raw: f, class }
+        })
+        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    for h in &frames {
+        if let Some((k, _)) = h.text() {
+            if !keys.iter().any(|x| x == k) {
+                keys.push(k.to_owned());
+            }
+        }
+    }
+    let mut counts = crate::redact::RedactionCounts::new();
+    for key in keys {
+        let at: Vec<usize> = (0..frames.len())
+            .filter(|&i| frames[i].text().is_some_and(|(k, _)| k == key))
+            .collect();
+        let texts: Vec<&str> = at.iter().map(|&i| frames[i].text().unwrap().1).collect();
+        let Some(r) = chain.redact_output_text(&texts.concat()) else {
+            continue;
+        };
+        let parts = distribute(&texts, &r.text);
+        for (i, part) in at.into_iter().zip(parts) {
+            set_text(&mut frames[i], part);
+        }
+        crate::redact::merge_counts(&mut counts, r.counts);
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    Some((frames.into_iter().flat_map(|h| h.raw).collect(), counts))
+}
+
+/// Set a text frame's text to `new`, splicing it into the frame's bytes.
+fn set_text(h: &mut Held, new: String) {
+    let FrameClass::Text { text, path, .. } = &mut h.class else {
+        return;
+    };
+    if *text == new {
+        return;
+    }
+    let path: &'static [&'static str] = path;
+    let spliced = crate::model_echo::splice_sse_frame(&h.raw, |payload| {
+        crate::json_splice::rewrite_string_values(
+            payload,
+            |p| {
+                p.len() == path.len()
+                    && p.iter()
+                        .zip(path)
+                        .all(|(seg, key)| matches!(seg, PathSeg::Key(k) if k == key))
+            },
+            |_| Some(new.clone()),
+        )
+        .ok()
+        .flatten()
+    });
+    match spliced {
+        Some(raw) => {
+            h.raw = drop_frame_logprobs(raw, &[path_of(&path[..path.len() - 1])]);
+            *text = new;
+        }
+        // A payload the splice cannot read: no text of it goes out.
+        None => {
+            h.raw.clear();
+            text.clear();
+        }
+    }
+}
+
+/// Split `masked`, the rewrite of `texts` joined, back over the texts: each
+/// rewritten span goes to the text it starts in, and the rest of every text
+/// is kept as it was. Unaligned, the whole rewrite goes on the first text.
+fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
+    let joined: String = texts.concat();
+    let Some(spans) = aisix_guardrails::align_rewrite(&joined, masked) else {
+        return texts
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if i == 0 {
+                    masked.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+    };
+    let mut out = Vec::with_capacity(texts.len());
+    let mut start = 0;
+    for t in texts {
+        let end = start + t.len();
+        let mut s = String::new();
+        let mut at = start;
+        for span in &spans {
+            if span.from.end <= start {
+                continue;
+            }
+            if span.from.start >= end {
+                break;
+            }
+            if span.from.start < start {
+                // Begun in an earlier text, which carries its rewrite.
+                at = at.max(span.from.end.min(end));
+                continue;
+            }
+            s.push_str(&joined[at..span.from.start]);
+            s.push_str(&masked[span.to.clone()]);
+            at = span.from.end.min(end);
+        }
+        s.push_str(&joined[at..end]);
+        out.push(s);
+        start = end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mask_goes_to_the_text_it_starts_in_and_the_rest_stay() {
+        let texts = ["Mail jane.d", "oe@example.com", " now", " ok"];
+        let masked = "Mail [EMAIL] now ok";
+        assert_eq!(
+            distribute(&texts, masked),
+            vec!["Mail [EMAIL]", "", " now", " ok"]
+        );
+        assert_eq!(distribute(&["a", "b"], "ab"), vec!["a", "b"]);
+        let texts = ["x a@b.co y ", "z c@d.io"];
+        assert_eq!(
+            distribute(&texts, "x [E] y z [E]"),
+            vec!["x [E] y ", "z [E]"]
+        );
+    }
+}

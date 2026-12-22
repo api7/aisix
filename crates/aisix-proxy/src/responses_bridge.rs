@@ -2950,6 +2950,9 @@ pub struct ResponsesStreamCompletion {
     /// wants full content (bounded to the capture cap). Empty otherwise.
     /// Read by the on_complete telemetry closure; never reaches the CP sink.
     pub response_text: String,
+    /// Set under a window hold, whose `response_text` is what went out plus
+    /// the held text masked: a refused stream still reports it.
+    pub capture_refused: bool,
     /// Which of the prompt and completion counts a usage frame reported.
     pub usage_reported: aisix_gateway::ReportedCounts,
     /// True when the Drop guard filled any token counter from the local
@@ -3090,6 +3093,26 @@ pub fn build_responses_bridge_stream(
     use futures::StreamExt;
 
     let mut encoder = encoder;
+    // A window policy holds the chunks before they are encoded and releases
+    // them window by window (`crate::chunk_window`); the other hold-back
+    // policies hold the encoded events until the end-of-stream scan.
+    let stream_policy = output_guardrail
+        .as_deref()
+        .map(aisix_guardrails::Guardrail::stream_output_policy)
+        .unwrap_or_default();
+    let mut window = output_guardrail
+        .as_ref()
+        .filter(|_| hold_back)
+        .and_then(|chain| {
+            let chain: Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
+            crate::chunk_window::ChunkWindow::new(&chain, &stream_policy, None)
+        });
+    let windowed = window.is_some();
+    // Masks the content capture's held text; records nothing on the request.
+    let capture_chain = output_guardrail
+        .as_ref()
+        .filter(|_| windowed && content_cap.is_some())
+        .map(|chain| chain.without_audit());
     let stream = async_stream::stream! {
         let mut guard = CompleteOnDrop {
             slot: Some((on_complete, ResponsesStreamCompletion::default())),
@@ -3115,7 +3138,14 @@ pub fn build_responses_bridge_stream(
         }
         let mut upstream = upstream;
         let mut first_chunk_seen = false;
-        let mut buffering = output_guardrail.is_some() && hold_back;
+        let mut buffering = output_guardrail.is_some() && hold_back && !windowed;
+        guard.comp().capture_refused = windowed;
+        // Under a window: the chunks it holds, and the tool-call text every
+        // window scans whole, bounded by the policy's cap.
+        let mut held_chunks: Vec<ChatChunk> = Vec::new();
+        let mut tool_text = String::new();
+        let mut tool_text_cap = window.as_ref().and(stream_policy.hold_cap());
+        let mut tool_text_overflowed = false;
         // Held SSE events when an output guardrail is attached; empty (and
         // unused) on the live-forward path.
         let mut held: Vec<bytes::Bytes> = Vec::new();
@@ -3129,7 +3159,7 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        while let Some(item) = upstream.next().await {
+        'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
                     // First upstream chunk of ANY type stops the TTFT clock —
@@ -3159,8 +3189,9 @@ pub fn build_responses_bridge_stream(
                         // bounded to the cap so a long stream can't grow the
                         // buffer without limit. Only when an exporter wants
                         // full content — mirrors chat.rs's stream capture.
-                        if let (Some(cap), Some(text)) =
-                            (content_cap, chunk.delta.content.as_deref())
+                        // Under a window the capture reads what goes out.
+                        if let (Some(cap), Some(text), false) =
+                            (content_cap, chunk.delta.content.as_deref(), windowed)
                         {
                             if comp.response_text.len() < cap as usize {
                                 comp.response_text.push_str(text);
@@ -3213,9 +3244,123 @@ pub fn build_responses_bridge_stream(
                             comp.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
                         }
                     }
-                    if buffering {
-                        held_content.hold(crate::held_content::chat_delta(&chunk.delta), 0);
+                    // Window hold: the chunk waits until its window scans
+                    // clean; reasoning goes out as it arrives.
+                    let mut release: Vec<ChatChunk> = Vec::new();
+                    let mut window_end = None;
+                    match window.as_mut().filter(|_| !released) {
+                        None => release.push(chunk),
+                        Some(w) => {
+                            w.push_text(&chunk);
+                            if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
+                                for f in tcs.iter().filter_map(|tc| tc.get("function")) {
+                                    for part in ["name", "arguments"] {
+                                        if let Some(t) = f.get(part).and_then(|v| v.as_str()) {
+                                            tool_text.push_str(t);
+                                        }
+                                    }
+                                }
+                                tool_text_overflowed =
+                                    tool_text_cap.is_some_and(|(cap, _)| tool_text.len() > cap);
+                            }
+                            // The tool-call text just outgrew the window's cap.
+                            if let (Some((max, fail_open)), true) = (tool_text_cap, tool_text_overflowed) {
+                                if !fail_open {
+                                    window_end = Some(crate::chunk_window::WindowStep::OverCap {
+                                        max_buffer_bytes: max,
+                                        fail_open,
+                                    });
+                                } else {
+                                    if let Some(chain) = output_guardrail.as_ref() {
+                                        crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                                    }
+                                    tool_text_cap = None;
+                                }
+                            }
+                            if window_end.is_some() {
+                                // Refused below; the chunk never goes out.
+                            } else if w.passes(&held_chunks, &chunk) {
+                                release.push(chunk);
+                            } else {
+                                let model = model_label.clone();
+                                let synth = move |text: String| ChatResponse {
+                                    logprobs: None,
+                                    more_choices: Vec::new(),
+                                    id: String::new(),
+                                    model: model.clone(),
+                                    message: aisix_gateway::ChatMessage::assistant(text),
+                                    finish_reason: FinishReason::Stop,
+                                    usage: UsageStats::new(0, 0),
+                                    service_tier: None,
+                                };
+                                // The chain's audit log records a bypass.
+                                let mut bypass = String::new();
+                                let mut counts = crate::redact::RedactionCounts::new();
+                                let mut hits = Vec::new();
+                                let step = w
+                                    .hold(&mut held_chunks, chunk, &tool_text, synth, &mut counts, &mut hits, &mut bypass)
+                                    .await;
+                                {
+                                    let comp = guard.comp();
+                                    comp.monitor_hits.extend(hits);
+                                    crate::redact::merge_counts(&mut comp.redacted_entity_counts, counts);
+                                }
+                                match step {
+                                    crate::chunk_window::WindowStep::Held => {}
+                                    crate::chunk_window::WindowStep::Released(chunks) => release = chunks,
+                                    end => window_end = Some(end),
+                                }
+                                held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                            }
+                        }
                     }
+                    match window_end {
+                        None => {}
+                        Some(crate::chunk_window::WindowStep::OverCap { fail_open: true, .. }) => {
+                            // `on_buffer_exceeded: fail_open`: what is held
+                            // goes out unscanned and the rest streams live.
+                            released = true;
+                            if let Some(chain) = output_guardrail.as_ref() {
+                                crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                            }
+                            release.append(&mut held_chunks);
+                            held_bytes.clear();
+                        }
+                        Some(crate::chunk_window::WindowStep::OverCap { .. }) => {
+                            overflowed = true;
+                            break 'relay;
+                        }
+                        Some(crate::chunk_window::WindowStep::Blocked { reason, guardrail_name, unavailable }) => {
+                            tracing::warn!(
+                                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                guardrail_hook = "output",
+                                model = %model_label,
+                                reason = %reason,
+                                "guardrail blocked streaming /v1/responses (cross-provider) response (window)",
+                            );
+                            guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                            if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
+                                w.held_rewrites(&mut held_chunks);
+                                crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                            }
+                            yield Ok(guardrail_failure_frames(
+                                &mut encoder,
+                                sent_downstream,
+                                false,
+                                guardrail_name.as_deref(),
+                                unavailable.as_deref(),
+                            ));
+                            return;
+                        }
+                        Some(_) => {}
+                    }
+                    for chunk in release {
+                        if buffering {
+                            held_content.hold(crate::held_content::chat_delta(&chunk.delta), 0);
+                        }
+                        if let (true, Some(cap)) = (windowed, content_cap) {
+                            crate::chunk_window::push_captured(&mut guard.comp().response_text, &chunk, cap as usize);
+                        }
                     let mut events = encoder.next_events(&chunk);
                     if encoder.is_finished() {
                         // The terminal event this chunk produced reports the
@@ -3254,7 +3399,8 @@ pub fn build_responses_bridge_stream(
                         held_bytes.clear();
                     }
                     if encoder.is_finished() {
-                        break;
+                        break 'relay;
+                    }
                     }
                 }
                 Err(e) => {
@@ -3273,6 +3419,10 @@ pub fn build_responses_bridge_stream(
                     }
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
+                    if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
+                        w.held_rewrites(&mut held_chunks);
+                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                    }
                     // The loop stops at the terminal event, so none went out.
                     yield Ok(failure_frames(
                         &mut encoder,
@@ -3287,12 +3437,108 @@ pub fn build_responses_bridge_stream(
             }
         }
 
+        // Window hold, end of stream: each member scans what it has not,
+        // the segment pass masks the held chunks as the hold-back release
+        // does, and what passes goes out before the closing events.
+        if let (Some(w), Some(chain), false, false) =
+            (window.as_mut(), output_guardrail.as_ref(), overflowed, released)
+        {
+            guard.comp().reached_end = true;
+            let counts = w.held_rewrites(&mut held_chunks);
+            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+            let synth = |text: String| ChatResponse {
+                logprobs: None,
+                more_choices: Vec::new(),
+                id: String::new(),
+                model: model_label.clone(),
+                message: aisix_gateway::ChatMessage::assistant(text),
+                finish_reason: FinishReason::Stop,
+                usage: UsageStats::new(0, 0),
+                service_tier: None,
+            };
+            let rest = w.scan_rest(&tool_text, &synth).await;
+            if rest.is_some() || crate::chunk_window::holds_text(&held_chunks) {
+                let (verdict, hits) =
+                    rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
+                guard.comp().monitor_hits.extend(hits);
+                let mut seg_counts = crate::redact::RedactionCounts::new();
+                let mut seg_hits = Vec::new();
+                let verdict = crate::redact::moderate_body(
+                    chain.as_ref(),
+                    crate::redact::Direction::Output,
+                    None,
+                    verdict,
+                    &mut seg_counts,
+                    &mut seg_hits,
+                    |g| crate::redact::redact_chat_chunks(g, &mut held_chunks),
+                )
+                .await;
+                {
+                    let comp = guard.comp();
+                    comp.monitor_hits.extend(seg_hits);
+                    crate::redact::merge_counts(&mut comp.redacted_entity_counts, seg_counts);
+                }
+                if let aisix_guardrails::GuardrailVerdict::Block {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                } = verdict
+                {
+                    tracing::warn!(
+                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                        guardrail_hook = "output",
+                        model = %model_label,
+                        reason = %reason,
+                        "guardrail blocked streaming /v1/responses (cross-provider) response",
+                    );
+                    guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                    if let (Some(chain), Some(cap)) = (capture_chain.as_ref(), content_cap) {
+                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                    }
+                    yield Ok(guardrail_failure_frames(
+                        &mut encoder,
+                        sent_downstream,
+                        false,
+                        guardrail_name.as_deref(),
+                        unavailable.as_deref(),
+                    ));
+                    return;
+                }
+            }
+            let counts = crate::redact::redact_chat_chunks(chain.as_ref(), &mut held_chunks);
+            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+            for chunk in held_chunks.drain(..) {
+                if let Some(cap) = content_cap {
+                    crate::chunk_window::push_captured(&mut guard.comp().response_text, &chunk, cap as usize);
+                }
+                let mut events = encoder.next_events(&chunk);
+                if encoder.is_finished() {
+                    if let Some(filled) = guard.counted_ahead().await {
+                        encoder.estimate_into_terminal(&mut events, &filled);
+                    }
+                }
+                for ev in events {
+                    downstream_mark!();
+                    yield Ok(bytes::Bytes::from(ev.to_sse_string()));
+                }
+                if encoder.is_finished() {
+                    break;
+                }
+            }
+        }
+        // A fail-closed window cap: what it held goes to the capture masked.
+        if let (true, Some(w), Some(chain), Some(cap)) =
+            (overflowed, window.as_mut(), capture_chain.as_ref(), content_cap)
+        {
+            w.held_rewrites(&mut held_chunks);
+            crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+        }
         // The upstream closed a stream that never carried a single piece of
         // a response. Completing it would hand the caller an empty answer
         // as a success; failing it with a retryable code lets the client
         // retry the turn. Accounted exactly like a mid-stream upstream
         // failure: the usage record comes from the Drop guard.
-        if !encoder.is_finished() && !encoder.has_output() {
+        if !encoder.is_finished() && !encoder.has_output() && !overflowed {
             tracing::warn!(
                 model = %model_label,
                 "streaming /v1/responses (cross-provider) upstream returned an empty stream",
@@ -3392,7 +3638,8 @@ pub fn build_responses_bridge_stream(
         // No output-hook guardrail, or its cap was exceeded under fail-open:
         // nothing to scan.
         let Some(chain) = output_guardrail.as_ref() else { return; };
-        if released {
+        // A window hold scanned as it released.
+        if released || (windowed && !overflowed) {
             return;
         }
 
@@ -3608,7 +3855,7 @@ pub fn build_responses_bridge_stream(
 ///
 /// `sequence_number` continues the encoder's own numbering, so the error is
 /// an ordinary member of the stream a client has been counting.
-fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
+pub(crate) fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
     format!(
         "event: error\ndata: {}\n\n",
         json!({

@@ -22,6 +22,7 @@ use aisix_core::models::{
 use crate::audit::GuardrailAuditLog;
 use crate::{
     Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentsOutcome, StreamOutputPolicy,
+    StreamWindowMember, WindowVouch,
 };
 
 /// One chain member: the runtime guardrail plus the operator-facing name
@@ -751,6 +752,74 @@ impl Guardrail for GuardrailChain {
             )
     }
 
+    /// Each output member on its own window; a member that holds nothing
+    /// (monitor mode) observes on its own window, or on the window the
+    /// members fold to when it has none. Each is
+    /// handed out as a chain of that member alone, so its checks record and
+    /// attribute as this chain's do.
+    fn stream_window_members(&self) -> Vec<StreamWindowMember> {
+        let StreamOutputPolicy::Window {
+            size_chars,
+            overlap_chars,
+            ..
+        } = self.stream_output_policy()
+        else {
+            return Vec::new();
+        };
+        self.members
+            .iter()
+            .filter(|m| m.applies(false))
+            .map(|m| {
+                let (size_chars, overlap_chars, vouch) = match m.guardrail.stream_output_policy() {
+                    StreamOutputPolicy::Window {
+                        size_chars,
+                        overlap_chars,
+                        hold_tail,
+                        ..
+                    } => (
+                        size_chars,
+                        overlap_chars,
+                        if hold_tail {
+                            WindowVouch::ReleasePoint
+                        } else if m.guardrail.rewrites_stream_window() {
+                            WindowVouch::Rewrites
+                        } else {
+                            WindowVouch::Scanned
+                        },
+                    ),
+                    _ => {
+                        let (size_chars, overlap_chars) = m
+                            .guardrail
+                            .stream_observe_window()
+                            .unwrap_or((size_chars, overlap_chars));
+                        (size_chars, overlap_chars, WindowVouch::Observes)
+                    }
+                };
+                StreamWindowMember {
+                    guardrail: Arc::new(GuardrailChain {
+                        members: vec![m.clone()],
+                        headroom: None,
+                        applied: Vec::new(),
+                        sink: self.sink.clone(),
+                        audit: self.audit.clone(),
+                    }),
+                    size_chars,
+                    overlap_chars,
+                    vouch,
+                }
+            })
+            .collect()
+    }
+
+    /// The earliest release point among the output members.
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.guardrail.runs_on_output())
+            .map(|m| m.guardrail.stream_release_point(text, upto))
+            .fold(upto, usize::min)
+    }
+
     fn runs_on_output(&self) -> bool {
         self.members.iter().any(|m| m.guardrail.runs_on_output())
     }
@@ -1198,7 +1267,16 @@ impl Guardrail for GuardrailChain {
     /// member moderates the previous member's masked output, mirroring
     /// `fold_redactions`; the first Bypass reason sticks. Counts merge.
     async fn moderate_input_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn moderate_input_segments_for_model(
@@ -1206,7 +1284,16 @@ impl Guardrail for GuardrailChain {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, model).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            None,
+            model,
+            None,
+        )
+        .await
     }
 
     async fn moderate_input_segments_in_turn(
@@ -1222,12 +1309,41 @@ impl Guardrail for GuardrailChain {
             true,
             Some(in_latest_turn),
             model,
+            None,
         )
         .await
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, false, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            None,
+            Some(stream_id),
+        )
+        .await
+    }
+
+    fn rewrites_stream_window(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.applies(false) && m.guardrail.rewrites_stream_window())
     }
 
     /// The check fold minus segment-moderating members — the pass those
@@ -1368,6 +1484,9 @@ async fn fold_segments(
     input: bool,
     in_latest_turn: Option<&[bool]>,
     model: Option<&str>,
+    // Set for a window of a streamed response
+    // ([`Guardrail::moderate_output_window`]).
+    stream_id: Option<&str>,
 ) -> SegmentsOutcome {
     let phase = if input { "input" } else { "output" };
     let mut masked: Option<Vec<String>> = None;
@@ -1402,9 +1521,30 @@ async fn fold_segments(
             m.guardrail
                 .moderate_input_segments_for_model(src, model)
                 .await
+        } else if let Some(id) = stream_id {
+            m.guardrail.moderate_output_window(src, id).await
         } else {
             m.guardrail.moderate_output_segments(src).await
         };
+        // The relay releases a window's text with the mask in place of the
+        // original or not at all: a mask it cannot place is a block.
+        if stream_id.is_some() && !outcome.verdict.is_block() {
+            if let Some(why) = outcome
+                .masked
+                .as_ref()
+                .and_then(|new| unplaceable_mask(src, new))
+            {
+                tracing::warn!(
+                    guardrail_name = %m.name,
+                    why,
+                    "streamed-output mask cannot be written back; blocking instead of releasing the original",
+                );
+                outcome.verdict =
+                    GuardrailVerdict::block(format!("mask cannot be written back ({why})"));
+                outcome.masked = None;
+                outcome.counts.clear();
+            }
+        }
         // Report the mask the fold will ACCEPT, not the one the member
         // returned: a drifted-length mask is refused below and the
         // originals are kept, so recording it as applied would put
@@ -1486,6 +1626,20 @@ async fn fold_segments(
     }
 }
 
+/// Why a window's `masked` cannot be written back over `texts`, if it
+/// cannot: a slot count other than the texts', or a slot whose rewrite does
+/// not align with its text ([`crate::align_rewrite`]).
+fn unplaceable_mask(texts: &[String], masked: &[String]) -> Option<&'static str> {
+    if masked.len() != texts.len() {
+        return Some("slot count");
+    }
+    texts
+        .iter()
+        .zip(masked)
+        .any(|(t, m)| crate::align_rewrite(t, m).is_none())
+        .then_some("unaligned rewrite")
+}
+
 /// Fold `text` through each member's redactor, merging counts. `None`
 /// when no member changed anything.
 fn fold_redactions<'a>(
@@ -1540,6 +1694,57 @@ mod tests {
     use crate::{KeywordBlocklist, KeywordRule};
     use aisix_gateway::{ChatMessage, FinishReason, Role, UsageStats};
 
+    /// Each output member of a window chain keeps its own window; one that
+    /// holds nothing observes on the folded window and vouches for nothing.
+    #[test]
+    fn window_members_keep_their_own_windows() {
+        struct Policy(StreamOutputPolicy);
+        #[async_trait]
+        impl Guardrail for Policy {
+            fn name(&self) -> &'static str {
+                "policy"
+            }
+            fn stream_output_policy(&self) -> StreamOutputPolicy {
+                self.0.clone()
+            }
+        }
+        let window = |size_chars, overlap_chars, hold_tail| {
+            Arc::new(Policy(StreamOutputPolicy::Window {
+                size_chars,
+                overlap_chars,
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+                hold_tail,
+            })) as Arc<dyn Guardrail>
+        };
+        let chain = GuardrailChain::new(vec![
+            window(256, 64, true),
+            window(2_000, 128, false),
+            Arc::new(Policy(StreamOutputPolicy::EndOfStreamCheck)),
+        ]);
+        let members: Vec<_> = chain
+            .stream_window_members()
+            .into_iter()
+            .map(|m| (m.size_chars, m.overlap_chars, m.vouch))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                (256, 64, WindowVouch::ReleasePoint),
+                (2_000, 128, WindowVouch::Scanned),
+                (256, 128, WindowVouch::Observes),
+            ]
+        );
+        let full = GuardrailChain::new(vec![
+            window(256, 64, true),
+            Arc::new(Policy(StreamOutputPolicy::BufferFull {
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+            })),
+        ]);
+        assert!(full.stream_window_members().is_empty());
+    }
+
     /// #1029: on an equal cap the entry names the member that runs first,
     /// and a windowed member never set the cap, so it is never named.
     #[test]
@@ -1577,6 +1782,7 @@ mod tests {
                         overlap_chars: 2,
                         max_buffer_bytes: 8_192,
                         on_exceeded_fail_open: false,
+                        hold_tail: false,
                     },
                 ),
                 member("tied-first", full()),
