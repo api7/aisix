@@ -11,9 +11,11 @@ import {
   SeedClient,
   scrapeMetrics,
   spawnApp,
+  startAigMock,
   startOpenAiUpstream,
   sumMetric,
   waitConfigPropagation,
+  type AigMock,
   type MetricSample,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -188,8 +190,22 @@ const RESPONSES_SLOW = [
   }),
 ];
 
+// A response shorter than a remote row's window: held whole until the end of
+// the stream, where the row's last scan and the pass over the held frames
+// run.
+const ANTHROPIC_SHORT = [
+  ANTHROPIC_SLOW[0]!,
+  ANTHROPIC_SLOW[1]!,
+  ...Array.from({ length: 4 }, () => ANTHROPIC_SLOW[2]!),
+  ...ANTHROPIC_SLOW.slice(-3),
+];
+const RESPONSES_SHORT = [RESPONSES_SLOW[0]!, ...Array.from({ length: 4 }, () => RESPONSES_SLOW[1]!), RESPONSES_SLOW.at(-1)!];
+// How long the remote row takes to answer the pass at the end.
+const END_PASS_MS = 3_000;
+
 describe("memory observability", () => {
   let app: SpawnedApp | undefined;
+  let aig: AigMock | undefined;
   let dumpDir = "";
   const upstreams: OpenAiUpstream[] = [];
   let etcdReachable = false;
@@ -226,7 +242,7 @@ describe("memory observability", () => {
       display: string,
       provider: "openai" | "anthropic",
       opts: Parameters<typeof startOpenAiUpstream>[0],
-      guarded: boolean,
+      guarded: boolean | string,
       pkExtra: Record<string, unknown> = {},
     ) => {
       const upstream = await startOpenAiUpstream(opts);
@@ -243,7 +259,7 @@ describe("memory observability", () => {
         model_name: provider === "openai" ? "gpt-4o-mini" : "claude-3-5-haiku-20241022",
         provider_key_id: pk.id,
       });
-      if (guarded) await seed.attachGuardrailToModel(hold.id, m.id);
+      if (guarded) await seed.attachGuardrailToModel(typeof guarded === "string" ? guarded : hold.id, m.id);
       return upstream;
     };
     await model("mem-chat", "openai", { streamEvents: CHAT_SLOW, eventDelayMs: 100 }, true);
@@ -266,6 +282,29 @@ describe("memory observability", () => {
       },
       false,
     );
+    aig = await startAigMock({ sessionlessDelayMs: END_PASS_MS });
+    const endPass = await seed.createGuardrail(
+      {
+        name: "mem-end-pass",
+        enabled: true,
+        hook_point: "output",
+        kind: "aliyun_ai_guardrail",
+        region: "cn-shanghai",
+        endpoint: aig.baseUrl,
+        access_key_id: "LTAI_E2E",
+        access_key_secret: "e2e-secret",
+        stream_processing_mode: "window",
+        window_size: 2_000,
+        window_overlap_size: 0,
+      },
+      { attach: false },
+    );
+    for (const [display, provider, events] of [
+      ["mem-msg-native-end", "anthropic", ANTHROPIC_SHORT],
+      ["mem-resp-native-end", "openai", RESPONSES_SHORT],
+    ] as const) {
+      await model(display, provider, { streamEvents: [...events] }, endPass.id);
+    }
     const ptUpstream = await startOpenAiUpstream({ streamEvents: CHAT_SLOW, eventDelayMs: 100 });
     upstreams.push(ptUpstream);
     const ptKey = await seed.createProviderKey({
@@ -297,6 +336,8 @@ describe("memory observability", () => {
         "mem-resp-native",
         "mem-resp-bridge",
         "mem-slow",
+        "mem-msg-native-end",
+        "mem-resp-native-end",
       ],
       allowed_routes: ["*"],
     });
@@ -307,6 +348,7 @@ describe("memory observability", () => {
   afterAll(async () => {
     await app?.exit();
     await Promise.all(upstreams.map((u) => u.close()));
+    await aig?.close();
     if (dumpDir) await rm(dumpDir, { recursive: true, force: true });
   });
 
@@ -469,6 +511,29 @@ describe("memory observability", () => {
     const done = await inFlight;
     expect(done.status).toBe(200);
     expect(done.text).toContain(TEXT);
+    await pollMetrics(app!, (s) => holdbackBytes(s) === 0, "the hold-back gauge back at zero");
+  });
+
+  test.for([
+    ["messages native", "/v1/messages", { model: "mem-msg-native-end", stream: true, max_tokens: 64, messages: [{ role: "user", content: "go" }] }],
+    ["responses native", "/v1/responses", { model: "mem-resp-native-end", stream: true, input: "go" }],
+  ] as const)("%s: bytes held through the pass at the end of the stream are counted", async ([, path, body], ctx) => {
+    if (!ready(ctx)) return;
+    await pollMetrics(app!, (s) => holdbackBytes(s) === 0, "an idle hold-back gauge");
+    const from = aig!.requests.length;
+    const inFlight = post(path, body).then(async (res) => ({ status: res.status, text: await res.text() }));
+    // The remote row's answer to the pass at the end is held back; the
+    // frames it is about are still with the gateway meanwhile.
+    const deadline = Date.now() + 10_000;
+    while (!aig!.requests.slice(from).some((r) => r.sessionId === undefined)) {
+      expect(Date.now(), "the pass at the end of the stream").toBeLessThan(deadline);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const during = holdbackBytes(await scrapeMetrics(app!.metricsUrl));
+    const done = await inFlight;
+    expect(done.status).toBe(200);
+    expect(done.text).toContain(TEXT);
+    expect(during).toBeGreaterThan(4 * TEXT.length);
     await pollMetrics(app!, (s) => holdbackBytes(s) === 0, "the hold-back gauge back at zero");
   });
 

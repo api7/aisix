@@ -21,6 +21,12 @@ export interface AigMockRequest {
   raw: string;
 }
 
+export interface AigMockOptions {
+  /** Delay the answer to a call that carries no `sessionId` (the pass at a
+   * stream's end, or a non-streamed check). */
+  sessionlessDelayMs?: number;
+}
+
 export interface AigMock {
   baseUrl: string;
   requests: AigMockRequest[];
@@ -33,7 +39,7 @@ export interface AigMock {
 // response shape with an overall Data.Suggestion. It does NOT verify the
 // signature — signature correctness is pinned by a known-vector unit
 // test in the dispatcher crate.
-export async function startAigMock(): Promise<AigMock> {
+export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> {
   const requests: AigMockRequest[] = [];
   const server: Server = createServer((req, res) => {
     let raw = "";
@@ -100,7 +106,7 @@ export async function startAigMock(): Promise<AigMock> {
                 },
               ],
             };
-      res.end(
+      const answer = () => res.end(
         JSON.stringify({
           Code: 200,
           Message: "OK",
@@ -111,6 +117,8 @@ export async function startAigMock(): Promise<AigMock> {
           },
         }),
       );
+      if (sessionId === undefined && opts.sessionlessDelayMs) setTimeout(answer, opts.sessionlessDelayMs);
+      else answer();
     });
   });
   const port = await pickFreePort();

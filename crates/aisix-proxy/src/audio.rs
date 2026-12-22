@@ -1367,7 +1367,7 @@ impl TranscriptWindow {
             };
             self.hold.scan_rest(&synth).await
         };
-        let mut held = self.hold.take_held();
+        let (mut held, _held_share) = self.hold.take_held_counted();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
                 rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));

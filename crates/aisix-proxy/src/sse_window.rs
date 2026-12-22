@@ -528,6 +528,14 @@ impl FrameWindow {
         self.pending.drain(..).flat_map(|h| h.raw).collect()
     }
 
+    /// [`Self::take_held`] for the end-of-stream pass, with the held bytes'
+    /// share of the hold-back gauge: the caller keeps the frames until the
+    /// pass ends, and gives the share back when it drops it.
+    pub(crate) fn take_held_counted(&mut self) -> (Vec<u8>, crate::held_content::HeldBytes) {
+        let gauge = std::mem::take(&mut self.gauge);
+        (self.pending.drain(..).flat_map(|h| h.raw).collect(), gauge)
+    }
+
     /// The held frames `raw`, as the end-of-stream pass left them, ready to
     /// go out: each frame repeating a channel's whole text reads as the
     /// client received that channel, whether that pass left it as the

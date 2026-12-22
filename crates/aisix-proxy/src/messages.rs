@@ -5163,7 +5163,7 @@ where
                     let (verdict, hits) =
                         rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
                     guard.usage().monitor_hits.extend(hits);
-                    let mut held = w.take_held();
+                    let (mut held, _held_share) = w.take_held_counted();
                     let original = held.clone();
                     let mut seg_counts = crate::redact::RedactionCounts::new();
                     let mut seg_hits = Vec::new();

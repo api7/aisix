@@ -4026,7 +4026,7 @@ impl VerbatimWindow {
         let model = self.upstream_model.clone();
         let synth = |t: String| crate::guardrail_stream::synth_chat_response(&model, t);
         let rest = self.hold.scan_rest(&synth).await;
-        let mut held = self.hold.take_held();
+        let (mut held, _held_share) = self.hold.take_held_counted();
         let original = held.clone();
         if rest.is_some() || !held.is_empty() {
             let (verdict, hits) =
