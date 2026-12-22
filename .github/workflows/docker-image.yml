@@ -44,8 +44,12 @@ name: docker-image
 # :latest-fips, :ci-test-<shortsha>-fips, :<dispatch tag>-fips) for the
 # build whose TLS and own cryptography run on the AWS-LC FIPS module
 # (`scripts/build-image-binary.sh <mode> fips`). Same Dockerfile, same base,
-# same build mode; each variant is its own pair of legs, scan and manifest
+# same build mode; each variant is its own pair of legs, scans and manifest
 # list, and moves :latest-fips exactly when the default variant moves :latest.
+# A `-fips` job never holds back the default images: its failure stops only
+# the `-fips` tags (`continue-on-error` on those jobs, and `merge` checking
+# its own variant's builds and scans), and a release missing them is caught
+# by the release runbook.
 # The Admin API OpenAPI document is published by its own `openapi` job, which
 # never logs in to a registry: it compiles the workspace, and so runs every
 # dependency's build script, with no registry credential on the runner.
@@ -117,6 +121,7 @@ jobs:
             platform: linux/arm64
             variant: fips
             suffix: "-fips"
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     # A PGO build (#967) compiles the workspace twice (instrumented +
     # optimized) with a training run in between, from a cold cache: only
     # stable release tags take that path (see "Decide build mode"), but the
@@ -589,6 +594,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     strategy:
       fail-fast: false
       matrix:
@@ -629,6 +635,21 @@ jobs:
           format: table
           trivyignores: .trivyignore
 
+      # What `merge` checks before tagging this variant: a `-fips` scan may
+      # fail without failing the run, so its result has to travel by name.
+      - name: Record the passed scan
+        run: |
+          mkdir -p "${{ runner.temp }}/scanned"
+          echo "${{ matrix.arch }}" > "${{ runner.temp }}/scanned/${{ matrix.arch }}"
+
+      - name: Upload the scan record
+        uses: actions/upload-artifact@v7
+        with:
+          name: scanned-${{ matrix.variant }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/scanned/*
+          if-no-files-found: error
+          retention-days: 1
+
   # Tagging happens here and nowhere else: one manifest list per registry,
   # carrying the full tag set, assembled from the per-architecture digests
   # both legs pushed. Signing moved here with it — it is per-image, not
@@ -638,6 +659,7 @@ jobs:
     needs: [build, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     strategy:
       fail-fast: false
       matrix:
@@ -660,6 +682,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Download the scan records
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/scanned
+          pattern: scanned-${{ matrix.variant }}-*
           merge-multiple: true
 
       - name: Download the tag set
@@ -699,6 +728,16 @@ jobs:
           archs="$(cat -- * | sort -u | paste -sd,)"
           echo "digests: $(ls | tr '\n' ' ')-> ${archs}"
           test "$archs" = "amd64,arm64"
+
+      # Each architecture's image passed its scan. Without this, a `-fips`
+      # leg whose scan failed would still reach the tags.
+      - name: Verify both architectures passed the scan
+        working-directory: ${{ runner.temp }}/scanned
+        run: |
+          set -eu
+          scanned="$(cat -- * 2>/dev/null | sort -u | paste -sd,)"
+          echo "scanned: ${scanned}"
+          test "$scanned" = "amd64,arm64"
 
       # Decided here, immediately before tagging, rather than when the build
       # started (a PGO build takes over an hour, and a higher tag can land
