@@ -76,6 +76,12 @@ impl HeldBuffer {
         self.content > max_buffer_bytes
             || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
+
+    /// [`Self::exceeds`] leaving out `content` bytes another cap bounds.
+    pub(crate) fn exceeds_besides(&self, content: usize, max_buffer_bytes: usize) -> bool {
+        self.content.saturating_sub(content) > max_buffer_bytes
+            || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+    }
 }
 
 /// Raw bytes held back right now, across every stream in the process.

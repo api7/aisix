@@ -433,9 +433,14 @@ impl ChunkWindow {
         // What is held counts against the cap when tool calls are held to
         // the end, or behind a call whose arguments are still streaming:
         // that hold lasts until the call completes, however many windows
-        // pass meanwhile.
+        // pass meanwhile. The streaming arguments themselves are bounded by
+        // the tool-call text cap, so they are left out here.
         let over = self.cap.filter(|(cap, _)| {
-            self.held.exceeds(*cap) && (self.hold_tools || rendered(&mut scan).1 < tool_text_len)
+            self.held.exceeds(*cap)
+                && (self.hold_tools || {
+                    let streaming = tool_text_len.saturating_sub(rendered(&mut scan).1);
+                    streaming > 0 && self.held.exceeds_besides(streaming, *cap)
+                })
         });
         if let Some((max_buffer_bytes, fail_open)) = over {
             return WindowStep::OverCap {

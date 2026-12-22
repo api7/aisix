@@ -850,9 +850,14 @@ impl FrameWindow {
         // What is held counts against the cap when tool calls are held to
         // the end, or behind a call whose arguments are still streaming:
         // that hold lasts until the call completes, however many windows
-        // pass meanwhile.
+        // pass meanwhile. The streaming arguments themselves are bounded by
+        // the tool-call text cap, so they are left out here.
         if let Some((max_buffer_bytes, fail_open)) = self.cap.filter(|(cap, _)| {
-            self.held.exceeds(*cap) && (self.hold_tools || self.behind_streaming_call())
+            self.held.exceeds(*cap)
+                && (self.hold_tools
+                    || self
+                        .streaming_arguments_len()
+                        .is_some_and(|args| self.held.exceeds_besides(args, *cap)))
         }) {
             return FrameStep::OverCap {
                 max_buffer_bytes,
@@ -1042,10 +1047,14 @@ impl FrameWindow {
         self.sync_gauge();
     }
 
-    /// Whether a call whose arguments are still streaming holds back what
-    /// follows it: collecting has not stopped past a fail-open cap.
-    fn behind_streaming_call(&self) -> bool {
-        self.tool_text_cap.is_some() && self.tool_text.streaming_arguments().next().is_some()
+    /// The bytes of arguments still streaming, when a call carrying them
+    /// holds back what follows it: collecting has not stopped past a
+    /// fail-open cap.
+    fn streaming_arguments_len(&self) -> Option<usize> {
+        self.tool_text_cap.as_ref()?;
+        let mut streaming = self.tool_text.streaming_arguments().peekable();
+        streaming.peek()?;
+        Some(streaming.map(|(_, len)| len).sum())
     }
 
     /// The cap counts what is still held, not what has gone out.
