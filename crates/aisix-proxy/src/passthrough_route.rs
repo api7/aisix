@@ -7381,8 +7381,8 @@ impl RouteTelemetry {
 
     /// Record the guardrail refusal that ended a streamed relay after its
     /// head went out, with the text of the error frame it ends on. The
-    /// stream keeps its status; the refusal names the event over any
-    /// upstream failure recorded before it.
+    /// refusal sets the event's status and names it over any upstream
+    /// failure recorded before it.
     fn record_refusal(&mut self, guardrail_name: Option<&str>, unavailable: Option<&str>) {
         if self.guardrail_blocked {
             return;
@@ -7439,8 +7439,13 @@ impl RouteTelemetry {
         // to the request, so record the same 499 the typed streaming
         // endpoints do rather than a success the caller never received.
         // One an upstream failure ended records that failure's status
-        // instead, unless a guardrail refused it.
-        match self.failure_status.filter(|_| !self.guardrail_blocked) {
+        // instead, and one a guardrail refused the 422 the typed streaming
+        // endpoints record for it.
+        match self.failure_status {
+            _ if self.guardrail_blocked => {
+                self.status =
+                    crate::attempt::guarded_stream_status(true, self.stream_reached_end, None)
+            }
             Some(status) => self.status = status,
             None if self.streaming && !self.stream_reached_end => {
                 self.status = crate::CLIENT_CLOSED_REQUEST

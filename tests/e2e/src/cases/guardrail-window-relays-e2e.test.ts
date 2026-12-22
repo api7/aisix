@@ -121,6 +121,17 @@ const responsesFrames = (parts: string[], reasoning: string[] = []) => {
   ];
 };
 
+const geminiFrames = (parts: string[]) =>
+  parts.map(
+    (text, i) =>
+      `data: ${JSON.stringify({
+        candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, ...(i === parts.length - 1 ? { finishReason: "STOP" } : {}) }],
+        usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 50, totalTokenCount: 55 },
+        modelVersion: "gemini-upstream",
+        responseId: "gemini-relays",
+      })}\n\n`,
+  );
+
 const transcriptFrames = (parts: string[]) => [
   ...parts.map((delta) => `data: ${JSON.stringify({ type: "transcript.text.delta", delta })}\n\n`),
   `data: ${JSON.stringify({ type: "transcript.text.done", text: parts.join(""), usage: { type: "tokens", input_tokens: 5, output_tokens: 50, total_tokens: 55 } })}\n\n`,
@@ -142,10 +153,13 @@ const at = (v: unknown, ...path: string[]) =>
 
 interface Relay {
   provider: "openai" | "anthropic";
-  apis?: Record<string, never>;
+  apis?: Record<string, Record<string, never>>;
+  /** Appended to the upstream's base URL instead of `/v1`. */
+  apiBase?: string;
+  model?: string;
   route?: boolean;
   frames: (parts: string[], reasoning?: string[]) => string[];
-  path: string;
+  path: string | ((model: string) => string);
   body: (model: string) => RequestInit["body"];
   text: (events: Ev[]) => string;
   done: (events: Ev[]) => boolean;
@@ -230,6 +244,28 @@ const RELAYS: Record<string, Relay> = {
     text: (ev) => ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string).join(""),
     done: (ev) => ev.some((e) => e.type === "transcript.text.done"),
     refusal: openAiRefusal,
+  },
+  chat: {
+    provider: "openai",
+    frames: chatFrames,
+    path: "/v1/chat/completions",
+    body: (model) => json({ model, stream: true, messages: [{ role: "user", content: "report" }] }),
+    text: chatText,
+    done: (ev) => ev.some((e) => at(e, "choices", "0", "finish_reason") === "stop"),
+    refusal: openAiRefusal,
+  },
+  // The native Gemini ingress, relayed to a Gemini upstream as is.
+  gemini: {
+    provider: "openai",
+    apis: { gemini: {} },
+    apiBase: "/v1beta",
+    model: "gemini-upstream",
+    frames: geminiFrames,
+    path: (model) => `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: () => json({ contents: [{ role: "user", parts: [{ text: "report" }] }] }),
+    text: (ev) => ev.map((e) => (at(e, "candidates", "0", "content", "parts", "0", "text") as string | undefined) ?? "").join(""),
+    done: (ev) => ev.some((e) => at(e, "candidates", "0", "finishReason") === "STOP"),
+    refusal: (ev) => expect(at(ev.at(-1), "error")).toBeDefined(),
   },
   route: {
     provider: "openai",
@@ -359,13 +395,13 @@ async function seedCases(
       display_name: `${alias}-pk`,
       api_key: "sk-mock",
       ...(relay.provider === "anthropic" ? { provider: "anthropic", adapter: "anthropic" } : {}),
-      api_base: relay.provider === "anthropic" || relay.route ? up.baseUrl : `${up.baseUrl}/v1`,
+      api_base: relay.provider === "anthropic" || relay.route ? up.baseUrl : `${up.baseUrl}${relay.apiBase ?? "/v1"}`,
       ...(relay.apis ? { apis: relay.apis } : {}),
     });
     const model = await seed.createModel({
       display_name: alias,
       provider: relay.provider,
-      model_name: relay.provider === "anthropic" ? "claude-3-5-haiku-20241022" : "gpt-4o-mini",
+      model_name: relay.model ?? (relay.provider === "anthropic" ? "claude-3-5-haiku-20241022" : "gpt-4o-mini"),
       provider_key_id: pk.id,
     });
     const route = relay.route
@@ -398,7 +434,8 @@ async function seedCases(
 
 const send = (app: SpawnedApp, alias: string, relay: Relay, prompt?: string) => {
   const body = relay.body(alias);
-  const path = relay.route ? `/pt-window-${alias}${relay.path}` : relay.path;
+  const own = typeof relay.path === "string" ? relay.path : relay.path(alias);
+  const path = relay.route ? `/pt-window-${alias}${own}` : own;
   const headers: Record<string, string> = { authorization: `Bearer ${CALLER}`, "x-api-key": CALLER };
   if (typeof body === "string") headers["content-type"] = "application/json";
   return fetch(`${app.proxyUrl}${path}`, {
@@ -634,6 +671,12 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     const dropped = relay.frames(pieces(text(`Reach ${EMAIL}`), 7));
     cases[`${r}-error`] = { relay: r, frames: dropped, rows: [ROW], disconnect: dropped.length - 3 };
   }
+  // A block-only row, so the passthrough route (which cannot mask) refuses
+  // on the token too; recorded, not captured.
+  const BLOCK_ROW = () => ({ kind: "pii", detectors: [{ type: "jwt", action: "block" }], window_size: 24, window_overlap_size: 4 });
+  for (const r of ["chat", "gemini", "route"]) {
+    cases[`${r}-status`] = { relay: r, frames: RELAYS[r]!.frames(pieces(`${FILLER}The token ${JWT} ends it. ${FILLER}`, 7)), rows: [BLOCK_ROW] };
+  }
   // Tool-call arguments past a fail-open cap go out unscanned, on the
   // record. A block-only row holds no text tail, so only the arguments it
   // collects for its end-of-stream scan reach the cap.
@@ -697,18 +740,30 @@ describe("window mode: the content capture of a stopped stream holds no masked v
     expect(log.get("guardrail_blocked") ?? "false").toBe("false");
   });
 
-  test.for(WINDOWED)("%s: a refused stream is recorded as a guardrail block", async (r, ctx) => {
+  // The caller already has the 200 head and reads the refusal in-stream; the
+  // request is recorded as the 422 a refused non-streamed response gets.
+  const REFUSED = [...WINDOWED.map((r) => `${r}-block`), "chat-status", "gemini-status", "route-status"];
+  test.for(REFUSED)("%s: a refused stream is recorded as a 422 guardrail block", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
-    const alias = `${r}-block`;
-    const res = await send(env.app, alias, RELAYS[r]!);
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const res = await send(env.app, alias, relay);
     expect(res.status).toBe(200);
-    await new Reader(res.body!.getReader()).rest();
-    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(JWT);
+    expect(relay.done(sse.events())).toBe(false);
+    const log = await waitForSlsLog(
+      sls,
+      LOGSTORE,
+      (l) => l.get("requested_model") === alias || l.get("passthrough_route_name") === `${alias}-route`,
+      alias,
+    );
     expect(log.get("guardrail_blocked")).toBe("true");
     expect(log.get("error_class")).toBe("content_filter");
+    expect(log.get("status_code")).toBe("422");
   });
 
-  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen")))("(f) %s", async (alias, ctx) => {
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-status")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;

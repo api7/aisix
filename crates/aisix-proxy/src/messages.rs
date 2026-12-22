@@ -1685,9 +1685,9 @@ async fn anthropic_passthrough_dispatch(
                     downstream_latency_ms: usage.downstream_latency_ms,
                 };
                 let attempt_elapsed = attempt_started.elapsed();
-                let terminal_status = anthropic_stream_status(
-                    usage.reached_end,
+                let terminal_status = crate::attempt::guarded_stream_status(
                     usage.guardrail_blocked,
+                    usage.reached_end,
                     usage.failure.as_ref(),
                 );
                 let snap_c = state_c.snapshot.load();
@@ -1713,14 +1713,11 @@ async fn anthropic_passthrough_dispatch(
                     // happened, so the event is emitted either way — only
                     // its outcome differs.
                     //
-                    // A guardrail refusal is not an abandonment, whatever
-                    // `reached_end` says: the hold-back-overflow arm returns
-                    // mid-stream, so the flag is the only thing that tells
-                    // "the gateway ended this" from "the caller went away".
-                    // chat.rs reaches 200 here by `break`ing to its
-                    // end-of-upstream marker instead; same answer, and this
-                    // way `reached_end` keeps meaning what it says
-                    // (AISIX-Cloud#1428).
+                    // A guardrail refusal is a 422, not an abandonment,
+                    // whatever `reached_end` says: the hold-back-overflow
+                    // arm returns mid-stream, so the flag is the only thing
+                    // that tells "the gateway ended this" from "the caller
+                    // went away".
                     //
                     // An upstream failure after the headers — a transport
                     // error, a read timeout, an in-band `error` event — is
@@ -2646,9 +2643,9 @@ async fn cross_provider_dispatch(
                     downstream_latency_ms: comp.downstream_latency_ms,
                 };
                 let attempt_elapsed = attempt_started_for_telem.elapsed();
-                let terminal_status = anthropic_stream_status(
-                    comp.reached_end,
+                let terminal_status = crate::attempt::guarded_stream_status(
                     comp.guardrail_blocked,
+                    comp.reached_end,
                     comp.failure.as_ref(),
                 );
                 let snap_telem = state_for_telem.snapshot.load();
@@ -3548,21 +3545,6 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
-    }
-}
-
-/// The usage-event status of a `/v1/messages` stream. A guardrail refusal
-/// stays a `200` whatever `reached_end` says (AISIX-Cloud#1428); otherwise see
-/// [`crate::attempt::stream_status`].
-fn anthropic_stream_status(
-    reached_end: bool,
-    guardrail_blocked: bool,
-    failure: Option<&crate::attempt::StreamFailure>,
-) -> u16 {
-    if guardrail_blocked {
-        200
-    } else {
-        crate::attempt::stream_status(reached_end, failure)
     }
 }
 
@@ -7997,14 +7979,9 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     /// refuses must be recorded as a guardrail block.
     ///
     /// The refusal happens after the response head is out, so the caller
-    /// gets a 200 followed by a terminal `error` frame — and the usage row,
-    /// which is emitted from the stream's Drop guard, therefore also
-    /// carries 200 with the upstream's tokens. Everything about it read as
-    /// a clean delivery: the request was refused, the held content dropped,
-    /// and neither the row's status nor its flag said so. `guardrail_blocked`
-    /// is the only field that can — the status must stay 200 because that
-    /// is what the caller was actually sent, which is the same shape
-    /// `/v1/chat/completions` records.
+    /// gets a 200 followed by a terminal `error` frame; the usage row records
+    /// the refusal as a `422` marked `guardrail_blocked`, with the upstream's
+    /// tokens, as a refused non-streamed response is recorded.
     ///
     /// Both streaming relays are driven, because each accumulates into its
     /// own struct and so needed the flag wired separately: the Anthropic
@@ -8101,10 +8078,9 @@ data: [DONE]\n\n";
             // customer was charged for would be the wrong repair.
             assert_eq!(event.prompt_tokens, 11, "{relay}");
             assert_eq!(event.completion_tokens, 9, "{relay}");
-            // A refusal is not an abandonment. Both relays report the 200 the
-            // caller's response head already committed, which is what
-            // `/v1/chat/completions` records for the same event.
-            assert_eq!(event.status_code, 200, "{relay}");
+            // A refusal is recorded as the 422 a refused non-streamed
+            // response gets, not the 200 head the caller already received.
+            assert_eq!(event.status_code, 422, "{relay}");
         }
     }
 
@@ -8114,9 +8090,8 @@ data: [DONE]\n\n";
     ///
     /// This arm returns mid-stream, before the upstream-EOF marker, so
     /// `reached_end` stays false and the row used to report `499`: "the
-    /// caller went away". Nobody went away — the gateway refused. chat.rs
-    /// gets 200 here by `break`ing out to its EOF marker; this reaches the
-    /// same answer off the flag, which leaves `reached_end` meaning what its
+    /// caller went away". Nobody went away — the gateway refused, and the
+    /// row says so off the flag, which leaves `reached_end` meaning what its
     /// doc says.
     #[tokio::test]
     async fn streaming_holdback_overflow_is_a_block_not_an_abandonment() {
@@ -8507,15 +8482,15 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     }
 
     /// Every fail-closed arm reports the same way: the gateway ended this, so
-    /// it is a 200 carrying `guardrail_blocked`, not the 499 a client
+    /// it is a 422 carrying `guardrail_blocked`, not the 499 a client
     /// abandonment would produce (AISIX-Cloud#1428). Asserted per arm because
     /// each sets the flag itself — drop `guardrail_blocked = true` from any one
     /// of them and only its own test can notice.
     fn assert_refused_not_abandoned(event: &aisix_obs::UsageEvent) {
         assert!(event.guardrail_blocked, "a refusal is a guardrail block");
         assert_eq!(
-            event.status_code, 200,
-            "a fail-closed refusal is not a client abandonment"
+            event.status_code, 422,
+            "a fail-closed refusal is a guardrail block, not a client abandonment"
         );
     }
 

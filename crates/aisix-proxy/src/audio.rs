@@ -2164,7 +2164,8 @@ async fn multipart_dispatch(
                         w.latency_ms = crate::attempt::ms_since(attempt_started);
                         w
                     });
-                    let status = crate::attempt::stream_status(
+                    let status = crate::attempt::guarded_stream_status(
+                        guardrail_blocked,
                         outcome.reached_end,
                         outcome.failure.as_ref(),
                     );

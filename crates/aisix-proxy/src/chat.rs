@@ -5595,15 +5595,14 @@ impl crate::attempt::RecordsStreamRefusal for StreamCompletion {
     }
 }
 
-/// The terminal usage-event status of a chat stream. A guardrail block keeps
-/// what it recorded before upstream failures were told apart: `200` once the
-/// stream ran to its end, `499` if the caller left first.
+/// The terminal usage-event status of a chat stream; see
+/// [`crate::attempt::guarded_stream_status`].
 fn stream_terminal_status(comp: &StreamCompletion) -> u16 {
-    if comp.guardrail_blocked {
-        crate::attempt::stream_status(comp.reached_end, None)
-    } else {
-        crate::attempt::stream_status(comp.reached_end, comp.failure.as_ref())
-    }
+    crate::attempt::guarded_stream_status(
+        comp.guardrail_blocked,
+        comp.reached_end,
+        comp.failure.as_ref(),
+    )
 }
 
 /// Parameters needed to run output-guardrail evaluation at

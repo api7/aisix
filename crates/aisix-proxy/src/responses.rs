@@ -2155,11 +2155,11 @@ async fn responses_to_target(
                 // recorded as a 422 marked guardrail_blocked, as the
                 // cross-provider stream records one.
                 let guardrail_blocked = outcome.refusal.is_some();
-                let terminal_status = if guardrail_blocked {
-                    422
-                } else {
-                    crate::attempt::stream_status(usage.reached_end, usage.failure.as_ref())
-                };
+                let terminal_status = crate::attempt::guarded_stream_status(
+                    guardrail_blocked,
+                    usage.reached_end,
+                    usage.failure.as_ref(),
+                );
                 let snap_c = state_c.snapshot.load();
                 let pk_c = ResolvedPk::resolve(&snap_c, &provider_key_id_c);
                 // The window's masks join the input-side counts; the
@@ -2752,11 +2752,11 @@ async fn responses_cross_provider_to_target(
                 // non-streaming path so the Blocked tab + ledger see it. An
                 // abandoned stream is a 499, one an upstream failure ended
                 // carries that failure's status and error.
-                let status = if comp.guardrail_blocked {
-                    422
-                } else {
-                    crate::attempt::stream_status(comp.reached_end, comp.failure.as_ref())
-                };
+                let status = crate::attempt::guarded_stream_status(
+                    comp.guardrail_blocked,
+                    comp.reached_end,
+                    comp.failure.as_ref(),
+                );
                 let mut attempt_c = attempt_c;
                 if let Some(r) = comp.refusal.as_ref() {
                     r.apply_to(&mut attempt_c);
