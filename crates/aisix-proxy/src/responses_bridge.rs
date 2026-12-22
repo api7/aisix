@@ -6819,7 +6819,7 @@ mod tests {
     /// far.
     #[tokio::test]
     async fn a_failure_after_the_finish_reason_keeps_the_usage_reported_so_far() {
-        use aisix_gateway::BridgeError;
+        use aisix_gateway::{BridgeError, UpstreamWire};
         for failure in [
             BridgeError::Transport("unexpected EOF".into()),
             BridgeError::Timeout {
@@ -6827,6 +6827,12 @@ mod tests {
                 cause: String::new(),
             },
             BridgeError::UpstreamDecode("not a chunk".into()),
+            BridgeError::UpstreamInBand {
+                status: Some(502),
+                message: "overloaded".into(),
+                parsed: None,
+                wire: UpstreamWire::OpenAI,
+            },
         ] {
             let (events, comp) = relay(vec![
                 Ok(content_chunk("whole answer")),
