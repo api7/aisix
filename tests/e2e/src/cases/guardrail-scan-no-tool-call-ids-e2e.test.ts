@@ -361,15 +361,13 @@ describe("guardrails never scan a tool-call id", () => {
   for (const stream of [false, true]) {
     const mode = stream ? "streamed" : "buffered";
     for (const surface of surfaces) {
-      // A passthrough route reads its body on its own terms.
-      const byValue = !surface.path.startsWith("/ids-pt");
       // A fresh question: the only ids in play are the ones the upstream mints.
       test(`${surface.name} output (${mode})`, async (ctx) => {
         if (!etcdReachable || !app) return ctx.skip();
         const texts = await scanned(surface.path, { ...surface.body(false), stream });
         expectNoIds(texts);
         expect(texts.some((t) => t.includes("OUTARGMARK")), "output arguments scanned").toBe(true);
-        if (byValue) expectByValue(texts, "OUTARGMARK");
+        expectByValue(texts, "OUTARGMARK");
       });
 
       test(`${surface.name} input (${mode})`, async (ctx) => {
@@ -379,7 +377,7 @@ describe("guardrails never scan a tool-call id", () => {
         expect(texts.some((t) => t.includes(TOOL) && t.includes("INARGMARK")), "input name and arguments scanned").toBe(
           true,
         );
-        if (byValue) expectByValue(texts, "INARGMARK");
+        expectByValue(texts, "INARGMARK");
       });
     }
   }
@@ -424,5 +422,7 @@ describe("guardrails never scan a tool-call id", () => {
     expectNoIds(texts);
     expect(texts.some((t) => t.includes("INARGMARK")), "tool_use input scanned").toBe(true);
     expect(texts.some((t) => t.includes("OUTARGMARK")), "output tool_use input scanned").toBe(true);
+    expectByValue(texts, "INARGMARK");
+    expectByValue(texts, "OUTARGMARK");
   });
 });

@@ -2056,11 +2056,51 @@ fn decoded_json_string_values_vec_where(
         .filter(|out| !out.is_empty())
 }
 
+/// The string values of a typed carrier in order; a tool call's
+/// `arguments` among them read by value
+/// ([`aisix_gateway::tool_calls::arguments_scan_text`]).
+fn collect_carrier_values(body: &[u8]) -> Result<String, crate::json_splice::SpliceError> {
+    use crate::json_splice::PathSeg;
+    crate::json_splice::collect_scan_values_where(body, |path| {
+        Some(matches!(path.last(), Some(PathSeg::Key(k)) if k == "arguments"))
+    })
+}
+
+/// A tool call's arguments selected from source: `arguments` (a JSON string)
+/// or an Anthropic `input` (a JSON value), read by value — each parameter
+/// name, string value and number on a line of its own. A value serde cannot
+/// read (past its nesting limit) is read by its string values instead,
+/// under the bounded walker's limits.
+fn arguments_source_text(
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<String> {
+    if raw.get().trim_start().starts_with('"') {
+        let text = serde_json::from_str::<String>(raw.get()).ok()?;
+        return Some(aisix_gateway::tool_calls::arguments_scan_text(&text).into_owned());
+    }
+    match serde_json::from_str::<serde_json::Value>(raw.get()) {
+        Ok(value) => Some(aisix_gateway::tool_calls::arguments_value_scan_text(&value)),
+        Err(_) => decoded_json_string_values_including_empty(raw.get().as_bytes(), scan_error),
+    }
+}
+
+/// [`append_raw_top_level_strings`] for a tool call's `arguments`: each
+/// string value read by value.
+fn append_raw_top_level_arguments(out: &mut String, body: &[u8], key: &str) -> Option<()> {
+    for value in raw_top_level_values(body, key)? {
+        if let Ok(text) = serde_json::from_str::<String>(value.get()) {
+            append_scan_text(out, &aisix_gateway::tool_calls::arguments_scan_text(&text))?;
+        }
+    }
+    Some(())
+}
+
 fn decoded_json_string_values_including_empty(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
-    match crate::json_splice::collect_string_values(body) {
+    match collect_carrier_values(body) {
         Ok(values) => Some(values),
         Err(error) => {
             if scan_error.is_none() {
@@ -2087,7 +2127,7 @@ fn decoded_json_string_values_except_root_keys(
 ) -> Option<String> {
     let mut out = String::new();
     for value in raw_top_level_values_except(body, excluded)? {
-        match crate::json_splice::collect_string_values(value.get().as_bytes()) {
+        match collect_carrier_values(value.get().as_bytes()) {
             Ok(values) => append_scan_text(&mut out, &values)?,
             Err(error) => {
                 if scan_error.is_none() {
@@ -2840,13 +2880,7 @@ fn append_chat_request_content_strings(
                             return None;
                         };
                         for input in inputs {
-                            append_scan_text(
-                                out,
-                                &decoded_json_string_values_including_empty(
-                                    input.get().as_bytes(),
-                                    scan_error,
-                                )?,
-                            )?;
+                            append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
                         }
                     }
                     Some("thinking") => {
@@ -3084,7 +3118,11 @@ fn append_responses_item_strings(
     )?;
     for key in text_keys {
         for value in raw_top_level_values(item_body, key)? {
-            append_raw_text_value(out, &value, key == "content", scan_error)?;
+            if key == "arguments" {
+                append_scan_text(out, &arguments_source_text(&value, scan_error)?)?;
+            } else {
+                append_raw_text_value(out, &value, key == "content", scan_error)?;
+            }
         }
     }
     Some(())
@@ -3270,7 +3308,11 @@ fn append_chat_tool_call_strings(out: &mut String, tool_calls: &RawJson<'_>) -> 
                 }
                 let payload_body = payload.get().as_bytes();
                 append_raw_top_level_strings(out, payload_body, "name")?;
-                append_raw_top_level_strings(out, payload_body, field)?;
+                if *field == "arguments" {
+                    append_raw_top_level_arguments(out, payload_body, field)?;
+                } else {
+                    append_raw_top_level_strings(out, payload_body, field)?;
+                }
             }
         }
     }
@@ -3288,7 +3330,7 @@ fn append_chat_legacy_function_call_strings(
     }
     let function_body = function_call.get().as_bytes();
     append_raw_top_level_strings(out, function_body, "name")?;
-    append_raw_top_level_strings(out, function_body, "arguments")?;
+    append_raw_top_level_arguments(out, function_body, "arguments")?;
     Some(())
 }
 
@@ -3333,13 +3375,7 @@ fn append_anthropic_output_content_strings(
             Some("tool_use") => {
                 append_raw_top_level_strings(out, block_body, "name")?;
                 for input in raw_top_level_values(block_body, "input")? {
-                    append_scan_text(
-                        out,
-                        &decoded_json_string_values_including_empty(
-                            input.get().as_bytes(),
-                            scan_error,
-                        )?,
-                    )?;
+                    append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
                 }
             }
             Some(_) | None => {}
@@ -3543,9 +3579,8 @@ fn append_responses_output_item_strings(out: &mut String, item: &RawJson<'_>) ->
             }
         }
         Some("function_call" | "mcp_call") => {
-            for key in ["name", "arguments"] {
-                append_raw_top_level_strings(out, item_body, key)?;
-            }
+            append_raw_top_level_strings(out, item_body, "name")?;
+            append_raw_top_level_arguments(out, item_body, "arguments")?;
         }
         Some("custom_tool_call") => {
             for key in ["name", "input"] {
@@ -4676,6 +4711,20 @@ struct StreamContinuation {
     identity: String,
     identity_is_ambiguous: bool,
     text: String,
+}
+
+impl StreamContinuation {
+    /// Whether this carrier streams a tool call's JSON-encoded arguments,
+    /// read by value once joined: a Chat call's `function.arguments` (or the
+    /// legacy `function_call.arguments`), an Anthropic `input_json_delta`,
+    /// a Responses call's argument deltas and `arguments`.
+    fn carries_arguments(&self) -> bool {
+        let id = self.identity.as_str();
+        id == "arguments"
+            || id == "partial_json"
+            || id.ends_with(":arguments")
+            || id.contains("_arguments.delta\"")
+    }
 }
 
 enum SourceContinuations {
@@ -5883,7 +5932,10 @@ fn stream_guardrail_scan_text(
             .find(|candidate| candidate.key == continuation.key)
             .map(|candidate| candidate.text.as_str())
             .unwrap_or_default();
-        let candidate = format!("{tail}{}", continuation.text);
+        let mut candidate = format!("{tail}{}", continuation.text);
+        if continuation.carries_arguments() {
+            candidate = aisix_gateway::tool_calls::arguments_scan_text(&candidate).into_owned();
+        }
         if !candidate.is_empty() && scanned.insert(candidate.clone()) {
             text.push(candidate);
         }
