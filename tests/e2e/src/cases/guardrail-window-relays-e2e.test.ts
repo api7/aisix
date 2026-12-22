@@ -627,6 +627,7 @@ describe("window mode on every streaming relay", () => {
     await sse.rest();
     expect(sse.raw).not.toContain("output_buffer_exceeded");
     expect(relay.text(sse.events())).toBe(LONG_TEXT.replace(EMAIL, "[EMAIL_REDACTED]"));
+    expect(sse.raw).not.toContain(EMAIL);
     expect(relay.done(sse.events())).toBe(true);
   });
 

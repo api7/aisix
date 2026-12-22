@@ -318,10 +318,12 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls go out unscanned and text is still scanned by window. Counts
-    /// the assistant text and tool-call arguments that are held, and in
-    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where text is
+    /// still scanned by window but tool calls are no longer fully scanned.
+    /// Counts the assistant text and tool-call arguments that are held, and
+    /// held reasoning everywhere except in `window` mode on a native
+    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -456,10 +458,12 @@ pub struct AliyunTextModerationConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls go out unscanned and text is still scanned by window. Counts
-    /// the assistant text and tool-call arguments that are held, and in
-    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where text is
+    /// still scanned by window but tool calls are no longer fully scanned.
+    /// Counts the assistant text and tool-call arguments that are held, and
+    /// held reasoning everywhere except in `window` mode on a native
+    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -561,10 +565,12 @@ pub struct AliyunAiGuardrailConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls go out unscanned and text is still scanned by window. Counts
-    /// the assistant text and tool-call arguments that are held, and in
-    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where text is
+    /// still scanned by window but tool calls are no longer fully scanned.
+    /// Counts the assistant text and tool-call arguments that are held, and
+    /// held reasoning everywhere except in `window` mode on a native
+    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -682,10 +688,12 @@ pub struct PiiConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls go out unscanned and text is still scanned by window. Counts
-    /// the assistant text and tool-call arguments that are held, and in
-    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where text is
+    /// still scanned by window but tool calls are no longer fully scanned.
+    /// Counts the assistant text and tool-call arguments that are held, and
+    /// held reasoning everywhere except in `window` mode on a native
+    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
@@ -1184,10 +1192,12 @@ pub struct CustomConfig {
     /// refused, unless every one of those rows sets `on_buffer_exceeded` to
     /// `fail_open`; then what is held and the rest of the response go out
     /// with no further output scan and unmasked — except in `window` mode
-    /// with only blocking rows, outside passthrough routes, where the tool
-    /// calls go out unscanned and text is still scanned by window. Counts
-    /// the assistant text and tool-call arguments that are held, and in
-    /// `buffer_full` mode reasoning too; SSE and JSON framing is not counted.
+    /// with only blocking rows, outside passthrough routes, where text is
+    /// still scanned by window but tool calls are no longer fully scanned.
+    /// Counts the assistant text and tool-call arguments that are held, and
+    /// held reasoning everywhere except in `window` mode on a native
+    /// Anthropic Messages stream or a Responses stream relayed as is; SSE and
+    /// JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
     #[schemars(range(min = 1))]
     pub max_buffer_bytes: u64,
