@@ -1,0 +1,20 @@
+name: setup-fips-toolchain
+description: >-
+  Install what the `fips` build needs beyond the Rust toolchain: aws-lc-rs
+  compiles the AWS-LC FIPS module from source with CMake, and the module's
+  build runs Go programs. Installed explicitly rather than relying on what a
+  runner image happens to carry, so amd64 and arm64 build with the same
+  tools.
+runs:
+  using: composite
+  steps:
+    - name: install CMake and Go
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake golang-go
+        # The packaged Go, ahead of any Go the runner image puts on PATH.
+        dirname "$(readlink -f /usr/bin/go)" >> "$GITHUB_PATH"
+        cmake --version
+        /usr/bin/go version

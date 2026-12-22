@@ -344,6 +344,60 @@ jobs:
           # keep only as long as the downstream e2e job needs it.
           retention-days: 1
 
+  # The FIPS build (`--features fips`, which the `-fips` images ship): its own
+  # unit tests, and the acceptance spec run against that binary — FIPS mode
+  # on at startup, X25519MLKEM768 negotiated inbound, a TLSv1.3 +
+  # X25519MLKEM768 listener refusing classical-only clients.
+  fips:
+    name: FIPS build (unit + acceptance)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # What scripts/build-image-binary.sh builds the `-fips` images with: the
+      # AWS SDK's own crypto restricted to its AWS-LC FIPS backend.
+      RUSTFLAGS: "--cfg aws_sdk_fips_only"
+    services:
+      etcd:
+        image: ghcr.io/api7/etcd:v3.5.15
+        env:
+          ETCD_LISTEN_CLIENT_URLS: "http://0.0.0.0:2379"
+          ETCD_ADVERTISE_CLIENT_URLS: "http://0.0.0.0:2379"
+        ports: ["2379:2379"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: ./.github/actions/setup-fips-toolchain
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: fips
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build
+        run: cargo build --locked -p aisix-server --bin aisix --features fips
+      # The cases whose behaviour the build changes: sealed values that no
+      # longer open the earlier formats, and the groups the provider offers.
+      - name: unit tests
+        run: >-
+          cargo test --locked --features fips --lib
+          -p aisix-gateway -p aisix-proxy -p aisix-mcp -p aisix-provider-bedrock
+          -- job_ids reasoning_envelope user_oauth::session tls_policy upstream_tls
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11
+      - name: e2e install
+        working-directory: tests/e2e
+        run: pnpm install --frozen-lockfile
+      - name: acceptance
+        working-directory: tests/e2e
+        env:
+          AISIX_BIN: ${{ github.workspace }}/target/debug/aisix
+          AISIX_E2E_FIPS: "1"
+        run: pnpm exec vitest run src/cases/tls-fips-e2e.test.ts
+
   e2e:
     name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
     needs: [build-bin]

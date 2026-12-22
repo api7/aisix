@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn names_match_case_insensitively_and_keep_their_order() {
-        let policy = parse(&["SECP384R1", "x25519mlkem768", "X25519"]).unwrap();
+        let policy = parse(&["SECP384R1", "x25519mlkem768", "SecP256r1"]).unwrap();
         let names: Vec<_> = policy
             .provider(true)
             .kx_groups
@@ -348,7 +348,7 @@ mod tests {
             [
                 NamedGroup::secp384r1,
                 NamedGroup::X25519MLKEM768,
-                NamedGroup::X25519
+                NamedGroup::secp256r1
             ]
         );
     }
@@ -365,9 +365,20 @@ mod tests {
         assert_eq!(names, [NamedGroup::X25519MLKEM768]);
     }
 
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_group_outside_the_fips_module_is_not_offered() {
+        let err = parse(&["X25519MLKEM768", "x25519"]).unwrap_err();
+        assert!(
+            err.contains("upstream.tls.key_exchange_groups")
+                && err.contains("\"x25519\" is not offered"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn invalid_lists_name_the_key() {
-        let unknown = parse(&["x25519", "curve-nonsense"]).unwrap_err();
+        let unknown = parse(&["secp256r1", "curve-nonsense"]).unwrap_err();
         assert!(
             unknown.contains("upstream.tls.key_exchange_groups")
                 && unknown.contains("unknown key-exchange group"),

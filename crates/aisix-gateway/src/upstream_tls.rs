@@ -2311,7 +2311,13 @@ mod tests {
         let provider = classical_crypto_provider();
         assert!(!provider.kx_groups.is_empty());
         let names: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
-        assert!(names.contains(&rustls::NamedGroup::X25519), "{names:?}");
+        // X25519 is outside the FIPS module, so the FIPS build's classical
+        // groups are the NIST curves alone.
+        assert_eq!(
+            names.contains(&rustls::NamedGroup::X25519),
+            !crate::tls_policy::FIPS_BUILD,
+            "{names:?}"
+        );
         assert!(names.contains(&rustls::NamedGroup::secp256r1), "{names:?}");
         assert!(names.contains(&rustls::NamedGroup::secp384r1), "{names:?}");
         assert!(
