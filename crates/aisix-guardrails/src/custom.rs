@@ -418,7 +418,7 @@ impl CustomGuardrail {
         let embedder = self.embedder.clone();
         let embed_budget = self.budget;
 
-        let raw: Result<Option<String>, ScriptFailure> = context
+        let ran = context
             .async_with(async |ctx| {
                 install_host(
                     &ctx,
@@ -492,9 +492,17 @@ impl CustomGuardrail {
                     }
                 }
             })
-            .await
-            .map_err(|e| threw(&self.row_name, "job", e, deadline))
-            .and_then(|r| r);
+            .await;
+        let raw: Result<Option<String>, ScriptFailure> = match ran {
+            Ok(raw) => raw,
+            // A job the hook queued threw: log what it threw, which only the
+            // runtime still holds.
+            Err(e) if Instant::now() < deadline => {
+                let thrown = context.with(|ctx| job_exception(&ctx, &e)).await;
+                Err(threw(&self.row_name, "job", thrown, deadline))
+            }
+            Err(e) => Err(threw(&self.row_name, "job", e, deadline)),
+        };
 
         match raw? {
             None => Ok(ScriptOutcome::NotExported),
@@ -1155,6 +1163,18 @@ fn fetch_error(message: String) -> String {
     .unwrap_or_else(|_| r#"{"error":"fetch failed"}"#.to_owned())
 }
 
+/// What a failed queued job threw, as a caught throw reads; the engine's
+/// fixed text when the runtime no longer holds it.
+fn job_exception(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::JobError) -> String {
+    match err.into_value(ctx) {
+        Ok(value) => match value.clone().into_exception() {
+            Some(exception) => rquickjs::CaughtError::Exception(exception).to_string(),
+            None => rquickjs::CaughtError::Value(value).to_string(),
+        },
+        Err(_) => err.to_string(),
+    }
+}
+
 /// Classify a raised error. The interrupt handler aborts with an
 /// UNCATCHABLE exception, which arrives here looking like any other throw
 /// — so a script that burned its budget in a tight loop would be filed
@@ -1543,6 +1563,26 @@ mod tests {
             panic!("expected Block, got {verdict:?}");
         };
         assert_eq!(unavailable.as_deref(), Some("custom_timeout"));
+    }
+
+    /// A failed job's log line names what it threw, not only that it did.
+    #[tokio::test]
+    async fn a_failed_job_reads_as_what_it_threw() {
+        let runtime = rquickjs::AsyncRuntime::new().unwrap();
+        let context = rquickjs::AsyncContext::full(&runtime).await.unwrap();
+        let err = context
+            .async_with(async |ctx| {
+                let _: rquickjs::Value<'_> = ctx
+                    .eval("queueMicrotask(() => { throw new Error('boom'); }); Promise.resolve()")
+                    .unwrap();
+                let p: rquickjs::Promise<'_> =
+                    ctx.eval("Promise.resolve().then(() => null)").unwrap();
+                let _ = p.into_future::<rquickjs::Value<'_>>().await;
+            })
+            .await
+            .expect_err("the queued job throws");
+        let thrown = context.with(|ctx| super::job_exception(&ctx, &err)).await;
+        assert!(thrown.contains("boom"), "{thrown}");
     }
 
     #[tokio::test]
