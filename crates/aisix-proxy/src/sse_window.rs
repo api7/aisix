@@ -96,7 +96,10 @@ impl ScanText {
         for (i, (_, raw)) in self.arguments.iter().enumerate() {
             // The same arguments read twice (a carrier's two branches)
             // add nothing to the scan.
-            if self.arguments[..i].iter().any(|(_, earlier)| earlier == raw) {
+            if self.arguments[..i]
+                .iter()
+                .any(|(_, earlier)| earlier == raw)
+            {
                 continue;
             }
             let text = aisix_gateway::tool_calls::arguments_scan_text(raw);
