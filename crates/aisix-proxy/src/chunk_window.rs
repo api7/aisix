@@ -75,6 +75,15 @@ impl ChoiceTexts {
         self.scan(true)
     }
 
+    /// The (choice, call) of each call whose arguments are still streaming.
+    pub(crate) fn streaming_calls(&self) -> Vec<WindowKey> {
+        self.arguments
+            .iter()
+            .filter(|(_, args)| !crate::sse_window::arguments_complete(args))
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
     fn scan(&self, window: bool) -> (String, usize) {
         let keys: std::collections::BTreeSet<&(u32, u64)> =
             self.texts.keys().chain(self.arguments.keys()).collect();
@@ -122,6 +131,18 @@ pub(crate) fn window_tool_scan(
     } else {
         scan
     }
+}
+
+/// The calls of a single-choice relay's [`push_tool_call_text`] buffer whose
+/// arguments are still streaming, as (choice, call); none once collecting
+/// `stopped` past a fail-open cap.
+pub(crate) fn streaming_calls(buf: &crate::sse_window::ScanText, stopped: bool) -> Vec<WindowKey> {
+    if stopped {
+        return Vec::new();
+    }
+    buf.streaming_arguments()
+        .filter_map(|(key, _)| Some((0, key.parse().ok()?)))
+        .collect()
 }
 
 /// Add the tool-call deltas of one chunk to `buf`: each call's arguments
@@ -411,6 +432,7 @@ impl ChunkWindow {
         chunk: ChatChunk,
         tool_text: impl FnOnce() -> (String, usize),
         tool_text_len: usize,
+        streaming_calls: impl FnOnce() -> Vec<WindowKey>,
         synth: impl Fn(String) -> ChatResponse,
         counts: &mut RedactionCounts,
         hits: &mut Vec<GuardrailMonitorHit>,
@@ -422,24 +444,19 @@ impl ChunkWindow {
                 .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
         );
         pending.push(chunk);
-        // Rendered at most once: past the cap to tell whether a call still
-        // streaming holds what follows it, else when a window is due.
-        let mut tool_text = Some(tool_text);
-        let mut scan: Option<(String, usize)> = None;
-        let mut rendered = |scan: &mut Option<(String, usize)>| -> (String, usize) {
-            scan.get_or_insert_with(|| (tool_text.take().expect("rendered once"))())
-                .clone()
-        };
         // What is held counts against the cap when tool calls are held to
         // the end, or behind a call whose arguments are still streaming:
         // that hold lasts until the call completes, however many windows
-        // pass meanwhile. The streaming arguments themselves are bounded by
+        // pass meanwhile. The held pieces of those arguments are bounded by
         // the tool-call text cap, so they are left out here.
         let over = self.cap.filter(|(cap, _)| {
             self.held.exceeds(*cap)
                 && (self.hold_tools || {
-                    let streaming = tool_text_len.saturating_sub(rendered(&mut scan).1);
-                    streaming > 0 && self.held.exceeds_besides(streaming, *cap)
+                    let calls = streaming_calls();
+                    !calls.is_empty()
+                        && self
+                            .held
+                            .exceeds_besides(held_arguments(pending, &calls), *cap)
                 })
         });
         if let Some((max_buffer_bytes, fail_open)) = over {
@@ -451,7 +468,7 @@ impl ChunkWindow {
         if !self.hold.due() {
             return WindowStep::Held;
         }
-        let (tool_text, covered) = rendered(&mut scan);
+        let (tool_text, covered) = tool_text();
         let (verdict, h) = self
             .hold
             .scan_due(&tool_text, covered, synth)
@@ -521,6 +538,26 @@ impl ChunkWindow {
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         self.hold.scan_rest(tool_text, synth).await
     }
+}
+
+/// The argument bytes `pending` holds for `calls`, as (choice, call index).
+fn held_arguments(pending: &[ChatChunk], calls: &[WindowKey]) -> usize {
+    pending
+        .iter()
+        .flat_map(|c| {
+            c.delta
+                .tool_calls
+                .iter()
+                .flatten()
+                .map(move |tc| (c.choice_index, tc))
+        })
+        .filter(|(choice, tc)| {
+            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            calls.contains(&(*choice, index))
+        })
+        .filter_map(|(_, tc)| tc.get("function")?.get("arguments")?.as_str())
+        .map(str::len)
+        .sum()
 }
 
 /// Whether a held chunk carries text, which the end-of-stream segment pass

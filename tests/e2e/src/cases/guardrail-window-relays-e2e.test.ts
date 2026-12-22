@@ -1938,3 +1938,80 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
   });
 });
+
+describe("window mode: only the held pieces of a still-streaming call are left to the tool-call text cap", () => {
+  // `valid`: a 400-byte call streams with 150 bytes of text after its first
+  // piece. Held text plus held arguments pass the 500-byte cap, but the
+  // arguments are within the tool-call text cap and the text alone is not
+  // over it: nothing is refused.
+  // `reopened`: a 400-byte call parses whole and a window releases it, then
+  // one more byte makes its arguments unparseable again, and 660 bytes of
+  // text are held behind it. Only that byte is still held, so the text alone
+  // passes the cap and the response is refused.
+  const PIECES = ['{"q":"', "a".repeat(200), "b".repeat(188), '"}'];
+  const WHOLE = `{"q":"${"c".repeat(392)}"}`;
+  const TEXT = "t".repeat(150);
+  const A = "u".repeat(120);
+  const BEHIND = Array.from({ length: 6 }, (_, i) => `${"v".repeat(109)}${i}`);
+  const chatArgs = (a: string) => chatEvent({ tool_calls: [{ index: 0, function: { arguments: a } }] });
+  const chatOpen = chatEvent({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "do_foo", arguments: "" } }] });
+  const chatEnd = [chatEvent({}, "tool_calls"), "data: [DONE]\n\n"];
+  const nat = RELAYS["msg-nat"]!.frames([]);
+  const anthArgs = (a: string) => anth("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: a } });
+  const anthText = (t: string) => anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: t } });
+  const anthOpen = [
+    nat[0]!,
+    anth("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+    anth("content_block_start", { index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "do_foo", input: {} } }),
+  ];
+  const anthEnd = [anth("content_block_stop", { index: 1 }), anth("content_block_stop", { index: 0 }), ...nat.slice(-2)];
+  const WIRES: Record<string, { valid: string[]; reopened: string[] }> = {
+    chat: {
+      valid: [chatEvent({ role: "assistant" }), chatOpen, chatArgs(PIECES[0]!), chatEvent({ content: TEXT }), ...PIECES.slice(1).map(chatArgs), ...chatEnd],
+      reopened: [chatEvent({ role: "assistant" }), chatOpen, chatArgs(WHOLE), chatEvent({ content: A }), chatArgs("x"), ...BEHIND.map((t) => chatEvent({ content: t })), ...chatEnd],
+    },
+    "msg-nat": {
+      valid: [...anthOpen, anthArgs(PIECES[0]!), anthText(TEXT), ...PIECES.slice(1).map(anthArgs), ...anthEnd],
+      reopened: [...anthOpen, anthArgs(WHOLE), anthText(A), anthArgs("x"), ...BEHIND.map(anthText), ...anthEnd],
+    },
+  };
+  const row = (u: string) => azure(u, 100, { max_buffer_bytes: 500, on_buffer_exceeded: "fail_closed" });
+  const relays = Object.keys(WIRES);
+  const cases: Record<string, Case> = {};
+  for (const r of relays) {
+    cases[`heldargs-${r}-valid`] = { relay: r, frames: WIRES[r]!.valid, rows: [row] };
+    cases[`heldargs-${r}-reopened`] = { relay: r, frames: WIRES[r]!.reopened, rows: [row] };
+  }
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    if (!env) return;
+    await env.app.exit();
+    await Promise.all(env.upstreams.map((u) => u.close()));
+    await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(relays)("%s: held text and held arguments of a valid call are not summed", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `heldargs-${r}-valid`, RELAYS[r]!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain("output_buffer_exceeded");
+    expect(sse.raw).toContain(TEXT);
+    expect(sse.raw).toContain("a".repeat(200));
+    expect(sse.raw).toContain("b".repeat(188));
+  });
+
+  test.for(relays)("%s: arguments already released are not left out of the cap", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `heldargs-${r}-reopened`, RELAYS[r]!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("output_buffer_exceeded");
+    expect(sse.raw).not.toContain(BEHIND.at(-1)!);
+  });
+});
