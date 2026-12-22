@@ -33,6 +33,9 @@ pub(crate) struct TextSlot {
     pub(crate) path: Vec<PathSeg>,
     /// What describes this text's tokens, dropped once a mask rewrites it.
     pub(crate) logprobs: Logprobs,
+    /// The part of channel `key`'s text this slot belongs to, which a
+    /// [`FrameClass::Repeat`] frame may repeat whole.
+    pub(crate) part: Option<String>,
 }
 
 /// Where a frame carries the log probabilities of a text.
@@ -65,6 +68,16 @@ pub(crate) enum FrameClass {
     /// once every member has scanned it, or at the end of the response when
     /// the window holds its tail.
     Tool(String),
+    /// A frame repeating whole the part `of.1` of channel `of.0` (a diarized
+    /// transcript's segment repeats the deltas tagged with its id). When the
+    /// slots of that part carried exactly `slot.text`, it is a repeat: it
+    /// goes out in order, its text rewritten to what the client received for
+    /// that part. Otherwise `slot` is text of its own, held and scanned on
+    /// `slot.key`.
+    Repeat {
+        of: (String, String),
+        slot: TextSlot,
+    },
     /// Anything else: no text, goes out in order.
     Other,
 }
@@ -79,9 +92,48 @@ impl FrameClass {
                 text,
                 path: path_of(path),
                 logprobs: Logprobs::Beside,
+                part: None,
             }],
             tool: None,
             reasoning: 0,
+        }
+    }
+
+    /// A frame repeating whole part `of.1` of channel `of.0` with `text`
+    /// at `path`, scanned on channel `key` when it is not that repeat.
+    pub(crate) fn repeat(of: (String, String), key: String, text: String, path: &[&str]) -> Self {
+        Self::Repeat {
+            of,
+            slot: TextSlot {
+                key,
+                text,
+                path: path_of(path),
+                logprobs: Logprobs::Beside,
+                part: None,
+            },
+        }
+    }
+
+    /// [`Self::text`], the text belonging to part `part` of the channel.
+    pub(crate) fn in_part(mut self, part: Option<String>) -> Self {
+        if let Self::Text { slots, .. } = &mut self {
+            for s in slots {
+                s.part.clone_from(&part);
+            }
+        }
+        self
+    }
+
+    /// A [`Self::Repeat`] read without the parts the relay has seen: its
+    /// text is scanned as its own.
+    fn unresolved(self) -> Self {
+        match self {
+            Self::Repeat { slot, .. } => Self::Text {
+                slots: vec![slot],
+                tool: None,
+                reasoning: 0,
+            },
+            class => class,
         }
     }
 
@@ -234,6 +286,11 @@ pub(crate) struct FrameWindow {
     tool_text: String,
     tool_text_cap: Option<(usize, bool)>,
     sent: BTreeMap<String, Sent>,
+    /// Each part of a channel, as [`Self::sent`] is each channel.
+    parts: BTreeMap<(String, String), Sent>,
+    /// Whether each part a [`FrameClass::Repeat`] named was read as its
+    /// repeat, decided by the first frame naming it.
+    repeats: BTreeMap<(String, String), bool>,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
     /// Text of the frames that went out, not yet taken by the relay.
@@ -260,6 +317,8 @@ impl FrameWindow {
             tool_text: String::new(),
             tool_text_cap: policy.hold_cap(),
             sent: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            repeats: BTreeMap::new(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
         })
@@ -278,7 +337,72 @@ impl FrameWindow {
 
     /// Classify one complete frame (`raw`, with its terminator).
     pub(crate) fn classify(&self, raw: &[u8]) -> FrameClass {
-        parse_frame(raw).map_or(FrameClass::Other, |v| (self.classify)(&v))
+        parse_frame(raw).map_or(FrameClass::Other, |v| self.resolve((self.classify)(&v)))
+    }
+
+    /// Read a [`FrameClass::Repeat`] against the parts seen so far: as
+    /// already decided for its part, else by whether that part carried
+    /// exactly its text.
+    fn resolve(&self, class: FrameClass) -> FrameClass {
+        let FrameClass::Repeat { of, slot } = &class else {
+            return class;
+        };
+        let repeats = self.repeats.get(of).copied().unwrap_or_else(|| {
+            self.parts
+                .get(of)
+                .is_some_and(|p| !p.upstream.is_empty() && p.upstream == slot.text)
+        });
+        if repeats {
+            FrameClass::Other
+        } else {
+            class.unresolved()
+        }
+    }
+
+    /// [`Self::classify`] of a frame the relay is handed, recording how a
+    /// repeat of a part was read so every later reading agrees.
+    fn classify_new(&mut self, parsed: Option<&serde_json::Value>) -> FrameClass {
+        let class = parsed.map_or(FrameClass::Other, |v| (self.classify)(v));
+        if let FrameClass::Repeat { of, .. } = &class {
+            let read = self.resolve(class.clone());
+            self.repeats
+                .entry(of.clone())
+                .or_insert(read == FrameClass::Other);
+            return read;
+        }
+        class
+    }
+
+    /// Record `slot`'s text as the upstream sent it.
+    fn note_upstream(&mut self, slot: &TextSlot) {
+        self.sent
+            .entry(slot.key.clone())
+            .or_default()
+            .upstream
+            .push_str(&slot.text);
+        if let Some(part) = &slot.part {
+            self.parts
+                .entry((slot.key.clone(), part.clone()))
+                .or_default()
+                .upstream
+                .push_str(&slot.text);
+        }
+    }
+
+    /// Record `slot`'s text as the client received it.
+    fn note_client(&mut self, slot: &TextSlot) {
+        self.sent
+            .entry(slot.key.clone())
+            .or_default()
+            .client
+            .push_str(&slot.text);
+        if let Some(part) = &slot.part {
+            self.parts
+                .entry((slot.key.clone(), part.clone()))
+                .or_default()
+                .client
+                .push_str(&slot.text);
+        }
     }
 
     /// Collect tool-call text for the window and end-of-stream scans, within
@@ -333,22 +457,18 @@ impl FrameWindow {
         if let Some(id) = parsed.as_ref().and_then(upstream_response_id) {
             self.hold.note_upstream_id(id);
         }
-        let class = parsed.map_or(FrameClass::Other, |v| (self.classify)(&v));
+        let class = self.classify_new(parsed.as_ref());
         let passes = self.pending.is_empty()
             && match &class {
                 FrameClass::Reasoning(_) | FrameClass::Other => true,
                 FrameClass::Text { slots, tool, .. } => {
                     tool.is_none() && slots.iter().all(|s| s.text.is_empty())
                 }
-                FrameClass::Tool(_) => false,
+                FrameClass::Tool(_) | FrameClass::Repeat { .. } => false,
             };
         for slot in class.slots() {
             self.hold.push(slot.key.clone(), &slot.text);
-            self.sent
-                .entry(slot.key.clone())
-                .or_default()
-                .upstream
-                .push_str(&slot.text);
+            self.note_upstream(slot);
         }
         if let Some(text) = class.tool() {
             if let Some(over) = self.push_tool_text(text, bypass) {
@@ -361,11 +481,7 @@ impl FrameWindow {
                 self.fix_aggregate(&mut out);
             }
             for slot in class.slots() {
-                self.sent
-                    .entry(slot.key.clone())
-                    .or_default()
-                    .client
-                    .push_str(&slot.text);
+                self.note_client(slot);
             }
             return FrameStep::Send(out);
         }
@@ -506,8 +622,7 @@ impl FrameWindow {
         let mut out = Vec::new();
         for mut h in frames {
             for slot in h.slots() {
-                let client = &mut self.sent.entry(slot.key.clone()).or_default().client;
-                client.push_str(&slot.text);
+                self.note_client(slot);
                 self.wire_text.push_str(&slot.text);
             }
             if h.class == FrameClass::Other {
@@ -518,11 +633,13 @@ impl FrameWindow {
         out
     }
 
-    /// Each channel a mask changed: its upstream text (and that text as
-    /// `mask` rewrites it, when given) → the text the client received.
+    /// Each channel and part a mask changed: its upstream text (and that
+    /// text as `mask` rewrites it, when given) → the text the client
+    /// received.
     fn changed(&self, mask: Option<Mask<'_>>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        for s in self.sent.values().filter(|s| s.upstream != s.client) {
+        let all = self.sent.values().chain(self.parts.values());
+        for s in all.filter(|s| s.upstream != s.client) {
             if let Some(m) = mask.and_then(|mask| mask(&s.upstream)) {
                 out.insert(m, s.client.clone());
             }
@@ -627,13 +744,10 @@ impl FrameWindow {
             self.place_held_rewrites();
         }
         for frame in split_frames(rest) {
-            if let FrameClass::Text { slots, .. } = self.classify(&frame) {
-                for slot in slots {
-                    self.sent
-                        .entry(slot.key)
-                        .or_default()
-                        .upstream
-                        .push_str(&slot.text);
+            if let FrameClass::Text { slots, .. } = self.classify_new(parse_frame(&frame).as_ref())
+            {
+                for slot in &slots {
+                    self.note_upstream(slot);
                 }
             }
         }
@@ -711,11 +825,7 @@ impl FrameWindow {
             .collect();
         let mut text = String::new();
         for slot in held.iter().flat_map(Held::slots) {
-            self.sent
-                .entry(slot.key.clone())
-                .or_default()
-                .client
-                .push_str(&slot.text);
+            self.note_client(slot);
             text.push_str(&slot.text);
         }
         let changed = if held.iter().any(|h| h.class == FrameClass::Other) {
@@ -831,16 +941,38 @@ pub(crate) fn redact_frames(
     classify: Classify,
     chain: &dyn aisix_guardrails::Guardrail,
 ) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
+    redact_classified(
+        raw,
+        &|f| parse_frame(f).map_or(FrameClass::Other, |v| classify(&v).unresolved()),
+        chain,
+    )
+}
+
+impl FrameWindow {
+    /// [`redact_frames`] of frames this window held, a repeat of a part
+    /// read as the window read it.
+    pub(crate) fn redact_frames(
+        &self,
+        raw: &[u8],
+        chain: &dyn aisix_guardrails::Guardrail,
+    ) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
+        redact_classified(raw, &|f| self.classify(f), chain)
+    }
+}
+
+fn redact_classified(
+    raw: &[u8],
+    classify: &dyn Fn(&[u8]) -> FrameClass,
+    chain: &dyn aisix_guardrails::Guardrail,
+) -> Option<(Vec<u8>, crate::redact::RedactionCounts)> {
     if !chain.redacts_output() {
         return None;
     }
     let mut frames: Vec<Held> = split_frames(raw)
         .into_iter()
-        .map(|f| {
-            let class = crate::redact::frame_payload(&f)
-                .and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok())
-                .map_or(FrameClass::Other, |v| classify(&v));
-            Held { raw: f, class }
+        .map(|f| Held {
+            class: classify(&f),
+            raw: f,
         })
         .collect();
     let mut counts = crate::redact::RedactionCounts::new();

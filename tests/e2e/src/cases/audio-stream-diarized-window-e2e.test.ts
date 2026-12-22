@@ -1,0 +1,248 @@
+import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import {
+  EtcdClient,
+  ProxyClient,
+  SeedClient,
+  decodedTextFor,
+  spawnApp,
+  startMockSls,
+  waitConfigPropagation,
+  waitForSlsLog,
+  type MockSls,
+  type SpawnedApp,
+} from "../harness/index.js";
+
+// E2E: a diarized streamed transcription under a window-mode PII row.
+//
+// A diarized stream (`gpt-4o-transcribe-diarize`, `response_format:
+// diarized_json`) carries its transcript three times: as text deltas tagged
+// with the segment they belong to, as a `transcript.text.segment` event
+// repeating each finished segment with its speaker and timing, and as the
+// terminal `transcript.text.done`. The email the row masks must reach the
+// caller masked in all three, be counted once, and be captured masked.
+//
+// An upstream that streams the segments alone (no deltas) is held to the
+// same rule.
+
+const KEY = "sk-audio-stream-diarized-window-e2e";
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+const CREDENTIAL_REF = "mock";
+const SLS_PROJECT = "aisix-e2e-obs";
+const LOGSTORE = "audio-stream-diarized-window";
+
+const EMAIL = "diarize-probe@example.com";
+const MASKED = "[EMAIL_REDACTED]";
+
+const USAGE = { type: "tokens", input_tokens: 12, output_tokens: 34, total_tokens: 46 };
+
+interface Segment {
+  id: string;
+  speaker: string;
+  // The segment's text, as the deltas that stream it.
+  deltas: string[];
+}
+
+const SEGMENTS: Segment[] = [
+  { id: "seg_0", speaker: "A", deltas: ["Hello, this is ", "the support line. "] },
+  { id: "seg_1", speaker: "B", deltas: ["Please write to ", "diarize-probe@exa", "mple.com today. "] },
+  { id: "seg_2", speaker: "A", deltas: ["Thanks, I will ", "do that right away."] },
+];
+const segText = (s: Segment) => s.deltas.join("");
+const WHOLE = SEGMENTS.map(segText).join("");
+
+const frame = (e: object) => `data: ${JSON.stringify(e)}\n\n`;
+const segmentEvent = (s: Segment, i: number) => ({
+  type: "transcript.text.segment",
+  id: s.id,
+  speaker: s.speaker,
+  start: i,
+  end: i + 1,
+  text: segText(s),
+});
+const doneEvent = { type: "transcript.text.done", text: WHOLE, usage: USAGE };
+
+// The documented shape: each segment's deltas, then the segment, then done.
+const DIARIZED = [
+  ...SEGMENTS.flatMap((s, i) => [
+    ...s.deltas.map((delta) => frame({ type: "transcript.text.delta", delta, segment_id: s.id })),
+    frame(segmentEvent(s, i)),
+  ]),
+  frame(doneEvent),
+];
+const SEGMENTS_ONLY = [...SEGMENTS.map((s, i) => frame(segmentEvent(s, i))), frame(doneEvent)];
+
+const STREAMS: Record<string, string[]> = {
+  "gpt-4o-transcribe-diarize": DIARIZED,
+  "segments-only-transcriber": SEGMENTS_ONLY,
+};
+
+async function startAudioUpstream(): Promise<{ url: string; close(): Promise<void> }> {
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const form = Buffer.concat(chunks).toString("latin1");
+      const model = /name="model"\r\n\r\n([^\r]*)\r\n/.exec(form)?.[1] ?? "";
+      const stream = STREAMS[model];
+      if (req.url?.startsWith("/v1/audio/transcriptions") && stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        void (async () => {
+          for (const f of stream) {
+            res.write(f);
+            await new Promise((r) => setTimeout(r, 5));
+          }
+          res.end();
+        })();
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+type Event = Record<string, unknown>;
+const events = (body: string): Event[] =>
+  body
+    .split("\n\n")
+    .map((f) => f.split("\n").find((l) => l.startsWith("data: "))?.slice(6))
+    .filter((p): p is string => !!p && p !== "[DONE]")
+    .map((p) => JSON.parse(p) as Event);
+
+describe("a diarized streamed transcription under a window PII row", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: Awaited<ReturnType<typeof startAudioUpstream>> | undefined;
+  let sls: MockSls | undefined;
+  let etcdReachable = false;
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+
+    upstream = await startAudioUpstream();
+    sls = await startMockSls();
+    app = await spawnApp({
+      extraEnv: {
+        [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
+        [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_SECRET`]: "mock-secret",
+      },
+    });
+
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "sls-audio-stream-diarized-window",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: SLS_PROJECT,
+      logstore: LOGSTORE,
+      credential_ref: CREDENTIAL_REF,
+      content_mode: "full",
+    });
+
+    const pk = await seed.createProviderKey({
+      display_name: "audio-stream-diarized-window-up",
+      api_key: "sk-mock-upstream",
+      api_base: upstream.url,
+    });
+    const guard = await seed.createGuardrail(
+      {
+        name: "audio-diarized-window-pii",
+        enabled: true,
+        hook_point: "output",
+        kind: "pii",
+        detectors: [{ type: "email", action: "mask" }],
+        window_size: 24,
+        window_overlap_size: 4,
+      },
+      { attach: false },
+    );
+    for (const [display, upstreamModel] of [
+      ["audio-diarized-window", "gpt-4o-transcribe-diarize"],
+      ["audio-segments-only-window", "segments-only-transcriber"],
+    ] as const) {
+      const model = await seed.createModel({
+        display_name: display,
+        provider: "openai",
+        model_name: upstreamModel,
+        provider_key_id: pk.id,
+      });
+      await seed.attachGuardrailToModel(guard.id, model.id);
+    }
+
+    // Seeded last: this key authenticating implies the whole seed set landed.
+    await seed.createApiKey({ key_hash: sha256(KEY), allowed_models: ["*"] });
+    const proxy = new ProxyClient(app.proxyUrl, KEY);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+  }, 90_000);
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+    await sls?.close();
+  });
+
+  const transcribe = (model: string): Promise<Response> =>
+    fetch(`${app!.proxyUrl}/v1/audio/transcriptions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${KEY}`,
+        "content-type": "multipart/form-data; boundary=b",
+      },
+      body:
+        `--b\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n` +
+        `--b\r\nContent-Disposition: form-data; name="stream"\r\n\r\ntrue\r\n` +
+        `--b\r\nContent-Disposition: form-data; name="response_format"\r\n\r\ndiarized_json\r\n` +
+        `--b\r\nContent-Disposition: form-data; name="file"; filename="a.mp3"\r\n` +
+        `Content-Type: audio/mpeg\r\n\r\nID3fakeaudio\r\n--b--\r\n`,
+    });
+
+  const maskedSegment = segText(SEGMENTS[1]!).replace(EMAIL, MASKED);
+
+  test.for(["audio-diarized-window", "audio-segments-only-window"])(
+    "%s: the email is masked in every carrier, counted once and captured masked",
+    async (model, ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const from = sls.requests.length;
+
+      const res = await transcribe(model);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body, "no carrier reaches the caller unmasked").not.toContain(EMAIL);
+      expect(body).not.toContain("diarize-probe@exa");
+
+      const ev = events(body);
+      const segments = ev.filter((e) => e.type === "transcript.text.segment");
+      expect(segments.map((s) => [s.id, s.speaker])).toEqual(SEGMENTS.map((s) => [s.id, s.speaker]));
+      expect(segments[0]!.text).toBe(segText(SEGMENTS[0]!));
+      expect(segments[1]!.text).toBe(maskedSegment);
+      expect(segments[2]!.text).toBe(segText(SEGMENTS[2]!));
+
+      const deltas = ev.filter((e) => e.type === "transcript.text.delta").map((e) => e.delta as string);
+      const done = ev.find((e) => e.type === "transcript.text.done");
+      expect(done?.text).toBe(WHOLE.replace(EMAIL, MASKED));
+      if (model === "audio-diarized-window") {
+        expect(deltas.join("")).toBe(WHOLE.replace(EMAIL, MASKED));
+      } else {
+        expect(deltas).toEqual([]);
+      }
+
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(row.get("status_code")).toBe("200");
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+      const captured = decodedTextFor(sls, LOGSTORE, from);
+      expect(captured).toContain(MASKED);
+      expect(captured).not.toContain(EMAIL);
+    },
+  );
+});

@@ -993,6 +993,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         at: vec![PathSeg::Key("candidates".into()), PathSeg::Index(c)],
                         keys: LOGPROBS_KEYS,
                     },
+                    part: None,
                 });
             }
             if let Some((key, child)) = super::request::execution_slot(part) {
