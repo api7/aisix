@@ -82,7 +82,8 @@ proxy:
   # 413 in the caller's error envelope. Media the gateway downloads for a
   # request (upstream.media_fetch) counts against the same limit together
   # with the inbound body, so a request whose body plus downloads pass it
-  # gets that 413 too.
+  # gets that 413 too. So does the image data a System One request writes
+  # for an OpenAI upstream, once per reference to each of its assets.
   # request_body_limit_bytes: 0
   # tls:
   #   cert_file: "/etc/aisix/tls/proxy.crt"

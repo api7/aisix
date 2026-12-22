@@ -119,7 +119,8 @@ proxy:
   addr: "0.0.0.0:3000"
   # 0 = no request-body cap (the default); set a value to bound
   # per-request memory. Media downloaded for a request (upstream.media_fetch)
-  # counts against it together with the inbound body.
+  # counts against it together with the inbound body, as does the image
+  # data a System One request writes for an OpenAI upstream per asset reference.
   # request_body_limit_bytes: 0
   # TLS on the single listener `addr` describes.
   # tls:

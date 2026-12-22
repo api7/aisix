@@ -618,12 +618,15 @@ async fn dispatch(
                             }
                             images.fetched = fetched.as_ref();
                             convert::to_systemone_request(&upstream_model, request, &images)
+                                .map_err(ProxyError::InvalidRequest)
                         }
-                        Format::Decisions => {
-                            convert::to_decisions_request(&upstream_model, request)
-                        }
-                    }
-                    .map_err(ProxyError::InvalidRequest)?;
+                        Format::Decisions => convert::to_decisions_request(
+                            &upstream_model,
+                            request,
+                            state.request_body_limit_bytes,
+                            raw.len(),
+                        ),
+                    }?;
                     Bytes::from(serde_json::to_vec(&doc).map_err(|e| {
                         ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
                             "serialize request body: {e}"

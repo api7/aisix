@@ -1202,3 +1202,74 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     expect(second.status).toBe(429);
   });
 });
+
+describe("System One assets to an OpenAI upstream count against proxy.request_body_limit_bytes", () => {
+  // Each reference to an asset writes its image again into the upstream
+  // body. Two references to this asset fit the limit with the inbound body;
+  // five take the request past it.
+  const LIMIT = 8192;
+  const ASSET = "A".repeat(2000);
+  const LIMIT_CALLER = "sk-decisions-e2e-body-limit";
+  let app: SpawnedApp | undefined;
+  let openai: OpenAiUpstream | undefined;
+  let etcdReachable = false;
+
+  beforeAll(async () => {
+    etcdReachable = await new EtcdClient().ping();
+    if (!etcdReachable) return;
+    openai = await startOpenAiUpstream({ nonStreamBody: DECISIONS_ANSWER });
+    app = await spawnApp({ requestBodyLimitBytes: LIMIT });
+    const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "dec-limit-openai-pk",
+      provider: "openai",
+      api_key: "sk-openai",
+      api_base: `${openai.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "dec-limit-openai",
+      provider: "openai",
+      model_name: "gpt-6-luna",
+      provider_key_id: pk.id,
+    });
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(LIMIT_CALLER).digest("hex"),
+      allowed_models: ["dec-limit-openai"],
+    });
+    const probe = new ProxyClient(app.proxyUrl, LIMIT_CALLER);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await openai?.close();
+  });
+
+  const send = async (references: number) => {
+    const res = await fetch(`${app!.proxyUrl}/v1/systemone`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${LIMIT_CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "dec-limit-openai",
+        state: Array(references).fill("img_a").join(" "),
+        assets: { img_a: { format: "png", data_base64: ASSET } },
+        questions: { is_bug: { type: "noul", instructions: "Cat?" } },
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  test("a request within the limit is forwarded and one past it is a 413", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const ok = await send(2);
+    expect(ok.status).toBe(200);
+    expect(openai!.receivedRequests).toHaveLength(1);
+    const content = JSON.parse(openai!.receivedRequests[0]!.body).input[0].content;
+    expect(content.filter((p: { type: string }) => p.type === "input_image")).toHaveLength(2);
+
+    const tooLarge = await send(5);
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.body.error.message).toContain(`${LIMIT}`);
+    expect(openai!.receivedRequests).toHaveLength(1);
+  });
+});

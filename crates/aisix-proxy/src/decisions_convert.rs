@@ -48,6 +48,8 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::Value;
 
+use crate::error::ProxyError;
+
 /// A JSON value whose objects keep their members in document order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Json {
@@ -1020,10 +1022,21 @@ fn systemone_question_json(q: &Question) -> Json {
 }
 
 /// Write the request an OpenAI Decisions upstream receives.
-pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, String> {
+///
+/// `body_limit` is `proxy.request_body_limit_bytes` (`0` is no limit): the
+/// inbound body of `inbound_len` bytes and the image data written for every
+/// asset reference share it, so repeating one asset cannot expand a small
+/// request without bound.
+pub(crate) fn to_decisions_request(
+    model: &str,
+    req: &Request,
+    body_limit: usize,
+    inbound_len: usize,
+) -> Result<Json, ProxyError> {
+    let invalid = |msg: &str| Err(ProxyError::InvalidRequest(msg.to_owned()));
     if req.audio.is_some() || req.videos.is_some() {
-        return Err(
-            "audio and video input are not supported when the model is served by OpenAI".into(),
+        return invalid(
+            "audio and video input are not supported when the model is served by OpenAI",
         );
     }
     if req.questions.iter().any(|q| match &q.kind {
@@ -1031,17 +1044,17 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
         Kind::Score(levels) => levels.len() < 2,
         Kind::Predicate { .. } | Kind::Box => false,
     }) {
-        return Err(
-            "OpenAI needs at least 2 choices or levels on every choice or score question".into(),
+        return invalid(
+            "OpenAI needs at least 2 choices or levels on every choice or score question",
         );
     }
     let input = match &req.input {
         Input::State(state) if req.assets.is_empty() => Json::str(state.text()),
-        Input::State(state) => assets_input(state, req)?,
+        Input::State(state) => assets_input(state, req, body_limit, inbound_len)?,
         // A Decisions request never reaches here: it is forwarded verbatim
         // to a Decisions upstream.
         Input::Messages(_) => {
-            return Err("message input cannot be converted for this model's upstream".into())
+            return invalid("message input cannot be converted for this model's upstream")
         }
     };
     let questions = req.questions.iter().map(decisions_question_json).collect();
@@ -1061,19 +1074,26 @@ pub(crate) fn to_decisions_request(model: &str, req: &Request) -> Result<Json, S
 /// string of the state replaced by its image. An object state is rendered as
 /// compact JSON; only its string values are searched, never its keys, and a
 /// value that is exactly an asset name is replaced whole.
-fn assets_input(state: &Json, req: &Request) -> Result<Json, String> {
+fn assets_input(
+    state: &Json,
+    req: &Request,
+    body_limit: usize,
+    inbound_len: usize,
+) -> Result<Json, ProxyError> {
     // Leftmost match first, and the longer of two names that start there.
     let names = aho_corasick::AhoCorasick::builder()
         .match_kind(aho_corasick::MatchKind::LeftmostLongest)
         .build(req.assets.iter().map(|(name, _)| name))
-        .map_err(|e| format!("the asset names cannot be matched: {e}"))?;
+        .map_err(|e| {
+            ProxyError::InvalidRequest(format!("the asset names cannot be matched: {e}"))
+        })?;
     for q in &req.questions {
         if let Some(hit) = question_texts(q).into_iter().find_map(|t| names.find(t)) {
-            return Err(format!(
+            return Err(ProxyError::InvalidRequest(format!(
                 "asset `{}` is referenced by a question, which cannot carry an image when \
                  the model is served by OpenAI; reference assets from `state` only",
                 req.assets[hit.pattern().as_usize()].0
-            ));
+            )));
         }
     }
     let mut parts = AssetParts {
@@ -1082,6 +1102,8 @@ fn assets_input(state: &Json, req: &Request) -> Result<Json, String> {
         parts: Vec::new(),
         text: String::new(),
         used: vec![false; req.assets.len()],
+        body_limit,
+        size: inbound_len,
     };
     match state {
         Json::String(s) => parts.split(s, |t| t.to_owned()),
@@ -1091,12 +1113,17 @@ fn assets_input(state: &Json, req: &Request) -> Result<Json, String> {
         let text = std::mem::take(&mut parts.text);
         parts.parts.push(input_text(&text));
     }
+    if body_limit > 0 && parts.size > body_limit {
+        return Err(ProxyError::RequestTooLarge {
+            limit_bytes: body_limit,
+        });
+    }
     if let Some(i) = parts.used.iter().position(|u| !u) {
-        return Err(format!(
+        return Err(ProxyError::InvalidRequest(format!(
             "asset `{}` is not referenced by `state`; every asset must be named where its \
              image belongs",
             req.assets[i].0
-        ));
+        )));
     }
     Ok(Json::Array(vec![Json::Object(vec![
         ("role".to_owned(), Json::str("user")),
@@ -1112,6 +1139,9 @@ struct AssetParts<'a> {
     /// Text not yet flushed into a part.
     text: String,
     used: Vec<bool>,
+    body_limit: usize,
+    /// The inbound body plus the image data written so far.
+    size: usize,
 }
 
 impl AssetParts<'_> {
@@ -1178,15 +1208,19 @@ impl AssetParts<'_> {
         }
         self.used[i] = true;
         let asset = &self.req.assets[i].1;
+        let mime = format_mime(&asset.format);
+        self.size = self
+            .size
+            .saturating_add("data:;base64,".len() + mime.len() + asset.data_base64.len());
+        if self.body_limit > 0 && self.size > self.body_limit {
+            // Refused once rendering ends; build nothing more.
+            return;
+        }
         self.parts.push(Json::Object(vec![
             ("type".to_owned(), Json::str("input_image")),
             (
                 "image_url".to_owned(),
-                Json::str(format!(
-                    "data:{};base64,{}",
-                    format_mime(&asset.format),
-                    asset.data_base64
-                )),
+                Json::str(format!("data:{mime};base64,{}", asset.data_base64)),
             ),
         ]));
     }
@@ -2031,7 +2065,7 @@ mod tests {
                 "alpha":{"type":"choice","criteria":{"b":"B","a":null}}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt-x", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt-x", &req, 0, 0).unwrap());
         assert_eq!(out["questions"][0]["name"], "zeta");
         assert_eq!(out["questions"][1]["name"], "alpha");
         assert_eq!(
@@ -2049,7 +2083,7 @@ mod tests {
                 "bare":{"type":"noul","criteria":{"true":null}}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("m", &req).unwrap());
+        let out = to_value(&to_decisions_request("m", &req, 0, 0).unwrap());
         assert_eq!(out["input"], r#"{"ticket":1}"#);
         assert_eq!(
             out["questions"][0]["instructions"],
@@ -2374,7 +2408,7 @@ mod tests {
                 "r":{"type":"noul","instructions":"R?"},"q":{"type":"noul","instructions":"new"}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
         assert_eq!(
             out["questions"],
             json!([{"type":"predicate","name":"r","instructions":"R?"},
@@ -2405,8 +2439,9 @@ mod tests {
             r#"{"state":"x","questions":{"c":{"type":"choice","criteria":{"only":null}}}}"#,
         ))
         .unwrap();
-        assert!(to_decisions_request("gpt", &single)
+        assert!(to_decisions_request("gpt", &single, 0, 0)
             .unwrap_err()
+            .to_string()
             .contains("at least 2"));
     }
 
@@ -2545,7 +2580,7 @@ mod tests {
                 "questions":{"same":{"type":"noul","instructions":"Same object?"}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
         let img = |url: &str| json!({"type":"input_image","image_url":url});
         let text = |t: &str| json!({"type":"input_text","text":t});
         assert_eq!(
@@ -2566,7 +2601,7 @@ mod tests {
                 "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &exact).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &exact, 0, 0).unwrap());
         assert_eq!(
             out["input"],
             json!([{"role":"user","content":[img("data:image/webp;base64,UklG")]}])
@@ -2581,7 +2616,7 @@ mod tests {
                 "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &req).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &req, 0, 0).unwrap());
         let img = json!({"type":"input_image","image_url":"data:image/png;base64,iVBO"});
         let text = |t: &str| json!({"type":"input_text","text":t});
         assert_eq!(
@@ -2601,7 +2636,9 @@ mod tests {
                 "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
         ))
         .unwrap();
-        let err = to_decisions_request("gpt", &key_only).unwrap_err();
+        let err = to_decisions_request("gpt", &key_only, 0, 0)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("`cat`") && err.contains("not referenced"),
             "{err}"
@@ -2621,7 +2658,9 @@ mod tests {
                     "questions":{{"q":{question}}}}}"#
             )))
             .unwrap();
-            let err = to_decisions_request("gpt", &in_question).unwrap_err();
+            let err = to_decisions_request("gpt", &in_question, 0, 0)
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("`img1`") && err.contains("question"),
                 "{question}: {err}"
@@ -2638,12 +2677,14 @@ mod tests {
             )))
             .unwrap()
         };
-        let out = to_value(&to_decisions_request("gpt", &key_only("see img1")).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &key_only("see img1"), 0, 0).unwrap());
         assert_eq!(
             out["questions"][0]["choices"][0]["value"], "like img1",
             "{out}"
         );
-        let err = to_decisions_request("gpt", &key_only("no image")).unwrap_err();
+        let err = to_decisions_request("gpt", &key_only("no image"), 0, 0)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("`img1`") && err.contains("not referenced"),
             "{err}"
@@ -2655,7 +2696,9 @@ mod tests {
                 "questions":{"q":{"type":"noul","instructions":"?"}}}"#,
         ))
         .unwrap();
-        let err = to_decisions_request("gpt", &unreferenced).unwrap_err();
+        let err = to_decisions_request("gpt", &unreferenced, 0, 0)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("`img2`") && err.contains("not referenced"),
             "{err}"
@@ -2716,7 +2759,7 @@ mod tests {
             r#"{"state":"x","questions":{"mug":{"type":"box","instructions":{"find":"mug"}}}}"#,
         ))
         .unwrap();
-        let out = to_value(&to_decisions_request("gpt", &sreq).unwrap());
+        let out = to_value(&to_decisions_request("gpt", &sreq, 0, 0).unwrap());
         assert_eq!(
             out["questions"],
             json!([{"type":"box","name":"mug","instructions":"{\"find\":\"mug\"}"}])
