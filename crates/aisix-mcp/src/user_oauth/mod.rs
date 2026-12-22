@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aisix_core::McpServer;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::{UserOAuthError, UserOAuthFailure};
 use crate::shared_store::{PutCondition, SharedStore, StoreError};
@@ -259,12 +258,12 @@ pub fn normalized_issuer(issuer: &str) -> &str {
 }
 
 fn digest(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for part in parts {
-        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(&(part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    hex::encode(hasher.finalize())
+    hex::encode(hasher.finish())
 }
 
 /// Where `subject`'s record for `server` is kept. The upstream's address is part

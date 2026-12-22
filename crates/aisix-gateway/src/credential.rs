@@ -5,8 +5,6 @@
 //! short-lived token per credential and cache it in-process for its
 //! TTL. [`credential_fingerprint`] builds the key those caches use.
 
-use sha2::{Digest, Sha256};
-
 /// Fingerprint a whole upstream credential into an opaque cache key.
 ///
 /// **Pass every field the minter reads.** A key built from the
@@ -23,14 +21,14 @@ use sha2::{Digest, Sha256};
 /// what lets provider keys backed by one credential share a token
 /// slot.
 pub fn credential_fingerprint(fields: &[&str]) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     // Length-prefix each field: without it ("ab", "c") and ("a", "bc")
     // hash alike, so one credential could adopt another's token slot.
     for field in fields {
-        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finish())
 }
 
 #[cfg(test)]
