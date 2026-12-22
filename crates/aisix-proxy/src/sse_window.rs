@@ -494,7 +494,16 @@ struct Seen {
     /// How each slot of a [`FrameClass::Repeat`] frame was read (a repeat
     /// or text of its own), by the frame's bytes: decided when the relay is
     /// handed the frame, so every later reading of it agrees.
-    repeats: BTreeMap<u64, Vec<bool>>,
+    repeats: BTreeMap<u64, Read>,
+}
+
+/// How a [`FrameClass::Repeat`] frame was read: whether each slot repeats
+/// text the stream carried, and whether a slot that does not is a text
+/// apart from the frame's other such slots ([`Seen::read_repeat`]).
+#[derive(Clone, Default)]
+struct Read {
+    repeats: Vec<bool>,
+    apart: bool,
 }
 
 /// The key [`Seen::repeats`] files a frame under.
@@ -509,22 +518,26 @@ impl Seen {
     /// Read a [`FrameClass::Repeat`] frame (`raw`) against the text seen so
     /// far: as already decided for it, else each slot by whether its part
     /// (or, for a whole text, any channel) carried its text. The slots that
-    /// are not repeats are text of their own.
+    /// are not repeats are text of their own. When the channel a repeat of
+    /// a part names carried text, such a slot is a text apart, on a channel
+    /// of its own keyed by the part: a diarized segment its deltas did not
+    /// carry is read on its own, not run into the next such segment. With no
+    /// text on that channel (segments streamed alone) they are the text.
     fn resolve(&self, raw: &[u8], class: FrameClass) -> FrameClass {
         self.read_repeat(raw, class).0
     }
 
-    fn read_repeat(&self, raw: &[u8], class: FrameClass) -> (FrameClass, Vec<bool>) {
+    fn read_repeat(&self, raw: &[u8], class: FrameClass) -> (FrameClass, Read) {
         let FrameClass::Repeat { of, slots } = class else {
-            return (class, Vec::new());
+            return (class, Read::default());
         };
         let read = self
             .repeats
             .get(&frame_key(raw))
-            .filter(|r| r.len() == slots.len())
+            .filter(|r| r.repeats.len() == slots.len())
             .cloned()
-            .unwrap_or_else(|| {
-                slots
+            .unwrap_or_else(|| Read {
+                repeats: slots
                     .iter()
                     .map(|slot| {
                         let carried =
@@ -535,13 +548,22 @@ impl Seen {
                                 None => self.sent.values().any(carried),
                             }
                     })
-                    .collect()
+                    .collect(),
+                apart: of
+                    .as_ref()
+                    .and_then(|(channel, _)| self.sent.get(channel))
+                    .is_some_and(|sent| !sent.upstream.is_empty()),
             });
         let own: Vec<TextSlot> = slots
             .into_iter()
-            .zip(&read)
+            .zip(&read.repeats)
             .filter(|(_, repeats)| !**repeats)
-            .map(|(slot, _)| slot)
+            .map(|(mut slot, _)| {
+                if let (true, Some((_, part))) = (read.apart, &of) {
+                    slot.key = format!("{}/{part}", slot.key);
+                }
+                slot
+            })
             .collect();
         let class = if own.is_empty() {
             FrameClass::Other

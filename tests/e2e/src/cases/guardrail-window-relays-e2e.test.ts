@@ -1695,3 +1695,60 @@ describe("window mode reads a streamed call only once its arguments are whole", 
     expect(sse.raw).not.toContain("SPLIT");
   });
 });
+
+describe("window mode reads each diarized segment its deltas did not carry apart", () => {
+  // Diarized segments repeat the deltas tagged with their id. Two whose
+  // deltas carried other text are texts of their own: read on lines of
+  // their own, never as one run. Segments streamed with no deltas are the
+  // transcript, read as one text like deltas.
+  const ev = (body: Record<string, unknown>) => `data: ${JSON.stringify(body)}\n\n`;
+  const usage = { type: "tokens", input_tokens: 5, output_tokens: 5, total_tokens: 10 };
+  const segment = (id: string, text: string) => ev({ type: "transcript.text.segment", id, speaker: id === "s0" ? "A" : "B", start: 0, end: 1, text });
+  const unmatched = [
+    ev({ type: "transcript.text.delta", delta: "one ", segment_id: "s0" }),
+    segment("s0", "ALPHA"),
+    ev({ type: "transcript.text.delta", delta: "two", segment_id: "s1" }),
+    segment("s1", "BETA"),
+    ev({ type: "transcript.text.done", text: "one two", usage }),
+  ];
+  const alone = [segment("s0", "GAMMA"), segment("s1", "DELTA"), ev({ type: "transcript.text.done", text: "GAMMADELTA", usage })];
+  const ROW = (u: string) => azure(u, 1_000);
+  const cases: Record<string, Case> = {
+    "seg-unmatched": { relay: "audio", frames: unmatched, rows: [ROW] },
+    "seg-alone": { relay: "audio", frames: alone, rows: [ROW] },
+  };
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+  });
+
+  const scan = async (alias: string) => {
+    const res = await send(env!.app, alias, RELAYS.audio!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(RELAYS.audio!.done(sse.events()), sse.raw).toBe(true);
+    return env!.calls[alias]![0]!;
+  };
+
+  test("segments the deltas did not carry are read apart", async (ctx) => {
+    if (!env) return ctx.skip();
+    const scanned = await scan("seg-unmatched");
+    expect(scanned.some((t) => /(^|\n)ALPHA(\n|$)/.test(t)), JSON.stringify(scanned)).toBe(true);
+    expect(scanned.some((t) => /(^|\n)BETA(\n|$)/.test(t)), JSON.stringify(scanned)).toBe(true);
+    for (const t of scanned) expect(t).not.toContain("ALPHABETA");
+  });
+
+  test("segments streamed alone are read as one transcript", async (ctx) => {
+    if (!env) return ctx.skip();
+    const scanned = await scan("seg-alone");
+    expect(scanned.some((t) => t.includes("GAMMADELTA")), JSON.stringify(scanned)).toBe(true);
+  });
+});
