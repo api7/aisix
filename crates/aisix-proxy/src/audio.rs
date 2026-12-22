@@ -1161,7 +1161,7 @@ where
                     complete.extend(partial.drain(..end));
                 }
                 if !complete.is_empty() {
-                    yield Ok(Bytes::from(win.hold.release_unscanned(&complete)));
+                    yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
                 }
                 if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
                     // No frame to read: it goes out as it came.
@@ -1171,7 +1171,7 @@ where
             }
             if let Some(win) = released.as_mut() {
                 if !partial.is_empty() {
-                    yield Ok(Bytes::from(win.release_tail(std::mem::take(&mut partial))));
+                    yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
                 }
             }
             yield item;
@@ -1181,7 +1181,7 @@ where
         }
         if let Some(win) = released.as_mut() {
             if !partial.is_empty() {
-                yield Ok(Bytes::from(win.release_tail(std::mem::take(&mut partial))));
+                yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
             }
         }
         if let Some(mut win) = window.take() {
@@ -1275,17 +1275,24 @@ struct TranscriptWindow {
 }
 
 impl TranscriptWindow {
+    /// Frames past a fail-open cap: out unscanned, their text joining the
+    /// transcript the capture records.
+    fn release(&mut self, obs: &mut StreamedTranscript, raw: &[u8]) -> Vec<u8> {
+        obs.push_wire(&self.hold.text_of(raw), self.content_cap);
+        self.hold.release_unscanned(raw)
+    }
+
     /// A final frame the upstream never terminated, past a fail-open cap:
     /// read as a frame so a repeat of the whole text is rewritten, then
     /// handed back without the terminator it lacked.
-    fn release_tail(&mut self, mut tail: Vec<u8>) -> Vec<u8> {
+    fn release_tail(&mut self, obs: &mut StreamedTranscript, mut tail: Vec<u8>) -> Vec<u8> {
         let pad: &[u8] = if tail.ends_with(b"\n") {
             b"\n"
         } else {
             b"\n\n"
         };
         tail.extend_from_slice(pad);
-        let mut out = self.hold.release_unscanned(&tail);
+        let mut out = self.release(obs, &tail);
         if out.ends_with(pad) {
             out.truncate(out.len() - pad.len());
         }

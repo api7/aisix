@@ -771,12 +771,14 @@ export async function checkOutput(ctx) {
 }`;
   for (const r of ["resp-nat", "audio"]) {
     // The cap is crossed in the first write; the frames repeating the whole
-    // text arrive after the release.
+    // text arrive after the release, the last one never terminated.
     const all = RELAYS[r]!.frames([...pieces(`${FILLER.repeat(2)}The account is ${CAP_MARKER} as on file. ${FILLER}`, 7), "t".repeat(1_500), " end."]);
     const cut = all.findIndex((f) => f.includes("t".repeat(1_500))) + 1;
+    const after = all.slice(cut);
+    after[after.length - 1] = after.at(-1)!.replace(/\n+$/, "");
     cases[`${r}-capopen`] = {
       relay: r,
-      frames: [all.slice(0, cut).join(""), ...all.slice(cut)],
+      frames: [all.slice(0, cut).join(""), ...after],
       gated: true,
       rows: [
         () => ({
@@ -862,13 +864,16 @@ export async function checkOutput(ctx) {
     expect(await sse.until((s) => relay.text(s.events()).includes("t".repeat(1_500)), 10_000), sse.raw).toBe(true);
     env.gates[alias]!.open();
     await sse.rest();
-    expect(relay.done(sse.events())).toBe(true);
+    // The final event arrives unterminated, as the upstream left it.
+    expect(sse.raw.trimEnd().split("\n").at(-1)).toMatch(/"type":"(response\.completed|transcript\.text\.done)"/);
     expect(sse.raw).not.toContain(CAP_MARKER);
     for (const store of [LOGSTORE, FLAT_LOGSTORE]) {
       await waitForToken(sls, store, relay.body(alias) instanceof FormData ? alias : prompt, 20_000, from);
       const captured = decodedTextFor(sls, store, from);
       expect(captured, store).toContain("[CUSTOM]");
       expect(captured, store).not.toContain(CAP_MARKER);
+      // The full capture runs past the release to the last word.
+      if (store === LOGSTORE) expect(captured, store).toContain("t end.");
     }
   });
 
