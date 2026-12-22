@@ -59,6 +59,8 @@ const STREAM = [
   { candidates: ANSWER.candidates, responseId: "s1", futureMetadata: ["preserve"] },
   { usageMetadata: USAGE, modelVersion: "gemini-release" },
 ];
+// Text the model has not finished.
+const UNFINISHED = { candidates: ANSWER.candidates.map(({ finishReason: _, ...rest }) => rest) };
 const GOOGLE_ERROR = {
   error: {
     code: 400, status: "INVALID_ARGUMENT", message: "Invalid function declaration.",
@@ -120,7 +122,7 @@ describe("native Gemini generation", () => {
       afterFirstEvent: new Promise<void>((resolve) => { releaseFirstEvent = resolve; }),
     });
     upstreams.streamerror = await startOpenAiUpstream({
-      streamEvents: [STREAM[0], GOOGLE_ERROR].map((v) => JSON.stringify(v)),
+      streamEvents: [UNFINISHED, GOOGLE_ERROR].map((v) => JSON.stringify(v)),
     });
     upstreams.error = await startOpenAiUpstream({ status: 400, errorBody: GOOGLE_ERROR });
     upstreams.busy = await startOpenAiUpstream({ status: 503, errorBody: {
@@ -471,7 +473,7 @@ describe("native Gemini generation", () => {
     expect(res.status).toBe(200);
     const frames = (await res.text()).split(/\r?\n/).filter((line) => line.startsWith("data:"))
       .map((line) => JSON.parse(line.slice(5)));
-    expect(frames).toEqual([tagged(STREAM[0], "streamerror"), GOOGLE_ERROR]);
+    expect(frames).toEqual([tagged(UNFINISHED, "streamerror"), GOOGLE_ERROR]);
   });
 
   test("keeps the Google service error's HTTP status consistent with its JSON body", async (ctx) => {

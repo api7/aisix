@@ -1221,7 +1221,7 @@ where
             serde_json::from_str::<Value>(payload)
                 .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
         };
-        while let Some(next) = stream.next().await {
+        'outer: while let Some(next) = stream.next().await {
             let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
             let events = decoder
                 .feed(bytes.as_ref())
@@ -1231,15 +1231,22 @@ where
                     for chunk in state.on_event(&parse(&payload)?, wire)? {
                         yield chunk;
                     }
+                    // The terminal event ends the response; the upstream
+                    // may leave the connection open.
+                    if state.finished {
+                        break 'outer;
+                    }
                 }
             }
         }
-        if let Some(SseEvent::Data(payload)) = decoder
-            .finish()
-            .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?
-        {
-            for chunk in state.on_event(&parse(&payload)?, wire)? {
-                yield chunk;
+        if !state.finished {
+            if let Some(SseEvent::Data(payload)) = decoder
+                .finish()
+                .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?
+            {
+                for chunk in state.on_event(&parse(&payload)?, wire)? {
+                    yield chunk;
+                }
             }
         }
         if !state.finished {
@@ -1388,6 +1395,28 @@ mod tests {
 
     fn chat(body: Value) -> ChatFormat {
         serde_json::from_value(body).unwrap()
+    }
+
+    /// A consumer that finishes its response at the end of the stream must
+    /// not wait for an upstream that leaves the connection open.
+    #[tokio::test]
+    async fn the_stream_ends_at_the_terminal_event_on_an_open_connection() {
+        let events = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+            "\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
+            "data: [DO",
+        );
+        let upstream = futures::stream::iter([Ok(bytes::Bytes::from(events))])
+            .chain(futures::stream::pending());
+        let chunks = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            event_stream(upstream, "pk".into(), UpstreamWire::OpenAI).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the stream did not end at response.completed");
+        let last = chunks.last().unwrap().as_ref().unwrap();
+        assert!(last.finish_reason.is_some() && last.usage.is_some());
     }
 
     #[test]

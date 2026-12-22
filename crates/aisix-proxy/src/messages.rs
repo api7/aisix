@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
-    RoutingTelemetry, StreamFailure,
+    RoutingTelemetry,
 };
 use crate::auth::AuthenticatedKey;
 use crate::chat::sanitize_tag;
@@ -2023,7 +2023,9 @@ enum Upstream {
 }
 
 type AnthropicSseStream = futures::stream::BoxStream<'static, reqwest::Result<Bytes>>;
-type NativeFailure = Arc<OnceLock<StreamFailure>>;
+const MESSAGE_STOP_FRAME: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+type NativeFailure = Arc<OnceLock<aisix_gateway::BridgeError>>;
 
 impl Upstream {
     /// The SSE body and the content type to answer it under. A platform
@@ -2049,11 +2051,11 @@ impl Upstream {
                         match item {
                             Ok(bytes) => yield Ok(bytes),
                             Err(e) => {
-                                let _ = native_failure.set(StreamFailure::from_bridge(&e));
                                 let message = match &e {
                                     aisix_gateway::BridgeError::Transport(_) => "upstream stream failed".to_owned(),
                                     other => other.stream_frame_message(),
                                 };
+                                let _ = native_failure.set(e);
                                 yield Ok(aisix_provider_anthropic::platform::error_frame(
                                     "api_error",
                                     &message,
@@ -2960,7 +2962,10 @@ fn build_anthropic_sse_stream(
             slot: Some((on_complete, AnthropicStreamCompletion::default())),
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
         };
-        let mut upstream = upstream;
+        let mut upstream = crate::answer_finish::complete_chunks(
+            upstream,
+            crate::answer_finish::AnswerFinish::single(&model_label),
+        );
         let mut first_chunk_seen = false;
         // Accumulate assistant text for the end-of-stream output guardrail
         // (#448). Without a hold-back policy, bytes are forwarded live and
@@ -4229,6 +4234,30 @@ fn merge_tool_call_delta(calls: &mut Vec<Value>, tc: &Value) {
     }
 }
 
+/// The failure an Anthropic stream's in-band `error` event reports, if
+/// `event` is one.
+fn anthropic_stream_error(event: &Value) -> Option<aisix_gateway::BridgeError> {
+    if event.get("type").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let body = event.get("error").and_then(|e| {
+        serde_json::from_value::<aisix_provider_anthropic::wire::AnthropicStreamErrorBody>(
+            e.clone(),
+        )
+        .ok()
+    });
+    Some(match body {
+        Some(body) => aisix_provider_anthropic::wire::stream_error_into_bridge_error(&body),
+        // An error event whose body does not parse is still one.
+        None => aisix_gateway::BridgeError::UpstreamInBand {
+            status: None,
+            message: "upstream reported an in-band stream error".to_string(),
+            parsed: None,
+            wire: aisix_gateway::UpstreamWire::Anthropic,
+        },
+    })
+}
+
 /// Update the accumulator from one parsed SSE `data:` JSON object.
 /// Best-effort: unrecognised `type` values are ignored. The TTFT
 /// measurement is driven by `attempt_started` and `first_token_seen`,
@@ -4251,22 +4280,9 @@ fn update_anthropic_usage(
         // Anthropic reports a failure inside a committed stream as an
         // in-band `error` event, forwarded to the caller as-is.
         Some("error") => {
-            let err = match json.get("error").and_then(|e| {
-                serde_json::from_value::<aisix_provider_anthropic::wire::AnthropicStreamErrorBody>(
-                    e.clone(),
-                )
-                .ok()
-            }) {
-                Some(body) => aisix_provider_anthropic::wire::stream_error_into_bridge_error(&body),
-                // An error event whose body does not parse is still one.
-                None => aisix_gateway::BridgeError::UpstreamInBand {
-                    status: None,
-                    message: "upstream reported an in-band stream error".to_string(),
-                    parsed: None,
-                    wire: aisix_gateway::UpstreamWire::Anthropic,
-                },
-            };
-            crate::attempt::StreamFailure::record(&mut acc.failure, &err);
+            if let Some(err) = anthropic_stream_error(json) {
+                crate::attempt::StreamFailure::record(&mut acc.failure, &err);
+            }
         }
         Some("message_start") => {
             let msg = json.get("message");
@@ -4515,7 +4531,9 @@ fn drain_anthropic_sse_frames(
         client_facing_model,
         out,
         None,
+        &mut crate::answer_finish::AnswerFinish::single(client_facing_model),
     )
+    .message_stop
 }
 
 /// The key and provider key a non-Claude Messages endpoint's reasoning
@@ -4545,6 +4563,15 @@ impl ReasoningSealer {
     }
 }
 
+/// What [`drain_anthropic_sse_frames_sealed`] met beside the frames it
+/// forwarded.
+struct DrainedFrames {
+    message_stop: bool,
+    /// An `error` event after the finished answer: it and whatever follows
+    /// it are not forwarded.
+    late_failure: bool,
+}
+
 /// [`drain_anthropic_sse_frames`] that also seals the reasoning signatures
 /// and redacted data of the frames it forwards when `sealer` is set.
 #[allow(clippy::too_many_arguments)]
@@ -4556,7 +4583,8 @@ fn drain_anthropic_sse_frames_sealed(
     client_facing_model: &str,
     out: &mut Vec<u8>,
     sealer: Option<&ReasoningSealer>,
-) -> bool {
+    finish: &mut crate::answer_finish::AnswerFinish,
+) -> DrainedFrames {
     let mut message_stop = false;
     while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
         let frame: Vec<u8> = buf.drain(..end).collect();
@@ -4567,6 +4595,16 @@ fn drain_anthropic_sse_frames_sealed(
         if let Some(payload) = crate::redact::frame_payload(&frame) {
             if let Ok(mut json) = serde_json::from_str::<Value>(payload.trim()) {
                 message_stop |= json.get("type").and_then(Value::as_str) == Some("message_stop");
+                if anthropic_stream_error(&json).is_some_and(|e| finish.completes_despite(&e)) {
+                    buf.clear();
+                    return DrainedFrames {
+                        message_stop,
+                        late_failure: true,
+                    };
+                }
+                if let Some(reason) = json.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    finish.finished_with(0, reason);
+                }
                 update_anthropic_usage(acc, &json, attempt_started, first_token_seen);
                 let sealed = sealer
                     .filter(|s| {
@@ -4604,7 +4642,10 @@ fn drain_anthropic_sse_frames_sealed(
             None => out.extend_from_slice(&frame),
         }
     }
-    message_stop
+    DrainedFrames {
+        message_stop,
+        late_failure: false,
+    }
 }
 
 /// Drop guard that fires `on_complete` exactly once with the
@@ -4894,6 +4935,10 @@ where
         // A drained frame was `message_stop`; once it is forwarded (live, or
         // released from the hold-back buffer) the count runs ahead of it.
         let mut message_stop_seen = false;
+        let mut finish = crate::answer_finish::AnswerFinish::single(&model_label);
+        // The upstream failed after its finished answer: the response ends
+        // here, on `message_stop`.
+        let mut late_failure = false;
         // Whole-response hold-back buffer (BufferFull policies only).
         let mut held: Vec<u8> = Vec::new();
         let mut held_len = crate::held_content::HeldBytes::default();
@@ -4931,12 +4976,16 @@ where
         if output_guardrail.is_some() && window.is_none() {
             guard.usage().scan_text = Some(crate::sse_window::ScanText::default());
         }
-        while let Some(item) = upstream.next().await {
+        while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // A native bridge rendered this error frame for the caller.
                 // Record its typed cause before the SSE parser sees the bytes.
-                if let Some(failure) = native_failure.as_ref().and_then(|slot| slot.get()) {
-                    guard.usage().failure.get_or_insert_with(|| failure.clone());
+                if let Some(err) = native_failure.as_ref().and_then(|slot| slot.get()) {
+                    if finish.completes_despite(err) {
+                        late_failure = true;
+                        break;
+                    }
+                    crate::attempt::StreamFailure::record(&mut guard.usage().failure, err);
                 }
                 // Accumulate, then drain every COMPLETE frame — restamped
                 // with the caller's model name — into `forward`. The client
@@ -4947,7 +4996,7 @@ where
                 // Under a window the content capture is what goes out, not
                 // what arrives.
                 let arrived_from = guard.usage().response_text.len();
-                message_stop_seen |= drain_anthropic_sse_frames_sealed(
+                let drained = drain_anthropic_sse_frames_sealed(
                     &mut buf,
                     guard.usage(),
                     attempt_started,
@@ -4955,7 +5004,10 @@ where
                     &model_label,
                     &mut forward,
                     sealer.as_ref(),
+                    &mut finish,
                 );
+                message_stop_seen |= drained.message_stop;
+                late_failure = drained.late_failure;
                 if window.is_some() && hold.is_some() {
                     guard.usage().response_text.truncate(arrived_from);
                 }
@@ -5127,10 +5179,12 @@ where
             // hold-back mode an Err lands here too: it is forwarded and
             // the held (unscanned) content is dropped — fail closed.
             if let Err(e) = &item {
-                crate::attempt::StreamFailure::record(
-                    &mut guard.usage().failure,
-                    &crate::dispatch::reqwest_error_to_bridge(e, attempt_started),
-                );
+                let err = crate::dispatch::reqwest_error_to_bridge(e, attempt_started);
+                if finish.completes_despite(&err) {
+                    late_failure = true;
+                    break;
+                }
+                crate::attempt::StreamFailure::record(&mut guard.usage().failure, &err);
             }
             if let (Some(w), Some(chain), true) = (window.as_mut(), capture_chain.as_ref(), hold.is_some()) {
                 let mut held = w.held_text();
@@ -5144,7 +5198,25 @@ where
             }
         }
         if let Some(e) = read_timeout.fired() {
-            crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+            if finish.completes_despite(&e) {
+                late_failure = true;
+            } else {
+                crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+            }
+        }
+        // An `error` event the upstream did not terminate is one all the same.
+        late_failure |= crate::redact::frame_payload(&buf)
+            .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+            .and_then(|event| anthropic_stream_error(&event))
+            .is_some_and(|err| finish.completes_despite(&err));
+        if late_failure {
+            // Whatever frame the upstream left unfinished gives way to the
+            // one the client still waits for.
+            buf.clear();
+            if !message_stop_seen {
+                buf.extend_from_slice(MESSAGE_STOP_FRAME);
+            }
+            guard.usage().reached_end = true;
         }
         if let (Some(mut w), true) = (window.take(), hold.is_some()) {
             // A final frame the upstream never terminated is sealed and
@@ -5806,6 +5878,39 @@ mod tests {
             failure.error_message,
             format!("transport error: {diagnostic}")
         );
+    }
+
+    #[tokio::test]
+    async fn a_platform_stream_failing_after_its_stop_reason_ends_on_message_stop() {
+        use super::*;
+
+        let finish = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n";
+        let frames = futures::stream::iter([
+            Ok(Bytes::from_static(finish.as_bytes())),
+            Err(aisix_gateway::BridgeError::Transport("reset".into())),
+        ]);
+        let (_, frames, failure) =
+            Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(frames))).into_sse();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = build_anthropic_passthrough_stream(
+            frames,
+            Default::default(),
+            failure,
+            Instant::now(),
+            Instant::now(),
+            None,
+            "model".into(),
+            None,
+            None,
+            None,
+            move |usage| {
+                let _ = tx.send((usage.failure, usage.reached_end));
+            },
+        );
+        let output: Vec<Bytes> = stream.map(Result::unwrap).collect().await;
+        let expected = [finish.as_bytes(), MESSAGE_STOP_FRAME].concat();
+        assert_eq!(output.concat(), expected);
+        assert!(matches!(rx.await.unwrap(), (None, true)));
     }
 
     use aisix_core::resource::ResourceEntry;

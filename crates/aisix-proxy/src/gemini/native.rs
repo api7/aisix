@@ -932,7 +932,11 @@ fn chunks(
         if has_client_calls(candidate) {
             next_tool.entry(chunk.choice_index).or_default().1 = true;
         }
-        chunk.finish_reason = candidate["finishReason"].as_str().map(|_| {
+        // As in the converted stream, these two mean the candidate goes on.
+        let ended = candidate["finishReason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED");
+        chunk.finish_reason = ended.then(|| {
             finish(
                 candidate,
                 next_tool

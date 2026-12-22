@@ -261,17 +261,19 @@ fn gemini_chunk_into_chat_chunks(
         // chunk than the calls; a choice that called tools finishes as
         // `tool_calls`, like the non-stream response.
         let choice = state.choice(index);
-        let finish_reason = c.finish_reason.as_deref().map(|s| {
-            if !tool_calls.is_empty() || choice.tool_calls > 0 {
-                finish_with_tool_calls(Some(s))
-            } else {
-                map_gemini_finish_reason(Some(s))
-            }
-        });
-        choice.finished |= c
+        // An empty or unspecified reason is none: the candidate goes on.
+        let finish_reason = c
             .finish_reason
             .as_deref()
-            .is_some_and(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED");
+            .filter(|reason| !reason.is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
+            .map(|s| {
+                if !tool_calls.is_empty() || choice.tool_calls > 0 {
+                    finish_with_tool_calls(Some(s))
+                } else {
+                    map_gemini_finish_reason(Some(s))
+                }
+            });
+        choice.finished |= finish_reason.is_some();
         let reasoning_blocks: Vec<ReasoningDelta> = raw_parts
             .into_iter()
             .map(|part| {
