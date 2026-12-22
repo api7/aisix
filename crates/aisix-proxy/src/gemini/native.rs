@@ -1037,7 +1037,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
 /// `functionCallingConfig.streamFunctionCallArguments`). A `stringValue`
 /// streamed in pieces (`willContinue: true`) joins across frames on its
 /// candidate and `jsonPath`. Once a value is complete, the parameter names
-/// its `jsonPath` selects and a `numberValue` or `boolValue` are read on
+/// its `jsonPath` selects and a `numberValue` are read on
 /// lines of their own, as a whole call's `args` are read.
 /// <https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming-function-call-arguments>
 fn partial_args_pieces(candidate: &str, call: &Value, out: &mut Vec<crate::sse_window::ToolPiece>) {
@@ -1073,9 +1073,6 @@ fn partial_arg_labels(arg: &Value) -> Vec<String> {
     let mut labels = json_path_names(arg.get("jsonPath").and_then(Value::as_str).unwrap_or(""));
     if let Some(n) = arg.get("numberValue").filter(|n| n.is_number()) {
         labels.push(n.to_string());
-    }
-    if let Some(b) = arg.get("boolValue").and_then(Value::as_bool) {
-        labels.push(b.to_string());
     }
     labels
 }
@@ -1341,7 +1338,8 @@ mod tests {
     fn partial_args_are_read_by_value() {
         let frames = [
             json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f",
-                "partialArgs":[{"jsonPath":"$.n","numberValue":5},{"jsonPath":"$.s","stringValue":"ab","willContinue":true}],
+                "partialArgs":[{"jsonPath":"$.n","numberValue":5},{"jsonPath":"$.b","boolValue":true},
+                    {"jsonPath":"$.z","nullValue":null},{"jsonPath":"$.s","stringValue":"ab","willContinue":true}],
                 "willContinue":true}}]}}]}),
             json!({"candidates":[{"content":{"parts":[{"functionCall":{
                 "partialArgs":[{"jsonPath":"$.s","stringValue":"cd","willContinue":true}],"willContinue":true}}]}}]}),
@@ -1354,7 +1352,8 @@ mod tests {
                 pieces.iter().for_each(|p| p.push_to(&mut text));
             }
         }
-        assert_eq!(text.text(), "f\nn\n5\nabcd\ns");
+        // A boolean or null is not read; its name is.
+        assert_eq!(text.text(), "f\nn\n5\nb\nz\nabcd\ns");
     }
 
     #[test]
