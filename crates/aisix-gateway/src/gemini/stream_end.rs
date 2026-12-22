@@ -95,6 +95,7 @@ fn expected_candidates(body: &Value) -> Option<NonZeroU32> {
 /// Tracks whether a Gemini stream is complete, for a response sent with
 /// [`preserve_stream_framing`] that turned out close-delimited. For any
 /// other response it never tolerates an error.
+#[derive(Default)]
 pub struct StreamEnd {
     expected: Option<NonZeroU32>,
     finished: BTreeMap<u32, bool>,
@@ -176,8 +177,14 @@ impl StreamEnd {
     /// Whether `err`, read from the body after the frames observed so far,
     /// is the normal end of the stream.
     pub fn tolerates(&self, err: &reqwest::Error, decoder: &SseDecoder) -> bool {
+        self.tolerates_at(err, decoder.at_frame_boundary())
+    }
+
+    /// [`Self::tolerates`] for a reader that splits the frames itself;
+    /// `at_frame_boundary` says nothing of a frame is buffered.
+    pub fn tolerates_at(&self, err: &reqwest::Error, at_frame_boundary: bool) -> bool {
         self.complete
-            && decoder.at_frame_boundary()
+            && at_frame_boundary
             && crate::upstream_http::transport_has_io_kind(err, std::io::ErrorKind::UnexpectedEof)
     }
 }

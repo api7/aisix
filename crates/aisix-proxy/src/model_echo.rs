@@ -146,13 +146,26 @@ pub(crate) fn splice_sse_frame(
         return None;
     }
     let spliced = splice(&payload)?;
-    // The splice re-encodes the value as a JSON string, so it can never
-    // introduce a raw newline and the line count is preserved. Forward
-    // verbatim if that ever stops holding: the module's failure policy is
-    // to leak one frame's model id rather than corrupt the stream.
     let lines: Vec<&[u8]> = spliced.split(|&b| b == b'\n').collect();
     if lines.len() != ranges.len() {
-        return None;
+        // The splice joined lines (a removed member, a value re-encoded on
+        // one line): the payload goes out as data lines of its own where the
+        // first one stood, never as the frame it replaced. Other lines stay.
+        let crlf = frame[ranges[0].end..].starts_with(b"\r\n");
+        let sep: &[u8] = if crlf { b"\r\ndata: " } else { b"\ndata: " };
+        let mut out = frame[..ranges[0].start].to_vec();
+        out.extend_from_slice(&lines.join(sep));
+        for pair in ranges.windows(2) {
+            // What sits between two data lines, less the second's own prefix.
+            let between = &frame[pair[0].end..pair[1].start];
+            let mut kept = between.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+            if kept > 0 && between[kept - 1] == b'\r' {
+                kept -= 1;
+            }
+            out.extend_from_slice(&between[..kept]);
+        }
+        out.extend_from_slice(&frame[ranges[ranges.len() - 1].end..]);
+        return Some(out);
     }
     let mut out = Vec::with_capacity(frame.len() - payload.len() + spliced.len());
     let mut cursor = 0usize;
@@ -261,6 +274,31 @@ pub(crate) fn responses_snapshot_model(path: &[PathSeg]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_splice_that_joins_lines_is_laid_over_data_lines_of_its_own() {
+        for (frame, want) in [
+            (
+                &b"id: 7\ndata: {\"a\":1,\ndata: \"b\":2}\n\n"[..],
+                &b"id: 7\ndata: {\"a\":1}\n\n"[..],
+            ),
+            (
+                &b"data: {\"a\":1,\r\n: c\r\ndata: \"b\":2}\r\n\r\n"[..],
+                &b"data: {\"a\":1}\r\n: c\r\n\r\n"[..],
+            ),
+            (
+                &b"data: {\"a\":\ndata: 1,\ndata: \"b\":2}\n\n"[..],
+                &b"data: {\"a\":\ndata: 1}\n\n"[..],
+            ),
+        ] {
+            let out = super::splice_sse_frame(frame, |p| {
+                let s = String::from_utf8_lossy(p);
+                Some(s.replace(",\n\"b\":2", "").into_bytes())
+            })
+            .expect("spliced");
+            assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -260,7 +260,15 @@ impl Wire {
                     content,
                 );
             }
-            Self::Native => native::render_response(&resp),
+            // A native body goes out as `native_unary` renders it.
+            Self::Native => {
+                let openai = crate::render::render_response(now, resp, &req.model);
+                response::unary(
+                    serde_json::to_value(openai).expect("serializable chat completion"),
+                    None,
+                    None,
+                )
+            }
             Self::Converted { audio_mime, origin } => {
                 let openai = crate::render::render_response(now, resp, &req.model);
                 response::unary(
@@ -281,10 +289,42 @@ impl Wire {
     }
 }
 
+/// A non-streamed native response: `raw`, the upstream's body as
+/// [`native::chat`] returned it, with what the output policy rewrote in
+/// `resp` spliced in.
+pub(crate) fn native_unary(
+    raw: Vec<u8>,
+    resp: ChatResponse,
+    req: &ChatFormat,
+    content_cap: Option<u32>,
+) -> (Response, Option<CapturedContent>) {
+    let body = native::render_body(raw, &resp);
+    let content = content_cap.map(|cap| {
+        CapturedContent::new(
+            &crate::chat::captured_request_json(req),
+            &resp.message.content_str(),
+            cap as usize,
+        )
+        .with_output(
+            serde_json::from_slice(&body)
+                .ok()
+                .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
+        )
+    });
+    let response = (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response();
+    (response, content)
+}
+
 #[derive(Default)]
 pub(crate) struct Encoder {
     converted: response::Stream,
-    native: native::ChunkRenderer,
 }
 
 impl Encoder {
@@ -295,19 +335,18 @@ impl Encoder {
         chunk: ChatChunk,
         alias: &str,
     ) -> Option<Event> {
-        if wire == Wire::Native {
-            return self
-                .native
-                .render(&chunk)
-                .map(|v| Event::default().data(v.to_string()));
-        }
         let openai = crate::render::render_chunk(now, chunk, alias);
-        let Wire::Converted { audio_mime, origin } = wire else {
-            return Some(
-                Event::default()
-                    .json_data(openai)
-                    .expect("serializable chat chunk"),
-            );
+        // A native stream is relayed frame by frame, never encoded here.
+        let (audio_mime, origin) = match wire {
+            Wire::Converted { audio_mime, origin } => (audio_mime, origin),
+            Wire::Native => (None, None),
+            Wire::OpenAi => {
+                return Some(
+                    Event::default()
+                        .json_data(openai)
+                        .expect("serializable chat chunk"),
+                )
+            }
         };
         self.converted
             .chunk(
@@ -353,6 +392,11 @@ pub(crate) fn stream_error(
         }
         return Event::default().event("error").data(payload);
     }
+    Event::default().data(stream_error_body(code, payload, native))
+}
+
+/// The `data` of a Gemini stream's error frame, as [`stream_error`] sends it.
+pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Value>) -> String {
     let body = native.cloned().unwrap_or_else(|| {
         let v = serde_json::from_str::<Value>(&payload).unwrap_or_default();
         error(
@@ -366,7 +410,7 @@ pub(crate) fn stream_error(
     if aisix_gateway::wants_upstream_error_body() {
         crate::attribution::note_client_error_body(format!("data: {body}\n\n"));
     }
-    Event::default().data(body)
+    body
 }
 
 pub(crate) use request::{has_execution, policy_input, redact, translate, with_model_effort};
