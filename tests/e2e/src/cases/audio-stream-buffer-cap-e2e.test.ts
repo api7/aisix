@@ -44,10 +44,11 @@ const done = (texts: string[]) => ({ type: "transcript.text.done", text: texts.j
 const frames = (events: object[]): string[] => events.map((e) => `data: ${JSON.stringify(e)}\n\n`);
 const deltaStream = (texts: string[]) =>
   frames([...texts.map((delta) => ({ type: "transcript.text.delta", delta })), done(texts)]);
-// A diarized transcription streams its text as speaker segments.
+// A diarized transcription streams its text as speaker segments. No
+// `transcript.text.done` follows, so only the segments can trip the cap.
 const segmentStream = (texts: string[]) =>
-  frames([
-    ...texts.map((text, i) => ({
+  frames(
+    texts.map((text, i) => ({
       type: "transcript.text.segment",
       id: `seg_${i}`,
       speaker: "A",
@@ -55,8 +56,7 @@ const segmentStream = (texts: string[]) =>
       end: i + 1,
       text,
     })),
-    done(texts),
-  ]);
+  );
 
 const STREAMS: Record<string, string[]> = {
   "gpt-4o-transcribe-long": deltaStream([...PIECES, TAIL]),

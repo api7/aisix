@@ -1015,6 +1015,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
             slots,
             tool,
             reasoning,
+            echo: false,
         },
         (true, None) if thought => FrameClass::Reasoning(reasoning),
         _ => FrameClass::Other,
@@ -1221,7 +1222,8 @@ mod tests {
             FrameClass::Text {
                 slots: Vec::new(),
                 tool: Some("f{}".to_owned()),
-                reasoning: 5
+                reasoning: 5,
+                echo: false,
             }
         );
         assert!(matches!(
