@@ -6940,11 +6940,16 @@ where
                 }
                 if let Some((max_buffer_bytes, on_exceeded_fail_open)) = over_cap {
                     if on_exceeded_fail_open {
-                        // Fail-open overflow releases the held
-                        // chunks unscanned AND unmasked — the
-                        // operator opted into that trade-off via
-                        // `on_buffer_exceeded: fail_open`.
+                        // Fail-open overflow releases the held chunks
+                        // unscanned — the operator opted into that
+                        // trade-off via `on_buffer_exceeded: fail_open` —
+                        // with the masks a window member already decided
+                        // for them.
                         cap_released = true;
+                        if let Some(w) = window.as_mut() {
+                            let counts = w.held_rewrites(&mut pending);
+                            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                        }
                         {
                             let comp = guard.comp();
                             if comp.bypass_reason.is_empty() {

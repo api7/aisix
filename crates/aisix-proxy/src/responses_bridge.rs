@@ -3318,8 +3318,14 @@ pub fn build_responses_bridge_stream(
                         None => {}
                         Some(crate::chunk_window::WindowStep::OverCap { fail_open: true, .. }) => {
                             // `on_buffer_exceeded: fail_open`: what is held
-                            // goes out unscanned and the rest streams live.
+                            // goes out unscanned, with the masks a window
+                            // member already decided for it, and the rest
+                            // streams live.
                             released = true;
+                            if let Some(w) = window.as_mut() {
+                                let counts = w.held_rewrites(&mut held_chunks);
+                                crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                            }
                             if let Some(chain) = output_guardrail.as_ref() {
                                 crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                             }

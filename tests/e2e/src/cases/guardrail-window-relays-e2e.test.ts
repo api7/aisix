@@ -794,6 +794,17 @@ export async function checkOutput(ctx) {
     };
   }
 
+  // The relays that hold normalised chat chunks: the cap is crossed by the
+  // token, and the capture follows the chunks as they go out.
+  const CHUNK_CAPOPEN = ["chat", "msg-tr", "resp-br"];
+  for (const r of CHUNK_CAPOPEN) {
+    cases[`${r}-capopen`] = {
+      relay: r,
+      frames: RELAYS[r]!.frames([...pieces(`${FILLER.repeat(2)}The account is ${CAP_MARKER} as on file. ${FILLER}`, 7), "t".repeat(1_500), " end."]),
+      rows: cases["resp-nat-capopen"]!.rows,
+    };
+  }
+
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
@@ -873,6 +884,27 @@ export async function checkOutput(ctx) {
       expect(captured, store).toContain("[CUSTOM]");
       expect(captured, store).not.toContain(CAP_MARKER);
       // The full capture runs past the release to the last word.
+      if (store === LOGSTORE) expect(captured, store).toContain("t end.");
+    }
+  });
+
+  test.for(CHUNK_CAPOPEN)("%s-capopen: past a fail-open cap the capture keeps the masks decided before it", async (r, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const alias = `${r}-capopen`;
+    const relay = RELAYS[r]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(relay.done(sse.events())).toBe(true);
+    expect(sse.raw).not.toContain(CAP_MARKER);
+    for (const store of [LOGSTORE, FLAT_LOGSTORE]) {
+      await waitForToken(sls, store, prompt, 20_000, from);
+      const captured = decodedTextFor(sls, store, from);
+      expect(captured, store).toContain("[CUSTOM]");
+      expect(captured, store).not.toContain(CAP_MARKER);
       if (store === LOGSTORE) expect(captured, store).toContain("t end.");
     }
   });
@@ -971,6 +1003,8 @@ describe("window mode: frame relays cap and fail open like every other relay", (
   const LOGSTORE = "window-relays-parity";
   const cases: Record<string, Case> = {};
   const FRAME_RELAYS = ["msg-nat", "resp-nat", "audio", "gemini"];
+  // The relays that hold normalised chat chunks release past the cap the same way.
+  const CHUNK_RELAYS = ["chat", "msg-tr", "resp-br"];
   const FLAG = "FORBIDDEN-PAYLOAD";
   const THOUGHT = pieces(FILLER.repeat(30), 60);
   const ANSWER = "Here is the report. ";
@@ -1117,7 +1151,7 @@ export async function checkOutput(ctx) {
   if (!ctx.segments.some((s) => s.includes(${JSON.stringify(MARKER)}))) return { action: "none" };
   return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll(${JSON.stringify(MARKER)}, "[CUSTOM]")) };
 }`;
-  for (const r of FRAME_RELAYS) {
+  for (const r of [...FRAME_RELAYS, ...CHUNK_RELAYS]) {
     cases[`${r}-maskopen`] = {
       relay: r,
       frames: RELAYS[r]!.frames([...pieces(MASK_HEAD, 7), TOKEN, " end."]),
@@ -1198,7 +1232,7 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(false);
   });
 
-  test.for(FRAME_RELAYS)("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
+  test.for([...FRAME_RELAYS, ...CHUNK_RELAYS])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[r]!;
     const res = await send(env.app, `${r}-maskopen`, relay);
