@@ -49,7 +49,7 @@ pub struct ExporterPipelines {
     running: Mutex<HashMap<String, Running>>,
     /// Workers of pipelines stopped by [`Self::retain`] or a rebuild, still
     /// draining their queue. Kept so [`Self::shutdown`] waits for them too.
-    retiring: Mutex<Vec<JoinHandle<()>>>,
+    retiring: Mutex<Vec<(String, JoinHandle<()>)>>,
     cfg: PipelineConfig,
     metrics: Option<Metrics>,
     /// Where pipelines run. Unset, they run on the runtime of the caller
@@ -131,7 +131,7 @@ impl ExporterPipelines {
         // Config changed — stop the stale pipeline, then rebuild below.
         if let Some(old) = running.remove(key) {
             let _ = old.cancel.send(true);
-            self.retire(old.worker);
+            self.retire(key, old.worker);
             tracing::info!(exporter = %key, "rebuilding reconfigured exporter pipeline");
         }
         let sink = build();
@@ -167,7 +167,7 @@ impl ExporterPipelines {
         for key in removed {
             if let Some(pipeline) = running.remove(&key) {
                 let _ = pipeline.cancel.send(true);
-                self.retire(pipeline.worker);
+                self.retire(&key, pipeline.worker);
                 tracing::info!(exporter = %key, "stopping removed exporter pipeline");
             }
         }
@@ -175,10 +175,10 @@ impl ExporterPipelines {
 
     /// Keep a stopped pipeline's worker until it has drained, so a shutdown
     /// right after a configuration change still waits for it.
-    fn retire(&self, worker: JoinHandle<()>) {
+    fn retire(&self, key: &str, worker: JoinHandle<()>) {
         let mut retiring = self.retiring.lock();
-        retiring.retain(|w| !w.is_finished());
-        retiring.push(worker);
+        retiring.retain(|(_, w)| !w.is_finished());
+        retiring.push((key.to_string(), worker));
     }
 
     /// Per-exporter delivery stats, keyed by exporter name (health/dashboard).
@@ -205,22 +205,37 @@ impl ExporterPipelines {
     /// pipelines a configuration change already stopped. Bounded by
     /// [`DRAIN_RETRY_BUDGET`]: a receiver that is down or hangs cannot hold
     /// the caller longer, and what has not been delivered by then is lost.
-    /// Returns whether every drain finished within the bound.
+    /// Returns whether every drain finished within the bound; when one did
+    /// not, the exporters still draining are named in a warning.
     pub async fn shutdown(&self) -> bool {
-        let pipelines: Vec<Running> = self.running.lock().drain().map(|(_, p)| p).collect();
-        let mut workers: Vec<JoinHandle<()>> = std::mem::take(&mut *self.retiring.lock());
-        for pipeline in pipelines {
+        let pipelines: Vec<(String, Running)> = self.running.lock().drain().collect();
+        let mut workers = std::mem::take(&mut *self.retiring.lock());
+        for (key, pipeline) in pipelines {
             let _ = pipeline.cancel.send(true);
-            workers.push(pipeline.worker);
+            workers.push((key, pipeline.worker));
         }
         let drained = async {
-            for worker in &mut workers {
+            for (_, worker) in &mut workers {
                 let _ = worker.await;
             }
         };
-        tokio::time::timeout(DRAIN_RETRY_BUDGET, drained)
+        if tokio::time::timeout(DRAIN_RETRY_BUDGET, drained)
             .await
             .is_ok()
+        {
+            return true;
+        }
+        let pending: Vec<&str> = workers
+            .iter()
+            .filter(|(_, w)| !w.is_finished())
+            .map(|(key, _)| key.as_str())
+            .collect();
+        tracing::warn!(
+            exporters = ?pending,
+            "exporter pipelines did not finish draining before the shutdown bound; \
+             their undelivered events are dropped"
+        );
+        false
     }
 }
 

@@ -6,6 +6,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   type OpenAiUpstream,
+  waitForLogLine,
   type SpawnedApp,
 } from "../harness/index.js";
 import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
@@ -186,5 +187,11 @@ describe("graceful shutdown drains the observability exporters", () => {
     // what let it exit.
     expect(receiver.connections).toBeGreaterThan(0);
     expect(took).toBeLessThan(EXIT_BOUND_MS);
+    // An operator can tell which exporter lost events at exit.
+    await waitForLogLine(
+      app,
+      (line) => line.includes("did not finish draining") && line.includes("shutdown-exporter-drain"),
+      "the warning naming the exporter that was cut off",
+    );
   });
 });

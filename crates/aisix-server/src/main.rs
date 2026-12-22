@@ -1708,12 +1708,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     if let Some(task) = telemetry_task {
         let _ = task.await;
     }
-    if !matches!(exporters_drained.await, Ok(true)) {
-        tracing::warn!(
-            "observability exporters did not finish draining before the shutdown bound; \
-             undelivered events were dropped"
-        );
-    }
+    let _ = exporters_drained.await;
     let _ = metrics_upkeep_task.await;
     let _ = background_check_task.await;
     tracing::info!("aisix shut down cleanly");
