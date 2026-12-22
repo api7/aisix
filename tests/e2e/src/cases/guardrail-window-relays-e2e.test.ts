@@ -1439,7 +1439,13 @@ describe("window mode reads each tool call apart, its arguments whole", () => {
     if (!env) return ctx.skip();
     const res = await send(env.app, alias, RELAYS[cases[alias]!.relay]!);
     expect(res.status).toBe(200);
-    await new Reader(res.body!.getReader()).rest();
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    // The stream ran to its end and the caller received both calls.
+    expect(sse.done, sse.raw).toBe(true);
+    expect(sse.raw).toContain("do_foo");
+    expect(sse.raw).toContain("bar_x");
+    expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
     const scanned = env.calls[alias]![0]!;
     expect(scanned.some((t) => t.includes("do_foo") && t.includes("bar_x")), JSON.stringify(scanned)).toBe(true);
     for (const t of scanned) {
