@@ -304,11 +304,12 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// and the tool calls, which are then held until the response ends.
     /// Text held only for rows that block is otherwise not capped: each such
     /// row scans its own `window_size`, and the text goes out once every row
-    /// has scanned it. The exception is what is held behind a tool call whose
-    /// arguments are still streaming (they do not parse yet): it waits for
-    /// that call to complete, so it counts against the cap, less the call's
-    /// own held arguments, which the cap on tool-call arguments bounds. On a
-    /// passthrough route the cap applies to everything held, in either mode.
+    /// has scanned it. The exception is while a tool call's arguments are
+    /// still streaming (they do not parse yet): the output behind such a call
+    /// waits for it to complete, and everything held then counts against the
+    /// cap, less the held arguments of the calls still streaming, which the
+    /// cap on tool-call arguments bounds. On a passthrough route the cap
+    /// applies to everything held, in either mode.
     /// One cap applies per request, taken from the output guardrails that
     /// can block or mask (a row with `enforcement_mode: monitor` sets none):
     /// when any of them holds the whole response — a row in `buffer_full`
@@ -325,7 +326,8 @@ pub struct AzureContentSafetyTextModerationConfig {
     /// calls already complete and the tool-call arguments within the cap are
     /// scanned at once, text is still scanned by window, and only the
     /// tool-call arguments past the cap go out unscanned (a call cut off
-    /// there is treated as read and its later pieces go out as they arrive).
+    /// there is treated as read; its later pieces go out as they arrive,
+    /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
     /// reasoning that are held; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
@@ -448,11 +450,12 @@ pub struct AliyunTextModerationConfig {
     /// and the tool calls, which are then held until the response ends.
     /// Text held only for rows that block is otherwise not capped: each such
     /// row scans its own `window_size`, and the text goes out once every row
-    /// has scanned it. The exception is what is held behind a tool call whose
-    /// arguments are still streaming (they do not parse yet): it waits for
-    /// that call to complete, so it counts against the cap, less the call's
-    /// own held arguments, which the cap on tool-call arguments bounds. On a
-    /// passthrough route the cap applies to everything held, in either mode.
+    /// has scanned it. The exception is while a tool call's arguments are
+    /// still streaming (they do not parse yet): the output behind such a call
+    /// waits for it to complete, and everything held then counts against the
+    /// cap, less the held arguments of the calls still streaming, which the
+    /// cap on tool-call arguments bounds. On a passthrough route the cap
+    /// applies to everything held, in either mode.
     /// One cap applies per request, taken from the output guardrails that
     /// can block or mask (a row with `enforcement_mode: monitor` sets none):
     /// when any of them holds the whole response — a row in `buffer_full`
@@ -469,7 +472,8 @@ pub struct AliyunTextModerationConfig {
     /// calls already complete and the tool-call arguments within the cap are
     /// scanned at once, text is still scanned by window, and only the
     /// tool-call arguments past the cap go out unscanned (a call cut off
-    /// there is treated as read and its later pieces go out as they arrive).
+    /// there is treated as read; its later pieces go out as they arrive,
+    /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
     /// reasoning that are held; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
@@ -577,7 +581,8 @@ pub struct AliyunAiGuardrailConfig {
     /// calls already complete and the tool-call arguments within the cap are
     /// scanned at once, text is still scanned by window, and only the
     /// tool-call arguments past the cap go out unscanned (a call cut off
-    /// there is treated as read and its later pieces go out as they arrive).
+    /// there is treated as read; its later pieces go out as they arrive,
+    /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
     /// reasoning that are held; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
@@ -701,7 +706,8 @@ pub struct PiiConfig {
     /// calls already complete and the tool-call arguments within the cap are
     /// scanned at once, text is still scanned by window, and only the
     /// tool-call arguments past the cap go out unscanned (a call cut off
-    /// there is treated as read and its later pieces go out as they arrive).
+    /// there is treated as read; its later pieces go out as they arrive,
+    /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
     /// reasoning that are held; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
@@ -1206,7 +1212,8 @@ pub struct CustomConfig {
     /// calls already complete and the tool-call arguments within the cap are
     /// scanned at once, text is still scanned by window, and only the
     /// tool-call arguments past the cap go out unscanned (a call cut off
-    /// there is treated as read and its later pieces go out as they arrive).
+    /// there is treated as read; its later pieces go out as they arrive,
+    /// behind any text still waiting for its window scan).
     /// Counts the assistant text, tool-call arguments and
     /// reasoning that are held; SSE and JSON framing is not counted.
     #[serde(default = "default_acs_max_buffer_bytes")]
