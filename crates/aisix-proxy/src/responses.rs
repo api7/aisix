@@ -3828,8 +3828,15 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         .get("item")
         .and_then(|i| i.get("type"))
         .and_then(Value::as_str);
-    let reasoning =
-        || FrameClass::Reasoning(crate::held_content::responses_event_parts(v).reasoning);
+    // Counted from its deltas, as text is: the `.done`, part and item
+    // events repeat what the deltas carried.
+    let reasoning = || {
+        FrameClass::Reasoning(if ty.ends_with(".delta") {
+            delta().len()
+        } else {
+            0
+        })
+    };
     match ty {
         "response.output_text.delta" | "response.refusal.delta" => FrameClass::Text {
             key: format!(

@@ -937,6 +937,36 @@ describe("window mode: frame relays cap and fail open like every other relay", (
     };
   }
 
+  // Reasoning under the cap, repeated whole by its `.done`, part and item
+  // events: counted once, so the stream completes.
+  {
+    let seq = 0;
+    const ev = (type: string, body: Record<string, unknown>) =>
+      `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+    const brief = FILLER.repeat(2);
+    const message = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: ANSWER, annotations: [] }] };
+    const rs = { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: brief }] };
+    cases["resp-nat-reasoning-once"] = {
+      relay: "resp-nat",
+      frames: [
+        ev("response.created", { response: { id: "resp_once", object: "response", created_at: 1, status: "in_progress", model: "gpt-4o-mini", output: [] } }),
+        ev("response.output_item.added", { output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", status: "in_progress", content: [] } }),
+        ev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: ANSWER }),
+        ev("response.output_item.done", { output_index: 0, item: message }),
+        ev("response.output_item.added", { output_index: 1, item: { id: "rs_1", type: "reasoning", summary: [] } }),
+        ev("response.reasoning_summary_part.added", { item_id: "rs_1", output_index: 1, summary_index: 0, part: { type: "summary_text", text: "" } }),
+        ev("response.reasoning_summary_text.delta", { item_id: "rs_1", output_index: 1, summary_index: 0, delta: brief }),
+        ev("response.reasoning_summary_text.done", { item_id: "rs_1", output_index: 1, summary_index: 0, text: brief }),
+        ev("response.reasoning_summary_part.done", { item_id: "rs_1", output_index: 1, summary_index: 0, part: { type: "summary_text", text: brief } }),
+        ev("response.output_item.done", { output_index: 1, item: rs }),
+        ev("response.completed", {
+          response: { id: "resp_once", object: "response", created_at: 1, status: "completed", model: "gpt-4o-mini", output: [message, rs], usage: { input_tokens: 5, output_tokens: 50, total_tokens: 55 } },
+        }),
+      ],
+      rows: [() => ({ ...pii(), max_buffer_bytes: 200, on_buffer_exceeded: "fail_closed" })],
+    };
+  }
+
   // A tool call whose arguments carry a flagged value inside a fail-open
   // 200-byte cap and run past it: a block-only row still scans what it
   // collected within the cap.
@@ -1020,6 +1050,17 @@ export async function checkOutput(ctx) {
     await sse.rest();
     expect(sse.raw).toContain("output_buffer_exceeded");
     expect(relay.done(sse.events())).toBe(false);
+  });
+
+  test("resp-nat-reasoning-once: reasoning repeated by its snapshot events counts once", async (ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS["resp-nat"]!;
+    const res = await send(env.app, "resp-nat-reasoning-once", relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain("output_buffer_exceeded");
+    expect(relay.done(sse.events())).toBe(true);
   });
 
   test.for(["msg-nat-toolflag", "resp-nat-toolflag"])("%s: past a fail-open cap, tool-call arguments within it are still scanned", async (alias, ctx) => {
