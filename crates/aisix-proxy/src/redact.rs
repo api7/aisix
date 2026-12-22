@@ -2524,10 +2524,12 @@ fn redact_responses_sse_with(
         let Some(data) = frame.data.as_mut() else {
             continue;
         };
-        // A frame that only repeats texts the relay already holds whole is
-        // left as it is: the relay rewrites it to what the client received,
-        // and scanning it again would rescan the whole response once per
-        // such frame and count each value again.
+        // A frame that only repeats texts the relay already holds whole, each
+        // as a string of its own, is left as it is: the relay rewrites such a
+        // string to what the client received, and scanning it again would
+        // rescan the whole response once per such frame and count each value
+        // again. A text inside another string (encoded tool arguments) is
+        // beyond that rewrite, so its frame is masked here.
         if let Some(known) = echoes_of {
             let collector = SegmentCollector::default();
             redact_responses_aggregate(
@@ -2536,7 +2538,13 @@ fn redact_responses_sse_with(
                 &mut data.clone(),
                 &mut RedactionCounts::new(),
             );
-            if collector.take().iter().all(|s| known.contains(&s.text)) {
+            let mut strings = std::collections::HashSet::new();
+            string_values(data, &mut strings);
+            if collector
+                .take()
+                .iter()
+                .all(|s| known.contains(&s.text) && strings.contains(s.text.as_str()))
+            {
                 continue;
             }
         }
@@ -2561,6 +2569,18 @@ fn redact_responses_sse_with(
     }
     out.extend_from_slice(trailing);
     Some((out, counts))
+}
+
+/// Every string value in `v`.
+fn string_values<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
+    match v {
+        Value::String(s) => {
+            out.insert(s);
+        }
+        Value::Array(items) => items.iter().for_each(|i| string_values(i, out)),
+        Value::Object(map) => map.values().for_each(|i| string_values(i, out)),
+        _ => {}
+    }
 }
 
 /// Mask the complete texts a Responses aggregate event (`*.done`, a part,
@@ -3599,6 +3619,23 @@ mod tests {
         assert!(out.contains("[EMAIL_REDACTED]"), "out: {out}");
         assert!(!out.contains("a@"), "no split original fragments: {out}");
         assert_eq!(counts.get("email"), Some(&1));
+    }
+
+    #[test]
+    fn held_responses_frames_mask_tool_arguments_that_repeat_a_held_text() {
+        let chain = both();
+        let raw = concat!(
+            "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"\\\"mail a@x.com ok\\\"\"}\n\n",
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"mail a@x.com ok\"}\n\n",
+        );
+        let known = std::collections::BTreeSet::from(["mail a@x.com ok".to_owned()]);
+        let (out, _) =
+            redact_responses_sse_after_deltas(chain.as_ref(), raw.as_bytes(), &known).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (args, text) = out.split_once("response.output_text.done").unwrap();
+        assert!(!args.contains("a@x.com"), "the arguments are masked: {out}");
+        // The repeated text is left for the relay to rewrite.
+        assert!(text.contains("mail a@x.com ok"), "{out}");
     }
 
     #[test]
