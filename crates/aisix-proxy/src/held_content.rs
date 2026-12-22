@@ -1050,6 +1050,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_transcript_counts_once_whichever_carrier_holds_it() {
+        let frame = |v: Value| format!("data: {v}\n\n");
+        let mut segments = TranscriptHeld::default();
+        let held = segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s0", "speaker": "A", "start": 0.0, "end": 1.0, "text": "hello "}))
+                .as_bytes(),
+        ) + segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s1", "speaker": "B", "start": 1.0, "end": 2.0, "text": "world"}))
+                .as_bytes(),
+        );
+        assert_eq!(held, 11, "diarized segments are the transcript");
+        let done = frame(json!({"type": "transcript.text.done", "text": "hello world"}));
+        assert_eq!(
+            segments.observe_frames(done.as_bytes()),
+            0,
+            "done repeats them"
+        );
+
+        let mut deltas = TranscriptHeld::default();
+        let both = [
+            frame(json!({"type": "transcript.text.delta", "delta": "hello world"})),
+            done,
+        ]
+        .concat();
+        assert_eq!(deltas.observe_frames(both.as_bytes()), 11);
+        assert_eq!(
+            deltas.observe_frames(b"data: not json\n\n"),
+            8,
+            "opaque payloads count whole"
+        );
+    }
+
+    #[test]
     fn chat_delta_counts_text_reasoning_and_tool_arguments_only() {
         let delta = ChatDelta {
             reasoning_blocks: Vec::new(),
