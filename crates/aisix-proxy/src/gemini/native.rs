@@ -974,12 +974,14 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
     let mut slots = Vec::new();
     let mut tool = String::new();
     let mut thought = false;
+    let mut reasoning = 0;
     let candidates = v.get("candidates").and_then(Value::as_array);
     for (c, candidate) in candidates.into_iter().flatten().enumerate() {
         let key = candidate["index"].as_u64().unwrap_or(c as u64).to_string();
         for (j, part) in parts(candidate).iter().enumerate() {
             if part["thought"] == true {
                 thought = true;
+                reasoning += part.get("text").and_then(Value::as_str).map_or(0, str::len);
                 continue;
             }
             if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -1006,9 +1008,14 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
     }
     let tool = (!tool.is_empty()).then_some(tool);
     match (slots.is_empty(), tool) {
-        (false, tool) => FrameClass::Text { slots, tool },
-        (true, Some(tool)) => FrameClass::Tool(tool),
-        (true, None) if thought => FrameClass::Reasoning,
+        (true, Some(tool)) if reasoning == 0 => FrameClass::Tool(tool),
+        // A tool call beside thoughts keeps their bytes for the cap.
+        (false, tool) | (true, tool @ Some(_)) => FrameClass::Text {
+            slots,
+            tool,
+            reasoning,
+        },
+        (true, None) if thought => FrameClass::Reasoning(reasoning),
         _ => FrameClass::Other,
     }
 }
@@ -1202,14 +1209,25 @@ mod tests {
         let class = |v: Value| frame_class(&v);
         assert_eq!(
             class(json!({"candidates":[{"content":{"parts":[{"text":"t","thought":true}]}}]})),
-            FrameClass::Reasoning
+            FrameClass::Reasoning(1)
         );
         assert_eq!(class(json!({"usageMetadata":{}})), FrameClass::Other);
+        assert_eq!(
+            class(json!({"candidates":[{"content":{"parts":[
+                {"text":"think","thought":true},
+                {"functionCall":{"name":"f","args":{}}}
+            ]}}]})),
+            FrameClass::Text {
+                slots: Vec::new(),
+                tool: Some("f{}".to_owned()),
+                reasoning: 5
+            }
+        );
         assert!(matches!(
             class(json!({"candidates":[{"content":{"parts":[{"executableCode":{"code":"1"}}]}}]})),
             FrameClass::Tool(_)
         ));
-        let FrameClass::Text { slots, tool } = class(json!({"candidates":[
+        let FrameClass::Text { slots, tool, .. } = class(json!({"candidates":[
             {"content":{"parts":[{"text":"a"}]}},
             {"index":3,"content":{"parts":[{"text":"b"},{"functionCall":{"name":"f","args":{"k":1}}}]}}
         ]})) else {

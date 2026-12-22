@@ -243,6 +243,11 @@ pub(crate) struct WindowHold<K> {
     /// Set for a relay that forwards what it releases unmodified: see
     /// [`WindowHold::unmaskable`].
     unmaskable: bool,
+    /// The upstream's id for this response, once the relay has seen it.
+    upstream_id: String,
+    /// The id every window scan of this response carries, fixed by the
+    /// first one: the upstream's id when known by then, else a fresh one.
+    stream_id: Option<String>,
 }
 
 impl<K: Ord + Clone> WindowHold<K> {
@@ -296,7 +301,34 @@ impl<K: Ord + Clone> WindowHold<K> {
             channels: BTreeMap::new(),
             rewritten: RedactionCounts::new(),
             unmaskable: false,
+            upstream_id: String::new(),
+            stream_id: None,
         })
+    }
+
+    /// Note the upstream's id for this response, for a relay whose scans
+    /// do not carry it.
+    pub(crate) fn note_upstream_id(&mut self, id: &str) {
+        if self.upstream_id.is_empty() {
+            self.upstream_id = id.to_owned();
+        }
+    }
+
+    /// The id the window scans of this response share (a remote guardrail
+    /// groups them into one session by it).
+    fn stream_id(&mut self, synth: &impl Fn(String) -> ChatResponse) -> String {
+        self.stream_id
+            .get_or_insert_with(|| {
+                let id = synth(String::new()).id;
+                if !id.is_empty() {
+                    id
+                } else if !self.upstream_id.is_empty() {
+                    self.upstream_id.clone()
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                }
+            })
+            .clone()
     }
 
     /// For a relay that forwards the frames it releases unmodified: nothing
@@ -453,13 +485,18 @@ impl<K: Ord + Clone> WindowHold<K> {
         if due.is_empty() {
             return None;
         }
+        let stream_id = self.stream_id(&synth);
+        let synth = |text: String| ChatResponse {
+            id: stream_id.clone(),
+            ..synth(text)
+        };
         let mut verdict = GuardrailVerdict::Allow;
         let mut hits = Vec::new();
         for i in due {
             let guardrail = Arc::clone(&self.members[i].guardrail);
             if self.members[i].vouch == WindowVouch::Rewrites {
                 let v = self
-                    .scan_rewriting(i, &guardrail, &synth(String::new()).id, &mut hits)
+                    .scan_rewriting(i, &guardrail, &stream_id, &mut hits)
                     .await;
                 if v.is_block() {
                     return Some((v, hits));
@@ -563,6 +600,19 @@ impl<K: Ord + Clone> WindowHold<K> {
         extra: &str,
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        // A guardrail that sends a session id on this pass sends the one
+        // the windows shared.
+        let stream_id = self.stream_id.clone();
+        let synth = |text: String| {
+            let resp = synth(text);
+            match &stream_id {
+                Some(id) => ChatResponse {
+                    id: id.clone(),
+                    ..resp
+                },
+                None => resp,
+            }
+        };
         let mut consulted = false;
         let mut verdict = GuardrailVerdict::Allow;
         let mut hits = Vec::new();

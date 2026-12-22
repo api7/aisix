@@ -7654,8 +7654,7 @@ where
                         }
                         push_capture(&mut comp.response_text, content_cap, &w.held_text());
                         push_capture(&mut comp.response_text, content_cap, &w.text_of(&rest));
-                        out.extend(w.take_held());
-                        out.extend(rest);
+                        out.extend(w.release_unscanned(&rest));
                         holding = false;
                         released = true;
                     }

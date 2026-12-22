@@ -422,6 +422,10 @@ impl BedrockGuardrail {
                 let mut rebuilt = String::with_capacity(only.len());
                 let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
                 for piece in &pieces {
+                    if crate::chunk::is_blank(piece) {
+                        rebuilt.push_str(piece);
+                        continue;
+                    }
                     let part =
                         Box::pin(self.apply_split(source.clone(), std::slice::from_ref(piece)))
                             .await?;
@@ -496,17 +500,34 @@ impl BedrockGuardrail {
         texts: &[String],
     ) -> SegmentsOutcome {
         let fail_open = self.fail_open_for(&source);
-        match self.apply_split(source, texts).await {
+        // Whitespace-only slots are not sent; they keep their place as is.
+        let sent: Vec<String> = texts
+            .iter()
+            .filter(|t| !crate::chunk::is_blank(t))
+            .cloned()
+            .collect();
+        match self.apply_split(source, &sent).await {
             Ok(SplitOutcome::Block) => SegmentsOutcome::from_verdict(GuardrailVerdict::block(
                 format!("bedrock guardrail {} intervened", self.guardrail_id),
             )),
             Ok(outcome) => {
-                if !outcome.rewrote(texts) {
+                if !outcome.rewrote(&sent) {
                     return SegmentsOutcome::allow();
                 }
                 let SplitOutcome::Allow { masked, counts } = outcome else {
                     unreachable!("Block handled above")
                 };
+                let mut masked = masked.into_iter();
+                let masked = texts
+                    .iter()
+                    .map(|t| {
+                        if crate::chunk::is_blank(t) {
+                            t.clone()
+                        } else {
+                            masked.next().unwrap_or_else(|| t.clone())
+                        }
+                    })
+                    .collect();
                 SegmentsOutcome {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(masked),
@@ -971,7 +992,7 @@ impl Guardrail for BedrockGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             // Empty content is a no-op — Bedrock would 400 on it
             // and we'd needlessly burn a call.
             return GuardrailVerdict::Allow;
@@ -987,7 +1008,7 @@ impl Guardrail for BedrockGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.apply(GuardrailContentSource::Output, text).await
@@ -1007,7 +1028,7 @@ impl Guardrail for BedrockGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        if texts.iter().all(|t| t.is_empty()) {
+        if texts.iter().all(|t| crate::chunk::is_blank(t)) {
             // Nothing to scan — Bedrock would 400 on empty content.
             return SegmentsOutcome::allow();
         }
@@ -1022,7 +1043,7 @@ impl Guardrail for BedrockGuardrail {
         ) {
             return SegmentsOutcome::allow();
         }
-        if texts.iter().all(|t| t.is_empty()) {
+        if texts.iter().all(|t| crate::chunk::is_blank(t)) {
             return SegmentsOutcome::allow();
         }
         self.apply_segments(GuardrailContentSource::Output, texts)
@@ -1971,6 +1992,43 @@ mod tests {
     /// Segment mode sends ONE call with one content block per text slot,
     /// and an aligned ANONYMIZED response comes back as positional masked
     /// texts + entity-type counts.
+    #[tokio::test]
+    async fn apply_segments_keeps_a_blank_slot_without_sending_it() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/guardrail/.+/apply$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(anonymized_body(vec!["seg one", "mail {EMAIL} now"])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = vec![
+            "seg one".to_owned(),
+            "\n\n".to_owned(),
+            "mail alice@example.com now".to_owned(),
+        ];
+        let outcome = g
+            .apply_segments(GuardrailContentSource::Output, &texts)
+            .await;
+
+        assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
+        assert_eq!(
+            outcome.masked,
+            Some(vec![
+                "seg one".to_owned(),
+                "\n\n".to_owned(),
+                "mail {EMAIL} now".to_owned()
+            ]),
+        );
+        let sent = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["content"].as_array().map(Vec::len), Some(2), "{body}");
+    }
+
     #[tokio::test]
     async fn apply_segments_sends_one_block_per_text_and_masks_positionally() {
         let server = MockServer::builder().start().await;
