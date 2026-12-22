@@ -47,6 +47,19 @@ use tiktoken_rs::CoreBPE;
 /// becomes a lower bound instead of the buffer growing without limit.
 pub const OUTPUT_ACCUMULATION_CAP: usize = 1 << 20;
 
+/// The generated text of one Chat tool call or tool-call delta, in order: a
+/// function call's name and arguments, a custom tool call's name and input.
+pub(crate) fn tool_call_texts(tc: &Value) -> impl Iterator<Item = &str> {
+    [
+        ("function", "name"),
+        ("function", "arguments"),
+        ("custom", "name"),
+        ("custom", "input"),
+    ]
+    .into_iter()
+    .filter_map(|(obj, key)| tc.get(obj)?.get(key)?.as_str())
+}
+
 /// Append `s` to an estimation accumulator, hard-capped at
 /// [`OUTPUT_ACCUMULATION_CAP`]: the final fragment is truncated at a
 /// char boundary and anything past the cap is dropped (the estimate
@@ -1721,6 +1734,25 @@ mod tests {
     /// The estimation accumulator is a hard cap: a single oversized
     /// push cannot overshoot it, and the truncation lands on a char
     /// boundary.
+    #[test]
+    fn tool_call_texts_read_function_and_custom_calls() {
+        let function = json!({"index": 0, "function": {"name": "lookup", "arguments": "{\"q\""}});
+        let custom = json!({"index": 1, "type": "custom", "custom": {"name": "apply_patch", "input": "*** Begin"}});
+        let input_delta = json!({"index": 1, "custom": {"input": " Patch"}});
+        assert_eq!(
+            tool_call_texts(&function).collect::<Vec<_>>(),
+            ["lookup", "{\"q\""]
+        );
+        assert_eq!(
+            tool_call_texts(&custom).collect::<Vec<_>>(),
+            ["apply_patch", "*** Begin"]
+        );
+        assert_eq!(
+            tool_call_texts(&input_delta).collect::<Vec<_>>(),
+            [" Patch"]
+        );
+    }
+
     #[test]
     fn push_capped_is_a_hard_cap() {
         let mut buf = String::new();

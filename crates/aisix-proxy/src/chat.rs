@@ -1298,15 +1298,17 @@ pub(crate) fn estimation_output_text(resp: &aisix_gateway::ChatResponse) -> Stri
             .get("tool_calls")
             .and_then(|v| v.as_array())
             .into_iter()
-            .flatten()
-            .filter_map(|tc| tc.get("function"))
-            .chain(message.extra.get("function_call"));
-        for f in calls {
-            if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                out.push_str(n);
+            .flatten();
+        for tc in calls {
+            for text in crate::token_estimate::tool_call_texts(tc) {
+                out.push_str(text);
             }
-            if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                out.push_str(a);
+        }
+        if let Some(f) = message.extra.get("function_call") {
+            for key in ["name", "arguments"] {
+                if let Some(t) = f.get(key).and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                }
             }
         }
     }
@@ -6664,25 +6666,15 @@ where
                         if let Some(text) = chunk.delta.reasoning_content.as_deref() {
                             push_capped(&mut comp.est_output_text, text);
                         }
-                        let legacy_call = chunk.delta.extra.get("function_call");
-                        if chunk.delta.tool_calls.is_some() || legacy_call.is_some() {
-                            let functions = chunk
-                                .delta
-                                .tool_calls
-                                .iter()
-                                .flatten()
-                                .filter_map(|tc| tc.get("function"))
-                                .chain(legacy_call);
-                            for f in functions {
-                                {
-                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                        push_capped(&mut comp.est_output_text, n);
-                                    }
-                                    if let Some(a) =
-                                        f.get("arguments").and_then(|v| v.as_str())
-                                    {
-                                        push_capped(&mut comp.est_output_text, a);
-                                    }
+                        for tc in chunk.delta.tool_calls.iter().flatten() {
+                            for text in crate::token_estimate::tool_call_texts(tc) {
+                                push_capped(&mut comp.est_output_text, text);
+                            }
+                        }
+                        if let Some(f) = chunk.delta.extra.get("function_call") {
+                            for key in ["name", "arguments"] {
+                                if let Some(t) = f.get(key).and_then(|v| v.as_str()) {
+                                    push_capped(&mut comp.est_output_text, t);
                                 }
                             }
                         }
@@ -6714,17 +6706,9 @@ where
                         tool_calls_overflowed,
                     ) {
                         for (channel, tc) in calls {
-                            let function = tc.get("function");
-                            let name = function
-                                .and_then(|f| f.get("name"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let args = function
-                                .and_then(|f| f.get("arguments"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let parts = crate::chunk_window::tool_call_parts(tc);
                             if let Some((cap, _)) = window_tool_calls_cap {
-                                if buf.len() + name.len() + args.len() > cap {
+                                if buf.len() + parts.len() > cap {
                                     tool_calls_overflowed = true;
                                     break;
                                 }
@@ -6748,7 +6732,7 @@ where
                                         .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                                 );
                             }
-                            buf.push_call(chunk.choice_index, channel, name, args);
+                            buf.push_call(chunk.choice_index, channel, parts);
                         }
                     }
                     if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
@@ -7576,9 +7560,7 @@ where
                     }
                     for tc in chunk.delta.tool_calls.iter().flatten() {
                         let channel = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                        let function = tc.get("function");
-                        let name = function.and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
-                        let args = function.and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("");
+                        let parts = crate::chunk_window::tool_call_parts(tc);
                         if !hold_back {
                             let mut keyed = tc.clone();
                             if let Some(obj) = keyed.as_object_mut() {
@@ -7593,7 +7575,7 @@ where
                                     .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
                             );
                         }
-                        tool_calls.push_call(chunk.choice_index, channel, name, args);
+                        tool_calls.push_call(chunk.choice_index, channel, parts);
                     }
                 }
             }
@@ -9123,5 +9105,38 @@ mod refusal_capture_tests {
             );
             assert!(!text.contains("jo@example.com"), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod estimation_output_text_tests {
+    use super::*;
+
+    #[test]
+    fn counts_custom_tool_call_name_and_input() {
+        let mut message = aisix_gateway::ChatMessage::assistant(String::new());
+        message.extra.insert(
+            "tool_calls".into(),
+            serde_json::json!([
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{\"q\":1}"}},
+                {"id": "call_2", "type": "custom",
+                 "custom": {"name": "apply_patch", "input": "*** Begin Patch"}}
+            ]),
+        );
+        let resp = aisix_gateway::ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: String::new(),
+            model: String::new(),
+            message,
+            finish_reason: aisix_gateway::FinishReason::ToolCalls,
+            usage: aisix_gateway::UsageStats::new(0, 0),
+            service_tier: None,
+        };
+        assert_eq!(
+            estimation_output_text(&resp),
+            "lookup{\"q\":1}apply_patch*** Begin Patch"
+        );
     }
 }

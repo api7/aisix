@@ -3115,18 +3115,9 @@ fn build_anthropic_sse_stream(
                         if let Some(t) = chunk.delta.reasoning_content.as_deref() {
                             push_capped(&mut comp.est_output_text, t);
                         }
-                        if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                            for tc in tcs {
-                                if let Some(f) = tc.get("function") {
-                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                        push_capped(&mut comp.est_output_text, n);
-                                    }
-                                    if let Some(a) =
-                                        f.get("arguments").and_then(|v| v.as_str())
-                                    {
-                                        push_capped(&mut comp.est_output_text, a);
-                                    }
-                                }
+                        for tc in chunk.delta.tool_calls.iter().flatten() {
+                            for text in crate::token_estimate::tool_call_texts(tc) {
+                                push_capped(&mut comp.est_output_text, text);
                             }
                         }
                     }

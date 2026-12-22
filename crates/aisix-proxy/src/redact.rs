@@ -788,9 +788,10 @@ fn chat_latest_turn_start(messages: &[aisix_gateway::ChatMessage]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Mask `function.arguments` (JSON-encoded string) on each element of an
-/// OpenAI-shaped `tool_calls` array. Names/ids are structural, not
-/// content, and stay untouched; the name is still judged (scan-only).
+/// Mask `function.arguments` (JSON-encoded string) and a custom tool's
+/// `custom.input` (free text) on each element of an OpenAI-shaped
+/// `tool_calls` array. Names/ids are structural, not content, and stay
+/// untouched; the name is still judged (scan-only).
 fn redact_tool_call_arguments(
     chain: &dyn Guardrail,
     dir: Direction,
@@ -807,6 +808,10 @@ fn redact_tool_call_arguments(
             let mut owned = std::mem::take(s);
             redact_json_encoded(chain, dir, &mut owned, counts);
             *s = owned;
+        }
+        offer_tool_name(chain, dir, tc.get("custom").and_then(|c| c.get("name")));
+        if let Some(input) = tc.get_mut("custom").and_then(|c| c.get_mut("input")) {
+            apply_to_value_string(chain, dir, input, counts);
         }
     }
 }
@@ -1601,6 +1606,8 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
     // site is (chunk, position in its `tool_calls` — `None` likewise).
     type Channels = BTreeMap<(u32, Option<u64>), Vec<(usize, Option<usize>)>>;
     let mut channels = Channels::new();
+    // A custom tool's `custom.input` is free text, joined per call the same way.
+    let mut custom_channels: BTreeMap<(u32, u64), Vec<(usize, usize)>> = BTreeMap::new();
     for (ci, chunk) in chunks.iter().enumerate() {
         if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
             for (ti, tc) in tcs.iter().enumerate() {
@@ -1609,7 +1616,23 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                     Direction::Output,
                     tc.get("function").and_then(|f| f.get("name")),
                 );
+                offer_tool_name(
+                    chain,
+                    Direction::Output,
+                    tc.get("custom").and_then(|c| c.get("name")),
+                );
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if tc
+                    .get("custom")
+                    .and_then(|c| c.get("input"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    custom_channels
+                        .entry((chunk.choice_index, idx))
+                        .or_default()
+                        .push((ci, ti));
+                }
                 if tc
                     .get("function")
                     .and_then(|f| f.get("arguments"))
@@ -1676,6 +1699,47 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 *args = Value::String(if first {
                     first = false;
                     rewritten.clone()
+                } else {
+                    String::new()
+                });
+            }
+        }
+        merge_counts(&mut counts, local);
+    }
+    fn custom_input_slot(chunk: &mut ChatChunk, ti: usize) -> Option<&mut Value> {
+        chunk
+            .delta
+            .tool_calls
+            .as_mut()?
+            .get_mut(ti)?
+            .get_mut("custom")?
+            .get_mut("input")
+    }
+    for sites in custom_channels.values() {
+        let mut joined: String = sites
+            .iter()
+            .filter_map(|&(ci, ti)| {
+                chunks[ci]
+                    .delta
+                    .tool_calls
+                    .as_ref()?
+                    .get(ti)?
+                    .get("custom")?
+                    .get("input")?
+                    .as_str()
+            })
+            .collect();
+        let mut local = RedactionCounts::new();
+        apply_to_string(chain, Direction::Output, &mut joined, &mut local);
+        if local.is_empty() {
+            continue;
+        }
+        let mut first = true;
+        for &(ci, ti) in sites {
+            if let Some(input) = custom_input_slot(&mut chunks[ci], ti) {
+                *input = Value::String(if first {
+                    first = false;
+                    std::mem::take(&mut joined)
                 } else {
                     String::new()
                 });
