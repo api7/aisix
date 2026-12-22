@@ -241,7 +241,13 @@ pub fn install_process_default(cfg: &aisix_core::Config) -> Result<(), String> {
     // `post_quantum_key_exchange: false` keeps its documented reach (the
     // clients that take a `ClientConfig` of ours), so the default is built
     // with the toggle on.
-    let _ = upstream.provider(true).install_default();
+    if upstream.provider(true).install_default().is_err() && !upstream.is_default() {
+        return Err(
+            "upstream.tls: a TLS crypto provider was already installed, so the handshake \
+             policy cannot reach the clients built on the process default"
+                .into(),
+        );
+    }
     Ok(())
 }
 
