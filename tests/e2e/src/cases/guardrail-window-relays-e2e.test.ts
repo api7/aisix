@@ -1136,9 +1136,10 @@ export async function checkOutput(ctx) {
     const sse = new Reader(res.body!.getReader());
     await sse.rest();
     expect(relay.done(sse.events())).toBe(true);
-    // Past the cap the rest goes out unscanned, so only the deltas, not a
-    // frame repeating the whole text, are bound to read masked.
+    // Past the cap the rest goes out unscanned, but a value masked before
+    // it stays masked, in the deltas and in any frame repeating the text.
     expect(relay.text(sse.events())).toBe(`${MASKED_HEAD}${TOKEN} end.`);
+    expect(sse.raw).not.toContain(MARKER);
     // ...and the mask is on the request's record.
     const log = await waitForSlsLog(sls!, LOGSTORE, (l) => l.get("requested_model") === `${r}-maskopen`, r);
     expect(JSON.parse(log.get("redacted_entity_counts") ?? "{}")).toEqual({ custom: 1 });

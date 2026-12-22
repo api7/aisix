@@ -4000,9 +4000,7 @@ impl VerbatimWindow {
             }
             Some(crate::sse_window::FrameEnd::OverCap { rest, .. }) => {
                 crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
-                self.hold.place_held_rewrites();
-                let mut unscanned = self.hold.take_held();
-                unscanned.extend(rest);
+                let unscanned = self.hold.release_unscanned(&rest);
                 self.sent(guard, &unscanned);
                 out.extend(unscanned);
                 live = true;
@@ -4243,6 +4241,9 @@ where
         };
         futures::pin_mut!(upstream);
         let mut buf: Vec<u8> = Vec::new();
+        // The window a fail-open cap released: it no longer holds or scans,
+        // only rewrites the frames that repeat a whole text.
+        let mut released: Option<VerbatimWindow> = None;
         let mut first_frame_seen = upstream_ttft_ms.is_some();
         while let Some(item) = upstream.next().await {
             if let Ok(bytes) = &item {
@@ -4312,7 +4313,7 @@ where
                 if let Some(win) = window.as_mut() {
                     let (out, refusal, live) = win.offer(&mut guard, &forward).await;
                     if live {
-                        window = None;
+                        released = window.take();
                     }
                     if !out.is_empty() {
                         let mut out = out;
@@ -4348,6 +4349,11 @@ where
                 if acc.downstream_latency_ms == 0 {
                     acc.downstream_latency_ms =
                         crate::attempt::measured_ms(started.elapsed());
+                }
+                // Past a fail-open cap, a frame repeating a whole text reads
+                // as the client received it, masks decided before included.
+                if let Some(win) = released.as_mut() {
+                    forward = win.hold.release_unscanned(&forward);
                 }
                 // The terminal event reports the usage the record gets,
                 // estimate included, so it is counted before it is released.

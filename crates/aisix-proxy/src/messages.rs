@@ -4990,8 +4990,7 @@ where
                             capture_text(guard.usage(), content_cap, &held_text);
                             let rest_text = w.text_of(&rest);
                             capture_text(guard.usage(), content_cap, &rest_text);
-                            out.extend(w.take_held());
-                            out.extend(rest);
+                            out.extend(w.release_unscanned(&rest));
                             hold = None;
                             released = true;
                         }
@@ -5140,8 +5139,7 @@ where
                     capture_text(guard.usage(), content_cap, &held_text);
                     let rest_text = w.text_of(&rest);
                     capture_text(guard.usage(), content_cap, &rest_text);
-                    out.extend(w.take_held());
-                    out.extend(rest);
+                    out.extend(w.release_unscanned(&rest));
                     released = true;
                     None
                 }

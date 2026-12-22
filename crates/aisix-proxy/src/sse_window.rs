@@ -619,6 +619,27 @@ impl FrameWindow {
         self.holds_text() || !self.sent.is_empty() || !self.tool_text.is_empty()
     }
 
+    /// Past a fail-open cap: the held frames with the masks already decided
+    /// for them, then `rest` unscanned, each frame repeating a channel's
+    /// whole text reading as the client receives that channel.
+    pub(crate) fn release_unscanned(&mut self, rest: &[u8]) -> Vec<u8> {
+        self.place_held_rewrites();
+        for frame in split_frames(rest) {
+            if let FrameClass::Text { slots, .. } = self.classify(&frame) {
+                for slot in slots {
+                    self.sent
+                        .entry(slot.key)
+                        .or_default()
+                        .upstream
+                        .push_str(&slot.text);
+                }
+            }
+        }
+        let mut raw = self.take_held();
+        raw.extend_from_slice(rest);
+        self.finish(&raw, &|_| None).0
+    }
+
     /// The held frames, for the end-of-stream segment pass to rewrite.
     pub(crate) fn take_held(&mut self) -> Vec<u8> {
         self.gauge.clear();
