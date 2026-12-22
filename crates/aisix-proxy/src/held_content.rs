@@ -55,7 +55,9 @@ impl HeldBuffer {
         self.content
     }
 
-    /// Whether admitting one more held frame would cross either bound.
+    /// Whether admitting one more held frame would cross either bound, the
+    /// raw one leaving out `besides_raw` held bytes: frames whose content the
+    /// cap counts in full.
     ///
     /// The relay uses this before decoding an unterminated terminal frame so
     /// the configured raw-buffer cap wins over its otherwise fail-closed
@@ -64,10 +66,12 @@ impl HeldBuffer {
         &self,
         content: usize,
         raw: usize,
+        besides_raw: usize,
         max_buffer_bytes: usize,
     ) -> bool {
         self.content.saturating_add(content) > max_buffer_bytes
-            || self.raw.saturating_add(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+            || self.raw.saturating_sub(besides_raw).saturating_add(raw)
+                > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 
     /// Past either bound: the content cap, or the raw-byte guard derived
@@ -77,10 +81,16 @@ impl HeldBuffer {
             || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 
-    /// [`Self::exceeds`] leaving out `content` bytes another cap bounds.
-    pub(crate) fn exceeds_besides(&self, content: usize, max_buffer_bytes: usize) -> bool {
+    /// [`Self::exceeds`] leaving out `content` bytes another cap bounds,
+    /// and the `raw` bytes held to carry them.
+    pub(crate) fn exceeds_besides(
+        &self,
+        content: usize,
+        raw: usize,
+        max_buffer_bytes: usize,
+    ) -> bool {
         self.content.saturating_sub(content) > max_buffer_bytes
-            || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+            || self.raw.saturating_sub(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 }
 

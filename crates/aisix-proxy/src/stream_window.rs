@@ -655,6 +655,15 @@ impl<K: Ord + Clone> WindowHold<K> {
             .all(|m| m.extra >= extra_len)
     }
 
+    /// Take the relay's whole-scanned text as read up to `extra_len` bytes
+    /// for every member: past a fail-open cap, the events carrying it go
+    /// out unscanned.
+    pub(crate) fn vouch_extra(&mut self, extra_len: usize) {
+        for m in &mut self.members {
+            m.extra = m.extra.max(extra_len);
+        }
+    }
+
     /// The held text of each channel a rewriting member masked, as
     /// rewritten, for the relay to write over its held events at the end of
     /// the stream; and the masks applied to it, which no release reported.

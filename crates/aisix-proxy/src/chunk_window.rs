@@ -26,7 +26,7 @@ use crate::stream_window::{Released, WindowHold};
 pub(crate) struct ChoiceTexts {
     pub(crate) texts: BTreeMap<(u32, u64), String>,
     /// A tool call's JSON-encoded arguments as received, per channel.
-    arguments: BTreeMap<(u32, u64), String>,
+    arguments: BTreeMap<(u32, u64), crate::sse_window::StreamedArguments>,
 }
 
 impl ChoiceTexts {
@@ -57,7 +57,7 @@ impl ChoiceTexts {
             self.arguments
                 .entry((choice, channel))
                 .or_default()
-                .push_str(args);
+                .push(args);
         }
     }
 
@@ -79,7 +79,7 @@ impl ChoiceTexts {
     pub(crate) fn streaming_calls(&self) -> Vec<WindowKey> {
         self.arguments
             .iter()
-            .filter(|(_, args)| !crate::sse_window::arguments_complete(args))
+            .filter(|(_, args)| !args.complete())
             .map(|(key, _)| *key)
             .collect()
     }
@@ -94,11 +94,11 @@ impl ChoiceTexts {
                 lines.push(text.as_str().into());
             }
             if let Some(args) = self.arguments.get(k) {
-                if window && !crate::sse_window::arguments_complete(args) {
-                    covered -= args.len();
+                if window && !args.complete() {
+                    covered -= args.raw().len();
                     continue;
                 }
-                let args = aisix_gateway::tool_calls::arguments_scan_text(args);
+                let args = aisix_gateway::tool_calls::arguments_scan_text(args.raw());
                 if !args.is_empty() {
                     lines.push(args);
                 }
@@ -109,11 +109,12 @@ impl ChoiceTexts {
 
     /// Bytes pushed, as received.
     pub(crate) fn len(&self) -> usize {
-        self.texts
-            .values()
-            .chain(self.arguments.values())
-            .map(String::len)
-            .sum()
+        self.texts.values().map(String::len).sum::<usize>()
+            + self
+                .arguments
+                .values()
+                .map(|a| a.raw().len())
+                .sum::<usize>()
     }
 }
 
@@ -381,10 +382,49 @@ pub(crate) enum WindowStep {
 /// the end of the stream it writes [`Self::held_rewrites`] over what is held
 /// before its end-of-stream pass ([`Self::scan_rest`]) reads it.
 pub(crate) struct ChunkWindow {
+    chain: Arc<dyn Guardrail>,
     hold: WindowHold<WindowKey>,
     hold_tools: bool,
     cap: Option<(usize, bool)>,
     held: HeldBuffer,
+    held_calls: HeldCalls,
+}
+
+/// A relay's collection of tool-call text for the window scans: its own
+/// cap, taken once a fail-open cut is recorded, and whether it `stopped`.
+pub(crate) struct ToolTextCut<'a> {
+    pub(crate) cap: &'a mut Option<(usize, bool)>,
+    pub(crate) stopped: &'a mut bool,
+}
+
+/// What the held chunks carry of each call's arguments: the argument bytes
+/// and the raw bytes of the chunks carrying them, per (choice, call).
+#[derive(Default)]
+struct HeldCalls(BTreeMap<WindowKey, (usize, usize)>);
+
+impl HeldCalls {
+    fn hold(&mut self, chunk: &ChatChunk, raw: usize) {
+        for tc in chunk.delta.tool_calls.iter().flatten() {
+            let Some(args) = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let held = self.0.entry((chunk.choice_index, index)).or_default();
+            held.0 += args.len();
+            held.1 += raw;
+        }
+    }
+
+    fn of(&self, calls: &[WindowKey]) -> (usize, usize) {
+        calls
+            .iter()
+            .filter_map(|k| self.0.get(k))
+            .fold((0, 0), |(a, r), (x, y)| (a + x, r + y))
+    }
 }
 
 impl ChunkWindow {
@@ -392,10 +432,12 @@ impl ChunkWindow {
     pub(crate) fn new(chain: &Arc<dyn Guardrail>, policy: &StreamOutputPolicy) -> Option<Self> {
         let hold = WindowHold::new(chain, policy)?;
         Some(Self {
+            chain: Arc::clone(chain),
             hold_tools: hold.holds_tail(),
             hold,
             cap: policy.hold_cap(),
             held: HeldBuffer::default(),
+            held_calls: HeldCalls::default(),
         })
     }
 
@@ -417,58 +459,77 @@ impl ChunkWindow {
     }
 
     /// Hold `chunk` in `pending` (counted against the cap when tool calls
-    /// are held too), and scan whatever window is now due over the held
-    /// text plus the relay's whole-scanned tool-call text, as `tool_text()`
-    /// renders it for a window with the bytes of it covered
-    /// (`ScanText::window_scan`), out of `tool_text_len` bytes collected
-    /// as received. It is rendered only when a window is due: it reparses
-    /// every call's arguments. Mask
-    /// counts of a release go to `counts`, monitor observations to `hits`, a
-    /// bypass reason to `bypass` (when empty).
+    /// are held too, or held behind a call still streaming), and scan
+    /// whatever window is now due over the held text plus the relay's
+    /// whole-scanned tool-call text, as `tool_text(stopped)` renders it for
+    /// a window with the bytes of it covered (`ScanText::window_scan`), out
+    /// of `tool_text_len` bytes collected as received. It is rendered only
+    /// when a window is due: it reparses every call's arguments.
+    /// `streaming_calls(stopped)` names the calls whose arguments are still
+    /// streaming. `cut` is the relay's collection of that text. Mask counts
+    /// of a release go to `counts`, monitor observations to `hits`, a bypass
+    /// reason to `bypass` (when empty).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn hold(
         &mut self,
         pending: &mut Vec<ChatChunk>,
         chunk: ChatChunk,
-        tool_text: impl FnOnce() -> (String, usize),
+        tool_text: impl FnOnce(bool) -> (String, usize),
         tool_text_len: usize,
-        streaming_calls: impl FnOnce() -> Vec<WindowKey>,
+        streaming_calls: impl FnOnce(bool) -> Vec<WindowKey>,
+        cut: ToolTextCut<'_>,
         synth: impl Fn(String) -> ChatResponse,
         counts: &mut RedactionCounts,
         hits: &mut Vec<GuardrailMonitorHit>,
         bypass: &mut String,
     ) -> WindowStep {
-        self.held.hold(
-            crate::held_content::chat_delta(&chunk.delta),
-            crate::held_content::chat_chunk_raw(&chunk)
-                .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk)),
-        );
+        let content = crate::held_content::chat_delta(&chunk.delta);
+        let raw = crate::held_content::chat_chunk_raw(&chunk)
+            .saturating_sub(crate::held_content::chat_chunk_images_raw(&chunk));
+        self.held.hold(content, raw);
+        self.held_calls.hold(&chunk, raw);
         pending.push(chunk);
-        // What is held counts against the cap when tool calls are held to
-        // the end, or behind a call whose arguments are still streaming:
-        // that hold lasts until the call completes, however many windows
-        // pass meanwhile. The held pieces of those arguments are bounded by
-        // the tool-call text cap, so they are left out here.
-        let over = self.cap.filter(|(cap, _)| {
-            self.held.exceeds(*cap)
-                && (self.hold_tools || {
-                    let calls = streaming_calls();
-                    !calls.is_empty()
-                        && self
-                            .held
-                            .exceeds_besides(held_arguments(pending, &calls), *cap)
-                })
-        });
-        if let Some((max_buffer_bytes, fail_open)) = over {
-            return WindowStep::OverCap {
-                max_buffer_bytes,
-                fail_open,
-            };
+        if let Some((max_buffer_bytes, fail_open)) =
+            self.cap.filter(|(cap, _)| self.held.exceeds(*cap))
+        {
+            if self.hold_tools {
+                return WindowStep::OverCap {
+                    max_buffer_bytes,
+                    fail_open,
+                };
+            }
+            // Behind a call whose arguments are still streaming, what is
+            // held waits for the call to complete, however many windows
+            // pass meanwhile, so it counts against the cap too, less that
+            // call's own held pieces: the tool-call text cap bounds those.
+            let calls = streaming_calls(*cut.stopped);
+            let (args, args_raw) = self.held_calls.of(&calls);
+            if !calls.is_empty() && self.held.exceeds_besides(args, args_raw, max_buffer_bytes) {
+                if !fail_open {
+                    return WindowStep::OverCap {
+                        max_buffer_bytes,
+                        fail_open,
+                    };
+                }
+                // Fail-open: the call is taken as read, its arguments
+                // past the cap going out unscanned as on the tool-call text
+                // cap, and the text goes on by window.
+                *cut.stopped = true;
+                *cut.cap = None;
+                crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
+                if bypass.is_empty() {
+                    *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
+                }
+                self.hold.vouch_extra(tool_text_len);
+                if !self.hold.due() {
+                    return WindowStep::Released(self.release(pending, tool_text_len, counts));
+                }
+            }
         }
         if !self.hold.due() {
             return WindowStep::Held;
         }
-        let (tool_text, covered) = tool_text();
+        let (tool_text, covered) = tool_text(*cut.stopped);
         let (verdict, h) = self
             .hold
             .scan_due(&tool_text, covered, synth)
@@ -490,10 +551,18 @@ impl ChunkWindow {
             GuardrailVerdict::Bypass { reason } if bypass.is_empty() => *bypass = reason,
             _ => {}
         }
-        // Clean (Allow / Bypass): release what every member has vouched
-        // for, masked, and keep the rest (and each member's overlap) for the
-        // next windows. Tool calls wait until every member has scanned their
-        // arguments.
+        WindowStep::Released(self.release(pending, tool_text_len, counts))
+    }
+
+    /// Release what every member has vouched for, masked, and keep the rest
+    /// (and each member's overlap) for the next windows. Tool calls wait
+    /// until every member has scanned their arguments.
+    fn release(
+        &mut self,
+        pending: &mut Vec<ChatChunk>,
+        tool_text_len: usize,
+        counts: &mut RedactionCounts,
+    ) -> Vec<ChatChunk> {
         let hold_calls = self.hold_tools || !self.hold.vouches_for_extra(tool_text_len);
         let (released, c) = self.hold.release(|limits| {
             let (whole, split) = walk_window_release(pending, limits, hold_calls);
@@ -511,14 +580,15 @@ impl ChunkWindow {
         crate::redact::merge_counts(counts, c);
         let out = take_window_release(pending, &released, hold_calls);
         self.held = HeldBuffer::default();
+        self.held_calls = HeldCalls::default();
         for c in pending.iter() {
-            self.held.hold(
-                crate::held_content::chat_delta(&c.delta),
-                crate::held_content::chat_chunk_raw(c)
-                    .saturating_sub(crate::held_content::chat_chunk_images_raw(c)),
-            );
+            let raw = crate::held_content::chat_chunk_raw(c)
+                .saturating_sub(crate::held_content::chat_chunk_images_raw(c));
+            self.held
+                .hold(crate::held_content::chat_delta(&c.delta), raw);
+            self.held_calls.hold(c, raw);
         }
-        WindowStep::Released(out)
+        out
     }
 
     /// Write what a rewriting member masked and is still held over the held
@@ -538,26 +608,6 @@ impl ChunkWindow {
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         self.hold.scan_rest(tool_text, synth).await
     }
-}
-
-/// The argument bytes `pending` holds for `calls`, as (choice, call index).
-fn held_arguments(pending: &[ChatChunk], calls: &[WindowKey]) -> usize {
-    pending
-        .iter()
-        .flat_map(|c| {
-            c.delta
-                .tool_calls
-                .iter()
-                .flatten()
-                .map(move |tc| (c.choice_index, tc))
-        })
-        .filter(|(choice, tc)| {
-            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
-            calls.contains(&(*choice, index))
-        })
-        .filter_map(|(_, tc)| tc.get("function")?.get("arguments")?.as_str())
-        .map(str::len)
-        .sum()
 }
 
 /// Whether a held chunk carries text, which the end-of-stream segment pass

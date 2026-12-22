@@ -41,7 +41,7 @@ use crate::stream_window::{Released, WindowHold};
 pub(crate) struct ScanText {
     text: String,
     last: Option<String>,
-    arguments: Vec<(Option<String>, String)>,
+    arguments: Vec<(Option<String>, StreamedArguments)>,
     /// Bytes pushed, as received.
     len: usize,
 }
@@ -69,18 +69,19 @@ impl ScanText {
         }
         self.len += piece.len();
         if let Some(key) = key {
-            if let Some((_, text)) = self
+            if let Some((_, args)) = self
                 .arguments
                 .iter_mut()
                 .rev()
                 .find(|(k, _)| k.as_deref() == Some(key))
             {
-                text.push_str(piece);
+                args.push(piece);
                 return;
             }
         }
-        self.arguments
-            .push((key.map(str::to_owned), piece.to_owned()));
+        let mut args = StreamedArguments::default();
+        args.push(piece);
+        self.arguments.push((key.map(str::to_owned), args));
     }
 
     /// The text of the pieces [`Self::push`] took, for a text that holds no
@@ -110,17 +111,18 @@ impl ScanText {
     /// Each call whose arguments are still streaming, with the bytes of
     /// them received: what [`Self::window_scan`] does not read.
     pub(crate) fn streaming_arguments(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.arguments.iter().filter_map(|(key, raw)| {
+        self.arguments.iter().filter_map(|(key, args)| {
             let key = key.as_deref()?;
-            (!arguments_complete(raw)).then_some((key, raw.len()))
+            (!args.complete()).then_some((key, args.raw().len()))
         })
     }
 
     fn scan(&self, window: bool) -> (String, usize) {
         let mut out = self.text.clone();
         let mut covered = self.len;
-        for (i, (key, raw)) in self.arguments.iter().enumerate() {
-            if window && key.is_some() && !arguments_complete(raw) {
+        for (i, (key, args)) in self.arguments.iter().enumerate() {
+            let raw = args.raw();
+            if window && key.is_some() && !args.complete() {
                 covered -= raw.len();
                 continue;
             }
@@ -130,7 +132,7 @@ impl ScanText {
             if text.is_empty()
                 || self.arguments[..i]
                     .iter()
-                    .any(|(_, earlier)| earlier == raw)
+                    .any(|(_, earlier)| earlier.raw() == raw)
             {
                 continue;
             }
@@ -148,7 +150,7 @@ impl ScanText {
             .iter()
             .rev()
             .find(|(k, _)| k.as_deref() == Some(key))
-            .map_or(0, |(_, raw)| raw.len())
+            .map_or(0, |(_, args)| args.raw().len())
     }
 
     /// Whether the arguments pushed under `key` so far repeat exactly
@@ -163,9 +165,9 @@ impl ScanText {
         else {
             return false;
         };
-        let raw = &self.arguments[i].1;
+        let raw = self.arguments[i].1.raw();
         self.arguments.iter().enumerate().any(|(j, (k, other))| {
-            j != i && other == raw && k.as_deref().is_some_and(|k| k.starts_with(call))
+            j != i && other.raw() == raw && k.as_deref().is_some_and(|k| k.starts_with(call))
         })
     }
 
@@ -184,6 +186,99 @@ impl ScanText {
 /// arguments are one JSON object, which parses only once it is closed.
 pub(crate) fn arguments_complete(raw: &str) -> bool {
     serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok()
+}
+
+/// A streamed call's JSON-encoded arguments as received, and whether they
+/// are whole ([`arguments_complete`]). Tracked piece by piece so that a
+/// long call streamed in small deltas is not reparsed on every one: a value
+/// still open (inside a string, object or array) cannot parse, a closed
+/// one is parsed once as it closes, and anything but whitespace after it
+/// can never parse.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct StreamedArguments {
+    raw: String,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    /// A top-level value has begun: `Some(true)` an object, array or
+    /// string, whose close is seen; `Some(false)` a bare literal.
+    started: Option<bool>,
+    closed: bool,
+    broken: bool,
+    complete: bool,
+}
+
+impl StreamedArguments {
+    pub(crate) fn push(&mut self, piece: &str) {
+        self.raw.push_str(piece);
+        if self.broken {
+            return;
+        }
+        let mut closes = false;
+        for b in piece.bytes() {
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                    if self.depth == 0 {
+                        self.closed = true;
+                        closes = true;
+                    }
+                }
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if self.closed {
+                self.broken = true;
+                self.complete = false;
+                return;
+            }
+            match b {
+                b'"' => {
+                    self.in_string = true;
+                    self.started.get_or_insert(true);
+                }
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    self.started.get_or_insert(true);
+                }
+                b'}' | b']' => {
+                    if self.depth == 0 {
+                        self.broken = true;
+                        self.complete = false;
+                        return;
+                    }
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        self.closed = true;
+                        closes = true;
+                    }
+                }
+                _ => {
+                    self.started.get_or_insert(false);
+                }
+            }
+        }
+        if closes || self.started == Some(false) {
+            self.complete = arguments_complete(&self.raw);
+            if closes && !self.complete {
+                self.broken = true;
+            }
+        }
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.complete
+    }
 }
 
 /// A piece of tool-call text a frame carries: part of call `call`'s text,
@@ -394,6 +489,17 @@ impl FrameClass {
         match self {
             Self::Tool(t) | Self::Text { tool: t, .. } => t,
             _ => &[],
+        }
+    }
+}
+
+/// Count what `held` carries of each call's arguments into `calls`.
+fn hold_calls(calls: &mut BTreeMap<String, (usize, usize)>, held: &Held) {
+    for t in held.class.tool() {
+        if let (true, Some(call)) = (t.arguments, t.call.as_deref()) {
+            let c = calls.entry(call.to_owned()).or_default();
+            c.0 += t.text.len();
+            c.1 += held.raw.len();
         }
     }
 }
@@ -700,6 +806,9 @@ pub(crate) struct FrameWindow {
     gauge: crate::held_content::HeldBytes,
     tool_text: ScanText,
     tool_text_cap: Option<(usize, bool)>,
+    /// What the held frames carry of each call's arguments: the argument
+    /// bytes and the raw bytes of the frames carrying them.
+    held_calls: BTreeMap<String, (usize, usize)>,
     seen: Seen,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
@@ -726,6 +835,7 @@ impl FrameWindow {
             gauge: crate::held_content::HeldBytes::default(),
             tool_text: ScanText::default(),
             tool_text_cap: policy.hold_cap(),
+            held_calls: BTreeMap::new(),
             seen: Seen::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
@@ -779,12 +889,18 @@ impl FrameWindow {
                 fail_open,
             });
         }
+        self.cut_tool_text(bypass);
+        None
+    }
+
+    /// Past a fail-open cap: stop collecting tool-call text, so what is not
+    /// collected yet goes out unscanned, on the record.
+    fn cut_tool_text(&mut self, bypass: &mut String) {
         self.tool_text_cap = None;
         crate::guardrail_stream::release_output_buffer_unscanned(self.chain.as_ref());
         if bypass.is_empty() {
             *bypass = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
         }
-        None
     }
 
     /// Hold the complete frame `raw` and scan whatever window is now due.
@@ -845,24 +961,40 @@ impl FrameWindow {
         }
         let held = Held { raw, class };
         self.held.hold(held.content_len(), held.raw.len());
+        hold_calls(&mut self.held_calls, &held);
         self.gauge.add(held.raw.len());
         self.pending.push(held);
-        // What is held counts against the cap when tool calls are held to
-        // the end, or behind a call whose arguments are still streaming:
-        // that hold lasts until the call completes, however many windows
-        // pass meanwhile. The held pieces of those arguments are bounded by
-        // the tool-call text cap, so they are left out here.
-        if let Some((max_buffer_bytes, fail_open)) = self.cap.filter(|(cap, _)| {
-            self.held.exceeds(*cap)
-                && (self.hold_tools
-                    || self
-                        .held_streaming_arguments()
-                        .is_some_and(|args| self.held.exceeds_besides(args, *cap)))
-        }) {
-            return FrameStep::OverCap {
-                max_buffer_bytes,
-                fail_open,
-            };
+        if let Some((max_buffer_bytes, fail_open)) =
+            self.cap.filter(|(cap, _)| self.held.exceeds(*cap))
+        {
+            if self.hold_tools {
+                return FrameStep::OverCap {
+                    max_buffer_bytes,
+                    fail_open,
+                };
+            }
+            // Behind a call whose arguments are still streaming, what is
+            // held waits for the call to complete, however many windows
+            // pass meanwhile, so it counts against the cap too, less that
+            // call's own held pieces: the tool-call text cap bounds those.
+            if let Some((args, args_raw)) = self.held_streaming_arguments() {
+                if self.held.exceeds_besides(args, args_raw, max_buffer_bytes) {
+                    if !fail_open {
+                        return FrameStep::OverCap {
+                            max_buffer_bytes,
+                            fail_open,
+                        };
+                    }
+                    // Fail-open: the call is taken as read, its arguments
+                    // past the cap going out unscanned as on the tool-call
+                    // text cap, and the text goes on by window.
+                    self.cut_tool_text(bypass);
+                    self.hold.vouch_extra(self.tool_text.len());
+                    if !self.hold.due() {
+                        return FrameStep::Send(self.release());
+                    }
+                }
+            }
         }
         if !self.hold.due() {
             return FrameStep::Send(Vec::new());
@@ -1047,34 +1179,27 @@ impl FrameWindow {
         self.sync_gauge();
     }
 
-    /// The held bytes of arguments still streaming, when a call carrying
-    /// them holds back what follows it: collecting has not stopped past a
-    /// fail-open cap.
-    fn held_streaming_arguments(&self) -> Option<usize> {
+    /// The held argument bytes of calls still streaming, and the raw bytes
+    /// of the frames carrying them, when such a call holds back what
+    /// follows it: collecting has not stopped past a fail-open cap.
+    fn held_streaming_arguments(&self) -> Option<(usize, usize)> {
         self.tool_text_cap.as_ref()?;
-        let calls: Vec<&str> = self
-            .tool_text
-            .streaming_arguments()
-            .map(|(key, _)| key)
-            .collect();
-        if calls.is_empty() {
-            return None;
-        }
+        let mut streaming = self.tool_text.streaming_arguments().peekable();
+        streaming.peek()?;
         Some(
-            self.pending
-                .iter()
-                .flat_map(|h| h.class.tool())
-                .filter(|t| t.arguments && t.call.as_deref().is_some_and(|c| calls.contains(&c)))
-                .map(|t| t.text.len())
-                .sum(),
+            streaming
+                .filter_map(|(key, _)| self.held_calls.get(key))
+                .fold((0, 0), |(a, r), (x, y)| (a + x, r + y)),
         )
     }
 
     /// The cap counts what is still held, not what has gone out.
     fn sync_held(&mut self) {
         self.held = HeldBuffer::default();
+        self.held_calls.clear();
         for h in &self.pending {
             self.held.hold(h.content_len(), h.raw.len());
+            hold_calls(&mut self.held_calls, h);
         }
     }
 
@@ -1643,6 +1768,41 @@ pub(crate) fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_arguments_are_whole_exactly_when_they_parse() {
+        let cases = [
+            r#"{"q":"a}\"{[","n":[1,{"x":null}]}"#,
+            r#"{"a":1}{"a":1}"#,
+            r#"{"a":1} "#,
+            r#"{"a" 1}"#,
+            r#"}{"a":1}"#,
+            r#""text""#,
+            "12",
+            "true",
+            "",
+            r#"{"q":"\u00e9\\"}"#,
+        ];
+        for raw in cases {
+            let mut whole = StreamedArguments::default();
+            whole.push(raw);
+            assert_eq!(whole.complete(), arguments_complete(raw), "{raw}");
+            for i in 0..raw.len() {
+                let mut args = StreamedArguments::default();
+                for (j, c) in raw.char_indices() {
+                    if j == i {
+                        assert_eq!(
+                            args.complete(),
+                            arguments_complete(&raw[..i]),
+                            "{raw} at {i}"
+                        );
+                    }
+                    args.push(&c.to_string());
+                }
+                assert_eq!(args.complete(), arguments_complete(raw), "{raw} by chars");
+            }
+        }
+    }
 
     #[test]
     fn a_mask_goes_to_the_text_it_starts_in_and_the_rest_stay() {

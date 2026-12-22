@@ -1857,7 +1857,9 @@ describe("window mode: what a call whose arguments never parse holds back counts
   // A call's arguments arrive twice under one call (two snapshots run
   // together), so they never parse while the response streams: everything
   // after the call stays held. Past max_buffer_bytes, a blocking-only window
-  // refuses (fail_closed) or lets what it holds out unscanned (fail_open).
+  // refuses (fail_closed), or (fail_open) takes the call as read, lets its
+  // arguments out unscanned on the record, and goes on scanning the text by
+  // window.
   const BAD = ['{"q":"x"}', '{"q":"x"}'];
   const T = Array.from({ length: 6 }, (_, i) => `${"abcdefghij".repeat(12)}${i}`);
   const chatTool = (calls: Record<string, unknown>[]) => chatEvent({ tool_calls: calls });
@@ -1896,25 +1898,57 @@ describe("window mode: what a call whose arguments never parse holds back counts
     "msg-nat": [msgHead, msgTail],
     "resp-nat": [respHead, respTail],
   };
+  const FLAG = "BADARGSFLAGGED";
+  const TEXT: Record<string, (t: string) => string> = {
+    chat: (t) => chatEvent({ content: t }),
+    "msg-tr": (t) => chatEvent({ content: t }),
+    "resp-br": (t) => chatEvent({ content: t }),
+    "msg-nat": (t) => anth("content_block_delta", { index: 0, delta: { type: "text_delta", text: t } }),
+    "resp-nat": (t) => rev("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: t }),
+  };
   const relays = Object.keys(WIRES);
   const cases: Record<string, Case> = {};
   for (const r of relays) {
     const [head, tail] = WIRES[r]!;
     cases[`badargs-${r}-closed`] = { relay: r, frames: [...head, ...tail], rows: [row("fail_closed")] };
     cases[`badargs-${r}-open`] = { relay: r, frames: [head.join(""), ...tail], rows: [row("fail_open")], gated: true };
+    cases[`badargs-${r}-flag`] = {
+      relay: r,
+      frames: [...head, TEXT[r]!(`${"w".repeat(100)} then ${FLAG} in text after the cut. `), ...tail],
+      rows: [row("fail_open")],
+      flag: FLAG,
+    };
   }
   let env: Awaited<ReturnType<typeof seedCases>>;
+  let sls: MockSls | undefined;
+  const LOGSTORE = "window-badargs";
 
   beforeAll(async () => {
-    env = await seedCases(cases);
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    sls = await startMockSls();
+    env = await seedCases(cases, {
+      env: { SLS_CRED_BADARGS_AK_ID: "mock-akid", SLS_CRED_BADARGS_AK_SECRET: "mock-secret" },
+      onSeed: async (seed) => {
+        await seed.createObservabilityExporter({
+          name: "window-badargs",
+          enabled: true,
+          kind: "aliyun_sls",
+          endpoint: sls!.url,
+          project: "aisix-e2e-obs",
+          logstore: LOGSTORE,
+          credential_ref: "badargs",
+        });
+      },
+    });
   }, 120_000);
 
   afterAll(async () => {
-    if (!env) return;
-    for (const g of Object.values(env.gates)) g.open();
-    await env.app.exit();
-    await Promise.all(env.upstreams.map((u) => u.close()));
-    await Promise.all(env.services.map((s) => s.close()));
+    for (const g of Object.values(env?.gates ?? {})) g.open();
+    await env?.app.exit();
+    await Promise.all(env?.upstreams.map((u) => u.close()) ?? []);
+    await Promise.all(env?.services.map((s) => s.close()) ?? []);
+    await sls?.close();
   });
 
   test.for(relays)("%s: fail_closed refuses past the cap", async (r, ctx) => {
@@ -1926,16 +1960,34 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(sse.raw).not.toContain(T.at(-1)!);
   });
 
-  test.for(relays)("%s: fail_open lets what is held out, before the upstream ends", async (r, ctx) => {
-    if (!env) return ctx.skip();
-    const res = await send(env.app, `badargs-${r}-open`, RELAYS[r]!);
+  test.for(relays)("%s: fail_open lets the call out unscanned, on the record, and the text by window", async (r, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const alias = `badargs-${r}-open`;
+    const res = await send(env.app, alias, RELAYS[r]!);
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
-    const early = await sse.until((s) => T.every((t) => s.raw.includes(t)), 5_000);
-    env.gates[`badargs-${r}-open`]!.open();
+    // What windows scanned goes out before the upstream ends.
+    const early = await sse.until((s) => T.slice(0, 4).every((t) => s.raw.includes(t)), 5_000);
+    env.gates[alias]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();
     expect(sse.raw).not.toMatch(/content_filter|"type":"error"/);
+    for (const t of T) expect(sse.raw).toContain(t);
+    const scanned = env.calls[alias]![0]!.join("\n");
+    for (const t of T) expect(scanned).toContain(t);
+    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === alias, alias);
+    expect(log.get("guardrail_bypassed_reason")).toBe("output_buffer_exceeded");
+    expect(log.get("guardrail_blocked") ?? "false").toBe("false");
+  });
+
+  test.for(relays)("%s: fail_open still refuses flagged text after the cap", async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS[r]!;
+    const res = await send(env.app, `badargs-${r}-flag`, relay);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).not.toContain(FLAG);
+    relay.refusal(sse.events());
   });
 });
 
@@ -2013,5 +2065,77 @@ describe("window mode: only the held pieces of a still-streaming call are left t
     await sse.rest();
     expect(sse.raw).toContain("output_buffer_exceeded");
     expect(sse.raw).not.toContain(BEHIND.at(-1)!);
+  });
+});
+
+describe("window mode: a long call streamed in small deltas is not refused below the tool-call text cap", () => {
+  // An agent writing a whole file through a call: 200 KB of arguments in
+  // two-character deltas, each inside the provider's full chunk framing, so
+  // the frames held for the call run past 128 times their content. The
+  // call's own frames are bounded by the tool-call text cap, not by the
+  // raw-byte guard.
+  const BODY = "abcdefghij".repeat(20_000);
+  const ARGS = `{"content":"${BODY}"}`;
+  const deltas = (s: string) => Array.from({ length: Math.ceil(s.length / 2) }, (_, i) => s.slice(i * 2, i * 2 + 2));
+  const created = 1_766_400_000;
+  const chatChunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+    `data: ${JSON.stringify({
+      id: "chatcmpl-CQ7kz2Yd1Gv0mT3pXr8aLb5nWfEh",
+      object: "chat.completion.chunk",
+      created,
+      model: "gpt-4.1-2025-04-14",
+      service_tier: "default",
+      system_fingerprint: "fp_b3f1157249",
+      choices: [{ index: 0, delta, logprobs: null, finish_reason: finish }],
+      obfuscation: "Xy3kQ9",
+    })}\n\n`;
+  const chatWire = [
+    chatChunk({ role: "assistant", content: null, refusal: null }),
+    chatChunk({ tool_calls: [{ index: 0, id: "call_Z0aBcD1eFgH2iJkL3mNoP4qR", type: "function", function: { name: "write_file", arguments: "" } }] }),
+    ...deltas(ARGS).map((a) => chatChunk({ tool_calls: [{ index: 0, function: { arguments: a } }] })),
+    chatChunk({}, "tool_calls"),
+    "data: [DONE]\n\n",
+  ];
+  let seq = 0;
+  const rev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+  const ITEM = "fc_68a1b2c3d4e5f60718293a4b5c6d7e8f0123456789abcdef";
+  const resp = RELAYS["resp-nat"]!.frames([]);
+  const respWire = [
+    resp[0]!,
+    rev("response.output_item.added", { output_index: 0, item: { id: ITEM, type: "function_call", status: "in_progress", call_id: "call_Z0aBcD1eFgH2iJkL3mNoP4qR", name: "write_file", arguments: "" } }),
+    ...deltas(ARGS).map((delta) => rev("response.function_call_arguments.delta", { item_id: ITEM, output_index: 0, delta, obfuscation: "Q3xZ1kLm9pR2t" })),
+    rev("response.function_call_arguments.done", { item_id: ITEM, output_index: 0, arguments: ARGS }),
+    resp.at(-1)!,
+  ];
+  const row = (u: string) => azure(u, 100, { max_buffer_bytes: 205_000, on_buffer_exceeded: "fail_closed" });
+  const WIRES: Record<string, string[]> = { chat: chatWire, route: chatWire, "resp-nat": respWire };
+  const relays = Object.keys(WIRES);
+  const cases: Record<string, Case> = {};
+  for (const r of relays) cases[`longcall-${r}`] = { relay: r, frames: WIRES[r]!, rows: [row] };
+  let env: Awaited<ReturnType<typeof seedCases>>;
+
+  beforeAll(async () => {
+    env = await seedCases(cases);
+  }, 120_000);
+
+  afterAll(async () => {
+    if (!env) return;
+    await env.app.exit();
+    await Promise.all(env.upstreams.map((u) => u.close()));
+    await Promise.all(env.services.map((s) => s.close()));
+  });
+
+  test.for(relays)("%s: the whole call goes out", { timeout: 60_000 }, async (r, ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, `longcall-${r}`, RELAYS[r]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.until(() => false, 55_000);
+    expect(sse.raw.length, sse.raw.slice(-600)).toBeGreaterThan(ARGS.length);
+    expect(sse.raw).not.toContain("output_buffer_exceeded");
+    const got = deltas(ARGS).filter((d) => sse.raw.includes(`${JSON.stringify(d).slice(0, -1)}"`)).length;
+    expect(got).toBe(deltas(ARGS).length);
+    expect(sse.raw).toMatch(/\[DONE\]|response\.completed/);
   });
 });

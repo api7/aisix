@@ -6409,6 +6409,7 @@ fn stream_response(
             cap: window.as_ref().and(policy.hold_cap()).map(|(cap, _)| cap),
             overflowed: false,
             in_held: 0,
+            in_held_raw: 0,
         };
         let mut pending_held = crate::held_content::HeldBytes::default();
         // What Window and BufferFull hold (#513): content, which `max_buffer_bytes`
@@ -6487,7 +6488,7 @@ fn stream_response(
                         // Apply the raw-byte bound before parsing every frame.
                         // The splitter marks an unterminated frame as overflowed,
                         // but a complete frame can be oversized as well.
-                        if held_content.would_exceed_after(0, frame.len(), max_buffer_bytes) {
+                        if held_content.would_exceed_after(0, frame.len(), window_args.in_held_raw, max_buffer_bytes) {
                             if on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
@@ -6557,7 +6558,7 @@ fn stream_response(
                 // `output_buffer_exceeded` before trying that selector.
                 if !fail_opened {
                     if let Some((max_buffer_bytes, on_exceeded_fail_open)) = policy.hold_cap() {
-                        if held_content.would_exceed_after(held, frame.len(), max_buffer_bytes) {
+                        if held_content.would_exceed_after(held, frame.len(), window_args.in_held_raw, max_buffer_bytes) {
                             if on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
@@ -6701,6 +6702,9 @@ fn stream_response(
                         pending_held.add(frame.len());
                         pending_spans.push(WindowFrame { spans, held, raw: frame.len(), args: frame_args });
                         window_args.in_held += frame_args;
+                        if frame_args > 0 {
+                            window_args.in_held_raw += frame.len();
+                        }
                         pending.push((frame, captured));
                         // The arguments, kept to the end of the response for
                         // every window to read, count against the same cap.
@@ -6717,6 +6721,7 @@ fn stream_response(
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
                                 window_args.in_held = 0;
+                                window_args.in_held_raw = 0;
                             } else {
                                 tracing::warn!(
                                     guardrail_name = crate::guardrail_stream::output_buffer_owner(&chain),
@@ -6771,6 +6776,8 @@ fn stream_response(
                                     held_content.hold(f.held, f.raw);
                                 }
                                 window_args.in_held = pending_spans.iter().map(|f| f.args).sum();
+                                window_args.in_held_raw =
+                                    pending_spans.iter().filter(|f| f.args > 0).map(|f| f.raw).sum();
                                 pending_held.set(pending_spans.iter().map(|f| f.raw).sum());
                                 // The window holds what it still needs; the
                                 // carriers only track continuity from here.
@@ -6857,7 +6864,7 @@ fn stream_response(
                         max_buffer_bytes,
                         on_exceeded_fail_open,
                     } if !fail_opened => held_content
-                        .would_exceed_after(0, rest.len(), *max_buffer_bytes)
+                        .would_exceed_after(0, rest.len(), window_args.in_held_raw, *max_buffer_bytes)
                         .then_some(*on_exceeded_fail_open),
                     _ => None,
                 };
@@ -6931,7 +6938,7 @@ fn stream_response(
                         max_buffer_bytes,
                         on_exceeded_fail_open,
                     } if !fail_opened => held_content
-                        .would_exceed_after(held, rest.len(), *max_buffer_bytes)
+                        .would_exceed_after(held, rest.len(), window_args.in_held_raw, *max_buffer_bytes)
                         .then_some(*on_exceeded_fail_open),
                     _ => None,
                 };
@@ -7035,7 +7042,11 @@ fn stream_response(
                     if let Some(w) = window.as_mut() {
                         let received = window_args.received;
                         push_window_text(w, text, &mut supplemental_seq, &mut window_args);
-                        window_args.in_held += (window_args.received - received).min(held);
+                        let args = (window_args.received - received).min(held);
+                        window_args.in_held += args;
+                        if args > 0 {
+                            window_args.in_held_raw += rest.len();
+                        }
                     }
                 }
                 let rest = Bytes::from(rest);
@@ -7302,15 +7313,19 @@ struct WindowArguments {
     overflowed: bool,
     /// Bytes of [`Self::received`] the held frames' content counts too.
     in_held: usize,
+    /// Raw bytes of the held frames that carry arguments: their content
+    /// counts against the cap in full, so the raw bound leaves them out.
+    in_held_raw: usize,
 }
 
 impl WindowArguments {
     /// Whether what the window holds passes `cap`: the held frames'
     /// content (its raw bound included) and the arguments kept for the
-    /// windows together, arguments the held frames carry counted once.
+    /// windows together, arguments the held frames carry counted once; the
+    /// raw bound over the frames that carry no arguments.
     fn exceeds(&self, held: &crate::held_content::HeldBuffer, cap: usize) -> bool {
         self.overflowed
-            || held.exceeds(cap)
+            || held.exceeds_besides(0, self.in_held_raw, cap)
             || held.content().saturating_sub(self.in_held) + self.received > cap
     }
 
