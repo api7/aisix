@@ -13,6 +13,10 @@
 //! | `openrouter` | `{api_base}/systemone`                             | System One |
 //! | `openai`     | `{api_base or https://api.openai.com/v1}/decisions` | Decisions  |
 //!
+//! `/v1/systemone` also takes `multipart/form-data`, which is turned into
+//! the JSON request it carries before anything else reads it. A System One
+//! upstream receives the caller's `TypeSafe-Danger-Zone-*` headers.
+//!
 //! When the caller's format is the upstream's, the body goes out verbatim
 //! with only `model` rewritten and comes back verbatim with only `model`
 //! restamped (`model_echo`), so fields this gateway does not know pass in
@@ -23,7 +27,7 @@
 //! product decision for these endpoints (`guardrail_coverage` declares it).
 
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
-use axum::extract::State;
+use axum::extract::{FromRequest, State};
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -96,12 +100,29 @@ impl Upstream {
     }
 }
 
+/// `POST /v1/systemone` takes its body as JSON, or as `multipart/form-data`
+/// whose `request` part holds the JSON and whose other parts hold the
+/// bytes of the assets that name them in `part`.
 pub async fn systemone(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    req: axum::extract::Request,
 ) -> Response {
+    let limit = state.request_body_limit_bytes;
+    let body = if is_multipart(req.headers()) {
+        match axum::extract::Multipart::from_request(req, &()).await {
+            Ok(form) => systemone_form(form, limit).await,
+            Err(rej) => Err(ProxyError::InvalidRequest(format!(
+                "invalid multipart body: {}",
+                rej.body_text()
+            ))),
+        }
+    } else {
+        Bytes::from_request(req, &())
+            .await
+            .map_err(|rej| crate::error::proxy_error_from_bytes_rejection(rej, limit))
+    };
     handle(&SYSTEMONE, state, auth, client, body).await
 }
 
@@ -111,7 +132,61 @@ pub async fn decisions(
     client: ClientContext,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
+    let body = body.map_err(|rej| {
+        crate::error::proxy_error_from_bytes_rejection(rej, state.request_body_limit_bytes)
+    });
     handle(&DECISIONS, state, auth, client, body).await
+}
+
+fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("multipart/form-data"))
+        })
+}
+
+/// The multipart part that holds the JSON request.
+const FORM_REQUEST_PART: &str = "request";
+
+/// The JSON request a multipart `/v1/systemone` body carries, each asset
+/// that names a part inlined as base64.
+async fn systemone_form(
+    mut form: axum::extract::Multipart,
+    limit: usize,
+) -> Result<Bytes, ProxyError> {
+    let read_error = |e| crate::error::proxy_error_from_multipart(e, limit, "multipart read error");
+    let mut request: Vec<Bytes> = Vec::new();
+    let mut files: Vec<(String, Bytes)> = Vec::new();
+    while let Some(field) = form.next_field().await.map_err(read_error)? {
+        let name = field.name().unwrap_or("").to_owned();
+        let data = field.bytes().await.map_err(read_error)?;
+        if name == FORM_REQUEST_PART {
+            request.push(data);
+        } else {
+            files.push((name, data));
+        }
+    }
+    let invalid = |msg: String| ProxyError::InvalidRequest(msg);
+    let [request] = request.as_slice() else {
+        return Err(invalid(format!(
+            "a multipart body needs exactly one `{FORM_REQUEST_PART}` part holding the JSON request"
+        )));
+    };
+    let doc = serde_json::from_slice::<Json>(request).map_err(|_| {
+        invalid(format!(
+            "the `{FORM_REQUEST_PART}` part must hold a JSON request"
+        ))
+    })?;
+    let doc = convert::inline_form_assets(doc, files).map_err(invalid)?;
+    serde_json::to_vec(&doc).map(Bytes::from).map_err(|e| {
+        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
+            "serialize request body: {e}"
+        )))
+    })
 }
 
 /// What a successful dispatch hands the handler for its telemetry.
@@ -133,7 +208,7 @@ async fn handle(
     state: ProxyState,
     auth: AuthenticatedKey,
     client: ClientContext,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<Bytes, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let reject = |err: ProxyError| {
@@ -150,12 +225,7 @@ async fn handle(
     };
     let raw = match body {
         Ok(raw) => raw,
-        Err(rej) => {
-            return reject(crate::error::proxy_error_from_bytes_rejection(
-                rej,
-                state.request_body_limit_bytes,
-            ))
-        }
+        Err(err) => return reject(err),
     };
     let doc = match serde_json::from_slice::<Json>(&raw) {
         Ok(doc) => doc,
@@ -433,47 +503,6 @@ async fn dispatch(
                 let api_key = crate::dispatch::require_api_key(pk, model)?.to_string();
                 let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
 
-                let outbound = if upstream.format() == endpoint.format {
-                    // Verbatim but for `model`, spliced so every other byte
-                    // the caller wrote goes out as written.
-                    crate::model_echo::restamp_json_bytes(
-                        raw,
-                        &upstream_model,
-                        crate::model_echo::top_level_model,
-                    )
-                    .map_or_else(
-                        // A `model` key the byte scanner does not match
-                        // (an escaped spelling, a duplicate) still has to
-                        // carry the upstream model.
-                        || serde_json::to_vec(&doc.with_model(&upstream_model)).map(Bytes::from),
-                        |spliced| Ok(Bytes::from(spliced)),
-                    )
-                    .map_err(|e| {
-                        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-                            "serialize request body: {e}"
-                        )))
-                    })?
-                } else {
-                    let request = converted
-                        .as_ref()
-                        .map_err(|msg| ProxyError::InvalidRequest(msg.clone()))?;
-                    let doc = match upstream.format() {
-                        Format::SystemOne => {
-                            convert::to_systemone_request(&upstream_model, request)
-                        }
-                        Format::Decisions => {
-                            convert::to_decisions_request(&upstream_model, request)
-                        }
-                    }
-                    .map_err(ProxyError::InvalidRequest)?;
-                    Bytes::from(serde_json::to_vec(&doc).map_err(|e| {
-                        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-                            "serialize request body: {e}"
-                        )))
-                    })?)
-                };
-                let outbound = apply_body_overrides(pk, outbound)?;
-
                 let url = aisix_gateway::url_cache::cached_endpoint_url(
                     &pk_entry.id,
                     "proxy/decisions",
@@ -519,6 +548,10 @@ async fn dispatch(
                     axum::http::header::HeaderName::from_static("x-aisix-request-id"),
                     HeaderValue::from_str(request_id).map_err(|e| invalid("request_id", e))?,
                 );
+                let forwarded_prefixes: &[&str] = match upstream.format() {
+                    Format::SystemOne => &[DANGER_ZONE_PREFIX],
+                    Format::Decisions => &[],
+                };
                 aisix_gateway::apply_request_headers(
                     &mut headers,
                     &crate::dispatch::upstream_header_ctx(
@@ -527,16 +560,84 @@ async fn dispatch(
                         model,
                         &target.id,
                         client_ctx,
-                    ),
+                    )
+                    .with_forwarded_prefixes(forwarded_prefixes),
                 )
                 .note_auth_source(auth_name.as_str());
+
+                let mut request_timeout = timeouts.request;
+                let mut fetched = None;
+                let outbound = if upstream.format() == endpoint.format {
+                    // Verbatim but for `model`, spliced so every other byte
+                    // the caller wrote goes out as written.
+                    crate::model_echo::restamp_json_bytes(
+                        raw,
+                        &upstream_model,
+                        crate::model_echo::top_level_model,
+                    )
+                    .map_or_else(
+                        // A `model` key the byte scanner does not match
+                        // (an escaped spelling, a duplicate) still has to
+                        // carry the upstream model.
+                        || serde_json::to_vec(&doc.with_model(&upstream_model)).map(Bytes::from),
+                        |spliced| Ok(Bytes::from(spliced)),
+                    )
+                    .map_err(|e| {
+                        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
+                            "serialize request body: {e}"
+                        )))
+                    })?
+                } else {
+                    let request = converted
+                        .as_ref()
+                        .map_err(|msg| ProxyError::InvalidRequest(msg.clone()))?;
+                    let doc = match upstream.format() {
+                        Format::SystemOne => {
+                            let mut images = convert::Images {
+                                opted_in: convert::Images::opted_in(&headers),
+                                fetched: None,
+                            };
+                            let remote = convert::remote_images(request);
+                            if images.opted_in && !remote.is_empty() {
+                                let ctx = fetch_context(
+                                    request_id,
+                                    model,
+                                    pk,
+                                    raw.len(),
+                                    request_timeout,
+                                );
+                                let media = aisix_gateway::media_fetch::fetch_urls(
+                                    remote,
+                                    &ctx,
+                                    aisix_gateway::media_fetch::Encoding::Base64,
+                                )
+                                .await
+                                .map_err(ProxyError::Bridge)?;
+                                request_timeout = media.charge(&ctx).non_streaming_deadline;
+                                fetched = Some(media);
+                            }
+                            images.fetched = fetched.as_ref();
+                            convert::to_systemone_request(&upstream_model, request, &images)
+                        }
+                        Format::Decisions => {
+                            convert::to_decisions_request(&upstream_model, request)
+                        }
+                    }
+                    .map_err(ProxyError::InvalidRequest)?;
+                    Bytes::from(serde_json::to_vec(&doc).map_err(|e| {
+                        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
+                            "serialize request body: {e}"
+                        )))
+                    })?)
+                };
+                let outbound = apply_body_overrides(pk, outbound)?;
 
                 let http = crate::http_client::client_for(pk.upstream_connection().as_ref());
                 let tracker = &state.runtime_status;
                 let model_id: &str = &target.id;
                 let cooldown_cfg = model.cooldown.as_ref();
                 let mut req = url.post_on(&http).headers(headers).body(outbound);
-                if let Some(d) = timeouts.request {
+                if let Some(d) = request_timeout {
                     req = req.timeout(d);
                 }
                 let send_started = Instant::now();
@@ -715,6 +816,30 @@ async fn dispatch(
         usage,
         captured_content,
     })
+}
+
+/// Client headers a System One upstream receives without an allowlist:
+/// TypeSafe's opt-in switches for experimental input.
+const DANGER_ZONE_PREFIX: &str = "typesafe-danger-zone-";
+
+/// The context an image download for this attempt runs under: the
+/// attempt's own deadline, and the inbound body it shares the request's
+/// size limit with.
+fn fetch_context(
+    request_id: &str,
+    model: &aisix_core::Model,
+    pk: &aisix_core::ProviderKey,
+    inbound_body_bytes: usize,
+    deadline: Option<Duration>,
+) -> aisix_gateway::BridgeContext {
+    let mut ctx = aisix_gateway::BridgeContext::new(
+        request_id,
+        std::sync::Arc::new(model.clone()),
+        std::sync::Arc::new(pk.clone()),
+    );
+    ctx.non_streaming_deadline = deadline;
+    ctx.inbound_body_bytes = inbound_body_bytes;
+    ctx
 }
 
 /// Apply the Provider Key's `request.*` body overrides, as every other

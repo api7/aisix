@@ -8,7 +8,10 @@
 //!    (AISIX-Cloud#1112).
 //! 2. `request.forward_client_headers` — inbound client headers matching an
 //!    operator-configured allowlist, forwarded verbatim
-//!    (AISIX-Cloud#1167).
+//!    (AISIX-Cloud#1167). A surface may add name prefixes its upstream's
+//!    protocol defines as caller-set options
+//!    ([`UpstreamHeaderContext::forwarded_prefixes`]); a match is delivered
+//!    exactly like an allowlisted header.
 //!
 //! **`default_headers` defers to the gateway; `forward_client_headers`
 //! does not.** Every caller inserts its own bridge-owned headers (auth,
@@ -122,6 +125,11 @@ pub struct UpstreamHeaderContext<'a> {
     /// `sec-websocket-*` slots describe the connection the caller opened
     /// and one of them carries the caller's own gateway key.
     pub surface_blocked: &'a [&'a str],
+    /// Name prefixes (lowercase) THIS surface forwards from the client
+    /// without an operator allowlist, because the upstream's own protocol
+    /// defines them as caller-set request options. Delivered exactly like a
+    /// `forward_client_headers` match.
+    pub forwarded_prefixes: &'a [&'a str],
 }
 
 impl<'a> UpstreamHeaderContext<'a> {
@@ -148,6 +156,13 @@ impl<'a> UpstreamHeaderContext<'a> {
     /// [`UpstreamHeaderContext::surface_blocked`].
     pub fn with_surface_blocked(mut self, blocked: &'a [&'a str]) -> Self {
         self.surface_blocked = blocked;
+        self
+    }
+
+    /// Prefixes this surface forwards without an allowlist — see
+    /// [`UpstreamHeaderContext::forwarded_prefixes`].
+    pub fn with_forwarded_prefixes(mut self, prefixes: &'a [&'a str]) -> Self {
+        self.forwarded_prefixes = prefixes;
         self
     }
 }
@@ -249,16 +264,33 @@ impl ForwardedClientHeaders {
     /// background poll of an async job, a semantic-routing embedding
     /// lookup) — those forward nothing.
     pub fn resolve(ctx: &UpstreamHeaderContext<'_>) -> Self {
-        let (Some(r), Some(client)) = (ctx.overrides, ctx.client_headers) else {
+        let Some(client) = ctx.client_headers else {
             return Self::default();
         };
-        Self {
-            entries: aisix_core::resolve_forwarded_client_headers(
+        let mut entries = match ctx.overrides {
+            Some(r) => aisix_core::resolve_forwarded_client_headers(
                 &r.forward_client_headers,
                 client,
                 ctx.surface_blocked,
             ),
+            None => Vec::new(),
+        };
+        for name in client.keys() {
+            let lower = name.as_str();
+            if !ctx.forwarded_prefixes.iter().any(|p| lower.starts_with(p))
+                || !client_header_forwardable(lower)
+                || ctx.surface_blocked.contains(&lower)
+                || entries.iter().any(|(n, _)| n == name)
+            {
+                continue;
+            }
+            if let Some(value) = client.get(name) {
+                let mut value = value.clone();
+                value.set_sensitive(true);
+                entries.push((name.clone(), value));
+            }
         }
+        Self { entries }
     }
 
     /// Whether the forward claims `name` (lowercase) — the question a site
@@ -377,6 +409,34 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn a_surface_prefix_forwards_without_an_allowlist() {
+        let inbound = client(&[
+            ("typesafe-danger-zone-images", "true"),
+            ("typesafe-other", "no"),
+        ]);
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::default().with_client_headers(&inbound);
+        apply_request_headers(&mut headers, &ctx);
+        assert!(headers.is_empty(), "no prefix, nothing forwarded");
+
+        let prefixes = ["typesafe-danger-zone-"];
+        let ctx = ctx.with_forwarded_prefixes(&prefixes);
+        apply_request_headers(&mut headers, &ctx);
+        assert_eq!(headers["typesafe-danger-zone-images"], "true");
+        assert!(!headers.contains_key("typesafe-other"));
+
+        // An operator's static header of the same name still wins, as it
+        // does over an allowlisted one.
+        let r = overrides(&[("typesafe-danger-zone-images", "false")], &[]);
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::from_overrides(Some(&r))
+            .with_client_headers(&inbound)
+            .with_forwarded_prefixes(&prefixes);
+        apply_request_headers(&mut headers, &ctx);
+        assert_eq!(headers["typesafe-danger-zone-images"], "false");
     }
 
     #[test]
