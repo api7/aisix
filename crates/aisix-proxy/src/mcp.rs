@@ -625,7 +625,7 @@ async fn dispatch(
                 verdict
             } else {
                 let (local, hits) =
-                    check_local_json(chain, &bytes, tool_argument_path, args, args, true);
+                    check_local_json(chain, &bytes, tool_argument_path, args, &[], true);
                 monitor_hits.extend(hits);
                 verdict.merged_with(local)
             };
@@ -1411,13 +1411,15 @@ async fn moderate_selected_segments(
 /// byte-splice walker the mask write-back uses, so the judged slots and
 /// the rewritten slots are one set — plus every object key and number
 /// under `structured`, which have no write-back and so block on a mask hit.
-/// A body with none of these is judged whole, scan-only.
+/// A body with none of these is judged by `fallback`, scan-only: the
+/// content values of a tool result in no standard field
+/// ([`result_fallback_text`]).
 fn check_local_json(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
     structured: Option<&serde_json::Value>,
-    whole: Option<&serde_json::Value>,
+    fallback: &[String],
     input: bool,
 ) -> (
     aisix_guardrails::GuardrailVerdict,
@@ -1468,9 +1470,11 @@ fn check_local_json(
         }
     }
     if segments.is_empty() {
-        if let Some(whole) = whole {
-            segments.push(segment(whole.to_string(), SegmentRole::ScanOnly));
-        }
+        segments.extend(
+            fallback
+                .iter()
+                .map(|text| segment(text.clone(), SegmentRole::ScanOnly)),
+        );
     }
     aisix_guardrails::Guardrail::check_local_segments(chain, &segments, input)
 }
@@ -1629,16 +1633,18 @@ async fn apply_output_guardrails(
     if let Some(structured) = result.get("structuredContent") {
         collect_string_leaves(structured, &mut scanned);
     }
-    // Fall back to every value of the result for non-standard shapes so
-    // nothing escapes inspection — its values, never its keys or JSON
-    // syntax.
-    if scanned.is_empty() {
-        collect_string_leaves(result, &mut scanned);
-    }
-    if scanned.is_empty() {
-        collect_number_leaves(result, &mut scanned);
-    }
-    let result_text = scanned.join("\n");
+    // A non-standard shape is read by its other content values, so nothing
+    // a tool returns outside the standard fields escapes inspection.
+    let fallback = if scanned.is_empty() {
+        result_fallback_text(result)
+    } else {
+        Vec::new()
+    };
+    let result_text = if scanned.is_empty() {
+        fallback.join("\n")
+    } else {
+        scanned.join("\n")
+    };
     let resp = aisix_gateway::ChatResponse {
         logprobs: None,
         more_choices: Vec::new(),
@@ -1665,7 +1671,7 @@ async fn apply_output_guardrails(
                 response_bytes,
                 tool_result_path,
                 result.get("structuredContent"),
-                Some(result),
+                &fallback,
                 false,
             );
             monitor_hits.extend(hits);
@@ -1750,6 +1756,88 @@ async fn apply_output_guardrails(
         }
     }
     ToolResultOutcome::Allow(current.map(|bytes| (bytes, counts)))
+}
+
+/// Fields of a tool result that frame its content rather than carry it.
+/// On the result: `_meta` (protocol metadata) and `isError`.
+const RESULT_FRAMING_KEYS: [&str; 2] = ["_meta", "isError"];
+/// On every content block: its `type`, `mimeType`, and the `annotations`
+/// (audience, priority, last-modified) and `_meta` meant for the client.
+const BLOCK_FRAMING_KEYS: [&str; 4] = ["type", "mimeType", "annotations", "_meta"];
+
+/// The framing fields of a content block of MCP type `kind`, beyond
+/// [`BLOCK_FRAMING_KEYS`]: the base64 `data` of media, a link's `uri` and
+/// `name` (which address the resource), `size` and `icons`. A block type
+/// MCP does not define frames nothing else.
+fn block_framing_keys(kind: Option<&str>) -> &'static [&'static str] {
+    match kind {
+        Some("image" | "audio") => &["data"],
+        Some("resource_link") => &["uri", "name", "size", "icons"],
+        _ => &[],
+    }
+}
+
+/// On an embedded `resource`: its `uri` (which addresses it), `mimeType`,
+/// the base64 `blob` of a binary resource (not decoded) and `_meta`.
+const RESOURCE_FRAMING_KEYS: [&str; 4] = ["uri", "mimeType", "blob", "_meta"];
+
+/// The text a guardrail reads for a tool result whose standard fields
+/// (`text`, `description`, `title`, `resource.text`, `structuredContent`)
+/// carry none: every other content string value, or, when there are none,
+/// every number. Framing fields are never read, so a result of images,
+/// audio, binary resources or links alone has no text. A result that is not
+/// an object is read whole by its values.
+fn result_fallback_text(result: &serde_json::Value) -> Vec<String> {
+    let mut values: Vec<&serde_json::Value> = Vec::new();
+    match result.as_object() {
+        None => values.push(result),
+        Some(obj) => {
+            for (key, value) in obj {
+                if RESULT_FRAMING_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                let blocks = match (key.as_str(), value) {
+                    ("content", serde_json::Value::Array(blocks)) => blocks,
+                    _ => {
+                        values.push(value);
+                        continue;
+                    }
+                };
+                for block in blocks {
+                    let Some(block) = block.as_object() else {
+                        values.push(block);
+                        continue;
+                    };
+                    let own = block_framing_keys(block.get("type").and_then(|t| t.as_str()));
+                    for (key, value) in block {
+                        let key = key.as_str();
+                        if BLOCK_FRAMING_KEYS.contains(&key) || own.contains(&key) {
+                            continue;
+                        }
+                        match (key, value.as_object()) {
+                            ("resource", Some(resource)) => values.extend(
+                                resource
+                                    .iter()
+                                    .filter(|(k, _)| !RESOURCE_FRAMING_KEYS.contains(&k.as_str()))
+                                    .map(|(_, v)| v),
+                            ),
+                            _ => values.push(value),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for value in &values {
+        collect_string_leaves(value, &mut out);
+    }
+    if out.is_empty() {
+        for value in &values {
+            collect_number_leaves(value, &mut out);
+        }
+    }
+    out
 }
 
 /// Push every non-empty string leaf of `value` — walking objects and arrays —
@@ -1996,6 +2084,34 @@ fn jsonrpc_guardrail_block_body(
 
 #[cfg(test)]
 mod tests {
+    /// A tool result with no standard text is read by its content values:
+    /// a block type MCP does not define keeps every field but its `type`,
+    /// and a result that is not an object is read whole.
+    #[test]
+    fn result_fallback_reads_content_not_framing() {
+        let read = |v: serde_json::Value| result_fallback_text(&v);
+        assert!(read(serde_json::json!({"content": [
+            {"type": "image", "data": "QUJD", "mimeType": "image/png", "annotations": {"priority": 1}},
+            {"type": "resource", "resource": {"uri": "file:///b", "mimeType": "x/y", "blob": "QUJD"}},
+            {"type": "resource_link", "uri": "file:///l", "name": "n", "size": 3},
+        ], "_meta": {"k": "v"}, "isError": false}))
+        .is_empty());
+        assert_eq!(
+            read(serde_json::json!({"content": [
+                {"type": "record", "data": {"ssn": "123-45-6789"}, "name": "BLOCKED_WORD", "mimeType": "x/y"},
+            ]})),
+            vec!["123-45-6789", "BLOCKED_WORD"]
+        );
+        assert_eq!(read(serde_json::json!("SECRET")), vec!["SECRET"]);
+        assert_eq!(read(serde_json::json!(["a", {"b": "c"}])), vec!["a", "c"]);
+        assert_eq!(
+            read(
+                serde_json::json!({"content": [{"type": "image", "data": "QUJD"}], "structuredContent": {"n": 7}})
+            ),
+            vec!["7"]
+        );
+    }
+
     use super::*;
     use crate::build_router;
     use aisix_core::{AisixSnapshot, ApiKey, ProxyConfig, ResourceEntry, SnapshotHandle};

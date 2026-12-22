@@ -472,9 +472,10 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// Scan every member whose window is due, in chain order, on its own
     /// text plus `extra` (text the relay scans whole on every window, such
     /// as tool-call arguments), `synth` building the response it reads.
-    /// `extra_len` counts the bytes the relay collected for `extra` as
-    /// received ([`Self::vouches_for_extra`] compares it), which only grows
-    /// while `extra` itself may read shorter once a call's arguments parse.
+    /// `extra_len` counts the bytes, of those the relay collected for
+    /// `extra` as received, that `extra` covers ([`Self::vouches_for_extra`]
+    /// compares it with all of them): a call still streaming is not read
+    /// yet, so the events carrying it wait for a scan that reads it whole.
     /// Stops at the first block; otherwise a bypass, if any, is the
     /// verdict. `None` when no member was due.
     pub(crate) async fn scan_due(
@@ -483,8 +484,36 @@ impl<K: Ord + Clone> WindowHold<K> {
         extra_len: usize,
         synth: impl Fn(String) -> ChatResponse,
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.scan(extra, extra_len, synth, false).await
+    }
+
+    /// [`Self::scan_due`], and every member that can refuse and has not
+    /// read `extra_len` bytes of `extra` scans now, due or not: the relay
+    /// is about to release the events carrying them.
+    pub(crate) async fn scan_for_extra(
+        &mut self,
+        extra: &str,
+        extra_len: usize,
+        synth: impl Fn(String) -> ChatResponse,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
+        self.scan(extra, extra_len, synth, true).await
+    }
+
+    async fn scan(
+        &mut self,
+        extra: &str,
+        extra_len: usize,
+        synth: impl Fn(String) -> ChatResponse,
+        for_extra: bool,
+    ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         let due: Vec<usize> = (0..self.members.len())
-            .filter(|&i| self.member_due(i))
+            .filter(|&i| {
+                let m = &self.members[i];
+                self.member_due(i)
+                    || (for_extra
+                        && m.extra < extra_len
+                        && !matches!(m.vouch, WindowVouch::Observes | WindowVouch::Rewrites))
+            })
             .collect();
         if due.is_empty() {
             return None;

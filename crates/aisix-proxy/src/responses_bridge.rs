@@ -3289,7 +3289,7 @@ pub fn build_responses_bridge_stream(
                                 let mut counts = crate::redact::RedactionCounts::new();
                                 let mut hits = Vec::new();
                                 let step = w
-                                    .hold(&mut held_chunks, chunk, || tool_text.text().into_owned(), tool_text.len(), synth, &mut counts, &mut hits, &mut bypass)
+                                    .hold(&mut held_chunks, chunk, |stopped| crate::chunk_window::window_tool_scan(stopped, tool_text.len(), || tool_text.text().into_owned(), || tool_text.window_scan()), tool_text.len(), |stopped| crate::chunk_window::streaming_calls(&tool_text, stopped), crate::chunk_window::ToolTextCut { cap: &mut tool_text_cap, stopped: &mut tool_text_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
                                     .await;
                                 {
                                     let comp = guard.comp();

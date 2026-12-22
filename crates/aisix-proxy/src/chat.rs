@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{attempt_error_message, routing_error_class, AttemptRecord, RoutingTelemetry};
 use crate::auth::AuthenticatedKey;
-use crate::chunk_window::{capture_held, push_captured, ChoiceTexts};
+use crate::chunk_window::{capture_held, push_captured, window_tool_scan, ChoiceTexts};
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
@@ -6889,7 +6889,7 @@ where
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
-                        .hold(&mut pending, chunk, || tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default(), tc_len, synth, &mut counts, &mut hits, &mut bypass)
+                        .hold(&mut pending, chunk, |stopped| tool_calls_buf.as_ref().map(|b| window_tool_scan(stopped, tc_len, || b.joined(), || b.window_scan())).unwrap_or_default(), tc_len, |stopped| match tool_calls_buf.as_ref() { Some(b) if !stopped => b.streaming_calls(), _ => Vec::new() }, crate::chunk_window::ToolTextCut { cap: &mut window_tool_calls_cap, stopped: &mut tool_calls_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
                         .await;
                     {
                         let comp = guard.comp();

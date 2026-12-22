@@ -50,7 +50,14 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
-    /// Whether admitting one more held frame would cross either bound.
+    /// The generated content held.
+    pub(crate) fn content(&self) -> usize {
+        self.content
+    }
+
+    /// Whether admitting one more held frame would cross either bound, the
+    /// raw one leaving out `besides_raw` held bytes: frames whose content the
+    /// cap counts in full.
     ///
     /// The relay uses this before decoding an unterminated terminal frame so
     /// the configured raw-buffer cap wins over its otherwise fail-closed
@@ -59,10 +66,12 @@ impl HeldBuffer {
         &self,
         content: usize,
         raw: usize,
+        besides_raw: usize,
         max_buffer_bytes: usize,
     ) -> bool {
         self.content.saturating_add(content) > max_buffer_bytes
-            || self.raw.saturating_add(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+            || self.raw.saturating_sub(besides_raw).saturating_add(raw)
+                > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 
     /// Past either bound: the content cap, or the raw-byte guard derived
@@ -70,6 +79,18 @@ impl HeldBuffer {
     pub(crate) fn exceeds(&self, max_buffer_bytes: usize) -> bool {
         self.content > max_buffer_bytes
             || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+    }
+
+    /// [`Self::exceeds`] leaving out `content` bytes another cap bounds,
+    /// and the `raw` bytes held to carry them.
+    pub(crate) fn exceeds_besides(
+        &self,
+        content: usize,
+        raw: usize,
+        max_buffer_bytes: usize,
+    ) -> bool {
+        self.content.saturating_sub(content) > max_buffer_bytes
+            || self.raw.saturating_sub(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 }
 
@@ -1058,6 +1079,15 @@ pub(crate) fn responses_sse_held_frames(ledger: &mut ResponsesHeldContent, frame
             }
         })
         .sum()
+}
+
+/// Of `raw` held bytes carrying `args` bytes of tool-call arguments, those
+/// the raw-byte guard leaves out because the arguments are bounded by a cap
+/// of their own: no more than the guard's ratio to the arguments, so padded
+/// framing still counts. Taken over a whole call, so a call streamed in
+/// deltas of a byte or two among longer ones is not refused.
+pub(crate) fn args_raw(raw: usize, args: usize) -> usize {
+    raw.min(args.saturating_mul(RAW_HOLD_FACTOR))
 }
 
 #[cfg(test)]

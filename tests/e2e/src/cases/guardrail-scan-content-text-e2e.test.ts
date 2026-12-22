@@ -31,12 +31,16 @@ const MCP_FRAMING = ["mimeType", "content", "isError", '"', "{"];
 // Base64 audio and image payloads: media, never text.
 const AUDIO_B64 = "QVVESU9NQVJLQVVESU9NQVJL";
 const IMAGE_B64 = "SU1BR0VNQVJLSU1BR0VNQVJL";
+/** What an MCP result of media, a binary resource and a link carries: framing. */
+const MCP_MEDIA_FRAMING = [IMAGE_B64, AUDIO_B64, "image/png", "audio/wav", "file:///", "linkedname", "resource_link", "user", "0.5"];
+const FRAMING_KEYWORDS = ["image/png", "linkedname", "mimeType"];
 
 describe("guardrails scan content text, not wire framing", () => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
   let realtime: WebSocketServer | undefined;
   let mcp: McpUpstream | undefined;
+  let odd: McpUpstream | undefined;
   let client: OpenAI;
   let etcdReachable = false;
   const moderated: string[] = [];
@@ -106,9 +110,24 @@ describe("guardrails scan content text, not wire framing", () => {
     await new Promise<void>((resolve) => realtime!.on("listening", resolve));
     const realtimePort = (realtime.address() as { port: number }).port;
 
-    // An MCP tool answering with an image block alone: no text to read.
+    // An MCP tool answering with media, a binary resource and a link alone:
+    // no text to read.
     mcp = await startMcpUpstream("media", {
-      mediaResult: { content: [{ type: "image", data: IMAGE_B64, mimeType: "image/png" }] },
+      mediaResult: {
+        content: [
+          { type: "image", data: IMAGE_B64, mimeType: "image/png", annotations: { audience: ["user"], priority: 0.5 } },
+          { type: "audio", data: AUDIO_B64, mimeType: "audio/wav" },
+          { type: "resource", resource: { uri: "file:///blob.bin", mimeType: "application/octet-stream", blob: IMAGE_B64 } },
+          { type: "resource_link", uri: "file:///linked.txt", name: "linkedname", mimeType: "text/plain", size: 7 },
+        ],
+      },
+    });
+    // One answering beside its image with numbers alone.
+    odd = await startMcpUpstream("odd", {
+      mediaResult: {
+        content: [{ type: "image", data: IMAGE_B64, mimeType: "image/png" }],
+        structuredContent: { count: 987654 },
+      },
     });
 
     app = await spawnApp();
@@ -127,6 +146,15 @@ describe("guardrails scan content text, not wire framing", () => {
       provider_key_id: realtimePk.id,
     });
     await seed.update("mcp_servers", randomUUID(), { name: "media", url: mcp.url, enabled: true });
+    await seed.update("mcp_servers", randomUUID(), { name: "odd", url: odd.url, enabled: true });
+    // A keyword rule on what is framing alone: a result is never refused for it.
+    await seed.createGuardrail({
+      name: "scan-text-framing-keyword",
+      enabled: true,
+      kind: "keyword",
+      hook_point: "output",
+      patterns: FRAMING_KEYWORDS.map((value) => ({ kind: "literal", value })),
+    });
     await seed.createGuardrail({
       name: "scan-text-moderation",
       enabled: true,
@@ -148,6 +176,7 @@ describe("guardrails scan content text, not wire framing", () => {
   afterAll(async () => {
     await app?.exit();
     await mcp?.close();
+    await odd?.close();
     await new Promise<void>((resolve) => (realtime ? realtime.close(() => resolve()) : resolve()));
     await new Promise<void>((resolve) => (upstream ? upstream.close(() => resolve()) : resolve()));
   });
@@ -218,8 +247,7 @@ describe("guardrails scan content text, not wire framing", () => {
     expect(texts.some((t) => t.includes("BATCHNOTEMARK")), "response values scanned").toBe(true);
   });
 
-  test("MCP: a tool result with no text block is read by its string values", async (ctx) => {
-    if (!etcdReachable || !app) return ctx.skip();
+  async function callTool(name: string): Promise<string> {
     const post = (body: unknown) =>
       fetch(`${app!.proxyUrl}/mcp`, {
         method: "POST",
@@ -239,12 +267,28 @@ describe("guardrails scan content text, not wire framing", () => {
       })
     ).text();
     moderated.length = 0;
-    const res = await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "media__media", arguments: {} } });
+    const res = await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: {} } });
     const reply = await res.text();
     expect(res.status, reply).toBe(200);
+    return reply;
+  }
+
+  test("MCP: a tool result of media, binary resources and links has no text to read", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const reply = await callTool("media__media");
+    expect(reply, "not refused").not.toContain("guardrail");
     expect(reply).toContain(IMAGE_B64);
+    for (const text of moderated) {
+      for (const f of MCP_MEDIA_FRAMING) expect(text, `framing ${f} reached the guardrail`).not.toContain(f);
+    }
+  });
+
+  test("MCP: a tool result whose only content is numbers is read by them", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const reply = await callTool("odd__media");
+    expect(reply, "not refused").not.toContain("guardrail");
     const texts = [...moderated];
-    expectContentOnly(texts, MCP_FRAMING);
-    expect(texts.some((t) => t.includes("image/png")), "string values scanned").toBe(true);
+    expectContentOnly(texts, [...MCP_FRAMING, ...MCP_MEDIA_FRAMING]);
+    expect(texts.some((t) => t.includes("987654")), "number values scanned").toBe(true);
   });
 });
