@@ -1680,14 +1680,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // Same moment as the control-plane usage stream above, and for the same
     // reason: a request served during the drain, or a Realtime session that
     // closed in it, has only just handed its event to an exporter pipeline,
-    // and pipelines flush on an interval. The control-plane worker drains in
-    // parallel while this waits.
-    if !exporter_fan_out.shutdown().await {
-        tracing::warn!(
-            "observability exporters did not finish draining before the shutdown bound; \
-             undelivered events were dropped"
-        );
-    }
+    // and pipelines flush on an interval. Awaited with the other workers
+    // below, so its bound overlaps theirs rather than adding to them.
+    let exporters_drained = tokio::spawn(async move { exporter_fan_out.shutdown().await });
     if let Some(handle) = admin_serve_handle {
         match handle.await {
             Ok(Ok(())) => {}
@@ -1712,6 +1707,12 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     }
     if let Some(task) = telemetry_task {
         let _ = task.await;
+    }
+    if !matches!(exporters_drained.await, Ok(true)) {
+        tracing::warn!(
+            "observability exporters did not finish draining before the shutdown bound; \
+             undelivered events were dropped"
+        );
     }
     let _ = metrics_upkeep_task.await;
     let _ = background_check_task.await;
