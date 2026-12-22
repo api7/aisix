@@ -1731,9 +1731,6 @@ mod tests {
         assert!(n > 0, "a 1 MiB run must still produce a count, got {n}");
     }
 
-    /// The estimation accumulator is a hard cap: a single oversized
-    /// push cannot overshoot it, and the truncation lands on a char
-    /// boundary.
     #[test]
     fn tool_call_texts_read_function_and_custom_calls() {
         let function = json!({"index": 0, "function": {"name": "lookup", "arguments": "{\"q\""}});
@@ -1753,6 +1750,9 @@ mod tests {
         );
     }
 
+    /// The estimation accumulator is a hard cap: a single oversized
+    /// push cannot overshoot it, and the truncation lands on a char
+    /// boundary.
     #[test]
     fn push_capped_is_a_hard_cap() {
         let mut buf = String::new();
