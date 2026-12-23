@@ -2964,7 +2964,12 @@ mod tests {
         let g = guardrail(vec![builtin("phone_number", PiiAction::Mask)]).with_stream_window(16, 0);
         let text = "call +1 415 555 26";
         assert!(g.stream_release_point(text, text.len()) <= text.find('+').unwrap());
-        for text in ["call +1 (", "call +1 (415", "call +1 (415) ", "call +44 (0) 20"] {
+        for text in [
+            "call +1 (",
+            "call +1 (415",
+            "call +1 (415) ",
+            "call +44 (0) 20",
+        ] {
             assert!(
                 g.stream_release_point(text, text.len()) <= text.find('+').unwrap(),
                 "{text}"

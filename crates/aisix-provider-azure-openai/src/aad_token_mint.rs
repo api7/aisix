@@ -413,7 +413,10 @@ mod tests {
             tokio::time::timeout(MINT_TIMEOUT * 2, async { tokio::join!(stalled, waiting) })
                 .await
                 .expect("a stalled mint must not hold the requests waiting for it");
-        assert!(matches!(stalled, Err(BridgeError::Transport(_))), "{stalled:?}");
+        assert!(
+            matches!(stalled, Err(BridgeError::Transport(_))),
+            "{stalled:?}"
+        );
         assert_eq!(waiting.unwrap(), "fresh");
     }
 
