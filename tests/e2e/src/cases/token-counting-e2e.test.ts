@@ -227,7 +227,7 @@ describe("token counting on three ingresses", () => {
     });
     // An empty entry declares the surface and leaves its address to `api_base`.
     await model("tc-studio-empty", "google", "gemini-3.5-flash", {
-      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), apis: { gemini: {} },
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai/chat/completions"), apis: { gemini: {} },
     });
     await model("tc-gemini-custom", "google", "gemini-3.5-flash", {
       adapter: "openai", api_base: `${own}/custom/v1`, apis: { gemini: { base: `${own}/custom/v1beta` } },
@@ -245,7 +245,8 @@ describe("token counting on three ingresses", () => {
     });
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
     await model("tc-bedrock-claude", "amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", {
-      ...aws, request: { default_body_fields: { anthropic_beta: ["context-1m-2025-08-07"] } },
+      ...aws,
+      request: { default_body_fields: { anthropic_beta: ["context-1m-2025-08-07", "advanced-tool-use-2025-11-20", "files-api-2025-04-14"] } },
     });
     await model("tc-nova-profile", "amazon-bedrock", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova1", aws);
     await model("tc-llama", "amazon-bedrock", "us.meta.llama3-3-70b-instruct-v1:0", aws);
@@ -388,12 +389,12 @@ describe("token counting on three ingresses", () => {
     expect(converse.toolConfig.tools[0].toolSpec.name).toBe("weather");
   });
 
-  test("Claude on Bedrock is counted with the betas its provider key adds", async (ctx) => {
+  test("Claude on Bedrock is counted with the betas Bedrock takes, under its names", async (ctx) => {
     if (!app) return ctx.skip();
     const r = await count("responses", "tc-bedrock-claude");
     expect(r.json, r.text).toEqual(ANSWER.responses(COUNTS.bedrock));
     const invoke = JSON.parse(Buffer.from(r.sent[0].body.input.invokeModel.body, "base64").toString("utf8"));
-    expect(invoke.anthropic_beta).toEqual(["context-1m-2025-08-07"]);
+    expect(invoke.anthropic_beta).toEqual(["context-1m-2025-08-07", "tool-search-tool-2025-10-19"]);
   });
 
   test("an application inference profile over a non-Claude model is counted as the model it routes to", async (ctx) => {

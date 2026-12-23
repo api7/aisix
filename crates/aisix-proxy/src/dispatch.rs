@@ -634,7 +634,7 @@ const API_BASE_ENDPOINT_SUFFIXES: &[&str] = &[
 /// Idempotent. Mirrors the suffix-stripping the bridge crates do on
 /// their own `resolve_base`, so handlers that bypass the bridge (audio,
 /// responses, messages) get the same tolerance.
-fn strip_endpoint_suffix(base: &str) -> &str {
+pub(crate) fn strip_endpoint_suffix(base: &str) -> &str {
     let trimmed = base.trim_end_matches('/');
     for suffix in API_BASE_ENDPOINT_SUFFIXES {
         if let Some(rest) = trimmed.strip_suffix(suffix) {

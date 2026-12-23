@@ -83,7 +83,7 @@ pub(crate) const AI_STUDIO_HOST: &str = "generativelanguage.googleapis.com";
 /// Studio URL naming the OpenAI-compatible path.
 pub(crate) fn address_ai_studio(pk: &mut ProviderKey, base: &Url) {
     let mut root = base.clone();
-    let path = base.path().trim_end_matches('/');
+    let path = crate::dispatch::strip_endpoint_suffix(base.path());
     let path = path.strip_suffix("/openai").unwrap_or(path);
     if path.ends_with("/v1alpha") {
         root.set_path(path);

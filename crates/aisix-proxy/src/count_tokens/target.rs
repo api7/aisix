@@ -518,10 +518,15 @@ impl Attempt<'_> {
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
-        // Bedrock takes the betas a request relies on in its body.
-        let betas = (ctx.provider_key.adapter == Some(Adapter::Bedrock))
-            .then(|| body.get("anthropic_beta").cloned())
-            .flatten();
+        // Bedrock takes the betas a request relies on in its body, and
+        // refuses the ones it does not know.
+        let betas = body
+            .as_object_mut()
+            .filter(|_| ctx.provider_key.adapter == Some(Adapter::Bedrock))
+            .and_then(|fields| {
+                aisix_provider_anthropic::platform::retain_bedrock_betas(fields);
+                fields.remove("anthropic_beta")
+            });
         aisix_provider_anthropic::retain_counted_fields(&mut body);
         if let Some(betas) = betas {
             body["anthropic_beta"] = betas;
