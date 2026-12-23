@@ -97,6 +97,9 @@ struct Matcher {
     regex: Regex,
     group_scoped: bool,
     context: Option<(Regex, usize)>,
+    /// The match does not count inside a longer run of base64: after `/`
+    /// or `+`, or followed by a base64 character.
+    standalone: bool,
 }
 
 impl Matcher {
@@ -114,7 +117,78 @@ impl Matcher {
             regex,
             group_scoped,
             context,
+            standalone: false,
         })
+    }
+
+    /// The spans this matcher replaces and validates, in order: whole
+    /// matches, or group 1 of each match for a group-scoped regex. After a
+    /// group-scoped match the search resumes at the end of group 1, so the
+    /// boundary character it consumed after one value can open the next.
+    fn targets<'t>(&self, text: &'t str) -> Vec<regex::Match<'t>> {
+        if !self.group_scoped {
+            return self.regex.find_iter(text).collect();
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at <= text.len() {
+            let Some(caps) = self.regex.captures_at(text, at) else {
+                break;
+            };
+            let whole = caps.get(0).expect("group 0 always participates");
+            let next = match self.target_span(&caps) {
+                Some(g) => {
+                    out.push(g);
+                    g.end()
+                }
+                None => whole.end(),
+            };
+            at = if next > at {
+                next
+            } else {
+                match text[at..].chars().next() {
+                    Some(c) => at + c.len_utf8(),
+                    None => break,
+                }
+            };
+        }
+        out
+    }
+
+    /// Whether `text[start..end]` stands on its own rather than inside a
+    /// longer run of base64.
+    fn stands_alone(&self, text: &str, start: usize, end: usize) -> bool {
+        !self.standalone
+            || (!text[..start].ends_with(['/', '+'])
+                && !text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
+    }
+
+    /// Byte ranges the stream window must not cut inside: every raw match,
+    /// and for a keyword-scoped matcher also the reach of each match and
+    /// each keyword, since the keyword that decides a match may sit on the
+    /// other side of the cut. A reach that runs past the end of `text`
+    /// extends to `usize::MAX`, as more text may still bring the keyword.
+    fn hold_ranges(&self, text: &str, out: &mut Vec<(usize, usize)>) {
+        let Some((keywords, within)) = &self.context else {
+            out.extend(self.regex.find_iter(text).map(|m| (m.start(), m.end())));
+            return;
+        };
+        let reach = within + 64;
+        let forward = |at: usize, n: usize| {
+            text[at..]
+                .char_indices()
+                .nth(n)
+                .map_or(usize::MAX, |(i, _)| at + i)
+        };
+        for m in self.regex.find_iter(text) {
+            out.push((back_chars(text, m.start(), reach), forward(m.end(), reach)));
+        }
+        for k in keywords.find_iter(text) {
+            out.push((k.start(), forward(k.end(), *within)));
+        }
     }
 
     /// The span of `caps` this matcher replaces and validates: group 1 for a
@@ -134,11 +208,7 @@ impl Matcher {
         // Search a little wider than `within` so a keyword that starts
         // outside the window but ends inside it is still found whole.
         let reach = within + 64;
-        let lo = text[..start]
-            .char_indices()
-            .rev()
-            .nth(reach - 1)
-            .map_or(0, |(i, _)| i);
+        let lo = back_chars(text, start, reach);
         let hi = text[end..]
             .char_indices()
             .nth(reach)
@@ -223,22 +293,16 @@ impl PiiRule {
     /// sits near it when the matcher needs one.
     fn accepts(&self, matcher: &Matcher, text: &str, target: regex::Match<'_>) -> bool {
         self.validate.is_none_or(|v| v(target.as_str()))
+            && matcher.stands_alone(text, target.start(), target.end())
             && matcher.keyword_near(text, target.start(), target.end())
     }
 
     /// Whether any validated match is in `text`.
     fn detects(&self, text: &str) -> bool {
         self.matchers.iter().any(|m| {
-            if m.group_scoped {
-                // Group-scoped matchers validate group 1, so the (slower)
-                // captures iterator is required.
-                m.regex.captures_iter(text).any(|caps| {
-                    m.target_span(&caps)
-                        .is_some_and(|g| self.accepts(m, text, g))
-                })
-            } else {
-                m.regex.find_iter(text).any(|g| self.accepts(m, text, g))
-            }
+            m.targets(text)
+                .into_iter()
+                .any(|g| self.accepts(m, text, g))
         })
     }
 
@@ -250,32 +314,22 @@ impl PiiRule {
         let mut current = Cow::Borrowed(text);
         for m in &self.matchers {
             let source: &str = &current;
+            let mut out = String::new();
+            let mut last = 0;
             let mut found = 0u32;
-            let out = m.regex.replace_all(source, |caps: &regex::Captures<'_>| {
-                let whole = caps.get(0).expect("group 0 always participates");
-                match m.target_span(caps) {
-                    Some(target) if self.accepts(m, source, target) => {
-                        found += 1;
-                        if m.group_scoped {
-                            // Keep the match's bytes outside group 1 verbatim.
-                            let w = whole.as_str();
-                            let mut out = String::with_capacity(
-                                w.len() - target.len() + self.mask_token.len(),
-                            );
-                            out.push_str(&w[..target.start() - whole.start()]);
-                            out.push_str(&self.mask_token);
-                            out.push_str(&w[target.end() - whole.start()..]);
-                            out
-                        } else {
-                            self.mask_token.clone()
-                        }
-                    }
-                    _ => whole.as_str().to_string(),
+            for g in m.targets(source) {
+                if g.start() < last || !self.accepts(m, source, g) {
+                    continue;
                 }
-            });
+                out.push_str(&source[last..g.start()]);
+                out.push_str(&self.mask_token);
+                last = g.end();
+                found += 1;
+            }
             if found > 0 {
+                out.push_str(&source[last..]);
                 count += found;
-                current = Cow::Owned(out.into_owned());
+                current = Cow::Owned(out);
             }
         }
         (current, count)
@@ -374,9 +428,10 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
         bank_card_checksum,
     ),
     d("us_ssn", r"(?-u:\b)\d{3}-\d{2}-\d{4}(?-u:\b)"),
-    d(
+    checked(
         "ip_address",
         r"(?-u:\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?-u:\b)",
+        plausible_ip,
     ),
     // IPv6, all eight groups.
     d(
@@ -568,17 +623,30 @@ pub fn builtin_rule(id: &str, action: PiiAction) -> Option<PiiRule> {
             .expect("built-in PII detector pattern must compile")
     };
     if id == API_KEY_DETECTOR {
-        let any = SECRET_DETECTORS
-            .iter()
-            .map(|s| format!("(?:{})", s.pattern))
-            .collect::<Vec<_>>()
-            .join("|");
-        let mut rule = compile(API_KEY_DETECTOR, &[(&any, None)], None);
+        // One alternation per `standalone` setting, so every format is
+        // still scanned in a single pass of each.
+        let any = |standalone: bool| {
+            SECRET_DETECTORS
+                .iter()
+                .filter(|s| s.standalone == standalone)
+                .map(|s| format!("(?:{})", s.pattern))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let (plain, standalone) = (any(false), any(true));
+        let mut rule = compile(
+            API_KEY_DETECTOR,
+            &[(&plain, None), (&standalone, None)],
+            None,
+        );
+        rule.matchers[1].standalone = true;
         rule.umbrella = true;
         return Some(rule);
     }
     if let Some(secret) = SECRET_DETECTORS.iter().find(|s| s.id == Some(id)) {
-        return Some(compile(id, &[(secret.pattern, None)], None));
+        let mut rule = compile(id, &[(secret.pattern, None)], None);
+        rule.matchers[0].standalone = secret.standalone;
+        return Some(rule);
     }
     let rows: Vec<&BuiltinDetector> = BUILTIN_DETECTORS.iter().filter(|d| d.id == id).collect();
     let first = rows.first()?;
@@ -762,6 +830,14 @@ fn aadhaar_checksum(s: &str) -> bool {
         }) == 0
 }
 
+/// An IPv4 address, or an IPv6 address with a digit and a group of at
+/// least three hex digits, so `a[1::2]` and `Foo::Bar` in code are not
+/// addresses.
+fn plausible_ip(s: &str) -> bool {
+    !s.contains(':')
+        || (s.bytes().any(|b| b.is_ascii_digit()) && s.split(':').any(|g| g.len() >= 3))
+}
+
 /// Dutch BSN 11-proof: weights 9..2 and −1 for the last digit.
 fn bsn_checksum(s: &str) -> bool {
     let d = digits(s);
@@ -861,6 +937,9 @@ fn nir_checksum(s: &str) -> bool {
 /// Singapore NRIC/FIN check letter for the S, T, F and G series. The M
 /// series has no published algorithm and passes on its format.
 fn nric_checksum(s: &str) -> bool {
+    if !s.is_ascii() {
+        return false;
+    }
     let b = s.as_bytes();
     let d = digits(&s[1..8]);
     let sum: u32 = d
@@ -892,6 +971,18 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || c.is_numeric()
         || matches!(c, '.' | '_' | '%' | '+' | '-' | '@' | '/' | '=' | '~' | ':')
+}
+
+/// Byte offset `n` chars before `at` in `text`, or 0.
+fn back_chars(text: &str, at: usize, n: usize) -> usize {
+    if n == 0 {
+        return at;
+    }
+    text[..at]
+        .char_indices()
+        .rev()
+        .nth(n - 1)
+        .map_or(0, |(i, _)| i)
 }
 
 /// Byte offset of the last `chars` chars of `text`.
@@ -939,7 +1030,7 @@ fn token_boundary(text: &str, mut cut: usize) -> usize {
         if head[..start]
             .chars()
             .next_back()
-            .is_some_and(|c| is_token_char(c) && c != '-')
+            .is_some_and(|c| is_token_char(c) && !matches!(c, '-' | '/' | '=' | '~' | ':'))
         {
             break;
         }
@@ -1110,15 +1201,16 @@ impl Guardrail for PiiGuardrail {
         let mut cut = upto
             .min(tail_start(text, overlap))
             .min(open_private_key(text));
+        let mut holds = Vec::new();
+        for m in self.rules.iter().flat_map(|r| &r.matchers) {
+            m.hold_ranges(text, &mut holds);
+        }
         loop {
             cut = token_boundary(text, cut);
-            let crossing = self
-                .rules
+            let crossing = holds
                 .iter()
-                .flat_map(|r| &r.matchers)
-                .flat_map(|m| m.regex.find_iter(text))
-                .filter(|m| m.start() < cut && cut < m.end())
-                .map(|m| m.start())
+                .filter(|(start, end)| *start < cut && cut < *end)
+                .map(|(start, _)| *start)
                 .min();
             match crossing {
                 Some(start) => cut = start,
@@ -2609,5 +2701,66 @@ mod tests {
         assert!(g.redact_input_text(&edge).is_some());
         // A keyword inside a longer word does not count.
         assert!(g.redact_input_text("subsnet 111222333").is_none());
+    }
+
+    #[test]
+    fn non_ascii_digits_never_reach_a_byte_indexed_checksum() {
+        let g = guardrail(vec![builtin("sg_nric", PiiAction::Mask)]);
+        assert!(g
+            .redact_input_text("NRIC S\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}\u{ff16}\u{ff17}D")
+            .is_none());
+    }
+
+    #[test]
+    fn values_sharing_a_separator_are_all_masked() {
+        let g = guardrail(vec![
+            builtin("phone_number", PiiAction::Mask),
+            builtin("ip_address", PiiAction::Mask),
+        ]);
+        let r = g
+            .redact_input_text("+14155552671\n+14155552672,+14155552673 fe80::1 2001:db8::2")
+            .unwrap();
+        assert_eq!(
+            r.text,
+            "[PHONE_NUMBER_REDACTED]\n[PHONE_NUMBER_REDACTED],[PHONE_NUMBER_REDACTED] [IP_ADDRESS_REDACTED] [IP_ADDRESS_REDACTED]"
+        );
+    }
+
+    #[test]
+    fn code_that_looks_like_ipv6_is_left_alone() {
+        let g = guardrail(vec![builtin("ip_address", PiiAction::Mask)]);
+        for code in [
+            "arr[::2]",
+            "x[1::2]",
+            "Add::Face",
+            "use ::abc;",
+            "a::b",
+            "12:30::",
+        ] {
+            assert!(g.redact_input_text(code).is_none(), "{code}");
+        }
+    }
+
+    #[test]
+    fn base64_prone_formats_do_not_match_inside_base64() {
+        let g = guardrail(vec![builtin("api_key", PiiAction::Mask)]);
+        let blob = format!("data Q8/EAAA{}AB+cmVmd{}xyz", "A".repeat(40), alnum(70));
+        assert!(g.redact_input_text(&blob).is_none(), "{blob}");
+        let token = format!("token EAAA{} end", alnum(40));
+        assert!(g.redact_input_text(&token).is_some());
+    }
+
+    #[test]
+    fn stream_window_never_cuts_between_a_keyword_and_its_value() {
+        let g = guardrail(vec![builtin("nl_bsn", PiiAction::Mask)]).with_stream_window(16, 0);
+        // The keyword is out, the value is still arriving.
+        let text = "filler text then BSN: 1112";
+        assert!(g.stream_release_point(text, text.len()) <= text.find("BSN").unwrap());
+        // The value is out, its keyword may still follow.
+        let text = "filler text then 111222333 is my";
+        assert!(g.stream_release_point(text, text.len()) <= text.find("111").unwrap());
+        // Far from any keyword, text is released.
+        let text = format!("{} plain words", "x ".repeat(80));
+        assert!(g.stream_release_point(&text, text.len()) >= text.find("plain").unwrap());
     }
 }

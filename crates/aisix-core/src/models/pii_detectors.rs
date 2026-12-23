@@ -67,6 +67,10 @@ pub struct SecretDetector {
     /// A regular expression without capture groups. Its matches are masked
     /// whole.
     pub pattern: &'static str,
+    /// The format starts with characters that also occur inside base64
+    /// data, so a match counts only on its own: not after `/` or `+`, and
+    /// not followed by a base64 character.
+    pub standalone: bool,
 }
 
 const fn secret(
@@ -80,6 +84,14 @@ const fn secret(
         display_name,
         description,
         pattern,
+        standalone: false,
+    }
+}
+
+impl SecretDetector {
+    const fn standalone(mut self) -> Self {
+        self.standalone = true;
+        self
     }
 }
 
@@ -133,7 +145,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "JFrog Artifactory token",
         "JFrog Artifactory API key (AKCp…) or reference token (cmVmd…).",
         r"(?-u:\b)(?:AKCp[A-Za-z0-9]{69}|cmVmd[A-Za-z0-9]{59})(?-u:\b)",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_atlassian_api_token",
         "Atlassian API token",
@@ -157,7 +170,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "Amazon Bedrock API key",
         "Amazon Bedrock long-term (ABSK…) or short-term (bedrock-api-key-…) API key.",
         r"(?-u:\b)(?:ABSK[A-Za-z0-9+/]{109,269}={0,2}|bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t[A-Za-z0-9+/=]*)",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_azure_ad_client_secret",
         "Microsoft Entra client secret",
@@ -175,7 +189,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "ClickHouse Cloud API secret",
         "ClickHouse Cloud API key secret (4b1d…).",
         r"(?-u:\b)4b1d[A-Za-z0-9]{38}(?-u:\b)",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_clojars_token",
         "Clojars deploy token",
@@ -241,7 +256,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "Facebook access token",
         "Meta (Facebook) page or user access token (EAAM…, EAAC…).",
         r"(?-u:\b)EAA[MC][A-Za-z0-9]{100,}",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_flutterwave_key",
         "Flutterwave key",
@@ -289,7 +305,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "Grafana token",
         "Grafana API key (eyJrIjoi…), Grafana Cloud access policy token (glc_…) or service account token (glsa_…).",
         r"(?-u:\b)(?:eyJrIjoi[A-Za-z0-9]{70,400}={0,3}|glc_[A-Za-z0-9+/]{32,400}={0,3}|glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}(?-u:\b))",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_harness_token",
         "Harness access token",
@@ -529,7 +546,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "Square token",
         "Square access token or application secret (EAAA…, sq0atp-…, sq0csp-…).",
         r"(?-u:\b)(?:EAAA[A-Za-z0-9_-]{22,60}|sq0(?:atp|csp)-[A-Za-z0-9_-]{22,60})",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_stripe_api_key",
         "Stripe API key",
@@ -547,7 +565,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "X (Twitter) bearer token",
         "X (Twitter) API app-only bearer token (AAAAAAAAAAAAAAAAAAAAA…).",
         r"(?-u:\b)A{22}[A-Za-z0-9%]{80,100}",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_typeform_token",
         "Typeform API token",
@@ -559,7 +578,8 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         "Yandex Cloud API key",
         "Yandex Cloud API key (AQVN…).",
         r"(?-u:\b)AQVN[A-Za-z0-9_-]{35,38}",
-    ),
+    )
+    .standalone(),
     secret(
         "secret_yandex_iam_token",
         "Yandex Cloud IAM token",
@@ -574,6 +594,7 @@ pub const SECRET_DETECTORS: &[SecretDetector] = &[
         display_name: "Other sk- API key",
         description: "API key with an sk- prefix and no service-specific marker.",
         pattern: r"(?-u:\b)sk-[A-Za-z0-9_-]{20,}",
+        standalone: false,
     },
 ];
 
