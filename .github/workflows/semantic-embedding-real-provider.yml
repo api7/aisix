@@ -6,7 +6,7 @@
 # receiving a credential capable of making upstream requests.
 #
 # Optional environment variables (not secrets) select models when the default
-# account cannot use text-embedding-3-small or gpt-4o-mini. Keep the
+# account cannot use text-embedding-3-small or gpt-6-luna. Keep the
 # embedding dimension aligned with the chosen embedding model:
 #   AISIX_E2E_OPENAI_EMBEDDING_MODEL
 #   AISIX_E2E_OPENAI_EMBEDDING_DIMENSIONS
@@ -39,7 +39,7 @@ jobs:
     env:
       AISIX_E2E_OPENAI_EMBEDDING_MODEL: ${{ vars.AISIX_E2E_OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small' }}
       AISIX_E2E_OPENAI_EMBEDDING_DIMENSIONS: ${{ vars.AISIX_E2E_OPENAI_EMBEDDING_DIMENSIONS || '1536' }}
-      AISIX_E2E_OPENAI_CHAT_MODEL: ${{ vars.AISIX_E2E_OPENAI_CHAT_MODEL || 'gpt-4o-mini' }}
+      AISIX_E2E_OPENAI_CHAT_MODEL: ${{ vars.AISIX_E2E_OPENAI_CHAT_MODEL || 'gpt-6-luna' }}
       AISIX_E2E_ETCD_ENDPOINTS: http://127.0.0.1:2379
       AISIX_E2E_MAX_FORKS: "1"
       E2E_THREAD_PER_CORE: "false"
