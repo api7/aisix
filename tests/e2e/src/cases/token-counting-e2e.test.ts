@@ -301,7 +301,7 @@ describe("token counting on three ingresses", () => {
     const before = received.length;
     const res = await fetch(app!.proxyUrl + path, {
       method: "POST",
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "anthropic-version": "2023-06-01", ...headers },
+      headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), "content-type": "application/json", "anthropic-version": "2023-06-01", ...headers },
       body: JSON.stringify(body),
     });
     const text = await res.text();
@@ -540,7 +540,7 @@ describe("token counting on three ingresses", () => {
   });
 
   for (const [model, slot] of [["tc-studio-forwarding", "x-goog-api-key"], ["tc-deepseek-forwarding", "x-api-key"]]) {
-    test(`${model} counts with the caller's own credential only`, async (ctx) => {
+    test(`${model} counts with one credential, the caller's own if it sent one`, async (ctx) => {
       if (!app) return ctx.skip();
       for (const ingress of INGRESSES) {
         const { path, body } = REQUESTS[ingress](model);
@@ -549,6 +549,10 @@ describe("token counting on three ingresses", () => {
         expect(r.sent).toHaveLength(1);
         const { headers } = r.sent[0];
         expect([headers.authorization, headers[slot]], ingress).toEqual([undefined, "caller-vendor-key"]);
+
+        const own = await post(path, body, "", { "x-aisix-api-key": CALLER });
+        expect(own.status, own.text).toBe(200);
+        expect([own.sent[0].headers.authorization, own.sent[0].headers[slot]], ingress).toEqual([undefined, `key-of-${model}`]);
       }
     });
   }

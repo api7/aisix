@@ -304,7 +304,7 @@ impl Attempt<'_> {
     ) -> Result<Answer, ProxyError> {
         match counter {
             Counter::Vendor(Vendor::Anthropic(mut counted)) => {
-                let client = self.move_caller_credential(key, &mut counted, "x-api-key");
+                let client = self.keep_one_credential(key, &mut counted, "x-api-key");
                 self.with_client(client.as_ref().unwrap_or(self.client))
                     .count_anthropic(pk_id, &counted)
                     .await
@@ -330,7 +330,7 @@ impl Attempt<'_> {
             }
             Counter::Vendor(Vendor::Gemini(counted)) => {
                 let mut counted = Cow::Owned(*counted);
-                let client = self.move_caller_credential(key, &mut counted, "x-goog-api-key");
+                let client = self.keep_one_credential(key, &mut counted, "x-goog-api-key");
                 self.with_client(client.as_ref().unwrap_or(self.client))
                     .count_gemini(pk_id, counted.into_owned(), None)
                     .await
@@ -444,11 +444,11 @@ impl Attempt<'_> {
         Ok(estimator.count_prompt_pooled().await.into())
     }
 
-    /// A generation request to `key` may carry the caller's own
-    /// `authorization` in place of the key's secret. The counting API reads
-    /// its credential from `slot`, so the caller's goes there, for `counted`
-    /// to forward: left where it was, the vendor would get both credentials.
-    fn move_caller_credential(
+    /// Leave one credential on a count whose API reads it from `slot` while
+    /// generation sends `authorization`. A generation request to `key` may
+    /// carry the caller's own `authorization` in place of the key's secret;
+    /// that value moves to `slot`, for `counted` to forward.
+    fn keep_one_credential(
         &self,
         key: &ProviderKey,
         counted: &mut Cow<'_, ProviderKey>,
@@ -457,6 +457,12 @@ impl Attempt<'_> {
         let surface = self.request.credential_surface();
         if surface.slot(self.model, key) != Some("authorization") {
             return None;
+        }
+        // In generation the credential shadows a static header of its name.
+        if let Some(request) = counted.to_mut().request.as_mut() {
+            request
+                .default_headers
+                .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
         }
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
             .with_client_headers(&self.client.headers);
@@ -471,12 +477,12 @@ impl Attempt<'_> {
             _ => sent.as_bytes(),
         };
         headers.insert(slot, HeaderValue::from_bytes(secret).ok()?);
-        let request = counted.to_mut().request.get_or_insert_default();
-        request.forward_client_headers.push(slot.to_string());
-        // The forwarded value beat a static one of the same name.
-        request
-            .default_headers
-            .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+        counted
+            .to_mut()
+            .request
+            .get_or_insert_default()
+            .forward_client_headers
+            .push(slot.to_string());
         Some(client)
     }
 
