@@ -18,6 +18,8 @@ members = [
     "crates/aisix-cache",
     "crates/aisix-redis",
     "crates/aisix-guardrails",
+    "crates/aisix-pii-core",
+    "crates/aisix-pii-wasm",
     "crates/aisix-server",
 ]
 # Build-time tool for the PGO release pipeline (#967): own manifest + lockfile,
@@ -309,3 +311,10 @@ inherits = "dev"
 opt-level = 0
 debug = 2
 incremental = false
+
+# The console's WebAssembly build of the PII detection engine
+# (scripts/build-pii-wasm.sh): optimised for size, since the browser
+# downloads it.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
