@@ -188,21 +188,9 @@ impl Attempt<'_> {
             crate::attribution::note_attempt_answered_locally();
             Answer::Tokens(self.estimate(&pk.id, &pk.value, &upstream_model).await?)
         } else {
-            let answer = self
-                .count_upstream(counter, &pk.id, &pk.value)
-                .await
-                .map_err(|e| match e {
-                    ProxyError::Bridge(be) => ProxyError::Bridge(crate::cooldown::note_failure(
-                        &self.state.runtime_status,
-                        self.model_id,
-                        self.model.cooldown.as_ref(),
-                        be,
-                    )),
-                    other => other,
-                })?;
-            self.state.health.record_success(&self.model.display_name);
-            self.state.runtime_status.mark_healthy(self.model_id);
-            answer
+            // Cooldown and health are generation's: a counting API fails and
+            // recovers on its own.
+            self.count_upstream(counter, &pk.id, &pk.value).await?
         };
         Ok(Counted {
             answer,

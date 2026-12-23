@@ -34,6 +34,8 @@ const FRESH = "sk-token-counting-e2e-fresh";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const LOGSTORE = "token-counting";
 const REFUSED_TEXT = "fail-the-count";
+/** Makes the mock answer 429, on a count or on a real request. */
+const THROTTLED_TEXT = "throttle-this";
 const BLOCKED_WORD = "countsentinel";
 
 const COUNTS = { openai: 101, mistral: 102, gemini: 103, anthropic: 104, deepseek: 105, bedrock: 106, vertexClaude: 107 };
@@ -131,6 +133,9 @@ describe("token counting on three ingresses", () => {
               : { message, type: "invalid_request_error" },
           });
         }
+        if (raw.includes(THROTTLED_TEXT)) {
+          return json(429, { type: "error", error: { message: "slow down", type: "rate_limit_error", status: "RESOURCE_EXHAUSTED" } });
+        }
         if (path === "/v1/responses/input_tokens") {
           return json(200, {
             object: "response.input_tokens",
@@ -150,6 +155,12 @@ describe("token counting on three ingresses", () => {
           return path.includes("llama")
             ? json(400, { message: "The provided model doesn't support counting tokens." }, { "x-amzn-errortype": "ValidationException" })
             : json(200, { inputTokens: COUNTS.bedrock });
+        }
+        if (path === "/v1/messages") {
+          return json(200, {
+            id: "msg_1", type: "message", role: "assistant", model: body?.model,
+            content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 },
+          });
         }
         if (path.endsWith("/chat/completions")) {
           return json(200, {
@@ -177,12 +188,14 @@ describe("token counting on three ingresses", () => {
       project: "token-counting", logstore: LOGSTORE, credential_ref: "count", content_mode: "metadata_only",
     });
 
-    const model = async (name: string, provider: string, upstream: string, key: Record<string, unknown>) => {
+    const model = async (
+      name: string, provider: string, upstream: string, key: Record<string, unknown>, extra: object = {},
+    ) => {
       const pk = await seed.createProviderKey({
         display_name: `${name}-pk`, provider, api_key: `key-of-${name}`, ...key,
       });
       keyIds[name] = pk.id;
-      await seed.createModel({ display_name: name, provider, model_name: upstream, provider_key_id: pk.id });
+      await seed.createModel({ display_name: name, provider, model_name: upstream, provider_key_id: pk.id, ...extra });
     };
     const vendor = (host: string, path = "") => ({
       adapter: "openai",
@@ -238,6 +251,11 @@ describe("token counting on three ingresses", () => {
       seed.createModel({ display_name: name, routing: { strategy, targets: targets.map((m) => ({ model: m })) }, ...extra });
     await group("tc-first-local", "failover", ["tc-local", "tc-claude"]);
     await group("tc-refused-first", "failover", ["tc-llama", "tc-openai"]);
+    const cooldown = { cooldown: { enabled: true, default_seconds: 300 } };
+    await model("tc-cool-openai", "openai", "gpt-4o-mini", vendor("api.openai.com", "/v1"), cooldown);
+    await model("tc-cool-claude", "anthropic", "claude-haiku-4-5", { adapter: "anthropic", api_base: own }, cooldown);
+    await group("tc-cool-openai-group", "failover", ["tc-cool-openai", "tc-local"]);
+    await group("tc-cool-claude-group", "failover", ["tc-cool-claude", "tc-local"]);
     await group("tc-rotation", "round_robin", ["tc-local", "tc-byo"]);
     await seed.createModel({
       display_name: "tc-ensemble", ensemble: { panel: [{ model: "tc-local" }], judge: { model: "tc-byo" } },
@@ -533,6 +551,34 @@ describe("token counting on three ingresses", () => {
     expect(served[1]).not.toBe(served[0]);
     expect(served.slice(2)).toEqual(served.slice(0, 2));
   });
+
+  for (const target of ["tc-cool-openai", "tc-cool-claude"]) {
+    test(`a count on ${target} neither starts nor ends a cooldown`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const ingresses = target === "tc-cool-claude" ? (["messages", "responses"] as const) : INGRESSES;
+      const generate = (text: string) =>
+        post("/v1/chat/completions", { model: `${target}-group`, messages: [{ role: "user", content: text }] });
+      const upstreamModel = target === "tc-cool-claude" ? "claude-haiku-4-5" : "gpt-4o-mini";
+
+      for (const ingress of ingresses) {
+        const failed = await count(ingress, target, THROTTLED_TEXT);
+        expect(failed.status, failed.text).toBe(429);
+        const real = await generate("hi");
+        expect(real.sent.map((s) => s.body.model), `after a throttled ${ingress} count`).toEqual([upstreamModel]);
+      }
+
+      // A real request's 429 does cool the target down.
+      await generate(THROTTLED_TEXT);
+      expect((await generate("hi")).sent.map((s) => s.body.model)).toEqual(["Qwen/Qwen3-32B"]);
+      for (const ingress of ingresses) {
+        const counted = await count(ingress, target);
+        expect(counted.status, counted.text).toBe(200);
+        expect(counted.sent).toHaveLength(1);
+        const real = await generate("hi");
+        expect(real.sent.map((s) => s.body.model), `after a ${ingress} count`).toEqual(["Qwen/Qwen3-32B"]);
+      }
+    });
+  }
 
   test("counts neither check nor consume a rate limit", async (ctx) => {
     if (!app) return ctx.skip();
