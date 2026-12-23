@@ -239,7 +239,7 @@ describe("Vertex default_chain: every Application Default Credentials source", (
       GOOGLE_APPLICATION_CREDENTIALS: "",
       GCE_METADATA_HOST: "127.0.0.1:9",
       GCE_METADATA_ROOT: "",
-      CLOUDSDK_CONFIG: "",
+      CLOUDSDK_CONFIG: join(dir, "no-gcloud"),
       GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES: "",
       GOOGLE_API_CERTIFICATE_CONFIG: "",
       AWS_REGION: "",
@@ -251,26 +251,31 @@ describe("Vertex default_chain: every Application Default Credentials source", (
     const gateway = async (env: Record<string, string>, extra?: Record<string, unknown>) => {
       const etcd = new EtcdClient();
       const app = await spawnApp({ extraEnv: { ...cleared, ...env }, extra });
-      const seed = new SeedClient(etcd, app.etcdPrefix);
-      const pk = await seed.createProviderKey({
-        display_name: "vertex-adc-pk",
-        provider: "google",
-        adapter: "vertex",
-        api_key: JSON.stringify({ auth_type: "default_chain", project: "proj-e2e", region: "us-central1" }),
-        api_base: cloudUrl,
-      });
-      await seed.createModel({
-        display_name: "vertex-adc",
-        provider: "google",
-        model_name: "gemini-2.5-flash",
-        provider_key_id: pk.id,
-      });
-      await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
-      await waitConfigPropagation(async () => {
-        const r = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
-        await r.text();
-        return r.status === 200;
-      });
+      try {
+        const seed = new SeedClient(etcd, app.etcdPrefix);
+        const pk = await seed.createProviderKey({
+          display_name: "vertex-adc-pk",
+          provider: "google",
+          adapter: "vertex",
+          api_key: JSON.stringify({ auth_type: "default_chain", project: "proj-e2e", region: "us-central1" }),
+          api_base: cloudUrl,
+        });
+        await seed.createModel({
+          display_name: "vertex-adc",
+          provider: "google",
+          model_name: "gemini-2.5-flash",
+          provider_key_id: pk.id,
+        });
+        await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["*"] });
+        await waitConfigPropagation(async () => {
+          const r = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+          await r.text();
+          return r.status === 200;
+        });
+      } catch (err) {
+        await app.exit();
+        throw err;
+      }
       return app;
     };
     apps.file = await gateway(

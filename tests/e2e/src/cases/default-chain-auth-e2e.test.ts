@@ -149,6 +149,9 @@ const CLEARED_ENV = {
   GOOGLE_APPLICATION_CREDENTIALS: "",
   GCE_METADATA_HOST: "",
   GCE_METADATA_ROOT: "",
+  // A directory with no gcloud credential file, so a developer's own
+  // `gcloud auth application-default login` is never picked up.
+  CLOUDSDK_CONFIG: join(tmpdir(), "aisix-default-chain-no-gcloud"),
   AZURE_TENANT_ID: "",
   AZURE_CLIENT_ID: "",
   AZURE_CLIENT_SECRET: "",
@@ -173,6 +176,16 @@ const azureKey = (name: string, extra: Record<string, unknown> = {}): Key => ({
 async function gateway(env: Record<string, string>, keys: Key[], cloudUrl: string) {
   const etcd = new EtcdClient();
   const app = await spawnApp({ extraEnv: { ...CLEARED_ENV, ...env } });
+  try {
+    await provision(app, etcd, keys, cloudUrl);
+  } catch (err) {
+    await app.exit();
+    throw err;
+  }
+  return app;
+}
+
+async function provision(app: SpawnedApp, etcd: EtcdClient, keys: Key[], cloudUrl: string) {
   const seed = new SeedClient(etcd, app.etcdPrefix);
   for (const key of keys) {
     const pk = await seed.createProviderKey({
@@ -195,7 +208,6 @@ async function gateway(env: Record<string, string>, keys: Key[], cloudUrl: strin
     await r.text();
     return r.status === 200;
   });
-  return app;
 }
 
 describe("default_chain provider-key authentication", () => {
@@ -323,7 +335,10 @@ describe("default_chain provider-key authentication", () => {
 
   test("tokens are cached: one identity call serves repeated requests", async (ctx) => {
     if (!etcdReachable || !apps.metadata) return ctx.skip();
-    await chat("metadata", "vertex-metadata");
+    for (const model of ["vertex-metadata", "azure-mi-system"]) {
+      const warm = await chat("metadata", model);
+      expect(warm.status, warm.text).toBe(200);
+    }
     const r1 = await chat("metadata", "vertex-metadata");
     const r2 = await chat("metadata", "azure-mi-system");
     for (const r of [r1, r2]) {

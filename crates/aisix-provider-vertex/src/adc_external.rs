@@ -121,10 +121,6 @@ struct ExecutableResponse {
     saml_response: Option<String>,
     #[serde(default)]
     expiration_time: Option<i64>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,11 +239,11 @@ impl TokenMinter {
             ("subject_token", subject_token.clone()),
         ];
         // A workforce pool bills the exchange to its user project unless a
-        // client id already identifies it; impersonation carries its own.
-        if let (Some(project), None, None) = (
+        // client id already identifies it.
+        if let (Some(project), None, true) = (
             &account.workforce_pool_user_project,
             &account.client_id,
-            &account.service_account_impersonation_url,
+            account.audience.contains("/workforcePools/"),
         ) {
             form.push((
                 "options",
@@ -588,11 +584,11 @@ fn executable_token(
         )));
     }
     if !response.success {
-        return Err(credential_error(format_args!(
-            "the credential executable failed: {}: {}",
-            response.code.as_deref().unwrap_or("?"),
-            response.message.as_deref().unwrap_or("?")
-        )));
+        // The executable's own code and message are not echoed: they are
+        // free text that may carry credential material.
+        return Err(credential_error(
+            "the credential executable reported a failure",
+        ));
     }
     match response.expiration_time {
         Some(at) if at < chrono::Utc::now().timestamp() => {
@@ -750,6 +746,38 @@ mod tests {
         assert_eq!(m.get_default_chain_token().await.unwrap(), "workforce");
     }
 
+    #[tokio::test]
+    async fn only_a_workforce_audience_names_a_user_project() {
+        let server = MockServer::builder().start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let subject = dir.path().join("oidc");
+        std::fs::write(&subject, "workload-subject").unwrap();
+        let config = write_config(
+            dir.path(),
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                "token_url": format!("{}/v1/token", server.uri()),
+                "workforce_pool_user_project": "billing-project",
+                "credential_source": {"file": subject}
+            }),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .and(body_string_contains("options="))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .respond_with(token_reply("workload"))
+            .mount(&server)
+            .await;
+        let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", &config)]);
+        assert_eq!(m.get_default_chain_token().await.unwrap(), "workload");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_executable_source_runs_only_when_allowed() {
@@ -798,6 +826,37 @@ mod tests {
             allowed.get_default_chain_token().await.unwrap(),
             "from-executable"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_executable_failure_does_not_echo_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fail.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"version\":1,\"success\":false,\"code\":\"E1\",\"message\":\"refresh failed for Bearer leaked-secret\"}'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = write_config(
+            dir.path(),
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "aud",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": "http://127.0.0.1:9/v1/token",
+                "credential_source": {"executable": {"command": script, "timeout_millis": 5000}}
+            }),
+        );
+        let m = minter(&[
+            ("GOOGLE_APPLICATION_CREDENTIALS", &config),
+            ("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"),
+        ]);
+        let err = m.get_default_chain_token().await.unwrap_err().to_string();
+        assert!(err.contains("reported a failure"), "{err}");
+        assert!(!err.contains("leaked-secret"), "{err}");
     }
 
     #[tokio::test]

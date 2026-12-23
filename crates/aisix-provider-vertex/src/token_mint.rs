@@ -133,6 +133,13 @@ pub(crate) struct TokenResponse {
     pub(crate) expires_in: u64,
 }
 
+/// Serialises the mints of one cache key and counts the failed ones.
+#[derive(Default)]
+struct MintSlot {
+    lock: tokio::sync::Mutex<()>,
+    failures: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone)]
 struct CachedToken {
     access_token: String,
@@ -154,9 +161,10 @@ pub(crate) struct TokenMinter {
     /// replaced in tests so they need not mutate the process environment.
     pub(crate) env: crate::adc::EnvReader,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
-    /// Held while minting, so requests that miss the cache together wait
-    /// for one mint instead of each calling the token endpoint.
-    mint_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One slot per cache key, held while minting, so requests that miss
+    /// the cache together wait for one mint instead of each calling the
+    /// token endpoint.
+    mint_slots: Arc<std::sync::Mutex<HashMap<String, Arc<MintSlot>>>>,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
     /// (typically `https://oauth2.googleapis.com/token`). Tests
@@ -176,7 +184,7 @@ impl TokenMinter {
                 .unwrap_or_else(|_| Client::new()),
             env: crate::adc::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
-            mint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            mint_slots: Arc::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -214,14 +222,31 @@ impl TokenMinter {
                 }
             }
         }
-        let _minting = self.mint_lock.lock().await;
+        let slot = Arc::clone(
+            self.mint_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let failures = slot.failures.load(std::sync::atomic::Ordering::Acquire);
+        let minting = slot.lock.lock().await;
         if let Some(cached) = self.cache.read().await.get(&key) {
             if cached.expires_at > Instant::now() {
                 return Ok(cached.access_token.clone());
             }
         }
+        // The mint this request waited for failed: mint again without
+        // queueing behind the others, which would each wait a full mint.
+        let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
+            .then_some(minting);
+        let minted = mint.await;
+        if minted.is_err() {
+            slot.failures
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         // Cache miss or expired — mint fresh under write-lock.
-        let (access_token, expires_in_secs) = mint.await?;
+        let (access_token, expires_in_secs) = minted?;
         let cached = CachedToken {
             access_token: access_token.clone(),
             expires_at: Instant::now()

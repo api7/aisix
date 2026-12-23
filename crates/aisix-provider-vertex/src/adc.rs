@@ -292,10 +292,14 @@ pub(crate) async fn impersonate(
     if !delegates.is_empty() {
         body["delegates"] = serde_json::json!(delegates);
     }
+    let body = aisix_gateway::json_body(&body).map_err(|e| {
+        credential_error(format_args!("cannot encode the impersonation request: {e}"))
+    })?;
     let resp = client
         .post(url)
         .bearer_auth(source_token)
-        .json(&body)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
         .send()
         .await
         .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;

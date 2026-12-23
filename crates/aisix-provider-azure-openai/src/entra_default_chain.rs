@@ -104,6 +104,16 @@ struct ImdsTokenResponse {
     access_token: String,
     #[serde(deserialize_with = "number_or_string")]
     expires_in: u64,
+    /// Absolute expiry in Unix seconds. IMDS may hand out a token it
+    /// cached earlier, whose `expires_in` counts from issuance.
+    #[serde(default, deserialize_with = "optional_number_or_string")]
+    expires_on: Option<u64>,
+}
+
+fn optional_number_or_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
+    number_or_string(d).map(Some)
 }
 
 fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -188,7 +198,7 @@ impl TokenMinter {
         })?;
         let endpoint = format!(
             "{}/{tenant_id}/oauth2/v2.0/token",
-            authority.trim_end_matches('/')
+            authority.trim().trim_end_matches('/')
         );
         let resp = self
             .client
@@ -243,7 +253,13 @@ impl TokenMinter {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
         let parsed: ImdsTokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
-        Ok((parsed.access_token, parsed.expires_in))
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let remaining = parsed.expires_on.map_or(parsed.expires_in, |at| {
+            at.saturating_sub(now).min(parsed.expires_in)
+        });
+        Ok((parsed.access_token, remaining))
     }
 }
 
@@ -330,6 +346,34 @@ mod tests {
                 m.get_default_chain_token(Some("uami-1")).await.unwrap(),
                 "mi-token"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_identity_caches_until_the_absolute_expiry() {
+        let server = MockServer::builder().start().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // A token IMDS issued earlier: an hour long, a minute left.
+        Mock::given(method("GET"))
+            .and(path("/metadata/identity/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "mi-token",
+                "expires_in": "3599",
+                "expires_on": (now + 60).to_string(),
+                "token_type": "Bearer"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let m = minter(env_of(&[(
+            "AZURE_POD_IDENTITY_AUTHORITY_HOST",
+            &server.uri(),
+        )]));
+        for _ in 0..2 {
+            m.get_default_chain_token(None).await.unwrap();
         }
     }
 
