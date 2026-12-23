@@ -231,6 +231,9 @@ pub(crate) struct TokenMinter {
     /// Reads the gateway's environment for `auth_type: default_chain`;
     /// replaced in tests so they need not mutate the process environment.
     pub(crate) env: crate::entra_default_chain::EnvReader,
+    /// Where an Azure Arc agent may point at its challenge key file;
+    /// replaced in tests, which cannot write to the real directory.
+    pub(crate) arc_key_dir: std::path::PathBuf,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
     /// One slot per cache key, held while minting, so requests that miss
     /// the cache together wait for one mint instead of each calling the
@@ -257,6 +260,7 @@ impl TokenMinter {
                         .expect("a client with default settings builds")
                 }),
             env: crate::entra_default_chain::process_env(),
+            arc_key_dir: crate::entra_default_chain::ARC_KEY_DIR.into(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             mint_slots: Arc::default(),
             #[cfg(test)]

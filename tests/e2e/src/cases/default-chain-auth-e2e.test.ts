@@ -1,5 +1,7 @@
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -31,6 +33,14 @@ import {
 // - app service: Azure through the App Service / Container Apps managed
 //   identity endpoint (IDENTITY_ENDPOINT + IDENTITY_HEADER), chosen over
 //   the instance metadata service the same gateway can also reach.
+// - service fabric: Azure through the Service Fabric managed identity
+//   endpoint (IDENTITY_SERVER_THUMBPRINT beside the App Service pair),
+//   served over TLS with a self-signed certificate named only by that
+//   thumbprint.
+// - arc: Azure Arc (IDENTITY_ENDPOINT + IMDS_ENDPOINT). The agent's
+//   challenge key file lives in a fixed system directory a test cannot
+//   write, so this gateway only shows Arc is asked instead of the instance
+//   metadata service; the key-file exchange is covered by the crate's tests.
 
 const CALLER = "sk-default-chain-auth-e2e";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -38,7 +48,9 @@ const LEAK = "LEAKMARKER-default-chain";
 
 type Received = { method: string; path: string; headers: Record<string, string>; raw: string };
 
-async function listen(handler: (r: Received) => { status?: number; body: unknown; sse?: boolean }) {
+type Reply = { status?: number; body: unknown; sse?: boolean; headers?: Record<string, string> };
+
+async function listen(handler: (r: Received) => Reply) {
   const received: Received[] = [];
   const server = createServer((req: IncomingMessage, res) => {
     let raw = "";
@@ -56,6 +68,7 @@ async function listen(handler: (r: Received) => { status?: number; body: unknown
       const reply = handler(r);
       res.writeHead(reply.status ?? 200, {
         "content-type": reply.sse ? "text/event-stream" : "application/json",
+        ...reply.headers,
       });
       res.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
     });
@@ -125,6 +138,13 @@ async function startCloud() {
         },
       };
     }
+    if (path === "/arc/token") {
+      return {
+        status: 401,
+        headers: { "www-authenticate": "Basic realm=/var/opt/azcmagent/tokens/aisix-e2e.key" },
+        body: { error: "unauthorized" },
+      };
+    }
     if (path === "/sts/v1/token") {
       const form = new URLSearchParams(r.raw);
       return form.get("subject_token") === "oidc-subject-token"
@@ -161,6 +181,63 @@ async function startCloud() {
     }
     return { status: 404, body: { error: `unexpected ${path}` } };
   });
+}
+
+/**
+ * A Service Fabric managed identity endpoint: HTTPS with a self-signed
+ * certificate whose CN is not the address the gateway dials. Returns the
+ * endpoint, the certificate's SHA-1 thumbprint as Node prints it (with
+ * colons), and the requests it received.
+ */
+async function startServiceFabric(dir: string) {
+  const p = (name: string) => join(dir, name);
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", p("sf.key"), "-out", p("sf.crt"),
+      "-days", "1", "-subj", "/CN=sf-cluster-node"],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const cert = readFileSync(p("sf.crt"), "utf8");
+  const received: Received[] = [];
+  const server = createHttpsServer({ key: readFileSync(p("sf.key"), "utf8"), cert }, (req, res) => {
+    const q = new URL(req.url ?? "", "https://x").searchParams;
+    received.push({ method: req.method ?? "", path: req.url ?? "", headers: {}, raw: "" });
+    const ok =
+      req.headers.secret === "sf-secret" &&
+      q.get("api-version") === "2019-07-01-preview" &&
+      q.get("resource") === "https://cognitiveservices.azure.com";
+    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify(
+        ok
+          ? {
+              access_token: "entra.service-fabric",
+              expires_on: String(Math.floor(Date.now() / 1000) + 3600),
+              resource: q.get("resource"),
+              token_type: "Bearer",
+            }
+          : { error: { code: "SecretHeaderNotFound" } },
+      ),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (addr === null || typeof addr === "string") throw new Error("no port");
+  return {
+    server,
+    endpoint: `https://127.0.0.1:${addr.port}/metadata/identity/oauth2/token`,
+    thumbprint: new X509Certificate(cert).fingerprint,
+    received,
+  };
+}
+
+function opensslAvailable(): boolean {
+  try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Identity variables a CI runner might carry, cleared for every gateway. */
@@ -237,6 +314,7 @@ async function provision(app: SpawnedApp, etcd: EtcdClient, keys: Key[], cloudUr
 
 describe("default_chain provider-key authentication", () => {
   let cloud: Awaited<ReturnType<typeof startCloud>> | undefined;
+  let fabric: Awaited<ReturnType<typeof startServiceFabric>> | undefined;
   const apps: Record<string, SpawnedApp> = {};
   let dir: string | undefined;
   let etcdReachable = false;
@@ -319,11 +397,36 @@ describe("default_chain provider-key authentication", () => {
       [azureKey("azure-app-service-system"), azureKey("azure-app-service-user", { client_id: "uami-as" })],
       cloud.url,
     );
+
+    if (opensslAvailable()) {
+      fabric = await startServiceFabric(dir);
+      apps.serviceFabric = await gateway(
+        {
+          IDENTITY_ENDPOINT: fabric.endpoint,
+          IDENTITY_HEADER: "sf-secret",
+          IDENTITY_SERVER_THUMBPRINT: fabric.thumbprint,
+          AZURE_POD_IDENTITY_AUTHORITY_HOST: cloud.url,
+        },
+        [azureKey("azure-sf-system"), azureKey("azure-sf-user", { client_id: "uami-sf" })],
+        cloud.url,
+      );
+    }
+
+    apps.arc = await gateway(
+      {
+        IDENTITY_ENDPOINT: `${cloud.url}/arc/token`,
+        IMDS_ENDPOINT: "http://localhost:40342",
+        AZURE_POD_IDENTITY_AUTHORITY_HOST: cloud.url,
+      },
+      [azureKey("azure-arc")],
+      cloud.url,
+    );
   }, 120_000);
 
   afterAll(async () => {
     for (const app of Object.values(apps)) await app.exit();
     await close(cloud?.server);
+    await close(fabric?.server);
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -355,6 +458,7 @@ describe("default_chain provider-key authentication", () => {
     ["staticEnv", "azure-env-secret", "Bearer entra.client-secret"],
     ["appService", "azure-app-service-system", "Bearer entra.app-service-system"],
     ["appService", "azure-app-service-user", "Bearer entra.app-service-user-uami-as"],
+    ["serviceFabric", "azure-sf-system", "Bearer entra.service-fabric"],
   ])("%s gateway: %s authenticates with the environment's token", async ([app, model, bearer], ctx) => {
     if (!etcdReachable || !apps[app]) return ctx.skip();
     for (const [label, run] of [
@@ -368,6 +472,29 @@ describe("default_chain provider-key authentication", () => {
       expect(r.model[0].headers.authorization, label).toBe(bearer);
       expect(r.model[0].headers["api-key"], label).toBeUndefined();
     }
+  });
+
+  test("service fabric: a client_id is refused without asking any identity endpoint", async (ctx) => {
+    if (!etcdReachable || !apps.serviceFabric) return ctx.skip();
+    const before = fabric!.received.length;
+    const r = await chat("serviceFabric", "azure-sf-user");
+    expect(r.status, r.text).toBeGreaterThanOrEqual(400);
+    expect(r.text).toContain("client_id");
+    expect(r.sent).toEqual([]);
+    expect(fabric!.received.length).toBe(before);
+  });
+
+  test("arc: the Arc agent is asked, not the instance metadata service", async (ctx) => {
+    if (!etcdReachable || !apps.arc) return ctx.skip();
+    const r = await chat("arc", "azure-arc");
+    expect(r.status, r.text).toBeGreaterThanOrEqual(400);
+    const paths = r.sent.map((s) => s.path.split("?")[0]);
+    expect(paths).toContain("/arc/token");
+    expect(paths).not.toContain("/metadata/identity/oauth2/token");
+    expect(r.model).toEqual([]);
+    const arc = r.sent.find((s) => s.path.startsWith("/arc/token"))!;
+    expect(arc.headers.metadata).toBe("true");
+    expect(new URL(arc.path, "http://x").searchParams.get("api-version")).toBe("2020-06-01");
   });
 
   test("tokens are cached: one identity call serves repeated requests", async (ctx) => {

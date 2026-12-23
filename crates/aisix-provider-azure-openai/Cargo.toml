@@ -31,6 +31,12 @@ http.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The Service Fabric tests serve the managed-identity endpoint over TLS
+# with a self-signed certificate, as the platform does.
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+aws-lc-rs.workspace = true
 # Only for the strict-structured-output test: the `/v1/messages` inbound
 # translation lives in the Anthropic crate, and this edge must emit for
 # it exactly what the OpenAI edge does.
