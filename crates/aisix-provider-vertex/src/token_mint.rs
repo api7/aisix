@@ -154,6 +154,9 @@ pub(crate) struct TokenMinter {
     /// replaced in tests so they need not mutate the process environment.
     pub(crate) env: crate::adc::EnvReader,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
+    /// Held while minting, so requests that miss the cache together wait
+    /// for one mint instead of each calling the token endpoint.
+    mint_lock: Arc<tokio::sync::Mutex<()>>,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
     /// (typically `https://oauth2.googleapis.com/token`). Tests
@@ -173,6 +176,7 @@ impl TokenMinter {
                 .unwrap_or_else(|_| Client::new()),
             env: crate::adc::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -208,6 +212,12 @@ impl TokenMinter {
                 if cached.expires_at > Instant::now() {
                     return Ok(cached.access_token.clone());
                 }
+            }
+        }
+        let _minting = self.mint_lock.lock().await;
+        if let Some(cached) = self.cache.read().await.get(&key) {
+            if cached.expires_at > Instant::now() {
+                return Ok(cached.access_token.clone());
             }
         }
         // Cache miss or expired — mint fresh under write-lock.

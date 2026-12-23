@@ -336,7 +336,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_credential_file_the_metadata_server_mints_once_per_lifetime() {
+    async fn without_a_credential_file_the_metadata_server_mints_once_for_concurrent_and_later_calls(
+    ) {
         let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path(
@@ -344,7 +345,7 @@ pub(crate) mod tests {
             ))
             .and(header("Metadata-Flavor", "Google"))
             .and(query_param("scopes", VERTEX_SCOPE))
-            .respond_with(token_reply("gce-token"))
+            .respond_with(token_reply("gce-token").set_delay(std::time::Duration::from_millis(200)))
             .expect(1)
             .mount(&server)
             .await;
@@ -354,9 +355,16 @@ pub(crate) mod tests {
             ("GCE_METADATA_HOST", &host),
             ("CLOUDSDK_CONFIG", empty.path().to_str().unwrap()),
         ]);
-        for _ in 0..2 {
-            assert_eq!(m.get_default_chain_token().await.unwrap(), "gce-token");
+        // Requests that miss the cache together share one mint.
+        let (a, b, c) = tokio::join!(
+            m.get_default_chain_token(),
+            m.get_default_chain_token(),
+            m.get_default_chain_token()
+        );
+        for token in [a, b, c] {
+            assert_eq!(token.unwrap(), "gce-token");
         }
+        assert_eq!(m.get_default_chain_token().await.unwrap(), "gce-token");
     }
 
     #[tokio::test]

@@ -58,6 +58,8 @@ struct ExternalAccount {
     client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    #[serde(default)]
+    workforce_pool_user_project: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -188,7 +190,22 @@ impl TokenMinter {
                     formatted_token(&raw, source.format.as_ref())?
                 }
                 (None, Some(url), None, None) => {
-                    let mut req = self.client.get(url);
+                    // A link-local metadata endpoint is never behind the
+                    // outbound proxy.
+                    let link_local = reqwest::Url::parse(url).ok().is_some_and(|u| {
+                        let host = u.host_str().unwrap_or_default();
+                        match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                            Ok(std::net::IpAddr::V4(ip)) => ip.is_link_local(),
+                            Ok(std::net::IpAddr::V6(ip)) => ip.is_unicast_link_local(),
+                            Err(_) => host == "metadata.google.internal",
+                        }
+                    });
+                    let client = if link_local {
+                        &self.direct_client
+                    } else {
+                        &self.client
+                    };
+                    let mut req = client.get(url);
                     for (name, value) in &source.headers {
                         req = req.header(name, value);
                     }
@@ -211,20 +228,33 @@ impl TokenMinter {
         if subject_token.is_empty() {
             return Err(credential_error("the subject token is empty"));
         }
-        let mut sts = client.post(&account.token_url).form(&[
+        let mut form = vec![
             (
                 "grant_type",
-                "urn:ietf:params:oauth:grant-type:token-exchange",
+                "urn:ietf:params:oauth:grant-type:token-exchange".to_owned(),
             ),
-            ("audience", account.audience.as_str()),
+            ("audience", account.audience.clone()),
             (
                 "requested_token_type",
-                "urn:ietf:params:oauth:token-type:access_token",
+                "urn:ietf:params:oauth:token-type:access_token".to_owned(),
             ),
-            ("scope", VERTEX_SCOPE),
-            ("subject_token_type", account.subject_token_type.as_str()),
-            ("subject_token", subject_token.as_str()),
-        ]);
+            ("scope", VERTEX_SCOPE.to_owned()),
+            ("subject_token_type", account.subject_token_type.clone()),
+            ("subject_token", subject_token.clone()),
+        ];
+        // A workforce pool bills the exchange to its user project unless a
+        // client id already identifies it; impersonation carries its own.
+        if let (Some(project), None, None) = (
+            &account.workforce_pool_user_project,
+            &account.client_id,
+            &account.service_account_impersonation_url,
+        ) {
+            form.push((
+                "options",
+                serde_json::json!({ "userProject": project }).to_string(),
+            ));
+        }
+        let mut sts = client.post(&account.token_url).form(&form);
         if let Some(client_id) = &account.client_id {
             sts = sts.basic_auth(client_id, account.client_secret.as_deref());
         }
@@ -688,6 +718,36 @@ mod tests {
             .await;
         let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", &config)]);
         assert_eq!(m.get_default_chain_token().await.unwrap(), "impersonated");
+    }
+
+    #[tokio::test]
+    async fn a_workforce_pool_exchange_names_its_user_project() {
+        let server = MockServer::builder().start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let subject = dir.path().join("oidc");
+        std::fs::write(&subject, "workforce-subject").unwrap();
+        let config = write_config(
+            dir.path(),
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/locations/global/workforcePools/wf/providers/p",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                "token_url": format!("{}/v1/token", server.uri()),
+                "workforce_pool_user_project": "billing-project",
+                "credential_source": {"file": subject}
+            }),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .and(body_string_contains(
+                "options=%7B%22userProject%22%3A%22billing-project%22%7D",
+            ))
+            .respond_with(token_reply("workforce"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", &config)]);
+        assert_eq!(m.get_default_chain_token().await.unwrap(), "workforce");
     }
 
     #[cfg(unix)]
