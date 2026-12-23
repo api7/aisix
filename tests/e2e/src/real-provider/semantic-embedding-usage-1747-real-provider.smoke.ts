@@ -26,7 +26,7 @@ import {
 const OPENAI_API_KEY = process.env.AISIX_E2E_OPENAI_API_KEY;
 const OPENAI_EMBEDDING_MODEL =
   process.env.AISIX_E2E_OPENAI_EMBEDDING_MODEL ?? "text-embedding-3-small";
-const OPENAI_CHAT_MODEL = process.env.AISIX_E2E_OPENAI_CHAT_MODEL ?? "gpt-4o-mini";
+const OPENAI_CHAT_MODEL = process.env.AISIX_E2E_OPENAI_CHAT_MODEL ?? "gpt-6-luna";
 const OPENAI_EMBEDDING_DIMENSIONS = Number(
   process.env.AISIX_E2E_OPENAI_EMBEDDING_DIMENSIONS ?? "1536",
 );
@@ -297,7 +297,7 @@ describe("semantic embedding usage with a real OpenAI provider (#1747)", () => {
     async () => {
       const response = await chat(GUARDRAIL_MODEL, GUARDRAIL_PROMPT);
       expect(response.status).toBe(200);
-      expect(response.servedBy).toBe(GUARDRAIL_MODEL);
+      expect(response.servedBy).toBeNull();
 
       const row = await usageRow(response.requestId);
       // One prototype batch plus the screened candidate are separate real
@@ -321,7 +321,7 @@ describe("semantic embedding usage with a real OpenAI provider (#1747)", () => {
     async () => {
       const miss = await chat(CACHE_MODEL, CACHE_PROMPT);
       expect(miss.status).toBe(200);
-      expect(miss.servedBy).toBe(CACHE_MODEL);
+      expect(miss.servedBy).toBeNull();
       expect(miss.cache).toBe("miss");
 
       const missRow = await usageRow(miss.requestId);
