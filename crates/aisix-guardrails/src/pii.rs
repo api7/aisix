@@ -192,11 +192,17 @@ impl Matcher {
         let near_end = |at: usize, n: usize| text[at..].chars().nth(n).is_none();
         let gap = |a: usize, b: usize| text[a..b].chars().count();
         let found: Vec<_> = keywords.find_iter(text).collect();
+        // A char is at most four bytes, so a keyword further than this many
+        // bytes away is further than `within` chars. `found` does not
+        // overlap, so it is ordered by both start and end.
+        let bytes = within.saturating_mul(4);
         for m in self.regex.find_iter(text) {
             if near_end(m.end(), *within) {
                 out.push((m.start(), usize::MAX));
             }
-            for k in &found {
+            let lo = found.partition_point(|k| k.end().saturating_add(bytes) < m.start());
+            let hi = found.partition_point(|k| k.start() <= m.end().saturating_add(bytes));
+            for k in &found[lo..hi.max(lo)] {
                 let paired = if k.end() <= m.start() {
                     gap(k.end(), m.start()) <= *within
                 } else if k.start() >= m.end() {
@@ -606,10 +612,11 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
         r"(?-u:\b)(?:\d{3}\.\d{3}\.\d{3}[-/]\d{2}|\d{11})(?-u:\b)",
         cpf_checksum,
     ),
-    // Brazilian CNPJ, formatted, with both check digits.
+    // Brazilian CNPJ, formatted, with both check digits: numeric, or
+    // alphanumeric (issued since July 2026) with an uppercase base.
     checked(
         "br_cnpj",
-        r"(?-u:\b)\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}(?-u:\b)",
+        r"(?-u:\b)[0-9A-Z]{2}\.[0-9A-Z]{3}\.[0-9A-Z]{3}/[0-9A-Z]{4}-\d{2}(?-u:\b)",
         cnpj_checksum,
     ),
     // Brazilian RG, formatted. States compute its check digit differently,
@@ -964,10 +971,16 @@ fn cpf_checksum(s: &str) -> bool {
     check(9) == d[9] && check(10) == d[10]
 }
 
-/// Brazilian CNPJ: two mod-11 check digits.
+/// Brazilian CNPJ: two mod-11 check digits over the 12 base characters,
+/// each valued at its ASCII code minus 48 (a digit is itself, `A` is 17),
+/// which is the original numeric algorithm extended to letters.
 fn cnpj_checksum(s: &str) -> bool {
     const W: [u32; 13] = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
-    let d = digits(s);
+    let d: Vec<u32> = s
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| u32::from(b) - 48)
+        .collect();
     if d.len() != 14 || d.iter().all(|&x| x == d[0]) {
         return false;
     }
@@ -1149,6 +1162,20 @@ fn open_grouped_value(text: &str) -> usize {
         .expect("static regex")
     });
     OPEN.find(text).map_or(text.len(), |m| m.start())
+}
+
+/// Start of an international phone number that may still be being written
+/// at the end of `text` — a `+` and country code followed by the digits,
+/// separators and parentheses of its grouping, which alone match no
+/// detector and need not look like one token; `text.len()` when none.
+fn open_phone_number(text: &str) -> usize {
+    use std::sync::LazyLock;
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9_+.-])(\+[1-9][0-9 .()-]{0,32})$").expect("static regex")
+    });
+    OPEN.captures(text)
+        .and_then(|c| c.get(1))
+        .map_or(text.len(), |m| m.start())
 }
 
 /// Offset of the first `-----BEGIN` that starts a private-key block not yet
@@ -1337,7 +1364,8 @@ impl Guardrail for PiiGuardrail {
         let mut cut = upto
             .min(tail_start(text, overlap))
             .min(open_private_key(text))
-            .min(open_grouped_value(text));
+            .min(open_grouped_value(text))
+            .min(open_phone_number(text));
         let mut holds = Vec::new();
         for rule in &self.rules {
             for m in &rule.matchers {
@@ -2743,6 +2771,11 @@ mod tests {
             "CNPJ 11.222.333/0001-81",
             "CNPJ 11.222.333/0001-82",
         ),
+        (
+            "br_cnpj",
+            "CNPJ 12.ABC.345/01DE-35",
+            "CNPJ 12.ABC.345/01DE-36",
+        ),
         ("br_rg", "RG 12.345.678-9", "RG 12.345.678"),
         ("au_tfn", "TFN 123 456 782", "ref 123 456 782"),
         ("au_abn", "ABN 51 824 753 556", "ABN 51 824 753 557"),
@@ -2931,6 +2964,29 @@ mod tests {
         let g = guardrail(vec![builtin("phone_number", PiiAction::Mask)]).with_stream_window(16, 0);
         let text = "call +1 415 555 26";
         assert!(g.stream_release_point(text, text.len()) <= text.find('+').unwrap());
+        for text in ["call +1 (", "call +1 (415", "call +1 (415) ", "call +44 (0) 20"] {
+            assert!(
+                g.stream_release_point(text, text.len()) <= text.find('+').unwrap(),
+                "{text}"
+            );
+        }
+        // Streamed one char at a time, every format is masked whole.
+        for text in [
+            "call +1 (415) 555 2671 now",
+            "call +44 (0) 20 7946 0958 now",
+            "call +49 (030) 1234567 now",
+        ] {
+            let mut out = String::new();
+            let mut pending = String::new();
+            for c in text.chars() {
+                pending.push(c);
+                let cut = g.stream_release_point(&pending, pending.len());
+                let released: String = pending.drain(..cut).collect();
+                out.push_str(&g.redact_output_text(&released).map_or(released, |r| r.text));
+            }
+            out.push_str(&g.redact_output_text(&pending).map_or(pending, |r| r.text));
+            assert_eq!(out, "call [PHONE_NUMBER_REDACTED] now", "{text}");
+        }
     }
 
     #[test]
