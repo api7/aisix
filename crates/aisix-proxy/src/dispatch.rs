@@ -936,7 +936,7 @@ fn falls_back_to_anthropic_default(provider_key: &ProviderKey) -> bool {
 /// The raw per-surface `base` override, if this key declares a non-empty
 /// one. Shared by [`resolve_base_url_for`] and the cache fingerprint so
 /// the two can never read different inputs.
-fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
+pub(crate) fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
     provider_key
         .apis
         .as_ref()

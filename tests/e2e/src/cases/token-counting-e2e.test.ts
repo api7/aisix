@@ -225,6 +225,10 @@ describe("token counting on three ingresses", () => {
       ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"),
       apis: { gemini: { base: `http://generativelanguage.googleapis.com:${port}/v1alpha` } },
     });
+    // An empty entry declares the surface and leaves its address to `api_base`.
+    await model("tc-studio-empty", "google", "gemini-3.5-flash", {
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), apis: { gemini: {} },
+    });
     await model("tc-gemini-custom", "google", "gemini-3.5-flash", {
       adapter: "openai", api_base: `${own}/custom/v1`, apis: { gemini: { base: `${own}/custom/v1beta` } },
     });
@@ -240,6 +244,9 @@ describe("token counting on three ingresses", () => {
       request: GENERATION_OVERRIDES,
     });
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
+    await model("tc-bedrock-claude", "amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", {
+      ...aws, request: { default_body_fields: { anthropic_beta: ["context-1m-2025-08-07"] } },
+    });
     await model("tc-nova-profile", "amazon-bedrock", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova1", aws);
     await model("tc-llama", "amazon-bedrock", "us.meta.llama3-3-70b-instruct-v1:0", aws);
     await model("tc-local", "openai", "Qwen/Qwen3-32B", { adapter: "openai", api_base: `${own}/local/v1` });
@@ -323,6 +330,7 @@ describe("token counting on three ingresses", () => {
     { model: "tc-claude", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-claude-overrides", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-studio-alpha", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1alpha/models/gemini-3.5-flash:countTokens", fields: ["generateContentRequest"] },
+    { model: "tc-studio-empty", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1beta/models/gemini-3.5-flash:countTokens", ingresses: ["messages", "responses"], fields: ["generateContentRequest"] },
     { model: "tc-deepseek", count: COUNTS.deepseek, host: "api.deepseek.com", path: "/anthropic/v1/messages/count_tokens", fields: ["messages", "model", "system", "tools"] },
     { model: "tc-vertex-claude", count: COUNTS.vertexClaude, host: "127.0.0.1", path: `/v1/projects/${VERTEX_PROJECT}/locations/us-central1/publishers/anthropic/models/count-tokens:rawPredict`, ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-nova", count: COUNTS.bedrock, host: "127.0.0.1", path: "/model/amazon.nova-lite-v1:0/count-tokens", ingresses: ["messages", "responses"], fields: ["input"] },
@@ -378,6 +386,14 @@ describe("token counting on three ingresses", () => {
     expect(converse.system).toEqual([{ text: "Be brief." }]);
     expect(converse.messages).toEqual([{ role: "user", content: [{ text: TEXT }] }]);
     expect(converse.toolConfig.tools[0].toolSpec.name).toBe("weather");
+  });
+
+  test("Claude on Bedrock is counted with the betas its provider key adds", async (ctx) => {
+    if (!app) return ctx.skip();
+    const r = await count("responses", "tc-bedrock-claude");
+    expect(r.json, r.text).toEqual(ANSWER.responses(COUNTS.bedrock));
+    const invoke = JSON.parse(Buffer.from(r.sent[0].body.input.invokeModel.body, "base64").toString("utf8"));
+    expect(invoke.anthropic_beta).toEqual(["context-1m-2025-08-07"]);
   });
 
   test("an application inference profile over a non-Claude model is counted as the model it routes to", async (ctx) => {

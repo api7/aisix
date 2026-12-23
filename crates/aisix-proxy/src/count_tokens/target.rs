@@ -105,7 +105,7 @@ fn vendor<'k>(model: &Model, key: &'k ProviderKey) -> Option<Vendor<'k>> {
     match url.host_str()? {
         gemini::native::AI_STUDIO_HOST => {
             let mut key = without_body_overrides(key);
-            if !serves_gemini {
+            if crate::dispatch::surface_base(&key, ApiSurface::Gemini).is_none() {
                 gemini::native::address_ai_studio(&mut key, &url);
             }
             Some(Vendor::Gemini(Box::new(key)))
@@ -518,7 +518,14 @@ impl Attempt<'_> {
         if let Some(r) = ctx.provider_key.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
+        // Bedrock takes the betas a request relies on in its body.
+        let betas = (ctx.provider_key.adapter == Some(Adapter::Bedrock))
+            .then(|| body.get("anthropic_beta").cloned())
+            .flatten();
         aisix_provider_anthropic::retain_counted_fields(&mut body);
+        if let Some(betas) = betas {
+            body["anthropic_beta"] = betas;
+        }
         Ok(body)
     }
 
