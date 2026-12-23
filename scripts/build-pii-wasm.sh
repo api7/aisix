@@ -20,6 +20,7 @@ GZIP_BUDGET_BYTES=$((450 * 1024))
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 cd "$ROOT"
 OUT="$ROOT/target/pii-wasm"
+TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT/target}}"
 TARGET=wasm32-unknown-unknown
 
 TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
@@ -40,7 +41,7 @@ RUSTFLAGS="--remap-path-prefix=$ROOT=/aisix --remap-path-prefix=$CARGO_HOME_DIR=
   cargo build --locked -p aisix-pii-wasm --target "$TARGET" --profile wasm
 rm -rf "$OUT"
 "$BINDGEN" --target web --remove-name-section --remove-producers-section \
-  --out-dir "$OUT" "target/$TARGET/wasm/aisix_pii_wasm.wasm"
+  --out-dir "$OUT" "$TARGET_DIR/$TARGET/wasm/aisix_pii_wasm.wasm"
 
 WASM="$OUT/aisix_pii_wasm_bg.wasm"
 GZIP_BYTES="$(gzip -9 -n -c "$WASM" | wc -c)"
