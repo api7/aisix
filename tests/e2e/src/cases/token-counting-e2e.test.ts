@@ -47,6 +47,9 @@ interface Received {
   body: any;
 }
 
+/** Overrides written for generation: a count takes none of these fields. */
+const GENERATION_OVERRIDES = { default_body_fields: { service_tier: "flex", max_tokens: 4096 } };
+
 const TOOL_PARAMS = { type: "object", properties: { city: { type: "string" } } };
 const TEXT = "How many tokens is this request?";
 
@@ -196,12 +199,18 @@ describe("token counting on three ingresses", () => {
     };
     await model("tc-openai", "openai", "gpt-4o-mini", {
       ...vendor("api.openai.com", "/v1"),
-      // An override written for generation adds a field no count takes.
-      request: { default_params: { service_tier: "flex" } },
+      request: GENERATION_OVERRIDES,
     });
     await model("tc-openai-eu", "byo", "gpt-4o-mini", vendor("eu.api.openai.com", "/v1"));
     await model("tc-mistral", "mistral", "mistral-small-latest", vendor("api.mistral.ai", "/v1"));
-    await model("tc-studio", "google", "gemini-3.5-flash", vendor("generativelanguage.googleapis.com", "/v1beta/openai"));
+    await model("tc-studio", "google", "models/gemini-3.5-flash", {
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"),
+      request: GENERATION_OVERRIDES,
+    });
+    await model("tc-studio-alpha", "google", "gemini-3.5-flash", {
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"),
+      apis: { gemini: { base: `http://generativelanguage.googleapis.com:${port}/v1alpha` } },
+    });
     await model("tc-gemini-custom", "google", "gemini-3.5-flash", {
       adapter: "openai", api_base: `${own}/custom/v1`, apis: { gemini: { base: `${own}/custom/v1beta` } },
     });
@@ -209,7 +218,13 @@ describe("token counting on three ingresses", () => {
     await model("tc-vertex-claude", "google-vertex", "claude-sonnet-4-5@20250929", vertex);
     await model("tc-vertex-llama", "google-vertex", "meta/llama-4-maverick-17b-128e-instruct-maas", vertex);
     await model("tc-claude", "anthropic", "claude-haiku-4-5", { adapter: "anthropic", api_base: own });
-    await model("tc-deepseek", "deepseek", "deepseek-chat", vendor("api.deepseek.com", "/v1"));
+    await model("tc-claude-overrides", "anthropic", "claude-haiku-4-5", {
+      adapter: "anthropic", api_base: own, request: GENERATION_OVERRIDES,
+    });
+    await model("tc-deepseek", "deepseek", "deepseek-chat", {
+      ...vendor("api.deepseek.com", "/v1"),
+      request: GENERATION_OVERRIDES,
+    });
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
     await model("tc-nova-profile", "amazon-bedrock", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova1", aws);
     await model("tc-llama", "amazon-bedrock", "us.meta.llama3-3-70b-instruct-v1:0", aws);
@@ -287,6 +302,8 @@ describe("token counting on three ingresses", () => {
     { model: "tc-studio", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1beta/models/gemini-3.5-flash:countTokens", fields: ["generateContentRequest"] },
     { model: "tc-vertex", count: COUNTS.gemini, host: "127.0.0.1", path: `/v1/projects/${VERTEX_PROJECT}/locations/us-central1/publishers/google/models/gemini-2.5-pro:countTokens`, fields: ["contents", "systemInstruction", "tools"] },
     { model: "tc-claude", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
+    { model: "tc-claude-overrides", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["responses"], fields: ["messages", "model", "system", "tools"] },
+    { model: "tc-studio-alpha", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1alpha/models/gemini-3.5-flash:countTokens", fields: ["generateContentRequest"] },
     { model: "tc-deepseek", count: COUNTS.deepseek, host: "api.deepseek.com", path: "/anthropic/v1/messages/count_tokens", fields: ["messages", "model", "system", "tools"] },
     { model: "tc-vertex-claude", count: COUNTS.vertexClaude, host: "127.0.0.1", path: `/v1/projects/${VERTEX_PROJECT}/locations/us-central1/publishers/anthropic/models/count-tokens:rawPredict`, ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-nova", count: COUNTS.bedrock, host: "127.0.0.1", path: "/model/amazon.nova-lite-v1:0/count-tokens", ingresses: ["messages", "responses"], fields: ["input"] },

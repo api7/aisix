@@ -128,12 +128,12 @@ fn declared_messages_base(ctx: &BridgeContext) -> &str {
 }
 
 /// The Anthropic Messages body a chat request becomes for a token count: the
-/// conversion the chat call to the same upstream takes, without the fields
-/// that only shape generation. `platform` names a platform serving Claude
-/// (as in [`MediaUrls::Refused`]); `None` is an Anthropic-wire upstream.
+/// conversion the chat call to the same upstream takes. `platform` names a
+/// platform serving Claude (as in [`MediaUrls::Refused`]); `None` is an
+/// Anthropic-wire upstream.
 ///
-/// The provider key's body overrides are the caller's to apply, and
-/// `auto_prompt_caching` is not: a cache marker changes no count.
+/// The caller applies the provider key's body overrides, then
+/// [`retain_counted_fields`].
 pub async fn count_tokens_body(
     req: std::borrow::Cow<'_, ChatFormat>,
     ctx: &BridgeContext,
@@ -165,12 +165,16 @@ pub async fn count_tokens_body(
         split_system_with(&req, reads_claude_state, mid_system, urls, &fetched)
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
     let body = build_request(&req, upstream, system, messages, false)?;
-    let mut body = serde_json::to_value(&body)
-        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))?;
+    serde_json::to_value(&body)
+        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))
+}
+
+/// Drop the fields of a Messages body that only shape generation, which
+/// token counting refuses.
+pub fn retain_counted_fields(body: &mut serde_json::Value) {
     if let Some(fields) = body.as_object_mut() {
         fields.retain(|name, _| COUNTED_FIELDS.contains(&name.as_str()));
     }
-    Ok(body)
 }
 
 /// The request fields Anthropic's token counting takes.

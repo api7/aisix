@@ -46,7 +46,7 @@ fn endpoint(pk: &ProviderKey, model: &str, action: GeminiAction) -> Result<Url, 
         .map_err(|_| BridgeError::InvalidUpstreamConfig("invalid Gemini base URL".into()))?
         .pop_if_empty()
         .push("models")
-        .push(&format!("{model}:{method}"));
+        .push(&format!("{}:{method}", model_id(model)));
     if action == GeminiAction::Stream {
         url.query_pairs_mut().append_pair("alt", "sse");
     }
@@ -79,17 +79,21 @@ fn host_root(path: &str) -> &str {
 /// Google AI Studio's API host.
 pub(crate) const AI_STUDIO_HOST: &str = "generativelanguage.googleapis.com";
 
-/// `pk` with its Gemini API base set to the native root of `base`, a Google
-/// AI Studio URL, which a key may name by its OpenAI-compatible path.
-pub(crate) fn ai_studio_key(pk: &ProviderKey, base: &Url) -> ProviderKey {
+/// Set `pk`'s Gemini API base to the native root of `base`, a Google AI
+/// Studio URL naming the OpenAI-compatible path.
+pub(crate) fn address_ai_studio(pk: &mut ProviderKey, base: &Url) {
     let mut root = base.clone();
     let path = format!("{}/v1beta", host_root(base.path()));
     root.set_path(&path);
-    let mut key = pk.clone();
-    key.apis.get_or_insert_default().gemini = Some(aisix_core::ApiEndpoint {
+    pk.apis.get_or_insert_default().gemini = Some(aisix_core::ApiEndpoint {
         base: Some(root.into()),
     });
-    key
+}
+
+/// The bare id of an upstream model name, which Google's OpenAI-compatible
+/// API also takes as the resource name `models/<id>`.
+fn model_id(name: &str) -> &str {
+    name.strip_prefix("models/").unwrap_or(name)
 }
 
 fn error_view(body: &[u8]) -> Option<UpstreamErrorView> {
@@ -352,7 +356,7 @@ fn count_body(mut request: Value, model: &str, vertex: bool) -> Value {
         });
         return request;
     }
-    fields.insert("model".into(), format!("models/{model}").into());
+    fields.insert("model".into(), format!("models/{}", model_id(model)).into());
     json!({"generateContentRequest": request})
 }
 

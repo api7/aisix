@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aisix_core::{Adapter, AisixSnapshot, ApiSurface, Model, ProviderKey};
+use aisix_core::{Adapter, AisixSnapshot, ApiSurface, Model, ProviderKey, RequestOverrides};
 use aisix_gateway::{Bridge, BridgeContext, BridgeError, ChatFormat};
 use aisix_provider_anthropic::wire::CacheMarkers;
 use axum::http::{HeaderName, HeaderValue};
@@ -103,21 +103,39 @@ fn vendor<'k>(model: &Model, key: &'k ProviderKey) -> Option<Vendor<'k>> {
     let serves_gemini = crate::dispatch::serves_natively_with(model, Some(key), ApiSurface::Gemini);
     let mut url = base(serves_gemini.then_some(ApiSurface::Gemini))?;
     match url.host_str()? {
-        gemini::native::AI_STUDIO_HOST => Some(Vendor::Gemini(Box::new(
-            gemini::native::ai_studio_key(key, &url),
-        ))),
+        gemini::native::AI_STUDIO_HOST => {
+            let mut key = without_body_overrides(key);
+            if !serves_gemini {
+                gemini::native::address_ai_studio(&mut key, &url);
+            }
+            Some(Vendor::Gemini(Box::new(key)))
+        }
         // DeepSeek counts only on its Anthropic-compatible API, which every
         // key of the vendor reaches.
         // <https://api-docs.deepseek.com/guides/anthropic_api>
         "api.deepseek.com" => {
             url.set_path("/anthropic");
-            let mut key = key.clone();
+            let mut key = without_body_overrides(key);
             key.api_base = Some(url.into());
             key.apis = None;
             Some(Vendor::Anthropic(Box::new(Cow::Owned(key))))
         }
         _ => None,
     }
+}
+
+/// `key` for a counting API that speaks another protocol than the one its
+/// body overrides are written for.
+fn without_body_overrides(key: &ProviderKey) -> ProviderKey {
+    let mut key = key.clone();
+    if let Some(r) = key.request.as_mut() {
+        *r = RequestOverrides {
+            default_headers: std::mem::take(&mut r.default_headers),
+            forward_client_headers: std::mem::take(&mut r.forward_client_headers),
+            ..Default::default()
+        };
+    }
+    key
 }
 
 /// The base URL a count for this model is sent to, for the span's upstream
@@ -479,17 +497,11 @@ impl Attempt<'_> {
                 Some(Adapter::Vertex) => "Claude on Vertex AI",
                 _ => "Claude on Amazon Bedrock",
             };
-            aisix_provider_anthropic::count_tokens_body(
-                Cow::Owned(self.chat(&ctx)?),
-                &ctx,
-                Some(name),
-            )
-            .await
-            .map_err(ProxyError::Bridge)?
+            self.converted_messages_body(&ctx, Some(name)).await?
         };
         // The platform bridge applies `drop_params` again after its own
         // shaping.
-        if let Some(r) = key.request.as_ref() {
+        if let (true, Some(r)) = (messages, key.request.as_ref()) {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut outbound, r);
         }
         let counted = bridge
@@ -501,6 +513,25 @@ impl Attempt<'_> {
         } else {
             input_tokens(&counted)
         }
+    }
+
+    /// The Messages body this request converts to, with the provider key's
+    /// overrides. They are written for generation too, so the fields a count
+    /// does not take go last.
+    async fn converted_messages_body(
+        &self,
+        ctx: &BridgeContext,
+        platform: Option<&'static str>,
+    ) -> Result<Value, ProxyError> {
+        let chat = Cow::Owned(self.chat(ctx)?);
+        let mut body = aisix_provider_anthropic::count_tokens_body(chat, ctx, platform)
+            .await
+            .map_err(ProxyError::Bridge)?;
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
+        }
+        aisix_provider_anthropic::retain_counted_fields(&mut body);
+        Ok(body)
     }
 
     /// An Anthropic-protocol upstream's own count_tokens route. It is a
@@ -520,17 +551,7 @@ impl Attempt<'_> {
                 ApiSurface::Messages,
             )?);
             let ctx = self.ctx(pk_id, addressed);
-            let mut body = aisix_provider_anthropic::count_tokens_body(
-                Cow::Owned(self.chat(&ctx)?),
-                &ctx,
-                None,
-            )
-            .await
-            .map_err(ProxyError::Bridge)?;
-            if let Some(r) = key.request.as_ref() {
-                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
-            }
-            crate::util::outbound_json(&body)?
+            crate::util::outbound_json(&self.converted_messages_body(&ctx, None).await?)?
         };
 
         // `build_anthropic_url` tolerates an api_base with or without `/v1`
