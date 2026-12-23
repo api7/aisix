@@ -51,7 +51,7 @@ use tokio::sync::RwLock;
 /// `.default` suffix tells AAD to issue a token covering every
 /// permission the app registration is configured for — the standard
 /// pattern for non-interactive service-to-service auth.
-const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+pub(crate) const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
 
 /// Refresh cached tokens at least this many seconds before their
 /// reported expiry. Prevents a request from picking up a token that
@@ -61,7 +61,7 @@ const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 /// AAD app-registration credentials for the `client_credentials`
 /// grant. Field names match the JSON shape an operator pastes
 /// directly from the Azure portal's "Certificates & secrets" view.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct AadCredentials {
     /// AAD tenant UUID (or vanity domain). Embedded in the token
     /// endpoint URL path.
@@ -194,9 +194,9 @@ impl AadCredentials {
 
 /// Token-endpoint response shape per OAuth2 spec.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: u64,
 }
 
 #[derive(Clone)]
@@ -213,7 +213,13 @@ struct CachedToken {
 /// alone would pin the pre-rotation token for its full TTL, since
 /// rotation issues a new secret under the same app registration.
 pub(crate) struct TokenMinter {
-    client: Client,
+    pub(crate) client: Client,
+    /// Never proxied: the managed-identity endpoint is link-local, so an
+    /// egress proxy can never serve it.
+    pub(crate) direct_client: Client,
+    /// Reads the gateway's environment for `auth_type: default_chain`;
+    /// replaced in tests so they need not mutate the process environment.
+    pub(crate) env: crate::entra_default_chain::EnvReader,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
     /// Test-only override for the AAD token endpoint. In production
     /// the URL is derived from the tenant id; tests substitute a
@@ -226,6 +232,11 @@ impl TokenMinter {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            direct_client: aisix_gateway::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+            env: crate::entra_default_chain::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             token_endpoint_override: None,
@@ -246,7 +257,16 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, creds: &AadCredentials) -> Result<String, BridgeError> {
-        let key = creds.cache_key();
+        self.cached(creds.cache_key(), self.mint(creds)).await
+    }
+
+    /// The cached token under `key`, or the one `mint` yields — `(token,
+    /// expires_in seconds)` — cached until shortly before it expires.
+    pub(crate) async fn cached(
+        &self,
+        key: String,
+        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+    ) -> Result<String, BridgeError> {
         {
             let cache = self.cache.read().await;
             if let Some(cached) = cache.get(&key) {
@@ -255,7 +275,7 @@ impl TokenMinter {
                 }
             }
         }
-        let (access_token, expires_in_secs) = self.mint(creds).await?;
+        let (access_token, expires_in_secs) = mint.await?;
         let cached = CachedToken {
             access_token: access_token.clone(),
             expires_at: Instant::now()
