@@ -243,7 +243,9 @@ describe("token counting on three ingresses", () => {
       ...vendor("api.deepseek.com", "/v1"),
       request: GENERATION_OVERRIDES,
     });
-    const forwarding = { request: { forward_client_headers: ["authorization"] } };
+    const forwarding = {
+      request: { forward_client_headers: ["authorization"], default_headers: { authorization: "Bearer static-operator-value" } },
+    };
     await model("tc-studio-forwarding", "google", "gemini-3.5-flash", {
       ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), ...forwarding,
     });

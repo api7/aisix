@@ -471,12 +471,12 @@ impl Attempt<'_> {
             _ => sent.as_bytes(),
         };
         headers.insert(slot, HeaderValue::from_bytes(secret).ok()?);
-        counted
-            .to_mut()
-            .request
-            .get_or_insert_default()
-            .forward_client_headers
-            .push(slot.to_string());
+        let request = counted.to_mut().request.get_or_insert_default();
+        request.forward_client_headers.push(slot.to_string());
+        // The forwarded value beat a static one of the same name.
+        request
+            .default_headers
+            .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
         Some(client)
     }
 
