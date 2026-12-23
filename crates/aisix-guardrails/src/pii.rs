@@ -32,7 +32,6 @@
 //! operator-configured `replacement` is config, not matched content, so
 //! it may appear in rewritten payloads by design.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use aisix_gateway::{ChatFormat, ChatResponse};
@@ -339,45 +338,55 @@ impl PiiRule {
         .then_some((target.start(), end))
     }
 
-    /// Whether any validated match is in `text`.
-    fn detects(&self, text: &str) -> bool {
-        self.matchers.iter().any(|m| {
-            m.targets(text)
-                .into_iter()
-                .any(|g| self.accepts(m, text, g).is_some())
-        })
-    }
-
-    /// Rewrite every validated match in `text` to the rule's mask token —
-    /// only group 1 of the match for a group-scoped matcher. Returns the
-    /// match count (0 = `text` returned unchanged).
-    fn mask_all<'t>(&self, text: &'t str) -> (Cow<'t, str>, u32) {
-        let mut count = 0u32;
-        let mut current = Cow::Borrowed(text);
+    /// Byte ranges of every validated match in `text`, each matcher's
+    /// ranges in order — only group 1 of the match for a group-scoped
+    /// matcher, the value's extent for a rule with one. The search resumes
+    /// at the end of what was accepted, so a value right after an extent
+    /// is still found.
+    fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
         for m in &self.matchers {
-            let source: &str = &current;
-            let mut out = String::new();
-            let mut last = 0;
-            let mut found = 0u32;
-            for g in m.targets(source) {
-                if g.start() < last {
-                    continue;
+            if m.group_scoped {
+                let mut last = 0;
+                for g in m.targets(text) {
+                    if g.start() < last {
+                        continue;
+                    }
+                    if let Some(span) = self.accepts(m, text, g) {
+                        last = span.1;
+                        out.push(span);
+                    }
                 }
-                let Some((start, end)) = self.accepts(m, source, g) else {
-                    continue;
-                };
-                out.push_str(&source[last..start]);
-                out.push_str(&self.mask_token);
-                last = end;
-                found += 1;
+                continue;
             }
-            if found > 0 {
-                out.push_str(&source[last..]);
-                count += found;
-                current = Cow::Owned(out);
+            let mut at = 0;
+            while let Some(g) = m.regex.find_at(text, at) {
+                let next = match self.accepts(m, text, g) {
+                    Some(span) => {
+                        out.push(span);
+                        span.1
+                    }
+                    None => g.end(),
+                };
+                at = if next > g.start() {
+                    next
+                } else {
+                    match text[g.start()..].chars().next() {
+                        Some(c) => g.start() + c.len_utf8(),
+                        None => break,
+                    }
+                };
+                if at > text.len() {
+                    break;
+                }
             }
         }
-        (current, count)
+        out
+    }
+
+    /// Whether any validated match is in `text`.
+    fn detects(&self, text: &str) -> bool {
+        !self.spans(text).is_empty()
     }
 }
 
@@ -1145,10 +1154,8 @@ impl PiiGuardrail {
         on_buffer_exceeded_fail_open: bool,
     ) -> Self {
         use aisix_core::models::GuardrailHookPoint as HP;
-        // Keyword-scoped rules read the text before any other rule's mask
-        // can widen the gap to their keyword; `api_key` yields to the
-        // specific ids.
-        rules.sort_by_key(|r| (r.umbrella, !r.matchers.iter().any(|m| m.context.is_some())));
+        // `api_key` yields to the specific ids whatever its position.
+        rules.sort_by_key(|r| r.umbrella);
         Self {
             rules,
             check_input_enabled: matches!(hook_point, HP::Input | HP::Both),
@@ -1185,23 +1192,45 @@ impl PiiGuardrail {
     /// Apply every mask-action rule to `text`, in rule order. `None` when
     /// nothing matched (caller keeps the original untouched).
     fn mask_text(&self, text: &str) -> Option<Redaction> {
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        let mut current = Cow::Borrowed(text);
-        for rule in self.rules.iter().filter(|r| r.action == PiiAction::Mask) {
-            let (next, count) = rule.mask_all(&current);
-            if count > 0 {
-                *counts.entry(rule.name.clone()).or_insert(0) += count;
-                current = Cow::Owned(next.into_owned());
+        // Every rule reads the original text, so one rule's mask never
+        // changes what another sees. A span overlapping spans taken earlier
+        // merges with them and stays under the earliest rule among them.
+        let rules: Vec<&PiiRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.action == PiiAction::Mask)
+            .collect();
+        let mut taken: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, rule) in rules.iter().enumerate() {
+            for (mut start, mut end) in rule.spans(text) {
+                let mut owner = idx;
+                taken.retain(|&(s, e, o)| {
+                    let overlaps = s < end && start < e;
+                    if overlaps {
+                        start = start.min(s);
+                        end = end.max(e);
+                        owner = owner.min(o);
+                    }
+                    !overlaps
+                });
+                taken.push((start, end, owner));
             }
         }
-        if counts.is_empty() {
-            None
-        } else {
-            Some(Redaction {
-                text: current.into_owned(),
-                counts,
-            })
+        if taken.is_empty() {
+            return None;
         }
+        taken.sort_unstable_by_key(|&(s, _, _)| s);
+        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (s, e, owner) in taken {
+            *counts.entry(rules[owner].name.clone()).or_insert(0) += 1;
+            out.push_str(&text[last..s]);
+            out.push_str(&rules[owner].mask_token);
+            last = e;
+        }
+        out.push_str(&text[last..]);
+        Some(Redaction { text: out, counts })
     }
 }
 
@@ -2905,5 +2934,33 @@ mod tests {
             r.text,
             "2345 6789 0125,[INDIA_AADHAAR_REDACTED], [IP_ADDRESS_REDACTED],[IP_ADDRESS_REDACTED]"
         );
+    }
+
+    #[test]
+    fn a_keyword_detector_does_not_split_a_value_another_detector_owns() {
+        for postal in ["fr_postal_code", "sg_postal_code"] {
+            let g = guardrail(vec![
+                builtin("bank_card", PiiAction::Mask),
+                builtin(postal, PiiAction::Mask),
+            ]);
+            let r = g
+                .redact_input_text("card 3782 822463 10005, zip code 75001 postal code 238823")
+                .unwrap();
+            assert!(
+                r.text.starts_with("card [BANK_CARD_REDACTED],"),
+                "{postal}: {}",
+                r.text
+            );
+            assert!(!r.text.contains("3782"), "{postal}: {}", r.text);
+        }
+    }
+
+    #[test]
+    fn a_grouped_iban_right_after_another_is_masked() {
+        let g = guardrail(vec![builtin("iban", PiiAction::Mask)]);
+        let r = g
+            .redact_input_text("ES91 2100 0418 4502 0005 1332 DE89 3704 0044 0532 0130 00")
+            .unwrap();
+        assert_eq!(r.text, "[IBAN_REDACTED] [IBAN_REDACTED]");
     }
 }

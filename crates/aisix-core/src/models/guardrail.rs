@@ -624,9 +624,8 @@ pub struct PiiDetectorConfig {
     /// `api_key` matches every credential format that a `secret_*` detector
     /// matches, plus API keys with an `sk-` prefix and no service-specific
     /// marker. Text that more than one enabled detector matches is masked
-    /// once and counted under the first of them in this order: the detectors
-    /// that need a nearby keyword (listed below), then the others in the
-    /// order of `detectors`, then custom patterns, and `api_key` last.
+    /// once and counted under the first of them in this order: the `secret_*`
+    /// detectors before `api_key`, and otherwise the order of `detectors`.
     ///
     /// Several detectors match a value only near a keyword that names it,
     /// within a few characters before or after the value: `de_tax_id`,
