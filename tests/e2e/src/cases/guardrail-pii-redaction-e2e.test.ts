@@ -426,6 +426,8 @@ describe("pii guardrail e2e: mask + block on request and response", () => {
         );
       });
     });
+    anthUpstream.keepAliveTimeout = 120_000;
+    anthUpstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => anthUpstream.listen(0, resolve));
     const anthPort = (anthUpstream.address() as { port: number }).port;
 
