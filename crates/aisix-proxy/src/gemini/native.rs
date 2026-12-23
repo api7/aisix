@@ -88,7 +88,6 @@ pub(crate) fn ai_studio_key(pk: &ProviderKey, base: &Url) -> ProviderKey {
     let mut key = pk.clone();
     key.apis.get_or_insert_default().gemini = Some(aisix_core::ApiEndpoint {
         base: Some(root.into()),
-        ..Default::default()
     });
     key
 }

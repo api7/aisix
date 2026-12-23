@@ -358,7 +358,8 @@ Record through the shared emit, never per handler:
 request families and the `downstream` end-to-end side; `usage_attr::emit_usage`
 for the `upstream` side; `request_metrics::record_usage` for tokens;
 `RoutingTelemetry::record` (or `record_deployment` outside a routing loop) for
-deployments; `quota::enforce` for the remaining-quota gauges.
+deployments; `quota::enforce` (`quota::enforce_uncounted` for a token count,
+which no rate limit applies to) for the remaining-quota gauges.
 
 `metric-endpoint-parity-e2e.test.ts` holds one row per route with the families
 it must emit; a new route, or a family a route cannot have, is declared there.

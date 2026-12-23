@@ -113,7 +113,7 @@ describe("ensemble usage estimation e2e (api7/aisix#796): every panel + judge su
     });
 
     // Direct sub-call models. All upstream model names are non-OpenAI on
-    // purpose so the estimator falls back to cl100k_base.
+    // purpose so the estimator falls back to o200k_base.
     const seedModel = async (display: string, upstream: OpenAiUpstream) => {
       const pk = await seed!.createProviderKey({
         display_name: `${display}-pk`,

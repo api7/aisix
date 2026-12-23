@@ -106,9 +106,8 @@ describe("failed-request upstream attribution #1325 e2e", () => {
     // upstream id is the caller's own suffix, so the failure path has to
     // collapse it back to the row's template.
     await seedPair(WILD_PK, WILD_ROW, failing, "*");
-    // `/v1/messages/count_tokens` is Anthropic-only and refuses a
-    // non-Anthropic adapter at the boundary, so it needs a key that claims
-    // one to reach an upstream at all.
+    // A token count reaches an upstream only where the vendor counts, so
+    // `/v1/messages/count_tokens` needs a key on the Anthropic adapter.
     const ctPk = await seed.createProviderKey({
       display_name: CT_PK,
       api_key: "sk-mock",

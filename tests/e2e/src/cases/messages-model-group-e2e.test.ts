@@ -405,69 +405,6 @@ describe("model group via passthrough endpoints e2e (#471)", () => {
     expect(result?.body.input_tokens).toBe(42);
   });
 
-  test("count_tokens on a group counts on its Anthropic member when one that cannot count is first and no fallback is allowed", async (ctx) => {
-    if (!etcdReachable || !app || !seed) {
-      ctx.skip();
-      return;
-    }
-
-    const openai = await startOpenAiUpstream({ nonStreamBody: openAiChatBody("unused") });
-    const anthropic = await startOpenAiUpstream({
-      nonStreamBody: { input_tokens: 17 },
-    });
-    upstreams.push(openai, anthropic);
-
-    await createOpenAiModel("mg-ct-cut-openai", openai);
-    await createAnthropicModel("mg-ct-cut-anthropic", anthropic);
-    await seed.createModel({
-      display_name: "mg-ct-cut",
-      routing: {
-        strategy: "failover",
-        targets: [{ model: "mg-ct-cut-openai" }, { model: "mg-ct-cut-anthropic" }],
-        max_fallbacks: 0,
-      },
-    });
-    await waitUntilGroupRoutable("mg-ct-cut");
-
-    const result = await callCountTokens("mg-ct-cut");
-
-    expect(result.status).toBe(200);
-    expect(result.body.input_tokens).toBe(17);
-    expect(
-      anthropic.receivedRequests.filter((r) => r.path === "/v1/messages/count_tokens"),
-    ).toHaveLength(1);
-    expect(openai.receivedRequests).toHaveLength(0);
-  });
-
-  test("count_tokens on a group with no member that can count is refused with 400", async (ctx) => {
-    if (!etcdReachable || !app || !seed) {
-      ctx.skip();
-      return;
-    }
-
-    const openai = await startOpenAiUpstream({ nonStreamBody: openAiChatBody("unused") });
-    upstreams.push(openai);
-
-    await createOpenAiModel("mg-ct-none-openai", openai);
-    await seed.createModel({
-      display_name: "mg-ct-none",
-      routing: {
-        strategy: "failover",
-        targets: [{ model: "mg-ct-none-openai" }],
-        max_fallbacks: 0,
-      },
-    });
-    await waitUntilGroupRoutable("mg-ct-none");
-
-    const result = await callCountTokens("mg-ct-none");
-
-    expect(result.status).toBe(400);
-    const error = result.body.error as { type?: string; message?: string } | undefined;
-    expect(error?.type).toBe("invalid_request_error");
-    expect(error?.message).toContain("model `mg-ct-none` is not backed by an Anthropic-protocol upstream");
-    expect(openai.receivedRequests).toHaveLength(0);
-  });
-
   test("OpenAI group is reachable via /v1/responses", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();

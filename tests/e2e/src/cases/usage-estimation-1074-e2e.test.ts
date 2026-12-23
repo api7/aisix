@@ -38,7 +38,7 @@ import {
 // scheme (https://github.com/openai/openai-cookbook — "How to count tokens"):
 // per message 3 tokens + the message's text, +3 reply priming; plain-text
 // counting for the completion side. The seeded upstream model names are
-// deliberately non-OpenAI so the fallback `cl100k_base` encoding applies:
+// deliberately non-OpenAI so the fallback `o200k_base` encoding applies:
 //   "user" = 1 token, "hi" = 1 token, "Hello world" = 2 tokens
 // → prompt for one user message "hi" = 3 + 1 + 1 + 3 = 8.
 const EXPECTED_PROMPT_TOKENS = 8;
@@ -236,7 +236,7 @@ describe("usage estimation e2e (AISIX-Cloud#1074): missing upstream usage is loc
 
     // One model per scenario so prometheus counters and SLS records are
     // unambiguous. All upstream model names are non-OpenAI on purpose —
-    // the estimator falls back to cl100k_base, matching the expected
+    // the estimator falls back to o200k_base, matching the expected
     // token constants above.
     const seedModel = async (display: string, upstream: OpenAiUpstream, provider = "openai") => {
       const pk = await seed!.createProviderKey({

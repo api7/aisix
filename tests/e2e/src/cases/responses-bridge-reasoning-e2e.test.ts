@@ -139,7 +139,7 @@ const CHAT_NON_STREAM_REASONING = {
  * scheme (https://github.com/openai/openai-cookbook — "How to count tokens"),
  * NOT read off the gateway: per message 3 tokens + its text, +3 reply
  * priming, plain-text counting on the completion side. The upstream model
- * name is deliberately non-OpenAI so the fallback `cl100k_base` encoding
+ * name is deliberately non-OpenAI so the fallback `o200k_base` encoding
  * applies. One user message "hi" ⇒ 3 + 1 ("user") + 1 ("hi") + 3 = 8 prompt
  * tokens; "Hello world" ⇒ 2 completion tokens.
  */

@@ -244,8 +244,13 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<u64, BridgeError> {
-        // The base model, as in `native_count_tokens`.
+        // The base model, as in `native_count_tokens`, or the ARN when the
+        // model behind it is not known.
         let capability = capability_id(upstream_id);
+        let model_id = match BedrockPublisher::from_model_id(upstream_id) {
+            Some(_) => strip_region_prefix(&capability),
+            None => upstream_id,
+        };
         let input = CountTokensInput::Converse(
             ConverseTokensRequest::builder()
                 .set_system((!system.is_empty()).then_some(system))
@@ -257,7 +262,7 @@ impl BedrockBridge {
         let started = Instant::now();
         let counted = client
             .count_tokens()
-            .model_id(strip_region_prefix(&capability))
+            .model_id(model_id)
             .input(input)
             .send()
             .await

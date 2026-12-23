@@ -140,6 +140,9 @@ describe("token counting on three ingresses", () => {
         if (path === "/anthropic/v1/messages/count_tokens") return json(200, { input_tokens: COUNTS.deepseek });
         if (path === "/v1/messages/count_tokens") return json(200, { input_tokens: COUNTS.anthropic });
         if (path.endsWith("count-tokens:rawPredict")) return json(200, { input_tokens: COUNTS.vertexClaude });
+        if (path.startsWith("/inference-profiles/")) {
+          return json(200, { models: [{ modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0" }] });
+        }
         if (path.endsWith("/count-tokens")) {
           return path.includes("llama")
             ? json(400, { message: "The provided model doesn't support counting tokens." }, { "x-amzn-errortype": "ValidationException" })
@@ -208,6 +211,7 @@ describe("token counting on three ingresses", () => {
     await model("tc-claude", "anthropic", "claude-haiku-4-5", { adapter: "anthropic", api_base: own });
     await model("tc-deepseek", "deepseek", "deepseek-chat", vendor("api.deepseek.com", "/v1"));
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
+    await model("tc-nova-profile", "amazon-bedrock", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova1", aws);
     await model("tc-llama", "amazon-bedrock", "us.meta.llama3-3-70b-instruct-v1:0", aws);
     await model("tc-local", "openai", "Qwen/Qwen3-32B", { adapter: "openai", api_base: `${own}/local/v1` });
     await model("tc-byo", "byo", "my-model", { adapter: "openai", api_base: `${own}/local/v1` });
@@ -220,6 +224,9 @@ describe("token counting on three ingresses", () => {
     await group("tc-first-local", "failover", ["tc-local", "tc-claude"]);
     await group("tc-refused-first", "failover", ["tc-llama", "tc-openai"]);
     await group("tc-rotation", "round_robin", ["tc-local", "tc-byo"]);
+    await seed.createModel({
+      display_name: "tc-ensemble", ensemble: { panel: [{ model: "tc-local" }], judge: { model: "tc-byo" } },
+    });
     await group("tc-limited", "failover", ["tc-openai"], { rate_limit: { rpm: 1 } });
 
     await seed.createGuardrail({
@@ -337,6 +344,14 @@ describe("token counting on three ingresses", () => {
     expect(converse.toolConfig.tools[0].toolSpec.name).toBe("weather");
   });
 
+  test("an application inference profile over a non-Claude model is counted as the model it routes to", async (ctx) => {
+    if (!app) return ctx.skip();
+    const r = await count("messages", "tc-nova-profile");
+    expect(r.json, r.text).toEqual({ input_tokens: COUNTS.bedrock });
+    expect(r.sent.at(-1)!.path).toBe("/model/amazon.nova-lite-v1:0/count-tokens");
+    expect(r.sent.at(-1)!.body.input).toHaveProperty("converse");
+  });
+
   test("a Vertex model of another publisher is counted by the gateway", async (ctx) => {
     if (!app) return ctx.skip();
     for (const ingress of ["messages", "responses"] as const) {
@@ -446,6 +461,34 @@ describe("token counting on three ingresses", () => {
       expect([counted.status, counted.json]).toEqual([generated.status, generated.json]);
       expect(counted.sent).toEqual([]);
     }
+  });
+
+  test("an ensemble is refused as each generation endpoint refuses it", async (ctx) => {
+    if (!app) return ctx.skip();
+    const generate = {
+      messages: ["/v1/messages", { max_tokens: 16 }],
+      responses: ["/v1/responses", {}],
+      gemini: ["/v1beta/models/tc-ensemble:generateContent", {}],
+    } as const;
+    for (const ingress of INGRESSES) {
+      const [path, extra] = generate[ingress];
+      const counted = await count(ingress, "tc-ensemble");
+      const generated = await post(path, { ...REQUESTS[ingress]("tc-ensemble").body, ...extra });
+      expect([counted.status, counted.json]).toEqual([generated.status, generated.json]);
+      expect(counted.status).toBeGreaterThanOrEqual(400);
+    }
+  });
+
+  test("Mistral is sent only the fields its count reads", async (ctx) => {
+    if (!app) return ctx.skip();
+    const { path, body } = REQUESTS.responses("tc-mistral");
+    const r = await post(path, {
+      ...body, tool_choice: "auto", text: { format: { type: "text" } }, reasoning: { effort: "low" }, truncation: "auto",
+    });
+    expect(r.status, r.text).toBe(200);
+    expect(r.sent[0].body).toEqual({
+      ...body, model: "mistral-small-latest", tool_choice: "auto", text: { format: { type: "text" } },
+    });
   });
 
   test("a group counts on the member that would serve, and a platform's refusal moves on", async (ctx) => {

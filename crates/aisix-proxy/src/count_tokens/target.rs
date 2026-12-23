@@ -71,7 +71,7 @@ pub(super) struct Attempt<'a> {
 /// platform's, and the key as that API is called with it.
 enum Vendor<'k> {
     /// Anthropic's `/v1/messages/count_tokens`.
-    Anthropic(Cow<'k, ProviderKey>),
+    Anthropic(Box<Cow<'k, ProviderKey>>),
     /// `/v1/responses/input_tokens`.
     Responses(CountApi),
     /// AI Studio's `:countTokens`.
@@ -83,7 +83,7 @@ enum Vendor<'k> {
 /// need not serve its counting API. `None` when nobody does.
 fn vendor<'k>(model: &Model, key: &'k ProviderKey) -> Option<Vendor<'k>> {
     if crate::dispatch::serves_natively_with(model, Some(key), ApiSurface::Messages) {
-        return Some(Vendor::Anthropic(Cow::Borrowed(key)));
+        return Some(Vendor::Anthropic(Box::new(Cow::Borrowed(key))));
     }
     if matches!(
         key.adapter,
@@ -114,7 +114,7 @@ fn vendor<'k>(model: &Model, key: &'k ProviderKey) -> Option<Vendor<'k>> {
             let mut key = key.clone();
             key.api_base = Some(url.into());
             key.apis = None;
-            Some(Vendor::Anthropic(Cow::Owned(key)))
+            Some(Vendor::Anthropic(Box::new(Cow::Owned(key))))
         }
         _ => None,
     }
@@ -158,6 +158,10 @@ enum Counter<'k> {
 impl Attempt<'_> {
     pub(super) async fn count(&self) -> Result<Counted, ProxyError> {
         let started = Instant::now();
+        // The order `/v1/responses` checks its target in.
+        if matches!(self.request.payload, Payload::Responses(_)) {
+            self.require_provider()?;
+        }
         let pk = crate::dispatch::resolve_provider_key(self.snapshot, self.model)?;
         let counter = self.counter(&pk.value)?;
         let upstream_model = crate::dispatch::require_upstream_model(self.model)?.to_string();
@@ -197,6 +201,16 @@ impl Attempt<'_> {
             local,
             elapsed: started.elapsed(),
         })
+    }
+
+    fn require_provider(&self) -> Result<(), ProxyError> {
+        if self.model.provider.is_some() {
+            return Ok(());
+        }
+        Err(ProxyError::InvalidRequest(format!(
+            "model `{}` has no provider prefix",
+            self.model_name
+        )))
     }
 
     /// Whether this target is a model platform's, whose token-counting API
@@ -255,12 +269,7 @@ impl Attempt<'_> {
         };
         let bridge = crate::dispatch::resolve_chat_bridge(&self.state.hub, key);
         if !native {
-            if model.provider.is_none() {
-                return Err(ProxyError::InvalidRequest(format!(
-                    "model `{}` has no provider prefix",
-                    self.model_name
-                )));
-            }
+            self.require_provider()?;
             if bridge.is_none() {
                 return Err(ProxyError::ProviderUnavailable);
             }

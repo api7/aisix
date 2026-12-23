@@ -38,6 +38,8 @@ const SURFACES: ReadonlyArray<{ method: string; path: string }> = [
   { method: "POST", path: "/v1/messages" },
   { method: "POST", path: "/v1/messages/count_tokens" },
   { method: "POST", path: "/v1/responses" },
+  { method: "POST", path: "/v1/responses/input_tokens" },
+  { method: "POST", path: "/v1beta/models/some-model:countTokens" },
   { method: "POST", path: "/v1/embeddings" },
   { method: "POST", path: "/v1/rerank" },
   { method: "POST", path: "/v1/images/generations" },

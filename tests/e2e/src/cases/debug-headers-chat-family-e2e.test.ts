@@ -96,6 +96,18 @@ const CASES: Case[] = [
     model: "dh-count",
     body: { messages: [{ role: "user", content: "hello" }] },
   },
+  {
+    label: "/v1/responses/input_tokens",
+    path: "/v1/responses/input_tokens",
+    model: "dh-count",
+    body: { input: "hello" },
+  },
+  {
+    label: ":countTokens",
+    path: "/v1beta/models/{model}:countTokens",
+    model: "dh-resp",
+    body: { contents: [{ role: "user", parts: [{ text: "hello" }] }] },
+  },
   { label: "/v1/responses", path: "/v1/responses", model: "dh-resp", body: { input: "hello" } },
   {
     label: "/v1/responses streamed",
@@ -160,7 +172,7 @@ describe.each([
   });
 
   async function send(c: Case, model: string): Promise<Response> {
-    const res = await fetch(`${app!.proxyUrl}${c.path}`, {
+    const res = await fetch(`${app!.proxyUrl}${c.path.replace("{model}", model)}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",

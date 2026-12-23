@@ -1120,14 +1120,6 @@ mod tests {
         ResourceEntry::new("m-1", m, 1)
     }
 
-    fn openai_model(name: &str) -> ResourceEntry<Model> {
-        let json = format!(
-            r#"{{"display_name":"{name}","provider":"openai","model_name":"gpt-4o","provider_key_id":"{PK_ID}"}}"#
-        );
-        let m: Model = serde_json::from_str(&json).unwrap();
-        ResourceEntry::new("m-1", m, 1)
-    }
-
     fn anthropic_pk(api_base: &str) -> ResourceEntry<aisix_core::ProviderKey> {
         let json = format!(
             r#"{{"display_name":"anthropic-up","api_key":"sk-ant-test","api_base":"{api_base}","provider":"anthropic","adapter":"anthropic"}}"#
@@ -1498,75 +1490,6 @@ mod tests {
         );
     }
 
-    /// Mixed group [anthropic, openai]: the openai target is `continue`d
-    /// past (count_tokens has no upstream there), so it is NOT a usable
-    /// fallback — the default retry budget must apply on the anthropic
-    /// target as if it were the last one. Counting the skipped target as
-    /// a fallback would have suppressed the budget and failed the request
-    /// on the first transient 502.
-    #[tokio::test]
-    async fn mixed_group_spends_the_default_budget_on_the_only_anthropic_target() {
-        let upstream = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages/count_tokens"))
-            .respond_with(ResponseTemplate::new(502).set_body_string("upstream down"))
-            .up_to_n_times(2)
-            .with_priority(1)
-            .mount(&upstream)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages/count_tokens"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"input_tokens": 7})),
-            )
-            .with_priority(2)
-            .mount(&upstream)
-            .await;
-
-        let snap = new_snap(&upstream.uri());
-        let claude = {
-            let json = format!(
-                r#"{{"display_name":"ct-claude","provider":"anthropic","model_name":"claude-haiku-4-5-20251001","provider_key_id":"{PK_ID}"}}"#
-            );
-            let m: Model = serde_json::from_str(&json).unwrap();
-            ResourceEntry::new("m-ct-claude", m, 1)
-        };
-        let gpt = {
-            let json = format!(
-                r#"{{"display_name":"ct-gpt","provider":"openai","model_name":"gpt-4o","provider_key_id":"{PK_ID}"}}"#
-            );
-            let m: Model = serde_json::from_str(&json).unwrap();
-            ResourceEntry::new("m-ct-gpt", m, 1)
-        };
-        let group = {
-            let json = r#"{"display_name":"ct-mixed","routing":{"strategy":"failover","targets":[{"model":"ct-claude"},{"model":"ct-gpt"}]}}"#;
-            let m: Model = serde_json::from_str(json).unwrap();
-            ResourceEntry::new("m-ct-mixed", m, 1)
-        };
-        snap.models.insert(claude);
-        snap.models.insert(gpt);
-        snap.models.insert(group);
-        snap.apikeys.insert(apikey_entry(&["ct-mixed"]));
-
-        let app = build_app(snap);
-        let resp = app
-            .oneshot(make_req(serde_json::json!({
-                "model": "ct-mixed",
-                "messages": [{"role": "user", "content": "hi"}]
-            })))
-            .await
-            .unwrap();
-
-        // Two 502s absorbed by the default budget, third attempt wins.
-        assert_eq!(resp.status(), StatusCode::OK);
-        let received = upstream.received_requests().await.unwrap();
-        assert_eq!(
-            received.len(),
-            3,
-            "initial + 2 retries on the sole anthropic target",
-        );
-    }
-
     #[tokio::test]
     async fn unauthenticated_returns_401_anthropic_envelope() {
         let snap = new_snap("http://unused");
@@ -1621,35 +1544,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    }
-
-    /// A non-Anthropic Model has no upstream count_tokens surface;
-    /// reject at the boundary with 400 (Anthropic-shape) rather than
-    /// 404-ing the caller or dispatching to an upstream that would 404.
-    #[tokio::test]
-    async fn non_anthropic_provider_returns_400() {
-        let snap = AisixSnapshot::new();
-        let pk_json = r#"{"display_name":"openai-up","api_key":"sk-openai","api_base":"https://api.openai.com","provider":"openai","adapter":"openai"}"#;
-        let pk: aisix_core::ProviderKey = serde_json::from_str(pk_json).unwrap();
-        snap.provider_keys.insert(ResourceEntry::new(PK_ID, pk, 1));
-        snap.models.insert(openai_model("gpt-model"));
-        snap.apikeys.insert(apikey_entry(&["*"]));
-        let app = build_app(snap);
-
-        let resp = app
-            .oneshot(make_req(serde_json::json!({
-                "model": "gpt-model",
-                "messages": [{"role": "user", "content": "hi"}]
-            })))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["type"], "error");
-        assert_eq!(v["error"]["type"], "invalid_request_error");
-        let message = v["error"]["message"].as_str().unwrap();
-        assert!(message.contains("Anthropic"), "got {message:?}");
     }
 
     /// Regression: a >1024-byte upstream error body whose 1024th byte

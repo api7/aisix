@@ -115,8 +115,7 @@ describe("count_tokens usage e2e: served and refused requests both leave a row (
       credential_ref: CREDENTIAL_REF,
     });
 
-    // Anthropic bridge appends the path to the bare host (no `/v1`), and
-    // count_tokens only dispatches to Anthropic-protocol targets.
+    // Anthropic bridge appends the path to the bare host (no `/v1`).
     const pk = await seed.createProviderKey({
       display_name: "ctu-pk",
       api_key: "sk-ant-mock",

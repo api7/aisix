@@ -231,7 +231,7 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       allowed_cidrs: ["10.0.0.0/8"],
     });
 
-    // Anthropic targets for count_tokens, which only Anthropic upstreams serve.
+    // Anthropic targets, which count for themselves.
     const anthropicTarget = async (name: string, inputTokens: number | "fail") => {
       const mock = await startOpenAiUpstream(
         inputTokens === "fail"
@@ -269,15 +269,6 @@ describe("semantic routing on every protocol, with model-group targets", () => {
     await group("sp-locked-group", ["sp-locked-member"]);
     await group("sp-limited-group", ["sp-limited-member"], { rate_limit: { rpm: 2 } });
     await group("ct-legal-group", ["ct-member-down", "ct-member-up"]);
-    // A member that cannot count ahead of one that can, with no fallback.
-    await seed.createModel({
-      display_name: "ct-cut-group",
-      routing: {
-        strategy: "failover",
-        targets: [{ model: "sp-member-up" }, { model: "ct-member-up" }],
-        max_fallbacks: 0,
-      },
-    });
     await group("sp-capped-group", ["sp-member-up"], { rate_limit: { rpm: 1 } });
     await group("sp-full-group", ["sp-full-a", "sp-full-b"]);
     await seed.createRateLimitPolicy({
@@ -312,7 +303,6 @@ describe("semantic routing on every protocol, with model-group targets", () => {
     await router("sp-limited-router", "sp-limited-group", "sp-default");
     await router("ct-router", "ct-legal", "ct-default");
     await router("ct-group-router", "ct-legal-group", "ct-default");
-    await router("ct-cut-router", "ct-cut-group", "ct-default");
     await router("ct-direct-router", "sp-member-up", "ct-default");
     await router("sp-capped-router", "sp-capped-group", "sp-default");
     await router("sp-full-router", "sp-full-group", "sp-default");
@@ -593,24 +583,14 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       expect(anthropicMocks["ct-member-down"]!.receivedRequests.length).toBe(down + 1);
     });
 
-    test("/v1/messages/count_tokens counts on a group member behind one that cannot count", async (ctx) => {
-      if (!ready()) return ctx.skip();
-      const chatHits = chatMocks["sp-member-up"]!.hits;
-      const counted = anthropicMocks["ct-member-up"]!.receivedRequests.length;
-      const r = await countTokens("ct-cut-router", [{ role: "user", content: LEGAL_ASK }]);
-      expect(r.status, r.text).toBe(200);
-      expect(r.json).toEqual({ input_tokens: 33 });
-      expect(r.route).toBe("legal");
-      expect(anthropicMocks["ct-member-up"]!.receivedRequests.length).toBe(counted + 1);
-      expect(chatMocks["sp-member-up"]!.hits).toBe(chatHits);
-    });
-
-    test("/v1/messages/count_tokens counts on the default when the route's direct target cannot count", async (ctx) => {
+    test("/v1/messages/count_tokens counts for the route's target when no upstream counts for it", async (ctx) => {
       if (!ready()) return ctx.skip();
       const chatHits = chatMocks["sp-member-up"]!.hits;
       const r = await countTokens("ct-direct-router", [{ role: "user", content: LEGAL_ASK }]);
       expect(r.status, r.text).toBe(200);
-      expect(r.json).toEqual({ input_tokens: 22 });
+      expect(r.route).toBe("legal");
+      // The default would have answered 22.
+      expect((r.json as { input_tokens: number }).input_tokens).toBeLessThan(22);
       expect(chatMocks["sp-member-up"]!.hits).toBe(chatHits);
     });
 

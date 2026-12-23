@@ -25,7 +25,7 @@ const HASH = createHash("sha256").update(CALLER).digest("hex");
 
 const BLOCKED = "csm-restricted";
 const ALLOWED = "csm-open";
-// Anthropic-backed pair: `/v1/messages/count_tokens` serves only those.
+// Anthropic-backed pair, whose mock counts for `/v1/messages/count_tokens`.
 const CT_BLOCKED = "csm-ct-restricted";
 const CT_ALLOWED = "csm-ct-open";
 // Routing parents. The script restricts ROUTER_BLOCKED, whose only target
