@@ -945,7 +945,7 @@ impl Intercept for DefaultHeadersInterceptor {
 /// override Converse honours: this is the only point where the body the SDK
 /// built exists as JSON.
 #[derive(Debug, Default, Clone)]
-struct StableJsonBodyInterceptor {
+pub(crate) struct StableJsonBodyInterceptor {
     sampling: ExactSampling,
     drop_params: Vec<String>,
 }
@@ -961,6 +961,15 @@ impl StableJsonBodyInterceptor {
                 .map(|r| r.drop_params.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    /// For CountTokens, which nests the Converse body under `input`.
+    pub(crate) fn for_converse_count(ctx: &BridgeContext) -> Self {
+        let mut hook = Self::new(ExactSampling::default(), ctx);
+        for path in &mut hook.drop_params {
+            path.insert_str(0, "input.converse.");
+        }
+        hook
     }
 }
 
@@ -4806,13 +4815,18 @@ mod tests {
             .mount(&server)
             .await;
         let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
+        let mut key = (*sample_pk_with_secret(valid_secret_json())).clone();
+        key.request = Some(aisix_core::RequestOverrides {
+            drop_params: vec!["system".into()],
+            ..Default::default()
+        });
+        let key = std::sync::Arc::new(key);
         let count = |model: &str| {
-            let ctx = BridgeContext::new(
-                "req-1",
-                sample_model_with(model),
-                sample_pk_with_secret(valid_secret_json()),
+            let ctx = BridgeContext::new("req-1", sample_model_with(model), key.clone());
+            let req = ChatFormat::new(
+                "m",
+                vec![ChatMessage::system("dropped"), ChatMessage::user("hi")],
             );
-            let req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
             let bridge = &bridge;
             async move {
                 bridge
@@ -4828,6 +4842,8 @@ mod tests {
             sent["input"]["converse"]["messages"][0]["content"][0]["text"],
             "hi"
         );
+        // `drop_params` addresses the Converse body, as it does for a chat.
+        assert!(sent["input"]["converse"].get("system").is_none(), "{sent}");
 
         let refused = count("us.meta.llama3-3-70b-instruct-v1:0").await;
         assert!(

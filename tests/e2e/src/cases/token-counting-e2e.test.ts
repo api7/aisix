@@ -546,7 +546,7 @@ describe("token counting on three ingresses", () => {
       const r = await chat("tc-rotation", CALLER);
       expect(r.status, r.text).toBe(200);
       served.push(r.sent[0].body.model);
-      await count("messages", "tc-rotation");
+      expect((await count("messages", "tc-rotation")).status).toBe(200);
     }
     expect(served[1]).not.toBe(served[0]);
     expect(served.slice(2)).toEqual(served.slice(0, 2));

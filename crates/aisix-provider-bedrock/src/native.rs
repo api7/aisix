@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::bridge::{
     capability_id, strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge,
-    BedrockPublisher, BedrockSecret,
+    BedrockPublisher, BedrockSecret, StableJsonBodyInterceptor,
 };
 
 /// Whether `/v1/messages` for `upstream_id` takes Bedrock's own Anthropic
@@ -247,7 +247,7 @@ impl BedrockBridge {
         // The base model, as in `native_count_tokens`, or the ARN when the
         // model behind it is not known.
         let capability = capability_id(upstream_id);
-        let model_id = match BedrockPublisher::from_model_id(upstream_id) {
+        let model_id = match BedrockPublisher::from_model_id(&capability) {
             Some(_) => strip_region_prefix(&capability),
             None => upstream_id,
         };
@@ -264,6 +264,8 @@ impl BedrockBridge {
             .count_tokens()
             .model_id(model_id)
             .input(input)
+            .customize()
+            .interceptor(StableJsonBodyInterceptor::for_converse_count(ctx))
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, ctx.deadline))?;
