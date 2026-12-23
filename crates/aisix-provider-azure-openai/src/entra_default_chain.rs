@@ -25,6 +25,8 @@
 //!      answers with a challenge naming a key file under [`ARC_KEY_DIR`],
 //!      whose content authenticates the retry. A user-assigned identity is
 //!      used only when the agent's answer confirms it.
+//!    - `IDENTITY_ENDPOINT` with neither of the above: an error, since it
+//!      names no platform this chain knows.
 //!    - Otherwise the instance metadata service.
 //!
 //! A source is chosen by whether it is configured, never by whether an
@@ -102,6 +104,9 @@ enum Source {
         client_id: Option<String>,
         endpoint: String,
     },
+    /// `IDENTITY_ENDPOINT` without `IDENTITY_HEADER` or `IMDS_ENDPOINT`
+    /// names no managed-identity platform.
+    IncompleteIdentityEndpoint,
 }
 
 fn select_source(env: &EnvReader, client_id: Option<&str>) -> Source {
@@ -151,6 +156,7 @@ fn select_source(env: &EnvReader, client_id: Option<&str>) -> Source {
                 endpoint,
             };
         }
+        return Source::IncompleteIdentityEndpoint;
     }
     Source::ManagedIdentity {
         client_id,
@@ -325,6 +331,11 @@ impl TokenMinter {
                 )
                 .await
             }
+            Source::IncompleteIdentityEndpoint => Err(BridgeError::InvalidUpstreamCredentials(
+                "azure default_chain: no managed identity is available: IDENTITY_ENDPOINT is set \
+                 without IDENTITY_HEADER (App Service, Service Fabric) or IMDS_ENDPOINT (Azure Arc)"
+                    .into(),
+            )),
             Source::ArcIdentity {
                 client_id,
                 endpoint,
@@ -704,10 +715,10 @@ mod tests {
             select_source(&env_of(&fabric), None),
             Source::ServiceFabricIdentity { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             select_source(&env_of(&app_service[..1]), None),
-            Source::ManagedIdentity { .. }
-        ));
+            Source::IncompleteIdentityEndpoint
+        );
     }
 
     #[tokio::test]
@@ -961,6 +972,23 @@ mod tests {
             thumbprint,
             received,
         )
+    }
+
+    #[tokio::test]
+    async fn an_identity_endpoint_alone_is_an_error_not_imds() {
+        let imds = MockServer::builder().start().await;
+        let err = minter(env_of(&[
+            ("IDENTITY_ENDPOINT", "http://localhost:42356/msi/token"),
+            ("AZURE_POD_IDENTITY_AUTHORITY_HOST", &imds.uri()),
+        ]))
+        .get_default_chain_token(None)
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no managed identity is available"),
+            "{err}"
+        );
+        assert!(imds.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
