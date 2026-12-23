@@ -980,11 +980,11 @@ mod tests {
     /// top of a file, and cutting there silently excused everything
     /// below from every scan in this module.
     fn production_half(src: &str) -> &str {
-        const MARKER: &str = "\n#[cfg(test)]\nmod ";
-        match src.find(MARKER) {
-            Some(i) => &src[..i],
-            None => src,
-        }
+        ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+            .iter()
+            .filter_map(|marker| src.find(marker))
+            .min()
+            .map_or(src, |i| &src[..i])
     }
 
     /// The scans above are only worth their runtime if they actually see
@@ -997,6 +997,8 @@ mod tests {
         let production = production_half(src);
         assert!(production.contains("fn f()"), "{production}");
         assert!(!production.contains("fn t()"), "{production}");
+        let shared = "fn f() {}\n#[cfg(test)]\npub(crate) mod tests {\n    fn t() {}\n}\n";
+        assert!(!production_half(shared).contains("fn t()"));
     }
 
     /// On a thread-per-core worker every dispatch runs on that worker's

@@ -280,7 +280,7 @@ pub(crate) async fn token_exchange(req: reqwest::RequestBuilder) -> Minted {
 /// Credentials `generateAccessToken`.
 pub(crate) async fn impersonate(
     client: &reqwest::Client,
-    url: &str,
+    endpoint: &str,
     source_token: &str,
     delegates: &[String],
     lifetime_secs: u64,
@@ -296,7 +296,7 @@ pub(crate) async fn impersonate(
         credential_error(format_args!("cannot encode the impersonation request: {e}"))
     })?;
     let resp = client
-        .post(url)
+        .post(endpoint)
         .bearer_auth(source_token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
