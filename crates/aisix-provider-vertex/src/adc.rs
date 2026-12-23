@@ -106,6 +106,12 @@ struct ImpersonatedServiceAccount {
     delegates: Vec<String>,
 }
 
+/// A credential file may name an executable source, which runs for up to
+/// its own `timeout_millis` before the token exchange starts.
+const FILE_MINT_TIMEOUT: std::time::Duration = crate::token_mint::MINT_TIMEOUT.saturating_add(
+    std::time::Duration::from_millis(*crate::adc_external::EXECUTABLE_TIMEOUT_RANGE_MS.end()),
+);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImpersonatedToken {
@@ -123,7 +129,8 @@ impl TokenMinter {
         match file {
             Some(path) => {
                 let key = credential_fingerprint(&["adc_file", &path]);
-                self.cached(key, self.mint_from_file(&path)).await
+                self.cached_within(key, FILE_MINT_TIMEOUT, self.mint_from_file(&path))
+                    .await
             }
             None => {
                 let host = (self.env)("GCE_METADATA_HOST")

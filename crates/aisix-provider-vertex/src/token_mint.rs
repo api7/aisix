@@ -48,7 +48,7 @@ const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
 /// Longest one token mint may take. Requests that miss the cache together
 /// wait for one mint, so a stalled one must give up rather than hold them.
-const MINT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Standard GCP service-account JSON key shape — minimum fields
 /// needed for minting. Field names match the on-disk JSON
@@ -222,6 +222,16 @@ impl TokenMinter {
         key: String,
         mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
     ) -> Result<String, BridgeError> {
+        self.cached_within(key, MINT_TIMEOUT, mint).await
+    }
+
+    /// [`Self::cached`] with a mint that may take up to `budget`.
+    pub(crate) async fn cached_within(
+        &self,
+        key: String,
+        budget: Duration,
+        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+    ) -> Result<String, BridgeError> {
         // Read-lock for the common path.
         {
             let cache = self.cache.read().await;
@@ -249,12 +259,12 @@ impl TokenMinter {
         // queueing behind the others, which would each wait a full mint.
         let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
             .then_some(minting);
-        let minted = tokio::time::timeout(MINT_TIMEOUT, mint)
+        let minted = tokio::time::timeout(budget, mint)
             .await
             .unwrap_or_else(|_| {
                 Err(BridgeError::Transport(format!(
                     "token mint did not finish within {}s",
-                    MINT_TIMEOUT.as_secs()
+                    budget.as_secs()
                 )))
             });
         if minted.is_err() {

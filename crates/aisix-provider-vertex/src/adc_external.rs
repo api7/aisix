@@ -41,7 +41,7 @@ use crate::adc::{
 use crate::token_mint::{TokenMinter, VERTEX_SCOPE};
 
 const EXECUTABLE_TIMEOUT_DEFAULT_MS: u64 = 30_000;
-const EXECUTABLE_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 5_000..=120_000;
+pub(crate) const EXECUTABLE_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 5_000..=120_000;
 const IMDSV2_TOKEN_TTL_SECS: &str = "300";
 
 #[derive(Deserialize)]
@@ -826,6 +826,33 @@ mod tests {
             allowed.get_default_chain_token().await.unwrap(),
             "from-executable"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_executable_runs_for_its_own_timeout_not_the_mint_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = write_config(
+            dir.path(),
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "aud",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": "http://127.0.0.1:9/v1/token",
+                "credential_source": {"executable": {"command": script, "timeout_millis": 120000}}
+            }),
+        );
+        let m = minter(&[
+            ("GOOGLE_APPLICATION_CREDENTIALS", &config),
+            ("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"),
+        ]);
+        // The paused clock jumps to the first deadline while the script runs.
+        let err = m.get_default_chain_token().await.unwrap_err().to_string();
+        assert!(err.contains("credential executable timed out"), "{err}");
     }
 
     #[cfg(unix)]
