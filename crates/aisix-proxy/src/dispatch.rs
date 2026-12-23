@@ -175,7 +175,7 @@ pub(crate) enum CredentialSurface {
 }
 
 impl CredentialSurface {
-    fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
+    pub(crate) fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
         let azure_slot = || {
             if aisix_provider_azure_openai::uses_entra_credentials(&key.api_key) {
                 "authorization"

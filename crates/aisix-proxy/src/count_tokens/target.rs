@@ -303,7 +303,12 @@ impl Attempt<'_> {
         key: &ProviderKey,
     ) -> Result<Answer, ProxyError> {
         match counter {
-            Counter::Vendor(Vendor::Anthropic(key)) => self.count_anthropic(pk_id, &key).await,
+            Counter::Vendor(Vendor::Anthropic(mut counted)) => {
+                let client = self.move_caller_credential(key, &mut counted, "x-api-key");
+                self.with_client(client.as_ref().unwrap_or(self.client))
+                    .count_anthropic(pk_id, &counted)
+                    .await
+            }
             Counter::Vendor(Vendor::Responses(api)) => {
                 let ctx = self.ctx(pk_id, key.clone());
                 let tokens = if let Payload::Responses(affinity) = &self.request.payload {
@@ -323,7 +328,13 @@ impl Attempt<'_> {
                 };
                 Ok(Answer::Tokens(tokens.map_err(ProxyError::Bridge)?))
             }
-            Counter::Vendor(Vendor::Gemini(key)) => self.count_gemini(pk_id, *key, None).await,
+            Counter::Vendor(Vendor::Gemini(counted)) => {
+                let mut counted = Cow::Owned(*counted);
+                let client = self.move_caller_credential(key, &mut counted, "x-goog-api-key");
+                self.with_client(client.as_ref().unwrap_or(self.client))
+                    .count_gemini(pk_id, counted.into_owned(), None)
+                    .await
+            }
             Counter::Gemini(platform) => {
                 self.count_gemini(pk_id, key.clone(), platform.as_deref())
                     .await
@@ -431,6 +442,46 @@ impl Attempt<'_> {
         };
         let estimator = Estimator::new(upstream_model, input);
         Ok(estimator.count_prompt_pooled().await.into())
+    }
+
+    /// A generation request to `key` may carry the caller's own
+    /// `authorization` in place of the key's secret. The counting API reads
+    /// its credential from `slot`, so the caller's goes there, for `counted`
+    /// to forward: left where it was, the vendor would get both credentials.
+    fn move_caller_credential(
+        &self,
+        key: &ProviderKey,
+        counted: &mut Cow<'_, ProviderKey>,
+        slot: &'static str,
+    ) -> Option<ClientContext> {
+        let surface = self.request.credential_surface();
+        if surface.slot(self.model, key) != Some("authorization") {
+            return None;
+        }
+        let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
+            .with_client_headers(&self.client.headers);
+        if !aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims("authorization") {
+            return None;
+        }
+        let mut client = self.client.clone();
+        let headers = Arc::make_mut(&mut client.headers);
+        let sent = headers.remove(axum::http::header::AUTHORIZATION)?;
+        let secret = match sent.as_bytes().split_at_checked(7) {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case(b"bearer ") => token.trim_ascii(),
+            _ => sent.as_bytes(),
+        };
+        headers.insert(slot, HeaderValue::from_bytes(secret).ok()?);
+        counted
+            .to_mut()
+            .request
+            .get_or_insert_default()
+            .forward_client_headers
+            .push(slot.to_string());
+        Some(client)
+    }
+
+    fn with_client<'c>(&'c self, client: &'c ClientContext) -> Attempt<'c> {
+        Attempt { client, ..*self }
     }
 
     async fn count_gemini(

@@ -243,6 +243,11 @@ describe("token counting on three ingresses", () => {
       ...vendor("api.deepseek.com", "/v1"),
       request: GENERATION_OVERRIDES,
     });
+    const forwarding = { request: { forward_client_headers: ["authorization"] } };
+    await model("tc-studio-forwarding", "google", "gemini-3.5-flash", {
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), ...forwarding,
+    });
+    await model("tc-deepseek-forwarding", "deepseek", "deepseek-chat", { ...vendor("api.deepseek.com", "/v1"), ...forwarding });
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
     await model("tc-bedrock-claude", "amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", {
       ...aws,
@@ -290,11 +295,11 @@ describe("token counting on three ingresses", () => {
     await sls?.close();
   });
 
-  async function post(path: string, body: unknown, key = CALLER) {
+  async function post(path: string, body: unknown, key = CALLER, headers: Record<string, string> = {}) {
     const before = received.length;
     const res = await fetch(app!.proxyUrl + path, {
       method: "POST",
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "anthropic-version": "2023-06-01", ...headers },
       body: JSON.stringify(body),
     });
     const text = await res.text();
@@ -532,6 +537,20 @@ describe("token counting on three ingresses", () => {
     }
   });
 
+  for (const [model, slot] of [["tc-studio-forwarding", "x-goog-api-key"], ["tc-deepseek-forwarding", "x-api-key"]]) {
+    test(`${model} counts with the caller's own credential only`, async (ctx) => {
+      if (!app) return ctx.skip();
+      for (const ingress of INGRESSES) {
+        const { path, body } = REQUESTS[ingress](model);
+        const r = await post(path, body, "caller-vendor-key", { "x-aisix-api-key": CALLER });
+        expect(r.status, r.text).toBe(200);
+        expect(r.sent).toHaveLength(1);
+        const { headers } = r.sent[0];
+        expect([headers.authorization, headers[slot]], ingress).toEqual([undefined, "caller-vendor-key"]);
+      }
+    });
+  }
+
   test("Mistral is sent only the fields its count reads", async (ctx) => {
     if (!app) return ctx.skip();
     const { path, body } = REQUESTS.responses("tc-mistral");
@@ -582,17 +601,21 @@ describe("token counting on three ingresses", () => {
         const failed = await count(ingress, target, THROTTLED_TEXT);
         expect(failed.status, failed.text).toBe(429);
         const real = await generate("hi");
+        expect(real.status, real.text).toBe(200);
         expect(real.sent.map((s) => s.body.model), `after a throttled ${ingress} count`).toEqual([upstreamModel]);
       }
 
       // A real request's 429 does cool the target down.
       await generate(THROTTLED_TEXT);
-      expect((await generate("hi")).sent.map((s) => s.body.model)).toEqual(["Qwen/Qwen3-32B"]);
+      const cooled = await generate("hi");
+      expect(cooled.status, cooled.text).toBe(200);
+      expect(cooled.sent.map((s) => s.body.model)).toEqual(["Qwen/Qwen3-32B"]);
       for (const ingress of ingresses) {
         const counted = await count(ingress, target);
         expect(counted.status, counted.text).toBe(200);
         expect(counted.sent).toHaveLength(1);
         const real = await generate("hi");
+        expect(real.status, real.text).toBe(200);
         expect(real.sent.map((s) => s.body.model), `after a ${ingress} count`).toEqual(["Qwen/Qwen3-32B"]);
       }
     });
