@@ -50,6 +50,21 @@ const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 /// wait for one mint, so a stalled one must give up rather than hold them.
 pub(crate) const MINT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `mint`, failed when it takes longer than `budget`.
+pub(crate) async fn within(
+    budget: Duration,
+    mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+) -> Result<(String, u64), BridgeError> {
+    tokio::time::timeout(budget, mint)
+        .await
+        .unwrap_or_else(|_| {
+            Err(BridgeError::Transport(format!(
+                "token mint did not finish within {}s",
+                budget.as_secs()
+            )))
+        })
+}
+
 /// Standard GCP service-account JSON key shape — minimum fields
 /// needed for minting. Field names match the on-disk JSON
 /// `gcloud iam service-accounts keys create` emits; fields we
@@ -259,14 +274,7 @@ impl TokenMinter {
         // queueing behind the others, which would each wait a full mint.
         let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
             .then_some(minting);
-        let minted = tokio::time::timeout(budget, mint)
-            .await
-            .unwrap_or_else(|_| {
-                Err(BridgeError::Transport(format!(
-                    "token mint did not finish within {}s",
-                    budget.as_secs()
-                )))
-            });
+        let minted = within(budget, mint).await;
         if minted.is_err() {
             slot.failures
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

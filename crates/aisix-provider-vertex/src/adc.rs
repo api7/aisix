@@ -106,8 +106,9 @@ struct ImpersonatedServiceAccount {
     delegates: Vec<String>,
 }
 
-/// A credential file may name an executable source, which runs for up to
-/// its own `timeout_millis` before the token exchange starts.
+/// The bound on a mint from a credential file: one naming an executable
+/// source may run it for up to its own `timeout_millis` before the token
+/// exchange starts. Any other file's mint keeps the ordinary bound.
 const FILE_MINT_TIMEOUT: std::time::Duration = crate::token_mint::MINT_TIMEOUT.saturating_add(
     std::time::Duration::from_millis(*crate::adc_external::EXECUTABLE_TIMEOUT_RANGE_MS.end()),
 );
@@ -166,7 +167,12 @@ impl TokenMinter {
         })?;
         let value: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|_e| credential_error("the credential file is not JSON"))?;
-        self.mint_credential(value).await
+        if runs_an_executable(&value) {
+            self.mint_credential(value).await
+        } else {
+            crate::token_mint::within(crate::token_mint::MINT_TIMEOUT, self.mint_credential(value))
+                .await
+        }
     }
 
     /// A token for the credential `value` holds, by its `type`.
@@ -268,6 +274,17 @@ impl TokenMinter {
             .header("Metadata-Flavor", "Google");
         token_exchange(req).await
     }
+}
+
+/// Whether minting `credential` runs an executable source, directly or as
+/// the source credential of an impersonated service account.
+fn runs_an_executable(credential: &serde_json::Value) -> bool {
+    credential
+        .pointer("/credential_source/executable")
+        .is_some_and(|e| !e.is_null())
+        || credential
+            .get("source_credentials")
+            .is_some_and(runs_an_executable)
 }
 
 /// Send a token request and read `{access_token, expires_in}`.
@@ -474,6 +491,56 @@ pub(crate) mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// A credential file without an executable source keeps the ordinary
+    /// mint bound, whatever kind of file it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_file_without_an_executable_is_bounded_like_any_mint() {
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        for (name, credential) in [
+            (
+                "url-sourced external_account",
+                serde_json::json!({
+                    "type": "external_account",
+                    "audience": "aud",
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                    "token_url": format!("{stalled}/v1/token"),
+                    "credential_source": {"url": format!("{stalled}/subject")}
+                }),
+            ),
+            (
+                "authorized_user",
+                serde_json::json!({
+                    "type": "authorized_user",
+                    "client_id": "c",
+                    "client_secret": "s",
+                    "refresh_token": "r",
+                    "token_uri": format!("{stalled}/token")
+                }),
+            ),
+        ] {
+            let file = dir.path().join(format!("{}.json", name.len()));
+            std::fs::write(&file, credential.to_string()).unwrap();
+            let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", file.to_str().unwrap())]);
+            let started = tokio::time::Instant::now();
+            let err = m.get_default_chain_token().await.unwrap_err().to_string();
+            assert!(err.contains("did not finish within 30s"), "{name}: {err}");
+            assert_eq!(
+                started.elapsed().as_secs(),
+                crate::token_mint::MINT_TIMEOUT.as_secs(),
+                "{name}"
+            );
         }
     }
 }
