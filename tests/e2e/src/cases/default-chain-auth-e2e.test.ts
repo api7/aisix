@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,9 +149,9 @@ const CLEARED_ENV = {
   GOOGLE_APPLICATION_CREDENTIALS: "",
   GCE_METADATA_HOST: "",
   GCE_METADATA_ROOT: "",
-  // A directory with no gcloud credential file, so a developer's own
+  // A per-run directory that does not exist, so a developer's own
   // `gcloud auth application-default login` is never picked up.
-  CLOUDSDK_CONFIG: join(tmpdir(), "aisix-default-chain-no-gcloud"),
+  CLOUDSDK_CONFIG: join(tmpdir(), `aisix-default-chain-no-gcloud-${randomUUID()}`),
   AZURE_TENANT_ID: "",
   AZURE_CLIENT_ID: "",
   AZURE_CLIENT_SECRET: "",
