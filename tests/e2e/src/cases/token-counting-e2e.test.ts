@@ -250,6 +250,13 @@ describe("token counting on three ingresses", () => {
       ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), ...forwarding,
     });
     await model("tc-deepseek-forwarding", "deepseek", "deepseek-chat", { ...vendor("api.deepseek.com", "/v1"), ...forwarding });
+    // One forwarded header more, which generation sends beside the credential.
+    await model("tc-deepseek-forwarding-slot", "deepseek", "deepseek-chat", {
+      ...vendor("api.deepseek.com", "/v1"), request: { forward_client_headers: ["x-api-key"] },
+    });
+    await model("tc-declared-messages", "byo", "m", {
+      adapter: "openai", api_base: `${own}/v1`, apis: { messages: { base: own } }, ...forwarding,
+    });
     await model("tc-nova", "amazon-bedrock", "us.amazon.nova-lite-v1:0", aws);
     await model("tc-bedrock-claude", "amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", {
       ...aws,
@@ -556,6 +563,29 @@ describe("token counting on three ingresses", () => {
       }
     });
   }
+
+  test("a forwarded header named like the count's credential does not replace the key's secret", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const ingress of INGRESSES) {
+      const { path, body } = REQUESTS[ingress]("tc-deepseek-forwarding-slot");
+      const r = await post(path, body, CALLER, { "x-api-key": "caller-value" });
+      expect(r.status, r.text).toBe(200);
+      expect(r.sent[0].headers["x-api-key"], ingress).toBe("key-of-tc-deepseek-forwarding-slot");
+    }
+  });
+
+  test("a declared Messages API gets the same headers from every ingress", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const ingress of INGRESSES) {
+      const { path, body } = REQUESTS[ingress]("tc-declared-messages");
+      for (const [caller, authorization] of [["", "Bearer static-operator-value"], ["caller-key", "Bearer caller-key"]]) {
+        const r = await post(path, body, caller, { "x-aisix-api-key": CALLER });
+        expect(r.status, r.text).toBe(200);
+        const { headers } = r.sent[0];
+        expect([headers.authorization, headers["x-api-key"]], ingress).toEqual([authorization, "key-of-tc-declared-messages"]);
+      }
+    }
+  });
 
   test("Mistral is sent only the fields its count reads", async (ctx) => {
     if (!app) return ctx.skip();

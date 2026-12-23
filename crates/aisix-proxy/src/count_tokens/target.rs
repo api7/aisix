@@ -304,7 +304,12 @@ impl Attempt<'_> {
     ) -> Result<Answer, ProxyError> {
         match counter {
             Counter::Vendor(Vendor::Anthropic(mut counted)) => {
-                let client = self.keep_one_credential(key, &mut counted, "x-api-key");
+                // A Messages API the key declares itself gets the headers
+                // `/v1/messages` sends it.
+                let client = match counted.as_mut() {
+                    Cow::Owned(counted) => self.keep_one_credential(key, counted, "x-api-key"),
+                    Cow::Borrowed(_) => None,
+                };
                 self.with_client(client.as_ref().unwrap_or(self.client))
                     .count_anthropic(pk_id, &counted)
                     .await
@@ -328,11 +333,10 @@ impl Attempt<'_> {
                 };
                 Ok(Answer::Tokens(tokens.map_err(ProxyError::Bridge)?))
             }
-            Counter::Vendor(Vendor::Gemini(counted)) => {
-                let mut counted = Cow::Owned(*counted);
+            Counter::Vendor(Vendor::Gemini(mut counted)) => {
                 let client = self.keep_one_credential(key, &mut counted, "x-goog-api-key");
                 self.with_client(client.as_ref().unwrap_or(self.client))
-                    .count_gemini(pk_id, counted.into_owned(), None)
+                    .count_gemini(pk_id, *counted, None)
                     .await
             }
             Counter::Gemini(platform) => {
@@ -444,26 +448,30 @@ impl Attempt<'_> {
         Ok(estimator.count_prompt_pooled().await.into())
     }
 
-    /// Leave one credential on a count whose API reads it from `slot` while
+    /// Leave the credential generation uses, and no other, on `counted`: `key`
+    /// addressed to a vendor's counting API that reads it from `slot` where
     /// generation sends `authorization`. A generation request to `key` may
     /// carry the caller's own `authorization` in place of the key's secret;
     /// that value moves to `slot`, for `counted` to forward.
     fn keep_one_credential(
         &self,
         key: &ProviderKey,
-        counted: &mut Cow<'_, ProviderKey>,
+        counted: &mut ProviderKey,
         slot: &'static str,
     ) -> Option<ClientContext> {
         let surface = self.request.credential_surface();
         if surface.slot(self.model, key) != Some("authorization") {
             return None;
         }
-        // In generation the credential shadows a static header of its name.
-        if let Some(request) = counted.to_mut().request.as_mut() {
-            request
-                .default_headers
-                .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        }
+        let request = counted.request.get_or_insert_default();
+        // In generation the credential shadows a static header of its name,
+        // and a forwarded header named `slot` is not the credential.
+        request
+            .default_headers
+            .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+        request
+            .forward_client_headers
+            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
             .with_client_headers(&self.client.headers);
         if !aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims("authorization") {
@@ -477,12 +485,7 @@ impl Attempt<'_> {
             _ => sent.as_bytes(),
         };
         headers.insert(slot, HeaderValue::from_bytes(secret).ok()?);
-        counted
-            .to_mut()
-            .request
-            .get_or_insert_default()
-            .forward_client_headers
-            .push(slot.to_string());
+        request.forward_client_headers.push(slot.to_string());
         Some(client)
     }
 
