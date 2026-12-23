@@ -1202,6 +1202,12 @@ mod tests {
                 ("generativelanguage.googleapis.com", "/v1beta/openai"),
                 STUDIO,
             ),
+            (
+                "google",
+                "openai",
+                ("generativelanguage.googleapis.com", "/v1alpha/openai"),
+                Some(("/v1alpha/models/up:countTokens", 12)),
+            ),
             ("deepseek", "openai", ("api.deepseek.com", "/v1"), DEEPSEEK),
             ("anthropic", "anthropic", ("127.0.0.1", ""), ANTHROPIC),
             ("openai", "openai", ("127.0.0.1", "/v1"), None),
