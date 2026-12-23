@@ -30,6 +30,7 @@ const refundCases = [
   { path: "messages", key: caller("refund-messages"), body: { model: "on-google", max_tokens: 8, messages } },
   { path: "responses", key: caller("refund-responses"), body: { model: "on-google", input: "hello" } },
   { path: "messages/count_tokens", key: caller("refund-count"), body: { model: "on-google-anthropic", messages } },
+  { path: "responses/input_tokens", key: caller("refund-input-tokens"), body: { model: "on-google", input: "hello" } },
 ];
 
 describe("conditional spend budgets", () => {
