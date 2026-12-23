@@ -11,9 +11,12 @@
 //!    identity webhook injects) — the client credentials grant with the
 //!    file's token as a client assertion, re-read at every mint because
 //!    the kubelet rotates it.
-//! 3. Managed identity through the instance metadata service: the
-//!    Provider Key's `client_id` selects a user-assigned identity, else
-//!    `AZURE_CLIENT_ID`, else the system-assigned one.
+//! 3. Managed identity, the Provider Key's `client_id` selecting a
+//!    user-assigned identity, else `AZURE_CLIENT_ID`, else the
+//!    system-assigned one; asked from the App Service / Container Apps
+//!    endpoint when `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` are set
+//!    (and `IDENTITY_SERVER_THUMBPRINT`, which marks Service Fabric, is
+//!    not), else from the instance metadata service.
 //!
 //! A source is chosen by whether it is configured, never by whether an
 //! earlier one failed: a configured source that cannot mint is an error.
@@ -31,6 +34,8 @@
 //!   <https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview>
 //! - Managed identity token from IMDS:
 //!   <https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token>
+//! - Managed identity token on App Service and Container Apps:
+//!   <https://learn.microsoft.com/en-us/azure/app-service/overview-managed-identity#rest-endpoint-reference>
 
 use std::sync::Arc;
 
@@ -65,6 +70,11 @@ enum Source {
         client_id: Option<String>,
         endpoint: String,
     },
+    AppServiceIdentity {
+        client_id: Option<String>,
+        endpoint: String,
+        secret: String,
+    },
 }
 
 fn select_source(env: &EnvReader, client_id: Option<&str>) -> Source {
@@ -91,11 +101,37 @@ fn select_source(env: &EnvReader, client_id: Option<&str>) -> Source {
             authority: authority.unwrap_or_else(|| DEFAULT_AUTHORITY.to_string()),
         };
     }
+    let client_id = client_id.map(str::to_owned).or(env_client);
+    if let (Some(endpoint), Some(secret), None) = (
+        env("IDENTITY_ENDPOINT"),
+        env("IDENTITY_HEADER"),
+        env("IDENTITY_SERVER_THUMBPRINT"),
+    ) {
+        return Source::AppServiceIdentity {
+            client_id,
+            endpoint,
+            secret,
+        };
+    }
     Source::ManagedIdentity {
-        client_id: client_id.map(str::to_owned).or(env_client),
+        client_id,
         endpoint: env("AZURE_POD_IDENTITY_AUTHORITY_HOST")
             .unwrap_or_else(|| DEFAULT_IMDS.to_string()),
     }
+}
+
+/// The App Service answer carries only the absolute expiry, as a string.
+#[derive(Deserialize)]
+struct AppServiceTokenResponse {
+    access_token: String,
+    #[serde(deserialize_with = "number_or_string")]
+    expires_on: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The managed-identity answer carries `expires_in` as a string.
@@ -171,7 +207,58 @@ impl TokenMinter {
                 )
                 .await
             }
+            Source::AppServiceIdentity {
+                client_id,
+                endpoint,
+                secret,
+            } => {
+                let key = credential_fingerprint(&[
+                    "app_service_identity",
+                    client_id.as_deref().unwrap_or(""),
+                    &endpoint,
+                    &secret,
+                ]);
+                self.cached(
+                    key,
+                    self.mint_app_service_identity(client_id.as_deref(), &endpoint, &secret),
+                )
+                .await
+            }
         }
+    }
+
+    async fn mint_app_service_identity(
+        &self,
+        client_id: Option<&str>,
+        endpoint: &str,
+        secret: &str,
+    ) -> Result<(String, u64), BridgeError> {
+        const ISSUER: TokenIssuer = TokenIssuer::AzureAad;
+        const PHASE: &str = ISSUER.mint_phase();
+        let mut query = vec![
+            ("api-version", "2019-08-01"),
+            ("resource", AZURE_OPENAI_RESOURCE),
+        ];
+        if let Some(id) = client_id {
+            query.push(("client_id", id));
+        }
+        let resp = self
+            .direct_client
+            .get(endpoint)
+            .header("X-IDENTITY-HEADER", secret)
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        if !resp.status().is_success() {
+            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
+        }
+        let parsed: AppServiceTokenResponse =
+            BridgeError::decode_token_exchange(PHASE, resp).await?;
+        Ok((
+            parsed.access_token,
+            parsed.expires_on.saturating_sub(unix_now()),
+        ))
     }
 
     async fn mint_workload_identity(
@@ -253,9 +340,7 @@ impl TokenMinter {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
         let parsed: ImdsTokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now = unix_now();
         let remaining = parsed.expires_on.map_or(parsed.expires_in, |at| {
             at.saturating_sub(now).min(parsed.expires_in)
         });
@@ -319,6 +404,87 @@ mod tests {
                 endpoint: DEFAULT_IMDS.into()
             }
         );
+    }
+
+    #[test]
+    fn app_service_identity_comes_after_workload_identity_and_before_imds() {
+        let app_service = [
+            ("IDENTITY_ENDPOINT", "http://localhost:4141/msi/token"),
+            ("IDENTITY_HEADER", "h"),
+            ("AZURE_CLIENT_ID", "env"),
+        ];
+        assert_eq!(
+            select_source(&env_of(&app_service), Some("stored")),
+            Source::AppServiceIdentity {
+                client_id: Some("stored".into()),
+                endpoint: "http://localhost:4141/msi/token".into(),
+                secret: "h".into(),
+            }
+        );
+        assert!(matches!(
+            select_source(&env_of(&app_service), None),
+            Source::AppServiceIdentity { client_id: Some(ref c), .. } if c == "env"
+        ));
+        let workload = [
+            app_service[0],
+            app_service[1],
+            ("AZURE_TENANT_ID", "t"),
+            ("AZURE_CLIENT_ID", "c"),
+            ("AZURE_FEDERATED_TOKEN_FILE", "/f"),
+        ];
+        assert!(matches!(
+            select_source(&env_of(&workload), None),
+            Source::WorkloadIdentity { .. }
+        ));
+        // Service Fabric's endpoint speaks another protocol.
+        let fabric = [
+            app_service[0],
+            app_service[1],
+            ("IDENTITY_SERVER_THUMBPRINT", "ab"),
+        ];
+        assert!(matches!(
+            select_source(&env_of(&fabric), None),
+            Source::ManagedIdentity { .. }
+        ));
+        assert!(matches!(
+            select_source(&env_of(&app_service[..1]), None),
+            Source::ManagedIdentity { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn app_service_identity_sends_the_header_and_caches_until_expiry() {
+        let server = MockServer::builder().start().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Mock::given(method("GET"))
+            .and(path("/msi/token"))
+            .and(header("X-IDENTITY-HEADER", "app-secret"))
+            .and(query_param("api-version", "2019-08-01"))
+            .and(query_param("resource", AZURE_OPENAI_RESOURCE))
+            .and(query_param("client_id", "uami-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "as-token",
+                "expires_on": (now + 3600).to_string(),
+                "resource": AZURE_OPENAI_RESOURCE,
+                "token_type": "Bearer",
+                "client_id": "uami-2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let m = minter(env_of(&[
+            ("IDENTITY_ENDPOINT", &format!("{}/msi/token", server.uri())),
+            ("IDENTITY_HEADER", "app-secret"),
+        ]));
+        for _ in 0..2 {
+            assert_eq!(
+                m.get_default_chain_token(Some("uami-2")).await.unwrap(),
+                "as-token"
+            );
+        }
     }
 
     #[tokio::test]

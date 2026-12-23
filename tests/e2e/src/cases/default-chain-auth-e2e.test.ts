@@ -17,9 +17,10 @@ import {
 // environment. Every identity endpoint is a mock reached through the
 // endpoint-override variables Google's and Microsoft's client libraries
 // read (GCE_METADATA_HOST, AZURE_POD_IDENTITY_AUTHORITY_HOST,
-// AZURE_AUTHORITY_HOST, and the URLs inside the credential files).
+// AZURE_AUTHORITY_HOST, IDENTITY_ENDPOINT, and the URLs inside the
+// credential files).
 //
-// Three gateways, one per environment:
+// Four gateways, one per environment:
 // - metadata: Vertex through the metadata server; Azure through managed
 //   identity, system-assigned and user-assigned (client_id on the key).
 // - federation: Vertex through a workload identity federation file
@@ -27,6 +28,9 @@ import {
 //   impersonation); Azure through AKS workload identity.
 // - static env: Vertex through a service-account key file; Azure through
 //   client credentials in AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET.
+// - app service: Azure through the App Service / Container Apps managed
+//   identity endpoint (IDENTITY_ENDPOINT + IDENTITY_HEADER), chosen over
+//   the instance metadata service the same gateway can also reach.
 
 const CALLER = "sk-default-chain-auth-e2e";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -106,6 +110,21 @@ async function startCloud() {
         },
       };
     }
+    if (path === "/msi/token") {
+      const q = new URL(r.path, "http://x").searchParams;
+      if (r.headers["x-identity-header"] !== "app-service-secret" || q.get("api-version") !== "2019-08-01") {
+        return { status: 400, body: { error: "bad identity request" } };
+      }
+      const id = q.get("client_id");
+      return {
+        body: {
+          access_token: id ? `entra.app-service-user-${id}` : "entra.app-service-system",
+          expires_on: String(Math.floor(Date.now() / 1000) + 3600),
+          resource: q.get("resource"),
+          token_type: "Bearer",
+        },
+      };
+    }
     if (path === "/sts/v1/token") {
       const form = new URLSearchParams(r.raw);
       return form.get("subject_token") === "oidc-subject-token"
@@ -158,6 +177,12 @@ const CLEARED_ENV = {
   AZURE_FEDERATED_TOKEN_FILE: "",
   AZURE_AUTHORITY_HOST: "",
   AZURE_POD_IDENTITY_AUTHORITY_HOST: "",
+  IDENTITY_ENDPOINT: "",
+  IDENTITY_HEADER: "",
+  IDENTITY_SERVER_THUMBPRINT: "",
+  IMDS_ENDPOINT: "",
+  MSI_ENDPOINT: "",
+  MSI_SECRET: "",
 };
 
 type Key = { name: string; adapter: "vertex" | "azure-openai"; secret: Record<string, unknown> };
@@ -284,6 +309,16 @@ describe("default_chain provider-key authentication", () => {
       [vertexKey("vertex-sa-file"), azureKey("azure-env-secret")],
       cloud.url,
     );
+
+    apps.appService = await gateway(
+      {
+        IDENTITY_ENDPOINT: `${cloud.url}/msi/token`,
+        IDENTITY_HEADER: "app-service-secret",
+        AZURE_POD_IDENTITY_AUTHORITY_HOST: cloud.url,
+      },
+      [azureKey("azure-app-service-system"), azureKey("azure-app-service-user", { client_id: "uami-as" })],
+      cloud.url,
+    );
   }, 120_000);
 
   afterAll(async () => {
@@ -318,6 +353,8 @@ describe("default_chain provider-key authentication", () => {
     ["federation", "azure-workload", "Bearer entra.workload"],
     ["staticEnv", "vertex-sa-file", "Bearer ya29.sa-key-file"],
     ["staticEnv", "azure-env-secret", "Bearer entra.client-secret"],
+    ["appService", "azure-app-service-system", "Bearer entra.app-service-system"],
+    ["appService", "azure-app-service-user", "Bearer entra.app-service-user-uami-as"],
   ])("%s gateway: %s authenticates with the environment's token", async ([app, model, bearer], ctx) => {
     if (!etcdReachable || !apps[app]) return ctx.skip();
     for (const [label, run] of [
