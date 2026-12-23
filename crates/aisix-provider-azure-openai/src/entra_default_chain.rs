@@ -307,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_identity_asks_imds_for_the_azure_openai_resource_once() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/metadata/identity/oauth2/token"))
             .and(header("Metadata", "true"))
@@ -335,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn workload_identity_sends_the_token_file_as_a_client_assertion() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("token");
         std::fs::write(&file, "projected-sa-jwt\n").unwrap();

@@ -631,36 +631,7 @@ pub(crate) fn auth_headers(
         }
         RequestAuth::SigV4(creds) => creds,
     };
-    let identity = creds.clone().into();
-    let params = aws_sigv4::sign::v4::SigningParams::builder()
-        .identity(&identity)
-        .region(region)
-        .name("bedrock")
-        .time(std::time::SystemTime::now())
-        .settings(aws_sigv4::http_request::SigningSettings::default())
-        .build()
-        .map_err(|e| BridgeError::Config(format!("bedrock: build signing params: {e}")))?
-        .into();
-    let signable = aws_sigv4::http_request::SignableRequest::new(
-        method,
-        url,
-        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        aws_sigv4::http_request::SignableBody::Bytes(body),
-    )
-    .map_err(|e| {
-        BridgeError::invalid_upstream_endpoint(
-            "bedrock endpoint URL is invalid",
-            url,
-            Some(&e.to_string()),
-        )
-    })?;
-    let (instructions, _) = aws_sigv4::http_request::sign(signable, &params)
-        .map_err(|e| BridgeError::Config(format!("bedrock: sign request: {e}")))?
-        .into_parts();
-    Ok(instructions
-        .headers()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect())
+    aisix_gateway::sigv4::sign_headers(creds, "bedrock", region, method, url, headers, body)
 }
 
 /// Build a Bedrock SDK Client from the resolved authentication plus the

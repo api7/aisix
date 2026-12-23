@@ -1,15 +1,29 @@
 //! Google Application Default Credentials from the gateway's own
-//! environment, for `auth_type: default_chain`.
+//! environment, for `auth_type: default_chain`. The chain and the
+//! credential file types follow Google's auth libraries:
 //!
-//! 1. `GOOGLE_APPLICATION_CREDENTIALS` names a credential file: a
-//!    service-account key (`type: service_account`, minted like a key
-//!    stored on the Provider Key) or a workload identity federation
-//!    configuration (`type: external_account`) whose subject token comes
-//!    from a file or a URL.
-//! 2. Otherwise the metadata server — Compute Engine, Cloud Run, and GKE
+//! 1. `GOOGLE_APPLICATION_CREDENTIALS` names a credential file. A named
+//!    file that cannot be read is an error, not a fall-through.
+//! 2. Otherwise the gcloud well-known file,
+//!    `application_default_credentials.json` under `CLOUDSDK_CONFIG`, or
+//!    under `~/.config/gcloud` when that is unset — when it exists.
+//! 3. Otherwise the metadata server: Compute Engine, Cloud Run, and GKE
 //!    Workload Identity, whose metadata server answers for the Kubernetes
 //!    service account's bound Google identity. `GCE_METADATA_HOST` (or
-//!    `GCE_METADATA_ROOT`) moves it, as in Google's client libraries.
+//!    `GCE_METADATA_ROOT`) moves it.
+//!
+//! A credential file is one of:
+//!
+//! - `service_account` — a service-account key, minted like a key stored
+//!   on the Provider Key;
+//! - `authorized_user` — a user's refresh token (`gcloud auth
+//!   application-default login`);
+//! - `external_account` — workload identity federation; see
+//!   [`crate::adc_external`] for its credential sources;
+//! - `external_account_authorized_user` — a workforce identity user's
+//!   refresh token;
+//! - `impersonated_service_account` — one of the above, exchanged for a
+//!   service account's token.
 //!
 //! The file is re-read at every mint, so a rotated key or a refreshed
 //! subject token is picked up when the cached token expires.
@@ -18,15 +32,14 @@
 //!
 //! - Application Default Credentials:
 //!   <https://cloud.google.com/docs/authentication/application-default-credentials>
-//! - Credential configuration for workload identity federation (AIP-4117):
-//!   <https://google.aip.dev/auth/4117>
-//! - STS token exchange: <https://cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token>
+//! - Refresh-token grant: <https://developers.google.com/identity/protocols/oauth2/web-server#offline>
 //! - Service account impersonation:
 //!   <https://cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken>
 //! - Metadata server access tokens:
 //!   <https://cloud.google.com/compute/docs/access/authenticate-workloads#applications>
 
-use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use aisix_gateway::bridge::TokenIssuer;
@@ -42,25 +55,43 @@ pub(crate) fn process_env() -> EnvReader {
     Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 }
 
-const DEFAULT_METADATA_HOST: &str = "metadata.google.internal";
-const ISSUER: TokenIssuer = TokenIssuer::Vertex;
-const PHASE: &str = ISSUER.mint_phase();
-const DEFAULT_IMPERSONATION_LIFETIME_SECS: u64 = 3600;
+/// `(access_token, expires_in seconds)`.
+pub(crate) type Minted = Result<(String, u64), BridgeError>;
 
-fn credential_error(detail: impl std::fmt::Display) -> BridgeError {
+const DEFAULT_METADATA_HOST: &str = "metadata.google.internal";
+const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+const WELL_KNOWN_FILE: &str = "application_default_credentials.json";
+pub(crate) const ISSUER: TokenIssuer = TokenIssuer::Vertex;
+pub(crate) const PHASE: &str = ISSUER.mint_phase();
+pub(crate) const DEFAULT_IMPERSONATION_LIFETIME_SECS: u64 = 3600;
+
+pub(crate) fn credential_error(detail: impl std::fmt::Display) -> BridgeError {
     BridgeError::InvalidUpstreamCredentials(format!("vertex default_chain: {detail}"))
 }
 
+/// Never quote serde's message: it can carry the file's secret contents.
+pub(crate) fn parse_file<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    what: &str,
+    shape: &str,
+) -> Result<T, BridgeError> {
+    serde_json::from_value(value)
+        .map_err(|_e| credential_error(format_args!("the {what} file needs {shape}")))
+}
+
 #[derive(Deserialize)]
-struct ExternalAccount {
-    audience: String,
-    subject_token_type: String,
+struct AuthorizedUser {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    #[serde(default)]
+    token_uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExternalAccountAuthorizedUser {
     token_url: String,
-    credential_source: CredentialSource,
-    #[serde(default)]
-    service_account_impersonation_url: Option<String>,
-    #[serde(default)]
-    service_account_impersonation: Option<ImpersonationOptions>,
+    refresh_token: String,
     #[serde(default)]
     client_id: Option<String>,
     #[serde(default)]
@@ -68,35 +99,11 @@ struct ExternalAccount {
 }
 
 #[derive(Deserialize)]
-struct ImpersonationOptions {
+struct ImpersonatedServiceAccount {
+    service_account_impersonation_url: String,
+    source_credentials: serde_json::Value,
     #[serde(default)]
-    token_lifetime_seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct CredentialSource {
-    #[serde(default)]
-    file: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    #[serde(default)]
-    format: Option<SubjectTokenFormat>,
-    #[serde(default)]
-    environment_id: Option<String>,
-    #[serde(default)]
-    executable: Option<serde_json::Value>,
-    #[serde(default)]
-    certificate: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-struct SubjectTokenFormat {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    subject_token_field_name: Option<String>,
+    delegates: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,7 +116,11 @@ struct ImpersonatedToken {
 impl TokenMinter {
     /// A Google access token for Vertex AI from the gateway's environment.
     pub(crate) async fn get_default_chain_token(&self) -> Result<String, BridgeError> {
-        match (self.env)("GOOGLE_APPLICATION_CREDENTIALS") {
+        let file = match (self.env)("GOOGLE_APPLICATION_CREDENTIALS") {
+            Some(path) => Some(path),
+            None => self.well_known_file().await,
+        };
+        match file {
             Some(path) => {
                 let key = credential_fingerprint(&["adc_file", &path]);
                 self.cached(key, self.mint_from_file(&path)).await
@@ -125,207 +136,190 @@ impl TokenMinter {
         }
     }
 
-    async fn mint_from_file(&self, path: &str) -> Result<(String, u64), BridgeError> {
+    async fn well_known_file(&self) -> Option<String> {
+        let dir = match (self.env)("CLOUDSDK_CONFIG") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => std::path::PathBuf::from((self.env)("HOME")?)
+                .join(".config")
+                .join("gcloud"),
+        };
+        let path = dir.join(WELL_KNOWN_FILE);
+        tokio::fs::try_exists(&path)
+            .await
+            .unwrap_or(false)
+            .then(|| path.to_string_lossy().into_owned())
+    }
+
+    async fn mint_from_file(&self, path: &str) -> Minted {
         let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
             credential_error(format_args!(
-                "cannot read GOOGLE_APPLICATION_CREDENTIALS: {}",
+                "cannot read the credential file: {}",
                 e.kind()
             ))
         })?;
-        // Never quote serde's message: it can carry the file's contents.
-        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_e| {
-            credential_error("GOOGLE_APPLICATION_CREDENTIALS is not a JSON credential file")
-        })?;
-        match value.get("type").and_then(serde_json::Value::as_str) {
-            Some("service_account") => {
-                let sa: ServiceAccountKey = serde_json::from_value(value).map_err(|_e| {
-                    credential_error(
-                        "the service-account key file needs string fields type, \
-                         private_key, client_email and token_uri",
-                    )
-                })?;
-                sa.validate()?;
-                self.mint(&sa).await
-            }
-            Some("external_account") => {
-                let account: ExternalAccount = serde_json::from_value(value).map_err(|_e| {
-                    credential_error(
-                        "the external_account file needs audience, subject_token_type, \
-                         token_url and credential_source",
-                    )
-                })?;
-                self.mint_external_account(&account).await
-            }
-            Some(other) => Err(credential_error(format_args!(
-                "credential file type {other:?} is not supported; use a \
-                 service_account key or an external_account configuration"
-            ))),
-            None => Err(credential_error("the credential file has no `type`")),
-        }
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_e| credential_error("the credential file is not JSON"))?;
+        self.mint_credential(value).await
     }
 
-    async fn mint_external_account(
+    /// A token for the credential `value` holds, by its `type`.
+    fn mint_credential(
         &self,
-        account: &ExternalAccount,
-    ) -> Result<(String, u64), BridgeError> {
-        let subject_token = self.subject_token(&account.credential_source).await?;
-        let mut sts = self.client.post(&account.token_url).form(&[
-            (
-                "grant_type",
-                "urn:ietf:params:oauth:grant-type:token-exchange",
-            ),
-            ("audience", account.audience.as_str()),
-            (
-                "requested_token_type",
-                "urn:ietf:params:oauth:token-type:access_token",
-            ),
-            ("scope", VERTEX_SCOPE),
-            ("subject_token_type", account.subject_token_type.as_str()),
-            ("subject_token", subject_token.as_str()),
-        ]);
-        if let Some(client_id) = &account.client_id {
-            sts = sts.basic_auth(client_id, account.client_secret.as_deref());
-        }
-        let resp = sts
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
-        if !resp.status().is_success() {
-            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
-        }
-        let federated: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
-        let Some(url) = &account.service_account_impersonation_url else {
-            return Ok((federated.access_token, federated.expires_in));
-        };
-        let lifetime = account
-            .service_account_impersonation
-            .as_ref()
-            .and_then(|o| o.token_lifetime_seconds)
-            .unwrap_or(DEFAULT_IMPERSONATION_LIFETIME_SECS);
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(&federated.access_token)
-            .json(&serde_json::json!({
-                "scope": [VERTEX_SCOPE],
-                "lifetime": format!("{lifetime}s"),
-            }))
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
-        if !resp.status().is_success() {
-            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
-        }
-        let token: ImpersonatedToken = BridgeError::decode_token_exchange(PHASE, resp).await?;
-        let expires_in = chrono::DateTime::parse_from_rfc3339(&token.expire_time)
-            .ok()
-            .and_then(|at| {
-                u64::try_from((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
-                    .ok()
-            })
-            .unwrap_or(lifetime);
-        Ok((token.access_token, expires_in))
+        value: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Minted> + Send + '_>> {
+        Box::pin(async move {
+            let kind = value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match kind.as_str() {
+                "service_account" => {
+                    let sa: ServiceAccountKey = parse_file(
+                        value,
+                        "service-account key",
+                        "string fields type, private_key, client_email and token_uri",
+                    )?;
+                    sa.validate()?;
+                    self.mint(&sa).await
+                }
+                "authorized_user" => {
+                    let user: AuthorizedUser = parse_file(
+                        value,
+                        "authorized_user",
+                        "client_id, client_secret and refresh_token",
+                    )?;
+                    let uri = user.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
+                    let req = self.client.post(uri).form(&[
+                        ("grant_type", "refresh_token"),
+                        ("client_id", user.client_id.as_str()),
+                        ("client_secret", user.client_secret.as_str()),
+                        ("refresh_token", user.refresh_token.as_str()),
+                        ("scope", VERTEX_SCOPE),
+                    ]);
+                    token_exchange(req).await
+                }
+                "external_account_authorized_user" => {
+                    let user: ExternalAccountAuthorizedUser = parse_file(
+                        value,
+                        "external_account_authorized_user",
+                        "token_url and refresh_token",
+                    )?;
+                    let mut req = self.client.post(&user.token_url).form(&[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", user.refresh_token.as_str()),
+                    ]);
+                    if let Some(id) = &user.client_id {
+                        req = req.basic_auth(id, user.client_secret.as_deref());
+                    }
+                    token_exchange(req).await
+                }
+                "external_account" => self.mint_external_account(value).await,
+                "impersonated_service_account" => {
+                    let account: ImpersonatedServiceAccount = parse_file(
+                        value,
+                        "impersonated_service_account",
+                        "service_account_impersonation_url and source_credentials",
+                    )?;
+                    if account
+                        .source_credentials
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        == Some("impersonated_service_account")
+                    {
+                        return Err(credential_error(
+                            "source_credentials cannot itself be impersonated_service_account",
+                        ));
+                    }
+                    let (source, _) = self.mint_credential(account.source_credentials).await?;
+                    impersonate(
+                        &self.client,
+                        &account.service_account_impersonation_url,
+                        &source,
+                        &account.delegates,
+                        DEFAULT_IMPERSONATION_LIFETIME_SECS,
+                    )
+                    .await
+                }
+                "" => Err(credential_error("the credential file has no `type`")),
+                other => Err(credential_error(format_args!(
+                    "credential file type {other:?} is not supported"
+                ))),
+            }
+        })
     }
 
-    async fn subject_token(&self, source: &CredentialSource) -> Result<String, BridgeError> {
-        if source.environment_id.is_some()
-            || source.executable.is_some()
-            || source.certificate.is_some()
-        {
-            return Err(credential_error(
-                "only file- and URL-sourced external_account credentials are supported",
-            ));
-        }
-        let raw = match (&source.file, &source.url) {
-            (Some(path), None) => tokio::fs::read_to_string(path).await.map_err(|e| {
-                credential_error(format_args!(
-                    "cannot read the credential_source file: {}",
-                    e.kind()
-                ))
-            })?,
-            (None, Some(url)) => {
-                let mut req = self.client.get(url);
-                for (name, value) in &source.headers {
-                    req = req.header(name, value);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
-                if !resp.status().is_success() {
-                    return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
-                }
-                resp.text()
-                    .await
-                    .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?
-            }
-            _ => {
-                return Err(credential_error(
-                    "credential_source must set exactly one of file or url",
-                ))
-            }
-        };
-        let format = source.format.as_ref();
-        let token = match format.and_then(|f| f.kind.as_deref()).unwrap_or("text") {
-            "text" => raw.trim().to_string(),
-            "json" => {
-                let field = format
-                    .and_then(|f| f.subject_token_field_name.as_deref())
-                    .ok_or_else(|| {
-                        credential_error(
-                            "credential_source.format of type json needs subject_token_field_name",
-                        )
-                    })?;
-                serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| v.get(field)?.as_str().map(str::to_owned))
-                    .ok_or_else(|| {
-                        credential_error(format_args!(
-                            "the subject token has no string field {field:?}"
-                        ))
-                    })?
-            }
-            other => {
-                return Err(credential_error(format_args!(
-                    "credential_source.format type {other:?} is not text or json"
-                )))
-            }
-        };
-        if token.is_empty() {
-            return Err(credential_error("the subject token is empty"));
-        }
-        Ok(token)
-    }
-
-    async fn mint_from_metadata_server(&self, host: &str) -> Result<(String, u64), BridgeError> {
+    async fn mint_from_metadata_server(&self, host: &str) -> Minted {
         let url = format!(
             "http://{}/computeMetadata/v1/instance/service-accounts/default/token",
             host.trim_end_matches('/')
         );
-        let resp = self
+        let req = self
             .direct_client
             .get(&url)
             .query(&[("scopes", VERTEX_SCOPE)])
-            .header("Metadata-Flavor", "Google")
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
-        if !resp.status().is_success() {
-            return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
-        }
-        let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
-        Ok((parsed.access_token, parsed.expires_in))
+            .header("Metadata-Flavor", "Google");
+        token_exchange(req).await
     }
 }
 
+/// Send a token request and read `{access_token, expires_in}`.
+pub(crate) async fn token_exchange(req: reqwest::RequestBuilder) -> Minted {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    if !resp.status().is_success() {
+        return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
+    }
+    let parsed: TokenResponse = BridgeError::decode_token_exchange(PHASE, resp).await?;
+    Ok((parsed.access_token, parsed.expires_in))
+}
+
+/// Exchange `source_token` for a service account's token through IAM
+/// Credentials `generateAccessToken`.
+pub(crate) async fn impersonate(
+    client: &reqwest::Client,
+    url: &str,
+    source_token: &str,
+    delegates: &[String],
+    lifetime_secs: u64,
+) -> Minted {
+    let mut body = serde_json::json!({
+        "scope": [VERTEX_SCOPE],
+        "lifetime": format!("{lifetime_secs}s"),
+    });
+    if !delegates.is_empty() {
+        body["delegates"] = serde_json::json!(delegates);
+    }
+    let resp = client
+        .post(url)
+        .bearer_auth(source_token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    if !resp.status().is_success() {
+        return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
+    }
+    let token: ImpersonatedToken = BridgeError::decode_token_exchange(PHASE, resp).await?;
+    let expires_in = chrono::DateTime::parse_from_rfc3339(&token.expire_time)
+        .ok()
+        .and_then(|at| {
+            u64::try_from((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds()).ok()
+        })
+        .unwrap_or(lifetime_secs);
+    Ok((token.access_token, expires_in))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use wiremock::matchers::{body_string_contains, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn minter(pairs: &[(&str, &str)]) -> TokenMinter {
+    pub(crate) fn minter(pairs: &[(&str, &str)]) -> TokenMinter {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -335,73 +329,95 @@ mod tests {
         m
     }
 
+    pub(crate) fn token_reply(token: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": token, "expires_in": 3600, "token_type": "Bearer"
+        }))
+    }
+
     #[tokio::test]
     async fn without_a_credential_file_the_metadata_server_mints_once_per_lifetime() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path(
                 "/computeMetadata/v1/instance/service-accounts/default/token",
             ))
             .and(header("Metadata-Flavor", "Google"))
             .and(query_param("scopes", VERTEX_SCOPE))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "gce-token", "expires_in": 3599, "token_type": "Bearer"
-            })))
+            .respond_with(token_reply("gce-token"))
             .expect(1)
             .mount(&server)
             .await;
         let host = server.uri().trim_start_matches("http://").to_string();
-        let m = minter(&[("GCE_METADATA_HOST", &host)]);
+        let empty = tempfile::tempdir().unwrap();
+        let m = minter(&[
+            ("GCE_METADATA_HOST", &host),
+            ("CLOUDSDK_CONFIG", empty.path().to_str().unwrap()),
+        ]);
         for _ in 0..2 {
             assert_eq!(m.get_default_chain_token().await.unwrap(), "gce-token");
         }
     }
 
     #[tokio::test]
-    async fn an_external_account_file_exchanges_the_subject_token_then_impersonates() {
-        let server = MockServer::start().await;
+    async fn the_gcloud_well_known_file_refreshes_an_authorized_user() {
+        let server = MockServer::builder().start().await;
         let dir = tempfile::tempdir().unwrap();
-        let subject = dir.path().join("oidc");
-        std::fs::write(&subject, r#"{"id_token":"oidc-subject"}"#).unwrap();
-        let config = dir.path().join("adc.json");
         std::fs::write(
-            &config,
+            dir.path().join(WELL_KNOWN_FILE),
             serde_json::json!({
-                "type": "external_account",
-                "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/q",
-                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-                "token_url": format!("{}/v1/token", server.uri()),
+                "type": "authorized_user", "client_id": "cid", "client_secret": "csecret",
+                "refresh_token": "rt-1", "token_uri": format!("{}/token", server.uri())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=rt-1"))
+            .and(body_string_contains("client_secret=csecret"))
+            .respond_with(token_reply("user-token"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let m = minter(&[("CLOUDSDK_CONFIG", dir.path().to_str().unwrap())]);
+        assert_eq!(m.get_default_chain_token().await.unwrap(), "user-token");
+    }
+
+    #[tokio::test]
+    async fn an_impersonated_service_account_file_exchanges_its_source_token() {
+        let server = MockServer::builder().start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("impersonated.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "type": "impersonated_service_account",
                 "service_account_impersonation_url": format!(
                     "{}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
                     server.uri()
                 ),
-                "credential_source": {
-                    "file": subject,
-                    "format": {"type": "json", "subject_token_field_name": "id_token"}
+                "delegates": ["d@p.iam.gserviceaccount.com"],
+                "source_credentials": {
+                    "type": "authorized_user", "client_id": "c", "client_secret": "s",
+                    "refresh_token": "rt", "token_uri": format!("{}/token", server.uri())
                 }
             })
             .to_string(),
         )
         .unwrap();
         Mock::given(method("POST"))
-            .and(path("/v1/token"))
-            .and(body_string_contains("subject_token=oidc-subject"))
-            .and(body_string_contains(
-                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "federated", "expires_in": 3600,
-                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-                "token_type": "Bearer"
-            })))
-            .expect(1)
+            .and(path("/token"))
+            .respond_with(token_reply("source"))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path(
                 "/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
             ))
-            .and(header("authorization", "Bearer federated"))
+            .and(header("authorization", "Bearer source"))
+            .and(body_string_contains("d@p.iam.gserviceaccount.com"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "accessToken": "impersonated",
                 "expireTime": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
@@ -409,30 +425,29 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", config.to_str().unwrap())]);
+        let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", file.to_str().unwrap())]);
         assert_eq!(m.get_default_chain_token().await.unwrap(), "impersonated");
     }
 
     #[tokio::test]
-    async fn unsupported_credential_files_fail_with_a_named_reason() {
+    async fn unsupported_or_unreadable_credential_files_fail_with_a_named_reason() {
         let dir = tempfile::tempdir().unwrap();
-        for (body, needle) in [
+        let file = dir.path().join("c.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({"type": "gdch_service_account", "private_key": "SECRET-MARKER"})
+                .to_string(),
+        )
+        .unwrap();
+        let missing = dir.path().join("missing.json");
+        for (path, needle) in [
             (
-                serde_json::json!({"type": "authorized_user", "refresh_token": "SECRET-MARKER"}),
-                "\"authorized_user\" is not supported",
+                file.to_str().unwrap(),
+                "\"gdch_service_account\" is not supported",
             ),
-            (
-                serde_json::json!({
-                    "type": "external_account", "audience": "a",
-                    "subject_token_type": "t", "token_url": "http://127.0.0.1:1",
-                    "credential_source": {"environment_id": "aws1"}
-                }),
-                "only file- and URL-sourced",
-            ),
+            (missing.to_str().unwrap(), "cannot read the credential file"),
         ] {
-            let file = dir.path().join("c.json");
-            std::fs::write(&file, body.to_string()).unwrap();
-            let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", file.to_str().unwrap())]);
+            let m = minter(&[("GOOGLE_APPLICATION_CREDENTIALS", path)]);
             match m.get_default_chain_token().await.unwrap_err() {
                 BridgeError::InvalidUpstreamCredentials(msg) => {
                     assert!(msg.contains(needle), "{msg}");
