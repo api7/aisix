@@ -15,11 +15,13 @@ import {
 // prefix it watches. Every configuration event under a prefix at or below
 // its value has been processed (applied or rejected), so the control plane
 // can compare a write's revision with the value of the prefix it wrote to
-// and tell a node that is behind from one that is not.
+// and tell a node that is behind from one that is not. The same heartbeat
+// names the resources served with a field this version does not know.
 
 interface Beat {
   applied_revision: number;
   applied_revisions?: Record<string, number>;
+  partially_compatible_resources?: Array<{ kind: string; field: string; count: number; resource_ids?: string[] }>;
 }
 
 const hash = (plaintext: string) => createHash("sha256").update(plaintext).digest("hex");
@@ -120,5 +122,23 @@ describe("heartbeat applied_revisions", () => {
     // Delivered, it is covered.
     cp.resumeEtcdConnection(CATALOG_CONNECTION);
     await waitConfigPropagation(reaches(globalPrefix, undelivered), 30_000);
+  }, 90_000);
+
+  test("the resources carrying an ignored field are named by id", async (ctx) => {
+    if (!etcdReachable || !app || !cp) return ctx.skip();
+    const ids = [randomUUID(), randomUUID()].sort();
+    const report = () => latest()?.partially_compatible_resources?.find((r) => r.field === "future_knob");
+    for (const id of [...ids].reverse()) {
+      await etcd!.put(
+        `${envPrefix}api_keys/${id}`,
+        JSON.stringify({ key_hash: hash(id), allowed_models: ["*"], future_knob: true }),
+      );
+    }
+    await waitConfigPropagation(async () => report()?.count === 2, 30_000);
+    expect(report()).toEqual({ kind: "api_keys", field: "future_knob", count: 2, resource_ids: ids });
+
+    await etcd!.delete(`${envPrefix}api_keys/${ids[0]}`);
+    await waitConfigPropagation(async () => report()?.count === 1, 30_000);
+    expect(report()!.resource_ids).toEqual([ids[1]]);
   }, 90_000);
 });

@@ -80,7 +80,7 @@ pub type ConfigHashFetcher = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Per-tick source of the supervisor's partially-compatible aggregate:
 /// resources served with unknown fields ignored, per (kind, field) with
-/// row counts (#871, `Supervisor::recent_partial_compat`). Reported as
+/// row counts and ids (#871, `Supervisor::recent_partial_compat`). Reported as
 /// `partially_compatible_resources` so cp-api can tell an operator
 /// "these DPs load your documents but do not enforce field X" — the
 /// signal that a fleet is mid-rollout behind a newer control plane.
@@ -379,7 +379,7 @@ struct HeartbeatBody<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejected_resources: Vec<RejectedResourceWire>,
     /// Resources served with unknown fields ignored, aggregated per
-    /// (kind, field) with row counts (#871). Omitted when empty for the
+    /// (kind, field) with row counts and ids (#871). Omitted when empty for the
     /// same historical-shape tolerance as `rejected_resources`; cp-api's
     /// heartbeat handler accepts unknown fields, so an older CP simply
     /// ignores this until AISIX-Cloud#1227 surfaces it.
@@ -466,12 +466,15 @@ impl From<&ConfigRejectionSnapshot> for RejectedResourceWire {
 /// loader's internal representation can evolve without a wire bump.
 /// `kind` is the plural resource kind; `field` a dotted document path
 /// with array indices normalized to `[]`; `count` the number of served
-/// rows of that kind carrying the field.
+/// rows of that kind carrying the field; `resource_ids` their sorted ids,
+/// where `count > len(resource_ids)` tells cp-api the list was cut.
 #[derive(Debug, Serialize)]
 struct PartialCompatWire {
     kind: String,
     field: String,
     count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resource_ids: Vec<String>,
 }
 
 impl From<PartialCompatEntry> for PartialCompatWire {
@@ -480,6 +483,7 @@ impl From<PartialCompatEntry> for PartialCompatWire {
             kind: e.kind,
             field: e.field,
             count: e.count,
+            resource_ids: e.resource_ids,
         }
     }
 }
@@ -936,11 +940,20 @@ managed:
         let mtls = write_test_bundle(dir.path());
         let cfg = cfg_with_bundle(format!("{}/dp/heartbeat", server.uri()), mtls)
             .with_partial_compat_fetcher(Arc::new(|| {
-                vec![aisix_etcd::loader::PartialCompatEntry {
-                    kind: "api_keys".into(),
-                    field: "quota_profile".into(),
-                    count: 3,
-                }]
+                vec![
+                    PartialCompatEntry {
+                        kind: "api_keys".into(),
+                        field: "quota_profile".into(),
+                        count: 3,
+                        resource_ids: vec!["k-1".into(), "k-2".into(), "k-3".into()],
+                    },
+                    PartialCompatEntry {
+                        kind: "models".into(),
+                        field: "future_knob".into(),
+                        count: 2,
+                        resource_ids: Vec::new(),
+                    },
+                ]
             }));
         send(&plain_client(), &cfg, 7).await.unwrap();
 
@@ -949,7 +962,13 @@ managed:
         assert_eq!(
             body["partially_compatible_resources"],
             serde_json::json!([
-                {"kind": "api_keys", "field": "quota_profile", "count": 3}
+                {
+                    "kind": "api_keys",
+                    "field": "quota_profile",
+                    "count": 3,
+                    "resource_ids": ["k-1", "k-2", "k-3"],
+                },
+                {"kind": "models", "field": "future_knob", "count": 2},
             ]),
         );
     }
