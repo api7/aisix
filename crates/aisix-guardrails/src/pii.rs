@@ -382,6 +382,12 @@ impl PiiRule {
                         out.push(span);
                         span.1
                     }
+                    // A rejected match of a rule with an extent may have
+                    // taken in the start of a value right after it.
+                    None if self.extent.is_some() => text[g.start()..]
+                        .chars()
+                        .next()
+                        .map_or(g.end(), |c| g.start() + c.len_utf8()),
                     None => g.end(),
                 };
                 prev_end = Some(next);
@@ -1127,6 +1133,20 @@ fn token_boundary(text: &str, mut cut: usize) -> usize {
     cut
 }
 
+/// Start of a grouped IBAN or spaced UK National Insurance number that may
+/// still be being written at the end of `text`, whose first groups alone
+/// match no detector and do not look like one token; `text.len()` when none.
+fn open_grouped_value(text: &str) -> usize {
+    use std::sync::LazyLock;
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?-u:\b)(?:[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{1,4})*|[A-Z]{2}(?: [0-9]{2}){0,3}(?: [0-9]| [A-D])?) ?$",
+        )
+        .expect("static regex")
+    });
+    OPEN.find(text).map_or(text.len(), |m| m.start())
+}
+
 /// Offset of the first `-----BEGIN` that starts a private-key block not yet
 /// closed, or whose header is not complete yet; `text.len()` when none.
 fn open_private_key(text: &str) -> usize {
@@ -1312,7 +1332,8 @@ impl Guardrail for PiiGuardrail {
         };
         let mut cut = upto
             .min(tail_start(text, overlap))
-            .min(open_private_key(text));
+            .min(open_private_key(text))
+            .min(open_grouped_value(text));
         let mut holds = Vec::new();
         for rule in &self.rules {
             for m in &rule.matchers {
@@ -3001,5 +3022,41 @@ mod tests {
         let text = "Pay ES91 2100 0418 4502 0005 1332 FR14 2004 1010 0505 0001 3M02 606 then";
         let cut = g.stream_release_point(text, text.find("606").unwrap());
         assert!(cut <= text.find("FR14").unwrap(), "cut at {cut}");
+    }
+
+    #[test]
+    fn a_word_shaped_like_an_iban_start_does_not_hide_the_iban_after_it() {
+        let g = guardrail(vec![builtin("iban", PiiAction::Mask)]);
+        let r = g
+            .redact_input_text("Ref AB12 DE89 3704 0044 0532 0130 00 end")
+            .unwrap();
+        assert_eq!(r.text, "Ref AB12 [IBAN_REDACTED] end");
+    }
+
+    #[test]
+    fn a_grouped_value_streamed_with_no_overlap_is_masked_whole() {
+        let g = guardrail(vec![
+            builtin("iban", PiiAction::Mask),
+            builtin("uk_nino", PiiAction::Mask),
+        ])
+        .with_stream_window(8, 0);
+        for text in [
+            "Pay ES91 2100 0418 4502 0005 1332 FR14 2004 1010 0505 0001 3M02 606 then ok",
+            "Pay GB29 NWBK 6016 1331 9268 19 now",
+            "my nino is AB 12 34 56 C ok",
+        ] {
+            // Feed one char at a time, releasing what the window allows.
+            let mut out = String::new();
+            let mut pending = String::new();
+            for c in text.chars() {
+                pending.push(c);
+                let cut = g.stream_release_point(&pending, pending.len());
+                let released: String = pending.drain(..cut).collect();
+                out.push_str(&g.redact_output_text(&released).map_or(released, |r| r.text));
+            }
+            out.push_str(&g.redact_output_text(&pending).map_or(pending, |r| r.text));
+            let whole = g.redact_output_text(text).unwrap().text;
+            assert_eq!(out, whole, "{text}");
+        }
     }
 }
