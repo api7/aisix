@@ -133,7 +133,9 @@ pub(crate) fn surface_for_endpoint(endpoint: &str) -> Option<Surface> {
         "/v1/images/generations" => IMAGE_GENERATION,
         "/v1/images/edits" => IMAGE_EDIT,
         "/v1/messages" => MESSAGES,
-        "/v1/messages/count_tokens" => COUNT_TOKENS,
+        "/v1/messages/count_tokens"
+        | "/v1/responses/input_tokens"
+        | crate::gemini::COUNT_ENDPOINT => COUNT_TOKENS,
         "/v1/rerank" => RERANK,
         "/v1/systemone" => SYSTEMONE,
         "/v1/decisions" => DECISIONS,
@@ -195,6 +197,8 @@ mod tests {
             "/v1/models",
             Emits::Nothing("catalog listing; reaches no upstream and meters nothing"),
         ),
+        // The Gemini rows name their generation methods' operation; the
+        // `:countTokens` one is `gemini_methods_report_their_own_operation`'s.
         ("/v1beta/models/*model_action", Emits::Usage(CHAT)),
         (
             "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action",
@@ -211,6 +215,7 @@ mod tests {
         ("/v1/systemone", Emits::Usage(SYSTEMONE)),
         ("/v1/decisions", Emits::Usage(DECISIONS)),
         ("/v1/responses", Emits::Usage(RESPONSES)),
+        ("/v1/responses/input_tokens", Emits::Usage(COUNT_TOKENS)),
         ("/v1/audio/transcriptions", Emits::Usage(TRANSCRIPTION)),
         ("/v1/audio/translations", Emits::Usage(TRANSLATION)),
         ("/v1/audio/speech", Emits::Usage(SPEECH)),
@@ -547,6 +552,28 @@ mod tests {
                  label in surface_for_endpoint, or make the route stop metering.",
                 surface_for_endpoint(label),
             );
+        }
+    }
+
+    /// One Gemini route serves methods with two operations, told apart by
+    /// the label of the method the request path names.
+    #[test]
+    fn gemini_methods_report_their_own_operation() {
+        for prefix in [
+            "/v1beta/models",
+            "/v1beta1/projects/p/locations/l/publishers/google/models",
+        ] {
+            for (method, surface) in [
+                ("generateContent", CHAT),
+                ("streamGenerateContent", CHAT),
+                ("countTokens", COUNT_TOKENS),
+            ] {
+                let path = format!("{prefix}/m:{method}");
+                let label = crate::normalize_endpoint_label(&path);
+                assert_eq!(surface_for_endpoint(label), Some(surface), "{path}");
+                assert!(label.ends_with(method), "{path} is labelled {label}");
+                assert_eq!(crate::inbound_protocol_for_endpoint(label), "gemini");
+            }
         }
     }
 

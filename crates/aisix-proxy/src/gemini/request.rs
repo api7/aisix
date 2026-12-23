@@ -158,6 +158,29 @@ pub(super) fn contents(body: &Value) -> &[Value] {
     })
 }
 
+/// The generateContent request a countTokens body asks about: the body
+/// itself, or the one it wraps in `generateContentRequest`.
+/// <https://ai.google.dev/api/tokens#method:-models.counttokens>
+pub(super) fn counted_request(mut body: Value) -> Value {
+    let wrapped = ["generateContentRequest", "generate_content_request"]
+        .iter()
+        .find_map(|name| {
+            body.get_mut(*name)
+                .filter(|v| v.is_object())
+                .map(Value::take)
+        });
+    match wrapped {
+        Some(mut request) => {
+            // The path names the model.
+            if let Some(fields) = request.as_object_mut() {
+                fields.remove("model");
+            }
+            request
+        }
+        None => body,
+    }
+}
+
 pub(crate) fn has_execution(body: &Value) -> bool {
     field(body, "systemInstruction", "system_instruction")
         .into_iter()

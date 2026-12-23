@@ -676,8 +676,8 @@ async fn reserve_policy_layers(
 ///
 /// Keys on both identities: the caller-addressed entry is known, the
 /// dispatched target is not. Only a [`TargetGate`] with a parent asks —
-/// a routing group or semantic router on the chat, messages, count_tokens
-/// and responses loops and [`crate::routing::dispatch_with_failover`].
+/// a routing group or semantic router on the chat, messages and responses
+/// loops and [`crate::routing::dispatch_with_failover`].
 /// Ensemble panel and judge calls reserve through [`reserve_ensemble`].
 fn is_caller_facing(policy: &RateLimitPolicy, input: &ConditionInput<'_>) -> bool {
     policy.is_conditional()
@@ -750,6 +750,58 @@ pub(crate) async fn enforce(
     .await;
     refresh_remaining(state, snapshot, auth, model_rl);
     reserved
+}
+
+/// [`enforce`] for a request that only counts tokens: key budgets are
+/// checked, and no rate limit is checked or consumed at any layer. The
+/// remaining-quota gauges are refreshed as on every other model route.
+pub(crate) fn enforce_uncounted(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    model_rl: &ModelRateLimit,
+) -> Result<(), ProxyError> {
+    crate::budget::enforce_key(state, snapshot, auth)?;
+    refresh_remaining(state, snapshot, auth, Some(model_rl));
+    Ok(())
+}
+
+/// The budget half of [`TargetGate::reserve`], for the same request: refuse
+/// one attempt whose budgets are exhausted, reserving nothing.
+pub(crate) fn check_attempt_budget(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    parent: Option<RoutingParent<'_>>,
+    surface: crate::dispatch::CredentialSurface,
+    target: &aisix_core::Model,
+    client: &crate::client_ip::ClientContext,
+) -> Result<(), ProxyError> {
+    let Some(budget) = crate::budget::current_resource_gate(state) else {
+        return Ok(());
+    };
+    let key = budget
+        .checks_selected_provider_key()
+        .then(|| crate::dispatch::selected_provider_key(snapshot, target, Some(client), surface))
+        .flatten();
+    check_target_budget(&budget, auth, parent, target, key.as_deref())
+}
+
+fn check_target_budget(
+    budget: &crate::budget::BudgetGate,
+    auth: &AuthenticatedKey,
+    parent: Option<RoutingParent<'_>>,
+    target: &aisix_core::Model,
+    key: Option<&ResourceEntry<ProviderKey>>,
+) -> Result<(), ProxyError> {
+    budget.check_attempt(
+        auth,
+        parent.and_then(|p| p.tags),
+        parent.and_then(|p| p.group).and_then(|g| g.tags),
+        Some(&target.tags),
+        key,
+        parent.is_some(),
+    )
 }
 
 pub(crate) async fn refund_budget_refusal<T>(
@@ -1108,9 +1160,10 @@ async fn reserve_target_layers(
 }
 
 /// The per-target rate-limit gate of one downstream request, shared by
-/// every loop that walks a Model Group's targets (chat, messages,
-/// count_tokens, responses, and [`crate::routing::dispatch_with_failover`]
-/// for the single-shot family) so they count identically. Call
+/// every loop that walks a Model Group's targets (chat, messages, responses,
+/// and [`crate::routing::dispatch_with_failover`] for the single-shot family)
+/// so they count identically; token counting consumes no limit and has no
+/// gate. Call
 /// [`Self::reserve`] once per upstream ATTEMPT — every same-target retry
 /// included — and [`Self::refund_unserved`] on the request's failure path.
 ///
@@ -1364,15 +1417,9 @@ impl<'a> TargetGate<'a> {
         })
         .flatten();
         if let Some(budget) = budget {
-            let group_tags = self.parent.and_then(|p| p.group).and_then(|g| g.tags);
-            if let Err(error) = budget.check_attempt(
-                auth,
-                self.parent.and_then(|p| p.tags),
-                group_tags,
-                Some(&target.tags),
-                key.as_deref(),
-                !direct,
-            ) {
+            if let Err(error) =
+                check_target_budget(&budget, auth, self.parent, target, key.as_deref())
+            {
                 self.refused = true;
                 return Err(error);
             }

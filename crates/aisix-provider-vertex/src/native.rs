@@ -6,13 +6,13 @@
 //! response — JSON or Anthropic SSE — comes back as Vertex AI sent it.
 //!
 //! The Gemini ingress reaches Gemini on Vertex AI the same way, on the
-//! `google` publisher's `:generateContent` / `:streamGenerateContent`
-//! routes; this module only names the route and its credentials.
+//! `google` publisher's `:generateContent` / `:streamGenerateContent` /
+//! `:countTokens` routes; this module only names the route and its credentials.
 
 use std::time::Instant;
 
 use aisix_gateway::media_fetch::{fetch_urls, Encoding};
-use aisix_gateway::{BridgeContext, BridgeError, NativeMessages};
+use aisix_gateway::{BridgeContext, BridgeError, GeminiAction, NativeMessages};
 use aisix_provider_anthropic::platform::{self, Platform};
 use futures::StreamExt;
 use http::header::{HeaderName, HeaderValue};
@@ -72,24 +72,22 @@ impl VertexBridge {
     pub(super) async fn gemini_route(
         &self,
         ctx: &BridgeContext,
-        streaming: bool,
+        action: GeminiAction,
     ) -> Result<(aisix_gateway::url_cache::EndpointUrl, http::HeaderMap), BridgeError> {
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         let model = upstream_model(ctx)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
         validate_url_token("upstream_id", model)?;
-        let (action, method) = if streaming {
-            (
-                "vertex/gemini-stream-generate",
-                "streamGenerateContent?alt=sse",
-            )
-        } else {
-            ("vertex/gemini-generate", "generateContent")
+        let (cache_row, query) = match action {
+            GeminiAction::Generate => ("vertex/gemini-generate", ""),
+            GeminiAction::Stream => ("vertex/gemini-stream-generate", "?alt=sse"),
+            GeminiAction::CountTokens => ("vertex/gemini-count-tokens", ""),
         };
+        let method = action.method();
         let url = aisix_gateway::url_cache::cached_model_endpoint_url(
             self.url_cache_key(ctx),
-            action,
+            cache_row,
             model,
             &[
                 ctx.provider_key.api_base.as_deref().unwrap_or(""),
@@ -100,7 +98,7 @@ impl VertexBridge {
                 let base =
                     self.resolve_api_base(&creds.region, ctx.provider_key.api_base.as_deref())?;
                 Ok::<_, BridgeError>(format!(
-                    "{base}/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:{method}",
+                    "{base}/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:{method}{query}",
                     project = creds.project,
                     region = creds.region,
                 ))

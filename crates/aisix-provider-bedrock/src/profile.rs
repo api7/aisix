@@ -63,16 +63,6 @@ pub(crate) fn resolved(model_id: &str) -> Option<Arc<str>> {
         .cloned()
 }
 
-/// Whether a lookup of `model_id` with this key failed and is not retried
-/// yet.
-pub(crate) fn held_back(provider_key: &ProviderKey, model_id: &str) -> bool {
-    FAILED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&(model_id.to_string(), key_fingerprint(provider_key)))
-        .is_some_and(|at| at.elapsed() < RETRY_AFTER)
-}
-
 /// Which credentials a failed lookup used.
 fn key_fingerprint(provider_key: &ProviderKey) -> u64 {
     use std::hash::{Hash, Hasher};

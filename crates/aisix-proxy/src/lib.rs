@@ -175,6 +175,10 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/v1/systemone", post(decisions::systemone))
         .route("/v1/decisions", post(decisions::decisions))
         .route("/v1/responses", post(responses::responses))
+        .route(
+            "/v1/responses/input_tokens",
+            post(count_tokens::input_tokens),
+        )
         .route("/v1/audio/transcriptions", post(audio::transcriptions))
         .route("/v1/audio/translations", post(audio::translations))
         .route("/v1/audio/speech", post(audio::speech))
@@ -419,12 +423,8 @@ fn apply_shared_proxy_layers(
 /// allowlist in sync with the routes registered in `build_router`; any
 /// unrecognized path (including unmatched 404s) maps to `"other"`.
 fn normalize_endpoint_label(path: &str) -> &'static str {
-    if let Some((_, stream)) = gemini::path(path) {
-        return if stream {
-            gemini::STREAM_ENDPOINT
-        } else {
-            gemini::ENDPOINT
-        };
+    if let Some((_, action)) = gemini::path(path) {
+        return gemini::endpoint(action);
     }
     match path {
         "/v1beta/models/*model_action"
@@ -447,6 +447,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
         "/v1/systemone" => "/v1/systemone",
         "/v1/decisions" => "/v1/decisions",
         "/v1/responses" => "/v1/responses",
+        "/v1/responses/input_tokens" => "/v1/responses/input_tokens",
         "/v1/audio/transcriptions" => "/v1/audio/transcriptions",
         "/v1/audio/translations" => "/v1/audio/translations",
         "/v1/audio/speech" => "/v1/audio/speech",
@@ -509,7 +510,10 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
 /// Shared by the in-flight gauge and the detailed request families
 /// (`request_metrics`) so the two can't disagree.
 fn inbound_protocol_for_endpoint(endpoint: &str) -> &'static str {
-    if matches!(endpoint, gemini::ENDPOINT | gemini::STREAM_ENDPOINT) {
+    if matches!(
+        endpoint,
+        gemini::ENDPOINT | gemini::STREAM_ENDPOINT | gemini::COUNT_ENDPOINT
+    ) {
         "gemini"
     } else if endpoint == "/v1/messages" || endpoint == "/v1/messages/count_tokens" {
         "anthropic"

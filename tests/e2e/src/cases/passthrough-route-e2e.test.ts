@@ -582,15 +582,17 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     });
     const proxy = new ProxyClient(app.proxyUrl, login);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
-    for (const [i, action] of ["generateContent", "streamGenerateContent"].entries()) {
-      const suffix = "/upstream-alias:" + action;
-      const res = await fetch(app.proxyUrl + prefixes[i] + suffix, {
-        method: "POST", headers: { "content-type": "application/json", "x-route-login": login },
-        body: JSON.stringify({ contents: [{ parts: [{ text: "hello" }] }] }),
-      });
-      expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ routed: "gemini-mount" });
-      expect(upstream.receivedRequests.at(-1)?.path).toBe("/existing" + suffix);
+    for (const prefix of prefixes) {
+      for (const action of ["generateContent", "streamGenerateContent", "countTokens"]) {
+        const suffix = "/upstream-alias:" + action;
+        const res = await fetch(app.proxyUrl + prefix + suffix, {
+          method: "POST", headers: { "content-type": "application/json", "x-route-login": login },
+          body: JSON.stringify({ contents: [{ parts: [{ text: "hello" }] }] }),
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ routed: "gemini-mount" });
+        expect(upstream.receivedRequests.at(-1)?.path).toBe("/existing" + suffix);
+      }
     }
   });
 

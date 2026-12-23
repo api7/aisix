@@ -127,6 +127,70 @@ fn declared_messages_base(ctx: &BridgeContext) -> &str {
         .unwrap_or("")
 }
 
+/// The Anthropic Messages body a chat request becomes for a token count: the
+/// conversion the chat call to the same upstream takes. `platform` names a
+/// platform serving Claude (as in [`MediaUrls::Refused`]); `None` is an
+/// Anthropic-wire upstream.
+///
+/// The caller applies the provider key's body overrides, then
+/// [`retain_counted_fields`].
+pub async fn count_tokens_body(
+    req: std::borrow::Cow<'_, ChatFormat>,
+    ctx: &BridgeContext,
+    platform: Option<&'static str>,
+) -> Result<serde_json::Value, BridgeError> {
+    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+    let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+    let upstream = upstream_model(ctx)?;
+    let (urls, reads_claude_state, mid_system) = match platform {
+        Some(name) => (
+            MediaUrls::Refused(name),
+            true,
+            crate::wire::keeps_mid_system(&ctx.model),
+        ),
+        None => {
+            let url = messages_url(ctx)?;
+            (
+                MediaUrls::Accepted,
+                is_anthropic_api(&url),
+                keeps_mid_system(&url, &ctx.model),
+            )
+        }
+    };
+    let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
+        anthropic_needs_fetch(m, urls)
+    })
+    .await?;
+    let (system, messages) =
+        split_system_with(&req, reads_claude_state, mid_system, urls, &fetched)
+            .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+    let body = build_request(&req, upstream, system, messages, false)?;
+    serde_json::to_value(&body)
+        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))
+}
+
+/// Drop the fields of a Messages body that only shape generation, which
+/// token counting refuses.
+pub fn retain_counted_fields(body: &mut serde_json::Value) {
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|name, _| COUNTED_FIELDS.contains(&name.as_str()));
+    }
+}
+
+/// The request fields Anthropic's token counting takes.
+/// <https://platform.claude.com/docs/en/api/messages-count-tokens>
+const COUNTED_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "output_config",
+    "mcp_servers",
+    "context_management",
+];
+
 /// The verbatim `/v1/messages` and `count_tokens` passthrough builds its
 /// URL without this bridge, through `resolve_base_url_for` in
 /// `aisix-proxy`'s dispatch module; its `falls_back_to_anthropic_default`

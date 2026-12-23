@@ -1064,7 +1064,7 @@ pub struct SemanticConfig {
     /// in `guardrail_scores`, including the requests this guardrail
     /// allowed. Not every surface can produce that sample. `/a2a`,
     /// `rerank`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos`,
-    /// `/v1/audio/speech` and `/v1/messages/count_tokens` run the INPUT
+    /// `/v1/audio/speech` and the token-counting endpoints run the INPUT
     /// hook only, so an output-hook row scores nothing on them (audio
     /// transcription and translation do run both); `/a2a` also resolves no
     /// model and no MCP server, so only a row attached at the

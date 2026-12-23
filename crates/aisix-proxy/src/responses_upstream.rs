@@ -29,6 +29,7 @@ use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
 };
 use aisix_gateway::tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling};
+use aisix_gateway::url_cache::EndpointUrl;
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
     ChatMessage, ChatResponse, FinishReason, Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
@@ -129,10 +130,7 @@ impl ResponsesChatBridge {
         streaming: bool,
     ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
         let pk = &ctx.provider_key;
-        let model = ctx
-            .model
-            .upstream_model()
-            .ok_or_else(|| BridgeError::InvalidUpstreamConfig("model.model_name missing".into()))?;
+        let model = upstream_model(ctx)?;
         let (req, legacy) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
@@ -144,7 +142,7 @@ impl ResponsesChatBridge {
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
         drop(body);
 
-        let (url, (auth_name, auth_value)) = if self.azure {
+        let (url, auth) = if self.azure {
             let url = aisix_provider_azure_openai::endpoint_url(
                 &ctx.provider_key_id,
                 pk,
@@ -154,46 +152,9 @@ impl ResponsesChatBridge {
             let credential = aisix_provider_azure_openai::resolve_credential(&pk.api_key).await?;
             (url, aisix_provider_azure_openai::auth_header(&credential)?)
         } else {
-            let url = aisix_gateway::url_cache::cached_endpoint_url(
-                &ctx.provider_key_id,
-                "proxy/responses",
-                &crate::dispatch::pk_surface_url_fingerprint(pk, ApiSurface::Responses),
-                || {
-                    let base = crate::dispatch::resolve_base_url_for(pk, ApiSurface::Responses)
-                        .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
-                    Ok::<_, BridgeError>(crate::dispatch::build_openai_url(&base, "/responses"))
-                },
-            )?;
-            let key = crate::dispatch::require_api_key(pk, &ctx.model)
-                .map_err(|e| BridgeError::InvalidUpstreamCredentials(e.to_string()))?;
-            let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-                BridgeError::InvalidUpstreamCredentials(
-                    "provider_key.api_key contains invalid header characters".into(),
-                )
-            })?;
-            auth.set_sensitive(true);
-            (url, (header::AUTHORIZATION, auth))
+            openai_route(ctx, "proxy/responses", "/responses")?
         };
-
-        let mut headers = HeaderMap::new();
-        headers.insert(auth_name.clone(), auth_value);
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        headers.insert(
-            HeaderName::from_static("x-aisix-request-id"),
-            HeaderValue::from_str(&ctx.request_id)
-                .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
-        );
-        if streaming {
-            headers.insert(
-                header::ACCEPT,
-                HeaderValue::from_static("text/event-stream"),
-            );
-        }
-        aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
-            .note_auth_source(auth_name.as_str());
+        let headers = request_headers(ctx, auth, streaming)?;
 
         let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
         let mut request = url.post_on(&client).headers(headers).body(bytes);
@@ -219,6 +180,199 @@ impl ResponsesChatBridge {
         })
         .await)
     }
+}
+
+/// `path` on the key's OpenAI Responses base, and its bearer credential.
+fn openai_route(
+    ctx: &BridgeContext,
+    cache_row: &'static str,
+    path: &str,
+) -> Result<(EndpointUrl, (HeaderName, HeaderValue)), BridgeError> {
+    let pk = &ctx.provider_key;
+    let url = aisix_gateway::url_cache::cached_endpoint_url(
+        &ctx.provider_key_id,
+        cache_row,
+        &crate::dispatch::pk_surface_url_fingerprint(pk, ApiSurface::Responses),
+        || {
+            let base = crate::dispatch::resolve_base_url_for(pk, ApiSurface::Responses)
+                .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
+            Ok::<_, BridgeError>(crate::dispatch::build_openai_url(&base, path))
+        },
+    )?;
+    let key = crate::dispatch::require_api_key(pk, &ctx.model)
+        .map_err(|e| BridgeError::InvalidUpstreamCredentials(e.to_string()))?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+        BridgeError::InvalidUpstreamCredentials(
+            "provider_key.api_key contains invalid header characters".into(),
+        )
+    })?;
+    auth.set_sensitive(true);
+    Ok((url, (header::AUTHORIZATION, auth)))
+}
+
+fn request_headers(
+    ctx: &BridgeContext,
+    (auth_name, auth_value): (HeaderName, HeaderValue),
+    streaming: bool,
+) -> Result<HeaderMap, BridgeError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(auth_name.clone(), auth_value);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-aisix-request-id"),
+        HeaderValue::from_str(&ctx.request_id)
+            .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
+    );
+    if streaming {
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+    }
+    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
+        .note_auth_source(auth_name.as_str());
+    Ok(headers)
+}
+
+// ─── Token counting ─────────────────────────────────────────────────────────
+
+/// A vendor whose API counts a Responses request at
+/// `/responses/input_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountApi {
+    OpenAi,
+    Mistral,
+}
+
+impl CountApi {
+    /// The vendor whose own API host `host` is.
+    pub(crate) fn of_host(host: &str) -> Option<Self> {
+        match host {
+            "api.openai.com" => Some(Self::OpenAi),
+            "api.mistral.ai" => Some(Self::Mistral),
+            _ if host.ends_with(".api.openai.com") => Some(Self::OpenAi),
+            _ => None,
+        }
+    }
+
+    /// Whether the count takes the Responses field `name`: the ones that
+    /// make up the prompt. OpenAI refuses a request carrying any other.
+    /// <https://platform.openai.com/docs/api-reference/responses/input-tokens>
+    fn takes(self, name: &str) -> bool {
+        matches!(
+            name,
+            "model" | "input" | "instructions" | "tools" | "tool_choice" | "text"
+        ) || self == Self::OpenAi
+            && matches!(
+                name,
+                "conversation"
+                    | "previous_response_id"
+                    | "parallel_tool_calls"
+                    | "reasoning"
+                    | "truncation"
+            )
+    }
+
+    /// Count a chat request, as the Responses request it converts to.
+    pub(crate) async fn count_chat(
+        self,
+        req: Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        let model = upstream_model(ctx)?;
+        let (req, _) = legacy_functions_as_tools(req)?;
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let mut body = build_request(&req, model, &ctx.provider_key_id, false);
+        drop(req);
+        // A summary is output, and asking for one is refused on accounts
+        // that may still count.
+        if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.remove("summary");
+            if reasoning.is_empty() {
+                body.as_object_mut().and_then(|b| b.remove("reasoning"));
+            }
+        }
+        Self::apply_overrides(&mut body, ctx);
+        if let Some(fields) = body.as_object_mut() {
+            fields.retain(|name, _| self.takes(name));
+        }
+        self.send(body, ctx).await
+    }
+
+    /// Count a Responses request as its caller sent it, `model` aside: a
+    /// field OpenAI does not take is OpenAI's to refuse. Fields the key's
+    /// overrides add for generation are not sent, and neither is one
+    /// Mistral has no place for.
+    pub(crate) async fn count_native(
+        self,
+        body: &Value,
+        ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        let mut outbound = body.clone();
+        if let Some(fields) = outbound.as_object_mut() {
+            fields.insert("model".into(), upstream_model(ctx)?.into());
+        }
+        // A Gemini thought signature riding in a call id is for Gemini only.
+        if let Some(input) = outbound.get_mut("input") {
+            aisix_gateway::tool_calls::strip_thought_signatures_in_body(input);
+        }
+        Self::apply_overrides(&mut outbound, ctx);
+        if let Some(fields) = outbound.as_object_mut() {
+            fields.retain(|name, _| {
+                self.takes(name) || (self == Self::OpenAi && body.get(name).is_some())
+            });
+        }
+        self.send(outbound, ctx).await
+    }
+
+    fn apply_overrides(body: &mut Value, ctx: &BridgeContext) {
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_provider_openai::overrides::apply_request_body_overrides(body, r);
+        }
+    }
+
+    async fn send(self, body: Value, ctx: &BridgeContext) -> Result<u64, BridgeError> {
+        let bytes =
+            aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
+        drop(body);
+        let (url, auth) = openai_route(
+            ctx,
+            "proxy/responses/input_tokens",
+            "/responses/input_tokens",
+        )?;
+        let headers = request_headers(ctx, auth, false)?;
+        let client =
+            crate::http_client::client_for(ctx.provider_key.upstream_connection().as_ref());
+        let mut request = url.post_on(&client).headers(headers).body(bytes);
+        if let Some(deadline) = ctx.deadline {
+            request = request.timeout(deadline);
+        }
+        let started = Instant::now();
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started))?;
+        let resp = aisix_gateway::tap_upstream_response(resp);
+        if !resp.status().is_success() {
+            return Err(crate::dispatch::held_route_http_error(false, resp).await);
+        }
+        let answer: Value = aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI).await?;
+        answer
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                BridgeError::UpstreamDecode("token count answer carries no input_tokens".into())
+            })
+    }
+}
+
+fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
+    ctx.model
+        .upstream_model()
+        .ok_or_else(|| BridgeError::InvalidUpstreamConfig("model.model_name missing".into()))
 }
 
 // ─── Request ────────────────────────────────────────────────────────────────

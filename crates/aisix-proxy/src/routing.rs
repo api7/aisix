@@ -144,8 +144,8 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
 ///
 /// Kept in one place because the endpoint family had already drifted:
 /// `/v1/chat/completions` wrote this line on both its branches while
-/// `/v1/messages`, `/v1/responses` and `/v1/messages/count_tokens`
-/// emitted nothing at all on a failed attempt, at any level.
+/// `/v1/messages`, `/v1/responses` and token counting emitted
+/// nothing at all on a failed attempt, at any level.
 ///
 /// The status list is on the line because the retry/failover decision is
 /// not reconstructable without it. A group configured to fail over on an
@@ -636,6 +636,7 @@ where
             source_ip: &client.source_ip,
             context_origin: None,
             target_filter: None,
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -1447,22 +1448,14 @@ pub(crate) fn filter_attempt_models(
 pub(crate) enum TargetFilter<'a> {
     Chat,
     Messages,
-    Responses {
-        additional_tools: bool,
-    },
+    Responses { additional_tools: bool },
     Gemini(&'a (dyn Fn(&Model) -> bool + Sync)),
-    /// `/v1/messages/count_tokens`: admits a target the handler can count
-    /// on, and with none left refuses with its 400 naming `model_name`.
-    CountTokens {
-        counts: &'a (dyn Fn(&Model) -> bool + Sync),
-        model_name: &'a str,
-    },
 }
 
 impl TargetFilter<'_> {
     pub(crate) fn admits(self, snapshot: &AisixSnapshot, model: &Model) -> bool {
         use crate::dispatch::{self, ChatUpstream};
-        if let Self::Gemini(admits) | Self::CountTokens { counts: admits, .. } = self {
+        if let Self::Gemini(admits) = self {
             return admits(model);
         }
         let key = model
@@ -1483,14 +1476,13 @@ impl TargetFilter<'_> {
             Self::Responses { additional_tools } => {
                 dispatch::responses_served_natively_with(model, Some(&key.value), additional_tools)
             }
-            Self::Chat | Self::Gemini(_) | Self::CountTokens { .. } => false,
+            Self::Chat | Self::Gemini(_) => false,
         }
     }
 
     pub(crate) fn unavailable(self) -> ProxyError {
         match self {
             Self::Gemini(_) => crate::gemini::unsupported_target(),
-            Self::CountTokens { model_name, .. } => crate::count_tokens::not_countable(model_name),
             _ => ProxyError::ProviderUnavailable,
         }
     }
@@ -1523,6 +1515,9 @@ pub(crate) struct RoutingRequest<'a> {
     pub context_origin: Option<&'a crate::context_pin::PinOrigin>,
     /// Only compatible targets participate in balancing and consume fallback slots.
     pub target_filter: Option<TargetFilter<'a>>,
+    /// The request only counts tokens. It selects as the generation request
+    /// it stands for would, but on balancing state of its own.
+    pub counting: bool,
     /// The request's budget gate. A target whose provider key's budget is
     /// exhausted is not a candidate, and a direct model on one is refused.
     /// `None` only in tests that exercise no budget.
@@ -1742,16 +1737,12 @@ pub(crate) fn resolve_attempt_models(
     } else {
         String::new()
     };
-    // The balancing state is reset whenever a group's member set changes,
-    // and count_tokens sees only the members that can count — a narrower
-    // set than every other endpoint sees in a mixed group. Kept apart, so
-    // a client interleaving counts with real requests does not reset the
-    // rotation those requests are balanced by.
-    let balancing_key = match req.target_filter {
-        Some(TargetFilter::CountTokens { .. }) => {
-            std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
-        }
-        _ => std::borrow::Cow::Borrowed(virtual_name),
+    // Clients send counts in bursts beside their real requests. Kept apart,
+    // a count neither advances nor resets the rotation those are balanced by.
+    let balancing_key = if req.counting {
+        std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
+    } else {
+        std::borrow::Cow::Borrowed(virtual_name)
     };
     let names = routing_registry.pick_targets(&balancing_key, routing, &hash_key);
     if names.is_empty() {
@@ -2398,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn count_tokens_does_not_reset_the_rotation_other_endpoints_balance_by() {
+    fn counting_does_not_advance_the_rotation_other_endpoints_balance_by() {
         let snap = ip_snapshot(&[("a", None), ("b", None), ("c", None)]);
         let mut group: Model = serde_json::from_value(serde_json::json!({
             "display_name": "group",
@@ -2417,8 +2408,7 @@ mod tests {
         let registry = RoutingRegistry::new();
         let status = crate::ModelRuntimeStatusTracker::new();
         let pricing = LivePricingIndex::new();
-        let counts = |m: &Model| m.display_name != "a";
-        let resolve = |target_filter| {
+        let resolve = |counting| {
             resolve_attempt_models(
                 &registry,
                 &status,
@@ -2428,7 +2418,7 @@ mod tests {
                 "g-1",
                 &group,
                 RoutingRequest {
-                    target_filter,
+                    counting,
                     ..RoutingRequest::default()
                 },
             )
@@ -2437,14 +2427,10 @@ mod tests {
                 .display_name
                 .clone()
         };
-        let count_tokens = Some(TargetFilter::CountTokens {
-            counts: &counts,
-            model_name: "group",
-        });
         let mut firsts = Vec::new();
         for _ in 0..3 {
-            firsts.push(resolve(None));
-            resolve(count_tokens);
+            firsts.push(resolve(false));
+            resolve(true);
         }
         assert_eq!(firsts, vec!["a", "b", "c"]);
     }

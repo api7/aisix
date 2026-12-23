@@ -88,7 +88,7 @@ impl DispatchFailure {
 use crate::answer_finish::{complete_chunks, complete_frames, AnswerFinish};
 use crate::cooldown::decide_cooldown;
 
-enum ChatTarget<'a> {
+pub(crate) enum ChatTarget<'a> {
     Bridge(Arc<dyn aisix_gateway::Bridge>),
     /// The Gemini ingress body, forwarded natively: to the key's Gemini API
     /// when `platform` is `None`, else to that bridge's own Gemini routes.
@@ -99,7 +99,7 @@ enum ChatTarget<'a> {
 }
 
 impl<'a> ChatTarget<'a> {
-    fn resolve(
+    pub(crate) fn resolve(
         state: &ProxyState,
         model: &aisix_core::Model,
         key: &aisix_core::ProviderKey,
@@ -1916,13 +1916,14 @@ async fn dispatch(
             } else {
                 crate::routing::TargetFilter::Chat
             }),
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
             metadata: req.extra.get("metadata"),
-            create_pins: true,
+            updates_pins: true,
         },
     )
     .await
@@ -8343,7 +8344,7 @@ mod complete_on_drop_tests {
     /// AISIX-Cloud#1074: a stream that ended with no upstream usage
     /// fills prompt + completion from the estimator and flags the
     /// completion. Expected prompt: 3 per-message + "user" (1) +
-    /// "Hello" (1) + 3 reply priming = 8 (cl100k fallback encoding);
+    /// "Hello" (1) + 3 reply priming = 8 (o200k fallback encoding);
     /// completion: "Hello world" = 2.
     #[test]
     fn estimator_fills_missing_usage_at_drop() {
@@ -8671,7 +8672,7 @@ mod complete_on_drop_tests {
 
     /// #796: the shared ensemble sub-call estimator fills a fully-missing
     /// usage block — prompt from the sub-call's request (one user "Hello"
-    /// = 8 in the cl100k fallback), completion from its answer text
+    /// = 8 in the o200k fallback), completion from its answer text
     /// ("Hello world" = 2) — and flags it.
     #[test]
     fn estimate_subcall_fills_missing_usage() {

@@ -67,6 +67,11 @@ const REQUEST = ["proxy_requests", "e2e_downstream"] as const;
 const LLM = [...REQUEST, "llm_requests"] as const;
 /** A model route whose terminal attempt was dispatched. */
 const MODEL_ROUTE = [...LLM, "e2e_upstream", "deployment", "ratelimit_remaining"] as const;
+/**
+ * A token count: not inference, so outside the LLM families, and no rate limit
+ * applies, so the remaining quota it reports is the one before it.
+ */
+const COUNT_ROUTE = [...REQUEST, "e2e_upstream", "deployment"] as const;
 
 // ── Mock upstream: one server answering every OpenAI-shaped path ─────────────
 
@@ -418,11 +423,11 @@ describe("every proxy route emits every per-request metric family", () => {
       modelPath: "/v1beta1/projects/local/locations/us-central1/publishers/google/models/par-chat",
     },
   ].flatMap(({ route, modelPath }) =>
-    ["generateContent", "streamGenerateContent"].map((action) => ({
+    ["generateContent", "streamGenerateContent", "countTokens"].map((action) => ({
       route,
       path: `${modelPath}:${action}`,
       endpoint: `/v1beta/models/:model:${action}`,
-      stream: action === "streamGenerateContent",
+      action,
     })),
   );
 
@@ -445,14 +450,19 @@ describe("every proxy route emits every per-request metric family", () => {
       drive: async () =>
         void (await postJson("/v1/chat/completions", { model: "par-chat", stream: true, stream_options: { include_usage: true }, messages: [{ role: "user", content: "hi" }] })),
     },
-    ...geminiCalls.map(({ route, path, endpoint, stream }): Row => ({
+    ...geminiCalls.map(({ route, path, endpoint, action }): Row => ({
       route,
       name: path,
       endpoint,
       protocols: { inbound_protocol: "gemini", upstream_protocol: "openai" },
       model: "par-chat",
-      families: stream ? [...MODEL_ROUTE, "tokens", "ttft"] : [...MODEL_ROUTE, "tokens"],
-      drive: async () => void (await postJson(stream ? `${path}?alt=sse` : path, {
+      families: {
+        generateContent: [...MODEL_ROUTE, "tokens"],
+        streamGenerateContent: [...MODEL_ROUTE, "tokens", "ttft"],
+        // Counted by the gateway: no deployment called, no tokens consumed.
+        countTokens: [...REQUEST],
+      }[action]! as Family[],
+      drive: async () => void (await postJson(action === "streamGenerateContent" ? `${path}?alt=sse` : path, {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],
       })),
     })),
@@ -513,9 +523,17 @@ describe("every proxy route emits every per-request metric family", () => {
       name: "count_tokens",
       endpoint: "/v1/messages/count_tokens",
       model: "par-claude",
-      families: [...MODEL_ROUTE],
+      families: [...COUNT_ROUTE],
       drive: async () =>
         void (await postJson("/v1/messages/count_tokens", { model: "par-claude", messages: [{ role: "user", content: "hi" }] }, { "anthropic-version": "2023-06-01" })),
+    },
+    {
+      route: "/v1/responses/input_tokens",
+      name: "input_tokens",
+      endpoint: "/v1/responses/input_tokens",
+      model: "par-claude",
+      families: [...COUNT_ROUTE],
+      drive: async () => void (await postJson("/v1/responses/input_tokens", { model: "par-claude", input: "hi" })),
     },
     {
       route: "/v1/rerank",
@@ -904,6 +922,7 @@ describe("every proxy route emits every per-request metric family", () => {
     ["POST", "/v1/images/edits", "/v1/images/edits"],
     ["POST", "/v1/messages", "/v1/messages"],
     ["POST", "/v1/messages/count_tokens", "/v1/messages/count_tokens"],
+    ["POST", "/v1/responses/input_tokens", "/v1/responses/input_tokens"],
     ["POST", "/v1/rerank", "/v1/rerank"],
     ["POST", "/v1/systemone", "/v1/systemone"],
     ["POST", "/v1/decisions", "/v1/decisions"],

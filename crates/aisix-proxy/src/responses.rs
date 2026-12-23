@@ -744,13 +744,14 @@ async fn dispatch(
             target_filter: Some(crate::routing::TargetFilter::Responses {
                 additional_tools: declares_additional_tools,
             }),
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
             metadata: body.get("metadata"),
-            create_pins: true,
+            updates_pins: true,
         },
     )
     .await;
@@ -1078,7 +1079,7 @@ async fn dispatch(
 /// message. Roles are preserved so the guardrail's user-vs-all message
 /// selection behaves the same as on /v1/chat/completions.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
-fn responses_input_to_chat(model: &str, body: &Value) -> ChatFormat {
+pub(crate) fn responses_input_to_chat(model: &str, body: &Value) -> ChatFormat {
     let mut messages = Vec::new();
 
     if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str()) {
@@ -2458,6 +2459,29 @@ async fn responses_to_target(
     }
 }
 
+/// The chat request a Responses body becomes for `model`, a target without a
+/// native Responses API. `/v1/responses` sends it and
+/// `/v1/responses/input_tokens` counts it.
+pub(crate) fn inbound_chat(
+    requested_model: &str,
+    body: &Value,
+    model: &aisix_core::Model,
+    provider_key_id: &str,
+    envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
+) -> ChatFormat {
+    // A rewritten body is a whole-request copy, dropped with this frame.
+    let outbound_body = crate::effort_mapping::responses_request(body, model);
+    let mut chat = crate::responses_bridge::responses_request_to_chat(
+        requested_model,
+        outbound_body.as_ref(),
+        provider_key_id,
+        envelope_key,
+    );
+    chat.thoughts_requested =
+        aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
+    chat
+}
+
 /// Dispatch one non-OpenAI target by bridging the Responses-API request
 /// through the gateway's canonical [`ChatFormat`] and the provider
 /// [`Bridge`](aisix_gateway::Bridge), then re-encoding the response back
@@ -2531,18 +2555,13 @@ async fn responses_cross_provider_to_target(
     // Faithful Responses → ChatFormat transform; `chat.model` stays the
     // operator-facing name so the bridge re-resolves the upstream id via
     // `ctx.model.upstream_model()` exactly like chat.rs.
-    let outbound_body = crate::effort_mapping::responses_request(body, model);
-    let mut chat = crate::responses_bridge::responses_request_to_chat(
+    let chat = inbound_chat(
         requested_model,
-        outbound_body.as_ref(),
+        body,
+        model,
         &provider_key_id,
         envelope_key.as_ref(),
     );
-    chat.thoughts_requested =
-        aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
-    // A rewritten body is a whole-request copy; the translation above is
-    // all this attempt needs from it.
-    drop(outbound_body);
     // `custom` tools and namespace sub-tools travel upstream as plain
     // function tools, so only the request's own tool list can tell the
     // reply translators which item each of the model's calls goes back as;
@@ -3105,7 +3124,7 @@ async fn responses_cross_provider_to_target(
 /// The request a bridged attempt captures for content export: the client's
 /// body without the carried-state envelopes it replays, which are opaque
 /// state rather than prompt.
-fn captured_request(body: &Value) -> String {
+pub(crate) fn captured_request(body: &Value) -> String {
     let stripped = crate::responses_affinity::strip_state_envelopes(body);
     serde_json::to_string(stripped.as_ref().unwrap_or(body)).unwrap_or_default()
 }

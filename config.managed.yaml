@@ -176,7 +176,8 @@ proxy:
   #     match: "^/mcp-servers/([^/]+)/mcp$"
   #     rewrite: "/mcp/$1"
   # Send debug response headers on /v1/chat/completions, /v1/messages,
-  # /v1/messages/count_tokens, /v1/responses and the Gemini endpoints:
+  # /v1/messages/count_tokens, /v1/responses, /v1/responses/input_tokens and
+  # the Gemini endpoints:
   # x-aisix-call-id, x-aisix-served-by (the routing target that answered),
   # x-aisix-route (the semantic route that matched) and, where the response
   # cache applies (chat completions and Gemini), x-aisix-cache /
@@ -322,7 +323,7 @@ upstream:
   # media_fetch:
   #   enabled: true
   #   max_bytes: 52428800
-  # Bedrock Mantle, where count_tokens for a Claude model bedrock-runtime
+  # Bedrock Mantle, where a token count for a Claude model bedrock-runtime
   # cannot count is retried. null derives https://bedrock-mantle.{region}.api.aws
   # from the provider key's region. See config.example.yaml.
   # bedrock:

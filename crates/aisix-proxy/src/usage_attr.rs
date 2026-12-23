@@ -940,7 +940,7 @@ pub(crate) fn emit_failed_attempts(
 }
 
 /// [`emit_failed_attempts`] for a route whose callers speak a protocol
-/// other than OpenAI's — `/v1/messages/count_tokens` records `anthropic`.
+/// other than OpenAI's, which a token count takes from its endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed_attempts_as(
     state: &ProxyState,

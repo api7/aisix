@@ -299,6 +299,25 @@ fn timeout_cause_suffix(cause: &str) -> String {
     }
 }
 
+/// A method of a Gemini model resource (`models/{model}:{method}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiAction {
+    Generate,
+    Stream,
+    CountTokens,
+}
+
+impl GeminiAction {
+    /// The method name, as the last path segment spells it.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Generate => "generateContent",
+            Self::Stream => "streamGenerateContent",
+            Self::CountTokens => "countTokens",
+        }
+    }
+}
+
 /// An operation or output a bridge may be unable to provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeCapability {
@@ -318,6 +337,8 @@ pub enum BridgeCapability {
     /// [`Bridge::gemini_generate_content_route`] — the Gemini
     /// `generateContent` wire served on the platform's own Gemini routes.
     GeminiGenerateContent,
+    /// [`Bridge::count_chat_tokens`] — token counting for a chat request.
+    TokenCounting,
 }
 
 impl BridgeCapability {
@@ -331,6 +352,7 @@ impl BridgeCapability {
             Self::AnthropicMessages => "Anthropic messages",
             Self::ChatAudioOutput => "Chat Completions audio output",
             Self::GeminiGenerateContent => "Gemini generateContent",
+            Self::TokenCounting => "token counting",
         }
     }
 }
@@ -1591,13 +1613,6 @@ pub trait Bridge: Send + Sync + 'static {
     /// bridge whose ids always name their model keeps the default no-op.
     async fn prepare_model(&self, _provider_key: &ProviderKey, _upstream_model: &str) {}
 
-    /// Whether `upstream_model` names no model until [`Bridge::prepare_model`]
-    /// has resolved it, so a decision keyed on it cannot be made yet. A
-    /// preparation that failed and is not retried yet awaits nothing.
-    fn awaits_preparation(&self, _provider_key: &ProviderKey, _upstream_model: &str) -> bool {
-        false
-    }
-
     /// Whether `upstream_model` is a Claude model this platform serves on
     /// its own Anthropic Messages routes, so `/v1/messages` reaches it
     /// through [`Bridge::anthropic_messages`] rather than the chat
@@ -1632,6 +1647,20 @@ pub trait Bridge: Send + Sync + 'static {
         ))
     }
 
+    /// The input tokens of a chat request, counted by the platform's own
+    /// token-counting API over the request [`Bridge::chat_cow`] would send
+    /// it. For a platform's Claude models the count goes through
+    /// [`Bridge::anthropic_count_tokens`] instead.
+    async fn count_chat_tokens(
+        &self,
+        _req: std::borrow::Cow<'_, ChatFormat>,
+        _ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        Err(BridgeError::UnsupportedCapability(
+            BridgeCapability::TokenCounting,
+        ))
+    }
+
     /// Whether `upstream_model` is a Gemini model this platform serves on
     /// its own `generateContent` routes, so the Gemini ingress forwards the
     /// caller's body there through [`Bridge::gemini_generate_content_route`]
@@ -1640,15 +1669,14 @@ pub trait Bridge: Send + Sync + 'static {
         false
     }
 
-    /// The platform's own `generateContent` URL for this attempt
-    /// (`streamGenerateContent?alt=sse` when `streaming`) and the headers it
-    /// takes: credentials, content type, request id and the provider key's
+    /// The platform's own Gemini URL for `action` on this attempt's model and
+    /// the headers it takes: credentials, content type, request id and the provider key's
     /// header overrides. The caller sends the Gemini body and reads the
     /// Gemini answer.
     async fn gemini_generate_content_route(
         &self,
         _ctx: &BridgeContext,
-        _streaming: bool,
+        _action: GeminiAction,
     ) -> Result<(crate::url_cache::EndpointUrl, HeaderMap), BridgeError> {
         Err(BridgeError::UnsupportedCapability(
             BridgeCapability::GeminiGenerateContent,

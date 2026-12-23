@@ -168,7 +168,6 @@ pub(crate) enum CredentialSurface {
     Rerank,
     Decisions,
     Messages,
-    CountTokens,
     Responses {
         additional_tools: bool,
     },
@@ -176,7 +175,7 @@ pub(crate) enum CredentialSurface {
 }
 
 impl CredentialSurface {
-    fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
+    pub(crate) fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
         let azure_slot = || {
             if aisix_provider_azure_openai::uses_entra_credentials(&key.api_key) {
                 "authorization"
@@ -185,9 +184,7 @@ impl CredentialSurface {
             }
         };
         match self {
-            Self::Messages | Self::CountTokens
-                if serves_natively_with(model, Some(key), ApiSurface::Messages) =>
-            {
+            Self::Messages if serves_natively_with(model, Some(key), ApiSurface::Messages) => {
                 Some("x-api-key")
             }
             Self::Responses { additional_tools }
@@ -305,8 +302,7 @@ pub(crate) fn check_ip_access(model: &Model, source_ip: &str) -> Result<(), Prox
 /// self-hosted or proxied Anthropic endpoint, and such an upstream serves
 /// both routes exactly like the catalog vendor does. Gating on the vendor id
 /// alone made `/v1/messages` bridge a body that needed no translation (which
-/// drops caller-owned fields such as `cache_control`) and made
-/// `/v1/messages/count_tokens` reject the model outright.
+/// drops caller-owned fields such as `cache_control`).
 ///
 /// `model.provider` is still honoured so a ProviderKey written without an
 /// adapter — cp-api's AdapterMap-absent degenerate boot — keeps dispatching
@@ -332,23 +328,6 @@ pub(crate) async fn prepare_target_model(hub: &Hub, snapshot: &AisixSnapshot, mo
         return;
     };
     bridge.prepare_model(&pk.value, name).await;
-}
-
-/// Whether the target's upstream model id names no model until
-/// [`prepare_target_model`] runs, so [`anthropic_platform_bridge`] cannot
-/// answer for it yet ([`aisix_gateway::Bridge::awaits_preparation`]).
-pub(crate) fn awaits_preparation(hub: &Hub, snapshot: &AisixSnapshot, model: &Model) -> bool {
-    let Some(pk) = model
-        .provider_key_id
-        .as_deref()
-        .and_then(|id| snapshot.provider_keys.get_by_id(id))
-    else {
-        return false;
-    };
-    match (resolve_bridge(hub, &pk.value), model.model_name.as_deref()) {
-        (Some(bridge), Some(name)) => bridge.awaits_preparation(&pk.value, name),
-        _ => false,
-    }
 }
 
 /// The platform bridge that serves `/v1/messages` (and its
@@ -641,6 +620,7 @@ const API_BASE_ENDPOINT_SUFFIXES: &[&str] = &[
     "/images/generations",
     "/completions",
     "/embeddings",
+    "/responses/input_tokens",
     "/responses",
     // Longest first: `/messages` would otherwise never match a pasted
     // count_tokens URL, and stripping it from the middle is not what a
@@ -925,6 +905,22 @@ pub(crate) fn resolve_base_url_for(
     }
 }
 
+/// The native Gemini API root next to `base`, which may name Google's
+/// OpenAI-compatible API (`…/v1beta/openai`) or one of its endpoints.
+pub(crate) fn gemini_api_root(base: &str) -> &str {
+    let base = strip_endpoint_suffix(base);
+    match base.strip_suffix("/openai") {
+        Some(root)
+            if ["/v1beta", "/v1alpha", "/v1"]
+                .iter()
+                .any(|version| root.ends_with(version)) =>
+        {
+            root
+        }
+        _ => base,
+    }
+}
+
 fn gemini_base(key: &ProviderKey) -> &str {
     surface_base(key, ApiSurface::Gemini)
         .or_else(|| {
@@ -932,6 +928,7 @@ fn gemini_base(key: &ProviderKey) -> &str {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(gemini_api_root)
         })
         .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
 }
@@ -956,7 +953,7 @@ fn falls_back_to_anthropic_default(provider_key: &ProviderKey) -> bool {
 /// The raw per-surface `base` override, if this key declares a non-empty
 /// one. Shared by [`resolve_base_url_for`] and the cache fingerprint so
 /// the two can never read different inputs.
-fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
+pub(crate) fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
     provider_key
         .apis
         .as_ref()

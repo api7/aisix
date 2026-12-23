@@ -16,12 +16,15 @@ use aisix_provider_anthropic::platform::{self, Platform};
 use aws_sdk_bedrockruntime::error::SdkError;
 use aws_sdk_bedrockruntime::primitives::Blob;
 use aws_sdk_bedrockruntime::types::error::ResponseStreamError;
-use aws_sdk_bedrockruntime::types::{CountTokensInput, InvokeModelTokensRequest, ResponseStream};
+use aws_sdk_bedrockruntime::types::{
+    ConverseTokensRequest, CountTokensInput, InvokeModelTokensRequest, Message, ResponseStream,
+    SystemContentBlock, ToolConfiguration,
+};
 use serde_json::Value;
 
 use crate::bridge::{
     capability_id, strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge,
-    BedrockPublisher, BedrockSecret,
+    BedrockPublisher, BedrockSecret, StableJsonBodyInterceptor,
 };
 
 /// Whether `/v1/messages` for `upstream_id` takes Bedrock's own Anthropic
@@ -228,6 +231,47 @@ impl BedrockBridge {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// `CountTokens` over Converse content, for the models Bedrock's
+    /// Anthropic routes do not serve. The answer, a refusal included, is
+    /// Bedrock's own.
+    pub(crate) async fn count_converse_tokens(
+        &self,
+        system: Vec<SystemContentBlock>,
+        messages: Vec<Message>,
+        tool_config: Option<ToolConfiguration>,
+        ctx: &BridgeContext,
+        upstream_id: &str,
+    ) -> Result<u64, BridgeError> {
+        // The base model, as in `native_count_tokens`, or the ARN when the
+        // model behind it is not known.
+        let capability = capability_id(upstream_id);
+        let model_id = match BedrockPublisher::from_model_id(&capability) {
+            Some(_) => strip_region_prefix(&capability),
+            None => upstream_id,
+        };
+        let input = CountTokensInput::Converse(
+            ConverseTokensRequest::builder()
+                .set_system((!system.is_empty()).then_some(system))
+                .set_messages(Some(messages))
+                .set_tool_config(tool_config)
+                .build(),
+        );
+        let client = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now();
+        let counted = client
+            .count_tokens()
+            .model_id(model_id)
+            .input(input)
+            .customize()
+            .interceptor(StableJsonBodyInterceptor::for_converse_count(ctx))
+            .send()
+            .await
+            .map_err(|e| crate::errors::sdk_error(e, started, ctx.deadline))?;
+        u64::try_from(counted.input_tokens()).map_err(|_| {
+            BridgeError::UpstreamDecode("CountTokens answered a negative count".into())
+        })
     }
 }
 

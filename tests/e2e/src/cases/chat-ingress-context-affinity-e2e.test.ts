@@ -352,16 +352,18 @@ describe("context affinity on every chat ingress", () => {
     expect(new Set(received.slice(sent).map((r) => r.member))).toEqual(new Set(["gem-a", "claude-a"]));
   });
 
-  test("count_tokens counts on a member that can count, whatever key issued the history's state", async (ctx) => {
+  test("count_tokens counts for the member whose key issued the history's state", async (ctx) => {
     if (!app) return ctx.skip();
     const messages = INGRESSES["/v1/messages"];
     const gemini = await post("/v1/messages", messages.first("gem-a"));
     const body = messages.followUp("count-group", gemini) as Record<string, unknown>;
     delete body.max_tokens;
     const sent = received.length;
+    // The group's first member would answer 7. `gem-a` issued the state, so
+    // it serves the turn, and the gateway counts for it.
     const counted = await post("/v1/messages/count_tokens", body);
-    expect(counted.input_tokens).toBe(7);
-    expect(received.slice(sent).map((r) => r.member)).toEqual(["anth-a"]);
+    expect(counted.input_tokens).toBeGreaterThan(7);
+    expect(received.slice(sent)).toEqual([]);
   });
 
   test("reasoning a Claude publisher issued does not hold the conversation on one member", async (ctx) => {

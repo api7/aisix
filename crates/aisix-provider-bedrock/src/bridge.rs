@@ -945,7 +945,7 @@ impl Intercept for DefaultHeadersInterceptor {
 /// override Converse honours: this is the only point where the body the SDK
 /// built exists as JSON.
 #[derive(Debug, Default, Clone)]
-struct StableJsonBodyInterceptor {
+pub(crate) struct StableJsonBodyInterceptor {
     sampling: ExactSampling,
     drop_params: Vec<String>,
 }
@@ -961,6 +961,15 @@ impl StableJsonBodyInterceptor {
                 .map(|r| r.drop_params.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    /// For CountTokens, which nests the Converse body under `input`.
+    pub(crate) fn for_converse_count(ctx: &BridgeContext) -> Self {
+        let mut hook = Self::new(ExactSampling::default(), ctx);
+        for path in &mut hook.drop_params {
+            path.insert_str(0, "input.converse.");
+        }
+        hook
     }
 }
 
@@ -1285,16 +1294,6 @@ impl Bridge for BedrockBridge {
         crate::profile::resolve(&self.http, provider_key, upstream_model).await;
     }
 
-    fn awaits_preparation(
-        &self,
-        provider_key: &aisix_core::ProviderKey,
-        upstream_model: &str,
-    ) -> bool {
-        crate::profile::is_application_profile(upstream_model)
-            && crate::profile::resolved(upstream_model).is_none()
-            && !crate::profile::held_back(provider_key, upstream_model)
-    }
-
     fn serves_anthropic_messages(&self, upstream_model: &str) -> bool {
         crate::native::serves_anthropic_messages(upstream_model)
     }
@@ -1313,6 +1312,43 @@ impl Bridge for BedrockBridge {
         ctx: &BridgeContext,
     ) -> Result<serde_json::Value, BridgeError> {
         self.native_count_tokens(body, ctx).await
+    }
+
+    /// `CountTokens` with the `converse` input: the messages, system prompt
+    /// and tools [`Self::chat_converse`] sends. The API takes no other
+    /// Converse field that shapes the prompt, and Bedrock refuses the models
+    /// it cannot count.
+    async fn count_chat_tokens(
+        &self,
+        req: std::borrow::Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let upstream_id = upstream_model(ctx)?;
+        validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
+        let publisher = resolve_publisher(upstream_id)?;
+        let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+        let fetched =
+            fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
+        let charged = fetched.charge(ctx);
+        let ctx = &*charged;
+        let structured = bedrock_structured_output(&req, upstream_id);
+        let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
+        let guarded = crate::converse_req::NativeBlocks::from_request(&req)?
+            .guardrail
+            .is_some();
+        let parts = ConverseParts::build(
+            &req,
+            upstream_id,
+            &fetched,
+            tool_config.as_ref(),
+            guarded,
+            ctx,
+        )?;
+        drop(req);
+        self.count_converse_tokens(parts.systems, parts.messages, tool_config, ctx, upstream_id)
+            .await
     }
 
     async fn chat_cow(
@@ -4753,6 +4789,70 @@ mod tests {
         let chat = bridge.chat(&req, &ctx).await.unwrap();
         assert_eq!(chat.message.content_str(), "hello from bedrock");
         assert_eq!(chat.usage.total_tokens, 9);
+    }
+
+    /// A non-Claude model is counted from the Converse request it would be
+    /// sent, on its base model id, and Bedrock's refusal is the answer.
+    #[tokio::test]
+    async fn count_chat_tokens_asks_bedrock_with_the_converse_request() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(
+                r"^/model/amazon\.nova-lite-v1(:0|%3A0)/count-tokens$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"inputTokens": 42})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/model/meta\..+/count-tokens$"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("x-amzn-errortype", "ValidationException")
+                    .set_body_json(serde_json::json!({"message": "not supported"})),
+            )
+            .mount(&server)
+            .await;
+        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
+        let mut key = (*sample_pk_with_secret(valid_secret_json())).clone();
+        key.request = Some(aisix_core::RequestOverrides {
+            drop_params: vec!["system".into()],
+            ..Default::default()
+        });
+        let key = std::sync::Arc::new(key);
+        let count = |model: &str| {
+            let ctx = BridgeContext::new("req-1", sample_model_with(model), key.clone());
+            let req = ChatFormat::new(
+                "m",
+                vec![ChatMessage::system("dropped"), ChatMessage::user("hi")],
+            );
+            let bridge = &bridge;
+            async move {
+                bridge
+                    .count_chat_tokens(std::borrow::Cow::Owned(req), &ctx)
+                    .await
+            }
+        };
+
+        assert_eq!(count("us.amazon.nova-lite-v1:0").await.unwrap(), 42);
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent["input"]["converse"]["messages"][0]["content"][0]["text"],
+            "hi"
+        );
+        // `drop_params` addresses the Converse body, as it does for a chat.
+        assert!(sent["input"]["converse"].get("system").is_none(), "{sent}");
+
+        let refused = count("us.meta.llama3-3-70b-instruct-v1:0").await;
+        assert!(
+            matches!(
+                refused,
+                Err(BridgeError::UpstreamStatus { status: 400, .. })
+            ),
+            "{refused:?}"
+        );
     }
 
     /// The model's deadline must CANCEL a silent Bedrock call, not just

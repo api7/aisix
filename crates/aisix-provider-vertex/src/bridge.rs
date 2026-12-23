@@ -729,9 +729,9 @@ impl Bridge for VertexBridge {
     async fn gemini_generate_content_route(
         &self,
         ctx: &BridgeContext,
-        streaming: bool,
+        action: aisix_gateway::GeminiAction,
     ) -> Result<(aisix_gateway::url_cache::EndpointUrl, HeaderMap), BridgeError> {
-        self.gemini_route(ctx, streaming).await
+        self.gemini_route(ctx, action).await
     }
 
     async fn chat_cow(
