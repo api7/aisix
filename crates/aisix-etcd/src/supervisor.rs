@@ -192,6 +192,10 @@ const MAX_RETAINED_UNKNOWN_KINDS: usize = 256;
 /// buffer above (#871). Bounded by the number of config rows in practice;
 /// past the cap new rows are still logged by the loader but drop out of
 /// the aggregated report, with a WARN so the truncation is never silent.
+/// Which rows are retained past the cap depends on arrival order, so from
+/// there on a reported `count` is a lower bound and two gateways holding the
+/// same configuration may list different `resource_ids` (each still names a
+/// row that carries the field).
 const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 
 /// How long shutdown waits for an in-flight snapshot-cache write to
