@@ -3,7 +3,7 @@ pub(crate) mod native;
 mod request;
 mod response;
 
-use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse};
+use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
 use axum::response::sse::Event;
 use axum::{
@@ -18,12 +18,25 @@ use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyS
 
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
+pub(crate) const COUNT_ENDPOINT: &str = "/v1beta/models/:model:countTokens";
+
+/// The endpoint label of a route serving `action`.
+pub(crate) fn endpoint(action: GeminiAction) -> &'static str {
+    match action {
+        GeminiAction::Generate => ENDPOINT,
+        GeminiAction::Stream => STREAM_ENDPOINT,
+        GeminiAction::CountTokens => COUNT_ENDPOINT,
+    }
+}
 
 pub(crate) fn unsupported_target() -> ProxyError {
     ProxyError::InvalidRequest("this model has no Gemini or OpenAI Chat Completions target".into())
 }
 
-pub(crate) fn path(path: &str) -> Option<(&str, bool)> {
+/// The model and method a request path names on the Gemini routes this
+/// gateway serves. Every reader of such a path goes through here, so a
+/// method served by one is reserved, authenticated and labelled by all.
+pub(crate) fn path(path: &str) -> Option<(&str, GeminiAction)> {
     let model_action = if let Some(short) = path.strip_prefix("/v1beta/models/") {
         short
     } else {
@@ -43,11 +56,14 @@ pub(crate) fn path(path: &str) -> Option<(&str, bool)> {
     if model.is_empty() {
         return None;
     }
-    match method {
-        "generateContent" => Some((model, false)),
-        "streamGenerateContent" => Some((model, true)),
-        _ => None,
-    }
+    [
+        GeminiAction::Generate,
+        GeminiAction::Stream,
+        GeminiAction::CountTokens,
+    ]
+    .into_iter()
+    .find(|action| action.method() == method)
+    .map(|action| (model, action))
 }
 
 pub(crate) async fn entry(
@@ -58,7 +74,7 @@ pub(crate) async fn entry(
     let (mut parts, raw_body) = req.into_parts();
     let started = std::time::Instant::now();
     let route = path(parts.uri.path()).map(|(m, s)| (m.to_owned(), s));
-    let Some((model, stream)) = route.filter(|_| parts.method == Method::POST) else {
+    let Some((model, action)) = route.filter(|_| parts.method == Method::POST) else {
         let client = ClientContext::from_request_parts(&mut parts, &state)
             .await
             .unwrap();
@@ -68,6 +84,11 @@ pub(crate) async fn entry(
             axum::extract::Request::from_parts(parts, raw_body),
         )
         .await;
+    };
+    let stream = action == GeminiAction::Stream;
+    let operation = match action {
+        GeminiAction::Generate | GeminiAction::Stream => crate::operation::CHAT,
+        GeminiAction::CountTokens => crate::operation::COUNT_TOKENS,
     };
     let auth = match AuthenticatedKey::from_request_parts(&mut parts, &state).await {
         Ok(auth) => auth,
@@ -104,7 +125,7 @@ pub(crate) async fn entry(
             crate::usage_attr::emit_error_usage_event(
                 &state,
                 snapshot,
-                crate::operation::CHAT,
+                operation,
                 crate::inbound_protocol_for_endpoint(client.endpoint),
                 &client.request_id,
                 requested_model,
@@ -162,10 +183,17 @@ pub(crate) async fn entry(
             );
         }
     };
+    let body = match action {
+        GeminiAction::CountTokens => request::counted_request(body),
+        GeminiAction::Generate | GeminiAction::Stream => body,
+    };
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
         Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
     };
+    if action == GeminiAction::CountTokens {
+        return crate::count_tokens::serve_gemini(&state, auth, client, chat, body, started).await;
+    }
     crate::chat::serve(&state, auth, client, chat, Some(body), started).await
 }
 

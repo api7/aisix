@@ -1285,16 +1285,6 @@ impl Bridge for BedrockBridge {
         crate::profile::resolve(&self.http, provider_key, upstream_model).await;
     }
 
-    fn awaits_preparation(
-        &self,
-        provider_key: &aisix_core::ProviderKey,
-        upstream_model: &str,
-    ) -> bool {
-        crate::profile::is_application_profile(upstream_model)
-            && crate::profile::resolved(upstream_model).is_none()
-            && !crate::profile::held_back(provider_key, upstream_model)
-    }
-
     fn serves_anthropic_messages(&self, upstream_model: &str) -> bool {
         crate::native::serves_anthropic_messages(upstream_model)
     }
@@ -1313,6 +1303,43 @@ impl Bridge for BedrockBridge {
         ctx: &BridgeContext,
     ) -> Result<serde_json::Value, BridgeError> {
         self.native_count_tokens(body, ctx).await
+    }
+
+    /// `CountTokens` with the `converse` input: the messages, system prompt
+    /// and tools [`Self::chat_converse`] sends. The API takes no other
+    /// Converse field that shapes the prompt, and Bedrock refuses the models
+    /// it cannot count.
+    async fn count_chat_tokens(
+        &self,
+        req: std::borrow::Cow<'_, ChatFormat>,
+        ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let upstream_id = upstream_model(ctx)?;
+        validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
+        let publisher = resolve_publisher(upstream_id)?;
+        let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+        let fetched =
+            fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
+        let charged = fetched.charge(ctx);
+        let ctx = &*charged;
+        let structured = bedrock_structured_output(&req, upstream_id);
+        let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
+        let guarded = crate::converse_req::NativeBlocks::from_request(&req)?
+            .guardrail
+            .is_some();
+        let parts = ConverseParts::build(
+            &req,
+            upstream_id,
+            &fetched,
+            tool_config.as_ref(),
+            guarded,
+            ctx,
+        )?;
+        drop(req);
+        self.count_converse_tokens(parts.systems, parts.messages, tool_config, ctx, upstream_id)
+            .await
     }
 
     async fn chat_cow(

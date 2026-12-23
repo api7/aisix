@@ -16,8 +16,8 @@ use aisix_gateway::{
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
     url_cache::EndpointUrl,
     Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
-    ChatFormat, ChatMessage, ChatResponse, FinishReason, ServiceTier, SseEvent, UpstreamErrorView,
-    UpstreamHeaderContext, UpstreamWire, UsageStats,
+    ChatFormat, ChatMessage, ChatResponse, FinishReason, GeminiAction, ServiceTier, SseEvent,
+    UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
     apply_default_body_fields, apply_drop_params, apply_param_renames, apply_temperature_constraint,
@@ -39,19 +39,15 @@ fn base_url(pk: &ProviderKey) -> Result<Url, BridgeError> {
         .map_err(|e| BridgeError::InvalidUpstreamConfig(format!("invalid Gemini base URL: {e}")))
 }
 
-fn endpoint(pk: &ProviderKey, model: &str, streaming: bool) -> Result<Url, BridgeError> {
+fn endpoint(pk: &ProviderKey, model: &str, action: GeminiAction) -> Result<Url, BridgeError> {
     let mut url = base_url(pk)?;
-    let method = if streaming {
-        "streamGenerateContent"
-    } else {
-        "generateContent"
-    };
+    let method = action.method();
     url.path_segments_mut()
         .map_err(|_| BridgeError::InvalidUpstreamConfig("invalid Gemini base URL".into()))?
         .pop_if_empty()
         .push("models")
         .push(&format!("{model}:{method}"));
-    if streaming {
+    if action == GeminiAction::Stream {
         url.query_pairs_mut().append_pair("alt", "sse");
     }
     Ok(url)
@@ -66,14 +62,35 @@ fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
 /// <https://aistudio.google.com/docs/decisions-api#request>
 pub(crate) fn decisions_endpoint(pk: &ProviderKey) -> Result<Url, BridgeError> {
     let mut url = base_url(pk)?;
-    let path = url.path().trim_end_matches('/');
-    let root = ["/v1beta/decisions", "/v1beta/openai", "/v1beta", "/v1"]
-        .into_iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
-    let path = format!("{root}/v1beta/decisions");
+    let path = format!("{}/v1beta/decisions", host_root(url.path()));
     url.set_path(&path);
     Ok(url)
+}
+
+/// The path in front of the API version in a Google AI base URL.
+fn host_root(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    ["/v1beta/decisions", "/v1beta/openai", "/v1beta", "/v1"]
+        .into_iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path)
+}
+
+/// Google AI Studio's API host.
+pub(crate) const AI_STUDIO_HOST: &str = "generativelanguage.googleapis.com";
+
+/// `pk` with its Gemini API base set to the native root of `base`, a Google
+/// AI Studio URL, which a key may name by its OpenAI-compatible path.
+pub(crate) fn ai_studio_key(pk: &ProviderKey, base: &Url) -> ProviderKey {
+    let mut root = base.clone();
+    let path = format!("{}/v1beta", host_root(base.path()));
+    root.set_path(&path);
+    let mut key = pk.clone();
+    key.apis.get_or_insert_default().gemini = Some(aisix_core::ApiEndpoint {
+        base: Some(root.into()),
+        ..Default::default()
+    });
+    key
 }
 
 fn error_view(body: &[u8]) -> Option<UpstreamErrorView> {
@@ -126,16 +143,15 @@ fn forward_client_headers(headers: &mut HeaderMap, ctx: &UpstreamHeaderContext<'
 async fn send(
     ctx: &BridgeContext,
     mut body: Cow<'_, Value>,
-    streaming: bool,
+    action: GeminiAction,
     platform: Option<&dyn Bridge>,
 ) -> Result<reqwest::Response, BridgeError> {
+    let streaming = action == GeminiAction::Stream;
     let pk = &ctx.provider_key;
     let model = upstream_model(ctx)?;
     let (url, mut headers) = match platform {
         Some(platform) => {
-            let (url, mut headers) = platform
-                .gemini_generate_content_route(ctx, streaming)
-                .await?;
+            let (url, mut headers) = platform.gemini_generate_content_route(ctx, action).await?;
             forward_client_headers(&mut headers, &ctx.header_ctx());
             (url, headers)
         }
@@ -143,7 +159,7 @@ async fn send(
             let key = crate::dispatch::require_api_key(pk, &ctx.model)
                 .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
             (
-                EndpointUrl::Parsed(endpoint(pk, model, streaming)?),
+                EndpointUrl::Parsed(endpoint(pk, model, action)?),
                 request_headers(key, &ctx.request_id, &ctx.header_ctx())?,
             )
         }
@@ -165,6 +181,10 @@ async fn send(
         }
         apply_default_body_fields(body, &overrides.default_body_fields);
         apply_drop_params(body, &overrides.drop_params);
+    }
+    // After the overrides, which name generateContent's own fields.
+    if action == GeminiAction::CountTokens {
+        body = Cow::Owned(count_body(body.into_owned(), model, platform.is_some()));
     }
     let conn = pk.upstream_connection();
     // Provider Key overrides have run. Headroom only changes transcript slots.
@@ -235,7 +255,7 @@ impl Bridge for ChatBridge {
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
         let model = upstream_model(ctx)?;
-        let (response, legacy) = send_chat(req, ctx, false).await?;
+        let (response, legacy) = send_chat(req, ctx, GeminiAction::Generate, None).await?;
         let response = gemini_chat::read_response(
             response,
             model,
@@ -252,7 +272,7 @@ impl Bridge for ChatBridge {
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
         let model = upstream_model(ctx)?;
-        let (response, legacy) = send_chat(req, ctx, true).await?;
+        let (response, legacy) = send_chat(req, ctx, GeminiAction::Stream, None).await?;
         let stream = gemini_chat::stream_response(
             response,
             model,
@@ -266,7 +286,8 @@ impl Bridge for ChatBridge {
 async fn send_chat(
     req: Cow<'_, ChatFormat>,
     ctx: &BridgeContext,
-    streaming: bool,
+    action: GeminiAction,
+    platform: Option<&dyn Bridge>,
 ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
     if req
         .extra
@@ -297,9 +318,89 @@ async fn send_chat(
     let body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
     drop(fetched);
     drop(req);
-    crate::attribution::note_egress_protocol(&ctx.model_id, &ctx.provider_key_id, WIRE_PROTOCOL);
-    let response = send(&charged, Cow::Owned(body), streaming, None).await?;
+    if platform.is_none() {
+        crate::attribution::note_egress_protocol(
+            &ctx.model_id,
+            &ctx.provider_key_id,
+            WIRE_PROTOCOL,
+        );
+    }
+    let response = send(&charged, Cow::Owned(body), action, platform).await?;
     Ok((response, legacy))
+}
+
+/// The countTokens body asking about the generateContent request `request`.
+/// The Gemini API takes anything beyond `contents` only inside
+/// `generateContentRequest`, which names its model; Vertex AI takes the
+/// counted fields at the top level and refuses every other one.
+/// <https://ai.google.dev/api/tokens#method:-models.counttokens>
+/// <https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/count-tokens>
+fn count_body(mut request: Value, model: &str, vertex: bool) -> Value {
+    let Some(fields) = request.as_object_mut() else {
+        return request;
+    };
+    if vertex {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "contents"
+                    | "systemInstruction"
+                    | "system_instruction"
+                    | "tools"
+                    | "generationConfig"
+                    | "generation_config"
+            )
+        });
+        return request;
+    }
+    fields.insert("model".into(), format!("models/{model}").into());
+    json!({"generateContentRequest": request})
+}
+
+/// Count `request`, a generateContent body, on the upstream's own
+/// `:countTokens`, and return the upstream's answer. See
+/// [`send`] for `platform`.
+pub(crate) async fn count(
+    ctx: &BridgeContext,
+    request: &Value,
+    platform: Option<&dyn Bridge>,
+) -> Result<Value, BridgeError> {
+    if platform.is_none() {
+        crate::attribution::note_egress_protocol(
+            &ctx.model_id,
+            &ctx.provider_key_id,
+            WIRE_PROTOCOL,
+        );
+    }
+    let request = with_signatures_for(request, &ctx.provider_key_id);
+    counted(send(ctx, request, GeminiAction::CountTokens, platform).await?)
+        .await
+        .map(|(_, answer)| answer)
+}
+
+/// [`count`] for a chat request, through the conversion [`send_chat`] takes.
+pub(crate) async fn count_chat(
+    req: Cow<'_, ChatFormat>,
+    ctx: &BridgeContext,
+    platform: Option<&dyn Bridge>,
+) -> Result<u64, BridgeError> {
+    let (response, _) = send_chat(req, ctx, GeminiAction::CountTokens, platform).await?;
+    counted(response).await.map(|(tokens, _)| tokens)
+}
+
+async fn counted(response: reqwest::Response) -> Result<(u64, Value), BridgeError> {
+    let response = aisix_gateway::tap_upstream_response(response);
+    let mut answer: Value = aisix_gateway::upstream_json(response).await?;
+    if let Some(err) = in_band_error(&mut answer) {
+        return Err(err);
+    }
+    let tokens = answer
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            BridgeError::UpstreamDecode("countTokens answer carries no totalTokens".into())
+        })?;
+    Ok((tokens, answer))
 }
 
 fn in_band_error(raw: &mut Value) -> Option<BridgeError> {
@@ -552,7 +653,7 @@ pub(crate) async fn chat(
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
-        false,
+        GeminiAction::Generate,
         platform,
     )
     .await?;
@@ -799,7 +900,7 @@ pub(crate) async fn frames(
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
-        true,
+        GeminiAction::Stream,
         platform,
     )
     .await?;

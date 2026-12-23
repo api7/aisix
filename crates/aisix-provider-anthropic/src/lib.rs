@@ -16,7 +16,7 @@ mod bridge;
 pub mod platform;
 pub mod wire;
 
-pub use bridge::{AnthropicBridge, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_VERSION};
+pub use bridge::{count_tokens_body, AnthropicBridge, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_VERSION};
 
 /// Inbound Anthropic-protocol translation surface — used by the
 /// proxy's `/v1/messages` handler when the targeted Model points at

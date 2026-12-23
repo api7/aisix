@@ -61,8 +61,8 @@ pub use bridge::{
     in_band_error_reported, parse_retry_after, read_body_capped, response_is_json, truncate_lossy,
     upstream_error_message, upstream_error_within, upstream_status_of_body,
     upstream_status_parsed_from_response, Bridge, BridgeCapability, BridgeContext, BridgeError,
-    ChatChunkStream, NativeMessages, UpstreamErrorBody, UpstreamErrorView, UpstreamWire,
-    MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
+    ChatChunkStream, GeminiAction, NativeMessages, UpstreamErrorBody, UpstreamErrorView,
+    UpstreamWire, MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
 };
 pub use chat::{
     CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,

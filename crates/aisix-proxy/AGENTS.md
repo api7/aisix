@@ -182,7 +182,7 @@ transcript output scan is a separate site and is gated rather than dropped:
 `srt` / `vtt`) had to decode lossily, and its caller runs the same gate as
 `/mcp`'s tool-result arm — refuse under `refuses_unevaluable_output`, record
 the bypass otherwise. Those two are the crate's only `refuses_unevaluable_output`
-call sites: `/v1/messages` and `/v1/messages/count_tokens` gate the input side
+call sites: `/v1/messages` and the token-counting endpoints gate the input side
 with the mirror predicate, and their response-side `unscannable_body` arms are
 the held-back-stream ones listed above as deliberately ungated. Audio differs
 from `/mcp` in still scanning the lossy text when it does not refuse, because a
@@ -393,7 +393,7 @@ Two shapes, both already implemented — copy the nearest one:
   would defeat an allowlist. See `routing::targets_allowed_for_ip`.
 - **Check per attempt** (dynamic/stateful gates like a rate-limit reservation):
   resolve from the attempt model *inside* the dispatch loop, in each loop that
-  walks targets — chat, messages, count_tokens and responses keep their own, and
+  walks targets — chat, messages and responses keep their own, and
   `routing::dispatch_with_failover` serves the single-shot family (completions,
   embeddings, rerank, images, audio, video submits) — and in both the
   streaming and non-streaming branches; skip the target and continue rather than

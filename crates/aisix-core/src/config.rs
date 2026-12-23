@@ -808,8 +808,8 @@ pub struct ProxyConfig {
     #[serde(default, deserialize_with = "deserialize_url_rewrites")]
     pub url_rewrites: Vec<UrlRewriteRule>,
     /// Send the debug response headers on `/v1/chat/completions`,
-    /// `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses` and the
-    /// Gemini endpoints: `x-aisix-call-id`, `x-aisix-served-by`,
+    /// `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`,
+    /// `/v1/responses/input_tokens` and the Gemini endpoints: `x-aisix-call-id`, `x-aisix-served-by`,
     /// `x-aisix-route` and, where the response cache applies (chat
     /// completions and Gemini), `x-aisix-cache`, `x-aisix-cache-layer` and
     /// `x-aisix-cache-similarity`. Off by default, because
@@ -1914,8 +1914,8 @@ pub struct UpstreamConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct BedrockUpstreamConfig {
-    /// Base URL of Bedrock Mantle, where `/v1/messages/count_tokens` for a
-    /// Claude model is counted when `bedrock-runtime`'s CountTokens refuses
+    /// Base URL of Bedrock Mantle, where a token count for a Claude model is
+    /// asked when `bedrock-runtime`'s CountTokens refuses
     /// that model (`POST {mantle_endpoint}/anthropic/v1/messages/count_tokens`,
     /// signed with the provider key's credentials). `null` (the default)
     /// derives the public regional host from the provider key's region,

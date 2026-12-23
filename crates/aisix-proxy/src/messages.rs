@@ -755,13 +755,14 @@ async fn dispatch(
             source_ip: &client.source_ip,
             context_origin: pin.as_ref(),
             target_filter: Some(crate::routing::TargetFilter::Messages),
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
             metadata: body.get("metadata"),
-            create_pins: true,
+            updates_pins: true,
         },
     )
     .await;
@@ -2295,6 +2296,45 @@ fn anthropic_metrics_from_response_json(body: &Value) -> AnthropicUsageMetrics {
     }
 }
 
+/// The chat request an Anthropic Messages body becomes for a target that is
+/// not served on the Anthropic wire. `/v1/messages` sends it and
+/// `/v1/messages/count_tokens` counts it.
+pub(crate) fn inbound_chat(
+    body: &Value,
+    mapped_effort: aisix_core::MappedEffort,
+    markers: aisix_provider_anthropic::wire::CacheMarkers,
+    // Reasoning state a turn carries back in an envelope goes to this
+    // attempt only as far as its provider key can read it.
+    replay: aisix_provider_anthropic::EnvelopeReplay<'_>,
+    model_name: &str,
+) -> Result<aisix_gateway::ChatFormat, ProxyError> {
+    let mut chat = aisix_provider_anthropic::parse_inbound_request_replaying(body, markers, replay)
+        .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
+    // Force the bridge dispatch to use the operator's display name
+    // (`model_name`) so the bridge can re-resolve the upstream id
+    // through `ctx.model.upstream_model()` exactly like chat.rs does.
+    chat.model = model_name.to_string();
+
+    // Rewrite Anthropic-shaped extras into the OpenAI chat shape the
+    // non-Anthropic bridges expect: tools/tool_choice (#236),
+    // stop_sequences/metadata/thinking are translated; Anthropic-only
+    // fields (context_management, top_k, mcp_servers, …) are dropped —
+    // flattened onto an OpenAI-compatible upstream they 400 as unknown
+    // parameters (AISIX-Cloud#953).
+    chat.gateway_strict_schema =
+        aisix_provider_anthropic::wire::translate_extras_to_openai_shape_with(
+            &mut chat.extra,
+            mapped_effort,
+            markers,
+        );
+    // An effort mapping that removed the request's effort removes the
+    // budget it would otherwise have carried too.
+    if mapped_effort == aisix_core::MappedEffort::Removed {
+        chat.thinking_budget_tokens = None;
+    }
+    Ok(chat)
+}
+
 /// Anthropic-protocol input → non-Anthropic upstream output.
 ///
 /// Symmetric to `chat.rs::dispatch` but with Anthropic wire shapes on
@@ -2343,9 +2383,8 @@ async fn cross_provider_dispatch(
 ) -> Result<DispatchOutcome, ProxyError> {
     use aisix_gateway::Bridge;
     use aisix_provider_anthropic::{
-        chat_response_into_anthropic_json_with, messages_turn_envelope,
-        parse_inbound_request_replaying, wire::translate_extras_to_openai_shape_with,
-        wire::CacheMarkers, AnthropicSseEncoder, EnvelopeReplay,
+        chat_response_into_anthropic_json_with, messages_turn_envelope, wire::CacheMarkers,
+        AnthropicSseEncoder, EnvelopeReplay,
     };
     use std::sync::Arc;
 
@@ -2407,37 +2446,18 @@ async fn cross_provider_dispatch(
     } else {
         CacheMarkers::Drop
     };
-    // Reasoning state a turn carries back in an envelope goes to this
-    // attempt only as far as its provider key can read it.
     let envelope_key = crate::job_ids::envelope_key(state, snapshot);
     let state_provider_key = provider_key_id.to_owned();
-    let mut chat = parse_inbound_request_replaying(
+    let chat = inbound_chat(
         body,
+        mapped_effort,
         markers,
         EnvelopeReplay {
             key: envelope_key.as_ref(),
             provider_key: &state_provider_key,
         },
-    )
-    .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
-    // Force the bridge dispatch to use the operator's display name
-    // (`model_name`) so the bridge can re-resolve the upstream id
-    // through `ctx.model.upstream_model()` exactly like chat.rs does.
-    chat.model = model_name.to_string();
-
-    // Rewrite Anthropic-shaped extras into the OpenAI chat shape the
-    // non-Anthropic bridges expect: tools/tool_choice (#236),
-    // stop_sequences/metadata/thinking are translated; Anthropic-only
-    // fields (context_management, top_k, mcp_servers, …) are dropped —
-    // flattened onto an OpenAI-compatible upstream they 400 as unknown
-    // parameters (AISIX-Cloud#953).
-    chat.gateway_strict_schema =
-        translate_extras_to_openai_shape_with(&mut chat.extra, mapped_effort, markers);
-    // An effort mapping that removed the request's effort removes the
-    // budget it would otherwise have carried too.
-    if mapped_effort == aisix_core::MappedEffort::Removed {
-        chat.thinking_budget_tokens = None;
-    }
+        model_name,
+    )?;
     let provider_label = provider.to_ascii_lowercase();
     let provider_key_id = model.provider_key_id.as_deref().unwrap_or("unknown");
     let upstream_model = model.upstream_model().unwrap_or("unknown").to_string();
@@ -7804,7 +7824,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
             out
         }
 
-        // Expected prompt for one user message "Hello" (cl100k fallback):
+        // Expected prompt for one user message "Hello" (o200k fallback):
         // 3 per-message + "user" (1) + "Hello" (1) + 3 reply priming = 8.
         // Floor-only (message_start placeholder, no message_delta) with
         // delivered text: the floor counts as missing, the estimate wins.

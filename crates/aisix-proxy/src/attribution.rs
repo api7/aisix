@@ -1880,7 +1880,7 @@ pub(crate) fn relayed_error_body() -> Option<bytes::Bytes> {
 
 /// The `provider_request_id` of the request's terminal usage event, for a
 /// line written after it on a success that has no response object of its own
-/// to read one from (`/v1/messages/count_tokens`).
+/// to read one from (a token count).
 pub(crate) fn terminal_provider_request_id() -> String {
     CURRENT
         .try_with(|a| a.lock().terminal_provider_request_id.clone())
@@ -1967,6 +1967,12 @@ pub(crate) fn attempt_used_provider_key(index: u32) -> bool {
                 .is_some_and(|response| response.received && !response.caller_credential)
         })
         .unwrap_or(false)
+}
+
+/// The attempt in flight is answered by the gateway itself: the wait
+/// [`note_attempt_started`] opened is no upstream's.
+pub(crate) fn note_attempt_answered_locally() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.open = None);
 }
 
 /// Close the upstream wait [`note_upstream_wait_begin`] opened: the

@@ -1,80 +1,166 @@
-//! `POST /v1/messages/count_tokens` — Anthropic token-counting passthrough.
+//! Token counting, on the three endpoints clients ask for it:
 //!
-//! The Anthropic SDK exposes this as `anthropic.messages.countTokens(...)`,
-//! the documented endpoint customers use to size a prompt (messages +
-//! system + tools + images) before issuing a paid `/v1/messages` call.
-//! Claude Code and most Anthropic-SDK apps call it, so a gateway that
-//! omits the route forces callers to over-provision or bypass it (#418).
+//! - `POST /v1/messages/count_tokens` (Anthropic)
+//! - `POST /v1/responses/input_tokens` (OpenAI)
+//! - `POST /v1beta/models/{model}:countTokens` (Gemini), entered from
+//!   `gemini::entry`
 //!
-//! This is the sibling sub-route of `/v1/messages`: same model-alias
-//! resolution, same `x-api-key` + `anthropic-version` auth shape, same
-//! Anthropic-shape error envelope (#336). The only differences from the
-//! `/v1/messages` Anthropic passthrough are the upstream suffix
-//! (`/messages/count_tokens`), the absence of streaming, and the tiny
-//! `{"input_tokens": <int>}` response, which is forwarded verbatim.
+//! Coding agents size their context with these, some of them dozens of times
+//! per command, so each one answers for every target its generation endpoint
+//! serves. A count is asked of the target that generation request would go
+//! to: of the vendor's own token-counting API where there is one, else of
+//! the gateway's tokenizer (`target`). A vendor's refusal is returned as an
+//! error and never replaced by an estimate — a wrong number is worse than
+//! none to a client that decides on it.
 //!
-//! Guardrails: the **input** hook runs here, exactly as on `/v1/messages`;
-//! the **output** hook does not (#555, revising #545).
+//! Limits: a count generates nothing, so it neither checks nor consumes a
+//! request, token or concurrency limit at any layer. Authentication, model
+//! access, the IP allow-list and budgets hold as on the generation endpoint.
 //!
-//! The two halves are asymmetric because the endpoint is. The response is
-//! `{"input_tokens": <int>}` — the provider generated nothing, so an output
-//! guardrail has no content to moderate and running one would be theatre.
-//! The REQUEST is a different matter: this route ships the caller's entire
-//! `system` + `messages` + `tools` payload to the provider, which is
-//! precisely the transmission a PII / DLP / data-exfiltration guardrail
-//! exists to govern. The original exemption argued the same payload gets
-//! scanned when the caller issues the real `/v1/messages` call — but nothing
-//! obliges a caller to ever issue it. `count_tokens` on its own is a
-//! complete egress channel, and an operator's input policy was silently not
-//! applied to it.
+//! Guardrails: the **input** hook runs here, exactly as on the generation
+//! endpoints; the **output** hook does not (#555, revising #545). The answer
+//! is a number, so an output guardrail has nothing to moderate. The REQUEST
+//! is a different matter: it ships the caller's entire prompt to the
+//! provider, which is precisely the transmission a PII / DLP guardrail
+//! exists to govern, and nothing obliges a caller to ever issue the real
+//! call after it. Mask-action rules rewrite the body here too, which keeps
+//! the count that of the body the gateway would really send.
 //!
-//! Mask-action rules rewrite the body here too, before it is forwarded. That
-//! also keeps the answer honest: `/v1/messages` masks the same spans, so the
-//! count now describes the body the gateway would really send.
-//!
-//! Telemetry: this route is NOT metered and still emits a terminal
-//! `UsageEvent` on every outcome, with `prompt_tokens`/`completion_tokens`
-//! at zero. Those are two different questions, and the route answered only
-//! the first: it generates nothing, so there is nothing to bill — but it
-//! does forward the caller's whole payload to a real upstream, so every
+//! Telemetry: a count is not metered and still emits a terminal `UsageEvent`
+//! on every outcome, with `prompt_tokens`/`completion_tokens` at zero: every
 //! question Logs exists to answer (did this request happen, which key sent
-//! it, how long did it take, did a guardrail refuse it) had no row to read.
-//! A refusal was the sharp end: `/v1/messages/count_tokens` can be blocked
-//! by an input guardrail, and a refusal that emits no event is a 422 the
-//! caller definitely saw and the "Guardrail blocks" view cannot find
-//! (AISIX-Cloud#1435, the same failure mode as AISIX-Cloud#1428).
-//! `guardrail_coverage`'s census asserts the reporting half over the
-//! surfaces it reads out of the router, so this cannot regress quietly.
+//! it, how long did it take, did a guardrail refuse it) needs a row
+//! (AISIX-Cloud#1435). `guardrail_coverage`'s census asserts the reporting
+//! half over the surfaces it reads out of the router.
 //!
-//! Scope: Anthropic-backed models only. `count_tokens` has no upstream
-//! equivalent for OpenAI/Gemini/DeepSeek, so a non-Anthropic Model is
-//! rejected with a 400 at the gateway boundary (parallel to `/v1/rerank`
-//! §168 / `/v1/responses` §4.6) rather than dispatched to an upstream
-//! that would 404 — and rather than the gateway emitting a misleading
-//! 404 of its own, which was the bug this route closes.
-//!
-//! Reference:
-//! - Anthropic Count Message Tokens API:
-//!   <https://platform.claude.com/docs/en/api/messages-count-tokens>
-//!   (`POST /v1/messages/count_tokens` → `{"input_tokens": <int>}`).
-//! - Other OpenAI-compatible gateways expose the same route as a
-//!   user-facing passthrough and hit the identical "route missing from
-//!   the list" bug.
+//! References:
+//! - <https://platform.claude.com/docs/en/api/messages-count-tokens>
+//! - <https://platform.openai.com/docs/api-reference/responses/input-tokens>
+//! - <https://ai.google.dev/api/tokens#method:-models.counttokens>
 
+mod target;
+
+pub(crate) use target::upstream_base;
+
+use aisix_gateway::ChatFormat;
 use aisix_obs::AccessLog;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
-use crate::messages::ANTHROPIC_VERSION;
+use crate::responses_affinity::ContextAffinity;
 use crate::state::ProxyState;
+use target::{Answer, Attempt, Counted};
+
+const MESSAGES_ENDPOINT: &str = "/v1/messages/count_tokens";
+const RESPONSES_ENDPOINT: &str = "/v1/responses/input_tokens";
+
+/// One count request: the body in its caller's protocol, and what that
+/// protocol's generation endpoint derives from it once per request.
+struct CountRequest {
+    body: Value,
+    payload: Payload,
+}
+
+enum Payload {
+    Messages,
+    /// The context tags removed from the body.
+    Responses(ContextAffinity),
+    /// The body in chat form.
+    Gemini(Box<ChatFormat>),
+}
+
+impl CountRequest {
+    fn endpoint(&self) -> &'static str {
+        match self.payload {
+            Payload::Messages => MESSAGES_ENDPOINT,
+            Payload::Responses(_) => RESPONSES_ENDPOINT,
+            Payload::Gemini(_) => crate::gemini::COUNT_ENDPOINT,
+        }
+    }
+
+    fn protocol(&self) -> &'static str {
+        crate::inbound_protocol_for_endpoint(self.endpoint())
+    }
+
+    fn model(&self) -> Option<&str> {
+        match &self.payload {
+            Payload::Gemini(chat) => Some(&chat.model),
+            _ => self.body.get("model")?.as_str(),
+        }
+    }
+
+    /// What this request's captured content reports.
+    fn captured(&self) -> String {
+        match &self.payload {
+            Payload::Messages => self.body.to_string(),
+            Payload::Responses(_) => crate::responses::captured_request(&self.body),
+            Payload::Gemini(chat) => crate::chat::captured_request_json(chat),
+        }
+    }
+
+    fn credential_surface(&self) -> crate::dispatch::CredentialSurface {
+        use crate::dispatch::CredentialSurface;
+        match self.payload {
+            Payload::Messages => CredentialSurface::Messages,
+            Payload::Responses(_) => CredentialSurface::Responses {
+                additional_tools: self.additional_tools(),
+            },
+            Payload::Gemini(_) => CredentialSurface::Gemini,
+        }
+    }
+
+    fn additional_tools(&self) -> bool {
+        aisix_gateway::tool_calls::responses_declares_additional_tools(&self.body)
+    }
+
+    fn redact(
+        &mut self,
+        chain: &dyn aisix_guardrails::Guardrail,
+    ) -> crate::redact::RedactionCounts {
+        match self.payload {
+            Payload::Messages => crate::redact::redact_anthropic_request(chain, &mut self.body),
+            Payload::Responses(_) => crate::redact::redact_responses_request(chain, &mut self.body),
+            Payload::Gemini(_) => crate::gemini::redact(chain, &mut self.body),
+        }
+    }
+
+    /// Bring the chat form in line with a redacted body.
+    fn retranslate(&mut self) -> Result<(), ProxyError> {
+        if let Payload::Gemini(chat) = &mut self.payload {
+            **chat = crate::gemini::translate(&chat.model, false, &self.body)?;
+        }
+        Ok(())
+    }
+
+    fn answer(&self, answer: Answer) -> Response {
+        let tokens = match answer {
+            Answer::Tokens(tokens) => tokens,
+            Answer::Body {
+                bytes,
+                content_type,
+            } => {
+                return ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response()
+            }
+        };
+        Json(match self.payload {
+            Payload::Messages => json!({"input_tokens": tokens}),
+            Payload::Responses(_) => {
+                json!({"object": "response.input_tokens", "input_tokens": tokens})
+            }
+            Payload::Gemini(_) => json!({"totalTokens": tokens}),
+        })
+        .into_response()
+    }
+}
 
 pub async fn count_tokens(
     State(state): State<ProxyState>,
@@ -84,39 +170,114 @@ pub async fn count_tokens(
 ) -> Response {
     // Auth / body-extractor rejections must render the Anthropic-shape
     // envelope so the Claude SDK's parser recognises them (#336) — same
-    // policy as /v1/messages. The shared helper keeps the body-rejection
-    // discrimination (malformed JSON vs 413 cap vs transport error) in
-    // lockstep with the sibling route.
+    // policy as /v1/messages.
     let auth = match auth {
         Ok(a) => a,
         Err(e) => return e.into_anthropic_response(),
     };
     let started = Instant::now();
-    let Json(mut body) = match body {
-        Ok(j) => j,
-        // Answer through `reject` — see messages.rs.
-        Err(rej) => {
-            return crate::reject::reject_before_dispatch(
-                &state,
-                "POST",
-                "/v1/messages/count_tokens",
-                &client.request_id,
-                Some(&auth.entry.id),
-                started,
-                crate::reject::Envelope::Anthropic,
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes),
-            );
+    match body {
+        Ok(Json(body)) => {
+            let request = CountRequest {
+                body,
+                payload: Payload::Messages,
+            };
+            serve(&state, auth, client, request, started).await
         }
-    };
+        Err(rej) => reject_body(
+            &state,
+            &auth,
+            &client,
+            started,
+            MESSAGES_ENDPOINT,
+            crate::reject::Envelope::Anthropic,
+            rej,
+        ),
+    }
+}
 
+/// `POST /v1/responses/input_tokens`.
+pub async fn input_tokens(
+    State(state): State<ProxyState>,
+    auth: AuthenticatedKey,
+    client: ClientContext,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let started = Instant::now();
+    match body {
+        Ok(Json(mut body)) => {
+            // Before anything reads the body, as on `/v1/responses`.
+            let affinity = ContextAffinity::unwrap_request(&mut body);
+            let request = CountRequest {
+                body,
+                payload: Payload::Responses(affinity),
+            };
+            serve(&state, auth, client, request, started).await
+        }
+        Err(rej) => reject_body(
+            &state,
+            &auth,
+            &client,
+            started,
+            RESPONSES_ENDPOINT,
+            crate::reject::Envelope::OpenAi,
+            rej,
+        ),
+    }
+}
+
+/// `:countTokens`, for a body `gemini::entry` has read: `body` is the
+/// generateContent request it asks about, `chat` the same in chat form.
+pub(crate) async fn serve_gemini(
+    state: &ProxyState,
+    auth: AuthenticatedKey,
+    client: ClientContext,
+    chat: ChatFormat,
+    body: Value,
+    started: Instant,
+) -> Response {
+    let request = CountRequest {
+        body,
+        payload: Payload::Gemini(Box::new(chat)),
+    };
+    serve(state, auth, client, request, started).await
+}
+
+/// Answer a body the extractor refused through `reject` — see messages.rs.
+fn reject_body(
+    state: &ProxyState,
+    auth: &AuthenticatedKey,
+    client: &ClientContext,
+    started: Instant,
+    endpoint: &'static str,
+    envelope: crate::reject::Envelope,
+    rejection: JsonRejection,
+) -> Response {
+    crate::reject::reject_before_dispatch(
+        state,
+        "POST",
+        endpoint,
+        &client.request_id,
+        Some(&auth.entry.id),
+        started,
+        envelope,
+        crate::error::proxy_error_from_json_rejection(rejection, state.request_body_limit_bytes),
+    )
+}
+
+async fn serve(
+    state: &ProxyState,
+    auth: AuthenticatedKey,
+    client: ClientContext,
+    mut request: CountRequest,
+    started: Instant,
+) -> Response {
+    let endpoint = request.endpoint();
+    let protocol = request.protocol();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
-    let model_name = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let model_name = request.model().unwrap_or_default().to_string();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
     let snapshot = state.load_dispatch_snapshot();
@@ -127,10 +288,10 @@ pub async fn count_tokens(
     // Every upstream attempt, filled by the dispatch (#655).
     let mut routing = crate::attempt::RoutingTelemetry::default();
     match dispatch(
-        &state,
+        state,
         &snapshot,
         &auth,
-        &mut body,
+        &mut request,
         &request_id,
         &client,
         &mut screening,
@@ -141,16 +302,18 @@ pub async fn count_tokens(
         Ok(success) => {
             let elapsed = started.elapsed();
             let status = success.response.status().as_u16();
+            let counted = &success.counted;
             // One ProviderKey lookup per completion (#941).
-            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &success.provider_key_id);
+            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &counted.provider_key_id)
+                .for_attempt(&success.model_id);
             crate::request_metrics::record(
-                &state,
-                "/v1/messages/count_tokens",
+                state,
+                endpoint,
                 crate::request_metrics::Caller::new(&auth),
                 crate::request_metrics::Upstream {
-                    provider: &success.provider,
+                    provider: &counted.provider,
                     model: &model_name,
-                    upstream_model: &success.upstream_model,
+                    upstream_model: &counted.upstream_model,
                     pk: pk.labels(),
                     is_fallback: routing.fallback_count() > 0,
                     ..Default::default()
@@ -162,10 +325,10 @@ pub async fn count_tokens(
             // One zero-token event per attempt that failed first (#655);
             // the winner's is the terminal one below.
             crate::usage_attr::emit_failed_attempts_as(
-                &state,
+                state,
                 &snapshot,
                 crate::operation::COUNT_TOKENS,
-                "anthropic",
+                protocol,
                 &request_id,
                 &model_name,
                 &api_key_id,
@@ -179,15 +342,15 @@ pub async fn count_tokens(
                 &screening.audit,
             );
             emit_usage_event(
-                &state,
+                state,
                 &snapshot,
                 &pk,
+                protocol,
                 &request_id,
-                &success.model_id,
+                &success,
                 &model_name,
                 &api_key_id,
                 status,
-                success.upstream_elapsed,
                 elapsed,
                 &client,
                 &screening,
@@ -197,8 +360,9 @@ pub async fn count_tokens(
             // response head, which the event took.
             let provider_request_id = crate::attribution::terminal_provider_request_id();
             emit_access_log(
+                endpoint,
                 &model_name,
-                &success.provider,
+                &counted.provider,
                 &api_key_id,
                 status,
                 elapsed,
@@ -215,6 +379,7 @@ pub async fn count_tokens(
             let attributed = crate::attribution::current().unwrap_or_default();
             let last_target = crate::request_metrics::LastTarget::new(&snapshot, &attributed);
             emit_access_log(
+                endpoint,
                 &model_name,
                 last_target.provider(),
                 &api_key_id,
@@ -231,8 +396,8 @@ pub async fn count_tokens(
             // real provider landed on `provider="unknown"` while the same
             // key's successes landed on the real one.
             crate::request_metrics::record(
-                &state,
-                "/v1/messages/count_tokens",
+                state,
+                endpoint,
                 crate::request_metrics::Caller::new(&auth),
                 last_target.upstream(metric_model.as_ref(), false, routing.fallback_count() > 0),
                 status,
@@ -241,13 +406,25 @@ pub async fn count_tokens(
             );
             // Per #655: one zero-token event per failed upstream attempt,
             // the last of them terminal when every attempt failed.
-            crate::usage_attr::note_client_error_body(&snapshot, || err.anthropic_body());
+            // Rendered before the rows below: rendering records the error body
+            // they report for Gemini, and the notes do for the other two.
+            let gemini_response = match request.payload {
+                Payload::Messages => {
+                    crate::usage_attr::note_client_error_body(&snapshot, || err.anthropic_body());
+                    None
+                }
+                Payload::Responses(_) => {
+                    crate::usage_attr::note_client_error(&snapshot, &err);
+                    None
+                }
+                Payload::Gemini(_) => Some(err.gemini_response()),
+            };
             let failed_terminal = crate::usage_attr::failed_attempts_are_terminal(&routing);
             crate::usage_attr::emit_failed_attempts_as(
-                &state,
+                state,
                 &snapshot,
                 crate::operation::COUNT_TOKENS,
-                "anthropic",
+                protocol,
                 &request_id,
                 &model_name,
                 &api_key_id,
@@ -267,10 +444,10 @@ pub async fn count_tokens(
             // zero-token terminal event.
             if !failed_terminal {
                 crate::usage_attr::emit_error_usage_event(
-                    &state,
+                    state,
                     &snapshot,
                     crate::operation::COUNT_TOKENS,
-                    "anthropic",
+                    protocol,
                     &request_id,
                     &model_name,
                     &api_key_id,
@@ -284,16 +461,20 @@ pub async fn count_tokens(
                     crate::usage_attr::bypass_reason(&screening.audit),
                 );
             }
-            // Anthropic-shape envelope (#336) — count_tokens callers are
-            // the Anthropic SDK, not OpenAI-compatible clients.
-            err.into_anthropic_response()
+            match gemini_response {
+                Some(response) => response,
+                None if matches!(request.payload, Payload::Messages) => {
+                    err.into_anthropic_response()
+                }
+                None => err.into_response(),
+            }
         }
     }
 }
 
 /// What the input hook produced, for the terminal `UsageEvent` to carry.
 ///
-/// An out-param rather than part of [`CountTokensSuccess`] because the
+/// An out-param rather than part of [`Served`] because the
 /// failure branch needs it too — a guardrail refusal IS the error, so the
 /// error event is the one that must not drop the audit.
 #[derive(Default)]
@@ -309,24 +490,20 @@ struct InputScreening {
     redactions: crate::redact::RedactionCounts,
 }
 
-/// Run the resolved input guardrail chain over the Anthropic-shaped body,
-/// blocking before dispatch and writing mask-action rewrites back into
-/// `body` (which is what `count_tokens_to_target` forwards upstream).
-///
-/// Deliberately mirrors `messages::dispatch_inner`'s block rather than
-/// sharing a helper with it: that one threads the same telemetry through a
-/// retrying per-attempt emitter, and this route has a single terminal
-/// event. Keeping the shapes parallel is what the `guardrail_coverage`
-/// census asserts.
+/// Run the resolved input guardrail chain over the request as its
+/// generation endpoint does, blocking before dispatch and writing
+/// mask-action rewrites back into the body that is counted.
 async fn screen_input(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     model_entry: &aisix_core::ResourceEntry<aisix_core::Model>,
     model_name: &str,
-    body: &mut Value,
+    request: &mut CountRequest,
     screening: &mut InputScreening,
 ) -> Result<(), ProxyError> {
+    use aisix_guardrails::Guardrail;
+    let endpoint = request.endpoint();
     let chain = state
         .guardrail_index
         .resolve(&aisix_guardrails::RequestContext {
@@ -342,58 +519,69 @@ async fn screen_input(
     if chain.is_empty() {
         return Ok(());
     }
-    // Fail closed on a body the scanner cannot read — see the same arm in
-    // `messages.rs`. Only when some guardrail would both read the request
-    // and refuse when it cannot evaluate it.
-    let chat = match aisix_provider_anthropic::parse_inbound_request_for_scan(body) {
-        Ok(chat) => chat,
-        Err(err) => {
-            if !aisix_guardrails::Guardrail::refuses_unevaluable_input(&chain) {
-                tracing::debug!(
+    let body = &request.body;
+    let chat = match &request.payload {
+        // Fail closed on a body the scanner cannot read — see the same arm
+        // in `messages.rs`. Only when some guardrail would both read the
+        // request and refuse when it cannot evaluate it.
+        Payload::Messages => match aisix_provider_anthropic::parse_inbound_request_for_scan(body) {
+            Ok(chat) => Cow::Owned(chat),
+            Err(err) => {
+                if !chain.refuses_unevaluable_input() {
+                    tracing::debug!(
+                        guardrail_hook = "input",
+                        model = %model_name,
+                        endpoint,
+                        error = %err,
+                        "cannot scan the request body for guardrails; \
+                         nothing attached both reads the request and fails closed",
+                    );
+                    // See the same arm in `messages.rs`: unscreened is a
+                    // bypass, under the tag the fail-closed direction uses.
+                    chain.record_unevaluable_input_bypass(crate::error::TAG_UNSCANNABLE_BODY);
+                    return Ok(());
+                }
+                tracing::warn!(
                     guardrail_hook = "input",
                     model = %model_name,
+                    endpoint,
                     error = %err,
-                    "cannot scan /v1/messages/count_tokens body for guardrails; \
-                     nothing attached both reads the request and fails closed",
+                    "cannot scan the request body for guardrails; blocking",
                 );
-                // See the same arm in `messages.rs`: unscreened is a
-                // bypass, under the tag the fail-closed direction uses.
-                chain.record_unevaluable_input_bypass(crate::error::TAG_UNSCANNABLE_BODY);
-                return Ok(());
+                return Err(crate::error::guardrail_block_error(
+                    "request",
+                    None,
+                    Some(crate::error::TAG_UNSCANNABLE_BODY),
+                ));
             }
-            tracing::warn!(
-                guardrail_hook = "input",
-                model = %model_name,
-                error = %err,
-                "cannot scan /v1/messages/count_tokens body for guardrails; blocking",
-            );
-            return Err(crate::error::guardrail_block_error(
-                "request",
-                None,
-                Some(crate::error::TAG_UNSCANNABLE_BODY),
-            ));
+        },
+        Payload::Responses(_) => {
+            Cow::Owned(crate::responses::responses_input_to_chat(model_name, body))
         }
+        Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::has_execution(body) => {
+            Cow::Owned(crate::gemini::policy_input(model_name, body)?)
+        }
+        Payload::Gemini(chat) => Cow::Borrowed(&**chat),
     };
-    let (verdict, monitor_hits) =
-        aisix_guardrails::Guardrail::check_input_non_segment_observed(&chain, &chat).await;
+    let (verdict, monitor_hits) = chain.check_input_non_segment_observed(&chat).await;
+    drop(chat);
     screening.monitor_hits = monitor_hits;
-    // Same scan-only submission as `/v1/messages` — the two routes screen
-    // the same body with the same chain and must reach the same verdict.
-    let signed_reasoning = crate::redact::anthropic_signed_reasoning_texts(body);
+    // Same scan-only submission as the generation endpoints: they screen the
+    // same body with the same chain and must reach the same verdict.
+    let signed_reasoning = match &request.payload {
+        Payload::Messages => crate::redact::anthropic_signed_reasoning_texts(&request.body),
+        Payload::Responses(_) => Vec::new(),
+        Payload::Gemini(chat) => crate::redact::chat_signed_reasoning_texts(chat),
+    };
     let verdict = crate::redact::moderate_body_scanning(
         &chain,
         crate::redact::Direction::Input,
-        Some(chat.model.as_str()),
+        Some(model_name),
         verdict,
         &mut screening.redactions,
-        // The segment pass's monitor-mode observations belong on the same
-        // event as the non-segment ones above. A throwaway `Vec` here made
-        // this route report fewer monitor hits than `/v1/messages` for an
-        // identical body and chain — and the scan-only channel feeds this
-        // pass more text, so the gap would have widened.
         &mut screening.monitor_hits,
         signed_reasoning,
-        |g| crate::redact::redact_anthropic_request(g, body),
+        |g| request.redact(g),
     )
     .await;
     if let aisix_guardrails::GuardrailVerdict::Block {
@@ -406,13 +594,16 @@ async fn screen_input(
             guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
             guardrail_hook = "input",
             model = %model_name,
+            endpoint,
             reason = %reason,
-            "guardrail blocked /v1/messages/count_tokens request",
+            "guardrail blocked a token-count request",
         );
         // A blocked request exports what the success path would have sent.
         if crate::usage_attr::content_cap(snapshot).is_some() {
-            crate::redact::redact_anthropic_request(&chain.without_audit(), body);
-            crate::usage_attr::note_failure_request(snapshot, || body.to_string());
+            request.redact(&chain.without_audit());
+            if request.retranslate().is_ok() {
+                crate::usage_attr::note_failure_request(snapshot, || request.captured());
+            }
         }
         return Err(crate::error::guardrail_block_error(
             "request",
@@ -420,35 +611,34 @@ async fn screen_input(
             unavailable.as_deref(),
         ));
     }
-    // Mask-action rules rewrite the body that is about to be forwarded.
-    // Merged, not discarded: `/v1/messages` merges the same pass into the
-    // counts its event reports (#932), and the two routes screen the same
-    // body with the same chain — a mask this side under-reported would
-    // read as the sibling route masking more of the same payload.
-    crate::redact::merge_counts(
-        &mut screening.redactions,
-        crate::redact::redact_anthropic_request(&chain, body),
-    );
+    // Merged, not discarded: the generation endpoints merge the same pass
+    // into the counts their events report (#932).
+    crate::redact::merge_counts(&mut screening.redactions, request.redact(&chain));
+    if !screening.redactions.is_empty() {
+        request.retranslate()?;
+    }
     Ok(())
 }
 
-/// What the winning attempt resolved, for the request-metric label set —
-/// which has to match what chat / messages / responses report
-/// (AISIX-Cloud#1234) — and for the terminal `UsageEvent`.
-struct CountTokensSuccess {
+/// A served count and the target that served it.
+struct Served {
     response: Response,
-    provider: String,
-    upstream_model: String,
-    provider_key_id: String,
+    counted: ServedBy,
     /// The DISPATCHED target's Model row id: a group resolves to one of
     /// its members, and `UsageEvent::model_id` records that target while
     /// `requested_model` keeps the alias the caller addressed.
     model_id: String,
-    /// How long the WINNING attempt took. Not the handler's own elapsed:
-    /// this route fails over across a group's Anthropic targets and
-    /// retries within one, so on a group the two diverge by every attempt
-    /// that lost — and `upstream_latency_ms` is attempt-scoped everywhere
-    /// else in Logs (`downstream_latency_ms` is the request-scoped one).
+}
+
+/// See [`Counted`]; `upstream_elapsed` is the WINNING attempt's own time,
+/// zero for a count no upstream answered. Not the handler's elapsed: a count
+/// fails over across a group's targets and retries within one, and
+/// `upstream_latency_ms` is attempt-scoped everywhere else in Logs.
+struct ServedBy {
+    provider: String,
+    upstream_model: String,
+    provider_key_id: String,
+    local: bool,
     upstream_elapsed: Duration,
 }
 
@@ -457,18 +647,30 @@ async fn dispatch(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
-    body: &mut Value,
+    request: &mut CountRequest,
     request_id: &str,
     client: &ClientContext,
     screening: &mut InputScreening,
     routing: &mut crate::attempt::RoutingTelemetry,
-) -> Result<CountTokensSuccess, ProxyError> {
-    crate::usage_attr::note_failure_request(snapshot, || body.to_string());
-    let model_name = body
-        .get("model")
-        .and_then(|v| v.as_str())
+) -> Result<Served, ProxyError> {
+    crate::usage_attr::note_failure_request(snapshot, || request.captured());
+    let model_name = request
+        .model()
         .ok_or_else(|| ProxyError::InvalidRequest("`model` field missing".into()))?
         .to_string();
+    match &request.payload {
+        Payload::Responses(_) if request.body.get("input").is_none_or(Value::is_null) => {
+            return Err(ProxyError::InvalidRequest("`input` field missing".into()));
+        }
+        Payload::Gemini(chat)
+            if chat.messages.is_empty() && !crate::gemini::has_execution(&request.body) =>
+        {
+            return Err(ProxyError::InvalidRequest(
+                "messages array must not be empty".into(),
+            ));
+        }
+        _ => {}
+    }
 
     let model_entry = crate::model_resolve::resolve_model(snapshot, &model_name)
         .ok_or_else(|| ProxyError::ModelNotFound(model_name.clone()))?;
@@ -477,46 +679,63 @@ async fn dispatch(
         return Err(ProxyError::ModelForbidden(model_name.clone()));
     }
 
-    // Client-IP allowlist gate (#557): reject before quota / upstream.
+    // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
 
-    // Input guardrails (#555). Same chain, same order and same ordering
-    // rationale as the `/v1/messages` sibling: before the reservation, so a
-    // content-policy refusal doesn't burn an RPM slot. See the module doc
-    // for why the input hook applies here and the output hook does not.
     screen_input(
         state,
         snapshot,
         auth,
         &model_entry,
         &model_name,
-        body,
+        request,
         screening,
     )
     .await?;
-    crate::usage_attr::note_failure_request(snapshot, || body.to_string());
+    let request = &*request;
+    crate::usage_attr::note_failure_request(snapshot, || request.captured());
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
-    // Never token-committed — count_tokens burns no generation tokens; the
-    // drop at return releases the concurrency slots.
-    let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
+    crate::quota::enforce_uncounted(state, snapshot, auth, &model_rl)?;
 
-    // Resolve the attempt list (routing-aware). A target that cannot count
-    // is dropped before the group's strategy and its `max_fallbacks` cut,
-    // so a group whose countable member sits behind one that cannot still
-    // counts; one not yet known (an unresolved application inference
-    // profile) stays, and is judged once prepared in the loop below. A
-    // direct model resolves to itself (#471). A semantic router decides as
-    // /v1/messages does, its decision call included, among the targets
-    // that can count.
-    let may_count = |model: &aisix_core::Model| {
-        counts_anthropic_tokens(state, snapshot, model) != Counting::Cannot
+    // Resolve the attempt list as the generation endpoint does, so the count
+    // is that of the model that would serve the request. It balances on
+    // state of its own and leaves session pins as they are.
+    let credential_surface = request.credential_surface();
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
+    let gemini_target = |model: &aisix_core::Model| {
+        model
+            .provider_key_id
+            .as_deref()
+            .and_then(|id| snapshot.provider_keys.get_by_id(id))
+            .and_then(|key| {
+                crate::chat::ChatTarget::resolve(state, model, &key.value, Some(&request.body))
+            })
+            .is_some()
     };
-    let budget_gate = crate::budget::gate(state, snapshot)
-        .with_credential_surface(crate::dispatch::CredentialSurface::CountTokens);
+    let target_filter = match &request.payload {
+        Payload::Messages => crate::routing::TargetFilter::Messages,
+        Payload::Responses(_) => crate::routing::TargetFilter::Responses {
+            additional_tools: request.additional_tools(),
+        },
+        Payload::Gemini(_) => crate::routing::TargetFilter::Gemini(&gemini_target),
+    };
+    let pin = crate::context_pin::may_route(&model_entry.value)
+        .then(|| {
+            let envelope_key = crate::job_ids::envelope_key(state, snapshot);
+            match &request.payload {
+                Payload::Messages => {
+                    crate::context_pin::messages(&request.body, envelope_key.as_ref())
+                }
+                Payload::Responses(affinity) => affinity.pin(&request.body, envelope_key.as_ref()),
+                Payload::Gemini(_) => crate::context_pin::gemini_contents(&request.body),
+            }
+        })
+        .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -524,60 +743,43 @@ async fn dispatch(
         &model_entry,
         semantic_routes,
         request_id,
-        |blocks| crate::semantic::anthropic_prompt(body, blocks),
+        |blocks| match &request.payload {
+            Payload::Messages => crate::semantic::anthropic_prompt(&request.body, blocks),
+            Payload::Responses(_) => crate::semantic::responses_prompt(&request.body, blocks),
+            Payload::Gemini(chat) => crate::semantic::chat_prompt(chat, blocks),
+        },
         crate::routing::RoutingRequest {
             tags: &client.routing_tags,
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            // No context pin: it names the member whose upstream issued
-            // the state, often one that cannot count (Gemini, an
-            // OpenAI-compatible endpoint).
-            context_origin: None,
-            target_filter: Some(crate::routing::TargetFilter::CountTokens {
-                counts: &may_count,
-                model_name: &model_name,
-            }),
+            context_origin: pin.as_ref(),
+            target_filter: Some(target_filter),
+            counting: true,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
-            metadata: body.get("metadata"),
-            create_pins: false,
+            metadata: match &request.payload {
+                Payload::Gemini(chat) => chat.extra.get("metadata"),
+                _ => request.body.get("metadata"),
+            },
+            updates_pins: false,
         },
     )
-    .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
-    plan.reserve_group(state, snapshot, auth, &mut reservation)
-        .await?;
+    .await?;
     let attempt_models = &plan.attempts;
     let retry_on_429 = plan.retry_on_429(&model_entry.value);
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);
 
-    // Also arms the per-target quota pass the request gate deferred a
-    // routing/semantic parent's model-property policies to.
     let is_routing_request = crate::dispatch_plan::is_routing_request(&model_entry.value);
     *routing = crate::attempt::RoutingTelemetry::for_request(&model_entry.value.display_name)
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
-    let mut any_anthropic = false;
-    let mut target_gate = crate::quota::TargetGate::new(
-        plan.quota_parent(&model_entry),
-        &model_name,
-        crate::dispatch::CredentialSurface::CountTokens,
-    );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
-        // Only a target not yet known when the list was cut can fail this
-        // now: an application inference profile that names no Claude model.
-        if counts_anthropic_tokens(state, snapshot, &target.model) != Counting::Counts {
-            continue;
-        }
-        any_anthropic = true;
-        let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
-            .map(|e| e.id.clone())
-            .unwrap_or_default();
+        let pk_id = target.model.provider_key_id.clone().unwrap_or_default();
         // The routing target's name on the attempt record; empty for a
         // direct model, whose `model_id` already identifies it.
         let target_model = if is_routing_request {
@@ -590,24 +792,26 @@ async fn dispatch(
             target_model: &target_model,
             model_id: &target.id,
         };
-        // Same-target retries before failing over, like the other
-        // group-capable endpoints. This loop had fail-over only: a
-        // transient 502 on the sole Anthropic target failed the request
-        // outright even with a retry budget configured.
-        //
-        // "Another target queued" counts only targets known to count: an
-        // unresolved application inference profile behind this one may name
-        // no Claude model, and treating it as a fallback would suppress the
-        // default budget on the only target that can actually serve.
-        let has_usable_fallback = attempt_models[target_idx + 1..]
-            .iter()
-            .any(|t| counts_anthropic_tokens(state, snapshot, &t.model) == Counting::Counts);
+        let has_fallback = target_idx + 1 < attempt_models.len();
         let budget = crate::routing::effective_retries(
             &target.model,
             plan.group_retries(&model_entry.value),
             state.default_retries,
-            has_usable_fallback,
+            has_fallback,
         );
+        let attempt = Attempt {
+            state,
+            snapshot,
+            request,
+            model_name: &model_name,
+            model: &target.model,
+            model_id: &target.id,
+            timeout: plan
+                .timeouts(&target.model, &model_entry.value, state.default_timeouts)
+                .request,
+            request_id,
+            client,
+        };
         for attempt_idx in 0..=budget.attempts {
             if attempt_idx > 0 {
                 let hint = last_err.as_ref().and_then(|e| match e {
@@ -617,49 +821,34 @@ async fn dispatch(
                 tokio::time::sleep(crate::routing::retry_backoff(attempt_idx as u32, hint)).await;
             }
             let (index, kind) = routing.begin_attempt(attempt_target);
-            // Reserve THIS target's own model rate-limit layers for every
-            // attempt, retries included (AISIX-Cloud#1087, #1954);
-            // over-limit → skip it and try the remaining targets.
-            let _member_reservation = match target_gate
-                .reserve(
-                    state,
-                    snapshot,
-                    auth,
-                    &mut reservation,
-                    &target.model.display_name,
-                    &target.id,
-                    &target.model,
-                    client,
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    routing.record_admission_refusal(
-                        state,
-                        (index, kind),
-                        attempt_target,
-                        &pk_id,
-                        &e,
-                    );
-                    last_err = Some(e);
-                    continue 'targets;
-                }
-            };
-            let attempt_started = Instant::now();
-            match count_tokens_to_target(
+            // An over-budget target is skipped for the remaining ones, as
+            // the generation endpoints do. Its rate limits do not apply.
+            if let Err(e) = crate::quota::check_attempt_budget(
                 state,
                 snapshot,
-                body,
+                auth,
+                plan.quota_parent(&model_entry),
+                credential_surface,
                 &target.model,
-                &target.id,
-                plan.timeouts(&target.model, &model_entry.value, state.default_timeouts),
-                request_id,
                 client,
-            )
-            .await
-            {
-                Ok(mut success) => {
+            ) {
+                routing.record_admission_refusal(state, (index, kind), attempt_target, &pk_id, &e);
+                last_err = Some(e);
+                continue 'targets;
+            }
+            let attempt_started = Instant::now();
+            match attempt.count().await {
+                Ok(counted) => {
+                    let Counted {
+                        answer,
+                        provider,
+                        upstream_model,
+                        provider_key_id,
+                        local,
+                        elapsed,
+                    } = counted;
+                    let upstream_elapsed = if local { Duration::ZERO } else { elapsed };
+                    let mut response = request.answer(answer);
                     routing.record(
                         state,
                         crate::attempt::AttemptRecord {
@@ -667,24 +856,45 @@ async fn dispatch(
                             kind,
                             target_model: target_model.clone(),
                             target_model_id: target.id.clone(),
-                            provider_key_id: success.provider_key_id.clone(),
-                            status: success.response.status().as_u16(),
+                            provider_key_id: provider_key_id.clone(),
+                            status: response.status().as_u16(),
                             success: true,
                             error_class: String::new(),
                             error_message: String::new(),
-                            latency_ms: crate::attempt::ms_since(attempt_started),
-                            dispatched: true,
+                            latency_ms: if local {
+                                0
+                            } else {
+                                crate::attempt::ms_since(attempt_started)
+                            },
+                            dispatched: !local,
                         },
                     );
+                    // Only when it parses: an empty value would hurt log
+                    // correlation more than an absent header.
+                    if let Ok(id) = HeaderValue::from_str(request_id) {
+                        response
+                            .headers_mut()
+                            .insert(HeaderName::from_static("x-aisix-request-id"), id);
+                    }
                     if state.expose_debug_headers {
                         crate::dispatch_plan::insert_debug_headers(
-                            success.response.headers_mut(),
+                            response.headers_mut(),
                             request_id,
                             is_routing_request.then_some(target.model.display_name.as_str()),
                             plan.semantic_route.as_deref(),
                         );
                     }
-                    return Ok(success);
+                    return Ok(Served {
+                        response,
+                        counted: ServedBy {
+                            provider,
+                            upstream_model,
+                            provider_key_id,
+                            local,
+                            upstream_elapsed,
+                        },
+                        model_id: target.id.clone(),
+                    });
                 }
                 Err(e) => {
                     let (error_class, error_message) = crate::attempt::attempt_error_from_proxy(&e);
@@ -723,447 +933,35 @@ async fn dispatch(
                         ProxyError::Bridge(be) => budget.covers(be),
                         _ => true,
                     };
+                    // A platform's token-counting API serves fewer models
+                    // and regions than its generation routes, so a refusal
+                    // there moves on to the group's next target rather than
+                    // ending the request a target behind it could have
+                    // answered.
+                    let moves_on = has_fallback
+                        && matches!(&e, ProxyError::Bridge(_))
+                        && attempt.platform_may_not_count();
                     last_err = Some(e);
-                    // A platform's token-counting API serves fewer models and
-                    // regions than its Messages route, so a refusal there moves
-                    // on to the group's next target rather than ending the
-                    // request a target behind it could have answered.
-                    if !retryable
-                        && crate::dispatch::anthropic_platform_bridge(
-                            &state.hub,
-                            snapshot,
-                            &target.model,
-                        )
-                        .is_some()
-                        && (has_usable_fallback
-                            || prepared_fallback(
-                                state,
-                                snapshot,
-                                &attempt_models[target_idx + 1..],
-                            )
-                            .await)
-                    {
-                        break;
-                    }
-                    if !retryable {
+                    if !retryable && !moves_on {
                         return Err(last_err.unwrap_or(ProxyError::ProviderUnavailable));
                     }
-                    if !budget_covers {
+                    if !retryable || !budget_covers {
                         break;
                     }
                 }
             }
         }
     }
-
-    // No Anthropic target to serve count_tokens. Reject at the boundary
-    // with a 400 (parallel to /v1/rerank's provider gate) rather than
-    // dispatching to an upstream that would 404.
-    target_gate.refund_unserved(&mut reservation).await;
-    if !any_anthropic {
-        return Err(not_countable(&model_name));
-    }
     Err(last_err.unwrap_or(ProxyError::ProviderUnavailable))
-}
-
-/// The refusal when nothing behind `model_name` can count.
-pub(crate) fn not_countable(model_name: &str) -> ProxyError {
-    ProxyError::InvalidRequest(format!(
-        "model `{model_name}` is not backed by an Anthropic-protocol upstream; \
-         /v1/messages/count_tokens requires a provider key that either uses \
-         the anthropic adapter or declares `apis.messages`, or a Claude model \
-         on Amazon Bedrock or Vertex AI"
-    ))
-}
-
-/// Whether one of `rest` answers this route once its model is prepared (an
-/// application inference profile resolved). Asked only when a target has
-/// refused, so a request its first target answers looks up no fallback.
-async fn prepared_fallback(
-    state: &ProxyState,
-    snapshot: &aisix_core::AisixSnapshot,
-    rest: &[crate::routing::AttemptModel],
-) -> bool {
-    for t in rest {
-        crate::dispatch::prepare_target_model(&state.hub, snapshot, &t.model).await;
-        if counts_anthropic_tokens(state, snapshot, &t.model) == Counting::Counts {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Counting {
-    Counts,
-    Cannot,
-    /// The target's model id names no model until it is prepared.
-    Unknown,
-}
-
-/// Whether a target answers this route: an Anthropic-protocol upstream, or
-/// Claude on a platform with a token-counting API of its own.
-fn counts_anthropic_tokens(
-    state: &ProxyState,
-    snapshot: &aisix_core::AisixSnapshot,
-    model: &aisix_core::Model,
-) -> Counting {
-    if crate::dispatch::speaks_anthropic(snapshot, model)
-        || crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model).is_some()
-    {
-        Counting::Counts
-    } else if crate::dispatch::awaits_preparation(&state.hub, snapshot, model) {
-        Counting::Unknown
-    } else {
-        Counting::Cannot
-    }
-}
-
-/// Dispatch one concrete target's count_tokens passthrough. The route is
-/// a sub-route of `/v1/messages` and rides the same declaration, so it
-/// resolves against that surface's own base when the Provider Key names
-/// one and against `api_base` otherwise. The caller has already confirmed
-/// the target speaks the Anthropic protocol (`dispatch::speaks_anthropic`).
-#[allow(clippy::too_many_arguments)]
-async fn count_tokens_to_target(
-    state: &ProxyState,
-    snapshot: &aisix_core::AisixSnapshot,
-    body: &Value,
-    model: &aisix_core::Model,
-    model_id: &str,
-    // Deadlines resolved by the caller across target → group → deployment
-    // default (`routing::effective_timeouts`); this fn only applies them.
-    timeouts: crate::routing::TimeoutBudget,
-    request_id: &str,
-    client: &ClientContext,
-) -> Result<CountTokensSuccess, ProxyError> {
-    let attempt_started = Instant::now();
-    let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
-    let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
-    let platform = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model);
-    // Counted for the history `/v1/messages` would send this target.
-    let replayed =
-        crate::dispatch::replay_native_envelopes(state, snapshot, model, platform.is_some(), body);
-    let body = replayed.as_ref();
-    if let Some(bridge) = platform {
-        return platform_count_tokens(
-            state,
-            bridge,
-            body,
-            model,
-            model_id,
-            timeouts,
-            &pk_entry,
-            upstream_model,
-            request_id,
-            client,
-            attempt_started,
-        )
-        .await;
-    }
-    let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
-    // Only the outbound wire bytes outlive this block — see
-    // `crate::util::outbound_json`.
-    let body = {
-        // Same billing-attribution strip as `/v1/messages` (see
-        // `messages::dispatch_to_target`). This route only ever dispatches to
-        // an Anthropic-protocol upstream, but that includes third-party ones,
-        // and the count it returns must be the count for the body the sibling
-        // route would actually send — which, for Anthropic's own API, is also
-        // without unsigned thinking blocks.
-        let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
-            aisix_provider_anthropic::strip_unsigned_thinking_blocks(body)
-        } else {
-            aisix_provider_anthropic::strip_billing_header_attribution(body)
-        };
-        // This route dispatches only to Anthropic-protocol upstreams, which
-        // read the mapped effort themselves, so the mapping outcome the
-        // cross-provider bridge needs has no consumer here.
-        let (mapped, _) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
-        let body = match mapped {
-            std::borrow::Cow::Owned(mapped) => std::borrow::Cow::Owned(mapped),
-            std::borrow::Cow::Borrowed(_) => body,
-        };
-        let only_model_renamed = match &body {
-            std::borrow::Cow::Borrowed(body) => {
-                crate::util::model_only_fields(body, &pk_entry.value, Some("messages"))
-            }
-            _ => None,
-        };
-        if let Some(fields) = only_model_renamed {
-            crate::util::outbound_json(&crate::util::ModelRenamed {
-                fields,
-                model: &upstream_model,
-            })?
-        } else {
-            let mut body = body.into_owned();
-
-            // Rewrite the `model` field to the upstream value, exactly as the
-            // /v1/messages passthrough does — the caller speaks the gateway's
-            // display name; the upstream expects its own id.
-            if let Some(m) = body.get_mut("model") {
-                *m = Value::String(upstream_model.clone());
-            }
-            // A Gemini thought signature riding in a tool id is for Gemini only.
-            if let Some(messages) = body.get_mut("messages") {
-                aisix_gateway::tool_calls::strip_thought_signatures_in_body(messages);
-            }
-
-            // Apply the PK's `request.*` override block to the outbound body,
-            // identically to the /v1/messages passthrough — count_tokens shares
-            // the same Anthropic ProviderKey, so operator-configured renames /
-            // constraints / defaults / drops must reach this sibling route too.
-            if let Some(r) = pk_entry.value.request.as_ref() {
-                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
-            }
-
-            crate::util::outbound_json(&body)?
-        }
-    };
-
-    // `build_anthropic_url` tolerates an api_base with or without `/v1` (the
-    // Anthropic dashboard placeholder and copy-pasted full URLs both
-    // resolve to `…/v1/messages/count_tokens`).
-    let url = aisix_gateway::url_cache::cached_endpoint_url(
-        &pk_entry.id,
-        "proxy/messages/count_tokens",
-        // Every resolve_base_url_for input (#1017) via the shared constructor.
-        &crate::dispatch::pk_surface_url_fingerprint(
-            &pk_entry.value,
-            aisix_core::ApiSurface::Messages,
-        ),
-        || {
-            let base = crate::dispatch::resolve_base_url_for(
-                &pk_entry.value,
-                aisix_core::ApiSurface::Messages,
-            )?;
-            Ok::<_, crate::error::ProxyError>(crate::dispatch::build_anthropic_url(
-                &base,
-                "/messages/count_tokens",
-            ))
-        },
-    )?;
-
-    // Build the outbound HeaderMap explicitly so the PK's
-    // `request.default_headers` / `request.forward_client_headers` can
-    // inject operator-supplied and allowlisted client headers (e.g.
-    // `anthropic-beta`) via the shared apply pipeline. The bridge-owned
-    // headers (x-api-key, anthropic-version, content-type,
-    // x-aisix-request-id) are inserted FIRST; `apply_request_headers`
-    // skips keys already present + the reserved auth-header blacklist
-    // (`x-api-key`), so neither source can clobber auth here
-    // (ai-gateway#337). Anthropic auth shape:
-    // `x-api-key` + `anthropic-version`, NOT `Authorization: Bearer`.
-    let mut headers = axum::http::HeaderMap::new();
-    let api_key_hv = HeaderValue::from_str(api_key).map_err(|e| {
-        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-            "api key contains invalid header chars: {e}"
-        )))
-    })?;
-    headers.insert(HeaderName::from_static("x-api-key"), api_key_hv);
-    headers.insert(
-        HeaderName::from_static("anthropic-version"),
-        HeaderValue::from_static(ANTHROPIC_VERSION),
-    );
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let rid_hv = HeaderValue::from_str(request_id).map_err(|e| {
-        ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
-            "request_id contains invalid header chars: {e}"
-        )))
-    })?;
-    headers.insert(HeaderName::from_static("x-aisix-request-id"), rid_hv);
-    aisix_gateway::apply_request_headers(
-        &mut headers,
-        &crate::dispatch::upstream_header_ctx(
-            &pk_entry.value,
-            &pk_entry.id,
-            model,
-            model_id,
-            client,
-        ),
-    )
-    .note_auth_source("x-api-key");
-    crate::messages::forward_client_anthropic_beta(&mut headers, client);
-
-    let client = crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
-    let mut req = url.post_on(&client).headers(headers).body(body);
-    // #554: count_tokens is non-streaming; apply the E2E request timeout.
-    if let Some(d) = timeouts.request {
-        req = req.timeout(d);
-    }
-    let send_started = Instant::now();
-    let upstream_resp = req
-        .send()
-        .await
-        .map_err(|e| {
-            crate::cooldown::note_failure(
-                &state.runtime_status,
-                model_id,
-                model.cooldown.as_ref(),
-                crate::dispatch::reqwest_error_to_bridge(&e, send_started),
-            )
-        })
-        .map_err(ProxyError::Bridge)?;
-    let upstream_resp = aisix_gateway::tap_upstream_response(upstream_resp);
-
-    let status = upstream_resp.status();
-
-    if !status.is_success() {
-        let err = aisix_provider_anthropic::map_http_error(status, upstream_resp).await;
-        if let Some((ttl, reason)) = crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
-        {
-            state.runtime_status.mark_cooldown(model_id, ttl, reason);
-        }
-        return Err(ProxyError::Bridge(err));
-    }
-
-    // Forward the `{"input_tokens": <int>}` response body verbatim — the
-    // gateway adds nothing to the token-counting contract.
-    let upstream_headers = upstream_resp.headers().clone();
-    let body_bytes = aisix_gateway::upstream_body(upstream_resp)
-        .await
-        .map_err(|e| {
-            crate::cooldown::note_failure(
-                &state.runtime_status,
-                model_id,
-                model.cooldown.as_ref(),
-                aisix_gateway::upstream_body_read_error(&e),
-            )
-        })
-        .map_err(ProxyError::Bridge)?;
-    if let Some(err) = aisix_gateway::in_band_error_body(&body_bytes)
-        .as_ref()
-        .and_then(aisix_provider_anthropic::wire::body_in_band_error)
-    {
-        return Err(ProxyError::Bridge(crate::cooldown::note_failure(
-            &state.runtime_status,
-            model_id,
-            model.cooldown.as_ref(),
-            err,
-        )));
-    }
-
-    state.health.record_success(&model.display_name);
-    state.runtime_status.mark_healthy(model_id);
-
-    let mut resp = axum::response::Response::new(axum::body::Body::from(body_bytes));
-    if let Some(ct) = upstream_headers.get("content-type") {
-        if let Ok(hv) = HeaderValue::from_bytes(ct.as_bytes()) {
-            resp.headers_mut()
-                .insert(axum::http::header::CONTENT_TYPE, hv);
-        }
-    }
-    // Only emit the request-id header when it parses — matching the
-    // /v1/messages handler. An empty fallback value would hurt log
-    // correlation more than an absent header.
-    if let Ok(hv) = HeaderValue::from_str(request_id) {
-        resp.headers_mut()
-            .insert(HeaderName::from_static("x-aisix-request-id"), hv);
-    }
-
-    Ok(CountTokensSuccess {
-        response: resp,
-        // The target model's own vendor id, as every other endpoint
-        // labels it. This used to read "anthropic" on the grounds that
-        // the loop only dispatches Anthropic targets — true of the wire,
-        // never of the vendor: a `byo` + `adapter: anthropic` key already
-        // reported `byo` on /v1/chat/completions, and a Provider Key that
-        // declares `apis.messages` brings any vendor down this path.
-        provider: model
-            .provider
-            .as_deref()
-            .unwrap_or("unknown")
-            .to_ascii_lowercase(),
-        upstream_model,
-        provider_key_id: pk_entry.id.to_string(),
-        model_id: model_id.to_string(),
-        upstream_elapsed: attempt_started.elapsed(),
-    })
-}
-
-/// count_tokens for Claude on a platform, on the platform's own
-/// token-counting API, with the same body rewrites `/v1/messages` gives
-/// that target.
-#[allow(clippy::too_many_arguments)]
-async fn platform_count_tokens(
-    state: &ProxyState,
-    bridge: std::sync::Arc<dyn aisix_gateway::Bridge>,
-    body: &Value,
-    model: &aisix_core::Model,
-    model_id: &str,
-    timeouts: crate::routing::TimeoutBudget,
-    pk_entry: &aisix_core::resource::ResourceEntry<aisix_core::ProviderKey>,
-    upstream_model: String,
-    request_id: &str,
-    client: &ClientContext,
-    attempt_started: Instant,
-) -> Result<CountTokensSuccess, ProxyError> {
-    let stripped = aisix_provider_anthropic::strip_billing_header_attribution(body);
-    let stripped =
-        aisix_provider_anthropic::strip_unsigned_thinking_blocks(stripped.as_ref()).into_owned();
-    let (mapped, _) = crate::effort_mapping::anthropic_request(&stripped, model);
-    let mut outbound = mapped.into_owned();
-    if let Some(messages) = outbound.get_mut("messages") {
-        aisix_gateway::tool_calls::strip_thought_signatures_in_body(messages);
-    }
-    // The platform bridge applies `drop_params` again after its own shaping.
-    if let Some(r) = pk_entry.value.request.as_ref() {
-        aisix_provider_openai::overrides::apply_request_body_overrides(&mut outbound, r);
-    }
-    let mut ctx = crate::dispatch::bridge_ctx(
-        request_id,
-        model_id,
-        std::sync::Arc::new(model.clone()),
-        &pk_entry.id,
-        std::sync::Arc::new(pk_entry.value.clone()),
-        Some(client),
-    );
-    if let Some(d) = timeouts.request {
-        ctx = ctx.with_deadline(d);
-    }
-    let counted = bridge
-        .anthropic_count_tokens(outbound, &ctx)
-        .await
-        .map_err(|be| {
-            crate::cooldown::note_failure(
-                &state.runtime_status,
-                model_id,
-                model.cooldown.as_ref(),
-                be,
-            )
-        })
-        .map_err(ProxyError::Bridge)?;
-    state.health.record_success(&model.display_name);
-    state.runtime_status.mark_healthy(model_id);
-    let mut resp = axum::response::IntoResponse::into_response(axum::Json(counted));
-    if let Ok(hv) = HeaderValue::from_str(request_id) {
-        resp.headers_mut()
-            .insert(HeaderName::from_static("x-aisix-request-id"), hv);
-    }
-    Ok(CountTokensSuccess {
-        response: resp,
-        provider: model
-            .provider
-            .as_deref()
-            .unwrap_or("unknown")
-            .to_ascii_lowercase(),
-        upstream_model,
-        provider_key_id: pk_entry.id.to_string(),
-        model_id: model_id.to_string(),
-        upstream_elapsed: attempt_started.elapsed(),
-    })
 }
 
 /// The terminal `UsageEvent` for a served count_tokens.
 ///
-/// Token counters stay at zero, deliberately: the `{"input_tokens": N}` the
-/// caller gets back is a MEASUREMENT of a prompt, not tokens any upstream
+/// Token counters stay at zero, deliberately: the number the caller gets
+/// back is a MEASUREMENT of a prompt, not tokens any upstream
 /// consumed or billed. Copying it into `prompt_tokens` would put spend on
 /// a request that cost nothing and double-count the prompt once the caller
-/// goes on to issue the real `/v1/messages` call.
+/// goes on to issue the real call.
 ///
 /// No `request_metrics::record_usage` call for the same reason — the
 /// `aisix_llm_*_tokens_total` families count consumed tokens, and this
@@ -1175,13 +973,12 @@ fn emit_usage_event(
     state: &ProxyState,
     snap: &aisix_core::AisixSnapshot,
     pk: &crate::usage_attr::ResolvedPk<'_>,
+    inbound_protocol: &'static str,
     request_id: &str,
-    model_id: &str,
+    served: &Served,
     requested_model: &str,
     api_key_id: &str,
     status_code: u16,
-    // Attempt-scoped, from the winning attempt; see `CountTokensSuccess`.
-    upstream_elapsed: Duration,
     // Request-scoped: what the caller actually waited for, guardrails and
     // any lost attempts included.
     elapsed: Duration,
@@ -1193,13 +990,13 @@ fn emit_usage_event(
     let mut event = aisix_obs::UsageEvent {
         request_id: request_id.to_string(),
         occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
-        model_id: model_id.to_string(),
+        model_id: served.model_id.clone(),
         api_key_id: api_key_id.to_string(),
         requested_model: requested_model.to_string(),
-        upstream_latency_ms: crate::attempt::measured_ms(upstream_elapsed),
+        upstream_latency_ms: crate::attempt::measured_ms(served.counted.upstream_elapsed),
         downstream_latency_ms: crate::attempt::measured_ms(elapsed),
         status_code,
-        inbound_protocol: "anthropic".to_string(),
+        inbound_protocol: inbound_protocol.to_string(),
         applied_guardrails: screening.applied.clone(),
         client_source_ip: client.source_ip.clone(),
         client_user_agent: client.user_agent.value.clone(),
@@ -1231,12 +1028,13 @@ fn emit_usage_event(
         None,
         client.trace.as_ref(),
         /* terminal */ true,
-        /* dispatched */ true,
+        /* dispatched */ !served.counted.local,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_access_log(
+    path: &'static str,
     model: &str,
     provider: &str,
     api_key_id: &str,
@@ -1258,7 +1056,7 @@ fn emit_access_log(
     let target = crate::attribution::AccessLogTarget::current();
     crate::attribution::emit_access_log(AccessLog {
         method: "POST",
-        path: "/v1/messages/count_tokens",
+        path,
         status,
         latency: elapsed,
         duration: elapsed,

@@ -29,7 +29,8 @@
 //! `/v1/messages` and `/v1/messages/count_tokens` for Claude go to
 //! `InvokeModel` / `InvokeModelWithResponseStream` / `CountTokens` with the
 //! caller's Anthropic body (`native.rs`); everything below is the chat
-//! translation the other endpoints use.
+//! translation the other endpoints use. A token count for any other model
+//! goes to `CountTokens` with the Converse content of that translation.
 //!
 //! Anthropic non-streaming keeps the legacy `/invoke` path
 //! (`chat_anthropic`) for backward compat with existing operator

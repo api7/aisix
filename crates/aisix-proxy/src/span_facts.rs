@@ -159,10 +159,13 @@ fn upstream_base(
             .filter(|b| !b.is_empty())
             .map(str::to_string);
     }
+    if operation == crate::operation::COUNT_TOKENS.operation {
+        return crate::count_tokens::upstream_base(model, pk, inbound_protocol);
+    }
     let native = match operation {
         "chat" if inbound_protocol == "gemini" => Some(ApiSurface::Gemini)
             .filter(|s| crate::dispatch::serves_natively_with(model, Some(pk), *s)),
-        "messages" | "count_tokens" => Some(ApiSurface::Messages)
+        "messages" => Some(ApiSurface::Messages)
             .filter(|s| crate::dispatch::serves_natively_with(model, Some(pk), *s)),
         "responses" => Some(ApiSurface::Responses).filter(|_| {
             crate::dispatch::responses_served_natively_with(

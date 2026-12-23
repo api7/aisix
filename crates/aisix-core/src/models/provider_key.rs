@@ -173,7 +173,7 @@ pub struct ProviderKey {
     ///
     /// Honoured on every surface that dispatches through the Provider
     /// Key's own client: chat completions, completions, embeddings,
-    /// images, audio, `/v1/messages` (and `count_tokens`), `/v1/responses`,
+    /// images, audio, `/v1/messages`, `/v1/responses`, token counting,
     /// rerank, videos, the files/batches/fine-tuning surface and
     /// `/passthrough/*`. Not honoured for Amazon Bedrock or `/v1/realtime`,
     /// which connect on their own transports — the same two that
@@ -200,7 +200,7 @@ pub enum ApiSurface {
     Responses,
     /// Anthropic-wire `/v1/messages`, and its `/count_tokens` sub-route.
     Messages,
-    /// Google Gemini generateContent and streamGenerateContent.
+    /// Google Gemini generateContent, streamGenerateContent and countTokens.
     Gemini,
 }
 
@@ -234,6 +234,10 @@ pub enum ApiSurface {
 /// - `gemini` enables native Google Gemini generation for Gemini requests.
 ///   Without this entry, the gateway translates those requests to chat.
 ///
+/// The map does not say who counts tokens for a key without a `messages`
+/// entry: that follows the vendor's API host, and an endpoint of any other
+/// host is not assumed to serve a counting API.
+///
 /// With no map at all, the gateway infers `/v1/messages` from the vendor id or the
 /// `anthropic` adapter, `/v1/responses` from the vendor id alone, except on an
 /// `azure-openai` key as noted above.
@@ -251,7 +255,7 @@ pub struct ProviderApis {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_completions: Option<ChatCompletionsEndpoint>,
 
-    /// Google Gemini generateContent and streamGenerateContent. Set `base`
+    /// Google Gemini generateContent, streamGenerateContent and countTokens. Set `base`
     /// to the versioned Gemini API root. When omitted, the gateway uses
     /// `api_base`, or Google's `https://generativelanguage.googleapis.com/v1beta`
     /// when neither base is set.
