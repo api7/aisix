@@ -406,7 +406,7 @@ describe("Vertex default_chain: every Application Default Credentials source", (
     ],
   ];
 
-  test.each(cases)("GOOGLE_APPLICATION_CREDENTIALS: %s", async (_label, file, bearer, ctx) => {
+  test.for(cases)("GOOGLE_APPLICATION_CREDENTIALS: %s", async ([, file, bearer], ctx) => {
     if (!etcdReachable || !apps.file) return ctx.skip();
     writeFileSync(join(dir, "adc.json"), JSON.stringify(file()));
     const r = await chat("file");

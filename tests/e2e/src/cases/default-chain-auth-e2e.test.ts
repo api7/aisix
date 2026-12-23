@@ -298,7 +298,7 @@ describe("default_chain provider-key authentication", () => {
   const messages = (app: string, model: string) =>
     call(app, "/v1/messages", { model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] });
 
-  test.each([
+  test.for([
     ["metadata", "vertex-metadata", "Bearer ya29.gce-metadata"],
     ["metadata", "azure-mi-system", "Bearer entra.mi-system"],
     ["metadata", "azure-mi-user", "Bearer entra.mi-user-uami-e2e"],
@@ -306,7 +306,7 @@ describe("default_chain provider-key authentication", () => {
     ["federation", "azure-workload", "Bearer entra.workload"],
     ["staticEnv", "vertex-sa-file", "Bearer ya29.sa-key-file"],
     ["staticEnv", "azure-env-secret", "Bearer entra.client-secret"],
-  ])("%s gateway: %s authenticates with the environment's token", async (app, model, bearer, ctx) => {
+  ])("%s gateway: %s authenticates with the environment's token", async ([app, model, bearer], ctx) => {
     if (!etcdReachable || !apps[app]) return ctx.skip();
     for (const [label, run] of [
       ["chat", () => chat(app, model)],
@@ -332,7 +332,7 @@ describe("default_chain provider-key authentication", () => {
     }
   });
 
-  test.each(["vertex-bad", "azure-bad"])(
+  test.for(["vertex-bad", "azure-bad"])(
     "%s: a static credential field beside default_chain is refused without calling out",
     async (model, ctx) => {
       if (!etcdReachable || !apps.metadata) return ctx.skip();
