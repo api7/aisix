@@ -545,7 +545,13 @@ describe("config backward-compat: a provider key written by an older control pla
     expect(streamed.status, sse).toBe(200);
     expect(sse).toContain("data: [DONE]");
 
-    const cfg = await getStatusConfig(app);
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let cfg = await getStatusConfig(app);
+    await waitConfigPropagation(async () => {
+      cfg = await getStatusConfig(app!);
+      return cfg.partially_compatible.filter((p) => p.resource_kind === "provider_keys").length >= 2;
+    });
     expect(cfg.state).toBe("synced");
     expect(cfg.rejected).toHaveLength(0);
     expect(cfg.partially_compatible).toContainEqual({

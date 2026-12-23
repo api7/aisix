@@ -33,6 +33,7 @@ pub mod model_ref;
 pub mod observability_exporter;
 pub mod oidc_provider;
 pub mod passthrough_route;
+pub use aisix_pii_core::detectors as pii_detectors;
 pub mod policy_conditions;
 pub mod pricing;
 pub mod provider_key;

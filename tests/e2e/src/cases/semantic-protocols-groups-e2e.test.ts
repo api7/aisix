@@ -81,6 +81,8 @@ async function startEmbeddingMock(): Promise<EmbeddingMock> {
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -144,6 +146,8 @@ async function startChatMock(content: string, failing = false): Promise<ChatMock
       res.end("data: [DONE]\n\n");
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   mock.baseUrl = `http://127.0.0.1:${port}`;

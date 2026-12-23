@@ -96,6 +96,8 @@ async function startResource(): Promise<Mock> {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ object: "list", data: [], has_more: false }));
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   wss.on("connection", (socket, req) => {
     handshakes.push(req.url ?? "");
@@ -120,6 +122,8 @@ async function startResource(): Promise<Mock> {
 async function startConnectProxy(port: number): Promise<{ url: string; targets: string[]; close(): Promise<void> }> {
   const targets: string[] = [];
   const server: Server = createServer((_req, res) => res.writeHead(405).end());
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     targets.push(req.url ?? "");
     const up = netConnect(port, "127.0.0.1", () => {
@@ -287,6 +291,8 @@ async function startOverrideHost(): Promise<Mock> {
       res.end(JSON.stringify(body));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   wss.on("connection", (socket, req) => {
     handshakes.push(req.url ?? "");

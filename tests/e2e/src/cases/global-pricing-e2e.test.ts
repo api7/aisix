@@ -415,7 +415,9 @@ describe("global pricing e2e: pricing documents drive least_cost", () => {
     });
 
     // …and the model written beside it did not: exactly one model row
-    // was added, the environment one.
+    // was added, the environment one. /status/config records a batch after
+    // the request path sees it, so wait for the environment model's row.
+    await waitConfigPropagation(async () => (await modelCount()) - modelsBefore >= 1);
     expect((await modelCount()) - modelsBefore).toBe(1);
 
     const res = await fetch(`${app.proxyUrl}/v1/models`, {

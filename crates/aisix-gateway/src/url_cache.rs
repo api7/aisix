@@ -588,10 +588,11 @@ mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(&file).expect("read source");
-            let production = src
-                .split("\n#[cfg(test)]\nmod ")
-                .next()
-                .expect("production half");
+            let production = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+                .iter()
+                .filter_map(|marker| src.find(marker))
+                .min()
+                .map_or(src.as_str(), |i| &src[..i]);
             for (n, line) in production.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;

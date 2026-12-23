@@ -30,6 +30,8 @@ export async function startRestUpstream(): Promise<RestUpstream> {
   const httpServer: HttpServer = createServer((req, res) => {
     void handle(token, req, res);
   });
+  httpServer.keepAliveTimeout = 120_000;
+  httpServer.headersTimeout = 125_000;
   await new Promise<void>((resolve) =>
     httpServer.listen(0, "127.0.0.1", resolve),
   );

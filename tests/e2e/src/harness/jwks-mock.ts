@@ -103,6 +103,8 @@ export async function startMockIdp(): Promise<MockIdp> {
     res.statusCode = 404;
     res.end();
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
 
   function findSigner(opts?: SignOpts): KeyEntry {

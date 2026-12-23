@@ -459,9 +459,15 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
 }
 
 /// Discriminated auth scheme. Today's resource-key deployments keep
-/// the verbatim-string secret shape (backward-compat); the AAD path
-/// is opted into by encoding the secret as JSON
-/// `{tenant_id, client_id, client_secret}`.
+/// the verbatim-string secret shape (backward-compat); the Entra paths
+/// are opted into by encoding the secret as JSON:
+///
+/// - `{tenant_id, client_id, client_secret, authority_host?}` (no
+///   `auth_type`): the client credentials grant for that app registration.
+/// - `{"auth_type": "default_chain", "client_id"?}`: no credential
+///   fields — the gateway's own environment supplies the Entra token (see
+///   [`crate::entra_default_chain`]). `client_id` selects a user-assigned
+///   managed identity.
 ///
 /// Detection is by the leading character of the trimmed secret —
 /// `{` triggers JSON parse, anything else is treated as a literal
@@ -471,6 +477,7 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
 pub(crate) enum AzureSecret {
     ApiKey(String),
     Aad(crate::aad_token_mint::AadCredentials),
+    DefaultChain { client_id: Option<String> },
 }
 
 /// Whether the configured credential authenticates with an Entra token.
@@ -480,7 +487,7 @@ pub fn uses_entra_credentials(secret: &str) -> bool {
 
 impl AzureSecret {
     /// Parse the inbound `ProviderKey.api_key` into either the api-key
-    /// or AAD branch.
+    /// or an Entra branch.
     ///
     /// **Audit-aware:** error messages MUST NOT echo raw secret
     /// bytes. The branch heuristic is `starts_with('{')` after
@@ -494,20 +501,53 @@ impl AzureSecret {
                 "provider_key.api_key is empty".into(),
             ));
         }
-        if uses_entra_credentials(trimmed) {
-            let creds: crate::aad_token_mint::AadCredentials = serde_json::from_str(trimmed)
-                .map_err(|_e| {
-                    BridgeError::InvalidUpstreamCredentials(
-                        "azure provider_key.api_key looks JSON-shaped but failed to parse \
-                         as AAD client_credentials \
-                         {tenant_id, client_id, client_secret}"
-                            .into(),
-                    )
-                })?;
-            creds.validate()?;
-            Ok(AzureSecret::Aad(creds))
-        } else {
-            Ok(AzureSecret::ApiKey(trimmed.to_string()))
+        if !uses_entra_credentials(trimmed) {
+            return Ok(AzureSecret::ApiKey(trimmed.to_string()));
+        }
+        let shape_error = || {
+            BridgeError::InvalidUpstreamCredentials(
+                "azure provider_key.api_key looks JSON-shaped but failed to parse \
+                 as AAD client_credentials {tenant_id, client_id, client_secret} \
+                 or {auth_type: \"default_chain\", client_id?}"
+                    .into(),
+            )
+        };
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_e| shape_error())?;
+        match value.get("auth_type") {
+            None => {
+                let creds: crate::aad_token_mint::AadCredentials =
+                    serde_json::from_value(value).map_err(|_e| shape_error())?;
+                creds.validate()?;
+                Ok(AzureSecret::Aad(creds))
+            }
+            Some(serde_json::Value::String(mode)) if mode == "default_chain" => {
+                for field in ["tenant_id", "client_secret", "authority_host"] {
+                    if value.get(field).is_some() {
+                        return Err(BridgeError::InvalidUpstreamCredentials(format!(
+                            "azure provider_key.api_key carries `{field}`, which does not \
+                             apply to auth_type \"default_chain\""
+                        )));
+                    }
+                }
+                let client_id = match value.get("client_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {
+                        Some(id.trim().to_string())
+                    }
+                    Some(_) => {
+                        return Err(BridgeError::InvalidUpstreamCredentials(
+                            "azure provider_key.api_key.client_id must be a non-empty string"
+                                .into(),
+                        ))
+                    }
+                };
+                Ok(AzureSecret::DefaultChain { client_id })
+            }
+            Some(_) => Err(BridgeError::InvalidUpstreamCredentials(
+                "azure provider_key.api_key has an unknown `auth_type` — expected \
+                 \"default_chain\", or no `auth_type` for client credentials"
+                    .into(),
+            )),
         }
     }
 }
@@ -541,6 +581,10 @@ async fn resolve_credential_with(
     match AzureSecret::parse(secret)? {
         AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
         AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
+        AzureSecret::DefaultChain { client_id } => minter
+            .get_default_chain_token(client_id.as_deref())
+            .await
+            .map(AzureCredential::Bearer),
     }
 }
 
@@ -2802,7 +2846,7 @@ mod tests {
         let parsed = AzureSecret::parse("legacy-api-key-string").unwrap();
         match parsed {
             AzureSecret::ApiKey(k) => assert_eq!(k, "legacy-api-key-string"),
-            AzureSecret::Aad(_) => panic!("verbatim string must parse as api-key, not AAD"),
+            other => panic!("verbatim string must parse as api-key, got {other:?}"),
         }
     }
 
@@ -2815,7 +2859,51 @@ mod tests {
                 assert_eq!(creds.client_id, "client-uuid-bbb");
                 assert_eq!(creds.client_secret, "aad-secret-rotation-managed");
             }
-            AzureSecret::ApiKey(_) => panic!("JSON-shaped secret must parse as AAD, not api-key"),
+            other => panic!("JSON-shaped secret must parse as AAD, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn azure_secret_parses_default_chain_with_and_without_a_client_id() {
+        assert!(matches!(
+            AzureSecret::parse(r#"{"auth_type":"default_chain"}"#).unwrap(),
+            AzureSecret::DefaultChain { client_id: None }
+        ));
+        assert!(matches!(
+            AzureSecret::parse(r#"{"auth_type":"default_chain","client_id":"uami"}"#).unwrap(),
+            AzureSecret::DefaultChain { client_id: Some(ref c) } if c == "uami"
+        ));
+        assert!(uses_entra_credentials(r#"{"auth_type":"default_chain"}"#));
+    }
+
+    #[test]
+    fn azure_secret_default_chain_rejects_static_credential_fields_and_unknown_modes() {
+        for (secret, needle) in [
+            (
+                r#"{"auth_type":"default_chain","client_secret":"SECRET-MARKER"}"#,
+                "`client_secret`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","tenant_id":"t"}"#,
+                "`tenant_id`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","authority_host":"https://x"}"#,
+                "`authority_host`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","client_id":""}"#,
+                "client_id",
+            ),
+            (r#"{"auth_type":"managed_identity"}"#, "unknown `auth_type`"),
+        ] {
+            match AzureSecret::parse(secret).unwrap_err() {
+                BridgeError::InvalidUpstreamCredentials(msg) => {
+                    assert!(msg.contains(needle), "{secret}: {msg}");
+                    assert!(!msg.contains("SECRET-MARKER"));
+                }
+                other => panic!("{secret}: {other:?}"),
+            }
         }
     }
 

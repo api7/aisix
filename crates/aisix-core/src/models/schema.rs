@@ -1832,17 +1832,7 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
             defs,
             "PiiDetectorConfig",
             "type",
-            json!([
-                "email",
-                "china_mobile",
-                "china_id_card",
-                "bank_card",
-                "us_ssn",
-                "ip_address",
-                "api_key",
-                "jwt",
-                "private_key"
-            ]),
+            json!(crate::models::pii_detectors::builtin_detector_ids().collect::<Vec<_>>()),
         );
         set_definition_property_enum(
             defs,

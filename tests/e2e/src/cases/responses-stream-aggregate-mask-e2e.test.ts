@@ -134,6 +134,8 @@ describe("aggregate events of a windowed /v1/responses stream", () => {
         })();
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const port = (upstream.address() as { port: number }).port;
     sls = await startMockSls();

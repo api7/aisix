@@ -116,6 +116,8 @@ async function startDecisionMock(): Promise<DecisionMock> {
       }
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -166,6 +168,8 @@ async function startEmbeddingMock(
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -634,11 +638,15 @@ describe("semantic classifier e2e", () => {
 
   test("classifier rows carrying an embedding-mode field, or missing a description, are rejected", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
-    const res = await fetch(`${app.metricsUrl}/status/config`);
-    expect(res.status).toBe(200);
-    const cfg = (await res.json()) as {
-      rejected: Array<{ resource_kind: string; resource_id: string }>;
-    };
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let cfg: { rejected: Array<{ resource_kind: string; resource_id: string }> } = { rejected: [] };
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      expect(res.status).toBe(200);
+      cfg = (await res.json()) as typeof cfg;
+      return Object.values(rejectedIds).every((id) => cfg.rejected.some((r) => r.resource_id === id));
+    });
     for (const [why, id] of Object.entries(rejectedIds)) {
       expect(
         cfg.rejected.some((r) => r.resource_kind === "models" && r.resource_id === id),

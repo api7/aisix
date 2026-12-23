@@ -87,6 +87,8 @@ describe("guardrails scan content text, not wire framing", () => {
         json({ error: { message: `no mock for ${req.method} ${path}` } });
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
 

@@ -173,6 +173,8 @@ describe("token counting on three ingresses", () => {
         return json(404, { error: { message: `no route ${host}${path}` } });
       });
     });
+    mock.keepAliveTimeout = 120_000;
+    mock.headersTimeout = 125_000;
     await new Promise<void>((resolve) => mock!.listen(0, "127.0.0.1", resolve));
     const addr = mock.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");

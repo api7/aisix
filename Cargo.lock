@@ -109,6 +109,7 @@ dependencies = [
 name = "aisix-core"
 version = "0.0.0"
 dependencies = [
+ "aisix-pii-core",
  "anyhow",
  "arc-swap",
  "aws-lc-rs",
@@ -174,6 +175,7 @@ dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
  "aws-sdk-sts",
+ "aws-sigv4",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -212,6 +214,7 @@ version = "0.0.0"
 dependencies = [
  "aisix-core",
  "aisix-gateway",
+ "aisix-pii-core",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -310,6 +313,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aisix-pii-core"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aisix-pii-wasm"
+version = "0.0.0"
+dependencies = [
+ "aisix-pii-core",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "aisix-provider-anthropic"
 version = "0.0.0"
 dependencies = [
@@ -339,13 +360,18 @@ dependencies = [
  "aisix-provider-openai",
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "futures",
  "http 1.4.0",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "wiremock",
@@ -364,7 +390,6 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-bedrockruntime",
- "aws-sigv4",
  "aws-smithy-async",
  "aws-smithy-json",
  "aws-smithy-runtime-api",
@@ -412,16 +437,23 @@ dependencies = [
  "aisix-provider-openai",
  "async-stream",
  "async-trait",
+ "aws-credential-types",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
  "futures",
  "http 1.4.0",
  "jsonwebtoken",
  "reqwest 0.12.28",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "shlex 1.3.0",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wiremock",
 ]
 

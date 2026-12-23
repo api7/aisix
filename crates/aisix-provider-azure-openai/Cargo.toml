@@ -30,6 +30,13 @@ bytes.workspace = true
 http.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+# The Service Fabric tests serve the managed-identity endpoint over TLS
+# with a self-signed certificate, as the platform does.
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+aws-lc-rs.workspace = true
 # Only for the strict-structured-output test: the `/v1/messages` inbound
 # translation lives in the Anthropic crate, and this edge must emit for
 # it exactly what the OpenAI edge does.
@@ -38,6 +45,6 @@ aisix-provider-anthropic = { path = "../aisix-provider-anthropic" }
 # `chat_stream_delivers_a_long_stream_whose_gaps_stay_within_budget`, which
 # needs to emit frames on a schedule — wiremock can only delay a response as
 # a whole, so it cannot distinguish per-chunk from total-duration timeouts.
-tokio = { workspace = true, features = ["macros", "rt", "time", "net", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "net", "io-util", "test-util"] }
 wiremock.workspace = true
 tracing-subscriber.workspace = true

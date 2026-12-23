@@ -66,6 +66,8 @@ async function startReceiver(answer: (r: Recorded) => number): Promise<Receiver>
       res.end();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {

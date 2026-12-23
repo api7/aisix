@@ -283,6 +283,8 @@ describe("outbound TLS trust (#860)", () => {
         res.end();
       });
     });
+    s3.keepAliveTimeout = 120_000;
+    s3.headersTimeout = 125_000;
     await new Promise<void>((resolve) => s3.listen(0, "127.0.0.1", resolve));
     const port = (s3.address() as { port: number }).port;
     try {

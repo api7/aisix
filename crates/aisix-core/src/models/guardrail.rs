@@ -614,51 +614,10 @@ fn default_aliyun_aig_service_level() -> String {
     "pro".to_owned()
 }
 
-/// One built-in detector selection for `kind: "pii"`. The `type` names the
-/// detector to enable; `action` optionally overrides the guardrail-level
-/// `default_action` for this detector only.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-pub struct PiiDetectorConfig {
-    /// Built-in detector to enable for this PII guardrail entry.
-    #[serde(rename = "type")]
-    #[schemars(length(min = 1))]
-    pub detector_type: String,
-    /// Per-detector action override. Falls back to the guardrail's
-    /// `default_action` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
-}
-
-/// One operator-supplied regex detector for `kind: "pii"`.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-pub struct PiiCustomPattern {
-    /// Detector name surfaced in the mask token (`[<NAME>_REDACTED]`),
-    /// telemetry counts, and block reasons. Never the matched value.
-    #[schemars(length(min = 1, max = 64))]
-    pub name: String,
-    /// Regular expression AISIX compiles when building the guardrail chain.
-    /// An invalid pattern makes AISIX log and skip the guardrail.
-    ///
-    /// When the expression declares at least one capture group, a `mask`
-    /// action rewrites only the first capture group of each match and keeps
-    /// the rest of the match unchanged. Use this to replace a value while
-    /// preserving its surrounding key or label, for example
-    /// `"version"\s*:\s*"([^"]*)"`. Without capture groups, the whole match
-    /// is rewritten.
-    #[schemars(length(min = 1))]
-    pub regex: String,
-    /// Per-pattern action override. Falls back to the guardrail's
-    /// `default_action` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
-    /// Literal text that replaces the masked span, such as `***`. When
-    /// omitted, the span is rewritten to `[<NAME>_REDACTED]`. An empty
-    /// string removes the span. Only valid when the pattern's effective
-    /// action is `mask`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 256))]
-    pub replacement: Option<String>,
-}
+/// The detector and custom-pattern entries of `kind: "pii"` live with the
+/// detection engine that reads them, so the gateway and the console's
+/// in-browser test build them the same way.
+pub use aisix_pii_core::config::{PiiCustomPattern, PiiDetectorConfig};
 
 /// Config block for `kind: "pii"`. Built-in sensitive-data detection and
 /// redaction. AISIX evaluates built-in detectors and custom regex patterns

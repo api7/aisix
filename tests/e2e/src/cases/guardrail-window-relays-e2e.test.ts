@@ -398,6 +398,8 @@ async function startModeration(flag?: string): Promise<{ url: string; texts: str
       res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity }], blocklistsMatch: [] }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return { url: `http://127.0.0.1:${port}`, texts, close: () => new Promise<void>((r) => server.close(() => r())) };

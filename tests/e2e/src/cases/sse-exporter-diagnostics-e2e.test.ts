@@ -74,6 +74,8 @@ async function listen(handler: (req: IncomingMessage, res: ServerResponse, body:
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => handler(req, res, Buffer.concat(chunks)));
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("missing server address");

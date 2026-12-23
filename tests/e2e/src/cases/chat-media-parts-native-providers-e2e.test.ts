@@ -128,6 +128,8 @@ async function startMediaServer(): Promise<MediaServer> {
         return send(404, "text/plain", "not found");
     }
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -170,6 +172,8 @@ async function startUpstream(): Promise<RecordingUpstream> {
       res.end(JSON.stringify(reply));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -1064,6 +1068,8 @@ async function startForwardProxy(): Promise<{
     out.on("error", () => res.destroy());
     req.pipe(out);
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     seen.push(`CONNECT ${req.url}`);
     const [host, port] = (req.url ?? "").split(":");
@@ -1120,6 +1126,8 @@ async function startHttpsMediaServer(): Promise<
       res.end(PNG);
     },
   );
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   let connections = 0;
   server.on("connection", () => {
     connections += 1;

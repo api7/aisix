@@ -55,6 +55,8 @@ aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true, features = ["http-body-1-x"] }
+# SigV4 over a request the gateway sends itself (`sigv4`).
+aws-sigv4 = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -64,7 +66,12 @@ fips = [
     "rustls/fips",
     "aws-lc-rs/fips",
     "aws-smithy-http-client?/rustls-aws-lc-fips",
+    "aws-sigv4?/aws-lc-rs-fips",
 ]
+# Enables `sigv4`: signing a request the gateway sends itself
+# (aisix-provider-bedrock, and Vertex AI's AWS-sourced workload identity
+# federation).
+sigv4 = ["dep:aws-sigv4", "dep:aws-credential-types"]
 # Enables `upstream_tls::aws_http_client`, so Bedrock clients share the
 # deployment's outbound trust roots. Turned on by the crates that build
 # AWS SDK clients (aisix-provider-bedrock, aisix-guardrails/bedrock).

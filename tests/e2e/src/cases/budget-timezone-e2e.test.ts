@@ -304,11 +304,16 @@ describe("budget_policy.timezone governs budget periods and reset headers", () =
     });
     await syncThroughSentinel(seed, app);
 
-    const rejected = (await fetchConfigStatus()).rejected;
-    const entry = rejected.find(
-      (r) => r.resource_kind === "budget_policy" && r.resource_id === IDS.policy,
-    );
-    expect(entry).toBeDefined();
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it, so the sentinel alone does not imply the entry.
+    type Rejection = Awaited<ReturnType<typeof fetchConfigStatus>>["rejected"][number];
+    let entry: Rejection | undefined;
+    await waitConfigPropagation(async () => {
+      entry = (await fetchConfigStatus()).rejected.find(
+        (r) => r.resource_kind === "budget_policy" && r.resource_id === IDS.policy,
+      );
+      return entry !== undefined;
+    });
     expect(entry!.last_error_kind).toBe("schema_failed");
     expect(entry!.last_error).toContain("IANA timezone");
 
@@ -329,8 +334,9 @@ describe("budget_policy.timezone governs budget periods and reset headers", () =
     });
     await syncThroughSentinel(seed, app);
 
-    const clearedStatus = await fetchConfigStatus();
-    expect(clearedStatus.rejected.some((r) => r.resource_kind === "budget_policy")).toBe(false);
+    await waitConfigPropagation(
+      async () => !(await fetchConfigStatus()).rejected.some((r) => r.resource_kind === "budget_policy"),
+    );
     const utcBefore = Date.now();
     const utcRes = await rawChat(KEYS.sentinelMonthly);
     const utcAfter = Date.now();

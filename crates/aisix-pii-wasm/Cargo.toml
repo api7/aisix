@@ -1,0 +1,19 @@
+[package]
+name = "aisix-pii-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "aisix: the kind=pii detection engine as a WebAssembly module for the console's guardrail test"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aisix-pii-core = { path = "../aisix-pii-core" }
+# Exact: scripts/build-pii-wasm.sh runs the wasm-bindgen CLI of this same
+# version, and the two must match.
+wasm-bindgen = "=0.2.118"

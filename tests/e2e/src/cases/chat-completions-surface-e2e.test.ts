@@ -112,6 +112,8 @@ describe("the Provider Key Chat Completions surface", () => {
           return json(404, { error: { message: "Unknown upstream path." } });
       }
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     upstream = server;
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

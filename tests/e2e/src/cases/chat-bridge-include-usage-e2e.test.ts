@@ -139,7 +139,7 @@ interface Received {
 }
 
 function startUpstream(received: Received[]): Server {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -172,6 +172,9 @@ function startUpstream(received: Received[]): Server {
       res.end(anthropicStream());
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return server;
 }
 
 function parseChatSse(raw: string): Array<Record<string, any>> {

@@ -71,6 +71,8 @@ class ResponsesUpstream {
         res.end(JSON.stringify({ error: { message: `mock upstream failed: ${String(error)}` } }));
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     self = new ResponsesUpstream(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return self;

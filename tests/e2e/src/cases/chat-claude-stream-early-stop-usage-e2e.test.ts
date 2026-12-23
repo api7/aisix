@@ -67,7 +67,7 @@ const UPSTREAM_ERROR = `event: error\ndata: ${JSON.stringify({
 const stalled: ServerResponse[] = [];
 
 function startUpstream(): Server {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -83,6 +83,9 @@ function startUpstream(): Server {
       }
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return server;
 }
 
 const PLATFORMS = ["anthropic", "vertex"] as const;

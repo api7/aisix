@@ -99,6 +99,8 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
       }
       res.write(bytes, () => req.socket.destroy());
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     upstream = server;
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const origin = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;

@@ -67,6 +67,8 @@ describe("graceful shutdown drains in-flight requests", () => {
         }, UPSTREAM_DELAY_MS);
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const upstreamPort = (upstream!.address() as { port: number }).port;
 

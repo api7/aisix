@@ -11,7 +11,7 @@ description = "aisix: AWS Bedrock runtime provider bridge (skeleton — multi-pu
 [dependencies]
 tracing.workspace = true
 aisix-core = { path = "../aisix-core" }
-aisix-gateway = { path = "../aisix-gateway", features = ["aws"] }
+aisix-gateway = { path = "../aisix-gateway", features = ["aws", "sigv4"] }
 # Reuse Anthropic Messages request/response wire types for the
 # `anthropic.*` Bedrock publisher (Claude on Bedrock) non-stream
 # /invoke path. The body shape is the Anthropic Messages API minus
@@ -38,7 +38,6 @@ http.workspace = true
 aws-config.workspace = true
 aws-sdk-bedrockruntime.workspace = true
 aws-credential-types.workspace = true
-aws-sigv4.workspace = true
 reqwest.workspace = true
 futures.workspace = true
 aws-smithy-async.workspace = true
@@ -48,7 +47,7 @@ aws-smithy-types.workspace = true
 
 [features]
 # SigV4 signing on the AWS-LC FIPS module.
-fips = ["aisix-gateway/fips", "aws-sigv4/aws-lc-rs-fips"]
+fips = ["aisix-gateway/fips"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

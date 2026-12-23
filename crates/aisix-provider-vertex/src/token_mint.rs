@@ -35,7 +35,7 @@ use tokio::sync::RwLock;
 /// python-aiplatform SDK default. Narrower scopes (e.g.
 /// `aiplatform.googleapis.com/cloud-platform`) work too but `cloud-
 /// platform` is the SA-key default GCP recommends.
-const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub(crate) const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 /// JWT validity window per Google's docs: 1 hour. The returned token
 /// has its OWN TTL (also typically 1h); cache uses that, not this.
@@ -45,6 +45,25 @@ const JWT_EXPIRY_SECS: u64 = 3600;
 /// reported expiry. Prevents a request from picking up a token that
 /// expires while the request is mid-flight.
 const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
+
+/// Longest one token mint may take. Requests that miss the cache together
+/// wait for one mint, so a stalled one must give up rather than hold them.
+pub(crate) const MINT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `mint`, failed when it takes longer than `budget`.
+pub(crate) async fn within(
+    budget: Duration,
+    mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+) -> Result<(String, u64), BridgeError> {
+    tokio::time::timeout(budget, mint)
+        .await
+        .unwrap_or_else(|_| {
+            Err(BridgeError::Transport(format!(
+                "token mint did not finish within {}s",
+                budget.as_secs()
+            )))
+        })
+}
 
 /// Standard GCP service-account JSON key shape — minimum fields
 /// needed for minting. Field names match the on-disk JSON
@@ -128,9 +147,16 @@ struct JwtClaims<'a> {
 /// Token-endpoint response shape per OAuth2 spec. `token_type` field
 /// is always `"Bearer"` for SA flows; discarded here.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: u64,
+}
+
+/// Serialises the mints of one cache key and counts the failed ones.
+#[derive(Default)]
+struct MintSlot {
+    lock: tokio::sync::Mutex<()>,
+    failures: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -146,8 +172,18 @@ struct CachedToken {
 /// pin the pre-rotation token for its full TTL — rotation issues a new
 /// `private_key` under the same email.
 pub(crate) struct TokenMinter {
-    client: Client,
+    pub(crate) client: Client,
+    /// Never proxied: the metadata server is link-local, so an egress
+    /// proxy can never serve it.
+    pub(crate) direct_client: Client,
+    /// Reads the gateway's environment for `auth_type: default_chain`;
+    /// replaced in tests so they need not mutate the process environment.
+    pub(crate) env: crate::adc::EnvReader,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
+    /// One slot per cache key, held while minting, so requests that miss
+    /// the cache together wait for one mint instead of each calling the
+    /// token endpoint.
+    mint_slots: Arc<std::sync::Mutex<HashMap<String, Arc<MintSlot>>>>,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
     /// (typically `https://oauth2.googleapis.com/token`). Tests
@@ -161,7 +197,18 @@ impl TokenMinter {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            direct_client: aisix_gateway::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| {
+                    Client::builder()
+                        .no_proxy()
+                        .build()
+                        .expect("a client with default settings builds")
+                }),
+            env: crate::adc::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            mint_slots: Arc::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -180,7 +227,26 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, sa: &ServiceAccountKey) -> Result<String, BridgeError> {
-        let key = sa.cache_key();
+        self.cached(sa.cache_key(), self.mint(sa)).await
+    }
+
+    /// The cached token under `key`, or the one `mint` yields — `(token,
+    /// expires_in seconds)` — cached until shortly before it expires.
+    pub(crate) async fn cached(
+        &self,
+        key: String,
+        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+    ) -> Result<String, BridgeError> {
+        self.cached_within(key, MINT_TIMEOUT, mint).await
+    }
+
+    /// [`Self::cached`] with a mint that may take up to `budget`.
+    pub(crate) async fn cached_within(
+        &self,
+        key: String,
+        budget: Duration,
+        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+    ) -> Result<String, BridgeError> {
         // Read-lock for the common path.
         {
             let cache = self.cache.read().await;
@@ -190,8 +256,31 @@ impl TokenMinter {
                 }
             }
         }
+        let slot = Arc::clone(
+            self.mint_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let failures = slot.failures.load(std::sync::atomic::Ordering::Acquire);
+        let minting = slot.lock.lock().await;
+        if let Some(cached) = self.cache.read().await.get(&key) {
+            if cached.expires_at > Instant::now() {
+                return Ok(cached.access_token.clone());
+            }
+        }
+        // The mint this request waited for failed: mint again without
+        // queueing behind the others, which would each wait a full mint.
+        let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
+            .then_some(minting);
+        let minted = within(budget, mint).await;
+        if minted.is_err() {
+            slot.failures
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         // Cache miss or expired — mint fresh under write-lock.
-        let (access_token, expires_in_secs) = self.mint(sa).await?;
+        let (access_token, expires_in_secs) = minted?;
         let cached = CachedToken {
             access_token: access_token.clone(),
             expires_at: Instant::now()
@@ -203,7 +292,7 @@ impl TokenMinter {
 
     /// Mint a fresh token by signing the JWT and POSTing to the
     /// token endpoint. Returns `(access_token, expires_in_seconds)`.
-    async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
+    pub(crate) async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
         const ISSUER: TokenIssuer = TokenIssuer::Vertex;
         const PHASE: &str = ISSUER.mint_phase();
         sa.validate()?;
@@ -265,6 +354,27 @@ mod tests {
     use jsonwebtoken::{decode, DecodingKey, Validation};
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_mint_gives_up_and_a_waiting_request_mints_again() {
+        let minter = TokenMinter::new(Client::new());
+        let stalled = minter.cached("k".into(), std::future::pending());
+        let waiting = async {
+            tokio::task::yield_now().await;
+            minter
+                .cached("k".into(), async { Ok(("fresh".to_string(), 3600)) })
+                .await
+        };
+        let (stalled, waiting) =
+            tokio::time::timeout(MINT_TIMEOUT * 2, async { tokio::join!(stalled, waiting) })
+                .await
+                .expect("a stalled mint must not hold the requests waiting for it");
+        assert!(
+            matches!(stalled, Err(BridgeError::Transport(_))),
+            "{stalled:?}"
+        );
+        assert_eq!(waiting.unwrap(), "fresh");
+    }
 
     /// Generate a fresh 2048-bit RSA key pair PEM-encoded for tests.
     /// Returns `(private_pem, public_pem)`. Uses jsonwebtoken's

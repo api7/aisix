@@ -130,12 +130,16 @@ describe("admin disabled, etcd source: gateway serves seeded-via-etcd config wit
     // replaces admin reads: served on the metrics listener, so it stays
     // available with the admin listener off. The etcd prefix is unique to
     // this spawn, so the seeded one-of-each is the whole population.
-    const res = await fetch(`${app.metricsUrl}/status/config`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      state?: string;
-      applied?: { resource_counts?: Record<string, number> };
-    };
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let body: { state?: string; applied?: { resource_counts?: Record<string, number> } } = {};
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      expect(res.status).toBe(200);
+      body = (await res.json()) as typeof body;
+      const c = body.applied?.resource_counts ?? {};
+      return c.models === 1 && c.provider_keys === 1 && c.api_keys === 1;
+    });
     expect(typeof body.state).toBe("string");
     const counts = body.applied?.resource_counts ?? {};
     expect(counts.models).toBe(1);

@@ -52,6 +52,8 @@ beforeAll(async () => {
       }),
     );
   });
+  upstream.keepAliveTimeout = 120_000;
+  upstream.headersTimeout = 125_000;
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
   const port = (upstream.address() as AddressInfo).port;
   app = await spawnApp({

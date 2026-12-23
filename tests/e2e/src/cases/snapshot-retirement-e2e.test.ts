@@ -17,6 +17,8 @@ test("configuration replacement preserves held requests and accepts cancellation
     req.resume();
     req.on("end", () => held.push(res));
   });
+  upstream.keepAliveTimeout = 120_000;
+  upstream.headersTimeout = 125_000;
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
   const address = upstream.address();

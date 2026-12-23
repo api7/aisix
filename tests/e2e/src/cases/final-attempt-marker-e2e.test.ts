@@ -181,6 +181,8 @@ describe("is_final_attempt marks the one last row of a request", () => {
         res.end(JSON.stringify(okUpstreamHandler(req.url ?? "", body)));
       });
     });
+    okServer.keepAliveTimeout = 120_000;
+    okServer.headersTimeout = 125_000;
     servers.push(okServer);
     await new Promise<void>((r) => okServer.listen(0, "127.0.0.1", r));
     const okBase = `http://127.0.0.1:${(okServer.address() as { port: number }).port}`;

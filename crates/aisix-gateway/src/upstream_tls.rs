@@ -859,6 +859,34 @@ fn build_provider_key_client_with_settings(
     builder.build().map_err(|e| error_with_causes(&e))
 }
 
+/// A `reqwest::ClientBuilder` for a peer known only by the SHA-1
+/// thumbprint of its certificate, which the platform hands the gateway out
+/// of band — Service Fabric's managed-identity endpoint serves a
+/// self-signed certificate and names it in `IDENTITY_SERVER_THUMBPRINT`.
+///
+/// The peer must present exactly that certificate; its chain, name and
+/// validity period are not checked, which is what the platform's own client
+/// libraries do. Handshake signatures are still verified, and the
+/// `upstream.tls` handshake policy and the FIPS build's rules apply.
+pub fn thumbprint_pinned_client_builder(
+    sha1_thumbprint: [u8; 20],
+) -> Result<reqwest::ClientBuilder, String> {
+    let tls = &crate::upstream_http::config().tls;
+    let provider = tls.policy.provider_arc(tls.post_quantum_key_exchange);
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(danger::PinnedThumbprint {
+            sha1: sha1_thumbprint,
+            provider,
+        }))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    crate::tls_policy::require_fips("thumbprint-pinned TLS client", config.fips())?;
+    Ok(crate::upstream_http::base_client_builder().use_preconfigured_tls(config))
+}
+
 /// Build a `reqwest::ClientBuilder` carrying the deployment's connection
 /// settings and `upstream.tls` policy together with caller-supplied mTLS
 /// identity and extra CA bundles (used by managed-mode heartbeat and telemetry
@@ -1757,12 +1785,151 @@ mod danger {
             self.0.signature_verification_algorithms.supported_schemes()
         }
     }
+
+    /// Accepts only the certificate whose DER encoding has this SHA-1
+    /// digest, for [`super::thumbprint_pinned_client_builder`].
+    #[derive(Debug)]
+    pub struct PinnedThumbprint {
+        pub sha1: [u8; 20],
+        pub provider: Arc<CryptoProvider>,
+    }
+
+    impl ServerCertVerifier for PinnedThumbprint {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            let digest = aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                end_entity.as_ref(),
+            );
+            if digest.as_ref() == self.sha1 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aisix_core::models::provider_key::ProviderKeyTls;
+
+    /// Serves one fixed HTTP/1.1 answer over TLS with a self-signed
+    /// certificate for a name the client never asks for; returns the port
+    /// and the certificate's DER.
+    async fn self_signed_https_server() -> (u16, Vec<u8>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["sf-node".to_string()]).unwrap();
+        let der = cert.cert.der().to_vec();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            crate::tls_policy::base_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((sock, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\npinned")
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (port, der)
+    }
+
+    #[tokio::test]
+    async fn a_thumbprint_pinned_client_accepts_only_the_pinned_certificate() {
+        let (port, der) = self_signed_https_server().await;
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, &der);
+        let pinned: [u8; 20] = digest.as_ref().try_into().unwrap();
+        let url = format!("https://127.0.0.1:{port}/token");
+
+        let body = thumbprint_pinned_client_builder(pinned)
+            .unwrap()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .expect("the pinned certificate is accepted whatever its name and issuer")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "pinned");
+
+        let mut other = pinned;
+        other[19] ^= 1;
+        let err = thumbprint_pinned_client_builder(other)
+            .unwrap()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("a certificate with another thumbprint is refused");
+        let message = crate::upstream_http::transport_error_message(&err);
+        assert!(message.to_lowercase().contains("certificate"), "{message}");
+    }
 
     fn ca_pem() -> Vec<u8> {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();

@@ -132,6 +132,8 @@ describe("MCP OAuth 2.0 client credentials", () => {
         }),
       );
     });
+    tokenEndpoint.keepAliveTimeout = 120_000;
+    tokenEndpoint.headersTimeout = 125_000;
     const listening = once(tokenEndpoint, "listening");
     tokenEndpoint.listen(0, "127.0.0.1");
     await listening;

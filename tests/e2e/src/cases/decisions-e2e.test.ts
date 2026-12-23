@@ -372,6 +372,8 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       res.setHeader("content-type", "image/png");
       res.end(PNG_BYTES);
     });
+    media.keepAliveTimeout = 120_000;
+    media.headersTimeout = 125_000;
     await new Promise<void>((resolve) => media!.listen(0, "127.0.0.1", resolve));
     mediaPort = (media.address() as { port: number }).port;
 

@@ -89,6 +89,8 @@ describe.each(["full", "metadata_only"] as const)(
           JSON.stringify({ error: "invalid_client", error_description: TOKEN_SENTINEL }),
         );
       });
+      tokenEndpoint.keepAliveTimeout = 120_000;
+      tokenEndpoint.headersTimeout = 125_000;
       await new Promise<void>((resolve) => tokenEndpoint!.listen(0, "127.0.0.1", resolve));
       const tokenPort = (tokenEndpoint.address() as { port: number }).port;
       const oauth = {
