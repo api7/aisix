@@ -620,6 +620,21 @@ fn default_aliyun_aig_service_level() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct PiiDetectorConfig {
     /// Built-in detector to enable for this PII guardrail entry.
+    ///
+    /// `api_key` matches every credential format that a `secret_*` detector
+    /// matches, plus API keys with an `sk-` prefix and no service-specific
+    /// marker. Text that more than one enabled detector matches is masked
+    /// once and counted under the first of them in this order: the `secret_*`
+    /// detectors before `api_key`, and otherwise the order of `detectors`.
+    ///
+    /// Several detectors match a value only near a keyword that names it,
+    /// within a few characters before or after the value: `de_tax_id`,
+    /// `nl_bsn`, `au_tfn`, `ca_sin`, `ca_ohip`, `ca_on_drivers_licence`,
+    /// `ca_immigration_doc`, `ca_bank_account`, `sg_bank_account`,
+    /// `passport_number`, `eu_vat_id` in its generic form, `india_aadhaar`
+    /// written as 12 digits without separators, and the postal-code
+    /// detectors. `us_ssn_no_dash` matches any nine-digit number outside the
+    /// ranges never issued as a Social Security number.
     #[serde(rename = "type")]
     #[schemars(length(min = 1))]
     pub detector_type: String,

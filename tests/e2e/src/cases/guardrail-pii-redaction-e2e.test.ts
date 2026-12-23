@@ -128,6 +128,12 @@ describe("pii guardrail e2e: mask + block on request and response", () => {
       detectors: [
         { type: "email", action: "mask" },
         { type: "china_id_card", action: "block" },
+        { type: "api_key", action: "mask" },
+        { type: "secret_github_token", action: "mask" },
+        { type: "iban", action: "mask" },
+        { type: "phone_number", action: "mask" },
+        { type: "passport_number", action: "mask" },
+        { type: "ip_address", action: "mask" },
       ],
     });
   });
@@ -232,6 +238,33 @@ describe("pii guardrail e2e: mask + block on request and response", () => {
       messages: [{ role: "user", content: `card ${CARD} email ${EMAIL}` }],
     });
     expect(res.choices[0]?.message?.content ?? "").toContain("[EMAIL_REDACTED]");
+  });
+
+  test("credential and identity detectors: each span is masked once, under the most specific id", async (ctx) => {
+    if (!etcdReachable || !app || !upstream) {
+      ctx.skip();
+      return;
+    }
+    // Built at run time so the source carries no literal credential.
+    const githubToken = "ghp_" + "aB3dE5fG7h".repeat(4).slice(0, 36);
+    const otherKey = "sk-" + "Zx9Yw8Vu7T".repeat(4);
+    const prompt =
+      `token ${githubToken} key ${otherKey} ` +
+      "IBAN DE89 3704 0044 0532 0130 00, phone +44 20 7946 0958, " +
+      "Reisepass C01X00T47, host 2001:db8::1 done";
+    await client().chat.completions.create({
+      model: "pii-e2e",
+      messages: [{ role: "user", content: prompt }],
+    });
+    const body = upstream.receivedRequests.at(-1)!.body;
+    // `api_key` and `secret_github_token` are both on: the GitHub token is
+    // named by the specific id, the generic `sk-` key by `api_key`.
+    expect(body).toContain("token [SECRET_GITHUB_TOKEN_REDACTED] key [API_KEY_REDACTED] ");
+    expect(body).toContain("IBAN [IBAN_REDACTED], phone [PHONE_NUMBER_REDACTED], ");
+    expect(body).toContain("Reisepass [PASSPORT_NUMBER_REDACTED], host [IP_ADDRESS_REDACTED] done");
+    for (const value of [githubToken, otherKey, "DE89", "7946", "C01X00T47", "2001:db8"]) {
+      expect(body).not.toContain(value);
+    }
   });
 
   test("streaming mask: a span split across delta chunks is reassembled and masked (#932)", async (ctx) => {

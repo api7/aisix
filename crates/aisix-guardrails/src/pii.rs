@@ -70,22 +70,109 @@ impl PiiAction {
 /// alone is too permissive.
 type MatchValidator = fn(&str) -> bool;
 
+/// A keyword that must sit near a match for it to count: the value is only
+/// recognised where the text names it.
+#[derive(Clone, Copy)]
+pub struct KeywordContext {
+    /// Case-insensitive regular expression for the keywords.
+    keywords: &'static str,
+    /// Most characters allowed between a keyword and the value, on either
+    /// side.
+    within: usize,
+}
+
+/// How far a keyword may sit from the value it names.
+const KEYWORD_WINDOW: usize = 32;
+
+const fn near(keywords: &'static str) -> Option<KeywordContext> {
+    Some(KeywordContext {
+        keywords,
+        within: KEYWORD_WINDOW,
+    })
+}
+
+/// One regular expression of a rule. A regex that declares a capture group
+/// replaces and validates only group 1 of each match (module docs).
+struct Matcher {
+    regex: Regex,
+    group_scoped: bool,
+    context: Option<(Regex, usize)>,
+}
+
+impl Matcher {
+    fn new(pattern: &str, context: Option<KeywordContext>) -> Result<Self, regex::Error> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 26)
+            .build()?;
+        // captures_len() counts group 0 (the whole match), so > 1 means
+        // the pattern declares explicit groups. `(?:…)` doesn't count.
+        let group_scoped = regex.captures_len() > 1;
+        let context = context
+            .map(|c| Regex::new(&format!("(?i:{})", c.keywords)).map(|re| (re, c.within)))
+            .transpose()?;
+        Ok(Self {
+            regex,
+            group_scoped,
+            context,
+        })
+    }
+
+    /// The span of `caps` this matcher replaces and validates: group 1 for a
+    /// group-scoped regex, the whole match otherwise. `None` when group 1
+    /// did not participate in this match (an alternation branch without
+    /// it) — the match is then not a detection and stays untouched.
+    fn target_span<'t>(&self, caps: &regex::Captures<'t>) -> Option<regex::Match<'t>> {
+        caps.get(if self.group_scoped { 1 } else { 0 })
+    }
+
+    /// Whether a keyword ends or starts within the allowed distance of
+    /// `text[start..end]`, or overlaps it.
+    fn keyword_near(&self, text: &str, start: usize, end: usize) -> bool {
+        let Some((keywords, within)) = &self.context else {
+            return true;
+        };
+        // Search a little wider than `within` so a keyword that starts
+        // outside the window but ends inside it is still found whole.
+        let reach = within + 64;
+        let lo = text[..start]
+            .char_indices()
+            .rev()
+            .nth(reach - 1)
+            .map_or(0, |(i, _)| i);
+        let hi = text[end..]
+            .char_indices()
+            .nth(reach)
+            .map_or(text.len(), |(i, _)| end + i);
+        keywords.find_iter(&text[lo..hi]).any(|k| {
+            let (ks, ke) = (lo + k.start(), lo + k.end());
+            let gap = if ke <= start {
+                text[ke..start].chars().count()
+            } else if ks >= end {
+                text[end..ks].chars().count()
+            } else {
+                0
+            };
+            gap <= *within
+        })
+    }
+}
+
 /// One compiled detector rule.
 pub struct PiiRule {
     /// Detector id (built-in) or operator-assigned custom-pattern name.
     /// Surfaced in mask tokens / reasons / counts.
     name: String,
-    regex: Regex,
+    matchers: Vec<Matcher>,
     action: PiiAction,
     validate: Option<MatchValidator>,
     /// The literal text a masked span is rewritten to: the pre-computed
     /// `[<NAME>_REDACTED]` token, or the operator-configured
     /// `replacement` override (see [`PiiRule::with_replacement`]).
     mask_token: String,
-    /// `true` when the regex declares at least one capture group — the
-    /// rule then replaces and validates ONLY group 1 of each match,
-    /// keeping the rest of the match verbatim (module docs).
-    group_scoped: bool,
+    /// The `api_key` detector, which every `secret_*` detector's format is
+    /// part of: it runs after the other rules, so a span both match is
+    /// masked once, under the more specific name.
+    umbrella: bool,
 }
 
 impl PiiRule {
@@ -95,19 +182,28 @@ impl PiiRule {
         action: PiiAction,
         validate: Option<MatchValidator>,
     ) -> Result<Self, regex::Error> {
+        Self::with_matchers(name, &[(pattern, None)], action, validate)
+    }
+
+    fn with_matchers(
+        name: impl Into<String>,
+        patterns: &[(&str, Option<KeywordContext>)],
+        action: PiiAction,
+        validate: Option<MatchValidator>,
+    ) -> Result<Self, regex::Error> {
         let name = name.into();
         let mask_token = mask_token(&name);
-        let regex = Regex::new(pattern)?;
-        // captures_len() counts group 0 (the whole match), so > 1 means
-        // the pattern declares explicit groups. `(?:…)` doesn't count.
-        let group_scoped = regex.captures_len() > 1;
+        let matchers = patterns
+            .iter()
+            .map(|(pattern, context)| Matcher::new(pattern, *context))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
-            regex,
             name,
+            matchers,
             action,
             validate,
             mask_token,
-            group_scoped,
+            umbrella: false,
         })
     }
 
@@ -122,62 +218,67 @@ impl PiiRule {
         self
     }
 
-    /// `true` when `candidate` is a real detection (regex already matched;
-    /// this applies the optional checksum validator).
-    fn accepts(&self, candidate: &str) -> bool {
-        self.validate.is_none_or(|v| v(candidate))
+    /// `true` when `target`, a span of `text` a matcher's regex matched, is
+    /// a real detection: it passes the checksum validator, and a keyword
+    /// sits near it when the matcher needs one.
+    fn accepts(&self, matcher: &Matcher, text: &str, target: regex::Match<'_>) -> bool {
+        self.validate.is_none_or(|v| v(target.as_str()))
+            && matcher.keyword_near(text, target.start(), target.end())
     }
 
-    /// The span of `caps` this rule replaces and validates: group 1 for a
-    /// group-scoped rule, the whole match otherwise. `None` when group 1
-    /// did not participate in this match (an alternation branch without
-    /// it) — the match is then not a detection and stays untouched.
-    fn target_span<'t>(&self, caps: &regex::Captures<'t>) -> Option<regex::Match<'t>> {
-        caps.get(if self.group_scoped { 1 } else { 0 })
-    }
-
-    /// First validated match in `text`, or `None`.
+    /// Whether any validated match is in `text`.
     fn detects(&self, text: &str) -> bool {
-        if self.group_scoped {
-            // Group-scoped rules validate group 1, so the (slower)
-            // captures iterator is required; the built-in detectors have
-            // no groups and stay on the find_iter fast path below.
-            self.regex.captures_iter(text).any(|caps| {
-                self.target_span(&caps)
-                    .is_some_and(|g| self.accepts(g.as_str()))
-            })
-        } else {
-            self.regex.find_iter(text).any(|m| self.accepts(m.as_str()))
-        }
+        self.matchers.iter().any(|m| {
+            if m.group_scoped {
+                // Group-scoped matchers validate group 1, so the (slower)
+                // captures iterator is required.
+                m.regex.captures_iter(text).any(|caps| {
+                    m.target_span(&caps)
+                        .is_some_and(|g| self.accepts(m, text, g))
+                })
+            } else {
+                m.regex.find_iter(text).any(|g| self.accepts(m, text, g))
+            }
+        })
     }
 
     /// Rewrite every validated match in `text` to the rule's mask token —
-    /// only group 1 of the match for a group-scoped rule. Returns the
+    /// only group 1 of the match for a group-scoped matcher. Returns the
     /// match count (0 = `text` returned unchanged).
     fn mask_all<'t>(&self, text: &'t str) -> (Cow<'t, str>, u32) {
         let mut count = 0u32;
-        let out = self.regex.replace_all(text, |caps: &regex::Captures<'_>| {
-            let whole = caps.get(0).expect("group 0 always participates");
-            match self.target_span(caps) {
-                Some(target) if self.accepts(target.as_str()) => {
-                    count += 1;
-                    if self.group_scoped {
-                        // Keep the match's bytes outside group 1 verbatim.
-                        let m = whole.as_str();
-                        let mut out =
-                            String::with_capacity(m.len() - target.len() + self.mask_token.len());
-                        out.push_str(&m[..target.start() - whole.start()]);
-                        out.push_str(&self.mask_token);
-                        out.push_str(&m[target.end() - whole.start()..]);
-                        out
-                    } else {
-                        self.mask_token.clone()
+        let mut current = Cow::Borrowed(text);
+        for m in &self.matchers {
+            let source: &str = &current;
+            let mut found = 0u32;
+            let out = m.regex.replace_all(source, |caps: &regex::Captures<'_>| {
+                let whole = caps.get(0).expect("group 0 always participates");
+                match m.target_span(caps) {
+                    Some(target) if self.accepts(m, source, target) => {
+                        found += 1;
+                        if m.group_scoped {
+                            // Keep the match's bytes outside group 1 verbatim.
+                            let w = whole.as_str();
+                            let mut out = String::with_capacity(
+                                w.len() - target.len() + self.mask_token.len(),
+                            );
+                            out.push_str(&w[..target.start() - whole.start()]);
+                            out.push_str(&self.mask_token);
+                            out.push_str(&w[target.end() - whole.start()..]);
+                            out
+                        } else {
+                            self.mask_token.clone()
+                        }
                     }
+                    _ => whole.as_str().to_string(),
                 }
-                _ => whole.as_str().to_string(),
+            });
+            if found > 0 {
+                count += found;
+                current = Cow::Owned(out.into_owned());
             }
-        });
-        (out, count)
+        }
+        (current, count)
     }
 }
 
@@ -197,29 +298,69 @@ fn mask_token(name: &str) -> String {
     format!("[{cleaned}_REDACTED]")
 }
 
-/// One built-in detector: `(id, pattern, validator)`.
+/// One regular expression of a built-in detector. A detector may have
+/// several, each with its own keyword requirement; they share the id and
+/// the validator.
+pub struct BuiltinDetector {
+    pub id: &'static str,
+    pattern: &'static str,
+    validate: Option<MatchValidator>,
+    context: Option<KeywordContext>,
+}
+
+const fn d(id: &'static str, pattern: &'static str) -> BuiltinDetector {
+    BuiltinDetector {
+        id,
+        pattern,
+        validate: None,
+        context: None,
+    }
+}
+
+const fn checked(
+    id: &'static str,
+    pattern: &'static str,
+    validate: MatchValidator,
+) -> BuiltinDetector {
+    BuiltinDetector {
+        id,
+        pattern,
+        validate: Some(validate),
+        context: None,
+    }
+}
+
+impl BuiltinDetector {
+    const fn near(mut self, keywords: &'static str) -> Self {
+        self.context = near(keywords);
+        self
+    }
+}
+
+/// Built-in detectors other than `api_key` and the `secret_*` ids, whose
+/// formats live in [`aisix_core::models::pii_detectors::SECRET_DETECTORS`].
 ///
-/// Patterns lean conservative — word boundaries and checksum validators —
+/// Patterns lean conservative — word boundaries, checksum validators and,
+/// for values that look like any other number, a keyword that names them —
 /// because a mask false-positive corrupts user content (worse than a
 /// keyword-blocklist false positive, which merely rejects). The boundaries
 /// are ASCII (`(?-u:\b)`): a Unicode `\b` counts a CJK character as a word
 /// character, so a value written straight after Chinese text would not match.
-/// IDs are wire contract: cp-api's validator and the dashboard's detector list
-/// carry the same set.
-pub const BUILTIN_DETECTORS: &[(&str, &str, Option<MatchValidator>)] = &[
-    (
+/// The ids are wire contract, listed in
+/// [`aisix_core::models::pii_detectors::PII_DETECTOR_IDS`].
+pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
+    d(
         "email",
         r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?-u:\b)",
-        None,
     ),
     // Chinese mainland mobile: 1[3-9] + 9 digits, standalone digit run.
-    ("china_mobile", r"(?-u:\b)1[3-9]\d{9}(?-u:\b)", None),
+    d("china_mobile", r"(?-u:\b)1[3-9]\d{9}(?-u:\b)"),
     // 18-char Chinese national ID (17 digits + check char), verified with
     // the ISO 7064 MOD 11-2 checksum.
-    (
+    checked(
         "china_id_card",
         r"(?-u:\b)\d{17}[0-9Xx](?-u:\b)",
-        Some(china_id_checksum),
+        china_id_checksum,
     ),
     // 13–19 digit PAN (bank/credit card), Luhn-verified: an unbroken run of any
     // prefix, or the 4-4-4-4(-3), 4-6-5 and 4-6-4 groups separated by spaces or
@@ -227,45 +368,222 @@ pub const BUILTIN_DETECTORS: &[(&str, &str, Option<MatchValidator>)] = &[
     // 8, 9), because the match cannot be retried from a later group: a leading
     // 4-digit number such as a year would otherwise swallow the card after it
     // and fail Luhn. A leading number with a card's prefix still does.
-    (
+    checked(
         "bank_card",
         r"(?-u:\b)(?:\d{13,19}|(?:2[2-7]\d{2}|[3-689]\d{3})(?:[ -]\d{4}){3}(?:[ -]\d{3})?|(?:2[2-7]\d{2}|[3-689]\d{3})[ -]\d{6}[ -]\d{4,5})(?-u:\b)",
-        Some(bank_card_checksum),
+        bank_card_checksum,
     ),
-    ("us_ssn", r"(?-u:\b)\d{3}-\d{2}-\d{4}(?-u:\b)", None),
-    (
+    d("us_ssn", r"(?-u:\b)\d{3}-\d{2}-\d{4}(?-u:\b)"),
+    d(
         "ip_address",
         r"(?-u:\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?-u:\b)",
-        None,
     ),
-    // Well-known credential signatures: OpenAI, AWS access key id, GitHub
-    // (classic + fine-grained), Slack, Google API key.
-    (
-        "api_key",
-        r"(?-u:\b)(?:sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})(?-u:\b)",
-        None,
+    // IPv6, all eight groups.
+    d(
+        "ip_address",
+        r"(?-u:\b)(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?-u:\b)",
     ),
-    (
+    // IPv6 with `::`. Group 1 is the address; the characters around it keep
+    // it from starting or ending inside a longer run of hex digits and colons.
+    d(
+        "ip_address",
+        r"(?:^|[^0-9A-Za-z_:])((?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Za-z_:])",
+    ),
+    d(
         "jwt",
         r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?-u:\b)",
-        None,
     ),
-    (
+    d(
         "private_key",
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-        None,
     ),
+    // ISO 13616 IBAN, unbroken or in groups of four, verified with ISO 7064
+    // MOD 97-10.
+    checked(
+        "iban",
+        r"(?-u:\b)[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)(?-u:\b)",
+        iban_checksum,
+    ),
+    // IRS ITIN: 9XX-(50-65 | 70-88 | 90-92 | 94-99)-XXXX.
+    d(
+        "us_itin",
+        r"(?-u:\b)9\d{2}-(?:5\d|6[0-5]|7\d|8[0-8]|9[0-24-9])-\d{4}(?-u:\b)",
+    ),
+    // SSN written without dashes, outside the ranges never issued.
+    checked("us_ssn_no_dash", r"(?-u:\b)\d{9}(?-u:\b)", ssn_issuable),
+    // HMRC National Insurance number: the first letter is not D, F, I, Q, U
+    // or V, the second not D, F, I, O, Q, U or V, and the prefix is not BG,
+    // GB, KN, NK, NT, TN or ZZ.
+    d(
+        "uk_nino",
+        r"(?-u:\b)(?:[ACEHJLMOPRSW-Y][A-CEGHJ-NPR-TW-Z]|B[A-CEHJ-NPR-TW-Z]|G[ACEGHJ-NPR-TW-Z]|[KT][A-CEGHJ-MPR-TW-Z]|N[A-CEGHJL-NPRSW-Z]|Z[A-CEGHJ-NPR-TW-Y])(?: ?\d{2} ?\d{2} ?\d{2} ?|-\d{2}-\d{2}-\d{2}-)[A-D](?-u:\b)",
+    ),
+    // Each EU member state's VAT number format.
+    d(
+        "eu_vat_id",
+        r"(?-u:\b)(?:ATU\d{8}|BE[01]\d{9}|BG\d{9,10}|CY\d{8}[A-Z]|CZ\d{8,10}|(?:DK|FI|HU|LU|MT|SI)\d{8}|(?:DE|EE|EL|PT)\d{9}|ES(?:[A-Z]\d{7}[A-Z0-9]|\d{8}[A-Z])|FR[A-HJ-NP-Z0-9]{2}\d{9}|(?:HR|IT|LV)\d{11}|IE(?:\d[A-Z0-9+*]\d{5}[A-Z]|\d{7}[A-Z]{1,2})|LT(?:\d{9}|\d{12})|NL\d{9}B\d{2}|(?:PL|SK)\d{10}|RO\d{6,10}|SE\d{10}01)(?-u:\b)",
+    ),
+    // Any member-state prefix and 8–12 characters, near a VAT keyword.
+    d(
+        "eu_vat_id",
+        r"(?-u:\b)(?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK)[0-9A-Z]{8,12}(?-u:\b)",
+    )
+    .near(r"(?-u:\b)(?:vat|v\.a\.t|tva|iva|btw|mwst|value\s*added\s*tax|tax\s*number|tax\s*id|fiscal\s*number|fiscal\s*code)(?-u:\b)"),
+    // German tax identification number (Steuer-ID): 11 digits with the
+    // ISO 7064 MOD 11,10 check digit, near a keyword.
+    checked(
+        "de_tax_id",
+        r"(?-u:\b)(?:[1-9]\d{10}|[1-9]\d \d{3} \d{3} \d{3}|[1-9]\d-\d{3}-\d{3}-\d{3})(?-u:\b)",
+        de_tax_id_checksum,
+    )
+    .near(r"(?-u:\b)(?:steuer[ -]?(?:id|identifikationsnummer)|steuerliche\s*identifikationsnummer|identifikationsnummer|id[ ._-]?nr|idnr|tax[ -]?id|tin)(?-u:\b)"),
+    // International number with a leading `+` and country code (8–15
+    // digits). Group 1 is the number; the characters around it keep it from
+    // starting or ending inside a longer token.
+    d(
+        "phone_number",
+        r"(?:^|[^A-Za-z0-9_+.-])(\+[1-9](?:\d{7,14}|\d{0,2}(?:(?:[ .-]\(0\))?[ .-](?:\(\d{1,4}\)[ .-]?|\d{1,4}[ .-])\d{3,4}[ .-]\d{4}|(?:[ .-]\(0\))?[ .-](?:\(\d{2,5}\)[ .-]?|\d{2,5}[ .-])\d{5,10}|[ .-]\d{1,3}(?:[ .-]\d{2}){4}|[ .-]\d{2}[ .-]\d{3}(?:[ .-]\d{2}){2}|[ -]\d{7,12})))(?:$|\.(?:$|[^A-Za-z0-9_])|[^A-Za-z0-9_.-])",
+    ),
+    // Indian Permanent Account Number: the fourth letter is the holder type.
+    d(
+        "india_pan",
+        r"(?-u:\b)[A-Z]{3}[ABCFGHJLPT][A-Z]\d{4}[A-Z](?-u:\b)",
+    ),
+    // Aadhaar, Verhoeff-verified: 4-4-4 groups not joined to further digit
+    // groups (group 1), or 12 digits near an Aadhaar keyword.
+    checked(
+        "india_aadhaar",
+        r"(?:^|[^0-9A-Za-z_ .+-]|(?:^|[^0-9.+-]) )([2-9]\d{3} \d{4} \d{4}|[2-9]\d{3}-\d{4}-\d{4})(?:$|\.(?:$|[^0-9A-Za-z_])|[^0-9A-Za-z_ .-]|[ -](?:$|[^0-9]))",
+        aadhaar_checksum,
+    ),
+    checked("india_aadhaar", r"(?-u:\b)[2-9]\d{11}(?-u:\b)", aadhaar_checksum)
+        .near(r"(?-u:\b)(?:aadhaar|aadhar|uidai)(?-u:\b)"),
+    // Dutch citizen service number (BSN), 11-proof, near a keyword.
+    checked("nl_bsn", r"(?-u:\b)\d{9}(?-u:\b)", bsn_checksum).near(
+        r"(?-u:\b)(?:bsn|b\.s\.n|burgerservicenummer|burger\s*service\s*nummer|sofi\s*nummer|sofinummer|persoonsnummer|identificatienummer|citizen\s*service\s*number)(?-u:\b)",
+    ),
+    // Brazilian CPF, formatted or 11 digits, with both check digits.
+    checked(
+        "br_cpf",
+        r"(?-u:\b)(?:\d{3}\.\d{3}\.\d{3}[-/]\d{2}|\d{11})(?-u:\b)",
+        cpf_checksum,
+    ),
+    // Brazilian CNPJ, formatted, with both check digits.
+    checked(
+        "br_cnpj",
+        r"(?-u:\b)\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}(?-u:\b)",
+        cnpj_checksum,
+    ),
+    // Brazilian RG, formatted. States compute its check digit differently,
+    // so none is verified.
+    d("br_rg", r"(?-u:\b)\d{1,2}\.\d{3}\.\d{3}-[\dXx](?-u:\b)"),
+    // Australian tax file number, 8 or 9 digits with the ATO check, near a
+    // keyword.
+    checked("au_tfn", r"(?-u:\b)\d{3} ?\d{3} ?\d{2,3}(?-u:\b)", tfn_checksum).near(
+        r"(?-u:\b)(?:tfn|t\.f\.n|tax\s*file\s*(?:number|no)|tax\s*file|ato\s*number)(?-u:\b)",
+    ),
+    // Australian Business Number with its modulus-89 check.
+    checked(
+        "au_abn",
+        r"(?-u:\b)\d{2} ?\d{3} ?\d{3} ?\d{3}(?-u:\b)",
+        abn_checksum,
+    ),
+    // Medicare card number (10 digits, or 11 with the individual reference
+    // number) with its check digit.
+    checked(
+        "au_medicare",
+        r"(?-u:\b)[2-6]\d{3} ?\d{5} ?\d(?: ?\d)?(?-u:\b)",
+        medicare_checksum,
+    ),
+    // French social security number (NIR) with its key.
+    checked(
+        "fr_nir",
+        r"(?-u:\b)[12]\d{2}(?:0[1-9]|1[0-2])\d{10}(?-u:\b)",
+        nir_checksum,
+    ),
+    // UAE Emirates ID: 784, birth year, serial, check digit. The check digit's
+    // algorithm is not published, so none is verified.
+    d("uae_emirates_id", r"(?-u:\b)784-?\d{4}-?\d{7}-?\d(?-u:\b)"),
+    // Singapore NRIC/FIN with its check letter (the M series, whose
+    // algorithm is not published, by format only).
+    checked("sg_nric", r"(?-u:\b)[STFGM]\d{7}[A-Z](?-u:\b)", nric_checksum),
+    // Canadian Social Insurance Number, Luhn-verified, near a keyword.
+    checked(
+        "ca_sin",
+        r"(?-u:\b)[1-9]\d{2}[ -]\d{3}[ -]\d{3}(?-u:\b)",
+        luhn_checksum,
+    )
+    .near(r"(?-u:\b)(?:social\s*insurance\s*number|social\s*insurance|sin|nas)(?-u:\b)|num[ée]ro\s*d'assurance\s*sociale"),
+    // Ontario health card number, Luhn-verified, near a keyword.
+    checked(
+        "ca_ohip",
+        r"(?-u:\b)\d{4}[ -]?\d{3}[ -]?\d{3}[ -]?[A-Z]{2}(?-u:\b)",
+        ohip_checksum,
+    )
+    .near(r"(?-u:\b)(?:ohip(?:\s*number)?|health\s*card(?:\s*number)?|health\s*insurance(?:\s*number)?|ontario\s*health|health\s*number)(?-u:\b)|carte\s*sant[ée]"),
+    // Ontario driver's licence, near a keyword.
+    d(
+        "ca_on_drivers_licence",
+        r"(?-u:\b)[A-Z]\d{4}[ -]\d{5}[ -]\d{5}(?-u:\b)",
+    )
+    .near(r"(?-u:\b)(?:driver'?s?\s*licen[cs]e(?:\s*number)?|ontario\s*licen[cs]e(?:\s*number)?|licen[cs]e\s*number|dl\s*number|permis\s*de\s*conduire)(?-u:\b)|num[ée]ro\s*de\s*permis"),
+    // Passport numbers of the US, UK, Germany, France and other EU states,
+    // the Netherlands, Canada, India, Australia, China, Japan and Singapore,
+    // near a passport keyword.
+    d(
+        "passport_number",
+        r"(?-u:\b)(?:[A-Z]{1,2}\d{6,8}|\d{2}[A-Z]{2}\d{5}|[A-Z]\d{6}[A-Z]{2}|[A-Z]{2}[A-Z0-9]{6}\d|[CFGHJKLMNPRTVWXYZ0-9]{9}|[EeGg]\d{8})(?-u:\b)",
+    )
+    .near(r"(?-u:\b)(?:passports?|passeport|reisepass|paspoort|pasaporte|passaporto|paszport|travel\s*document)(?-u:\b)|护照|護照|旅券|パスポート"),
+    d("sg_bank_account", r"(?-u:\b)\d{3}-\d{5,6}-\d{1,3}(?-u:\b)").near(
+        r"(?-u:\b)(?:bank\s*account|account\s*number|dbs|ocbc|uob|posb|savings|current\s*account|bank\s*statement)(?-u:\b)",
+    ),
+    d("ca_bank_account", r"(?-u:\b)\d{5}[ -]\d{3}[ -]\d{7,12}(?-u:\b)").near(
+        r"(?-u:\b)(?:bank\s*account|account\s*number|transit\s*number|institution\s*number|branch\s*number|routing\s*number|direct\s*deposit|void\s*cheque|chequing|savings\s*account)(?-u:\b)|num[ée]ro\s*de\s*compte|d[ée]p[ôo]t\s*direct",
+    ),
+    // Canadian immigration documents: UCI, study or work permit, IMM forms.
+    d(
+        "ca_immigration_doc",
+        r"(?-u:\b)(?:\d{4}[ -]\d{4}[ -]\d{2}|[TUFW]\d{8,10}|IMM[ -]?\d{4,5})(?-u:\b)",
+    )
+    .near(r"(?-u:\b)(?:unique\s*client\s*identifier|study\s*permit(?:\s*number)?|work\s*permit(?:\s*number)?|uci|immigration|ircc|permanent\s*resident|pr\s*card|permis\s*de\s*travail|landed\s*immigrant|temporary\s*resident)(?-u:\b)|permis\s*d'[ée]tudes"),
+    d("fr_postal_code", r"(?-u:\b)\d{5}(?-u:\b)").near(
+        r"(?-u:\b)(?:code\s*postal|postal\s*code|cp|zip\s*code|postcode)(?-u:\b)",
+    ),
+    d("sg_postal_code", r"(?-u:\b)[0-8]\d{5}(?-u:\b)").near(
+        r"(?-u:\b)(?:postal\s*code|postcode|zip\s*code|singapore|blk|block|address|hdb|flat|unit)(?-u:\b)",
+    ),
+    d(
+        "ca_postal_code",
+        r"(?-u:\b)[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z][ -]?\d[ABCEGHJ-NPRSTV-Z]\d(?-u:\b)",
+    )
+    .near(r"(?-u:\b)(?:postal\s*code|zip\s*code|mailing\s*address|street\s*address|shipping\s*address|home\s*address|code\s*postal|postcode)(?-u:\b)"),
 ];
 
 /// Look up a built-in detector by id and compile it with `action`.
 pub fn builtin_rule(id: &str, action: PiiAction) -> Option<PiiRule> {
-    BUILTIN_DETECTORS
-        .iter()
-        .find(|(name, _, _)| *name == id)
-        .map(|(name, pattern, validate)| {
-            PiiRule::new(*name, pattern, action, *validate)
-                .expect("built-in PII detector pattern must compile")
-        })
+    use aisix_core::models::pii_detectors::{API_KEY_DETECTOR, SECRET_DETECTORS};
+    let compile = |name: &str, patterns: &[(&str, Option<KeywordContext>)], validate| {
+        PiiRule::with_matchers(name, patterns, action, validate)
+            .expect("built-in PII detector pattern must compile")
+    };
+    if id == API_KEY_DETECTOR {
+        let any = SECRET_DETECTORS
+            .iter()
+            .map(|s| format!("(?:{})", s.pattern))
+            .collect::<Vec<_>>()
+            .join("|");
+        let mut rule = compile(API_KEY_DETECTOR, &[(&any, None)], None);
+        rule.umbrella = true;
+        return Some(rule);
+    }
+    if let Some(secret) = SECRET_DETECTORS.iter().find(|s| s.id == Some(id)) {
+        return Some(compile(id, &[(secret.pattern, None)], None));
+    }
+    let rows: Vec<&BuiltinDetector> = BUILTIN_DETECTORS.iter().filter(|d| d.id == id).collect();
+    let first = rows.first()?;
+    let patterns: Vec<_> = rows.iter().map(|d| (d.pattern, d.context)).collect();
+    Some(compile(first.id, &patterns, first.validate))
 }
 
 /// ISO 7064 MOD 11-2 check for the 18-char Chinese national ID.
@@ -326,11 +644,254 @@ fn luhn_checksum(s: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
+/// The ASCII digits of `s`, as numbers.
+fn digits(s: &str) -> Vec<u32> {
+    s.bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|b| u32::from(b - b'0'))
+        .collect()
+}
+
+/// Whether `weights` · `digits` is a multiple of `modulus`.
+fn weighted_multiple(digits: &[u32], weights: &[u32], modulus: u32) -> bool {
+    digits.len() == weights.len()
+        && digits
+            .iter()
+            .zip(weights)
+            .map(|(d, w)| d * w)
+            .sum::<u32>()
+            .is_multiple_of(modulus)
+}
+
+/// ISO 7064 MOD 97-10 over an IBAN, unbroken or grouped, with its length
+/// in range. A grouped match whose last group belongs to the next word is
+/// read again without it.
+fn iban_checksum(s: &str) -> bool {
+    let valid = |s: &str| {
+        let compact: Vec<u8> = s.bytes().filter(|b| *b != b' ').collect();
+        if !(15..=34).contains(&compact.len()) {
+            return false;
+        }
+        let (head, tail) = compact.split_at(4);
+        let mut rem = 0u32;
+        for b in tail.iter().chain(head) {
+            let v = match b {
+                b'0'..=b'9' => u32::from(b - b'0'),
+                b'A'..=b'Z' => u32::from(b - b'A') + 10,
+                _ => return false,
+            };
+            rem = if v < 10 { rem * 10 + v } else { rem * 100 + v } % 97;
+        }
+        rem == 1
+    };
+    valid(s) || s.rsplit_once(' ').is_some_and(|(head, _)| valid(head))
+}
+
+/// Not one of the Social Security numbers never issued: area 000, 666 or
+/// 900–999, group 00, serial 0000.
+fn ssn_issuable(s: &str) -> bool {
+    let d = digits(s);
+    let n = |r: std::ops::Range<usize>| d[r].iter().fold(0, |a, x| a * 10 + x);
+    d.len() == 9 && !matches!(n(0..3), 0 | 666 | 900..) && n(3..5) != 0 && n(5..9) != 0
+}
+
+/// German tax ID: in the first ten digits exactly one digit appears twice
+/// or three times (never three times in a row) and the others at most
+/// once; the eleventh is the ISO 7064 MOD 11,10 check digit.
+fn de_tax_id_checksum(s: &str) -> bool {
+    let d = digits(s);
+    if d.len() != 11 || d[0] == 0 {
+        return false;
+    }
+    let mut counts = [0u8; 10];
+    for &x in &d[..10] {
+        counts[x as usize] += 1;
+    }
+    let repeated: Vec<usize> = (0..10).filter(|&i| counts[i] > 1).collect();
+    let [digit] = repeated[..] else {
+        return false;
+    };
+    if counts[digit] > 3
+        || (counts[digit] == 3
+            && d[..10]
+                .windows(3)
+                .any(|w| w.iter().all(|&x| x as usize == digit)))
+    {
+        return false;
+    }
+    let mut product = 10;
+    for &x in &d[..10] {
+        let mut sum = (x + product) % 10;
+        if sum == 0 {
+            sum = 10;
+        }
+        product = (sum * 2) % 11;
+    }
+    let check = (11 - product) % 10;
+    check == d[10]
+}
+
+/// Verhoeff check over an Aadhaar number.
+fn aadhaar_checksum(s: &str) -> bool {
+    const MUL: [[u8; 10]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+        [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+        [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+        [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+        [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+        [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+        [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+        [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    const PERM: [[u8; 10]; 8] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+        [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+        [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+        [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+        [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+        [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+        [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+    ];
+    let d = digits(s);
+    d.len() == 12
+        && d.iter().rev().enumerate().fold(0u8, |c, (i, &x)| {
+            MUL[c as usize][PERM[i % 8][x as usize] as usize]
+        }) == 0
+}
+
+/// Dutch BSN 11-proof: weights 9..2 and −1 for the last digit.
+fn bsn_checksum(s: &str) -> bool {
+    let d = digits(s);
+    if d.len() != 9 || d.iter().all(|&x| x == 0) {
+        return false;
+    }
+    let sum: i64 = d[..8]
+        .iter()
+        .zip((2..=9).rev())
+        .map(|(&x, w)| i64::from(x) * w)
+        .sum::<i64>()
+        - i64::from(d[8]);
+    sum % 11 == 0
+}
+
+/// Brazilian CPF: two mod-11 check digits, not all digits equal.
+fn cpf_checksum(s: &str) -> bool {
+    let d = digits(s);
+    if d.len() != 11 || d.iter().all(|&x| x == d[0]) {
+        return false;
+    }
+    let check = |n: usize| {
+        let sum: u32 = d[..n]
+            .iter()
+            .zip((2..=n as u32 + 1).rev())
+            .map(|(x, w)| x * w)
+            .sum();
+        (sum * 10 % 11) % 10
+    };
+    check(9) == d[9] && check(10) == d[10]
+}
+
+/// Brazilian CNPJ: two mod-11 check digits.
+fn cnpj_checksum(s: &str) -> bool {
+    const W: [u32; 13] = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    let d = digits(s);
+    if d.len() != 14 || d.iter().all(|&x| x == d[0]) {
+        return false;
+    }
+    let check = |n: usize| {
+        let sum: u32 = d[..n].iter().zip(&W[13 - n..]).map(|(x, w)| x * w).sum();
+        match sum % 11 {
+            0..=1 => 0,
+            r => 11 - r,
+        }
+    };
+    check(12) == d[12] && check(13) == d[13]
+}
+
+/// Australian TFN: weighted sum divisible by 11.
+fn tfn_checksum(s: &str) -> bool {
+    let d = digits(s);
+    match d.len() {
+        9 => weighted_multiple(&d, &[1, 4, 3, 7, 5, 8, 6, 9, 10], 11),
+        8 => weighted_multiple(&d, &[10, 7, 8, 4, 6, 3, 5, 1], 11),
+        _ => false,
+    }
+}
+
+/// Australian ABN: subtract 1 from the first digit, weighted sum divisible
+/// by 89.
+fn abn_checksum(s: &str) -> bool {
+    let mut d = digits(s);
+    if d.len() != 11 || d[0] == 0 {
+        return false;
+    }
+    d[0] -= 1;
+    weighted_multiple(&d, &[10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19], 89)
+}
+
+/// Australian Medicare: the ninth digit is the weighted sum of the first
+/// eight, mod 10.
+fn medicare_checksum(s: &str) -> bool {
+    let d = digits(s);
+    if !(10..=11).contains(&d.len()) {
+        return false;
+    }
+    let sum: u32 = d[..8]
+        .iter()
+        .zip([1, 3, 7, 9, 1, 3, 7, 9])
+        .map(|(x, w)| x * w)
+        .sum();
+    sum % 10 == d[8]
+}
+
+/// French NIR: the two-digit key is 97 minus the first 13 digits mod 97.
+fn nir_checksum(s: &str) -> bool {
+    let d = digits(s);
+    if d.len() != 15 {
+        return false;
+    }
+    let number = d[..13].iter().fold(0u64, |a, &x| a * 10 + u64::from(x));
+    let key = u64::from(d[13] * 10 + d[14]);
+    97 - number % 97 == key
+}
+
+/// Singapore NRIC/FIN check letter for the S, T, F and G series. The M
+/// series has no published algorithm and passes on its format.
+fn nric_checksum(s: &str) -> bool {
+    let b = s.as_bytes();
+    let d = digits(&s[1..8]);
+    let sum: u32 = d
+        .iter()
+        .zip([2, 7, 6, 5, 4, 3, 2])
+        .map(|(x, w)| x * w)
+        .sum();
+    let (offset, letters): (u32, &[u8; 11]) = match b[0] {
+        b'S' => (0, b"JZIHGFEDCBA"),
+        b'T' => (4, b"JZIHGFEDCBA"),
+        b'F' => (0, b"XWUTRQPNMLK"),
+        b'G' => (4, b"XWUTRQPNMLK"),
+        _ => return true,
+    };
+    letters[((sum + offset) % 11) as usize] == b[8]
+}
+
+/// Ontario health number: Luhn over its ten digits; the version code
+/// letters are not part of it.
+fn ohip_checksum(s: &str) -> bool {
+    let number: String = s.chars().filter(char::is_ascii_digit).collect();
+    luhn_checksum(&number)
+}
+
 /// Characters the whitespace-free built-in detectors match (email, keys,
-/// JWT, digit runs, addresses): ASCII alphanumerics, `._%+-@`, and any
-/// digit `\d` matches.
+/// JWT, digit runs, addresses, credential URLs): ASCII alphanumerics,
+/// `._%+-@/=~:`, and any digit `\d` matches.
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c.is_numeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
+    c.is_ascii_alphanumeric()
+        || c.is_numeric()
+        || matches!(c, '.' | '_' | '%' | '+' | '-' | '@' | '/' | '=' | '~' | ':')
 }
 
 /// Byte offset of the last `chars` chars of `text`.
@@ -422,12 +983,13 @@ pub struct PiiGuardrail {
 
 impl PiiGuardrail {
     pub fn new(
-        rules: Vec<PiiRule>,
+        mut rules: Vec<PiiRule>,
         hook_point: aisix_core::models::GuardrailHookPoint,
         max_buffer_bytes: usize,
         on_buffer_exceeded_fail_open: bool,
     ) -> Self {
         use aisix_core::models::GuardrailHookPoint as HP;
+        rules.sort_by_key(|r| r.umbrella);
         Self {
             rules,
             check_input_enabled: matches!(hook_point, HP::Input | HP::Both),
@@ -553,7 +1115,8 @@ impl Guardrail for PiiGuardrail {
             let crossing = self
                 .rules
                 .iter()
-                .flat_map(|r| r.regex.find_iter(text))
+                .flat_map(|r| &r.matchers)
+                .flat_map(|m| m.regex.find_iter(text))
                 .filter(|m| m.start() < cut && cut < m.end())
                 .map(|m| m.start())
                 .min();
@@ -1325,20 +1888,726 @@ mod tests {
 
     #[test]
     fn every_builtin_detector_compiles() {
-        for (id, _, _) in BUILTIN_DETECTORS {
+        use aisix_core::models::pii_detectors::builtin_detector_ids;
+        for id in builtin_detector_ids() {
             let rule = builtin_rule(id, PiiAction::Mask)
                 .unwrap_or_else(|| panic!("builtin {id} must compile"));
             // group_scoped is auto-detected from the pattern, so an
-            // accidental capturing `(...)` in a builtin would silently
-            // narrow its replacement to group 1. Builtins must stay
-            // whole-match: use `(?:…)` for grouping.
-            assert_eq!(
-                rule.regex.captures_len(),
-                1,
-                "builtin {id} must not declare capture groups",
-            );
-            assert!(!rule.group_scoped);
+            // accidental capturing `(...)` would silently narrow the
+            // replacement. A built-in regex declares at most the one group
+            // it masks: use `(?:…)` for any other grouping.
+            for m in &rule.matchers {
+                assert!(
+                    m.regex.captures_len() <= 2,
+                    "builtin {id} declares more than one capture group",
+                );
+            }
         }
         assert!(builtin_rule("no_such_detector", PiiAction::Mask).is_none());
+    }
+
+    /// The detector table and the resource schema's enum name the same ids.
+    #[test]
+    fn detector_table_matches_the_wire_ids() {
+        use aisix_core::models::pii_detectors::{PII_DETECTOR_IDS, SECRET_DETECTORS};
+        let table: std::collections::BTreeSet<&str> =
+            BUILTIN_DETECTORS.iter().map(|d| d.id).collect();
+        let wire: std::collections::BTreeSet<&str> = PII_DETECTOR_IDS.iter().copied().collect();
+        assert_eq!(table, wire);
+        for s in SECRET_DETECTORS {
+            let re = Regex::new(s.pattern).expect("secret pattern compiles");
+            assert_eq!(re.captures_len(), 1, "{:?} must not capture", s.id);
+            if let Some(id) = s.id {
+                assert!(id.starts_with("secret_"), "{id}");
+                assert!(!PII_DETECTOR_IDS.contains(&id), "{id}");
+            }
+        }
+    }
+
+    /// `n` alphanumerics of mixed case, built at run time so no fixture
+    /// below is a literal credential.
+    fn alnum(n: usize) -> String {
+        "aB3dE5fG7hJ9kL2mN4pQ6rS8tU"
+            .chars()
+            .cycle()
+            .take(n)
+            .collect()
+    }
+
+    fn hex(n: usize) -> String {
+        "0123456789abcdef".chars().cycle().take(n).collect()
+    }
+
+    fn upper(n: usize) -> String {
+        "A1B2C3D4E5F6G7H8J9K0".chars().cycle().take(n).collect()
+    }
+
+    fn uuid() -> String {
+        format!("{}-{}-{}-{}-{}", hex(8), hex(4), hex(4), hex(4), hex(12))
+    }
+
+    /// A value each `secret_*` detector matches, and a near miss it does not.
+    fn secret_fixtures() -> Vec<(&'static str, String, String)> {
+        let a = alnum;
+        let h = hex;
+        let u = upper;
+        let bech32: String = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L"
+            .chars()
+            .cycle()
+            .take(58)
+            .collect();
+        vec![
+            (
+                "secret_1password_secret_key",
+                format!("A3-{}-{}-{}-{}-{}", u(6), u(11), u(5), u(5), u(5)),
+                format!("A3-{}-{}-{}-{}-{}", a(6), a(11), a(5), a(5), a(5)),
+            ),
+            (
+                "secret_1password_service_account_token",
+                format!("ops_eyJ{}", a(260)),
+                format!("ops_eyJ{}", a(100)),
+            ),
+            (
+                "secret_adobe_client_secret",
+                format!("p8e-{}", a(32)),
+                format!("p8e-{}", a(20)),
+            ),
+            (
+                "secret_age_secret_key",
+                format!("AGE-SECRET-KEY-1{bech32}"),
+                format!("AGE-SECRET-KEY-1{}", "B".repeat(58)),
+            ),
+            (
+                "secret_airtable_token",
+                format!("pat{}.{}", a(14), h(64)),
+                format!("pat{}.{}", a(14), h(10)),
+            ),
+            (
+                "secret_alibaba_access_key_id",
+                format!("LTAI{}", a(20)),
+                format!("LTAI{}", a(10)),
+            ),
+            (
+                "secret_anthropic_api_key",
+                format!("sk-ant-api03-{}", a(40)),
+                format!("sk-ant-{}", a(5)),
+            ),
+            (
+                "secret_artifactory_token",
+                format!("AKCp{}", a(69)),
+                format!("AKCp{}", a(20)),
+            ),
+            (
+                "secret_atlassian_api_token",
+                format!("ATATT3{}", a(30)),
+                format!("ATATT3{}", a(5)),
+            ),
+            (
+                "secret_authress_access_key",
+                format!("sc_{}.{}.acc_{}.{}", a(10), a(5), a(12), a(40)),
+                format!("sc_{}.{}.{}.{}", a(10), a(5), a(12), a(40)),
+            ),
+            (
+                "secret_aws_access_key_id",
+                format!("AKIA{}", u(16)),
+                format!("AKIA{}", u(10)),
+            ),
+            (
+                "secret_aws_bedrock_api_key",
+                format!("ABSK{}", a(120)),
+                format!("ABSK{}", a(50)),
+            ),
+            (
+                "secret_azure_ad_client_secret",
+                format!("abc1Q~{}", a(32)),
+                format!("abc1Q-{}", a(32)),
+            ),
+            (
+                "secret_brevo_api_key",
+                format!("xkeysib-{}-{}", h(64), a(16)),
+                format!("xkeysib-{}", h(10)),
+            ),
+            (
+                "secret_clickhouse_api_secret",
+                format!("4b1d{}", a(38)),
+                format!("4b1d{}", a(10)),
+            ),
+            (
+                "secret_clojars_token",
+                format!("CLOJARS_{}", a(60)),
+                format!("CLOJARS_{}", a(10)),
+            ),
+            (
+                "secret_cloudflare_origin_ca_key",
+                format!("v1.0-{}-{}", h(24), h(146)),
+                format!("v1.0-{}-{}", h(24), h(10)),
+            ),
+            (
+                "secret_database_connection_string",
+                format!("postgres://app:{}@db.internal:5432/main", a(12)),
+                "postgres://db.internal:5432/main".to_owned(),
+            ),
+            (
+                "secret_databricks_token",
+                format!("dapi{}", h(32)),
+                format!("dapi{}", h(10)),
+            ),
+            (
+                "secret_defined_networking_token",
+                format!("dnkey-{}-{}", a(26), a(52)),
+                format!("dnkey-{}", a(10)),
+            ),
+            (
+                "secret_digitalocean_token",
+                format!("dop_v1_{}", h(64)),
+                format!("dop_v1_{}", h(20)),
+            ),
+            (
+                "secret_doppler_token",
+                format!("dp.pt.{}", a(43)),
+                format!("dp.xx.{}", a(43)),
+            ),
+            (
+                "secret_duffel_token",
+                format!("duffel_test_{}", a(43)),
+                format!("duffel_prod_{}", a(43)),
+            ),
+            (
+                "secret_dynatrace_token",
+                format!("dt0c01.{}.{}", u(24), a(64)),
+                format!("dt0c01.{}", a(10)),
+            ),
+            (
+                "secret_easypost_api_key",
+                format!("EZAK{}", a(54)),
+                format!("EZAK{}", a(10)),
+            ),
+            (
+                "secret_facebook_access_token",
+                format!("EAAM{}", a(110)),
+                format!("EAAM{}", a(20)),
+            ),
+            (
+                "secret_flutterwave_key",
+                format!(
+                    "FLWSECK_TEST-{}-X",
+                    "abcdefgh0123".repeat(3).get(..32).unwrap()
+                ),
+                format!("FLWSECK_TEST-{}-X", "z".repeat(32)),
+            ),
+            (
+                "secret_flyio_token",
+                format!("fo1_{}", a(43)),
+                format!("fo1_{}", a(10)),
+            ),
+            (
+                "secret_frameio_token",
+                format!("fio-u-{}", a(64)),
+                format!("fio-u-{}", a(10)),
+            ),
+            (
+                "secret_github_token",
+                format!("ghp_{}", a(36)),
+                format!("ghx_{}", a(36)),
+            ),
+            (
+                "secret_gitlab_token",
+                format!("glpat-{}", a(20)),
+                format!("glpat-{}", a(5)),
+            ),
+            (
+                "secret_google_api_key",
+                format!("AIza{}", a(35)),
+                format!("AIza{}", a(10)),
+            ),
+            (
+                "secret_google_oauth_client_secret",
+                format!("GOCSPX-{}", a(28)),
+                format!("GOCSPX-{}", a(5)),
+            ),
+            (
+                "secret_grafana_token",
+                format!("glsa_{}_{}", a(32), h(8)),
+                format!("glsa_{}", a(10)),
+            ),
+            (
+                "secret_harness_token",
+                format!("pat.{}.{}.{}", a(22), a(24), a(20)),
+                format!("pat.{}.{}", a(22), a(24)),
+            ),
+            (
+                "secret_hashicorp_terraform_token",
+                format!("{}.atlasv1.{}", a(14), a(65)),
+                format!("{}.atlasv2.{}", a(14), a(65)),
+            ),
+            (
+                "secret_hashicorp_vault_token",
+                format!("hvs.{}", a(95)),
+                format!("hvs.{}", a(20)),
+            ),
+            (
+                "secret_heroku_api_key",
+                format!("HRKU-AA{}", a(58)),
+                format!("HRKU-AA{}", a(10)),
+            ),
+            (
+                "secret_huggingface_token",
+                format!("hf_{}", a(34)),
+                format!("hf_{}", a(10)),
+            ),
+            (
+                "secret_infracost_token",
+                format!("ico-{}", a(32)),
+                format!("ico-{}", a(10)),
+            ),
+            (
+                "secret_intra42_client_secret",
+                format!("s-s4t2ud-{}", h(64)),
+                format!("s-s4t2xx-{}", h(64)),
+            ),
+            (
+                "secret_langfuse_api_key",
+                format!("sk-lf-{}", a(20)),
+                format!("sk-lf-{}", a(5)),
+            ),
+            (
+                "secret_linear_api_key",
+                format!("lin_api_{}", a(40)),
+                format!("lin_api_{}", a(10)),
+            ),
+            (
+                "secret_mapbox_token",
+                format!("pk.eyJ{}.{}", a(60), a(22)),
+                format!("pk.abc{}.{}", a(60), a(22)),
+            ),
+            (
+                "secret_maxmind_license_key",
+                format!("{}_{}_mmk", a(6), a(29)),
+                format!("{}_{}_mmx", a(6), a(29)),
+            ),
+            (
+                "secret_microsoft_teams_webhook_url",
+                format!(
+                    "https://acme.webhook.office.com/webhookb2/{}@{}/IncomingWebhook/{}/{}",
+                    uuid(),
+                    uuid(),
+                    h(32),
+                    uuid()
+                ),
+                format!(
+                    "https://acme.webhook.office.com/webhookb3/{}@{}",
+                    uuid(),
+                    uuid()
+                ),
+            ),
+            (
+                "secret_new_relic_api_key",
+                format!("NRAK-{}", u(27)),
+                format!("NRAK-{}", u(10)),
+            ),
+            (
+                "secret_notion_token",
+                format!("ntn_{}{}", "12345678901", a(35)),
+                format!("ntn_{}", a(20)),
+            ),
+            (
+                "secret_npm_token",
+                format!("npm_{}", a(36)),
+                format!("npm_{}", a(20)),
+            ),
+            (
+                "secret_octopus_deploy_api_key",
+                format!("API-{}", u(26)),
+                format!("API-{}", u(10)),
+            ),
+            (
+                "secret_openai_api_key",
+                format!("sk-proj-{}", a(40)),
+                format!("sk-{}", a(40)),
+            ),
+            (
+                "secret_openrouter_api_key",
+                format!("sk-or-v1-{}", h(64)),
+                format!("sk-or-v1-{}", h(10)),
+            ),
+            (
+                "secret_openshift_token",
+                format!("sha256~{}", a(43)),
+                format!("sha256~{}", a(10)),
+            ),
+            (
+                "secret_perplexity_api_key",
+                format!("pplx-{}", a(48)),
+                format!("pplx-{}", a(10)),
+            ),
+            (
+                "secret_planetscale_token",
+                format!("pscale_tkn_{}", a(40)),
+                format!("pscale_tkn_{}", a(10)),
+            ),
+            (
+                "secret_plaid_access_token",
+                format!("access-sandbox-{}", uuid()),
+                format!("access-staging-{}", uuid()),
+            ),
+            (
+                "secret_postman_api_key",
+                format!("PMAK-{}-{}", h(24), h(34)),
+                format!("PMAK-{}", h(10)),
+            ),
+            (
+                "secret_prefect_token",
+                format!("pnu_{}", a(36)),
+                format!("pnu_{}", a(10)),
+            ),
+            (
+                "secret_pulumi_token",
+                format!("pul-{}", h(40)),
+                format!("pul-{}", h(10)),
+            ),
+            (
+                "secret_pypi_token",
+                format!("pypi-AgEIcHlwaS5vcmc{}", a(60)),
+                format!("pypi-AgEIcHlwaS5vcmc{}", a(10)),
+            ),
+            (
+                "secret_readme_api_key",
+                format!("rdme_{}", h(70)),
+                format!("rdme_{}", h(10)),
+            ),
+            (
+                "secret_rubygems_token",
+                format!("rubygems_{}", h(48)),
+                format!("rubygems_{}", h(10)),
+            ),
+            (
+                "secret_scalingo_token",
+                format!("tk-us-{}", a(48)),
+                format!("tk-us-{}", a(10)),
+            ),
+            (
+                "secret_sendgrid_api_key",
+                format!("SG.{}.{}", a(22), a(43)),
+                format!("SG.{}.{}", a(5), a(5)),
+            ),
+            (
+                "secret_sentry_token",
+                format!("sntryu_{}", h(64)),
+                format!("sntryu_{}", h(10)),
+            ),
+            (
+                "secret_settlemint_token",
+                format!("sm_pat_{}", a(16)),
+                format!("sm_pat_{}", a(5)),
+            ),
+            (
+                "secret_shippo_token",
+                format!("shippo_live_{}", h(40)),
+                format!("shippo_live_{}", h(10)),
+            ),
+            (
+                "secret_shopify_token",
+                format!("shpat_{}", h(32)),
+                format!("shpat_{}", h(10)),
+            ),
+            (
+                "secret_sidekiq_credential_url",
+                format!("https://{}:{}@gems.contribsys.com", h(8), h(8)),
+                "https://gems.contribsys.com".to_owned(),
+            ),
+            (
+                "secret_slack_token",
+                format!("xoxb-1234567890-{}", a(20)),
+                format!("xoxz-{}", a(20)),
+            ),
+            (
+                "secret_slack_webhook_url",
+                format!("https://hooks.slack.com/services/T0000/B0000/{}", a(24)),
+                "https://hooks.slack.com/help".to_owned(),
+            ),
+            (
+                "secret_sonarqube_token",
+                format!("squ_{}", h(40)),
+                format!("squ_{}", h(10)),
+            ),
+            (
+                "secret_sourcegraph_token",
+                format!("sgp_{}", h(40)),
+                format!("sgp_{}", h(10)),
+            ),
+            (
+                "secret_square_token",
+                format!("sq0atp-{}", a(30)),
+                format!("sq0atp-{}", a(5)),
+            ),
+            (
+                "secret_stripe_api_key",
+                format!("sk_{}_{}", "live", a(24)),
+                format!("sk_{}_{}", "dev", a(24)),
+            ),
+            (
+                "secret_twilio_api_key",
+                format!("SK{}", h(32)),
+                format!("SK{}", h(10)),
+            ),
+            (
+                "secret_twitter_bearer_token",
+                format!("{}{}", "A".repeat(22), a(90)),
+                format!("{}{}", "A".repeat(10), a(90)),
+            ),
+            (
+                "secret_typeform_token",
+                format!("tfp_{}", a(59)),
+                format!("tfp_{}", a(10)),
+            ),
+            (
+                "secret_yandex_api_key",
+                format!("AQVN{}", a(36)),
+                format!("AQVN{}", a(10)),
+            ),
+            (
+                "secret_yandex_iam_token",
+                format!("t1.{}.{}", a(20), a(86)),
+                format!("t1.{}.{}", a(20), a(10)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_secret_detector_masks_its_format_and_skips_a_near_miss() {
+        use aisix_core::models::pii_detectors::SECRET_DETECTORS;
+        let fixtures = secret_fixtures();
+        let covered: std::collections::BTreeSet<&str> =
+            fixtures.iter().map(|(id, _, _)| *id).collect();
+        let ids: std::collections::BTreeSet<&str> =
+            SECRET_DETECTORS.iter().filter_map(|s| s.id).collect();
+        assert_eq!(covered, ids, "every secret_* id needs a fixture");
+        for (id, positive, negative) in &fixtures {
+            let g = guardrail(vec![builtin(id, PiiAction::Mask)]);
+            let r = g
+                .redact_input_text(&format!("token {positive} end"))
+                .unwrap_or_else(|| panic!("{id} must match its format"));
+            assert_eq!(r.text, format!("token {} end", mask_token(id)), "{id}");
+            assert_eq!(r.counts.get(*id), Some(&1), "{id}");
+            assert!(
+                g.redact_input_text(&format!("token {negative} end"))
+                    .is_none(),
+                "{id} must not match {negative}",
+            );
+        }
+    }
+
+    #[test]
+    fn api_key_matches_every_secret_format_under_its_own_name() {
+        let g = guardrail(vec![builtin("api_key", PiiAction::Mask)]);
+        let mut formats: Vec<String> = secret_fixtures().into_iter().map(|(_, p, _)| p).collect();
+        // An `sk-` key with no service marker, which only `api_key` names.
+        formats.push(format!("sk-{}", alnum(32)));
+        for positive in formats {
+            let r = g
+                .redact_input_text(&format!("token {positive} end"))
+                .unwrap_or_else(|| panic!("api_key must match {positive}"));
+            assert_eq!(r.text, "token [API_KEY_REDACTED] end", "{positive}");
+            assert_eq!(r.counts.get("api_key"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn a_span_matched_by_api_key_and_a_secret_id_is_masked_once_under_the_secret_id() {
+        let github = format!("ghp_{}", alnum(36));
+        let other = format!("sk-{}", alnum(32));
+        let text = format!("a {github} b {other} c");
+        // `api_key` listed first still yields to the specific id.
+        let g = guardrail(vec![
+            builtin("api_key", PiiAction::Mask),
+            builtin("secret_github_token", PiiAction::Mask),
+        ]);
+        let r = g.redact_input_text(&text).unwrap();
+        assert_eq!(
+            r.text,
+            "a [SECRET_GITHUB_TOKEN_REDACTED] b [API_KEY_REDACTED] c"
+        );
+        assert_eq!(r.counts.get("secret_github_token"), Some(&1));
+        assert_eq!(r.counts.get("api_key"), Some(&1));
+        // The same holds for blocking: the reason names the specific id.
+        let g = guardrail(vec![
+            builtin("api_key", PiiAction::Block),
+            builtin("secret_github_token", PiiAction::Block),
+        ]);
+        assert_eq!(
+            g.first_block_match(&github).unwrap().name,
+            "secret_github_token"
+        );
+        assert_eq!(g.first_block_match(&other).unwrap().name, "api_key");
+        // Two specific ids never both report one span.
+        let g = guardrail(vec![
+            builtin("secret_openai_api_key", PiiAction::Mask),
+            builtin("secret_anthropic_api_key", PiiAction::Mask),
+            builtin("api_key", PiiAction::Mask),
+        ]);
+        let ant = format!("sk-ant-api03-{}", alnum(40));
+        let r = g.redact_input_text(&format!("{ant} {other}")).unwrap();
+        assert_eq!(
+            r.text,
+            "[SECRET_ANTHROPIC_API_KEY_REDACTED] [API_KEY_REDACTED]"
+        );
+        assert_eq!(r.counts.values().sum::<u32>(), 2);
+    }
+
+    /// A value each new detector matches, and one it does not.
+    const PII_FIXTURES: &[(&str, &str, &str)] = &[
+        (
+            "iban",
+            "IBAN DE89 3704 0044 0532 0130 00 ok",
+            "IBAN DE89 3704 0044 0532 0130 01 ok",
+        ),
+        (
+            "iban",
+            "to GB82WEST12345698765432 now",
+            "to GB82WEST12345698765433 now",
+        ),
+        (
+            "iban",
+            "pay DE89 3704 0044 0532 0130 00 AB now",
+            "pay DE00 3704 0044 0532 0130 00 now",
+        ),
+        ("us_itin", "ITIN 912-70-1234.", "ITIN 912-40-1234."),
+        ("us_ssn_no_dash", "ssn 123456789 ok", "ssn 666123456 ok"),
+        ("uk_nino", "NI AB 12 34 56 C ok", "NI BG 12 34 56 C ok"),
+        ("eu_vat_id", "VAT DE123456789 ok", "ref DE12345 ok"),
+        ("eu_vat_id", "VAT no. AT12345678901", "Order AT12345678901"),
+        (
+            "de_tax_id",
+            "Steuer-ID: 86095742719",
+            "Steuer-ID: 86095742718",
+        ),
+        ("de_tax_id", "IdNr 86 095 742 719", "Rechnung 86095742719"),
+        (
+            "phone_number",
+            "call +44 20 7946 0958 now",
+            "call 020 7946 0958 now",
+        ),
+        ("phone_number", "call +14155552671.", "call 14155552671."),
+        ("india_pan", "PAN ABCPE1234F", "PAN ABCXE1234F"),
+        (
+            "india_aadhaar",
+            "id 2345 6789 0124 ok",
+            "id 2345 6789 0125 ok",
+        ),
+        (
+            "india_aadhaar",
+            "Aadhaar: 234567890124",
+            "Ref: 234567890124",
+        ),
+        ("nl_bsn", "BSN: 111222333", "nummer 111222333"),
+        ("br_cpf", "CPF 529.982.247-25", "CPF 529.982.247-26"),
+        ("br_cpf", "CPF 52998224725", "CPF 52998224726"),
+        (
+            "br_cnpj",
+            "CNPJ 11.222.333/0001-81",
+            "CNPJ 11.222.333/0001-82",
+        ),
+        ("br_rg", "RG 12.345.678-9", "RG 12.345.678"),
+        ("au_tfn", "TFN 123 456 782", "ref 123 456 782"),
+        ("au_abn", "ABN 51 824 753 556", "ABN 51 824 753 557"),
+        ("au_medicare", "card 2123 45670 1", "card 2123 45671 1"),
+        ("fr_nir", "NIR 184127645108946", "NIR 184127645108947"),
+        (
+            "uae_emirates_id",
+            "EID 784-1990-1234567-1",
+            "EID 785-1990-1234567-1",
+        ),
+        ("sg_nric", "NRIC S1234567D", "NRIC S1234567A"),
+        ("ca_sin", "SIN: 130-692-544", "SIN: 130-692-545"),
+        ("ca_sin", "SIN 130 692 544", "single 130 692 544"),
+        ("ca_ohip", "OHIP 1234-567-897-AB", "OHIP 1234-567-898-AB"),
+        (
+            "ca_on_drivers_licence",
+            "driver's licence: A1234-56789-01234",
+            "ref A1234-56789-01234",
+        ),
+        ("passport_number", "Reisepass C01X00T47", "Order C01X00T47"),
+        (
+            "passport_number",
+            "passport no. 123456789",
+            "invoice 123456789",
+        ),
+        (
+            "passport_number",
+            "护照号码：E12345678",
+            "订单号：E12345678",
+        ),
+        (
+            "sg_bank_account",
+            "DBS account 123-456789-001",
+            "ref 123-456789-001",
+        ),
+        (
+            "ca_bank_account",
+            "direct deposit 12345-003-1234567",
+            "ref 12345-003-1234567",
+        ),
+        ("ca_immigration_doc", "UCI 1234-5678-90", "ref 1234-5678-90"),
+        ("fr_postal_code", "code postal 75008", "total 75008"),
+        ("sg_postal_code", "postal code 238823", "total 238823"),
+        ("ca_postal_code", "postal code K1A 0B1", "ref K1A 0B1"),
+        ("ip_address", "host 2001:db8::1 up", "use std::vector here"),
+        (
+            "ip_address",
+            "host 2001:0db8:85a3:0000:0000:8a2e:0370:7334 up",
+            "time 12:30:45 up",
+        ),
+    ];
+
+    #[test]
+    fn every_new_pii_detector_masks_its_format_and_skips_a_near_miss() {
+        for (id, positive, negative) in PII_FIXTURES {
+            let g = guardrail(vec![builtin(id, PiiAction::Mask)]);
+            let r = g
+                .redact_input_text(positive)
+                .unwrap_or_else(|| panic!("{id} must match {positive:?}"));
+            assert_eq!(
+                r.counts.get(*id),
+                Some(&1),
+                "{id} in {positive:?}: {}",
+                r.text
+            );
+            assert!(r.text.contains(&mask_token(id)), "{id}: {}", r.text);
+            assert!(
+                g.redact_input_text(negative).is_none(),
+                "{id} must not match {negative:?}",
+            );
+        }
+        let covered: std::collections::BTreeSet<&str> =
+            PII_FIXTURES.iter().map(|(id, _, _)| *id).collect();
+        for id in aisix_core::models::pii_detectors::PII_DETECTOR_IDS {
+            let existing = [
+                "email",
+                "china_mobile",
+                "china_id_card",
+                "bank_card",
+                "us_ssn",
+                "jwt",
+                "private_key",
+            ];
+            assert!(
+                covered.contains(id) || existing.contains(id),
+                "{id} needs a fixture"
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_must_sit_within_the_window_on_either_side() {
+        let g = guardrail(vec![builtin("nl_bsn", PiiAction::Mask)]);
+        // After the value.
+        assert!(g.redact_input_text("111222333 is my BSN").is_some());
+        // Too far away on both sides.
+        let far = format!("BSN{}111222333", " ".repeat(KEYWORD_WINDOW + 1));
+        assert!(g.redact_input_text(&far).is_none());
+        let edge = format!("BSN{}111222333", " ".repeat(KEYWORD_WINDOW));
+        assert!(g.redact_input_text(&edge).is_some());
+        // A keyword inside a longer word does not count.
+        assert!(g.redact_input_text("subsnet 111222333").is_none());
     }
 }
