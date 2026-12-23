@@ -344,6 +344,12 @@ impl PiiRule {
     /// at the end of what was accepted, so a value right after an extent
     /// is still found.
     fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        self.walk(text, None)
+    }
+
+    /// [`Self::spans`], also collecting into `raw` every raw match of a
+    /// non-group-scoped matcher the walk visits.
+    fn walk(&self, text: &str, mut raw: Option<&mut Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for m in &self.matchers {
             if m.group_scoped {
@@ -360,14 +366,25 @@ impl PiiRule {
                 continue;
             }
             let mut at = 0;
+            let mut prev_end = None;
             while let Some(g) = m.regex.find_at(text, at) {
-                let next = match self.accepts(m, text, g) {
+                // Like `find_iter`, an empty match right where the previous
+                // one ended is not a match.
+                let skip = g.is_empty() && prev_end == Some(g.start());
+                if !skip {
+                    if let Some(raw) = raw.as_deref_mut() {
+                        raw.push((g.start(), g.end()));
+                    }
+                }
+                let accepted = if skip { None } else { self.accepts(m, text, g) };
+                let next = match accepted {
                     Some(span) => {
                         out.push(span);
                         span.1
                     }
                     None => g.end(),
                 };
+                prev_end = Some(next);
                 at = if next > g.start() {
                     next
                 } else {
@@ -376,9 +393,6 @@ impl PiiRule {
                         None => break,
                     }
                 };
-                if at > text.len() {
-                    break;
-                }
             }
         }
         out
@@ -1219,7 +1233,8 @@ impl PiiGuardrail {
         if taken.is_empty() {
             return None;
         }
-        taken.sort_unstable_by_key(|&(s, _, _)| s);
+        // An empty span sorts before a span starting at the same byte.
+        taken.sort_unstable_by_key(|&(s, e, _)| (s, e));
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
@@ -1299,8 +1314,15 @@ impl Guardrail for PiiGuardrail {
             .min(tail_start(text, overlap))
             .min(open_private_key(text));
         let mut holds = Vec::new();
-        for m in self.rules.iter().flat_map(|r| &r.matchers) {
-            m.hold_ranges(text, &mut holds);
+        for rule in &self.rules {
+            for m in &rule.matchers {
+                m.hold_ranges(text, &mut holds);
+            }
+            // The walk resumes inside a raw match that ran past a value,
+            // so it finds matches `find_iter` does not.
+            if rule.extent.is_some() {
+                rule.walk(text, Some(&mut holds));
+            }
         }
         loop {
             cut = token_boundary(text, cut);
@@ -2962,5 +2984,22 @@ mod tests {
             .redact_input_text("ES91 2100 0418 4502 0005 1332 DE89 3704 0044 0532 0130 00")
             .unwrap();
         assert_eq!(r.text, "[IBAN_REDACTED] [IBAN_REDACTED]");
+    }
+
+    #[test]
+    fn an_empty_custom_span_beside_a_detector_span_does_not_panic() {
+        let custom = PiiRule::new("id", r"id=(\d*)", PiiAction::Mask, None).unwrap();
+        let g = guardrail(vec![builtin("email", PiiAction::Mask), custom]);
+        let r = g.redact_input_text("id=alice@example.com").unwrap();
+        assert!(r.text.contains("[EMAIL_REDACTED]"), "{}", r.text);
+        assert!(!r.text.contains("alice"), "{}", r.text);
+    }
+
+    #[test]
+    fn stream_window_holds_a_grouped_iban_right_after_another() {
+        let g = guardrail(vec![builtin("iban", PiiAction::Mask)]).with_stream_window(16, 0);
+        let text = "Pay ES91 2100 0418 4502 0005 1332 FR14 2004 1010 0505 0001 3M02 606 then";
+        let cut = g.stream_release_point(text, text.find("606").unwrap());
+        assert!(cut <= text.find("FR14").unwrap(), "cut at {cut}");
     }
 }
