@@ -1208,10 +1208,11 @@ impl ProxyError {
 ///   Anthropic SDK's non-retriable-cap branch assumes a true cap hit —
 ///   mislabelling a transport failure as `request_too_large` breaks it.
 ///   Discriminate via the rejection's own `.status()`.
+/// - `MissingJsonContentType` says nothing about the body, which was never
+///   parsed: the message names the header the request lacks.
 /// - `JsonRejection` is `#[non_exhaustive]`, so the fallback arm catches
-///   today's `JsonDataError` / `JsonSyntaxError` / `MissingJsonContentType`
-///   AND any future variant axum adds, defaulting to a 400
-///   `invalid_request_error` until each gets an explicit policy.
+///   today's `JsonSyntaxError` AND any future variant axum adds, defaulting
+///   to a 400 `invalid_request_error` until each gets an explicit policy.
 pub(crate) fn proxy_error_from_json_rejection(
     rej: axum::extract::rejection::JsonRejection,
     limit_bytes: usize,
@@ -1235,6 +1236,9 @@ pub(crate) fn proxy_error_from_json_rejection(
                 .unwrap_or(&text);
             ProxyError::InvalidRequest(format!("invalid request body: {detail}"))
         }
+        JsonRejection::MissingJsonContentType(_) => ProxyError::InvalidRequest(
+            "expected a `Content-Type: application/json` request header".into(),
+        ),
         _ => ProxyError::InvalidRequest("invalid JSON request body".into()),
     }
 }
