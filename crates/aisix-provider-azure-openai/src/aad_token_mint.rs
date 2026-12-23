@@ -58,6 +58,10 @@ pub(crate) const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com
 /// expires while the request is mid-flight.
 const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
+/// Longest one token mint may take. Requests that miss the cache together
+/// wait for one mint, so a stalled one must give up rather than hold them.
+const MINT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// AAD app-registration credentials for the `client_credentials`
 /// grant. Field names match the JSON shape an operator pastes
 /// directly from the Azure portal's "Certificates & secrets" view.
@@ -246,7 +250,12 @@ impl TokenMinter {
             direct_client: aisix_gateway::client_builder()
                 .no_proxy()
                 .build()
-                .unwrap_or_else(|_| Client::new()),
+                .unwrap_or_else(|_| {
+                    Client::builder()
+                        .no_proxy()
+                        .build()
+                        .expect("a client with default settings builds")
+                }),
             env: crate::entra_default_chain::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             mint_slots: Arc::default(),
@@ -305,7 +314,14 @@ impl TokenMinter {
         // queueing behind the others, which would each wait a full mint.
         let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
             .then_some(minting);
-        let minted = mint.await;
+        let minted = tokio::time::timeout(MINT_TIMEOUT, mint)
+            .await
+            .unwrap_or_else(|_| {
+                Err(BridgeError::Transport(format!(
+                    "token mint did not finish within {}s",
+                    MINT_TIMEOUT.as_secs()
+                )))
+            });
         if minted.is_err() {
             slot.failures
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -382,6 +398,24 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_mint_gives_up_and_a_waiting_request_mints_again() {
+        let minter = TokenMinter::new(Client::new());
+        let stalled = minter.cached("k".into(), std::future::pending());
+        let waiting = async {
+            tokio::task::yield_now().await;
+            minter
+                .cached("k".into(), async { Ok(("fresh".to_string(), 3600)) })
+                .await
+        };
+        let (stalled, waiting) =
+            tokio::time::timeout(MINT_TIMEOUT * 2, async { tokio::join!(stalled, waiting) })
+                .await
+                .expect("a stalled mint must not hold the requests waiting for it");
+        assert!(matches!(stalled, Err(BridgeError::Transport(_))), "{stalled:?}");
+        assert_eq!(waiting.unwrap(), "fresh");
+    }
 
     fn sample_creds() -> AadCredentials {
         AadCredentials {
