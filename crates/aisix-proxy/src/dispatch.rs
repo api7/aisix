@@ -634,7 +634,7 @@ const API_BASE_ENDPOINT_SUFFIXES: &[&str] = &[
 /// Idempotent. Mirrors the suffix-stripping the bridge crates do on
 /// their own `resolve_base`, so handlers that bypass the bridge (audio,
 /// responses, messages) get the same tolerance.
-pub(crate) fn strip_endpoint_suffix(base: &str) -> &str {
+fn strip_endpoint_suffix(base: &str) -> &str {
     let trimmed = base.trim_end_matches('/');
     for suffix in API_BASE_ENDPOINT_SUFFIXES {
         if let Some(rest) = trimmed.strip_suffix(suffix) {
@@ -905,6 +905,22 @@ pub(crate) fn resolve_base_url_for(
     }
 }
 
+/// The native Gemini API root next to `base`, which may name Google's
+/// OpenAI-compatible API (`…/v1beta/openai`) or one of its endpoints.
+pub(crate) fn gemini_api_root(base: &str) -> &str {
+    let base = strip_endpoint_suffix(base);
+    match base.strip_suffix("/openai") {
+        Some(root)
+            if ["/v1beta", "/v1alpha", "/v1"]
+                .iter()
+                .any(|version| root.ends_with(version)) =>
+        {
+            root
+        }
+        _ => base,
+    }
+}
+
 fn gemini_base(key: &ProviderKey) -> &str {
     surface_base(key, ApiSurface::Gemini)
         .or_else(|| {
@@ -912,6 +928,7 @@ fn gemini_base(key: &ProviderKey) -> &str {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(gemini_api_root)
         })
         .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
 }

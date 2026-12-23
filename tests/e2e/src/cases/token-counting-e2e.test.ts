@@ -331,7 +331,7 @@ describe("token counting on three ingresses", () => {
     { model: "tc-claude", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-claude-overrides", count: COUNTS.anthropic, host: "127.0.0.1", path: "/v1/messages/count_tokens", ingresses: ["responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-studio-alpha", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1alpha/models/gemini-3.5-flash:countTokens", fields: ["generateContentRequest"] },
-    { model: "tc-studio-empty", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1beta/models/gemini-3.5-flash:countTokens", ingresses: ["messages", "responses"], fields: ["generateContentRequest"] },
+    { model: "tc-studio-empty", count: COUNTS.gemini, host: "generativelanguage.googleapis.com", path: "/v1beta/models/gemini-3.5-flash:countTokens", fields: ["generateContentRequest"] },
     { model: "tc-deepseek", count: COUNTS.deepseek, host: "api.deepseek.com", path: "/anthropic/v1/messages/count_tokens", fields: ["messages", "model", "system", "tools"] },
     { model: "tc-vertex-claude", count: COUNTS.vertexClaude, host: "127.0.0.1", path: `/v1/projects/${VERTEX_PROJECT}/locations/us-central1/publishers/anthropic/models/count-tokens:rawPredict`, ingresses: ["messages", "responses"], fields: ["messages", "model", "system", "tools"] },
     { model: "tc-nova", count: COUNTS.bedrock, host: "127.0.0.1", path: "/model/amazon.nova-lite-v1:0/count-tokens", ingresses: ["messages", "responses"], fields: ["input"] },

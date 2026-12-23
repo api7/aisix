@@ -70,10 +70,16 @@ pub(crate) fn decisions_endpoint(pk: &ProviderKey) -> Result<Url, BridgeError> {
 /// The path in front of the API version in a Google AI base URL.
 fn host_root(path: &str) -> &str {
     let path = path.trim_end_matches('/');
-    ["/v1beta/decisions", "/v1beta/openai", "/v1beta", "/v1"]
-        .into_iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path)
+    [
+        "/v1beta/decisions",
+        "/v1beta/openai",
+        "/v1beta",
+        "/v1alpha",
+        "/v1",
+    ]
+    .into_iter()
+    .find_map(|suffix| path.strip_suffix(suffix))
+    .unwrap_or(path)
 }
 
 /// Google AI Studio's API host.
@@ -83,8 +89,7 @@ pub(crate) const AI_STUDIO_HOST: &str = "generativelanguage.googleapis.com";
 /// Studio URL naming the OpenAI-compatible path.
 pub(crate) fn address_ai_studio(pk: &mut ProviderKey, base: &Url) {
     let mut root = base.clone();
-    let path = crate::dispatch::strip_endpoint_suffix(base.path());
-    let path = path.strip_suffix("/openai").unwrap_or(path);
+    let path = crate::dispatch::gemini_api_root(base.path());
     if path.ends_with("/v1alpha") {
         root.set_path(path);
     } else {
@@ -1442,6 +1447,36 @@ fn redact_partial_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_without_a_gemini_base_is_addressed_from_its_api_base() {
+        for (api_base, root, decisions) in [
+            ("/v1beta/openai/chat/completions", "/v1beta", "/v1beta"),
+            ("/v1beta/openai/", "/v1beta", "/v1beta"),
+            ("/v1alpha/openai/embeddings", "/v1alpha", "/v1beta"),
+            ("/shim/v1beta", "/shim/v1beta", "/shim/v1beta"),
+            // No API version in front: a path of the operator's own.
+            ("/shim/openai", "/shim/openai", "/shim/openai/v1beta"),
+        ] {
+            let pk: ProviderKey = serde_json::from_value(json!({
+                "display_name": "google", "api_key": "k", "provider": "google",
+                "api_base": format!("https://up.example{api_base}"), "apis": {"gemini": {}},
+            }))
+            .unwrap();
+            assert_eq!(
+                endpoint(&pk, "gemini-x", GeminiAction::Generate)
+                    .unwrap()
+                    .path(),
+                format!("{root}/models/gemini-x:generateContent"),
+                "{api_base}"
+            );
+            assert_eq!(
+                decisions_endpoint(&pk).unwrap().path(),
+                format!("{decisions}/decisions"),
+                "{api_base}"
+            );
+        }
+    }
 
     #[test]
     fn a_json_path_names_its_members() {

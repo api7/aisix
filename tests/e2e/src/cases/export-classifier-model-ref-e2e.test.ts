@@ -56,6 +56,7 @@ const ROUTER = "ecm-router";
 const BAD_ROUTER = "ecm-router-not-typesafe";
 const GEMINI_ROUTER = "ecm-gemini-router";
 const LEGACY_GEMINI_ROUTER = "ecm-gemini-router-legacy-base";
+const PASTED_GEMINI_ROUTER = "ecm-gemini-router-pasted-base";
 const BAD_GEMINI_ROUTER = "ecm-router-not-gemini-decision";
 const ROUTE_TARGET = "ecm-route-target";
 const ROUTE_DEFAULT = "ecm-route-default";
@@ -288,6 +289,19 @@ describe("aisix export: a classifier that names its direct model by id", () => {
       model_name: GEMINI_UPSTREAM_MODEL,
       provider_key_id: legacyKey.id,
     });
+    // A whole endpoint URL pasted as the base, which chat accepts too.
+    const pastedKey = await seed.createProviderKey({
+      display_name: "ecm-gemini-pasted-key",
+      api_key: GEMINI_SECRET,
+      provider: "google",
+      api_base: `${decisions.baseUrl}/gemini-shim/v1beta/openai/chat/completions`,
+    });
+    const geminiPasted = await seed.createModel({
+      display_name: "ecm-gemini-decision-pasted-base",
+      provider: "google",
+      model_name: GEMINI_UPSTREAM_MODEL,
+      provider_key_id: pastedKey.id,
+    });
     const geminiChat = await seed.createModel({
       display_name: "ecm-gemini-chat",
       provider: "google",
@@ -297,6 +311,7 @@ describe("aisix export: a classifier that names its direct model by id", () => {
     for (const [name, id] of [
       [GEMINI_ROUTER, gemini.id],
       [LEGACY_GEMINI_ROUTER, geminiLegacy.id],
+      [PASTED_GEMINI_ROUTER, geminiPasted.id],
       [BAD_GEMINI_ROUTER, geminiChat.id],
     ]) {
       await seed.createModel({
@@ -475,6 +490,13 @@ describe("aisix export: a classifier that names its direct model by id", () => {
     expect(bad.status).toBe(503);
     expect(bad.text).toContain("classifier_invalid_response");
     expect(upstream!.receivedRequests.length).toBe(upstreamBefore);
+  });
+
+  test("a Gemini router asks the native API when the base is a pasted endpoint URL", async () => {
+    const response = await chat(etcdApp!, PASTED_GEMINI_ROUTER);
+    expect(response.status, response.text).toBe(200);
+    expect(response.route).toBe(GEMINI_ROUTES[1]!.name);
+    expect(decisions!.calls.at(-1)!.path).toBe(GEMINI_PATH);
   });
 
   test("a Gemini chat model cannot serve as the decision classifier", async () => {
