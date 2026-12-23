@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { waitConfigPropagation } from "./admin.js";
 import { EtcdClient } from "./etcd.js";
 
 /**
@@ -185,6 +186,19 @@ export class SeedClient {
     await this.etcd.delete(`${this.prefix}/${kind}/${id}`);
   }
 
+  /**
+   * Write and delete a throwaway `pricing` row under this prefix and
+   * resolve to the delete's etcd revision. The gateway's applied
+   * revision reaching it means this prefix's watch has processed every
+   * earlier write, and the row leaves nothing behind in the snapshot.
+   */
+  async revisionMarker(): Promise<number> {
+    const id = randomUUID();
+    const key = `${this.prefix}/pricing/${id}`;
+    await this.etcd.put(key, JSON.stringify({ key: `e2e-sync/${id}`, input_per_1k: 0, output_per_1k: 0 }));
+    return this.etcd.delete(key);
+  }
+
   private async put(
     kind: string,
     value: Record<string, unknown>,
@@ -196,4 +210,44 @@ export class SeedClient {
     await this.etcd.put(`${this.prefix}/${kind}/${id}`, JSON.stringify(value));
     return { id, value };
   }
+}
+
+/**
+ * Resolve once `GET /status/config` reflects every write made so far
+ * under each of `seeds`' prefixes.
+ *
+ * The gateway publishes a snapshot before it records the status of that
+ * snapshot, so a request served from a new row does not mean
+ * `/status/config` counts it yet. `applied.applied_revision` and
+ * `applied.resource_counts` are recorded together, so once the applied
+ * revision reaches a marker written after the writes in question, the
+ * counts read with it include them.
+ *
+ * Each watched prefix has its own watch stream and the applied revision
+ * is the highest any stream has applied, so the prefixes are marked one
+ * at a time: a marker only proves its own stream caught up, and with no
+ * concurrent writer nothing reaches an earlier prefix after its marker.
+ */
+export async function waitStatusConfigSynced(
+  metricsUrl: string,
+  ...seeds: SeedClient[]
+): Promise<StatusConfigApplied> {
+  let applied: StatusConfigApplied | undefined;
+  for (const seed of seeds) {
+    const marker = await seed.revisionMarker();
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${metricsUrl}/status/config`);
+      if (!res.ok) return false;
+      applied = ((await res.json()) as { applied?: StatusConfigApplied }).applied;
+      return (applied?.applied_revision ?? 0) >= marker;
+    });
+  }
+  if (!applied) throw new Error("waitStatusConfigSynced: no seed client given");
+  return applied;
+}
+
+/** The `applied` block of `GET /status/config`. */
+export interface StatusConfigApplied {
+  applied_revision?: number;
+  resource_counts: Record<string, number>;
 }
