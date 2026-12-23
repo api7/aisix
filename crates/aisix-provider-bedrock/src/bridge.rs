@@ -4782,6 +4782,63 @@ mod tests {
         assert_eq!(chat.usage.total_tokens, 9);
     }
 
+    /// A non-Claude model is counted from the Converse request it would be
+    /// sent, on its base model id, and Bedrock's refusal is the answer.
+    #[tokio::test]
+    async fn count_chat_tokens_asks_bedrock_with_the_converse_request() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(
+                r"^/model/amazon\.nova-lite-v1(:0|%3A0)/count-tokens$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"inputTokens": 42})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/model/meta\..+/count-tokens$"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("x-amzn-errortype", "ValidationException")
+                    .set_body_json(serde_json::json!({"message": "not supported"})),
+            )
+            .mount(&server)
+            .await;
+        let bridge = BedrockBridge::new().with_endpoint_override(server.uri());
+        let count = |model: &str| {
+            let ctx = BridgeContext::new(
+                "req-1",
+                sample_model_with(model),
+                sample_pk_with_secret(valid_secret_json()),
+            );
+            let req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
+            let bridge = &bridge;
+            async move {
+                bridge
+                    .count_chat_tokens(std::borrow::Cow::Owned(req), &ctx)
+                    .await
+            }
+        };
+
+        assert_eq!(count("us.amazon.nova-lite-v1:0").await.unwrap(), 42);
+        let sent: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent["input"]["converse"]["messages"][0]["content"][0]["text"],
+            "hi"
+        );
+
+        let refused = count("us.meta.llama3-3-70b-instruct-v1:0").await;
+        assert!(
+            matches!(
+                refused,
+                Err(BridgeError::UpstreamStatus { status: 400, .. })
+            ),
+            "{refused:?}"
+        );
+    }
+
     /// The model's deadline must CANCEL a silent Bedrock call, not just
     /// relabel an error after the fact. Before the SDK `timeout_config`
     /// wiring, this call sat through the upstream's full 8 s delay and

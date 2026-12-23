@@ -1162,6 +1162,139 @@ mod tests {
             .unwrap()
     }
 
+    /// Every ingress against a provider key of each vendor that counts, and
+    /// against one the gateway counts for: the answer's shape, and the
+    /// upstream path that was asked. The vendors' real host names resolve to
+    /// the mock.
+    #[tokio::test]
+    async fn every_ingress_counts_where_the_provider_key_points() {
+        let upstream = MockServer::builder().start().await;
+        let port = upstream.address().port();
+        for (suffix, answer) in [
+            (
+                "/responses/input_tokens",
+                serde_json::json!({"object": "response.input_tokens", "input_tokens": 11}),
+            ),
+            (":countTokens", serde_json::json!({"totalTokens": 12})),
+            (
+                "/messages/count_tokens",
+                serde_json::json!({"input_tokens": 13}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::path_regex(format!("{suffix}$")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&upstream)
+                .await;
+        }
+
+        const RESPONSES: Option<(&str, u64)> = Some(("/v1/responses/input_tokens", 11));
+        const STUDIO: Option<(&str, u64)> = Some(("/v1beta/models/up:countTokens", 12));
+        const ANTHROPIC: Option<(&str, u64)> = Some(("/v1/messages/count_tokens", 13));
+        const DEEPSEEK: Option<(&str, u64)> = Some(("/anthropic/v1/messages/count_tokens", 13));
+        // provider, adapter, host and path of the base, who counts.
+        for (provider, adapter, base, counted) in [
+            ("openai", "openai", ("api.openai.com", "/v1"), RESPONSES),
+            ("mistral", "openai", ("api.mistral.ai", "/v1"), RESPONSES),
+            (
+                "google",
+                "openai",
+                ("generativelanguage.googleapis.com", "/v1beta/openai"),
+                STUDIO,
+            ),
+            ("deepseek", "openai", ("api.deepseek.com", "/v1"), DEEPSEEK),
+            ("anthropic", "anthropic", ("127.0.0.1", ""), ANTHROPIC),
+            ("openai", "openai", ("127.0.0.1", "/v1"), None),
+        ] {
+            let snap = AisixSnapshot::new();
+            let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+                "display_name": "up", "api_key": "sk-up", "provider": provider, "adapter": adapter,
+                "api_base": format!("http://{}:{port}{}", base.0, base.1),
+                "resolve_addresses": ["127.0.0.1"],
+                "request": {"default_body_fields": {"service_tier": "flex"}},
+            }))
+            .unwrap();
+            snap.provider_keys.insert(ResourceEntry::new(PK_ID, key, 1));
+            let model: Model = serde_json::from_value(serde_json::json!({
+                "display_name": "m", "provider": provider, "model_name": "up", "provider_key_id": PK_ID,
+            }))
+            .unwrap();
+            snap.models.insert(ResourceEntry::new("m-1", model, 1));
+            snap.apikeys.insert(apikey_entry(&["*"]));
+            let hub = Arc::new(Hub::new());
+            hub.register_family(
+                aisix_core::Adapter::Openai,
+                Arc::new(aisix_provider_openai::OpenAiBridge::new()),
+            );
+            hub.register_family(
+                aisix_core::Adapter::Anthropic,
+                Arc::new(aisix_provider_anthropic::AnthropicBridge::new()),
+            );
+            let app = crate::build_router(
+                crate::ProxyState::new(SnapshotHandle::new(snap), hub, &cfg()).without_cache(),
+            );
+
+            let ingresses = [
+                (
+                    "/v1/messages/count_tokens",
+                    "input_tokens",
+                    serde_json::json!({"model": "m", "system": "Be brief.", "messages": [{"role": "user", "content": "hello"}]}),
+                ),
+                (
+                    "/v1/responses/input_tokens",
+                    "input_tokens",
+                    serde_json::json!({"model": "m", "instructions": "Be brief.", "input": "hello"}),
+                ),
+                (
+                    "/v1beta/models/m:countTokens",
+                    "totalTokens",
+                    serde_json::json!({"generateContentRequest": {"contents": [{"parts": [{"text": "hello"}]}]}}),
+                ),
+            ];
+            for (uri, field, body) in ingresses {
+                // A key without a Chat Completions target has no Gemini ingress.
+                let refused = adapter == "anthropic" && uri.ends_with(":countTokens");
+                let before = upstream.received_requests().await.unwrap().len();
+                let mut req = make_req(body);
+                *req.uri_mut() = uri.parse().unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let case = format!("{provider} {} {uri}: {v}", base.0);
+                let sent = upstream
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .split_off(before);
+                if refused {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                    assert!(sent.is_empty(), "{case}");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK, "{case}");
+                let tokens = v[field].as_u64().unwrap_or_else(|| panic!("{case}"));
+                match counted {
+                    Some((path, count)) => {
+                        assert_eq!(tokens, count, "{case}");
+                        assert_eq!(sent.len(), 1, "{case}");
+                        assert_eq!(sent[0].url.path(), path, "{case}");
+                        // Except on a request forwarded in its own protocol,
+                        // where the operator's fields are the upstream's.
+                        if !(adapter == "anthropic" && uri == "/v1/messages/count_tokens") {
+                            let body = String::from_utf8_lossy(&sent[0].body);
+                            assert!(!body.contains("service_tier"), "{case}: {body}");
+                        }
+                    }
+                    None => {
+                        assert!(tokens > 0, "{case}");
+                        assert!(sent.is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     /// AISIX-Cloud#1435: the served request leaves a row, and that row
     /// carries what the guardrail chain did to the body.
     ///
