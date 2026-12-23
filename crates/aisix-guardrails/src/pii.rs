@@ -130,7 +130,7 @@ fn open_grouped_value(text: &str) -> usize {
 fn open_phone_number(text: &str) -> usize {
     use std::sync::LazyLock;
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:^|[^A-Za-z0-9_+.-])(\+[1-9][0-9 .()-]{0,32})$").expect("static regex")
+        Regex::new(r"(?:^|[^A-Za-z0-9_+.-])(\+[1-9][\d .()-]{0,32})$").expect("static regex")
     });
     OPEN.captures(text)
         .and_then(|c| c.get(1))
@@ -2072,6 +2072,7 @@ mod tests {
             "call +1 (415",
             "call +1 (415) ",
             "call +44 (0) 20",
+            "call +1 (\u{ff14}",
         ] {
             assert!(
                 g.stream_release_point(text, text.len()) <= text.find('+').unwrap(),
