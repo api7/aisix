@@ -112,11 +112,13 @@ fn token_boundary(text: &str, mut cut: usize) -> usize {
 /// Start of a grouped IBAN or spaced UK National Insurance number that may
 /// still be being written at the end of `text`, whose first groups alone
 /// match no detector and do not look like one token; `text.len()` when none.
+/// The National Insurance branch takes any digit `\d` matches, as the
+/// detector does.
 fn open_grouped_value(text: &str) -> usize {
     use std::sync::LazyLock;
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?-u:\b)(?:[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{1,4}){0,8}|[A-Z]{2}(?: ?[0-9]{2}){0,3}(?: ?[0-9])?) ?$",
+            r"(?-u:\b)(?:[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{1,4}){0,8}|[A-Z]{2}(?: ?\d{2}){0,3}(?: ?\d)?) ?$",
         )
         .expect("static regex")
     });
@@ -2007,6 +2009,34 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_address_is_masked_only_with_a_valid_group_count() {
+        let g = guardrail(vec![builtin("ip_address", PiiAction::Mask)]);
+        for addr in [
+            "2001:db8::1",
+            "2001:db8:0:0:0:0:0:1",
+            "2001:db8:1:2:3::4:5",
+            "::ffff:a00:1",
+            "fe80::",
+        ] {
+            assert_eq!(
+                g.redact_input_text(&format!("host {addr} up"))
+                    .map(|r| r.text),
+                Some("host [IP_ADDRESS_REDACTED] up".to_string()),
+                "{addr}"
+            );
+        }
+        // `::` must stand for at least one group, and eight groups are not
+        // the start of a longer colon-separated run.
+        for text in [
+            "host 2001:db8:1:2:3:4::5:6 up",
+            "host 2001:db8:1:2:3:4:5:6:7 up",
+            "host 7:2001:db8:1:2:3:4:5:6 up",
+        ] {
+            assert!(g.redact_input_text(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn code_that_looks_like_ipv6_is_left_alone() {
         let g = guardrail(vec![builtin("ip_address", PiiAction::Mask)]);
         for code in [
@@ -2096,6 +2126,83 @@ mod tests {
             out.push_str(&g.redact_output_text(&pending).map_or(pending, |r| r.text));
             assert_eq!(out, "call [PHONE_NUMBER_REDACTED] now", "{text}");
         }
+    }
+
+    /// Releases `chunks` through the stream window as they arrive, masking
+    /// each released slice on its own, then flushes the rest.
+    fn stream_through(g: &PiiGuardrail, chunks: &[&str]) -> String {
+        let mut out = String::new();
+        let mut pending = String::new();
+        for chunk in chunks {
+            pending.push_str(chunk);
+            let cut = g.stream_release_point(&pending, pending.len());
+            let released: String = pending.drain(..cut).collect();
+            out.push_str(&g.redact_output_text(&released).map_or(released, |r| r.text));
+        }
+        out.push_str(&g.redact_output_text(&pending).map_or(pending, |r| r.text));
+        out
+    }
+
+    #[test]
+    fn stream_window_holds_a_phone_number_right_after_another() {
+        let g = guardrail(vec![builtin("phone_number", PiiAction::Mask)]).with_stream_window(16, 8);
+        let want = "Call [PHONE_NUMBER_REDACTED] [PHONE_NUMBER_REDACTED] now";
+        assert_eq!(
+            stream_through(&g, &["Call +1 415 555 2671 ", "+44 20 7946 0958 now"]),
+            want
+        );
+        // The first match consumes the space before the second `+`.
+        for second in ["+44 20 7946 0958", "+49 (030) 1234567", "+4930123456789"] {
+            for first in ["+1 415 555 2671", "+49 (030) 1234567"] {
+                let text = format!("Call {first} {second} now");
+                for overlap in 0..=12 {
+                    let g = guardrail(vec![builtin("phone_number", PiiAction::Mask)])
+                        .with_stream_window(16, overlap);
+                    for split in 1..text.len() {
+                        let got = stream_through(&g, &[&text[..split], &text[split..]]);
+                        assert_eq!(got, want, "{text}: overlap {overlap} split {split}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_window_holds_a_nino_written_in_full_width_digits() {
+        let g = guardrail(vec![builtin("uk_nino", PiiAction::Mask)]).with_stream_window(8, 0);
+        for text in [
+            "my nino is AB \u{ff11}\u{ff12} \u{ff13}\u{ff14} \u{ff15}\u{ff16} C ok",
+            "my nino is AB\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}\u{ff16}C ok",
+        ] {
+            assert_eq!(
+                g.redact_output_text(text).unwrap().text,
+                "my nino is [UK_NINO_REDACTED] ok"
+            );
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+            assert_eq!(
+                stream_through(&g, &chars),
+                "my nino is [UK_NINO_REDACTED] ok",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_keyword_pairs_however_far_back_it_starts() {
+        let g = guardrail(vec![builtin("passport_number", PiiAction::Mask)]);
+        let text = format!("travel{}document: X1234567", " ".repeat(100));
+        let r = g
+            .redact_input_text(&text)
+            .expect("the passport number is masked");
+        assert!(
+            r.text.ends_with("document: [PASSPORT_NUMBER_REDACTED]"),
+            "{}",
+            r.text
+        );
+        // A keyword beyond the allowed distance still does not pair.
+        let far = format!("passport{}X1234567", " ".repeat(KEYWORD_WINDOW + 1));
+        assert!(g.redact_input_text(&far).is_none());
     }
 
     #[test]

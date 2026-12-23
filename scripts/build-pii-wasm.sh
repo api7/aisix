@@ -20,7 +20,8 @@ GZIP_BUDGET_BYTES=$((450 * 1024))
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 cd "$ROOT"
 OUT="$ROOT/target/pii-wasm"
-TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT/target}}"
+# Where cargo writes, however it is configured (environment or config file).
+TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 TARGET=wasm32-unknown-unknown
 
 TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"

@@ -141,14 +141,16 @@ impl Matcher {
                     .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
     }
 
-    /// Byte ranges the stream window must not cut inside: every raw match,
+    /// Byte ranges the stream window must not cut inside: every raw match
+    /// (the spans [`Self::targets`] yields, so a value whose leading boundary
+    /// the previous match consumed is held too),
     /// and for a keyword-scoped matcher every keyword and value close
     /// enough to pair, a value that text still to come could pair with, and
     /// the last stretch of `text`. A range open to text still to come ends at
     /// `usize::MAX`.
     fn hold_ranges(&self, text: &str, out: &mut Vec<(usize, usize)>) {
         let Some((keywords, within)) = &self.context else {
-            out.extend(self.regex.find_iter(text).map(|m| (m.start(), m.end())));
+            out.extend(self.targets(text).iter().map(|m| (m.start(), m.end())));
             return;
         };
         let reach = within + 64;
@@ -160,7 +162,7 @@ impl Matcher {
         // bytes away is further than `within` chars. `found` does not
         // overlap, so it is ordered by both start and end.
         let bytes = within.saturating_mul(4);
-        for m in self.regex.find_iter(text) {
+        for m in self.targets(text) {
             if near_end(m.end(), *within) {
                 out.push((m.start(), usize::MAX));
             }
@@ -193,21 +195,28 @@ impl Matcher {
     }
 
     /// Whether a keyword ends or starts within the allowed distance of
-    /// `text[start..end]`, or overlaps it.
-    fn keyword_near(&self, text: &str, start: usize, end: usize) -> bool {
+    /// `text[start..end]`, or overlaps it. `found` caches the keyword
+    /// matches of the whole of `text`, so a keyword is always matched whole
+    /// however far back it starts.
+    fn keyword_near<'t>(
+        &self,
+        text: &'t str,
+        found: &std::cell::OnceCell<Vec<regex::Match<'t>>>,
+        start: usize,
+        end: usize,
+    ) -> bool {
         let Some((keywords, within)) = &self.context else {
             return true;
         };
-        // Search a little wider than `within` so a keyword that starts
-        // outside the window but ends inside it is still found whole.
-        let reach = within + 64;
-        let lo = back_chars(text, start, reach);
-        let hi = text[end..]
-            .char_indices()
-            .nth(reach)
-            .map_or(text.len(), |(i, _)| end + i);
-        keywords.find_iter(&text[lo..hi]).any(|k| {
-            let (ks, ke) = (lo + k.start(), lo + k.end());
+        let found = found.get_or_init(|| keywords.find_iter(text).collect());
+        // A char is at most four bytes, so a keyword further than this many
+        // bytes away is further than `within` chars. `found` does not
+        // overlap, so it is ordered by both start and end.
+        let bytes = within.saturating_mul(4);
+        let lo = found.partition_point(|k| k.end().saturating_add(bytes) < start);
+        let hi = found.partition_point(|k| k.start() <= end.saturating_add(bytes));
+        found[lo..hi.max(lo)].iter().any(|k| {
+            let (ks, ke) = (k.start(), k.end());
             let gap = if ke <= start {
                 text[ke..start].chars().count()
             } else if ks >= end {
@@ -296,10 +305,11 @@ impl PiiRule {
     ///
     /// Returns the byte range to mask: the target, or for a rule with an
     /// `extent` the leading part of it that is the value.
-    fn accepts(
+    fn accepts<'t>(
         &self,
         matcher: &Matcher,
-        text: &str,
+        text: &'t str,
+        keywords: &std::cell::OnceCell<Vec<regex::Match<'t>>>,
         target: regex::Match<'_>,
     ) -> Option<(usize, usize)> {
         let end = match self.extent {
@@ -309,7 +319,7 @@ impl PiiRule {
         let value = &text[target.start()..end];
         (self.validate.is_none_or(|v| v(value))
             && matcher.stands_alone(text, target.start(), end)
-            && matcher.keyword_near(text, target.start(), end))
+            && matcher.keyword_near(text, keywords, target.start(), end))
         .then_some((target.start(), end))
     }
 
@@ -328,13 +338,14 @@ impl PiiRule {
     fn walk(&self, text: &str, mut raw: Option<&mut Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for m in &self.matchers {
+            let keywords = std::cell::OnceCell::new();
             if m.group_scoped {
                 let mut last = 0;
                 for g in m.targets(text) {
                     if g.start() < last {
                         continue;
                     }
-                    if let Some(span) = self.accepts(m, text, g) {
+                    if let Some(span) = self.accepts(m, text, &keywords, g) {
                         last = span.1;
                         out.push(span);
                     }
@@ -347,7 +358,11 @@ impl PiiRule {
                 // Like `find_iter`, an empty match right where the previous
                 // one ended is not a match.
                 let skip = g.is_empty() && prev_end == Some(g.start());
-                let accepted = if skip { None } else { self.accepts(m, text, g) };
+                let accepted = if skip {
+                    None
+                } else {
+                    self.accepts(m, text, &keywords, g)
+                };
                 // A rejected match that more text cannot extend holds
                 // nothing: a shorter value inside it would have been
                 // accepted.
@@ -489,10 +504,11 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
         r"(?-u:\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?-u:\b)",
         plausible_ip,
     ),
-    // IPv6, all eight groups.
+    // IPv6, all eight groups. Group 1 is the address; the characters around
+    // it keep it from starting or ending inside a longer colon-separated run.
     d(
         "ip_address",
-        r"(?-u:\b)(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?-u:\b)",
+        r"(?:^|[^0-9A-Za-z_:])((?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Za-z_:])",
     ),
     // IPv6 with `::`. Group 1 is the address; the characters around it keep
     // it from starting or ending inside a longer run of hex digits and colons.
@@ -902,10 +918,15 @@ fn aadhaar_checksum(s: &str) -> bool {
 
 /// An IPv4 address, or an IPv6 address with a digit and a group of at
 /// least three hex digits, so `a[1::2]` and `Foo::Bar` in code are not
-/// addresses.
+/// addresses, whose `::` stands for at least one group.
 fn plausible_ip(s: &str) -> bool {
-    !s.contains(':')
-        || (s.bytes().any(|b| b.is_ascii_digit()) && s.split(':').any(|g| g.len() >= 3))
+    if !s.contains(':') {
+        return true;
+    }
+    let groups = s.split(':').filter(|g| !g.is_empty()).count();
+    (!s.contains("::") || groups <= 7)
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.split(':').any(|g| g.len() >= 3)
 }
 
 /// Dutch BSN 11-proof: weights 9..2 and −1 for the last digit.
