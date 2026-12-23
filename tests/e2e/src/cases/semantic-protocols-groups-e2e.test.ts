@@ -42,6 +42,7 @@ const CALLER_KEY_HASH = sha256(CALLER_PLAINTEXT);
 const TEAM_CALLER = "sk-semantic-protocols-e2e-team";
 const CAPPED_CALLER = "sk-semantic-protocols-e2e-capped";
 const ALL_REFUSED_CALLER = "sk-semantic-protocols-e2e-all-refused";
+const NO_QUOTA_CALLER = "sk-semantic-protocols-e2e-no-quota";
 
 const LEGAL_ASK = "please review this contract";
 const OTHER_ASK = "what time is the meeting tomorrow";
@@ -325,6 +326,7 @@ describe("semantic routing on every protocol, with model-group targets", () => {
     await seed.createApiKey({ key_hash: sha256(TEAM_CALLER), allowed_models: ["*"], team_id: "sp-team" });
     await seed.createApiKey({ key_hash: sha256(CAPPED_CALLER), allowed_models: ["*"], rate_limit: { rpm: 1 } });
     await seed.createApiKey({ key_hash: sha256(ALL_REFUSED_CALLER), allowed_models: ["*"], rate_limit: { rpm: 1 } });
+    await seed.createApiKey({ key_hash: sha256(NO_QUOTA_CALLER), allowed_models: ["*"], rate_limit: { rpm: 0 } });
     await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
     const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
@@ -455,6 +457,48 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       expect(r.text).toContain("served-by-legal");
       expect(r.route).toBe("legal");
     });
+  });
+
+  // The embedding call is a model call made for the caller, so the caller's
+  // rate limits are checked before it.
+  test.for([
+    {
+      name: "/v1/chat/completions",
+      path: "/v1/chat/completions",
+      body: { model: "sp-router", messages: [{ role: "user", content: LEGAL_ASK }] },
+    },
+    {
+      name: "/v1/chat/completions, streaming",
+      path: "/v1/chat/completions",
+      body: { model: "sp-router", messages: [{ role: "user", content: LEGAL_ASK }], stream: true },
+    },
+    {
+      name: "generateContent",
+      path: "/v1beta/models/sp-router:generateContent",
+      body: { contents: [{ role: "user", parts: [{ text: LEGAL_ASK }] }] },
+    },
+    {
+      name: "/v1/messages",
+      path: "/v1/messages",
+      body: { model: "sp-router", max_tokens: 64, messages: [{ role: "user", content: LEGAL_ASK }] },
+    },
+    {
+      name: "/v1/responses",
+      path: "/v1/responses",
+      body: { model: "sp-router", input: LEGAL_ASK },
+    },
+  ])("$name: a request over its rate limit is not classified", async ({ path, body }, ctx) => {
+    if (!ready()) return ctx.skip();
+    const served = await post(path, body);
+    expect(served.status, served.text).toBe(200);
+    expect(served.text).toContain("served-by-legal");
+
+    const classifications = embed!.batches.length;
+    const hits = chatMocks["sp-legal"]!.hits;
+    const refused = await post(path, body, false, NO_QUOTA_CALLER);
+    expect(refused.status, refused.text).toBe(429);
+    expect(embed!.batches.length).toBe(classifications);
+    expect(chatMocks["sp-legal"]!.hits).toBe(hits);
   });
 
   describe("what the router classifies", () => {
