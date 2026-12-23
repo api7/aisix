@@ -264,6 +264,10 @@ pub struct PartialCompatResource {
     pub field: String,
     /// Number of served resources of this kind carrying this field.
     pub count: usize,
+    /// Ids of those resources, sorted. Capped, so it can be shorter than
+    /// `count`; omitted when the caps left no room for any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resource_ids: Vec<String>,
 }
 
 /// A configuration digest, computed the first time something reports it.

@@ -887,6 +887,7 @@ mod tests {
                 resource_kind: "api_keys".into(),
                 field: "quota_profile".into(),
                 count: 2,
+                resource_ids: vec!["k-1".into(), "k-2".into()],
             }],
             partially_compatible_rows_by_kind: [("api_keys".to_string(), 2)].into_iter().collect(),
             stale_served_rows_by_kind: Default::default(),
@@ -923,9 +924,15 @@ mod tests {
         // The partially-compatible companion list (#871) rides next to
         // rejected[] so a matching config_hash can't hide that some
         // served rows carry fields this DP does not enforce.
-        assert_eq!(v["partially_compatible"][0]["resource_kind"], "api_keys");
-        assert_eq!(v["partially_compatible"][0]["field"], "quota_profile");
-        assert_eq!(v["partially_compatible"][0]["count"], 2);
+        assert_eq!(
+            v["partially_compatible"],
+            serde_json::json!([{
+                "resource_kind": "api_keys",
+                "field": "quota_profile",
+                "count": 2,
+                "resource_ids": ["k-1", "k-2"],
+            }]),
+        );
     }
 
     #[tokio::test]

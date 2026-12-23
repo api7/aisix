@@ -192,6 +192,10 @@ const MAX_RETAINED_UNKNOWN_KINDS: usize = 256;
 /// buffer above (#871). Bounded by the number of config rows in practice;
 /// past the cap new rows are still logged by the loader but drop out of
 /// the aggregated report, with a WARN so the truncation is never silent.
+/// Which rows are retained past the cap depends on arrival order, so from
+/// there on a reported `count` is a lower bound and two gateways holding the
+/// same configuration may list different `resource_ids` (each still names a
+/// row that carries the field).
 const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 
 /// How long shutdown waits for an in-flight snapshot-cache write to
@@ -872,7 +876,7 @@ impl<P: ConfigProvider> Supervisor<P> {
 
     /// Aggregated partially-compatible observations for the currently
     /// served snapshot: one entry per (kind, field) with the number of
-    /// rows carrying it, sorted. Read by the heartbeat path (cloned, no
+    /// rows carrying it and their ids, sorted. Read by the heartbeat path (cloned, no
     /// lock held across the HTTP call).
     pub fn recent_partial_compat(&self) -> Vec<PartialCompatEntry> {
         let guard = self.partial_compat.lock().unwrap();
@@ -936,6 +940,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                 resource_kind: e.kind,
                 field: e.field,
                 count: e.count,
+                resource_ids: e.resource_ids,
             })
             .collect();
         let mut rows_by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -5892,6 +5897,27 @@ mod tests {
         assert_eq!(sup.recent_partial_compat().len(), 1);
         assert!(sup.apply_delete("/aisix/models/m-1"));
         assert!(sup.recent_partial_compat().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_compat_ids_follow_incremental_puts_and_deletes() {
+        let provider = Arc::new(FakeProvider::new(vec![], 0));
+        let sup = Supervisor::new(provider, "/aisix");
+        sup.load_once().await.unwrap();
+        // The heartbeat and `/status/config` must agree at every step.
+        let ids = || {
+            let heartbeat = sup.recent_partial_compat().remove(0).resource_ids;
+            let status = sup.config_status().view().partially_compatible.remove(0);
+            assert_eq!(status.resource_ids, heartbeat);
+            heartbeat
+        };
+
+        assert!(sup.apply_put(&entry("/aisix/models/m-2", YELLOW_MODEL, 1)));
+        assert_eq!(ids(), ["m-2"]);
+        assert!(sup.apply_put(&entry("/aisix/models/m-1", YELLOW_MODEL, 2)));
+        assert_eq!(ids(), ["m-1", "m-2"]);
+        assert!(sup.apply_delete("/aisix/models/m-2"));
+        assert_eq!(ids(), ["m-1"]);
     }
 
     #[tokio::test]

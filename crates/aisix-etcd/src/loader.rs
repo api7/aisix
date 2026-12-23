@@ -46,6 +46,7 @@ use aisix_core::AisixSnapshot;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::key::{PrefixScope, PrefixSet, ScopedKey};
@@ -123,11 +124,12 @@ impl RejectedEntry {
 }
 
 /// One unknown-field observation from a row that still loaded — the
-/// YELLOW ("partially compatible") state of issue #871. Aggregated per
-/// (kind, field path) with a row count, never per row, so a fleet-wide
-/// additive CP change produces one entry per field instead of one per
-/// resource. Kept apart from [`RejectedEntry`] so YELLOW volume can
-/// never evict RED entries from the retained rejection buffer.
+/// YELLOW ("partially compatible") state of issue #871. One entry per
+/// (kind, field path), so a fleet-wide additive CP change produces one
+/// entry per field instead of one per resource; the rows carrying it are
+/// counted in full and named up to a bound. Kept apart from
+/// [`RejectedEntry`] so YELLOW volume can never evict RED entries from the
+/// retained rejection buffer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PartialCompatEntry {
     /// Resource kind segment as it appears in the etcd key
@@ -141,6 +143,9 @@ pub struct PartialCompatEntry {
     /// Number of rows of this kind carrying this unknown field in the
     /// build.
     pub count: usize,
+    /// Ids of those rows, sorted. Shorter than `count` when a cap of
+    /// [`aggregate_partial_compat`] cut it, down to empty.
+    pub resource_ids: Vec<String>,
 }
 
 /// The unknown fields one loaded row carried, keyed by its full etcd
@@ -154,28 +159,65 @@ pub struct PartialCompatRow {
     pub key: String,
     /// Resource kind segment (e.g. `api_keys`).
     pub kind: String,
+    /// The key's part after `/<kind>/`.
+    pub id: String,
     /// Ignored field paths, index-normalized and deduplicated, sorted.
     pub fields: Vec<String>,
 }
 
+/// Cap on the ids one [`PartialCompatEntry`] lists.
+const MAX_RESOURCE_IDS_PER_ENTRY: usize = 50;
+
+/// Cap on the ids one resource kind lists over all its entries, so a kind
+/// with a field path per map key (`exhausted_members.<member>.…`) cannot use
+/// up the total before the kinds sorting after it are reached.
+const MAX_RESOURCE_IDS_PER_KIND: usize = 512;
+
+/// Cap on the ids one aggregate lists over all its entries. The control
+/// plane drops a heartbeat body above 1 MiB whole, and one row can appear
+/// under [`MAX_REPORTED_FIELDS_PER_ROW`] fields, so the per-entry cap alone
+/// does not bound the body.
+const MAX_RESOURCE_IDS_TOTAL: usize = 2048;
+
 /// Aggregate per-row unknown-field observations into the reporting form:
-/// one entry per (kind, field path) with the number of rows carrying it,
-/// sorted by kind then field.
+/// one entry per (kind, field path) with the number of rows carrying it and
+/// their ids, sorted by kind then field.
+///
+/// The output does not depend on the order of `rows`: each entry lists its
+/// smallest ids, and entries take from their kind's cap and the total cap in
+/// output order.
 pub fn aggregate_partial_compat(rows: &[PartialCompatRow]) -> Vec<PartialCompatEntry> {
-    let mut counts: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
+    let mut entries: BTreeMap<(&str, &str), (usize, BinaryHeap<&str>)> = BTreeMap::new();
     for row in rows {
         for field in &row.fields {
-            *counts
-                .entry((row.kind.as_str(), field.as_str()))
-                .or_insert(0) += 1;
+            let (count, ids) = entries.entry((&row.kind, field)).or_default();
+            *count += 1;
+            ids.push(&row.id);
+            if ids.len() > MAX_RESOURCE_IDS_PER_ENTRY {
+                ids.pop();
+            }
         }
     }
-    counts
+    let mut total_left = MAX_RESOURCE_IDS_TOTAL;
+    let mut kind_left = MAX_RESOURCE_IDS_PER_KIND;
+    let mut current_kind = "";
+    entries
         .into_iter()
-        .map(|((kind, field), count)| PartialCompatEntry {
-            kind: kind.to_string(),
-            field: field.to_string(),
-            count,
+        .map(|((kind, field), (count, ids))| {
+            if kind != current_kind {
+                current_kind = kind;
+                kind_left = MAX_RESOURCE_IDS_PER_KIND;
+            }
+            let mut ids = ids.into_sorted_vec();
+            ids.truncate(kind_left.min(total_left));
+            kind_left -= ids.len();
+            total_left -= ids.len();
+            PartialCompatEntry {
+                kind: kind.to_string(),
+                field: field.to_string(),
+                count,
+                resource_ids: ids.into_iter().map(str::to_string).collect(),
+            }
         })
         .collect()
 }
@@ -287,7 +329,6 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
 
         match parsed.kind {
             "models" => {
-                let row_kind = parsed.kind;
                 if let Some(mut entry) = validate_and_parse::<Model>(
                     &raw.key,
                     raw.revision,
@@ -306,7 +347,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                             .iter()
                             .map(|f| format!("inapplicable:{f}"))
                             .collect();
-                        warn_partial_compat_deduped(&raw.key, row_kind, &fields);
+                        warn_partial_compat_deduped(&raw.key, parsed.kind, &fields);
                         // MERGE into this key's existing partial-compat
                         // row rather than pushing a second one: a row can
                         // carry BOTH unknown fields (pushed inside
@@ -314,7 +355,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                         // the supervisor keys its retained report by etcd
                         // key — two rows for one key would drop one half
                         // (resync overwrites, watch takes the first).
-                        merge_partial_compat_fields(&mut stats, &raw.key, row_kind, fields);
+                        merge_partial_compat_fields(&mut stats, &raw.key, parsed, fields);
                     }
                     snapshot.models.insert(entry);
                 }
@@ -724,6 +765,7 @@ where
                 stats.partial_rows.push(PartialCompatRow {
                     key: key.to_string(),
                     kind: parsed.kind.to_string(),
+                    id: parsed.id.to_string(),
                     fields: ignored,
                 });
             }
@@ -801,7 +843,12 @@ fn normalize_ignored_path(path: &str) -> String {
 /// (a row with both unknown AND inapplicable fields). `rfind` because
 /// `validate_and_parse` pushes the unknown-fields row for this same key
 /// moments earlier — it is at or near the tail.
-fn merge_partial_compat_fields(stats: &mut BuildStats, key: &str, kind: &str, fields: Vec<String>) {
+fn merge_partial_compat_fields(
+    stats: &mut BuildStats,
+    key: &str,
+    parsed: ScopedKey<'_>,
+    fields: Vec<String>,
+) {
     match stats.partial_rows.iter_mut().rfind(|r| r.key == key) {
         Some(row) => {
             row.fields.extend(fields);
@@ -810,7 +857,8 @@ fn merge_partial_compat_fields(stats: &mut BuildStats, key: &str, kind: &str, fi
         }
         None => stats.partial_rows.push(PartialCompatRow {
             key: key.to_string(),
-            kind: kind.to_string(),
+            kind: parsed.kind.to_string(),
+            id: parsed.id.to_string(),
             fields,
         }),
     }
@@ -1163,6 +1211,7 @@ mod tests {
                 kind: "provider_keys".into(),
                 field: "aws_region".into(),
                 count: 1,
+                resource_ids: vec!["pk-bedrock".into()],
             }]
         );
     }
@@ -1188,11 +1237,13 @@ mod tests {
                     kind: "provider_keys".into(),
                     field: "gcp_project".into(),
                     count: 1,
+                    resource_ids: vec!["pk-vertex".into()],
                 },
                 PartialCompatEntry {
                     kind: "provider_keys".into(),
                     field: "gcp_region".into(),
                     count: 1,
+                    resource_ids: vec!["pk-vertex".into()],
                 },
             ]
         );
@@ -1219,6 +1270,7 @@ mod tests {
                 kind: "provider_keys".into(),
                 field: "azure_resource_name".into(),
                 count: 1,
+                resource_ids: vec!["pk-azure".into()],
             }]
         );
     }
@@ -1262,6 +1314,7 @@ mod tests {
                 kind: "api_keys".into(),
                 field: "quota_profile".into(),
                 count: 1,
+                resource_ids: vec!["k-forward".into()],
             }]
         );
     }
@@ -1303,6 +1356,7 @@ mod tests {
                 kind: "guardrails".into(),
                 field: "custom_patterns.[].future_knob".into(),
                 count: 1,
+                resource_ids: vec!["g-forward".into()],
             }]
         );
     }
@@ -1333,6 +1387,7 @@ mod tests {
                 kind: "observability_exporters".into(),
                 field: "future_knob".into(),
                 count: 1,
+                resource_ids: vec!["o-forward".into()],
             }]
         );
     }
@@ -1362,6 +1417,7 @@ mod tests {
                 kind: "api_keys".into(),
                 field: "mcp_access.mode".into(),
                 count: 1,
+                resource_ids: vec!["k-tombstone".into()],
             }]
         );
         let entry = snap.apikeys.get_by_id("k-tombstone").unwrap();
@@ -1389,6 +1445,7 @@ mod tests {
                 kind: "api_keys".into(),
                 field: "rate_limit.burst".into(),
                 count: 1,
+                resource_ids: vec!["k-nested".into()],
             }]
         );
     }
@@ -1428,12 +1485,101 @@ mod tests {
                 kind: "api_keys".into(),
                 field: "quota_profile".into(),
                 count: 2,
+                resource_ids: vec!["k-1".into(), "k-2".into()],
             }]
         );
         // The per-row form keeps one record per etcd key.
         assert_eq!(stats.partial_rows.len(), 2);
         assert_eq!(stats.partial_rows[0].key, "/aisix/api_keys/k-1");
         assert_eq!(stats.partial_rows[1].key, "/aisix/api_keys/k-2");
+    }
+
+    fn ids(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("k-{i:02}")).collect()
+    }
+
+    #[test]
+    fn partial_compat_ids_are_sorted_and_capped_per_entry() {
+        // Rows arrive in descending order; the smallest ids are reported.
+        let doc = serde_json::json!({
+            "key_hash": "ab".repeat(32),
+            "allowed_models": ["m"],
+            "future_knob": true,
+        })
+        .to_string();
+        let entries: Vec<RawEntry> = ids(0..51)
+            .iter()
+            .rev()
+            .map(|id| raw(&format!("/aisix/api_keys/{id}"), doc.as_bytes(), 1))
+            .collect();
+        let (_snap, stats) = build_snapshot(&env_prefixes(), &entries);
+        assert_eq!(
+            stats.partially_compatible,
+            vec![PartialCompatEntry {
+                kind: "api_keys".into(),
+                field: "future_knob".into(),
+                count: 51,
+                resource_ids: ids(0..50),
+            }]
+        );
+    }
+
+    fn partial_row(kind: &str, id: &str, fields: Vec<String>) -> PartialCompatRow {
+        PartialCompatRow {
+            key: format!("/aisix/{kind}/{id}"),
+            kind: kind.into(),
+            id: id.into(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn partial_compat_ids_of_one_kind_leave_room_for_later_kinds() {
+        // 35 budgets with 20 over-budget members each: 2100 entries of one
+        // id, more than the total cap, all sorting before `models`.
+        let mut rows: Vec<PartialCompatRow> = (0..35)
+            .map(|b| {
+                let fields = (0..20)
+                    .flat_map(|m| {
+                        ["limit_usd", "remaining_usd", "spent_usd"]
+                            .map(|f| format!("exhausted_members.m-{b:02}-{m:02}.reason.{f}"))
+                    })
+                    .collect();
+                partial_row("budgets", &format!("b-{b:02}"), fields)
+            })
+            .collect();
+        rows.push(partial_row("models", "m-1", vec!["future_knob".into()]));
+
+        let report = aggregate_partial_compat(&rows);
+        let (models, budgets) = report.split_last().unwrap();
+        assert_eq!(models.kind, "models");
+        assert_eq!(models.resource_ids, ["m-1"]);
+        assert_eq!(budgets.len(), 2100);
+        assert!(budgets[..512].iter().all(|e| e.resource_ids.len() == 1));
+        assert!(budgets[512..]
+            .iter()
+            .all(|e| e.count == 1 && e.resource_ids.is_empty()));
+    }
+
+    #[test]
+    fn partial_compat_ids_are_capped_over_all_entries() {
+        // Every kind could list 11 x 50 ids, so each takes its full 512 and
+        // four of them use up the 2048.
+        let fields: Vec<String> = (0..11).map(|f| format!("future_{f:02}")).collect();
+        let rows: Vec<PartialCompatRow> = ["kind_a", "kind_b", "kind_c", "kind_d", "kind_e"]
+            .iter()
+            .flat_map(|kind| ids(0..50).into_iter().rev().map(move |id| (kind, id)))
+            .map(|(kind, id)| partial_row(kind, &id, fields.clone()))
+            .collect();
+
+        let report = aggregate_partial_compat(&rows);
+        assert_eq!(report.len(), 55);
+        assert!(report.iter().all(|e| e.count == 50), "counts stay full");
+        for kind in report[..44].chunks(11) {
+            assert!(kind[..10].iter().all(|e| e.resource_ids == ids(0..50)));
+            assert_eq!(kind[10].resource_ids, ids(0..12));
+        }
+        assert!(report[44..].iter().all(|e| e.resource_ids.is_empty()));
     }
 
     #[test]
