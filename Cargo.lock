@@ -109,6 +109,7 @@ dependencies = [
 name = "aisix-core"
 version = "0.0.0"
 dependencies = [
+ "aisix-pii-core",
  "anyhow",
  "arc-swap",
  "aws-lc-rs",
@@ -213,6 +214,7 @@ version = "0.0.0"
 dependencies = [
  "aisix-core",
  "aisix-gateway",
+ "aisix-pii-core",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -308,6 +310,24 @@ dependencies = [
  "uuid",
  "webpki-root-certs",
  "wiremock",
+]
+
+[[package]]
+name = "aisix-pii-core"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aisix-pii-wasm"
+version = "0.0.0"
+dependencies = [
+ "aisix-pii-core",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -586,7 +586,7 @@ jobs:
     # other open PRs still report the old name and would all break the
     # moment the required contexts were renamed to the two leg names.
     name: e2e (vitest) + coverage
-    needs: [e2e, mcp-conformance]
+    needs: [e2e, mcp-conformance, pii-wasm]
     # A skipped required check counts as satisfied, so this must still run
     # when the matrix fails — otherwise the gate would vanish exactly when
     # it matters.
@@ -605,6 +605,13 @@ jobs:
         run: |
           if [ "${{ needs.mcp-conformance.result }}" != "success" ]; then
             echo "::error::mcp conformance result: ${{ needs.mcp-conformance.result }}"
+            exit 1
+          fi
+      - name: assert the PII WebAssembly module passed
+        # Folded in for the same reason as MCP conformance above.
+        run: |
+          if [ "${{ needs.pii-wasm.result }}" != "success" ]; then
+            echo "::error::pii wasm result: ${{ needs.pii-wasm.result }}"
             exit 1
           fi
       - uses: actions/checkout@v6
@@ -660,6 +667,43 @@ jobs:
         run: cargo build -p aisix-mcp --example conformance_server
       - name: run the applicable server scenarios
         run: bash scripts/mcp-conformance.sh
+
+  pii-wasm:
+    # The kind=pii detection engine built as the WebAssembly module the
+    # console's guardrail test runs (scripts/build-pii-wasm.sh): its gzipped
+    # size against the budget there, and every fixture the native engine
+    # writes answered identically by the module under node. Merge-blocking
+    # through the e2e-gate aggregate.
+    name: pii wasm (size + parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          # Must equal the wasm-bindgen version in Cargo.lock; the build
+          # script installs that version itself when it does not.
+          tool: wasm-bindgen@0.2.118
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: build the module and check its size
+        run: scripts/build-pii-wasm.sh --check-size
+      - name: native answers for the parity fixtures
+        run: |
+          AISIX_PII_PARITY_OUT="$PWD/target/pii-wasm-parity.jsonl" \
+            cargo test --locked -p aisix-guardrails --no-default-features --lib pii::tests::wasm_parity_fixtures
+      - name: the module answers the same
+        run: node crates/aisix-pii-wasm/tests/parity.mjs target/pii-wasm target/pii-wasm-parity.jsonl --bench
 
   coverage-gate:
     name: coverage >= 90%

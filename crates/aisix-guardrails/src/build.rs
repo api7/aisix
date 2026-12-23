@@ -26,7 +26,9 @@ use async_trait::async_trait;
 
 use crate::index::{GuardrailIndex, IndexedGuardrail, RequestContext, ScopeKind};
 use crate::keyword::{KeywordBlocklist, KeywordRule};
-use crate::pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule};
+#[cfg(feature = "presidio")]
+use crate::pii::PiiAction;
+use crate::pii::PiiGuardrail;
 use crate::{
     Guardrail, GuardrailChain, GuardrailEmbedderSlot, GuardrailVerdict, Redaction, SegmentsOutcome,
     StreamOutputPolicy,
@@ -283,7 +285,7 @@ impl GuardrailInstances {
 /// a monitored row does not act on that decision either — an operator who
 /// wants an unreachable provider to refuse traffic is asking for
 /// enforcement, which is what `block` mode is.
-fn build_one(
+pub(crate) fn build_one(
     row: &DomainGuardrail,
     bedrock_endpoint_url: Option<&str>,
     embedder: &GuardrailEmbedderSlot,
@@ -349,61 +351,16 @@ fn build_one_inner(
             Ok(Some(Arc::new(blocklist.with_fail_open(row.fail_open))))
         }
         GuardrailKind::Pii(cfg) => {
-            if cfg.detectors.is_empty() && cfg.custom_patterns.is_empty() {
+            let Some(rules) = aisix_pii_core::build_rules(
+                &cfg.detectors,
+                &cfg.custom_patterns,
+                &cfg.default_action,
+            )?
+            else {
                 return Ok(None);
-            }
-            let default_action =
-                PiiAction::parse(&cfg.default_action).ok_or_else(|| BuildError::InvalidValue {
-                    field: "default_action",
-                    value: cfg.default_action.clone(),
-                })?;
-            let mut rules: Vec<PiiRule> =
-                Vec::with_capacity(cfg.detectors.len() + cfg.custom_patterns.len());
-            for d in &cfg.detectors {
-                let action = match d.action.as_deref() {
-                    None => default_action,
-                    Some(s) => PiiAction::parse(s).ok_or_else(|| BuildError::InvalidValue {
-                        field: "detectors[].action",
-                        value: s.to_owned(),
-                    })?,
-                };
-                let rule = builtin_rule(&d.detector_type, action).ok_or_else(|| {
-                    BuildError::InvalidValue {
-                        field: "detectors[].type",
-                        value: d.detector_type.clone(),
-                    }
-                })?;
-                rules.push(rule);
-            }
-            for p in &cfg.custom_patterns {
-                let action = match p.action.as_deref() {
-                    None => default_action,
-                    Some(s) => PiiAction::parse(s).ok_or_else(|| BuildError::InvalidValue {
-                        field: "custom_patterns[].action",
-                        value: s.to_owned(),
-                    })?,
-                };
-                // `replacement` only means something to a mask rewrite; on a
-                // block-action pattern it would be accepted-but-unread config
-                // (the #962 class), so the row is rejected instead. cp-api
-                // validates the same combination at write time; this covers
-                // the declarative-file source and defends the invariant.
-                if p.replacement.is_some() && action == PiiAction::Block {
-                    return Err(BuildError::ReplacementOnBlock {
-                        name: p.name.clone(),
-                    });
-                }
-                let rule = PiiRule::new(p.name.clone(), &p.regex, action, None)
-                    .map_err(|e| BuildError::InvalidRegex {
-                        field: "custom_patterns[].regex",
-                        pattern: p.regex.clone(),
-                        source: e,
-                    })?
-                    .with_replacement(p.replacement.clone());
-                rules.push(rule);
-            }
+            };
             let on_exceeded_fail_open = cfg.on_buffer_exceeded == "fail_open";
-            let g = PiiGuardrail::new(
+            let g = PiiGuardrail::from_rules(
                 rules,
                 row.hook_point,
                 usize::try_from(cfg.max_buffer_bytes).unwrap_or(usize::MAX),
@@ -653,7 +610,7 @@ fn build_one_inner(
 }
 
 #[derive(Debug, thiserror::Error)]
-enum BuildError {
+pub(crate) enum BuildError {
     #[error("invalid regex {pattern:?}: {source}")]
     InvalidRegex {
         field: &'static str,
@@ -700,6 +657,25 @@ enum BuildError {
     /// the operator sees the same diagnostic their editor would show.
     #[error("custom guardrail script does not compile: {0}")]
     ScriptCompile(crate::custom::CompileError),
+}
+
+impl From<aisix_pii_core::BuildError> for BuildError {
+    fn from(e: aisix_pii_core::BuildError) -> Self {
+        use aisix_pii_core::BuildError as E;
+        match e {
+            E::InvalidRegex {
+                field,
+                pattern,
+                source,
+            } => Self::InvalidRegex {
+                field,
+                pattern,
+                source,
+            },
+            E::InvalidValue { field, value } => Self::InvalidValue { field, value },
+            E::ReplacementOnBlock { name } => Self::ReplacementOnBlock { name },
+        }
+    }
 }
 
 impl BuildError {
