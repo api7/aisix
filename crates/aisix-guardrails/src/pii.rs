@@ -634,7 +634,7 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
     d("uae_emirates_id", r"(?-u:\b)784-?\d{4}-?\d{7}-?\d(?-u:\b)"),
     // Singapore NRIC/FIN with its check letter (the M series, whose
     // algorithm is not published, by format only).
-    checked("sg_nric", r"(?-u:\b)[STFGM]\d{7}[A-Z](?-u:\b)", nric_checksum),
+    checked("sg_nric", r"(?-u:\b)[STFGM][0-9]{7}[A-Z](?-u:\b)", nric_checksum),
     // Canadian Social Insurance Number, Luhn-verified, near a keyword.
     checked(
         "ca_sin",
