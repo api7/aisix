@@ -26,6 +26,17 @@ Two things the gate must not be:
   Prefer a gate that cannot throw (`ProxyClient.listModels`) over a `try/catch`
   around an SDK call.
 
+## `/status/config` lags the snapshot requests are served from
+
+The supervisor publishes a batch's snapshot before it records that batch in
+`/status/config`, so a request that sees a new row says nothing about the
+status counts. Read `applied.resource_counts` through
+`waitStatusConfigSynced(app.metricsUrl, ...seeds)` (`harness/seed.ts`), passing
+a `SeedClient` for every prefix written to: it returns counts that include
+every write made under those prefixes before the call. Polling a count until
+it reaches an expected value is fine; a baseline read once and later compared
+against is the race.
+
 ## A log line is never readable when the request that produced it returns
 
 The gateway hands every event to a bounded queue drained by a dedicated

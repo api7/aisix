@@ -157,8 +157,8 @@ export class EtcdClient {
    * resources the Admin API doesn't expose (e.g. rate_limit_policies),
    * written under `<prefix>/<kind>/<id>` so the DP loader picks them up.
    */
-  async put(key: string, value: string): Promise<void> {
-    await this.write(
+  async put(key: string, value: string): Promise<number> {
+    return this.write(
       "/v3/kv/put",
       {
         key: Buffer.from(key, "utf8").toString("base64"),
@@ -214,8 +214,8 @@ export class EtcdClient {
    * `range_end` omitted the DeleteRange request applies to only `key`
    * — the single-key form of the same RPC `deletePrefix` uses.
    */
-  async delete(key: string): Promise<void> {
-    await this.write(
+  async delete(key: string): Promise<number> {
+    return this.write(
       "/v3/kv/deleterange",
       { key: Buffer.from(key, "utf8").toString("base64") },
       "deleterange",
@@ -296,8 +296,12 @@ export class EtcdClient {
    * not report leaves the same keys and values — though if the first attempt
    * did commit, the repeat adds one more revision and watch event. Any other
    * status fails at once.
+   *
+   * Resolves to the store revision the write left behind (the response
+   * header's), which for a put or a delete that removed a key is the
+   * write's own revision.
    */
-  private async write(path: string, body: unknown, what: string): Promise<void> {
+  private async write(path: string, body: unknown, what: string): Promise<number> {
     const delaysMs = [1_000, 2_000, 4_000];
     for (let attempt = 0; ; attempt++) {
       const res = await harnessRequest(`${this.endpoint}${path}`, {
@@ -306,10 +310,8 @@ export class EtcdClient {
         body: JSON.stringify(body),
       });
       if (res.statusCode < 300) {
-        // An unread body holds its connection; a spec that writes in a loop
-        // would run the pool dry.
-        await res.body.dump();
-        return;
+        const text = await res.body.text();
+        return Number((JSON.parse(text) as { header: { revision: string } }).header.revision);
       }
       const text = await res.body.text();
       if (res.statusCode !== 503 || !isUnavailable(text) || attempt >= delaysMs.length) {

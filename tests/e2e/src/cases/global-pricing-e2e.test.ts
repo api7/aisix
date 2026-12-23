@@ -11,6 +11,7 @@ import {
   startOpenAiUpstream,
   waitConfigPropagation,
   waitForSlsLog,
+  waitStatusConfigSynced,
   type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -326,7 +327,10 @@ describe("global pricing e2e: pricing documents drive least_cost", () => {
     const b = await startOpenAiUpstream({ nonStreamBody: okBody("del-b-served") });
     upstreams.push(a, b);
 
-    const rowsBefore = await globalRows();
+    // Read once /status/config has recorded the earlier cases' writes: it
+    // lags the snapshot requests are served from.
+    const rowsBefore =
+      (await waitStatusConfigSynced(app.metricsUrl, seed, global)).resource_counts.global_pricing ?? 0;
     const priceA = await global.createPricing({
       key: "vendor/del-a",
       input_per_1k: 0.1,
@@ -368,15 +372,11 @@ describe("global pricing e2e: pricing documents drive least_cost", () => {
 
     // Model rows already in the snapshot from the cases above — this
     // describe shares one gateway, so the assertion below has to be a
-    // delta rather than an absolute count.
-    async function modelCount(): Promise<number> {
-      const res = await fetch(`${app!.metricsUrl}/status/config`);
-      const body = (await res.json()) as {
-        applied?: { resource_counts?: Record<string, number> };
-      };
-      return body.applied?.resource_counts?.models ?? 0;
-    }
-    const modelsBefore = await modelCount();
+    // delta rather than an absolute count. Both counts are read only once
+    // /status/config has recorded every write before them: it lags the
+    // snapshot requests are served from.
+    const modelsBefore =
+      (await waitStatusConfigSynced(app.metricsUrl, seed, global)).resource_counts.models ?? 0;
 
     // A price alongside the smuggled row, so this case proves BOTH
     // halves. Without it, "the model is not served" is equally true of a
@@ -398,27 +398,14 @@ describe("global pricing e2e: pricing documents drive least_cost", () => {
       provider_key_id: "11111111-1111-1111-1111-111111111111",
     });
     await createOpenAiModel("legit-env-model", upstream);
-    // Gating on the environment model written AFTER the smuggled one:
-    // watch events apply in revision order, so once this is visible the
-    // global write has been processed too.
-    await waitForModels("legit-env-model");
+    const counts = (await waitStatusConfigSynced(app.metricsUrl, seed, global)).resource_counts;
 
     // The prefix IS being read: its pricing document reached the
-    // snapshot, under its own table.
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.metricsUrl}/status/config`);
-      if (!res.ok) return false;
-      const body = (await res.json()) as {
-        applied?: { resource_counts?: Record<string, number> };
-      };
-      return (body.applied?.resource_counts?.global_pricing ?? 0) >= 1;
-    });
-
+    // snapshot, under its own table…
+    expect(counts.global_pricing ?? 0).toBeGreaterThanOrEqual(1);
     // …and the model written beside it did not: exactly one model row
-    // was added, the environment one. /status/config records a batch after
-    // the request path sees it, so wait for the environment model's row.
-    await waitConfigPropagation(async () => (await modelCount()) - modelsBefore >= 1);
-    expect((await modelCount()) - modelsBefore).toBe(1);
+    // was added, the environment one.
+    expect((counts.models ?? 0) - modelsBefore).toBe(1);
 
     const res = await fetch(`${app.proxyUrl}/v1/models`, {
       headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
