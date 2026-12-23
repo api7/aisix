@@ -591,6 +591,8 @@ async function startModeration(): Promise<{ url: string; texts: string[]; close:
       res.end(JSON.stringify({ Code: 200, Data: { RiskLevel: "none", Result: [{ Label: "nonLabel" }] }, RequestId: "mock" }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return {

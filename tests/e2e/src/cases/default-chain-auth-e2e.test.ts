@@ -73,6 +73,8 @@ async function listen(handler: (r: Received) => Reply) {
       res.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -220,6 +222,8 @@ async function startServiceFabric(dir: string) {
       ),
     );
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");

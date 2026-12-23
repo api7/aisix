@@ -52,6 +52,8 @@ async function startDenyingSts(): Promise<{ url: string; server: Server; calls: 
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -71,6 +73,8 @@ async function startFailingBedrock(): Promise<{ url: string; server: Server }> {
       res.end(JSON.stringify({ message: `refused by the mock (${failure.type})` }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");

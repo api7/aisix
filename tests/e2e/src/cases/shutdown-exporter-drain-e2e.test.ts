@@ -156,6 +156,8 @@ async function startBatchUpstream(): Promise<BatchUpstream> {
       json({ error: { message: `no mock for ${req.method} ${path}` } });
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   upstream.baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   upstream.close = () => new Promise<void>((r) => server.close(() => r()));

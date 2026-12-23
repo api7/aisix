@@ -106,6 +106,8 @@ export class OAuthMcpUpstream {
         res.end();
       });
     });
+    this.http.keepAliveTimeout = 120_000;
+    this.http.headersTimeout = 125_000;
     await new Promise<void>((resolve) => this.http!.listen(0, "127.0.0.1", resolve));
     const address = this.http.address();
     if (address === null || typeof address === "string") throw new Error("no address");

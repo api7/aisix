@@ -68,6 +68,8 @@ describe("Gemini generation through a Chat Completions provider", () => {
       event({}, "tool_calls");
       res.end(`data: ${JSON.stringify({ ...meta, object: "chat.completion.chunk", choices: [], usage })}\n\ndata: [DONE]\n\n`);
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>(r => upstream.listen(0, "127.0.0.1", r));
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);

@@ -65,6 +65,8 @@ describe("realtime upstream certificate rejection", () => {
       { key: readFileSync(keyPath), cert: readFileSync(certPath) },
       (_req, res) => res.end(),
     );
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     upstream.on("tlsClientError", () => {});
     const port = await new Promise<number>((resolve) =>
       upstream!.listen(0, "127.0.0.1", () => {

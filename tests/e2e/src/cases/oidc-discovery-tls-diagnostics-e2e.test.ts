@@ -56,6 +56,8 @@ describe("OIDC discovery failure diagnostics", () => {
       },
       (_req, res) => res.writeHead(500).end(),
     );
+    issuerServer.keepAliveTimeout = 120_000;
+    issuerServer.headersTimeout = 125_000;
     // A handshake the client aborts is the point of this server, not a fault.
     issuerServer.on("tlsClientError", () => {});
     await new Promise<void>((resolve) => issuerServer!.listen(0, "127.0.0.1", resolve));

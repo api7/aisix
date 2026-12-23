@@ -57,6 +57,8 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       res.write('data: {"jsonrpc":"2.0","id":1,"result":{"status":{"state":"working"}}}\n\n');
       setTimeout(() => socket?.destroy(), 100);
     });
+    brokenAgent.keepAliveTimeout = 120_000;
+    brokenAgent.headersTimeout = 125_000;
     await new Promise<void>((resolve) => brokenAgent!.listen(0, "127.0.0.1", resolve));
     const brokenPort = (brokenAgent.address() as { port: number }).port;
     sls = await startMockSls();

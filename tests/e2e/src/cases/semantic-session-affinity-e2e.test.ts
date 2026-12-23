@@ -59,6 +59,8 @@ async function serve(handler: (path: string, body: Record<string, unknown>, mock
       res.end(typeof body === "string" ? body : JSON.stringify(body));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   mock.baseUrl = `http://127.0.0.1:${port}`;

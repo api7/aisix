@@ -58,6 +58,8 @@ describe("failure rows name the failure under metadata_only", () => {
         res.end(body);
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     httpServers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;

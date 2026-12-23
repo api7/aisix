@@ -118,6 +118,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         res.end(body);
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -151,6 +153,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         return failing === "poll" ? fail() : task("completed");
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -169,6 +173,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         res.end();
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;

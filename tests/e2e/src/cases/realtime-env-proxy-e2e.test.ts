@@ -103,6 +103,8 @@ function selfSigned(): KeyPair | undefined {
 /** A `wss://` Realtime upstream. */
 async function startTlsUpstream(tls: KeyPair): Promise<Upstream> {
   const server = createHttpsServer(tls);
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   const handshakes: string[] = [];
   serveRealtime(wss, handshakes);
@@ -112,6 +114,8 @@ async function startTlsUpstream(tls: KeyPair): Promise<Upstream> {
 
 async function startPlainUpstream(): Promise<Upstream> {
   const server = createServer();
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   const handshakes: string[] = [];
   serveRealtime(wss, handshakes);
@@ -133,6 +137,8 @@ async function startConnectProxy(tls?: KeyPair): Promise<{
     res.end();
   };
   const server: Server = tls ? createHttpsServer(tls, refuse) : createServer(refuse);
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     const auth = String(req.headers["proxy-authorization"] ?? "");
     connects.push({ target: req.url ?? "", auth });

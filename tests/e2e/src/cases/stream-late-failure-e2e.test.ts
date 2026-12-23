@@ -194,6 +194,8 @@ async function startUpstream() {
       if (then === "open-error") setTimeout(() => res.end(error.trimEnd()), 200);
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   return {

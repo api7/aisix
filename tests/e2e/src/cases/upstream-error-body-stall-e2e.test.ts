@@ -33,6 +33,8 @@ describe("an upstream that stalls its error body", () => {
       res.writeHead(500, { "content-type": "application/json", "content-length": "1000" });
       res.write('{"error":{"mess');
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((r) => upstream!.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
 
@@ -41,6 +43,8 @@ describe("an upstream that stalls its error body", () => {
       res.writeHead(429, { "content-type": "application/json", "content-length": "1000", "retry-after": "7" });
       res.write('{"error":{"mess');
     });
+    rateLimited.keepAliveTimeout = 120_000;
+    rateLimited.headersTimeout = 125_000;
     await new Promise<void>((r) => rateLimited!.listen(0, "127.0.0.1", r));
     const rateLimitedBase = `http://127.0.0.1:${(rateLimited.address() as { port: number }).port}/v1`;
 

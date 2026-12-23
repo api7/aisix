@@ -174,6 +174,8 @@ async function startEmbeddingMock(): Promise<{
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((r) => server.listen(port, "127.0.0.1", r));
   return {

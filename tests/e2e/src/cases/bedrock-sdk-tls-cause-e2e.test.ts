@@ -97,6 +97,8 @@ describe("native Bedrock upstream certificate rejection", () => {
       { key: readFileSync(keyPath), cert: readFileSync(certPath) },
       (_req, res) => res.end(),
     );
+    bedrock.keepAliveTimeout = 120_000;
+    bedrock.headersTimeout = 125_000;
     bedrock.on("tlsClientError", () => {});
     const port = await new Promise<number>((resolve) =>
       bedrock!.listen(0, "127.0.0.1", () => {

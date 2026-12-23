@@ -119,6 +119,8 @@ describe("drain: a WebSocket upgrade", () => {
         }),
       );
     });
+    http.keepAliveTimeout = 120_000;
+    http.headersTimeout = 125_000;
     const upstream = new WebSocketServer({ server: http });
     upstream.on("connection", (socket) => {
       socket.on("message", () =>

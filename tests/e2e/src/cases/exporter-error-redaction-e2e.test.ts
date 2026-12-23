@@ -61,6 +61,8 @@ describe("exporter delivery errors carry no configured credential", () => {
         res.end(`invalid token ${token}`);
       });
     });
+    echoing.keepAliveTimeout = 120_000;
+    echoing.headersTimeout = 125_000;
     await new Promise<void>((resolve) => echoing!.listen(0, "127.0.0.1", resolve));
     const echoPort = (echoing.address() as { port: number }).port;
     unreachablePort = await closedPort();

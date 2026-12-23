@@ -151,6 +151,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         res.end(JSON.stringify({ error: { message: `invalid input: ${raw}` } }));
       });
     });
+    echoServer.keepAliveTimeout = 120_000;
+    echoServer.headersTimeout = 125_000;
     const echoPort = await pickFreePort();
     await new Promise<void>((resolve) =>
       echoServer!.listen(echoPort, "127.0.0.1", resolve),
@@ -229,6 +231,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         res.end(JSON.stringify({ embedding: raw, inputTextTokenCount: 1 }));
       });
     });
+    decodeServer.keepAliveTimeout = 120_000;
+    decodeServer.headersTimeout = 125_000;
     const decodePort = await pickFreePort();
     await new Promise<void>((resolve) =>
       decodeServer!.listen(decodePort, "127.0.0.1", resolve),
@@ -322,6 +326,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         );
       });
     });
+    dimsServer.keepAliveTimeout = 120_000;
+    dimsServer.headersTimeout = 125_000;
     const dimsPort = await pickFreePort();
     await new Promise<void>((resolve) =>
       dimsServer!.listen(dimsPort, "127.0.0.1", resolve),

@@ -71,6 +71,8 @@ class AccountsUpstream {
         }
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     self = new AccountsUpstream(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return self;

@@ -37,6 +37,8 @@ async function startConnectRecorder(): Promise<ConnectRecorder> {
   const server: Server = createServer((_req, res) => {
     res.writeHead(502).end();
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, socket) => {
     targets.push(req.url ?? "");
     socket.end("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n");

@@ -212,6 +212,8 @@ describe("Vertex default_chain: every Application Default Credentials source", (
         return { status: 404, body: { error: `unexpected ${path}` } };
       }),
     );
+    cloud.keepAliveTimeout = 120_000;
+    cloud.headersTimeout = 125_000;
     cloudUrl = `http://127.0.0.1:${await listenOn(cloud)}`;
 
     mtls = createHttpsServer(
@@ -233,6 +235,8 @@ describe("Vertex default_chain: every Application Default Credentials source", (
           : denied;
       }),
     ) as unknown as Server;
+    mtls.keepAliveTimeout = 120_000;
+    mtls.headersTimeout = 125_000;
     mtlsUrl = `https://127.0.0.1:${await listenOn(mtls)}`;
 
     const cleared = {

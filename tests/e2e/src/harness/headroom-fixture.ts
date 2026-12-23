@@ -236,6 +236,8 @@ async function startFixture(handle: (call: Call, res: ServerResponse) => void | 
       else json(res, 400, { error: "invalid fixture request" });
     }
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await once(server.listen(0, "127.0.0.1"), "listening");
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("fixture has no TCP address");

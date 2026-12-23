@@ -173,6 +173,8 @@ export async function startMockOtlp(
       res.end("{}");
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const host = options.host ?? "127.0.0.1";
   await new Promise<void>((resolve) => server.listen(0, host, resolve));
   const address = server.address();
