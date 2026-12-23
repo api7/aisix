@@ -357,6 +357,9 @@ impl<'a> LastTarget<'a> {
 ///   families, exactly once, like that endpoint; an opaque relay, or a shape
 ///   no typed endpoint serves, stays proxy-only.
 /// - `/v1/files`, `/v1/batches`, `/v1/fine_tuning/jobs` — management calls.
+/// - `/v1/messages/count_tokens`, `/v1/responses/input_tokens` and Gemini's
+///   `:countTokens` — a count is not inference, and it has no tokens to
+///   report.
 ///
 /// `/v1/realtime` was in that list until the token families reached it too.
 /// It was held out because it fed none of them, so counting it here would
@@ -366,19 +369,16 @@ impl<'a> LastTarget<'a> {
 const LLM_ENDPOINTS: &[&str] = &[
     crate::gemini::ENDPOINT,
     crate::gemini::STREAM_ENDPOINT,
-    crate::gemini::COUNT_ENDPOINT,
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/embeddings",
     "/v1/images/generations",
     "/v1/images/edits",
     "/v1/messages",
-    "/v1/messages/count_tokens",
     "/v1/rerank",
     "/v1/systemone",
     "/v1/decisions",
     "/v1/responses",
-    "/v1/responses/input_tokens",
     "/v1/audio/transcriptions",
     "/v1/audio/translations",
     "/v1/audio/speech",
@@ -1204,9 +1204,6 @@ mod tests {
         for route in [
             "/v1/chat/completions",
             "/v1/responses",
-            "/v1/messages/count_tokens",
-            "/v1/responses/input_tokens",
-            "/v1beta/models/example:countTokens",
             "/v1/embeddings",
             "/v1/images/edits",
             "/v1/audio/speech",
@@ -1224,6 +1221,9 @@ mod tests {
             "/mcp/some-server",
             "/a2a/some-agent",
             "/v1/batches/batch_abc123",
+            "/v1/messages/count_tokens",
+            "/v1/responses/input_tokens",
+            "/v1beta/models/example:countTokens",
             "/passthrough/openai/v1/anything",
             "/livez",
         ] {

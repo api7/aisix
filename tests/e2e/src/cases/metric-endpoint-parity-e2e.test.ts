@@ -67,8 +67,11 @@ const REQUEST = ["proxy_requests", "e2e_downstream"] as const;
 const LLM = [...REQUEST, "llm_requests"] as const;
 /** A model route whose terminal attempt was dispatched. */
 const MODEL_ROUTE = [...LLM, "e2e_upstream", "deployment", "ratelimit_remaining"] as const;
-/** A token count: no rate limit applies, so the remaining quota it reports is the one before it. */
-const COUNT_ROUTE = [...LLM, "e2e_upstream", "deployment"] as const;
+/**
+ * A token count: not inference, so outside the LLM families, and no rate limit
+ * applies, so the remaining quota it reports is the one before it.
+ */
+const COUNT_ROUTE = [...REQUEST, "e2e_upstream", "deployment"] as const;
 
 // ── Mock upstream: one server answering every OpenAI-shaped path ─────────────
 
@@ -457,7 +460,7 @@ describe("every proxy route emits every per-request metric family", () => {
         generateContent: [...MODEL_ROUTE, "tokens"],
         streamGenerateContent: [...MODEL_ROUTE, "tokens", "ttft"],
         // Counted by the gateway: no deployment called, no tokens consumed.
-        countTokens: [...LLM],
+        countTokens: [...REQUEST],
       }[action]! as Family[],
       drive: async () => void (await postJson(action === "streamGenerateContent" ? `${path}?alt=sse` : path, {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],

@@ -6,12 +6,13 @@ import {
   ProxyClient,
   SeedClient,
   scrapeMetrics,
-  sumMetric,
+  metricDelta,
   spawnApp,
   startMockSls,
   waitConfigPropagation,
   waitForLogLine,
   waitForSlsLog,
+  type MetricSample,
   type MockSls,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -629,9 +630,40 @@ describe("token counting on three ingresses", () => {
         );
         expect(line).toContain(ENDPOINT[ingress]);
       }
-      const samples = await scrapeMetrics(app.metricsUrl);
-      const labels = { endpoint: ENDPOINT[ingress], provider: "openai", status: "200" };
-      expect(sumMetric(samples, "aisix_llm_requests_total", labels)).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  test("a count is a request in the metrics, and not an LLM request, however it ends", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const ingress of INGRESSES) {
+      const { path, body } = REQUESTS[ingress]("tc-openai");
+      const cases: Array<[string, () => Promise<{ status: number }>]> = [
+        ["200", () => count(ingress, "tc-openai")],
+        ["200", () => count(ingress, "tc-local")],
+        ["400", () => count(ingress, "tc-openai", REFUSED_TEXT)],
+        ["404", () => count(ingress, "tc-no-such-model")],
+        ["401", () => post(path, body, "sk-token-counting-e2e-unknown")],
+      ];
+      for (const [status, drive] of cases) {
+        const before = await scrapeMetrics(app.metricsUrl);
+        const res = await drive();
+        expect(String(res.status), ingress).toBe(status);
+        const labels = { endpoint: ENDPOINT[ingress], status };
+        const requests = "aisix_proxy_requests_total";
+        let after = await scrapeMetrics(app.metricsUrl);
+        for (let i = 0; i < 50 && metricDelta(before, after, requests, labels) <= 0; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          after = await scrapeMetrics(app.metricsUrl);
+        }
+        expect(metricDelta(before, after, requests, labels), `${ingress} ${status}`).toBe(1);
+        const llm = after.filter(
+          (s) => s.name.startsWith("aisix_llm_") && s.labels.endpoint === ENDPOINT[ingress],
+        );
+        expect(llm, `${ingress} ${status}`).toEqual([]);
+        const total = (samples: MetricSample[]) =>
+          samples.filter((s) => s.name.startsWith("aisix_llm_")).reduce((sum, s) => sum + s.value, 0);
+        expect(total(after), `${ingress} ${status}`).toBe(total(before));
+      }
     }
   });
 });
