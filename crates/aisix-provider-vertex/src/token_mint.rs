@@ -35,7 +35,7 @@ use tokio::sync::RwLock;
 /// python-aiplatform SDK default. Narrower scopes (e.g.
 /// `aiplatform.googleapis.com/cloud-platform`) work too but `cloud-
 /// platform` is the SA-key default GCP recommends.
-const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub(crate) const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 /// JWT validity window per Google's docs: 1 hour. The returned token
 /// has its OWN TTL (also typically 1h); cache uses that, not this.
@@ -128,9 +128,9 @@ struct JwtClaims<'a> {
 /// Token-endpoint response shape per OAuth2 spec. `token_type` field
 /// is always `"Bearer"` for SA flows; discarded here.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: u64,
 }
 
 #[derive(Clone)]
@@ -146,7 +146,13 @@ struct CachedToken {
 /// pin the pre-rotation token for its full TTL — rotation issues a new
 /// `private_key` under the same email.
 pub(crate) struct TokenMinter {
-    client: Client,
+    pub(crate) client: Client,
+    /// Never proxied: the metadata server is link-local, so an egress
+    /// proxy can never serve it.
+    pub(crate) direct_client: Client,
+    /// Reads the gateway's environment for `auth_type: default_chain`;
+    /// replaced in tests so they need not mutate the process environment.
+    pub(crate) env: crate::adc::EnvReader,
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
@@ -161,6 +167,11 @@ impl TokenMinter {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            direct_client: aisix_gateway::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+            env: crate::adc::process_env(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             token_endpoint_override: None,
@@ -180,7 +191,16 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, sa: &ServiceAccountKey) -> Result<String, BridgeError> {
-        let key = sa.cache_key();
+        self.cached(sa.cache_key(), self.mint(sa)).await
+    }
+
+    /// The cached token under `key`, or the one `mint` yields — `(token,
+    /// expires_in seconds)` — cached until shortly before it expires.
+    pub(crate) async fn cached(
+        &self,
+        key: String,
+        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
+    ) -> Result<String, BridgeError> {
         // Read-lock for the common path.
         {
             let cache = self.cache.read().await;
@@ -191,7 +211,7 @@ impl TokenMinter {
             }
         }
         // Cache miss or expired — mint fresh under write-lock.
-        let (access_token, expires_in_secs) = self.mint(sa).await?;
+        let (access_token, expires_in_secs) = mint.await?;
         let cached = CachedToken {
             access_token: access_token.clone(),
             expires_at: Instant::now()
@@ -203,7 +223,7 @@ impl TokenMinter {
 
     /// Mint a fresh token by signing the JWT and POSTing to the
     /// token endpoint. Returns `(access_token, expires_in_seconds)`.
-    async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
+    pub(crate) async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
         const ISSUER: TokenIssuer = TokenIssuer::Vertex;
         const PHASE: &str = ISSUER.mint_phase();
         sa.validate()?;

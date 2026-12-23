@@ -52,6 +52,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod adc;
 mod bridge;
 mod token_mint;
 mod wire;
