@@ -347,8 +347,9 @@ impl PiiRule {
         self.walk(text, None)
     }
 
-    /// [`Self::spans`], also collecting into `raw` every raw match of a
-    /// non-group-scoped matcher the walk visits.
+    /// [`Self::spans`], also collecting into `raw` the raw match of each
+    /// accepted span of a non-group-scoped matcher, and a rejected one
+    /// that reaches the end of `text`.
     fn walk(&self, text: &str, mut raw: Option<&mut Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for m in &self.matchers {
@@ -371,12 +372,15 @@ impl PiiRule {
                 // Like `find_iter`, an empty match right where the previous
                 // one ended is not a match.
                 let skip = g.is_empty() && prev_end == Some(g.start());
-                if !skip {
+                let accepted = if skip { None } else { self.accepts(m, text, g) };
+                // A rejected match that more text cannot extend holds
+                // nothing: a shorter value inside it would have been
+                // accepted.
+                if accepted.is_some() || (!skip && g.end() == text.len()) {
                     if let Some(raw) = raw.as_deref_mut() {
                         raw.push((g.start(), g.end()));
                     }
                 }
-                let accepted = if skip { None } else { self.accepts(m, text, g) };
                 let next = match accepted {
                     Some(span) => {
                         out.push(span);
@@ -1140,7 +1144,7 @@ fn open_grouped_value(text: &str) -> usize {
     use std::sync::LazyLock;
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?-u:\b)(?:[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{1,4})*|[A-Z]{2}(?: [0-9]{2}){0,3}(?: [0-9]| [A-D])?) ?$",
+            r"(?-u:\b)(?:[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{1,4}){0,8}|[A-Z]{2}(?: ?[0-9]{2}){0,3}(?: ?[0-9])?) ?$",
         )
         .expect("static regex")
     });
@@ -3043,8 +3047,21 @@ mod tests {
         for text in [
             "Pay ES91 2100 0418 4502 0005 1332 FR14 2004 1010 0505 0001 3M02 606 then ok",
             "Pay GB29 NWBK 6016 1331 9268 19 now",
-            "my nino is AB 12 34 56 C ok",
-        ] {
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..16).map(|spaces: u32| {
+            // Every spacing of a UK National Insurance number.
+            let sep = |bit: u32| if spaces & (1 << bit) != 0 { " " } else { "" };
+            format!(
+                "my nino is AB{}12{}34{}56{}C ok",
+                sep(0),
+                sep(1),
+                sep(2),
+                sep(3)
+            )
+        })) {
+            let text = text.as_str();
             // Feed one char at a time, releasing what the window allows.
             let mut out = String::new();
             let mut pending = String::new();
@@ -3058,5 +3075,13 @@ mod tests {
             let whole = g.redact_output_text(text).unwrap().text;
             assert_eq!(out, whole, "{text}");
         }
+    }
+
+    #[test]
+    fn a_run_of_short_uppercase_groups_is_held_only_near_its_end() {
+        let g = guardrail(vec![builtin("iban", PiiAction::Mask)]).with_stream_window(8, 0);
+        let text = "AB12 ".repeat(800);
+        let cut = g.stream_release_point(&text, text.len());
+        assert!(cut > text.len() - 128, "{cut} of {}", text.len());
     }
 }
