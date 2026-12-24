@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -11,7 +12,7 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E: caller-authentication baseline. The five user journeys
+// E2E: caller-authentication baseline. The six user journeys
 // pinned here are the gateway's entry contract — every other
 // e2e test assumes the caller is authenticated, but nothing
 // previously verified what happens when the auth handshake fails.
@@ -25,7 +26,9 @@ import {
 //      ApiKey hash
 //   4. The admin API rejects a wrong admin bearer
 //   5. A refused key is answered while the request body is still
-//      being sent, on every endpoint that takes one
+//      being sent, on the endpoints in BODY_ENDPOINTS
+//   6. A caller that goes on uploading after that answer keeps its
+//      connection, on the Anthropic endpoints
 //
 // Reference:
 // - OpenAI Chat Completions API spec
@@ -325,6 +328,44 @@ describe("auth baseline e2e: missing/malformed/unknown bearer all fail closed", 
       }
 
       expect(upstream.receivedRequests.length).toBe(upstreamHitsBefore);
+    },
+  );
+
+  // Closing the connection under a caller that is still sending makes
+  // some SDKs report a connection error instead of the 401.
+  test.for(ANTHROPIC_ENDPOINTS)(
+    "POST %s: a caller still uploading when refused keeps its connection",
+    async (path, ctx) => {
+      if (!etcdReachable || !app) {
+        ctx.skip();
+        return;
+      }
+
+      const { hostname, port } = new URL(app.proxyUrl);
+      const socket = connect(Number(port), hostname);
+      let received = "";
+      let broken: string | undefined;
+      socket.setEncoding("utf8").on("data", (chunk: string) => (received += chunk));
+      socket.on("end", () => (broken ??= "closed by the gateway"));
+      socket.on("error", (e) => (broken ??= e.message));
+      const answers = () => [...received.matchAll(/^HTTP\/1\.1 (\d{3})/gm)].map((m) => m[1]);
+      const answered = (n: number) =>
+        expect.poll(() => broken ?? answers().length, { timeout: 10_000 }).toBe(n);
+
+      const body = "x".repeat(256 * 1024);
+      socket.write(
+        `POST ${path} HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer ${UNKNOWN_PLAINTEXT}\r\n` +
+          `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n` +
+          body.slice(0, 1024),
+      );
+      await answered(1);
+      socket.write(
+        `${body.slice(1024)}GET /v1/models HTTP/1.1\r\nHost: gateway\r\n` +
+          `Authorization: Bearer ${VALID_PLAINTEXT}\r\n\r\n`,
+      );
+      await answered(2);
+      expect(answers()).toEqual(["401", "200"]);
+      socket.destroy();
     },
   );
 });

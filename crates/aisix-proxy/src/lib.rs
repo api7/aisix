@@ -1020,6 +1020,22 @@ impl axum::body::HttpBody for RequestBodyCounter {
     }
 }
 
+impl Drop for RequestBodyCounter {
+    /// hyper closes an HTTP/1.1 connection whose request body is dropped
+    /// unread, and a client still sending on it may take the failed write as
+    /// fatal and never read the answer. Where the refusal asked for it
+    /// ([`attribution::drain_unread_request_body`]), the rest is read and
+    /// discarded instead, in the bounds of [`drain_body`], and not counted:
+    /// the gateway holds none of it.
+    fn drop(&mut self) {
+        if self.cell.drains_unread_request_body()
+            && !axum::body::HttpBody::is_end_stream(&self.inner)
+        {
+            tokio::spawn(drain_body(std::mem::take(&mut self.inner)));
+        }
+    }
+}
+
 /// Ask an HTTP/1.1 client to retire this connection once the response is
 /// read, by answering `Connection: close`.
 ///
