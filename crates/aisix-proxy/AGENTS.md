@@ -247,7 +247,7 @@ telemetry, so the two can't drift apart):
 
 Authentication denials are the one early exit that writes its own line: the
 `AuthenticatedKey` extractor emits it, and records the request metrics, on
-every `Err` it returns, so a handler must not emit again for an auth failure (`/v1/messages` re-renders the error,
+every `Err` it returns, so a handler must not emit again for an auth failure (`AnthropicAuth` re-renders the error,
 it does not log it). A surface that authenticates without the extractor
 (`/v1/realtime`, passthrough routes) writes its line in its own error arm.
 

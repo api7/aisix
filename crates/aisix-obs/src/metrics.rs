@@ -1533,10 +1533,11 @@ impl Metrics {
             .stream(move |emit| metrics.inner.handle.render_chunks(emit))
     }
 
-    /// Drain pending histogram samples into their distributions.
+    /// Drain pending histogram samples into their distributions, and let go
+    /// of the summary windows that have expired.
     ///
-    /// The server calls this periodically even without scrapes so pending
-    /// raw samples cannot accumulate indefinitely.
+    /// The server calls this periodically even without scrapes so neither
+    /// pending raw samples nor the windows of idle series accumulate.
     pub fn run_upkeep(&self) {
         self.inner.handle.run_upkeep();
     }
