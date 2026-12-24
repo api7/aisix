@@ -680,6 +680,7 @@ pub(crate) fn attempt_reached_upstream(err: &ProxyError) -> bool {
         | ProxyError::JobObjectNotFound(_)
         | ProxyError::PreviousResponseNotFound(_)
         | ProxyError::BatchLineModelForbidden { .. }
+        | ProxyError::BatchLineRefused { .. }
         | ProxyError::JobListForbidden(_)
         | ProxyError::IdSigningKeyUnavailable
         | ProxyError::ModelForbidden(_)

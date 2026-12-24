@@ -550,15 +550,37 @@ impl ContextAffinity {
     }
 }
 
+/// Open the sealed ids in a request body that waits in a file for the
+/// provider to run it, be it a chat or a Responses one. No attempt of the
+/// gateway's follows, so what a group's id says about routing is dropped.
+pub(crate) fn open_stored_body(
+    body: &mut Value,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<(), crate::error::ProxyError> {
+    if let Some(slot) = body.get_mut("previous_response_id") {
+        open_response_id(slot, ids)?;
+    }
+    open_comparison_id(body, ids)?;
+    crate::request_file_ids::open_chat_body(body, ids)?;
+    crate::request_file_ids::open_responses(body, ids)
+}
+
 /// `prompt_cache_options.comparison_response_id`, the other request field
 /// that names a stored response.
 fn open_comparison_id(
     body: &mut Value,
     ids: &crate::job_ids::IdOpener<'_>,
 ) -> Result<(), crate::error::ProxyError> {
-    let Some(slot) = body.pointer_mut("/prompt_cache_options/comparison_response_id") else {
-        return Ok(());
-    };
+    match body.pointer_mut("/prompt_cache_options/comparison_response_id") {
+        Some(slot) => open_response_id(slot, ids),
+        None => Ok(()),
+    }
+}
+
+fn open_response_id(
+    slot: &mut Value,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<(), crate::error::ProxyError> {
     if let Some(id) = slot.as_str().map(|id| provider_response_id(id, ids)) {
         if let Some(id) = id? {
             *slot = Value::String(id);

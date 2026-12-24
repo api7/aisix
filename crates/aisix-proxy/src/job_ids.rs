@@ -528,6 +528,9 @@ pub(crate) struct IdOpener<'a> {
     state: &'a ProxyState,
     snapshot: &'a aisix_core::AisixSnapshot,
     auth: &'a AuthenticatedKey,
+    /// Derived when the first sealed id is met: most requests carry none,
+    /// a batch file may carry one a line.
+    signer: std::sync::OnceLock<Option<IdSigner>>,
 }
 
 impl<'a> IdOpener<'a> {
@@ -540,12 +543,16 @@ impl<'a> IdOpener<'a> {
             state,
             snapshot,
             auth,
+            signer: std::sync::OnceLock::new(),
         }
     }
 
-    /// Derived per sealed id met, which most requests carry none of.
-    fn signer(&self) -> Option<IdSigner> {
-        environment_secret(self.state, self.snapshot).map(|secret| IdSigner::new(&secret))
+    fn signer(&self) -> Option<&IdSigner> {
+        self.signer
+            .get_or_init(|| {
+                environment_secret(self.state, self.snapshot).map(|secret| IdSigner::new(&secret))
+            })
+            .as_ref()
     }
 
     /// The id a sealed `/v1/responses` id wraps, once the caller is found to
@@ -580,8 +587,17 @@ impl<'a> IdOpener<'a> {
 
 /// Whether `text` could hold a sealed `/v1/responses` id.
 pub(crate) fn mentions_sealed_response_id(text: &[u8]) -> bool {
-    let needle = RESPONSE_ID_PREFIX.as_bytes();
-    text.windows(needle.len()).any(|w| w == needle)
+    mentions(text, RESPONSE_ID_PREFIX)
+}
+
+/// Whether `text` could hold a sealed file or `/v1/responses` id: the
+/// prefix of the second contains the first's.
+pub(crate) fn mentions_sealed_id(text: &[u8]) -> bool {
+    mentions(text, ID_PREFIX)
+}
+
+fn mentions(text: &[u8], prefix: &str) -> bool {
+    text.windows(prefix.len()).any(|w| w == prefix.as_bytes())
 }
 
 /// Seals the ids of the responses one caller is given.

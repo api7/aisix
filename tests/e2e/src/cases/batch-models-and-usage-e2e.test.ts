@@ -6,7 +6,8 @@
 // the same provider key. The check reads the file as stored by the provider
 // when the batch is created, because a teammate may have uploaded it. A line
 // naming the Model the file was uploaded for is handed to the provider under
-// the upstream name. A completed batch's usage is read from its output file,
+// the upstream name, and the sealed response and file ids a line names are
+// opened for their owner, as in a direct request. A completed batch's usage is read from its output file,
 // in the shape of whichever endpoint the lines ran on, and a file download
 // is relayed as it arrives.
 import { createHash } from "node:crypto";
@@ -26,6 +27,7 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 const LIMITED = "sk-batch-limited";
 const LIMITED_MATE = "sk-batch-limited-mate";
 const FREE = "sk-batch-free";
+const OUTSIDER = "sk-batch-outsider";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** An upstream that stores the files it is sent and completes every batch. */
@@ -36,6 +38,8 @@ class BatchUpstream {
   readonly downloads = new Map<string, (res: ServerResponse) => void>();
   /** The output file of the batches created from now on. */
   outputFile = "";
+  /** The id of the next response. */
+  responseId = "";
   private readonly batches = new Map<string, Record<string, unknown>>();
   private seq = 0;
   private constructor(private readonly server: Server) {}
@@ -71,6 +75,9 @@ class BatchUpstream {
       res.end(JSON.stringify(payload));
     };
     const [, , kind, id, sub] = path.split("/");
+    if (method === "POST" && path === "/v1/responses") {
+      return json(200, { id: this.responseId, object: "response", status: "completed", model: "up-first", output: [] });
+    }
     if (method === "POST" && path === "/v1/files") {
       const file = `file-${++this.seq}`;
       const text = body.toString("utf8");
@@ -137,12 +144,17 @@ describe("batch input models, output usage and file downloads", () => {
     await model("bm-second", "up-second", near);
     await model("bm-hidden", "up-hidden", near);
     await model("bm-tuned/*", "ft:*", near);
+    await seed.createModel({
+      display_name: "bm-group",
+      routing: { strategy: "failover", targets: [{ model: "bm-first" }], max_fallbacks: 0 },
+    });
     // Callable, but on another provider key.
     await model("bm-far", "up-far", far);
 
-    const limited = { allowed_models: ["bm-first", "bm-second", "bm-tuned/*", "bm-far", "bm-gone"], team_id: "team-1" };
+    const limited = { allowed_models: ["bm-first", "bm-second", "bm-tuned/*", "bm-far", "bm-gone", "bm-group"], team_id: "team-1" };
     limitedKeyId = (await seed.createApiKey({ key_hash: sha256(LIMITED), ...limited })).id;
     await seed.createApiKey({ key_hash: sha256(LIMITED_MATE), ...limited });
+    await seed.createApiKey({ key_hash: sha256(OUTSIDER), allowed_models: ["*"], team_id: "team-2" });
     freeKeyId = (await seed.createApiKey({ key_hash: sha256(FREE), allowed_models: ["*"], team_id: "team-1" })).id;
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${FREE}` } });
@@ -253,6 +265,68 @@ describe("batch input models, output usage and file downloads", () => {
     for (const fields of [{ purpose: "user_data", model: "bm-first" }, { purpose: "batch" }]) {
       await upload(FREE, content, fields as Record<string, string>);
       expect([...upstream!.files.values()].at(-1)).toBe(content);
+    }
+  });
+
+  test("the sealed ids a line names are stored as the provider's own", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    upstream!.responseId = "resp_up_1";
+    const answered = await fetch(`${app!.proxyUrl}/v1/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${LIMITED}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "bm-group", input: "hi" }),
+    });
+    const response = ((await answered.json()) as { id: string }).id;
+    expect(response).toMatch(/^resp_aisix-/);
+    const file = await upload(LIMITED, "x", { purpose: "user_data", model: "bm-first" });
+    const rawFile = [...upstream!.files.keys()].at(-1)!;
+
+    // One line per place an id can stand, in spellings a re-encoding would
+    // change, between lines that name none.
+    const content = (responseId: string, fileId: string) =>
+      [
+        '{ "custom_id":"plain",\t"body": {"model":"up-first","temperature":1.0} }\r',
+        `{"body": {"model":"bm-first","n":1.50, "previous_response_id" : "${responseId}","input":"\\u0068i"}}`,
+        `{"body":{"prompt_cache_options":{"comparison_response_id":"${responseId}"}}}`,
+        `{"body":{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"${fileId}"}}]}]}}\r`,
+        `{"body":{"input":[{"role":"user","content":[{"type":"input_file","file_id":"${fileId}"},{"type":"input_image","file_id":"${fileId}"}]}]}}`,
+        `{"body":{"tools":[{"type":"code_interpreter","container":{"type":"auto","file_ids":["file-raw", "${fileId}"]}}]}}`,
+        '{"body":{"previous_response_id":"resp_raw","input":"about aisix-gateway"}}',
+        "not json aisix-",
+        "",
+      ].join("\n");
+    const stored = () => [...upstream!.files.values()].at(-1);
+    // A teammate's upload, without and with a named Model.
+    await upload(FREE, content(response, file), { purpose: "batch" });
+    expect(stored()).toBe(content("resp_up_1", rawFile));
+    await uploadFor(FREE, content(response, file));
+    expect(stored()).toBe(content("resp_up_1", rawFile).replace('"model":"bm-first"', '"model":"up-first"'));
+    // Another purpose is no batch: its bytes are the caller's.
+    await upload(FREE, content(response, file), { purpose: "user_data" });
+    expect(stored()).toBe(content(response, file));
+
+    for (const [body, message, code, param] of [
+      [{ previous_response_id: response }, `Previous response with id '${response}' not found.`, "previous_response_not_found", "previous_response_id"],
+      [{ input: [{ type: "input_file", file_id: file }] }, `No such object: ${file}`, "not_found", undefined],
+      [{ messages: [{ role: "user", content: [{ type: "file", file: { file_id: file } }] }] }, `No such object: ${file}`, "not_found", undefined],
+    ] as const) {
+      const before = upstream!.calls.length;
+      const form = new FormData();
+      form.set("purpose", "batch");
+      form.set("file", new Blob([`${line("up-first")}\n\n${JSON.stringify({ body })}\n`]), "input.jsonl");
+      const refused = await fetch(`${app!.proxyUrl}/v1/files`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${OUTSIDER}` },
+        body: form,
+      });
+      expect(refused.status).toBe(404);
+      expect(((await refused.json()) as any).error).toEqual({
+        message: `${message} (line 3 of the batch input file)`,
+        type: "invalid_request_error",
+        code,
+        ...(param ? { param } : {}),
+      });
+      expect(upstream!.calls.slice(before)).toEqual([]);
     }
   });
 

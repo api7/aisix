@@ -271,6 +271,11 @@ pub enum ProxyError {
     /// not use, so the batch is not created.
     #[error("API key is not allowed to use model {model:?} (line {line} of the batch input file)")]
     BatchLineModelForbidden { model: String, line: u64 },
+    /// A line of an uploaded batch input file names a stored object the
+    /// caller may not use, so the file is not uploaded: the refusal a direct
+    /// request gets, with the line.
+    #[error("{error} (line {line} of the batch input file)")]
+    BatchLineRefused { line: u64, error: Box<ProxyError> },
     /// A jobs list the gateway cannot narrow to the caller's own objects:
     /// the provider keeps nothing on the object the gateway could scope it
     /// by.
@@ -534,6 +539,7 @@ impl ProxyError {
             ProxyError::JobObjectNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::PreviousResponseNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::BatchLineModelForbidden { .. } => StatusCode::FORBIDDEN,
+            ProxyError::BatchLineRefused { error, .. } => error.status(),
             ProxyError::JobListForbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::IdSigningKeyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
@@ -590,6 +596,7 @@ impl ProxyError {
             ProxyError::JobObjectNotFound(_) => "invalid_request_error",
             ProxyError::PreviousResponseNotFound(_) => "invalid_request_error",
             ProxyError::BatchLineModelForbidden { .. } => "permission_denied",
+            ProxyError::BatchLineRefused { error, .. } => error.kind(),
             ProxyError::JobListForbidden(_) => "permission_denied",
             // A gateway-side dependency is missing, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -705,6 +712,11 @@ impl ProxyError {
             ProxyError::Bridge(err) => err.public_message(),
             other => other.to_string(),
         };
+        if let ProxyError::BatchLineRefused { error, .. } = self {
+            let mut env = error.envelope();
+            env.error.message = message;
+            return env;
+        }
         let env = ErrorEnvelope::new(message, self.kind());
         match self {
             ProxyError::BudgetExceeded(r) => env.with_code("budget_exceeded").with_budget(r),

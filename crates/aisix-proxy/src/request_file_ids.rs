@@ -22,11 +22,30 @@ pub(crate) fn open_chat(req: &mut ChatFormat, ids: &IdOpener<'_>) -> Result<(), 
         .filter_map(|m| m.content_blocks.as_mut())
         .flatten()
     {
-        if let Some(id) = part.pointer_mut("/file/file_id") {
-            ids.open_file_id(id)?;
-        }
+        open_chat_part(part, ids)?;
     }
     Ok(())
+}
+
+/// [`open_chat`] for a request body in its wire form.
+pub(crate) fn open_chat_body(body: &mut Value, ids: &IdOpener<'_>) -> Result<(), ProxyError> {
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
+    for part in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get_mut("content")?.as_array_mut())
+        .flatten()
+    {
+        open_chat_part(part, ids)?;
+    }
+    Ok(())
+}
+
+fn open_chat_part(part: &mut Value, ids: &IdOpener<'_>) -> Result<(), ProxyError> {
+    match part.pointer_mut("/file/file_id") {
+        Some(id) => ids.open_file_id(id),
+        None => Ok(()),
+    }
 }
 
 /// The file references of a Responses request: the file and image items at

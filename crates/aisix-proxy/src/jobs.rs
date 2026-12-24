@@ -1293,6 +1293,7 @@ pub(crate) async fn create_file(
             .filter(|_| batch_input)
             .zip(target.model_entry.value.model_name.as_deref())
             .filter(|(alias, upstream)| alias != upstream);
+        let ids = crate::job_ids::IdOpener::new(&state, snapshot, &auth);
         let mut form = reqwest::multipart::Form::new();
         for part in parts {
             form = match part {
@@ -1302,6 +1303,14 @@ pub(crate) async fn create_file(
                     content_type,
                     bytes,
                 } => {
+                    // The provider runs the lines itself, and knows only
+                    // its own ids.
+                    let opened = if batch_input {
+                        crate::batch_lines::open_ids(&bytes, &ids)?
+                    } else {
+                        None
+                    };
+                    let bytes = opened.map_or(bytes, Bytes::from);
                     let bytes = renamed
                         .and_then(|(alias, upstream)| {
                             crate::batch_lines::rename_model(&bytes, alias, upstream)

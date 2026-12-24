@@ -6,7 +6,10 @@ use std::ops::ControlFlow;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
 
+use crate::error::ProxyError;
+use crate::job_ids::IdOpener;
 use crate::json_splice::PathSeg;
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
@@ -151,26 +154,113 @@ impl<'de> Visitor<'de> for Models<'_> {
 pub(crate) fn rename_model(file: &[u8], alias: &str, upstream: &str) -> Option<Vec<u8>> {
     let names_model =
         |path: &[PathSeg]| matches!(path, [b, m] if b.is_key("body") && m.is_key("model"));
-    let mut out: Option<Vec<u8>> = None;
-    let mut at = file.len() - file.strip_prefix(BOM).unwrap_or(file).len();
-    for line in file[at..].split_inclusive(|b| *b == b'\n') {
-        let renamed = crate::json_splice::rewrite_string_values(line, names_model, |model| {
+    let renamed = rewrite_lines(file, |_, line| {
+        let line = crate::json_splice::rewrite_string_values(line, names_model, |model| {
             (model == alias).then(|| upstream.to_string())
         });
-        match (renamed, &mut out) {
-            (Ok(Some(renamed)), Some(out)) => out.extend(renamed),
-            (Ok(Some(renamed)), None) => {
+        Ok::<_, std::convert::Infallible>(line.unwrap_or_default())
+    });
+    match renamed {
+        Ok(renamed) => renamed,
+        Err(never) => match never {},
+    }
+}
+
+/// The input file with the sealed ids its lines' bodies name opened, as a
+/// direct request's are, every other byte as uploaded. `None` when no line
+/// names one; an id the caller may not use refuses the file.
+pub(crate) fn open_ids(file: &[u8], ids: &IdOpener<'_>) -> Result<Option<Vec<u8>>, ProxyError> {
+    rewrite_lines(file, |number, line| {
+        if !crate::job_ids::mentions_sealed_id(line) {
+            return Ok(None);
+        }
+        // A line that does not parse is the provider's to report.
+        let Ok(sent) = serde_json::from_slice::<Value>(line) else {
+            return Ok(None);
+        };
+        let mut opened = sent.clone();
+        if let Some(body) = opened.get_mut("body") {
+            crate::responses_affinity::open_stored_body(body, ids).map_err(|error| {
+                ProxyError::BatchLineRefused {
+                    line: number,
+                    error: Box::new(error),
+                }
+            })?;
+        }
+        let mut changes = Vec::new();
+        changed_strings(&sent, &opened, &mut Vec::new(), &mut changes);
+        let at = std::cell::Cell::new(None);
+        let spliced = crate::json_splice::rewrite_string_values(
+            line,
+            |path| {
+                at.set(changes.iter().position(|(changed, ..)| changed == path));
+                at.get().is_some()
+            },
+            |text| {
+                let (_, old, new) = &changes[at.get()?];
+                (text == *old).then(|| new.to_string())
+            },
+        );
+        Ok(spliced.unwrap_or_default())
+    })
+}
+
+/// Where the strings of `old` differ in `new`, a copy of it with some strings
+/// replaced: the path, the old text and the new.
+fn changed_strings<'a>(
+    old: &'a Value,
+    new: &'a Value,
+    path: &mut Vec<PathSeg>,
+    changes: &mut Vec<(Vec<PathSeg>, &'a str, &'a str)>,
+) {
+    match (old, new) {
+        (Value::String(old), Value::String(new)) if old != new => {
+            changes.push((path.clone(), old, new));
+        }
+        (Value::Array(old), Value::Array(new)) => {
+            for (i, (old, new)) in old.iter().zip(new).enumerate() {
+                path.push(PathSeg::Index(i));
+                changed_strings(old, new, path, changes);
+                path.pop();
+            }
+        }
+        (Value::Object(old), Value::Object(new)) => {
+            for (key, old) in old {
+                if let Some(new) = new.get(key) {
+                    path.push(PathSeg::Key(key.clone()));
+                    changed_strings(old, new, path, changes);
+                    path.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `file` with each line `rewrite` answers for replaced by its answer, every
+/// other byte kept. It is given the line's number and the line with its
+/// newline. `None` when no line changed.
+fn rewrite_lines<E>(
+    file: &[u8],
+    mut rewrite: impl FnMut(u64, &[u8]) -> Result<Option<Vec<u8>>, E>,
+) -> Result<Option<Vec<u8>>, E> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut at = file.len() - file.strip_prefix(BOM).unwrap_or(file).len();
+    for (number, line) in (1..).zip(file[at..].split_inclusive(|b| *b == b'\n')) {
+        match (rewrite(number, line)?, &mut out) {
+            (Some(new), Some(out)) => out.extend(new),
+            (Some(new), None) => {
                 let mut start = Vec::with_capacity(file.len());
                 start.extend_from_slice(&file[..at]);
-                start.extend(renamed);
+                start.extend(new);
                 out = Some(start);
             }
-            (_, Some(out)) => out.extend_from_slice(line),
-            (_, None) => {}
+            (None, Some(out)) => out.extend_from_slice(line),
+            (None, None) => {}
         }
         at += line.len();
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
