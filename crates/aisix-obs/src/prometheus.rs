@@ -129,8 +129,8 @@ impl GaugeFn for Scalar {
 /// Relative error of a summary's quantiles. A sketch has one counter for every
 /// range of values that a single estimate can stand for at this error, from
 /// its fastest sample to its slowest, so accuracy is paid for in memory:
-/// samples a hundredfold apart take 2 KiB at 1%, and 180 KiB at the 0.01% the
-/// exporter's own summary is fixed to.
+/// samples a hundredfold apart take 2 KiB at 1%, and about a hundred times
+/// that at the 0.01% the exporter's own summary is fixed to.
 const SUMMARY_ERROR: f64 = 0.01;
 /// Most counters one sketch may have. At [`SUMMARY_ERROR`] they cover 17
 /// orders of magnitude, so latencies never reach the limit.
@@ -149,9 +149,9 @@ fn empty_sketch() -> Summary {
 /// Quantiles over the last [`SUMMARY_WINDOWS`] windows, and the sum and count
 /// of every sample since the series began.
 ///
-/// Windows begin and expire exactly when those of the exporter's
-/// `RollingSummary` do. That type is not used because its accuracy cannot be
-/// set, and because it holds expired windows until the series' next sample.
+/// Windows begin and expire when those of the exporter's `RollingSummary`
+/// do. That type is not used because its accuracy cannot be set, and because
+/// it holds expired windows until the series' next sample.
 /// The default labels name the API key, so most series belong to a key that
 /// is idle or deleted, and would hold theirs for good.
 #[derive(Default)]
@@ -302,11 +302,17 @@ impl DistributionSeries {
             Distribution::Summary(summary, quantiles) => {
                 let samples = summary.merged();
                 for quantile in quantiles.iter() {
+                    // The minimum and the maximum are exact, the rest are
+                    // estimates: kept between the two, or the median of a
+                    // single request could read slower than its slowest.
+                    let value = samples
+                        .quantile(quantile.value())
+                        .map_or(0.0, |value| value.max(samples.min()).min(samples.max()));
                     self.labels.write(
                         output,
                         None,
                         Some(("quantile", &quantile.value().to_string())),
-                        samples.quantile(quantile.value()).unwrap_or(0.0),
+                        value,
                     );
                 }
                 (summary.sum, summary.count)
@@ -664,7 +670,6 @@ impl MetricsRecorder for Recorder {
 mod tests {
     use super::*;
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
-    use std::time::Duration;
 
     fn distributions() -> DistributionBuilder {
         DistributionBuilder::new(
@@ -999,6 +1004,86 @@ mod tests {
                 .render()
                 .contains("duration_count{model=\"a\\\\b\\\"c\\nd\",member=\"成员\"} 20"));
         });
+    }
+
+    /// Samples on the edge of a window, after a gap, and older than the one
+    /// queued before them (two threads can queue theirs out of order) count,
+    /// or stop counting, in the same second as in the library.
+    #[test]
+    fn windows_match_the_library_at_edges_after_gaps_and_for_late_samples() {
+        let (clock, time) = quanta::Clock::mock();
+        time.increment(Duration::from_secs(3600));
+        quanta::with_clock(&clock, || {
+            let metadata = Metadata::new("test", metrics::Level::INFO, None);
+            // The second each sample is stamped with, in the order queued.
+            for stamps in [
+                &[0, 20][..],
+                &[0, 40],
+                &[0, 65, 70],
+                &[0, 25, 19],
+                &[0, 45, 25],
+                &[10, 5],
+            ] {
+                let recorder = Recorder::new(distributions());
+                let reference = PrometheusBuilder::new().build_recorder();
+                let mut now = 0;
+                for (value, &stamp) in (1..).zip(stamps) {
+                    time.increment(Duration::from_secs(stamp.max(now) - now));
+                    now = stamp.max(now);
+                    let late = Duration::from_secs(now - stamp);
+                    time.decrement(late);
+                    for sink in [&recorder as &dyn MetricsRecorder, &reference] {
+                        sink.register_histogram(&Key::from_name("duration"), &metadata)
+                            .record(f64::from(value));
+                    }
+                    time.increment(late);
+                }
+                for _ in 0..=60 {
+                    assert_same_exposition(&recorder.render(), &reference.handle().render());
+                    time.increment(Duration::from_secs(1));
+                }
+            }
+        });
+    }
+
+    /// One window can hold an answer from the cache and a generation of many
+    /// minutes; the slow ones must not cost the fast ones their accuracy.
+    #[test]
+    fn quantiles_keep_their_accuracy_over_the_whole_range_of_latencies() {
+        // 10 µs to 1000 s, evenly spread on a log scale.
+        let samples: Vec<f64> = (0..=100)
+            .map(|i| 1.0e-5 * 1.0e8f64.powf(f64::from(i) / 100.0))
+            .collect();
+        let mut summary = RollingSummary::default();
+        let now = Instant::now();
+        for &sample in &samples {
+            summary.add(sample, now);
+        }
+        let merged = summary.merged();
+        for (rank, exact) in samples.iter().enumerate().take(100) {
+            let value = merged.quantile((rank as f64 + 0.5) / 100.0).unwrap();
+            assert!(
+                (value - exact).abs() <= exact * 0.0101,
+                "rank {rank}: {value} is not within 1% of {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_quantile_of_a_single_sample_is_that_sample() {
+        let recorder = Recorder::new(distributions());
+        let metadata = Metadata::new("test", metrics::Level::INFO, None);
+        // Their estimates are 0.4025 and 0.99.
+        for (name, value) in [("estimated_high", 0.4), ("estimated_low", 1.0)] {
+            recorder
+                .register_histogram(&Key::from_name(name), &metadata)
+                .record(value);
+            let output = recorder.render();
+            for quantile in ["0", "0.5", "0.9", "0.95", "0.99", "0.999", "1"] {
+                let line = format!("{name}{{quantile=\"{quantile}\"}} {value}\n");
+                assert!(output.contains(&line), "no {line} in {output}");
+            }
+        }
     }
 
     /// Upkeep of a series that gets no more samples lets go of each window
