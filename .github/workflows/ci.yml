@@ -337,6 +337,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+          overwrite: true
       - uses: ./.github/actions/setup-rust
         with:
           components: llvm-tools-preview
