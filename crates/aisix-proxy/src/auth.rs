@@ -11,6 +11,8 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::ApiKey;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
+use axum::http::{header, Version};
+use axum::response::Response;
 use std::sync::Arc;
 
 use crate::error::ProxyError;
@@ -255,6 +257,38 @@ where
             record_denial_metrics(&ProxyState::from_ref(state), parts, started, err);
         }
         result
+    }
+}
+
+/// [`AuthenticatedKey`] for the Anthropic-protocol routes: a refusal is
+/// rendered in the envelope the Claude SDK parses (#336).
+///
+/// A handler takes this rather than a `Result<AuthenticatedKey, _>` it
+/// unwraps itself: a `Result` never rejects, so the body extractor after it
+/// would still read the whole request before the refusal is answered. What
+/// is left of the upload is drained behind the answer, so that an HTTP/1.1
+/// client still sending it reads the refusal and not a closed connection.
+pub(crate) struct AnthropicAuth(pub(crate) AuthenticatedKey);
+
+#[axum::async_trait]
+impl FromRequestParts<ProxyState> for AnthropicAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ProxyState,
+    ) -> Result<Self, Self::Rejection> {
+        match AuthenticatedKey::from_request_parts(parts, state).await {
+            Ok(auth) => Ok(Self(auth)),
+            Err(err) => {
+                // HTTP/2 tells the client to stop sending, and one that sent
+                // `Expect: 100-continue` has not started.
+                if parts.version < Version::HTTP_2 && !parts.headers.contains_key(header::EXPECT) {
+                    crate::attribution::drain_unread_request_body();
+                }
+                Err(err.into_anthropic_response())
+            }
+        }
     }
 }
 
@@ -626,6 +660,7 @@ fn extract_bearer(parts: &Parts) -> Result<String, ProxyError> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A tracing writer that appends every emitted byte into a shared buffer
     /// so a test can assert what a log line carried.
@@ -840,6 +875,88 @@ mod tests {
         assert!(logs.contains("reason=key_disabled"), "got: {logs}");
         assert!(logs.contains("ak-ctx-1"), "got: {logs}");
         assert!(logs.contains("source_ip=203.0.113.7"), "got: {logs}");
+    }
+
+    /// Send `request` with a body that records being read, and return the
+    /// answer, whether the body had been read by then, and that record.
+    async fn send_recording_reads(
+        request: axum::http::request::Builder,
+    ) -> (Response, bool, Arc<AtomicBool>) {
+        use tower::ServiceExt;
+        let read = Arc::new(AtomicBool::new(false));
+        let flag = read.clone();
+        let body = axum::body::Body::from_stream(futures::stream::once(async move {
+            flag.store(true, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(r#"{"model":"m","messages":[]}"#)
+        }));
+        let response = router_with_key(false)
+            .oneshot(request.body(body).unwrap())
+            .await
+            .expect("router responds");
+        let read_by_then = read.load(Ordering::Relaxed);
+        (response, read_by_then, read)
+    }
+
+    /// The Anthropic routes refuse a credential in their own envelope (#336)
+    /// and, like every other route, from the headers alone.
+    #[tokio::test]
+    async fn the_anthropic_routes_refuse_a_credential_without_reading_the_body() {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            for bearer in [None, Some("sk-nope")] {
+                let case = format!("{path}, bearer {bearer:?}");
+                let mut request = Request::post(path).header("content-type", "application/json");
+                if let Some(b) = bearer {
+                    request = request.header("authorization", format!("Bearer {b}"));
+                }
+
+                let (response, read, _) = send_recording_reads(request).await;
+
+                assert!(!read, "{case}: the body was read before the answer");
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "{case}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(envelope["type"], "error", "{case}: {envelope}");
+                assert_eq!(
+                    envelope["error"]["type"], "authentication_error",
+                    "{case}: {envelope}"
+                );
+            }
+        }
+    }
+
+    /// The upload a refusal leaves unread is drained once it is answered,
+    /// except where the client is told not to send it: HTTP/2 resets the
+    /// stream, and `Expect: 100-continue` has not started.
+    #[tokio::test]
+    async fn a_refused_upload_is_drained_behind_the_answer() {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            for (version, expect, drained) in [
+                (Version::HTTP_11, None, true),
+                (Version::HTTP_11, Some("100-continue"), false),
+                (Version::HTTP_2, None, false),
+            ] {
+                let mut request = Request::post(path).version(version);
+                if let Some(e) = expect {
+                    request = request.header(header::EXPECT, e);
+                }
+
+                let (_, read, record) = send_recording_reads(request).await;
+                assert!(!read, "{path}: the body was read before the answer");
+                tokio::task::yield_now().await;
+
+                assert_eq!(
+                    record.load(Ordering::Relaxed),
+                    drained,
+                    "{path}, {version:?}, expect {expect:?}"
+                );
+            }
+        }
     }
 
     fn parts_with(headers: HeaderMap) -> Parts {

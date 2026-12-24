@@ -60,7 +60,7 @@ use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
     RoutingTelemetry,
 };
-use crate::auth::AuthenticatedKey;
+use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
@@ -74,19 +74,10 @@ pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub async fn messages(
     State(state): State<ProxyState>,
-    auth: Result<AuthenticatedKey, ProxyError>,
+    AnthropicAuth(auth): AnthropicAuth,
     client: ClientContext,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    // Catch extractor rejections (auth fail / malformed JSON) HERE
-    // and re-wrap as Anthropic envelope. Without this, axum's default
-    // `IntoResponse for ProxyError` emits the OpenAI shape, which the
-    // Claude SDK can't parse on a /v1/messages 401/400 response
-    // (#336). Same envelope policy as dispatch-side errors below.
-    let auth = match auth {
-        Ok(a) => a,
-        Err(e) => return e.into_anthropic_response(),
-    };
     let started = Instant::now();
     let Json(mut body) = match body {
         Ok(j) => j,

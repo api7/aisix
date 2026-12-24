@@ -1,11 +1,21 @@
-use metrics::{Key, Label, Recorder};
+use ::metrics::{Key, Label, Recorder};
 #[cfg(not(feature = "optimized"))]
 use metrics_exporter_prometheus::PrometheusBuilder;
 use std::time::Instant;
 
+// Included as source because the recorder is private to `aisix-obs`, whose
+// public `Metrics` puts label selection in front of it. A crate that file
+// starts to use has to be added to this manifest, and an item it takes from
+// its own crate to the stand-in module below.
 #[cfg(feature = "optimized")]
+#[allow(dead_code)]
 #[path = "../../../crates/aisix-obs/src/prometheus.rs"]
 mod optimized;
+
+#[cfg(feature = "optimized")]
+mod metrics {
+    pub const M_PROCESS_CPU_SECONDS_TOTAL: &str = "process_cpu_seconds_total";
+}
 
 fn cpu() -> f64 {
     let mut t = libc::timespec {
@@ -74,7 +84,7 @@ fn run() {
     ));
     #[cfg(feature = "optimized")]
     let handle = &recorder;
-    let metadata = metrics::Metadata::new("benchmark", metrics::Level::INFO, None);
+    let metadata = ::metrics::Metadata::new("benchmark", ::metrics::Level::INFO, None);
     let histograms = measured("register_and_observe", || {
         let mut hs = Vec::with_capacity(n * 2);
         for i in 0..n {
