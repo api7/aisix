@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use aisix_obs::memory;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
+use axum::http::header::CONTENT_TYPE;
 use axum::Json;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::error::{proxy_error_from_bytes_rejection, proxy_error_from_json_rejection, ProxyError};
 use crate::state::ProxyState;
@@ -111,7 +112,10 @@ impl JsonMemory {
     }
 
     /// Take `needed_bytes` for a request, `None` when it need not be counted.
-    fn take(self: &Arc<Self>, needed_bytes: u64) -> Result<Option<JsonCharge>, ProxyError> {
+    pub(crate) fn take(
+        self: &Arc<Self>,
+        needed_bytes: u64,
+    ) -> Result<Option<JsonCharge>, ProxyError> {
         if needed_bytes <= SMALL_BYTES {
             return Ok(None);
         }
@@ -202,17 +206,20 @@ impl<T: DeserializeOwned> FromRequest<ProxyState> for AdmittedJson<T> {
     type Rejection = ProxyError;
 
     async fn from_request(request: Request, state: &ProxyState) -> Result<Self, ProxyError> {
-        let (parts, body) = request.into_parts();
-        let request = Request::from_parts(parts.clone(), body);
-        let AdmittedBytes(body) = AdmittedBytes::from_request(request, state).await?;
-        let request = Request::from_parts(parts, body.into());
-        match Json::from_request(request, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(rej) => Err(proxy_error_from_json_rejection(
-                rej,
-                state.request_body_limit_bytes,
-            )),
+        // `axum::Json` refuses another content type before it reads the body.
+        let mut typed = Request::new(Body::from("null"));
+        if let Some(content_type) = request.headers().get(CONTENT_TYPE) {
+            typed
+                .headers_mut()
+                .insert(CONTENT_TYPE, content_type.clone());
         }
+        let Json(IgnoredAny) = Json::from_request(typed, state)
+            .await
+            .map_err(proxy_error_from_json_rejection)?;
+
+        let AdmittedBytes(body) = AdmittedBytes::from_request(request, state).await?;
+        let Json(value) = Json::from_bytes(&body).map_err(proxy_error_from_json_rejection)?;
+        Ok(Self(value))
     }
 }
 
@@ -220,7 +227,6 @@ impl<T: DeserializeOwned> FromRequest<ProxyState> for AdmittedJson<T> {
 mod tests {
     use super::*;
 
-    use axum::body::Body;
     use axum::http::{HeaderMap, StatusCode};
     use tower::ServiceExt;
 
@@ -322,12 +328,12 @@ mod tests {
         format!(r#"{{"x":[{}0]}}"#, record.repeat(count as usize))
     }
 
-    async fn post(
+    async fn send(
         app: &axum::Router,
         path: &str,
         content_type: &str,
         body: String,
-    ) -> (StatusCode, HeaderMap, String) {
+    ) -> axum::response::Response {
         let request = Request::post(path)
             .header("authorization", format!("Bearer {}", census::CALLER))
             .header("content-type", content_type)
@@ -335,7 +341,16 @@ mod tests {
             .header("host", "localhost")
             .body(Body::from(body))
             .unwrap();
-        let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn post(
+        app: &axum::Router,
+        path: &str,
+        content_type: &str,
+        body: String,
+    ) -> (StatusCode, HeaderMap, String) {
+        let (parts, body) = send(app, path, content_type, body).await.into_parts();
         let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         let body = String::from_utf8_lossy(&body).into_owned();
         (parts.status, parts.headers, body)
@@ -375,7 +390,7 @@ mod tests {
                     .replace("*model_action", "census-openai:generateContent")
                     .replace(":id", "x"),
             };
-            let send = |body| post(&app, &path, "application/json", body);
+            let json = "application/json";
 
             // Cut short: a route that parses it first finds that out. The one
             // that relays requests takes it for no JSON then.
@@ -383,7 +398,7 @@ mod tests {
             if !relayed {
                 too_much.pop();
             }
-            let (status, _, body) = send(too_much).await;
+            let (status, _, body) = post(&app, &path, json, too_much).await;
             let exempt = NOT_ADMITTED.contains(&surface.as_str())
                 || status == StatusCode::METHOD_NOT_ALLOWED;
             let refused = status == StatusCode::PAYLOAD_TOO_LARGE;
@@ -393,9 +408,10 @@ mod tests {
             }
 
             let other = state.json_memory.take(20 * MIB).unwrap();
-            let (status, headers, body) = send(records(20)).await;
+            let (status, headers, body) = post(&app, &path, json, records(20)).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{surface}: {body}");
             assert_eq!(headers["retry-after"], "5", "{surface}");
+            assert!(!body.contains("MiB"), "{surface}: {body}");
             let error = serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].take();
             match crate::inbound_protocol_for_endpoint(crate::normalize_endpoint_label(&path)) {
                 "anthropic" => assert_eq!(error["type"], "overloaded_error", "{surface}"),
@@ -404,8 +420,11 @@ mod tests {
             }
             drop(other);
 
-            let (_, _, body) = send(records(20)).await;
-            assert!(!body.contains("no memory free"), "{surface}: {body}");
+            let response = send(&app, &path, json, records(20)).await;
+            let status = response.status();
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{surface}");
+            assert_ne!(state.json_memory.used_bytes(), 0, "{surface}: held");
+            drop(response);
             // `/mcp` runs its request on a task of its own, which can end a
             // moment after the response.
             for _ in 0..200 {
@@ -423,10 +442,11 @@ mod tests {
     #[tokio::test]
     async fn the_json_document_of_a_form_is_admitted() {
         let (app, _) = census_app();
-        let send = |document: &str| {
-            let form = format!(
-                "--b\r\ncontent-disposition: form-data; name=\"request\"\r\n\r\n{document}\r\n--b--\r\n"
-            );
+        let submit = |parts: &[(&str, &str)]| {
+            let part = |(name, data): &(&str, &str)| {
+                format!("--b\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{data}\r\n")
+            };
+            let form = parts.iter().map(part).collect::<String>() + "--b--\r\n";
             post(
                 &app,
                 "/v1/systemone",
@@ -435,10 +455,27 @@ mod tests {
             )
         };
         let too_much = records(40);
-        let (status, _, body) = send(&too_much[..too_much.len() - 1]).await;
+        let cut_short = &too_much[..too_much.len() - 1];
+        let (status, _, body) = submit(&[("request", cut_short)]).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
-        let (_, _, body) = send(&records(20)).await;
-        assert!(!body.contains("no memory free"), "{body}");
+
+        let document = records(28);
+        let as_json = post(&app, "/v1/systemone", "application/json", document.clone()).await;
+        let (status, _, body) = submit(&[("request", &document)]).await;
+        assert_eq!((status, body), (as_json.0, as_json.2));
+
+        let asset = r#"{"assets":{"a":{"part":"file","format":"png"}},"x""#;
+        let document = document.replace(r#"{"x""#, asset);
+        let file = "a".repeat(600_000);
+        let (status, _, body) = submit(&[("request", &document), ("file", &file)]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_body_of_another_type_is_refused_for_that() {
+        let (app, _) = census_app();
+        let (status, _, body) = post(&app, "/v1/embeddings", "text/plain", records(40)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 
     #[tokio::test]

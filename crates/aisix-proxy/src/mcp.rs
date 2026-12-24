@@ -415,10 +415,10 @@ async fn dispatch(
         // what the Content-Length middleware already answers on this
         // route; anything else reading the body is a client fault.
         Err(err) if crate::error::is_length_limit_error(&err) => {
-            return crate::error::ProxyError::RequestTooLarge {
-                limit_bytes: state.request_body_limit_bytes,
-            }
-            .into_response();
+            let limit_bytes = state.request_body_limit_bytes;
+            return crate::reject::rendered_with_log(crate::error::ProxyError::RequestTooLarge {
+                limit_bytes,
+            });
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
@@ -947,7 +947,7 @@ async fn dispatch(
     // limit, so the two layers can never disagree.
     let service = aisix_mcp::streamable_http_service(gateway, state.request_body_limit_bytes);
     // The gateway below parses the request again on a task of its own, which
-    // can outlive this one by a moment when the caller hangs up.
+    // goes on until the server answers when the caller hangs up.
     if let Some(charge) = crate::attribution::json_charge() {
         parts.extensions.insert(charge);
     }
@@ -3085,6 +3085,53 @@ mod tests {
             rx.try_recv().is_err(),
             "initialize must not emit a usage event"
         );
+    }
+
+    /// The call of a caller that hung up goes on until the server answers, and
+    /// keeps what its request takes of the memory until then.
+    #[tokio::test]
+    async fn a_cancelled_tool_call_is_charged_until_the_server_answers() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let answer = ResponseTemplate::new(500).set_delay(std::time::Duration::from_secs(1));
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let snapshot = snapshot_with_rate_limited_key(100);
+        let ghost = serde_json::json!({ "name": "ghost", "url": format!("{}/mcp", server.uri()) });
+        let ghost = serde_json::from_value(ghost).unwrap();
+        snapshot
+            .mcp_servers
+            .insert(ResourceEntry::new("mcp-ghost", ghost, 1));
+        let hub = Arc::new(aisix_gateway::Hub::new());
+        let mut state = ProxyState::new(SnapshotHandle::new(snapshot), hub, &cfg());
+        let memory = Arc::new(crate::json_admission::JsonMemory::of(64 << 20));
+        state.json_memory = memory.clone();
+
+        let list = vec![serde_json::json!({ "id": 1 }); 6_000];
+        let params = serde_json::json!({ "name": "ghost__tool", "arguments": { "list": list } });
+        let call = build_router(state).oneshot(mcp_request("tools/call", params));
+        let moment = std::time::Duration::from_millis(5);
+        let reached = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(moment).await;
+            }
+        };
+        tokio::select! {
+            _ = call => panic!("answered before the server was"),
+            () = reached => {}
+        }
+        assert_ne!(memory.used_bytes(), 0);
+        let given_back = async {
+            while memory.used_bytes() > 0 {
+                tokio::time::sleep(moment).await;
+            }
+        };
+        tokio::time::timeout(moment * 2_000, given_back)
+            .await
+            .unwrap();
     }
 
     /// A caller that hangs up while the call is still being processed.

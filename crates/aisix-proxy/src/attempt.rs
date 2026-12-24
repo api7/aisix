@@ -544,6 +544,15 @@ pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
         } => format!(
             "{err}: background health checks marked every candidate unhealthy ({unhealthy_candidates} checked)"
         ),
+        ProxyError::RequestMemoryUnavailable {
+            needed_bytes,
+            used_bytes,
+            limit_bytes,
+        } => {
+            let [needed, used, limit] =
+                [needed_bytes, used_bytes, limit_bytes].map(|bytes| crate::error::mib(*bytes));
+            format!("{err}: it needs about {needed} MiB, and requests in progress use {used} of {limit} MiB")
+        }
         _ => err.to_string(),
     };
     (error_class(err), sanitize_error_message(&message))

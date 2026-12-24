@@ -669,7 +669,7 @@ async fn dispatch(
         JsonProbe::Protocol(protocol) => (protocol, None),
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
     };
-    // Any other body is relayed without being parsed.
+    // Any other body is relayed, and never built into values.
     let is_json = probe_error.is_none() && raw_json_container_like(&body_bytes);
     if is_json {
         crate::json_admission::admit(state, &body_bytes)
@@ -773,17 +773,24 @@ async fn dispatch(
     };
     // A thought signature the Gemini ingress tagged goes back only as the
     // upstream that issued it can read it.
-    let body_bytes = crate::gemini::native::passthrough_body(
-        &body_bytes,
-        pk_entry
-            .as_ref()
-            .filter(|_| !caller_credential)
-            .map_or("", |pk| pk.id.as_str()),
-    )
-    .map_or(body_bytes, Bytes::from);
-    crate::usage_attr::note_failure_request(snapshot, || {
-        String::from_utf8_lossy(&body_bytes).into_owned()
-    });
+    let signed_for = pk_entry
+        .as_ref()
+        .filter(|_| !caller_credential)
+        .map_or("", |pk| pk.id.as_str());
+    let body_bytes = is_json
+        .then(|| crate::gemini::native::passthrough_body(&body_bytes, signed_for))
+        .flatten()
+        .map_or(body_bytes, Bytes::from);
+    // A capture parses what it has to cut to size, so of a body that is no
+    // JSON it gets no more than it keeps.
+    let captured_body = || {
+        let kept = match crate::usage_attr::content_cap(snapshot) {
+            Some(cap) if !is_json => body_bytes.len().min(cap as usize + 1),
+            _ => body_bytes.len(),
+        };
+        String::from_utf8_lossy(&body_bytes[..kept]).into_owned()
+    };
+    crate::usage_attr::note_failure_request(snapshot, captured_body);
     let raw_shape = is_json
         .then(|| detect_raw_usage_shape(protocol, &body_bytes))
         .flatten();
@@ -878,7 +885,7 @@ async fn dispatch(
     // Structure matters to an audit (roles, tool definitions, parameters),
     // and the capture truncator is JSON-aware, so it reduces the body
     // rather than cutting it mid-token.
-    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(&body_bytes).into_owned());
+    let captured_prompt = content_cap.map(|_| captured_body());
 
     // The alias the caller addressed, for the usage event's attribution.
     let requested_model = body_model_name(protocol, raw_shape, &body_bytes);

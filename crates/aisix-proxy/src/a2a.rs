@@ -371,10 +371,10 @@ async fn dispatch(
         // Cap hit → 413 in the standard envelope, matching the
         // Content-Length middleware's answer on this route.
         Err(err) if crate::error::is_length_limit_error(&err) => {
-            return crate::error::ProxyError::RequestTooLarge {
-                limit_bytes: state.request_body_limit_bytes,
-            }
-            .into_response();
+            let limit_bytes = state.request_body_limit_bytes;
+            return crate::reject::rendered_with_log(crate::error::ProxyError::RequestTooLarge {
+                limit_bytes,
+            });
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };

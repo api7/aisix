@@ -122,7 +122,8 @@ fn work(rx: &Mutex<mpsc::Receiver<Job>>) {
 ///
 /// Dropping the future while it waits for a place takes nothing; dropping
 /// it once the job is admitted lets the job finish and discards its
-/// product, so the job's place is held until then either way.
+/// product, so the job's place is held until then either way, and so is
+/// what its request is charged ([`crate::json_admission`]).
 pub(crate) async fn run<R: Send + 'static>(
     text_bytes: usize,
     job: impl FnOnce() -> R + Send + 'static,
@@ -137,9 +138,13 @@ pub(crate) async fn run<R: Send + 'static>(
         .acquire_owned()
         .await
         .expect("the estimation pool's semaphore is never closed");
+    // The text the job counts is part of the memory its request takes.
+    let charge = crate::attribution::json_charge();
     let (tx, rx) = oneshot::channel();
     let task: Job = Box::new(move || {
-        let _ = tx.send(job());
+        let product = job();
+        drop(charge);
+        let _ = tx.send(product);
         drop(permit);
     });
     if let Err(mpsc::SendError(task)) = pool.jobs.send(task) {
@@ -194,6 +199,32 @@ mod tests {
         let caller = std::thread::current().id();
         let ran_on = rt.block_on(run(INLINE_MAX_BYTES, || std::thread::current().id()));
         assert_eq!(ran_on, caller);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_job_holds_what_its_request_is_charged() {
+        const CHARGE: u64 = 30 << 20;
+        let memory = Arc::new(crate::json_admission::JsonMemory::of(100 << 20));
+        let cell = Arc::new(crate::attribution::RequestAttribution::default());
+        let (end, wait) = mpsc::channel::<()>();
+        let request = crate::attribution::scope(cell.clone(), async {
+            crate::attribution::hold_json_charge(memory.take(CHARGE).unwrap());
+            run(INLINE_MAX_BYTES + 1, move || wait.recv()).await
+        });
+        let moment = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(moment, request).await.is_err());
+        cell.finish();
+        assert_eq!(memory.used_bytes(), CHARGE);
+
+        end.send(()).unwrap();
+        let given_back = async {
+            while memory.used_bytes() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(moment * 100, given_back)
+            .await
+            .unwrap();
     }
 
     #[test]

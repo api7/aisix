@@ -388,13 +388,7 @@ pub enum ProxyError {
     )]
     RequestMemoryExceeded { needed_bytes: u64, limit_bytes: u64 },
     /// The request would fit alone, and does not beside those in flight.
-    #[error(
-        "the gateway has no memory free for this request; retry shortly (it needs about {} MiB, \
-         and requests in progress use {} of {} MiB)",
-        mib(*needed_bytes),
-        mib(*used_bytes),
-        mib(*limit_bytes)
-    )]
+    #[error("the gateway has no memory free for this request; retry shortly")]
     RequestMemoryUnavailable {
         needed_bytes: u64,
         used_bytes: u64,
@@ -419,7 +413,7 @@ pub enum ProxyError {
     Bridge(#[from] BridgeError),
 }
 
-fn mib(bytes: u64) -> u64 {
+pub(crate) fn mib(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
@@ -1229,43 +1223,20 @@ impl ProxyError {
     }
 }
 
-/// Map an axum `JsonRejection` (the body-extractor failure on a POST
-/// handler) onto the internal [`ProxyError`] taxonomy. The caller
-/// decides the wire envelope (`into_response` for OpenAI shape /
-/// `into_anthropic_response` for the Anthropic shape) — this helper
-/// only classifies the failure.
+/// Map a body that did not parse as the request the route takes onto the
+/// internal [`ProxyError`] taxonomy. The caller decides the wire envelope
+/// (`into_response` for OpenAI shape / `into_anthropic_response` for the
+/// Anthropic shape) — this helper only classifies the failure.
 ///
-/// Shared by `/v1/messages` and `/v1/messages/count_tokens` so the two
-/// Anthropic-protocol handlers can't drift on the discrimination rules
-/// below:
-///
-/// - `BytesRejection` is a composite rejection whose inner
-///   `FailedToBufferBody` has two variants: `LengthLimitError`
-///   (`413 PAYLOAD_TOO_LARGE` — the configured body cap was exceeded
-///   during read; the chunked / no-Content-Length case the
-///   `enforce_request_body_limit` middleware can't catch up front) and
-///   `UnknownBodyError` (`400 BAD_REQUEST` — a transport-side body-read
-///   failure, e.g. peer reset mid-body). They MUST map to
-///   `RequestTooLarge` vs `InvalidRequest` respectively, because the
-///   Anthropic SDK's non-retriable-cap branch assumes a true cap hit —
-///   mislabelling a transport failure as `request_too_large` breaks it.
-///   Discriminate via the rejection's own `.status()`.
-/// - `JsonRejection` is `#[non_exhaustive]`, so the fallback arm catches
-///   today's `JsonDataError` / `JsonSyntaxError` / `MissingJsonContentType`
-///   AND any future variant axum adds, defaulting to a 400
-///   `invalid_request_error` until each gets an explicit policy.
+/// `JsonRejection` is `#[non_exhaustive]`, so the fallback arm catches
+/// today's `JsonSyntaxError` / `MissingJsonContentType` AND any future variant
+/// axum adds, defaulting to a 400 `invalid_request_error` until each gets an
+/// explicit policy.
 pub(crate) fn proxy_error_from_json_rejection(
     rej: axum::extract::rejection::JsonRejection,
-    limit_bytes: usize,
 ) -> ProxyError {
     use axum::extract::rejection::JsonRejection;
     match rej {
-        JsonRejection::BytesRejection(inner) if inner.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            ProxyError::RequestTooLarge { limit_bytes }
-        }
-        JsonRejection::BytesRejection(_) => {
-            ProxyError::InvalidRequest("failed to read request body".into())
-        }
         // Valid JSON whose value does not fit the request type: name the
         // field it failed at (`messages[0].content: ...`, `max_tokens:
         // invalid value: integer `-1`, expected u32`) rather than leave the
@@ -1281,9 +1252,16 @@ pub(crate) fn proxy_error_from_json_rejection(
     }
 }
 
-/// [`proxy_error_from_json_rejection`]'s sibling for handlers that take
-/// the raw `Bytes` extractor (batches / fine-tuning): same 413-vs-400
-/// discrimination, no JSON layer.
+/// Map a body the extractor could not read. `FailedToBufferBody` has two
+/// variants: `LengthLimitError` (`413 PAYLOAD_TOO_LARGE` — the configured
+/// body cap was exceeded during read; the chunked / no-Content-Length case
+/// the `enforce_request_body_limit` middleware can't catch up front) and
+/// `UnknownBodyError` (`400 BAD_REQUEST` — a transport-side body-read
+/// failure, e.g. peer reset mid-body). They MUST map to `RequestTooLarge` vs
+/// `InvalidRequest` respectively, because the Anthropic SDK's
+/// non-retriable-cap branch assumes a true cap hit — mislabelling a
+/// transport failure as `request_too_large` breaks it. Discriminate via the
+/// rejection's own `.status()`.
 pub(crate) fn proxy_error_from_bytes_rejection(
     rej: axum::extract::rejection::BytesRejection,
     limit_bytes: usize,
