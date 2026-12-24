@@ -1341,9 +1341,12 @@ pub(crate) fn current() -> Option<Resolved> {
 
 /// Keep what the request's body is charged until the request is over
 /// ([`RequestAttribution::finish`]): its response delivered or dropped, or its
-/// handler dropped before there was one.
-pub(crate) fn hold_json_charge(charge: crate::json_admission::JsonCharge) {
-    let _ = CURRENT.try_with(|a| a.lock().json_charge = Some(Arc::new(charge)));
+/// handler dropped before there was one. What was kept before is given back.
+pub(crate) fn hold_json_charge(charge: Option<crate::json_admission::JsonCharge>) {
+    let _ = CURRENT.try_with(|a| {
+        let before = std::mem::replace(&mut a.lock().json_charge, charge.map(Arc::new));
+        drop(before);
+    });
 }
 
 /// The request's charge, for work that can hold its parsed body after the

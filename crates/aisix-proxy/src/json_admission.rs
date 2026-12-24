@@ -165,11 +165,11 @@ impl Drop for JsonCharge {
 /// when that much is not free.
 ///
 /// Call it once the caller is authenticated, and before anything parses the
-/// body.
+/// body. A body that another one is made from is admitted in its place.
 pub(crate) fn admit(state: &ProxyState, body: &[u8]) -> Result<(), ProxyError> {
-    if let Some(charge) = state.json_memory.take(estimate(body))? {
-        crate::attribution::hold_json_charge(charge);
-    }
+    crate::attribution::hold_json_charge(None);
+    let charge = state.json_memory.take(estimate(body))?;
+    crate::attribution::hold_json_charge(charge);
     Ok(())
 }
 
@@ -418,17 +418,32 @@ mod tests {
         }
     }
 
+    /// The document of a form is admitted as it was sent, and again with the
+    /// files in it, in place of the first and not beside it.
     #[tokio::test]
-    async fn the_json_part_of_a_form_is_admitted_and_a_body_that_is_no_json_relayed() {
+    async fn the_json_document_of_a_form_is_admitted() {
         let (app, _) = census_app();
-        let form = format!(
-            "--b\r\ncontent-disposition: form-data; name=\"request\"\r\n\r\n{}\r\n--b--\r\n",
-            records(40)
-        );
-        let form_type = "multipart/form-data; boundary=b";
-        let (status, _, body) = post(&app, "/v1/systemone", form_type, form).await;
+        let send = |document: &str| {
+            let form = format!(
+                "--b\r\ncontent-disposition: form-data; name=\"request\"\r\n\r\n{document}\r\n--b--\r\n"
+            );
+            post(
+                &app,
+                "/v1/systemone",
+                "multipart/form-data; boundary=b",
+                form,
+            )
+        };
+        let too_much = records(40);
+        let (status, _, body) = send(&too_much[..too_much.len() - 1]).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        let (_, _, body) = send(&records(20)).await;
+        assert!(!body.contains("no memory free"), "{body}");
+    }
 
+    #[tokio::test]
+    async fn a_body_that_is_no_json_is_relayed() {
+        let (app, _) = census_app();
         for opaque in ["[,,", "x,{[:"] {
             let body = opaque.repeat(100_000);
             let relayed = post(&app, "/census-route/any", "application/octet-stream", body);
