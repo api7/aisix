@@ -914,6 +914,12 @@ impl FrameWindow {
         }
     }
 
+    /// Name the response's own id when the frames offered carry another, one
+    /// written for the caller. The first id noted wins.
+    pub(crate) fn note_upstream_id(&mut self, id: &str) {
+        self.hold.note_upstream_id(id);
+    }
+
     /// Hold the complete frame `raw` and scan whatever window is now due.
     /// `synth` builds the response a scan reads; monitor observations go to
     /// `hits`, a bypass reason to `bypass` (when empty). A frame that need

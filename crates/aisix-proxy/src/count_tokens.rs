@@ -118,6 +118,15 @@ impl CountRequest {
         }
     }
 
+    fn open_ids(&mut self, ids: &crate::job_ids::IdOpener<'_>) -> Result<(), ProxyError> {
+        let Payload::Responses(affinity) = &mut self.payload else {
+            return Ok(());
+        };
+        let (read, opened) = ContextAffinity::open_request(&mut self.body, ids);
+        *affinity = read;
+        opened
+    }
+
     fn additional_tools(&self) -> bool {
         aisix_gateway::tool_calls::responses_declares_additional_tools(&self.body)
     }
@@ -205,12 +214,10 @@ pub async fn input_tokens(
 ) -> Response {
     let started = Instant::now();
     match body {
-        Ok(Json(mut body)) => {
-            // Before anything reads the body, as on `/v1/responses`.
-            let affinity = ContextAffinity::unwrap_request(&mut body);
+        Ok(Json(body)) => {
             let request = CountRequest {
                 body,
-                payload: Payload::Responses(affinity),
+                payload: Payload::Responses(ContextAffinity::default()),
             };
             serve(&state, auth, client, request, started).await
         }
@@ -281,6 +288,8 @@ async fn serve(
 
     // One snapshot for the whole request (#941) — see `embeddings`.
     let snapshot = state.load_dispatch_snapshot();
+    // Before anything reads the body, as on `/v1/responses`.
+    let opened = request.open_ids(&crate::job_ids::IdOpener::new(state, &snapshot, &auth));
 
     // Filled inside `dispatch`, so the failure branch — where a guardrail
     // block lands — stamps the enforced hits too (AISIX-Cloud#1330 / #1024).
@@ -292,6 +301,7 @@ async fn serve(
         &snapshot,
         &auth,
         &mut request,
+        opened,
         &request_id,
         &client,
         &mut screening,
@@ -648,6 +658,8 @@ async fn dispatch(
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     request: &mut CountRequest,
+    // Whether the caller may use the stored objects the request names.
+    opened: Result<(), ProxyError>,
     request_id: &str,
     client: &ClientContext,
     screening: &mut InputScreening,
@@ -683,6 +695,7 @@ async fn dispatch(
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
+    opened?;
 
     screen_input(
         state,

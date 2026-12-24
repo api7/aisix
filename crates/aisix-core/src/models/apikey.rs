@@ -277,6 +277,21 @@ impl ApiKey {
         }
     }
 
+    /// True if this key may use every model name, so [`Self::can_access`]
+    /// cannot refuse one.
+    pub fn can_access_all_models(&self, snapshot: &super::AisixSnapshot) -> bool {
+        self.allow_all_models
+            || match &self.allowed_model_ids {
+                Some(ids) => ids.iter().any(|id| {
+                    snapshot
+                        .models
+                        .get_by_id(id)
+                        .is_some_and(|m| m.value.name() == "*")
+                }),
+                None => self.allowed_models.iter().any(|n| n == "*"),
+            }
+    }
+
     /// The limits this key carries for one MCP server, named as it is
     /// registered (the `<server>` namespace of a `<server>__<tool>` call).
     /// `None` when the key sets no limit for that server.
@@ -780,6 +795,26 @@ mod tests {
             serde_json::from_str(r#"{"key_hash":"h","allowed_model_ids":["m-1"]}"#).unwrap();
         assert!(k.can_access(&snap, "gpt-4o"));
         assert!(!k.can_access(&snap, "claude-sonnet"));
+    }
+
+    #[test]
+    fn a_key_is_unrestricted_only_when_no_name_could_be_refused() {
+        let snap = snapshot_with_models(&[("m-all", "*"), ("m-1", "my-*")]);
+        for (grant, all) in [
+            (r#""allow_all_models":true"#, true),
+            (r#""allowed_models":["a","*"]"#, true),
+            (r#""allowed_model_ids":["m-1","m-all"]"#, true),
+            (r#""allowed_models":["my-*"]"#, false),
+            (
+                r#""allowed_models":["*"],"allowed_model_ids":["m-1"]"#,
+                false,
+            ),
+            (r#""allowed_model_ids":["m-gone"]"#, false),
+        ] {
+            let key: ApiKey =
+                serde_json::from_str(&format!(r#"{{"key_hash":"h",{grant}}}"#)).unwrap();
+            assert_eq!(key.can_access_all_models(&snap), all, "{grant}");
+        }
     }
 
     #[test]

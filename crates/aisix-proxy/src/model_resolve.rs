@@ -166,6 +166,50 @@ pub(crate) fn wildcard_upstream_model(row: &Model, requested: &str) -> Option<St
     Some(resolve_upstream_model_name(row, &capture))
 }
 
+/// Whether `requested` is a model name `key` may call: [`resolve_model`]
+/// finds a Model for it and the key's grant covers it. For a name met inside
+/// a request rather than the one it addresses, so nothing is noted.
+pub(crate) fn key_may_call(
+    snapshot: &AisixSnapshot,
+    key: &aisix_core::ApiKey,
+    requested: &str,
+) -> bool {
+    key.can_access(snapshot, requested)
+        && (snapshot.models.get_by_name(requested).is_some()
+            || best_wildcard_row(snapshot, requested).is_some())
+}
+
+/// Whether `key` may call some Model that provider key `provider_key_id`
+/// serves as `upstream`. A wildcard row serves it under the alias its
+/// pattern gives that upstream name.
+pub(crate) fn key_may_call_upstream(
+    snapshot: &AisixSnapshot,
+    key: &aisix_core::ApiKey,
+    provider_key_id: &str,
+    upstream: &str,
+) -> bool {
+    snapshot.models.entries().into_iter().any(|entry| {
+        let model = &entry.value;
+        if model.is_routing()
+            || model.is_ensemble()
+            || model.is_semantic()
+            || model.provider_key_id.as_deref() != Some(provider_key_id)
+        {
+            return false;
+        }
+        let template = model.model_name.as_deref();
+        if !model.display_name.contains('*') || template.is_some_and(|t| !t.contains('*')) {
+            return template == Some(upstream) && key.can_access(snapshot, &model.display_name);
+        }
+        wildcard_capture(template.unwrap_or("*"), upstream).is_some_and(|capture| {
+            let alias = model.display_name.replacen('*', &capture, 1);
+            key.can_access(snapshot, &alias)
+                && snapshot.models.get_by_name(&alias).is_none()
+                && best_wildcard_row(snapshot, &alias).is_some_and(|(row, _)| row.id == entry.id)
+        })
+    })
+}
+
 /// Concrete upstream model id for a wildcard match: substitute the captured
 /// segment into the `model_name` template's `*`, keep the template as-is when it
 /// has no `*` (a fixed upstream for every match), or send the captured segment

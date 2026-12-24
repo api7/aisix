@@ -734,7 +734,9 @@ shutdown:
 # `id_signing_key` resource; without either, the files, batches,
 # fine-tuning and videos endpoints answer 503. The same secret seals the
 # reasoning state a translated `/v1/responses` turn hands the client to
-# replay; without it that state is not carried. Changing it invalidates every
+# replay; without it that state is not carried. It seals the response ids
+# `/v1/responses` returns in the same way; without it they are the
+# provider's own and work for any key. Changing it invalidates every
 # id handed out under the old one, and the state carried by ongoing
 # conversations. A secret — set it through the environment rather
 # than this file:

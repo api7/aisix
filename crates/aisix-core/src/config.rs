@@ -118,8 +118,9 @@ pub struct Config {
     /// gateway serving the same callers. Unset, and without that resource,
     /// the files, batches, fine-tuning and videos endpoints answer 503. It also
     /// seals the reasoning state a translated `/v1/responses` turn hands the
-    /// client to replay; without it that state is not carried. A secret:
-    /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
+    /// client to replay, and the response ids that endpoint returns; without
+    /// it that state is not carried and those ids are the provider's own. A
+    /// secret: supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
     /// Keys the loaded file or environment carried that name no setting:
