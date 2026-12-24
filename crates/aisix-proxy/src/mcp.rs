@@ -420,6 +420,9 @@ async fn dispatch(
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
+    if let Err(err) = crate::json_admission::admit(state, "/mcp", &bytes) {
+        return err.into_response();
+    }
 
     let peek = serde_json::from_slice::<JsonRpcPeek>(&bytes).ok();
 
@@ -941,6 +944,11 @@ async fn dispatch(
     // the service; the proxy-level read above already enforced the same
     // limit, so the two layers can never disagree.
     let service = aisix_mcp::streamable_http_service(gateway, state.request_body_limit_bytes);
+    // The gateway below parses the request again on a task of its own, which
+    // can outlive this one by a moment when the caller hangs up.
+    if let Some(charge) = crate::attribution::json_charge() {
+        parts.extensions.insert(charge);
+    }
     let request = Request::from_parts(parts, Body::from(bytes));
     // `StreamableHttpService` is a tower service that dispatches on method and
     // never fails (`Error = Infallible`); map its boxed body back to axum's.

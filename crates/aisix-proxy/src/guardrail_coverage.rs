@@ -233,14 +233,14 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
 ];
 
 /// The router's `.fallback(...)` seat, which has no path literal of its own.
-const FALLBACK_SURFACE: &str = "<fallback>";
+pub(crate) const FALLBACK_SURFACE: &str = "<fallback>";
 
 /// Pull every surface `build_router` mounts out of its own source: the
 /// `.route("<path>", ...)` literals, plus the `.fallback(...)` seat.
 ///
 /// Scoped to the function body so unrelated `.route(` calls elsewhere in
 /// `lib.rs` (tests, doc examples) cannot pad the census.
-fn mounted_surfaces() -> BTreeSet<String> {
+pub(crate) fn mounted_surfaces() -> BTreeSet<String> {
     let start = ROUTER_SRC
         .find("pub fn build_router(")
         .expect("build_router must exist in lib.rs");
@@ -321,7 +321,7 @@ fn posture_covers_every_mounted_surface() {
 // that blocks unconditionally, and require an actual refusal.
 // ---------------------------------------------------------------------------
 
-const CALLER: &str = "sk-census-caller";
+pub(crate) const CALLER: &str = "sk-census-caller";
 const CENSUS_SIGNING_SECRET: &str = "census-signing-secret-0123456789abcdef";
 
 /// A file id the census caller uploaded, as the gateway would have handed
@@ -354,7 +354,7 @@ export function checkInput() {
 }
 "#;
 
-fn cfg() -> ProxyConfig {
+pub(crate) fn cfg() -> ProxyConfig {
     ProxyConfig {
         addr: "127.0.0.1:0".into(),
         request_body_limit_bytes: 1_048_576,
@@ -373,7 +373,7 @@ fn cfg() -> ProxyConfig {
 /// needs (key, models, MCP server, A2A agent) and reach its guardrail gate.
 /// The upstreams deliberately point nowhere: a surface that reaches one has
 /// already failed the test.
-fn census_snapshot() -> AisixSnapshot {
+pub(crate) fn census_snapshot() -> AisixSnapshot {
     let snap = AisixSnapshot::new();
 
     let key: ApiKey = serde_json::from_value(serde_json::json!({
@@ -479,7 +479,7 @@ fn census_snapshot() -> AisixSnapshot {
 /// A hub with the two provider bridges the fixtures name. `/v1/embeddings`
 /// resolves its bridge BEFORE the guardrail gate, so a bare hub would answer
 /// 503 and the census would never reach the check it exists to make.
-fn census_hub() -> Arc<aisix_gateway::Hub> {
+pub(crate) fn census_hub() -> Arc<aisix_gateway::Hub> {
     let hub = Arc::new(aisix_gateway::Hub::new());
     hub.register_specialized(
         "openai",

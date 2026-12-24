@@ -339,6 +339,8 @@ pub(crate) fn error_class(err: &ProxyError) -> &'static str {
         ProxyError::SemanticDecisionFailed { .. } => "semantic_decision_failed",
         // Same reason: a missing deployment secret, not a generic fault.
         ProxyError::IdSigningKeyUnavailable => "id_signing_key_unavailable",
+        // Same reason: requests the gateway had no memory for.
+        ProxyError::RequestMemoryUnavailable { .. } => "request_memory_unavailable",
         other => other.kind(),
     }
 }
@@ -542,6 +544,18 @@ pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
         } => format!(
             "{err}: background health checks marked every candidate unhealthy ({unhealthy_candidates} checked)"
         ),
+        ProxyError::RequestMemoryUnavailable {
+            needed_bytes,
+            charged_bytes,
+            limit_bytes,
+        } => {
+            let [needed, charged, limit] =
+                [needed_bytes, charged_bytes, limit_bytes].map(|b| crate::error::mib_needed(*b));
+            format!(
+                "{err} (it needs about {needed} MiB, and the requests in flight are charged \
+                 {charged} of {limit} MiB)"
+            )
+        }
         _ => err.to_string(),
     };
     (error_class(err), sanitize_error_message(&message))
@@ -692,6 +706,8 @@ pub(crate) fn attempt_reached_upstream(err: &ProxyError) -> bool {
         | ProxyError::BudgetExceeded(_)
         | ProxyError::BudgetUnverified
         | ProxyError::RequestTooLarge { .. }
+        | ProxyError::RequestMemoryExceeded { .. }
+        | ProxyError::RequestMemoryUnavailable { .. }
         | ProxyError::RateLimit(_)
         | ProxyError::PolicyRateLimit { .. } => false,
     }

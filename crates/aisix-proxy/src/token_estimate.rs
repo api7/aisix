@@ -138,6 +138,9 @@ pub enum PromptInput {
 pub struct Estimator {
     model: String,
     input: std::sync::Arc<PromptInput>,
+    /// A count on the pool finishes, and holds the request until then, even
+    /// when the request it is for is gone.
+    _charge: Option<std::sync::Arc<crate::json_admission::JsonCharge>>,
 }
 
 /// Outcome of [`fill_missing`]: the (possibly filled) token counts and
@@ -156,6 +159,7 @@ impl Estimator {
         Self {
             model: model.into(),
             input: std::sync::Arc::new(input),
+            _charge: crate::attribution::json_charge(),
         }
     }
 

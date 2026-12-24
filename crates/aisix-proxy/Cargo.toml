@@ -68,6 +68,10 @@ base64.workspace = true
 # `GET /v1/videos/:id/content` (already in the tree via reqwest).
 url.workspace = true
 percent-encoding.workspace = true
+# Crosses long strings when a JSON body is scanned before it is parsed.
+memchr = "2"
+# The content types axum's `Json` accepts, checked before the body is read.
+mime = "0.3"
 # Per-request weighted-random target selection in `routing::weighted_pick`.
 # `thread_rng()` gives proper per-request entropy that converges to the
 # configured weights over a finite sample (fix for #197 — the prior
@@ -104,6 +108,9 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # [dependencies] so the /v1/messages handler can use their primitives
 # in non-test builds too.
 wiremock.workspace = true
+# `request_body_memory` measures requests converted for every provider.
+aisix-provider-bedrock = { path = "../aisix-provider-bedrock" }
+aisix-provider-vertex = { path = "../aisix-provider-vertex" }
 # Captures the auth-denial log lines so their per-request fields are pinned.
 tracing-subscriber.workspace = true
 # The budget-gate boundary test loads a real `aisix_core::Config` from

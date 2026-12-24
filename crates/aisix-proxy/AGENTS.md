@@ -242,8 +242,8 @@ telemetry, so the two can't drift apart):
   `next.run(request)` (see `enforce_request_body_limit`). These run ahead of
   authentication, so they pass `api_key_id: None`.
 - **Extractor rejections a handler unwraps at its top** — the
-  `Result<Json<T>, JsonRejection>` / `Result<Bytes, BytesRejection>` parameters.
-  Auth already ran here, so pass the key id.
+  `Result<AdmittedJson<T>, ProxyError>` / `Result<AdmittedBytes, ProxyError>`
+  parameters. Auth already ran here, so pass the key id.
 
 Authentication denials are the one early exit that writes its own line: the
 `AuthenticatedKey` extractor emits it, and records the request metrics, on

@@ -64,6 +64,7 @@ use crate::auth::AuthenticatedKey;
 use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::json_admission::AdmittedJson;
 use crate::state::ProxyState;
 use crate::usage_attr::total_tokens_with_cache;
 
@@ -76,7 +77,7 @@ pub async fn messages(
     State(state): State<ProxyState>,
     auth: Result<AuthenticatedKey, ProxyError>,
     client: ClientContext,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    body: Result<AdmittedJson<Value>, ProxyError>,
 ) -> Response {
     // Catch extractor rejections (auth fail / malformed JSON) HERE
     // and re-wrap as Anthropic envelope. Without this, axum's default
@@ -88,15 +89,12 @@ pub async fn messages(
         Err(e) => return e.into_anthropic_response(),
     };
     let started = Instant::now();
-    let Json(mut body) = match body {
+    let AdmittedJson(mut body) = match body {
         Ok(j) => j,
-        Err(rej) => {
-            // Classify the body-extractor failure (malformed JSON vs
-            // 413 cap vs transport read error) via the shared helper so
-            // /v1/messages and /v1/messages/count_tokens stay in lockstep
-            // on the discrimination rules, then answer through `reject`,
-            // which renders the Anthropic-shape envelope the Claude SDK
-            // can parse (#336) and emits the access log + metrics.
+        Err(err) => {
+            // Answer through `reject`, which renders the Anthropic-shape
+            // envelope the Claude SDK can parse (#336) and emits the
+            // access log + metrics.
             return crate::reject::reject_before_dispatch(
                 &state,
                 "POST",
@@ -105,7 +103,7 @@ pub async fn messages(
                 Some(&auth.entry.id),
                 started,
                 crate::reject::Envelope::Anthropic,
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };

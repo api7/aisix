@@ -68,6 +68,7 @@ mod images;
 mod images_edits;
 mod job_ids;
 mod jobs;
+mod json_admission;
 mod json_splice;
 mod jwt;
 mod jwt_index;
@@ -128,6 +129,7 @@ pub use health::{
     HealthTracker, LivezState, ModelRuntimeStatusTracker, RuntimeStatus, RuntimeStatusSnapshot,
 };
 pub use held_content::holdback_bytes;
+pub use json_admission::JsonMemory;
 pub use request_body_account::in_flight_request_bodies;
 pub use request_id::DownstreamScheme;
 pub use state::{CacheBackends, ProxyState, SemanticRedisCell};

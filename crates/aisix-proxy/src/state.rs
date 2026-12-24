@@ -319,6 +319,9 @@ pub struct ProxyStateInner {
     /// no-exporters case = empty snapshot table = no spawned tasks).
     pub otlp_fan_out: OtlpHttpFanOut,
     pub request_body_limit_bytes: usize,
+    /// What the parsed JSON bodies in flight are charged of the process's
+    /// memory. One for every listener and worker, like the rest of the state.
+    pub json_memory: Arc<crate::json_admission::JsonMemory>,
     /// Pre-parsed `proxy.real_ip` config for resolving the downstream
     /// client IP on each request (#492). Default = trust nothing → the
     /// logged source IP is the immediate TCP peer.
@@ -489,6 +492,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            json_memory: Arc::default(),
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -549,6 +553,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            json_memory: Arc::default(),
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -623,6 +628,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            json_memory: Arc::default(),
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id

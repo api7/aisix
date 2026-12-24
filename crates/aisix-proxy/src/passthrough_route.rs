@@ -646,6 +646,8 @@ async fn dispatch(
                     &auth,
                 )
             })?;
+    crate::json_admission::admit(state, ENDPOINT_LABEL, &body_bytes)
+        .map_err(|err| RouteError::of(err, &auth))?;
     // Guardrail chain for this route (+ the caller's key/team/env scopes).
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: route_id,

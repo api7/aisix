@@ -38,6 +38,7 @@ use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::decisions_convert::{self as convert, DecisionUsage, Json};
 use crate::error::ProxyError;
+use crate::json_admission::AdmittedBytes;
 use crate::operation::Surface;
 use crate::state::ProxyState;
 
@@ -109,19 +110,18 @@ pub async fn systemone(
     client: ClientContext,
     req: axum::extract::Request,
 ) -> Response {
-    let limit = state.request_body_limit_bytes;
     let body = if is_multipart(req.headers()) {
         match axum::extract::Multipart::from_request(req, &()).await {
-            Ok(form) => systemone_form(form, limit).await,
+            Ok(form) => systemone_form(form, &state).await,
             Err(rej) => Err(ProxyError::InvalidRequest(format!(
                 "invalid multipart body: {}",
                 rej.body_text()
             ))),
         }
     } else {
-        Bytes::from_request(req, &())
+        AdmittedBytes::from_request(req, &state)
             .await
-            .map_err(|rej| crate::error::proxy_error_from_bytes_rejection(rej, limit))
+            .map(|AdmittedBytes(body)| body)
     };
     handle(&SYSTEMONE, state, auth, client, body).await
 }
@@ -130,11 +130,9 @@ pub async fn decisions(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<AdmittedBytes, ProxyError>,
 ) -> Response {
-    let body = body.map_err(|rej| {
-        crate::error::proxy_error_from_bytes_rejection(rej, state.request_body_limit_bytes)
-    });
+    let body = body.map(|AdmittedBytes(body)| body);
     handle(&DECISIONS, state, auth, client, body).await
 }
 
@@ -153,11 +151,13 @@ fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
 const FORM_REQUEST_PART: &str = "request";
 
 /// The JSON request a multipart `/v1/systemone` body carries, each asset
-/// that names a part inlined as base64.
+/// that names a part inlined as base64. Admitted as it was sent: inlining
+/// adds text to the document and next to no values.
 async fn systemone_form(
     mut form: axum::extract::Multipart,
-    limit: usize,
+    state: &ProxyState,
 ) -> Result<Bytes, ProxyError> {
+    let limit = state.request_body_limit_bytes;
     let read_error = |e| crate::error::proxy_error_from_multipart(e, limit, "multipart read error");
     let mut request: Vec<Bytes> = Vec::new();
     let mut files: Vec<(String, Bytes)> = Vec::new();
@@ -176,6 +176,7 @@ async fn systemone_form(
             "a multipart body needs exactly one `{FORM_REQUEST_PART}` part holding the JSON request"
         )));
     };
+    crate::json_admission::admit(state, SYSTEMONE.path, request)?;
     let doc = serde_json::from_slice::<Json>(request).map_err(|_| {
         invalid(format!(
             "the `{FORM_REQUEST_PART}` part must hold a JSON request"

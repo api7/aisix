@@ -85,6 +85,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::{not_implemented_response, ProxyError};
+use crate::json_admission::AdmittedJson;
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
 
@@ -1661,7 +1662,7 @@ pub async fn create_video(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    body: Result<Json<VideoCreateBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<AdmittedJson<VideoCreateBody>, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let telemetry = Telemetry {
@@ -1675,15 +1676,8 @@ pub async fn create_video(
         duration_spans_body: false,
     };
     let body = match body {
-        Ok(Json(b)) => b,
-        Err(rej) => {
-            // Same discriminate-then-map convention as embeddings (#401):
-            // a missing `model`/`prompt` must be a 400 OpenAI-shaped
-            // invalid_request_error, not axum's stock 422.
-            let err =
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes);
-            return telemetry.finish_without_target(err, None);
-        }
+        Ok(AdmittedJson(b)) => b,
+        Err(err) => return telemetry.finish_without_target(err, None),
     };
     let model_name = body.model.clone();
 

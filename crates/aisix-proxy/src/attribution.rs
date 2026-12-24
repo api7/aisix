@@ -445,6 +445,8 @@ impl LineTokens {
 
 #[derive(Default)]
 struct Cell {
+    /// See [`hold_json_charge`].
+    json_charge: Option<Arc<crate::json_admission::JsonCharge>>,
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
     /// Overrides recorded by dispatch, keyed by both the target model and key.
@@ -1054,6 +1056,7 @@ impl RequestAttribution {
         let sizes = self.body_sizes(cell.head_written);
         let span = cell.request_span.clone();
         let body_end_e2e = cell.body_end_e2e.take();
+        cell.json_charge = None;
         drop(cell);
         if let Some(line) = line {
             write_line(line, sizes, span);
@@ -1333,6 +1336,23 @@ pub(crate) fn note_cache_hit_entry(entry: &Model, hit_layer: &'static str) {
 /// What the current request has resolved, or `None` outside a request.
 pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
+}
+
+/// Keep what the request's parsed body is charged until the request is over
+/// ([`RequestAttribution::finish`]): its response delivered or dropped, or its
+/// handler dropped before there was one. A streamed response counts to its
+/// end, since a token count can parse the request again there.
+pub(crate) fn hold_json_charge(charge: crate::json_admission::JsonCharge) {
+    let _ = CURRENT.try_with(|a| a.lock().json_charge = Some(Arc::new(charge)));
+}
+
+/// The request's charge, for work that can hold its parsed body after the
+/// request is over.
+pub(crate) fn json_charge() -> Option<Arc<crate::json_admission::JsonCharge>> {
+    CURRENT
+        .try_with(|a| a.lock().json_charge.clone())
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {

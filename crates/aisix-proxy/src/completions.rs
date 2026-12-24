@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::{not_implemented_response, ProxyError};
+use crate::json_admission::AdmittedJson;
 use crate::state::ProxyState;
 
 /// Per-request payload from a successful dispatch — carries the
@@ -125,19 +126,17 @@ pub async fn completions(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    // Result-wrapped so an extractor-layer 413 (chunked body over the
-    // cap) maps to the OpenAI envelope instead of axum's stock
-    // text/plain rejection — same discriminate-then-map pattern as
-    // chat.rs / messages.rs.
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    // Result-wrapped so a body the extractor refuses is answered in the
+    // OpenAI envelope and leaves an access-log line, below.
+    body: Result<AdmittedJson<Value>, ProxyError>,
 ) -> Response {
     let started = Instant::now();
-    let Json(body) = match body {
+    let AdmittedJson(body) = match body {
         Ok(json) => json,
         // Answer through `reject` so the refusal still produces the access
         // log line + request metrics the handler tail emits for a served
         // request — the tail it never reaches.
-        Err(rej) => {
+        Err(err) => {
             return crate::reject::reject_before_dispatch(
                 &state,
                 "POST",
@@ -146,7 +145,7 @@ pub async fn completions(
                 Some(&auth.entry.id),
                 started,
                 crate::reject::Envelope::OpenAi,
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };

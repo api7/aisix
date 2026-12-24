@@ -44,7 +44,6 @@ pub(crate) use target::upstream_base;
 
 use aisix_gateway::ChatFormat;
 use aisix_obs::AccessLog;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
@@ -56,6 +55,7 @@ use std::time::{Duration, Instant};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::json_admission::AdmittedJson;
 use crate::responses_affinity::ContextAffinity;
 use crate::state::ProxyState;
 use target::{Answer, Attempt, Counted};
@@ -166,7 +166,7 @@ pub async fn count_tokens(
     State(state): State<ProxyState>,
     auth: Result<AuthenticatedKey, ProxyError>,
     client: ClientContext,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<AdmittedJson<Value>, ProxyError>,
 ) -> Response {
     // Auth / body-extractor rejections must render the Anthropic-shape
     // envelope so the Claude SDK's parser recognises them (#336) — same
@@ -177,21 +177,21 @@ pub async fn count_tokens(
     };
     let started = Instant::now();
     match body {
-        Ok(Json(body)) => {
+        Ok(AdmittedJson(body)) => {
             let request = CountRequest {
                 body,
                 payload: Payload::Messages,
             };
             serve(&state, auth, client, request, started).await
         }
-        Err(rej) => reject_body(
+        Err(err) => reject_body(
             &state,
             &auth,
             &client,
             started,
             MESSAGES_ENDPOINT,
             crate::reject::Envelope::Anthropic,
-            rej,
+            err,
         ),
     }
 }
@@ -201,11 +201,11 @@ pub async fn input_tokens(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<AdmittedJson<Value>, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     match body {
-        Ok(Json(mut body)) => {
+        Ok(AdmittedJson(mut body)) => {
             // Before anything reads the body, as on `/v1/responses`.
             let affinity = ContextAffinity::unwrap_request(&mut body);
             let request = CountRequest {
@@ -214,14 +214,14 @@ pub async fn input_tokens(
             };
             serve(&state, auth, client, request, started).await
         }
-        Err(rej) => reject_body(
+        Err(err) => reject_body(
             &state,
             &auth,
             &client,
             started,
             RESPONSES_ENDPOINT,
             crate::reject::Envelope::OpenAi,
-            rej,
+            err,
         ),
     }
 }
@@ -251,7 +251,7 @@ fn reject_body(
     started: Instant,
     endpoint: &'static str,
     envelope: crate::reject::Envelope,
-    rejection: JsonRejection,
+    err: ProxyError,
 ) -> Response {
     crate::reject::reject_before_dispatch(
         state,
@@ -261,7 +261,7 @@ fn reject_body(
         Some(&auth.entry.id),
         started,
         envelope,
-        crate::error::proxy_error_from_json_rejection(rejection, state.request_body_limit_bytes),
+        err,
     )
 }
 

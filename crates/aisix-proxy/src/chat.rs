@@ -29,7 +29,6 @@ use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::{Stream, StreamExt};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -43,6 +42,7 @@ use crate::chunk_window::{capture_held, push_captured, window_tool_scan, ChoiceT
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
+use crate::json_admission::AdmittedJson;
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 
@@ -260,26 +260,17 @@ pub async fn chat_completions(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    // Issue #324: catch the JSON-extractor rejection here so we can
-    // map it to OpenAI's documented 400 invalid_request_error wire
-    // shape. Axum's `Json<T>` extractor returns 422 on JsonDataError
-    // (valid-JSON-but-missing-required-field, e.g. no `model`),
-    // which diverges from OpenAI — every SDK that branches on 400
-    // vs 422 sees different semantics here than it does talking to
-    // api.openai.com. Same discriminate-then-map pattern as
-    // messages.rs (#336) which already handles this for /v1/messages.
-    body: Result<Json<ChatFormat>, axum::extract::rejection::JsonRejection>,
+    body: Result<AdmittedJson<ChatFormat>, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let method = "POST";
     let path = "/v1/chat/completions";
     let mut req = match body {
-        Ok(Json(r)) => r,
-        // Classify the body-extractor failure (malformed JSON vs 413 cap
-        // vs transport read error) via the shared helper, then answer
-        // through `reject` so the rejection lands in the access log and
-        // the request metrics like every other terminal path here.
-        Err(rej) => {
+        Ok(AdmittedJson(r)) => r,
+        // Answer the body extractor's failure through `reject` so it lands
+        // in the access log and the request metrics like every other
+        // terminal path here.
+        Err(err) => {
             return crate::reject::reject_before_dispatch(
                 &state,
                 method,
@@ -288,7 +279,7 @@ pub async fn chat_completions(
                 Some(&auth.entry.id),
                 started,
                 crate::reject::Envelope::OpenAi,
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };

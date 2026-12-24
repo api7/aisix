@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::{not_implemented_response, ProxyError};
+use crate::json_admission::AdmittedJson;
 use crate::state::ProxyState;
 
 /// The request body accepted by `POST /v1/embeddings`.
@@ -184,25 +185,16 @@ pub async fn embeddings(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    // Issue #401 (follow-up to #324): catch the JSON-extractor
-    // rejection here so we can map it to OpenAI's documented 400
-    // invalid_request_error wire shape. Axum's `Json<T>` extractor
-    // returns 422 on JsonDataError (valid-JSON-but-missing-required-
-    // field, e.g. no `model` / no `input`), which diverges from
-    // OpenAI — every SDK that branches on 400 vs 422 sees different
-    // semantics here than it does talking to api.openai.com. Same
-    // discriminate-then-map pattern chat.rs uses for #324.
-    body: Result<Json<EmbeddingRequestBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<AdmittedJson<EmbeddingRequestBody>, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
     let body = match body {
-        Ok(Json(b)) => b,
-        // Classification stays in the shared helper so this route can't
-        // drift from its siblings on the 413-vs-400 rules; `reject` gives
-        // the refusal the same access log + metrics a served request gets.
-        Err(rej) => {
+        Ok(AdmittedJson(b)) => b,
+        // `reject` gives the refusal the same access log + metrics a served
+        // request gets.
+        Err(err) => {
             return crate::reject::reject_before_dispatch(
                 &state,
                 "POST",
@@ -211,7 +203,7 @@ pub async fn embeddings(
                 Some(&api_key_id),
                 started,
                 crate::reject::Envelope::OpenAi,
-                crate::error::proxy_error_from_json_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };

@@ -14,7 +14,10 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
+use crate::{
+    auth::AuthenticatedKey, client_ip::ClientContext, json_admission::AdmittedJson, ProxyError,
+    ProxyState,
+};
 
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
@@ -159,19 +162,14 @@ pub(crate) async fn entry(
             None,
         );
     }
-    let body = match Json::<Value>::from_request(
+    let body = match AdmittedJson::<Value>::from_request(
         axum::extract::Request::from_parts(parts, raw_body),
         &state,
     )
     .await
     {
-        Ok(Json(body)) => body,
-        Err(e) => {
-            return reject(crate::error::proxy_error_from_json_rejection(
-                e,
-                state.request_body_limit_bytes,
-            ))
-        }
+        Ok(AdmittedJson(body)) => body,
+        Err(err) => return reject(err),
     };
     let model = match model.as_deref() {
         Ok(m) => m,

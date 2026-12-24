@@ -71,6 +71,7 @@ use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::job_ids::{IdSigner, Owner, OWNER_METADATA_KEY};
+use crate::json_admission::AdmittedBytes;
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
 
@@ -1349,16 +1350,13 @@ pub(crate) async fn create_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    // Result-wrapped so an extractor-layer 413 (chunked body over the
-    // cap) maps to the OpenAI envelope instead of axum's stock
-    // text/plain rejection — see completions.rs.
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<AdmittedBytes, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let body = match body {
-        Ok(bytes) => bytes,
+        Ok(AdmittedBytes(bytes)) => bytes,
         // Answer through `reject` — see completions.rs.
-        Err(rej) => {
+        Err(err) => {
             return crate::reject::reject_before_dispatch(
                 &state,
                 "POST",
@@ -1367,7 +1365,7 @@ pub(crate) async fn create_batch(
                 Some(&auth.entry.id),
                 started,
                 crate::reject::Envelope::OpenAi,
-                crate::error::proxy_error_from_bytes_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };
@@ -1659,16 +1657,13 @@ pub(crate) async fn create_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
-    // Result-wrapped so an extractor-layer 413 (chunked body over the
-    // cap) maps to the OpenAI envelope instead of axum's stock
-    // text/plain rejection — see completions.rs.
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Result<AdmittedBytes, ProxyError>,
 ) -> Response {
     let started = Instant::now();
     let body = match body {
-        Ok(bytes) => bytes,
+        Ok(AdmittedBytes(bytes)) => bytes,
         // Answer through `reject` — see completions.rs.
-        Err(rej) => {
+        Err(err) => {
             return crate::reject::reject_before_dispatch(
                 &state,
                 "POST",
@@ -1677,7 +1672,7 @@ pub(crate) async fn create_ft_job(
                 Some(&auth.entry.id),
                 started,
                 crate::reject::Envelope::OpenAi,
-                crate::error::proxy_error_from_bytes_rejection(rej, state.request_body_limit_bytes),
+                err,
             );
         }
     };

@@ -377,6 +377,24 @@ pub enum ProxyError {
     /// when the inbound `Content-Length` exceeds the configured cap.
     #[error("request body exceeds {limit_bytes}-byte limit")]
     RequestTooLarge { limit_bytes: usize },
+    /// The request's JSON alone is estimated to take more memory once parsed
+    /// than all requests together may (`json_admission`). A 413 like
+    /// [`Self::RequestTooLarge`]: sent again as it is, it is refused again.
+    #[error(
+        "request body holds too many JSON values: parsed, it needs about {} MiB of memory, \
+         and this gateway allows {} MiB",
+        mib_needed(*needed_bytes),
+        limit_bytes / MIB
+    )]
+    RequestMemoryExceeded { needed_bytes: u64, limit_bytes: u64 },
+    /// The request's JSON would fit alone, and does not beside the requests
+    /// in flight.
+    #[error("the gateway has no memory free to parse a request body this complex; retry shortly")]
+    RequestMemoryUnavailable {
+        needed_bytes: u64,
+        charged_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
     /// A policy-layer rate-limit rejection carrying the offending
@@ -394,6 +412,12 @@ pub enum ProxyError {
     },
     #[error(transparent)]
     Bridge(#[from] BridgeError),
+}
+
+const MIB: u64 = 1024 * 1024;
+
+pub(crate) fn mib_needed(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB)
 }
 
 /// Failure tags for the two refusals the PROXY itself raises on a
@@ -532,7 +556,10 @@ impl ProxyError {
             ProxyError::ContentFiltered { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             ProxyError::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::BudgetUnverified => StatusCode::SERVICE_UNAVAILABLE,
-            ProxyError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ProxyError::RequestTooLarge { .. } | ProxyError::RequestMemoryExceeded { .. } => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            ProxyError::RequestMemoryUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::PolicyRateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Bridge(b) => {
@@ -582,7 +609,12 @@ impl ProxyError {
             ProxyError::IdSigningKeyUnavailable => "api_error",
             ProxyError::InvalidRequest(_) => "invalid_request_error",
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
-            ProxyError::RequestTooLarge { .. } => "invalid_request_error",
+            ProxyError::RequestTooLarge { .. } | ProxyError::RequestMemoryExceeded { .. } => {
+                "invalid_request_error"
+            }
+            // The gateway's own shortage; `error.code` carries the
+            // distinction.
+            ProxyError::RequestMemoryUnavailable { .. } => "api_error",
             ProxyError::ProviderUnavailable => "provider_unavailable",
             // A gateway-side dependency failed, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -634,6 +666,9 @@ impl ProxyError {
             ProxyError::AllCandidatesUnavailable {
                 retry_after_secs, ..
             } => *retry_after_secs,
+            ProxyError::RequestMemoryUnavailable { .. } => {
+                Some(crate::json_admission::RETRY_AFTER_SECS)
+            }
             // Source the Retry-After header from the same value the 429
             // body carries (prd-09b §5.8 retry_after_seconds), so the
             // header and body agree — SDKs back off on the header.
@@ -751,6 +786,10 @@ impl ProxyError {
             ProxyError::JobObjectNotFound(_) => env.with_code("not_found"),
             ProxyError::JobListForbidden(_) => env.with_code("list_not_supported"),
             ProxyError::IdSigningKeyUnavailable => env.with_code("id_signing_key_unavailable"),
+            ProxyError::RequestMemoryExceeded { .. } => env.with_code("request_memory_exceeded"),
+            ProxyError::RequestMemoryUnavailable { .. } => {
+                env.with_code("request_memory_unavailable")
+            }
             // Same stable-code convention, for the one distinction a
             // caller cannot make from `error.type`: `content_filter`
             // covers both a policy refusal and a fail-closed row that
@@ -1187,43 +1226,19 @@ impl ProxyError {
     }
 }
 
-/// Map an axum `JsonRejection` (the body-extractor failure on a POST
-/// handler) onto the internal [`ProxyError`] taxonomy. The caller
-/// decides the wire envelope (`into_response` for OpenAI shape /
-/// `into_anthropic_response` for the Anthropic shape) — this helper
-/// only classifies the failure.
+/// Map a body that did not parse as the request the route takes onto the
+/// internal [`ProxyError`] taxonomy. The caller decides the wire envelope
+/// (`into_response` for OpenAI shape / `into_anthropic_response` for the
+/// Anthropic shape) — this helper only classifies the failure.
 ///
-/// Shared by `/v1/messages` and `/v1/messages/count_tokens` so the two
-/// Anthropic-protocol handlers can't drift on the discrimination rules
-/// below:
-///
-/// - `BytesRejection` is a composite rejection whose inner
-///   `FailedToBufferBody` has two variants: `LengthLimitError`
-///   (`413 PAYLOAD_TOO_LARGE` — the configured body cap was exceeded
-///   during read; the chunked / no-Content-Length case the
-///   `enforce_request_body_limit` middleware can't catch up front) and
-///   `UnknownBodyError` (`400 BAD_REQUEST` — a transport-side body-read
-///   failure, e.g. peer reset mid-body). They MUST map to
-///   `RequestTooLarge` vs `InvalidRequest` respectively, because the
-///   Anthropic SDK's non-retriable-cap branch assumes a true cap hit —
-///   mislabelling a transport failure as `request_too_large` breaks it.
-///   Discriminate via the rejection's own `.status()`.
-/// - `JsonRejection` is `#[non_exhaustive]`, so the fallback arm catches
-///   today's `JsonDataError` / `JsonSyntaxError` / `MissingJsonContentType`
-///   AND any future variant axum adds, defaulting to a 400
-///   `invalid_request_error` until each gets an explicit policy.
+/// `JsonRejection` is `#[non_exhaustive]`, so the fallback arm catches
+/// today's `JsonSyntaxError` AND any future variant axum adds, defaulting to
+/// a 400 `invalid_request_error` until each gets an explicit policy.
 pub(crate) fn proxy_error_from_json_rejection(
     rej: axum::extract::rejection::JsonRejection,
-    limit_bytes: usize,
 ) -> ProxyError {
     use axum::extract::rejection::JsonRejection;
     match rej {
-        JsonRejection::BytesRejection(inner) if inner.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            ProxyError::RequestTooLarge { limit_bytes }
-        }
-        JsonRejection::BytesRejection(_) => {
-            ProxyError::InvalidRequest("failed to read request body".into())
-        }
         // Valid JSON whose value does not fit the request type: name the
         // field it failed at (`messages[0].content: ...`, `max_tokens:
         // invalid value: integer `-1`, expected u32`) rather than leave the
@@ -1239,9 +1254,16 @@ pub(crate) fn proxy_error_from_json_rejection(
     }
 }
 
-/// [`proxy_error_from_json_rejection`]'s sibling for handlers that take
-/// the raw `Bytes` extractor (batches / fine-tuning): same 413-vs-400
-/// discrimination, no JSON layer.
+/// Map a body the extractor could not read. `FailedToBufferBody` has two
+/// variants: `LengthLimitError` (`413 PAYLOAD_TOO_LARGE` — the configured
+/// body cap was exceeded during read; the chunked / no-Content-Length case
+/// the `enforce_request_body_limit` middleware can't catch up front) and
+/// `UnknownBodyError` (`400 BAD_REQUEST` — a transport-side body-read
+/// failure, e.g. peer reset mid-body). They MUST map to `RequestTooLarge` vs
+/// `InvalidRequest` respectively, because the Anthropic SDK's
+/// non-retriable-cap branch assumes a true cap hit — mislabelling a
+/// transport failure as `request_too_large` breaks it. Discriminate via the
+/// rejection's own `.status()`.
 pub(crate) fn proxy_error_from_bytes_rejection(
     rej: axum::extract::rejection::BytesRejection,
     limit_bytes: usize,
