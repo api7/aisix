@@ -727,9 +727,10 @@ impl StreamUsageOnDrop {
         let counted = match &self.arrived {
             // What a caller that hung up never got, the agent still said. It
             // is counted, and not captured: no guardrail has passed it.
-            Some(arrived) if !self.call.stream.reached_end => {
-                count_a2a_words(&text.request, arrived.joined())
-            }
+            Some(arrived) if !self.call.stream.reached_end => A2aCounted {
+                response_text: text.response.joined(),
+                ..count_a2a_words(&text.request, arrived.joined())
+            },
             _ => self.counted.take_or(&words_key(text), || {
                 count_a2a_words(&text.request, text.response.joined())
             }),

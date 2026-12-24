@@ -77,7 +77,7 @@ const STREAMS: Record<string, Json[]> = {
     { kind: "status-update", final: true, ...agentSays("completed", "done") },
   ],
   "error-and-result": [
-    { kind: "task", ...TASK, error: { code: 1, message: "partial" } },
+    { ...TASK, error: { code: 1, message: "partial" } },
   ],
   blocked: [
     { kind: "status-update", ...agentSays("working", "started") },
