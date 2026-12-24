@@ -11,6 +11,7 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::ApiKey;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
+use axum::response::Response;
 use std::sync::Arc;
 
 use crate::error::ProxyError;
@@ -255,6 +256,29 @@ where
             record_denial_metrics(&ProxyState::from_ref(state), parts, started, err);
         }
         result
+    }
+}
+
+/// [`AuthenticatedKey`] for the Anthropic-protocol routes: a refusal is
+/// rendered in the envelope the Claude SDK parses (#336).
+///
+/// A handler takes this rather than a `Result<AuthenticatedKey, _>` it
+/// unwraps itself: a `Result` never rejects, so the body extractor after it
+/// would still read the whole request before the refusal is answered.
+pub(crate) struct AnthropicAuth(pub(crate) AuthenticatedKey);
+
+#[axum::async_trait]
+impl FromRequestParts<ProxyState> for AnthropicAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ProxyState,
+    ) -> Result<Self, Self::Rejection> {
+        AuthenticatedKey::from_request_parts(parts, state)
+            .await
+            .map(Self)
+            .map_err(ProxyError::into_anthropic_response)
     }
 }
 
@@ -840,6 +864,51 @@ mod tests {
         assert!(logs.contains("reason=key_disabled"), "got: {logs}");
         assert!(logs.contains("ak-ctx-1"), "got: {logs}");
         assert!(logs.contains("source_ip=203.0.113.7"), "got: {logs}");
+    }
+
+    /// The Anthropic routes refuse a credential in their own envelope (#336)
+    /// and, like every other route, from the headers alone.
+    #[tokio::test]
+    async fn the_anthropic_routes_refuse_a_credential_without_reading_the_body() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            for bearer in [None, Some("sk-nope")] {
+                let case = format!("{path}, bearer {bearer:?}");
+                let read = Arc::new(AtomicBool::new(false));
+                let flag = read.clone();
+                let body = axum::body::Body::from_stream(futures::stream::once(async move {
+                    flag.store(true, Ordering::Relaxed);
+                    Ok::<_, std::io::Error>(r#"{"model":"m","messages":[]}"#)
+                }));
+                let mut request = Request::post(path).header("content-type", "application/json");
+                if let Some(b) = bearer {
+                    request = request.header("authorization", format!("Bearer {b}"));
+                }
+
+                let response = router_with_key(false)
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .expect("router responds");
+
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "{case}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(envelope["type"], "error", "{case}: {envelope}");
+                assert_eq!(
+                    envelope["error"]["type"], "authentication_error",
+                    "{case}: {envelope}"
+                );
+                assert!(!read.load(Ordering::Relaxed), "{case}: the body was read");
+            }
+        }
     }
 
     fn parts_with(headers: HeaderMap) -> Parts {

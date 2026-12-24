@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { request } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -10,25 +11,29 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E: caller-authentication baseline. The four user journeys
+// E2E: caller-authentication baseline. The five user journeys
 // pinned here are the gateway's entry contract — every other
 // e2e test assumes the caller is authenticated, but nothing
 // previously verified what happens when the auth handshake fails.
 //
-// Pinned scenarios (all caller-side, all expecting an OpenAI-shape
-// error envelope without the upstream ever being touched):
+// Pinned scenarios (all caller-side, all expecting the endpoint's
+// own error envelope without the upstream ever being touched):
 //
 //   1. No `Authorization` header at all
 //   2. `Authorization` header present but malformed (not `Bearer …`)
 //   3. `Bearer <plaintext>` where the plaintext is not a registered
 //      ApiKey hash
 //   4. The admin API rejects a wrong admin bearer
+//   5. A refused key is answered while the request body is still
+//      being sent, on every endpoint that takes one
 //
 // Reference:
 // - OpenAI Chat Completions API spec
 //   <https://platform.openai.com/docs/api-reference/chat/create>
 // - OpenAI authentication doc
 //   <https://platform.openai.com/docs/api-reference/authentication>
+// - Anthropic error envelope
+//   <https://docs.anthropic.com/en/api/errors>
 // - RFC 6750 §3 Bearer token error format
 //   <https://datatracker.ietf.org/doc/html/rfc6750#section-3>
 
@@ -37,6 +42,62 @@ const VALID_KEY_HASH = createHash("sha256")
   .update(VALID_PLAINTEXT)
   .digest("hex");
 const UNKNOWN_PLAINTEXT = "sk-auth-baseline-unregistered";
+
+// The endpoints that take a body and authenticate with the gateway key.
+const ANTHROPIC_ENDPOINTS = ["/v1/messages", "/v1/messages/count_tokens"];
+const BODY_ENDPOINTS = [
+  ...ANTHROPIC_ENDPOINTS,
+  "/v1/chat/completions",
+  "/v1/completions",
+  "/v1/responses",
+  "/v1/responses/input_tokens",
+  "/v1beta/models/auth-baseline:generateContent",
+  "/v1beta/models/auth-baseline:countTokens",
+  "/v1/embeddings",
+  "/v1/rerank",
+  "/v1/systemone",
+  "/v1/decisions",
+  "/v1/images/generations",
+  "/v1/images/edits",
+  "/v1/audio/speech",
+  "/v1/audio/transcriptions",
+  "/v1/audio/translations",
+  "/v1/videos",
+  "/v1/files",
+  "/v1/batches",
+  "/v1/fine_tuning/jobs",
+  "/mcp",
+  "/a2a/some-agent",
+];
+
+/** POST the start of a body, never the rest, and resolve with the answer. */
+function postUnfinished(
+  url: string,
+  headers: Record<string, string>,
+): Promise<{ status?: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      url,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": 1024, ...headers },
+        timeout: 10_000,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => (body += chunk));
+        res.on("end", () => {
+          req.destroy();
+          resolve({ status: res.statusCode, body });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("no answer while the body was unfinished")));
+    req.on("error", reject);
+    req.write('{"model":"auth-baseline",');
+  });
+}
 
 describe("auth baseline e2e: missing/malformed/unknown bearer all fail closed", () => {
   let app: SpawnedApp | undefined;
@@ -238,4 +299,28 @@ describe("auth baseline e2e: missing/malformed/unknown bearer all fail closed", 
     expect(noAuthRes.status).toBe(401);
     await noAuthRes.text();
   });
+
+  test.each(BODY_ENDPOINTS)(
+    "POST %s: a refused key is answered before the body is complete",
+    async (path) => {
+      if (!etcdReachable || !app || !upstream) return;
+
+      const upstreamHitsBefore = upstream.receivedRequests.length;
+      const refused: Array<Record<string, string>> = [
+        {},
+        { authorization: `Bearer ${UNKNOWN_PLAINTEXT}` },
+      ];
+      for (const headers of refused) {
+        const res = await postUnfinished(`${app.proxyUrl}${path}`, headers);
+        expect(res.status, res.body).toBe(401);
+        const body = JSON.parse(res.body);
+        expect(body.error?.message, res.body).toEqual(expect.any(String));
+        if (ANTHROPIC_ENDPOINTS.includes(path)) {
+          expect(body).toMatchObject({ type: "error", error: { type: "authentication_error" } });
+        }
+      }
+
+      expect(upstream.receivedRequests.length).toBe(upstreamHitsBefore);
+    },
+  );
 });

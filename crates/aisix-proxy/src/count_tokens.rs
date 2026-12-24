@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use crate::auth::AuthenticatedKey;
+use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::responses_affinity::ContextAffinity;
@@ -164,17 +164,10 @@ impl CountRequest {
 
 pub async fn count_tokens(
     State(state): State<ProxyState>,
-    auth: Result<AuthenticatedKey, ProxyError>,
+    AnthropicAuth(auth): AnthropicAuth,
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    // Auth / body-extractor rejections must render the Anthropic-shape
-    // envelope so the Claude SDK's parser recognises them (#336) — same
-    // policy as /v1/messages.
-    let auth = match auth {
-        Ok(a) => a,
-        Err(e) => return e.into_anthropic_response(),
-    };
     let started = Instant::now();
     match body {
         Ok(Json(body)) => {
