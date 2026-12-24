@@ -677,6 +677,9 @@ struct StreamUsageOnDrop {
     refusal: Option<crate::error::ProxyError>,
     /// The output guardrails, `None` when none reads the answer.
     output: Option<OutputRelay>,
+    /// The agent's words as they arrived, kept beside `output` for the count
+    /// alone.
+    arrived: Option<ResultText>,
     /// The request's trace bundle (AISIX-Cloud#1279) — the Drop emit is
     /// the request's terminal emission, so it carries the terminal spans.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
@@ -715,21 +718,22 @@ impl StreamUsageOnDrop {
         // outcome the LLM streaming paths record for the same event. Only a
         // still-successful call is downgraded: a stream that already faulted
         // has a truer status than the hang-up that followed it.
-        if let Some(relay) = &mut self.output {
-            // What a caller that hung up never got, the agent still said.
-            for event in relay.take_held() {
-                self.call.observe_words(&event);
-            }
-        }
         let status = if self.call.stream.reached_end || self.status != StatusCode::OK.as_u16() {
             self.status
         } else {
             crate::CLIENT_CLOSED_REQUEST
         };
         let text = &self.call.text;
-        let counted = self.counted.take_or(&words_key(text), || {
-            count_a2a_words(&text.request, text.response.joined())
-        });
+        let counted = match &self.arrived {
+            // What a caller that hung up never got, the agent still said. It
+            // is counted, and not captured: no guardrail has passed it.
+            Some(arrived) if !self.call.stream.reached_end => {
+                count_a2a_words(&text.request, arrived.joined())
+            }
+            _ => self.counted.take_or(&words_key(text), || {
+                count_a2a_words(&text.request, text.response.joined())
+            }),
+        };
         // A stream can outlive several config generations, so the
         // end-of-stream emit reads a FRESH snapshot rather than the one the
         // request started on (#941).
@@ -826,6 +830,8 @@ async fn dispatch_stream(
         }
     };
 
+    let output = OutputRelay::new(guardrail_chain, agent);
+    let operation = call.operation;
     let mut guard = StreamUsageOnDrop {
         state: state.clone(),
         auth,
@@ -836,7 +842,11 @@ async fn dispatch_stream(
         status: StatusCode::OK.as_u16(),
         failure: None,
         refusal: None,
-        output: OutputRelay::new(guardrail_chain, agent),
+        arrived: output
+            .is_some()
+            .then(ResultText::default)
+            .filter(|_| meters_content(operation)),
+        output,
         trace,
         _concurrency: reservation.into_stream_hold(),
         counted: Default::default(),
@@ -854,6 +864,7 @@ async fn dispatch_stream(
         loop {
             // `ends`: a caller reads no further than what this turn hands it.
             let (mut arrived, mut broken, mut ends) = (None, None, true);
+            let mut error_event = false;
             let open = match events.next().await {
                 Some(Ok(value)) => {
                     // Read the task's progress off the event on its way past.
@@ -872,10 +883,10 @@ async fn dispatch_stream(
                     if let Some(failure) = A2aFailure::in_band(&value) {
                         guard.failure.get_or_insert(failure);
                         ends = true;
-                        crate::usage_attr::note_client_error_body(
-                            &guard.state.snapshot.load(),
-                            || value.to_string(),
-                        );
+                        error_event = true;
+                    }
+                    if let Some(words) = &mut guard.arrived {
+                        words.observe(&value, crate::token_estimate::push_capped);
                     }
                     if value.get("result").is_some() {
                         // The agent's own time to first byte. Stamped on the
@@ -911,6 +922,13 @@ async fn dispatch_stream(
                 if relay.ran() {
                     guard.call.applied_guardrails.clone_from(&applied);
                 }
+            }
+            // As the caller is handed it.
+            if let Some(event) = step.events.last().filter(|_| error_event) {
+                crate::usage_attr::note_client_error_body(
+                    &guard.state.snapshot.load(),
+                    || event.to_string(),
+                );
             }
             let mut last = broken;
             if let Some(refused) = step.refusal.take() {

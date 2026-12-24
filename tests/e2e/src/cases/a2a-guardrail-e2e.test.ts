@@ -76,6 +76,9 @@ const STREAMS: Record<string, Json[]> = {
     chunk("@corp.example today", { append: true, lastChunk: true }),
     { kind: "status-update", final: true, ...agentSays("completed", "done") },
   ],
+  "error-and-result": [
+    { kind: "task", ...TASK, error: { code: 1, message: "partial" } },
+  ],
   blocked: [
     { kind: "status-update", ...agentSays("working", "started") },
     chunk("the forbidden-"),
@@ -106,13 +109,15 @@ describe("a2a guardrails", () => {
           // An artifact never finished, on a stream never closed.
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.write(`data: ${envelope({ kind: "status-update", ...agentSays("working", "started") })}\n\n`);
-          res.write(`data: ${envelope(chunk("HELDWORDS so far"))}\n\n`);
+          res.write(`data: ${envelope(chunk("HELDWORDS and a good dozen more words that the agent had already written by then"))}\n\n`);
           return;
         }
-        const stream = STREAMS[script];
+        const stream = body.method === "message/send" ? undefined : STREAMS[script];
         if (stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
-          for (const event of stream) res.write(`data: ${envelope(event)}\n\n`);
+          for (const { error, ...event } of stream) {
+            res.write(`data: ${error ? JSON.stringify({ jsonrpc: "2.0", id: body.id, error, result: event }) : envelope(event)}\n\n`);
+          }
           return res.end();
         }
         res.writeHead(200, { "content-type": "application/json" });
@@ -278,7 +283,7 @@ describe("a2a guardrails", () => {
       expect(res.raw).toContain(" today");
     });
 
-    test(`${mode}: a caller that hangs up on held text is counted for it`, async (ctx) => {
+    test(`${mode}: a caller that hangs up on held text is counted for it, and it is not captured`, async (ctx) => {
       if (!app) return ctx.skip();
       const abort = new AbortController();
       const res = await fetch(`${app.proxyUrl}/a2a/worker`, {
@@ -297,7 +302,19 @@ describe("a2a guardrails", () => {
       abort.abort();
       const log = await row(id);
       expect(log.get("status_code")).toBe("499");
-      expect(JSON.stringify([...log])).toContain("HELDWORDS");
+      // More than "started" alone, of text no guardrail had passed yet.
+      expect(Number(log.get("completion_tokens"))).toBeGreaterThan(10);
+      expect(JSON.stringify([...log])).not.toContain("HELDWORDS");
+    });
+
+    test(`${mode}: an error event that carries content is captured as the caller got it`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const res = await send(key, "tasks/resubscribe", [text("error-and-result")]);
+      expect(events(res.raw), res.raw).toHaveLength(1);
+      expect(res.raw).not.toContain("corp.example");
+      const log = await row(res.requestId);
+      expect(JSON.stringify([...log])).toContain("partial");
+      expect(JSON.stringify([...log])).not.toContain("corp.example");
     });
 
     test(`${mode}: a blocked artifact ends the stream with one error event`, async (ctx) => {
