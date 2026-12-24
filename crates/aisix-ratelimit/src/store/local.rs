@@ -244,12 +244,7 @@ impl<C: Clock> RateStore for LocalStore<C> {
         Ok(AcquireStamp::local(now))
     }
 
-    async fn check_tokens(
-        &self,
-        key: &str,
-        limits: &RateLimit,
-        _member: &str,
-    ) -> Result<(), RateLimitError> {
+    async fn check_tokens(&self, key: &str, limits: &RateLimit) -> Result<(), RateLimitError> {
         let now = self.clock.unix_secs();
         let state = self.state_for(key);
         let mut s = state.lock();

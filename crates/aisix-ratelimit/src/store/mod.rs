@@ -175,12 +175,10 @@ pub trait RateStore: Send + Sync + 'static {
 
     /// Refuse when a token window of `limits` has reached its cap, as
     /// [`Self::acquire`] would, and count nothing: no request, no slot.
-    async fn check_tokens(
-        &self,
-        key: &str,
-        limits: &RateLimit,
-        member: &str,
-    ) -> Result<(), RateLimitError> {
+    async fn check_tokens(&self, key: &str, limits: &RateLimit) -> Result<(), RateLimitError> {
+        // Not the caller's own member: the refund below would give up the
+        // slot it holds.
+        let member = &uuid::Uuid::new_v4().to_string();
         let tokens_only = RateLimit {
             tpm: limits.tpm,
             tpd: limits.tpd,

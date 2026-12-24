@@ -303,15 +303,47 @@ async fn a_token_check_counts_nothing_on_the_shared_backend() {
         ..rl()
     };
     for _ in 0..3 {
-        a.check_tokens(&key, &limits, "a-1").await.expect("unspent");
+        a.check_tokens(&key, &limits).await.expect("unspent");
     }
     b.acquire(&key, &limits, "b-1")
         .await
         .expect("the checks took neither the request nor the slot");
     b.commit(&key, 10, "b-1", FIXED).await;
-    a.check_tokens(&key, &limits, "a-1")
+    a.check_tokens(&key, &limits)
         .await
         .expect_err("spent on the other replica");
+}
+
+/// A token check that falls back during an outage must not give up the
+/// concurrency slot the running session holds on Redis.
+#[tokio::test]
+async fn a_token_check_during_an_outage_keeps_the_sessions_slot() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let relay = RedisCutoff::start(&url).await;
+    let limiter = Limiter::with_store(Arc::new(
+        RedisStore::connect(&single(&relay.url())).await.unwrap(),
+    ));
+    let other = store(&url).await;
+    let key = unique_key("token-check-outage");
+    let limits = RateLimit {
+        tpm: Some(10),
+        concurrency: Some(1),
+        ..rl()
+    };
+    let session = MultiReservation::new(vec![limiter.pre_commit(&key, &limits).await.unwrap()]);
+
+    relay.cut();
+    assert!(session.check_tokens().await.is_ok());
+    relay.heal();
+    assert!(session.check_tokens().await.is_ok());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    other
+        .acquire(&key, &limits, "other")
+        .await
+        .expect_err("the session still holds the only slot");
 }
 
 /// #950: the shared backend must draw the boundary where the local one

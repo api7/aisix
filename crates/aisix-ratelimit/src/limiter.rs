@@ -443,7 +443,7 @@ impl MultiReservation {
     pub async fn check_tokens(&self) -> Result<(), (RateLimitError, &Reservation)> {
         for r in self.reservations.iter().filter(|r| r.limits_tokens()) {
             r.store
-                .check_tokens(&r.key, &r.limits, &r.member)
+                .check_tokens(&r.key, &r.limits)
                 .await
                 .map_err(|e| (e, r))?;
         }
