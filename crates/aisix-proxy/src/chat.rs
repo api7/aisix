@@ -1769,7 +1769,7 @@ async fn dispatch(
     // ANONYMIZE masks back into `req` (#932 bedrock follow-up).
     let policy_req = native_body
         .as_ref()
-        .filter(|raw| resolved_chain.runs_on_input() && gemini::has_execution(raw))
+        .filter(|raw| resolved_chain.runs_on_input() && gemini::needs_policy_input(raw))
         .map(|raw| gemini::policy_input(&req.model, raw))
         .transpose()
         .map_err(&with_model)?;

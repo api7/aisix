@@ -558,7 +558,7 @@ async fn screen_input(
         Payload::Responses(_) => {
             Cow::Owned(crate::responses::responses_input_to_chat(model_name, body))
         }
-        Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::has_execution(body) => {
+        Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::needs_policy_input(body) => {
             Cow::Owned(crate::gemini::policy_input(model_name, body)?)
         }
         Payload::Gemini(chat) => Cow::Borrowed(&**chat),

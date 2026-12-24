@@ -441,4 +441,6 @@ pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Valu
     body
 }
 
-pub(crate) use request::{has_execution, policy_input, redact, translate, with_model_effort};
+pub(crate) use request::{
+    has_execution, needs_policy_input, policy_input, redact, translate, with_model_effort,
+};

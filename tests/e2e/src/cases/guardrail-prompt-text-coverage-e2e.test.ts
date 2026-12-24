@@ -33,6 +33,20 @@ const searchResult = (name: string) => ({
   content: [{ type: "text", text: planted(`${name}TEXT`) }],
 });
 
+const bothSpellings = (call: string, response: string) => ({
+  contents: [
+    { role: "user", parts: [{ text: "hi" }] },
+    {
+      role: "model",
+      parts: [{ functionCall: { name: "f", args: { q: planted(`${call}A`) } }, function_call: { name: "f", args: { q: planted(`${call}B`) } } }],
+    },
+    {
+      role: "user",
+      parts: [{ functionResponse: { name: "f", response: { r: planted(`${response}A`) } }, function_response: { name: "f", response: { r: planted(`${response}B`) } } }],
+    },
+  ],
+});
+
 const CASES: Record<string, { path: string; body: object; fields: string[] }> = {
   "messages: a text document": {
     path: "/v1/messages",
@@ -119,27 +133,28 @@ const CASES: Record<string, { path: string; body: object; fields: string[] }> = 
     body: { contents: [{ role: "user", parts: [{ text: null, inlineData: { mimeType: "image/png", data: "QUJD" } }] }], systemInstruction: null, system_instruction: { parts: [{ text: planted("SNAKE") }] } },
     fields: ["SNAKE"],
   },
-  "gemini: both spellings of the parts that carry calls and code": {
+  "gemini: both spellings of a call and its response": {
+    path: "/v1beta/models/gem:generateContent",
+    body: bothSpellings("CALL", "RESP"),
+    fields: ["CALLA", "CALLB", "RESPA", "RESPB"],
+  },
+  "gemini countTokens: both spellings of a call and its response": {
+    path: "/v1beta/models/gem:countTokens",
+    body: bothSpellings("CALL", "RESP"),
+    fields: ["CALLA", "CALLB", "RESPA", "RESPB"],
+  },
+  "gemini: both spellings of executed code": {
     path: "/v1beta/models/gem:generateContent",
     body: {
       contents: [
         { role: "user", parts: [{ text: "hi" }] },
         {
           role: "model",
-          parts: [
-            { functionCall: { name: "f", args: { q: planted("CALLA") } }, function_call: { name: "f", args: { q: planted("CALLB") } } },
-            { executableCode: { language: "PYTHON", code: planted("CODEA") }, executable_code: { language: "PYTHON", code: planted("CODEB") } },
-          ],
-        },
-        {
-          role: "user",
-          parts: [
-            { functionResponse: { name: "f", response: { r: planted("RESPA") } }, function_response: { name: "f", response: { r: planted("RESPB") } } },
-          ],
+          parts: [{ executableCode: { language: "PYTHON", code: planted("CODEA") }, executable_code: { language: "PYTHON", code: planted("CODEB") } }],
         },
       ],
     },
-    fields: ["CALLA", "CALLB", "CODEA", "CODEB", "RESPA", "RESPB"],
+    fields: ["CODEA", "CODEB"],
   },
   "gemini: both spellings of the system instruction": {
     path: "/v1beta/models/gem:generateContent",
@@ -187,6 +202,7 @@ describe("input guardrails read all prompt text", () => {
             }),
           );
         }
+        if (path.includes("countTokens")) return res.end(JSON.stringify({ totalTokens: 3 }));
         if (path.includes("generateContent")) {
           return res.end(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }] }));
         }

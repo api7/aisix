@@ -207,10 +207,24 @@ pub(super) fn counted_request(mut body: Value) -> Value {
 }
 
 pub(crate) fn has_execution(body: &Value) -> bool {
+    request_parts(body).any(|part| execution_slot(part).is_some())
+}
+
+/// Whether [`translate`] leaves out text the body forwards, so an input
+/// guardrail has to read [`policy_input`].
+pub(crate) fn needs_policy_input(body: &Value) -> bool {
+    let twice = |part, camel, snake| spellings(part, camel, snake).nth(1).is_some();
+    has_execution(body)
+        || request_parts(body).any(|part| {
+            twice(part, "functionCall", "function_call")
+                || twice(part, "functionResponse", "function_response")
+        })
+}
+
+fn request_parts(body: &Value) -> impl Iterator<Item = &Value> {
     system_instructions(body)
         .chain(contents(body))
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
-        .any(|part| execution_slot(part).is_some())
 }
 
 #[derive(Default)]
