@@ -146,6 +146,20 @@ pub fn allocator_stats() -> Option<[(&'static str, u64); 6]> {
     }
 }
 
+/// Give the memory that is free in the allocator back to the system. jemalloc
+/// does so by itself, but over some ten seconds, and until then keeps what
+/// was freed in one arena from the threads that allocate from another.
+pub fn release_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: the control takes no value and returns none. 4096 stands for
+    // all arenas (`MALLCTL_ARENAS_ALL`).
+    unsafe {
+        let none = std::ptr::null_mut();
+        let purge = c"arena.4096.purge".as_ptr();
+        tikv_jemalloc_sys::mallctl(purge, none, none.cast(), none, 0);
+    }
+}
+
 /// The process as the kernel accounts it, in the units the standard
 /// Prometheus `process_*` families use.
 #[derive(Debug, Clone, Copy, PartialEq)]

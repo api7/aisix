@@ -304,6 +304,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tokio",
  "tracing",
  "tracing-subscriber",

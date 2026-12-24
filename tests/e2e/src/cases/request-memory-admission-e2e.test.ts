@@ -19,8 +19,8 @@ import {
 
 // A JSON body made of many small values takes far more memory once it is
 // parsed than its length says. The gateway estimates that before it parses a
-// request, and gives the requests it is working on half of the memory it may
-// use between them:
+// request, and gives the large requests it is working on half of the memory
+// it may use between them:
 //
 //   - one that needs more than that alone is refused with a 413, as it would
 //     be every time;
@@ -30,8 +30,8 @@ import {
 //   - small requests are served all the while.
 //
 // The gateway reads the memory it may use off its cgroup, so it runs in a
-// container with a limit here. The bodies are 1 to 2 MB, which a container of
-// this size has room for even when they are parsed unchecked.
+// container with a limit here. The bodies are about 1 MB at most, which a
+// container of this size has room for even when they are parsed unchecked.
 
 const execFile = promisify(execFileCb);
 
@@ -42,11 +42,11 @@ const CALLER = "sk-request-memory-caller";
 const MODEL = "request-memory";
 /** Streams its first event, and the rest when the test says so. */
 const SLOW_MODEL = "request-memory-slow";
-const MEMORY_LIMIT = "512m";
+const MEMORY_LIMIT = "256m";
 /** Tool definitions a gateway of that size can hold once, but not twice. */
-const MANY_TOOLS = 8_000;
+const MANY_TOOLS = 3_250;
 /** More than it can hold at all. */
-const TOO_MANY_TOOLS = 20_000;
+const TOO_MANY_TOOLS = 7_500;
 
 const docker = async (...args: string[]) =>
   (await execFile("docker", args, { maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
@@ -60,7 +60,8 @@ if (!hasDocker && process.env.CI) throw new Error("this spec needs a docker daem
 const PATHS = ["/v1/chat/completions", "/v1/messages", "/v1/responses"] as const;
 type Path = (typeof PATHS)[number];
 
-const PARAMETERS = { type: "object", properties: { a: { type: "string" } } };
+const STRING = { type: "string" };
+const PARAMETERS = { type: "object", properties: { a: STRING, b: STRING, c: STRING } };
 
 function request(path: Path, text: string, tools: number) {
   const messages = [{ role: "user", content: text }];

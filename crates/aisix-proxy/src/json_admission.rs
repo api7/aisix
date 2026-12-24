@@ -6,8 +6,9 @@
 //! apart, so every route that parses a JSON request body passes it through
 //! [`admit`] first, itself or through the [`AdmittedBytes`] and
 //! [`AdmittedJson`] extractors. One scan of the raw bytes estimates what the
-//! parsed request takes beyond its text ([`estimate`]), and the request is
-//! charged that much of the process's [`JsonMemory`] until it is over.
+//! parsed request takes beyond its text ([`estimate`]). A request that is not
+//! small is charged that much of the process's [`JsonMemory`] until its
+//! response starts, and what a streamed response still needs until it ends.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,15 +23,21 @@ use serde::de::DeserializeOwned;
 use crate::error::ProxyError;
 use crate::state::ProxyState;
 
-/// A request estimated at no more than this is always admitted. A coding
-/// agent's session filling a 200k-token context, tool definitions included,
-/// is estimated at about this much.
-const ALWAYS_ADMITTED_BYTES: u64 = 16 * 1024 * 1024;
-
 /// All requests together may be charged one part in this many of the
 /// process's memory limit. The rest is for what the estimate leaves out: the
 /// text of the bodies and of its copies, the responses, the gateway itself.
 const MEMORY_SHARE: u64 = 2;
+
+/// A request estimated at no more than this is small: it is always admitted,
+/// and takes no room from the others. A coding agent's session filling a
+/// 200k-token context, 60 tool definitions included, is estimated at about
+/// this much.
+const SMALL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// So is one estimated at no more than one part in this many of the memory
+/// limit, however large that is: small requests alone fill the memory only
+/// when that many are in progress at once.
+const SMALL_SHARE: u64 = 64;
 
 /// What a request that finds no room is told to wait. Nothing says when the
 /// requests in its way will end, so it is short enough for a client's own
@@ -70,49 +77,72 @@ const MAX_DEPTH: usize = 128;
 /// every endpoint against its numbers, so a conversion that needs more fails
 /// there.
 struct Holds {
-    /// Parsed copies of the request.
+    /// Parsed copies of the request, until its response starts.
     copies: u64,
+    /// And while a streamed response lasts: the copy kept to count the tokens
+    /// of a request whose upstream does not, and what that count builds.
+    streaming_copies: u64,
     /// What a string that is an item takes besides: some conversions build
     /// objects around each.
     item_bytes: u64,
 }
 
 fn holds(endpoint: &str) -> Holds {
-    let (copies, item_bytes) = match endpoint {
+    let (copies, streaming_copies, item_bytes) = match endpoint {
         // Relayed, or converted once.
         "/v1/audio/speech"
         | "/v1/videos"
         | "/v1/decisions"
         | "/v1/batches"
         | "/v1/fine_tuning/jobs"
-        | "/a2a"
-        | "/passthrough_route" => (3, 0),
+        | "/a2a" => (3, 3, 0),
+        "/passthrough_route" => (3, 2, 0),
         // Likewise, with each text taken out on its own to be scanned.
-        "/v1/completions" | "/v1/rerank" => (3, 256),
-        "/v1/embeddings" => (3, 1280),
+        "/v1/completions" | "/v1/rerank" => (3, 3, 256),
+        "/v1/embeddings" => (3, 3, 1280),
         // Each choice of a question becomes an object.
-        "/v1/systemone" => (8, 1280),
+        "/v1/systemone" => (8, 8, 1280),
+        // Converted for its target, or for two of an ensemble at once.
+        "/v1/chat/completions"
+        | "/v1/messages"
+        | crate::gemini::ENDPOINT
+        | crate::gemini::STREAM_ENDPOINT => (6, 3, 0),
         // Converted to Chat Completions, and from there to the target's own
         // protocol.
-        "/v1/responses" | "/v1/responses/input_tokens" => (7, 4096),
-        // Converted for its target, or for two of an ensemble at once.
-        _ => (6, 0),
+        "/v1/responses" | "/v1/responses/input_tokens" => (7, 5, 4096),
+        _ => (6, 6, 0),
     };
-    Holds { copies, item_bytes }
+    Holds {
+        copies,
+        streaming_copies,
+        item_bytes,
+    }
 }
 
-/// Bytes the request takes once parsed and converted, beyond its text.
+/// What a request takes once parsed and converted, beyond its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needs {
+    /// Until its response starts.
+    pub bytes: u64,
+    /// While a streamed response lasts.
+    pub streaming_bytes: u64,
+}
+
+/// What a request to `endpoint`, a route's label in the metrics, needs.
 /// `compressed` when a guardrail may have it compressed on the way.
-fn estimate(endpoint: &str, compressed: bool, body: &[u8]) -> u64 {
-    let Holds {
-        mut copies,
-        item_bytes,
-    } = holds(endpoint);
+pub fn estimate(endpoint: &str, compressed: bool, body: &[u8]) -> Needs {
+    let mut holds = holds(endpoint);
     if compressed {
-        copies += COMPRESSION_COPIES;
+        holds.copies += COMPRESSION_COPIES;
     }
     let found = scan(body);
-    found.document.bytes() * copies + found.texts.bytes() * TEXT_COPIES + found.items * item_bytes
+    let copy = found.document.bytes();
+    Needs {
+        bytes: copy * holds.copies
+            + found.texts.bytes() * TEXT_COPIES
+            + found.items * holds.item_bytes,
+        streaming_bytes: copy * holds.streaming_copies,
+    }
 }
 
 /// The tokens of a JSON document that cost memory once parsed.
@@ -326,66 +356,74 @@ fn tokens_in_text(raw: &[u8]) -> Tokens {
 #[derive(Debug, Default)]
 pub struct JsonMemory {
     charged: AtomicU64,
-    /// Stands in for the process's memory limit in tests.
     memory_limit: Option<u64>,
 }
 
 impl JsonMemory {
-    #[cfg(test)]
-    pub(crate) fn of(memory_limit: u64) -> Self {
+    /// For a process with this memory limit, whatever the one it runs under.
+    pub fn of(memory_limit: u64) -> Self {
         Self {
             memory_limit: Some(memory_limit),
             ..Self::default()
         }
     }
 
-    /// Bytes the requests in flight are charged.
+    /// Bytes the requests in flight are charged. Small ones are not.
     pub fn charged_bytes(&self) -> u64 {
         self.charged.load(Ordering::Relaxed)
     }
 
-    /// What all requests together may be charged, `None` when the memory the
-    /// process has cannot be read. Read when it is needed rather than kept: a
-    /// pod's limit can be resized in place.
-    fn limit(&self) -> Option<u64> {
+    /// The memory the process has, `None` when it cannot be read. Read when it
+    /// is needed rather than kept: a pod's limit can be resized in place.
+    fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
             .or_else(aisix_obs::memory::memory_limit_bytes)
             .or_else(aisix_obs::memory::host_memory_bytes)
-            .map(|memory| memory / MEMORY_SHARE)
     }
 
-    fn charge(self: &Arc<Self>, bytes: u64) -> Result<JsonCharge, ProxyError> {
-        let limit = if bytes > ALWAYS_ADMITTED_BYTES {
-            self.limit()
+    /// Charge a request, `None` when it needs no room.
+    fn charge(self: &Arc<Self>, needs: Needs) -> Result<Option<JsonCharge>, ProxyError> {
+        let needed_bytes = needs.bytes;
+        let memory = if needed_bytes > SMALL_BYTES {
+            self.memory_limit()
         } else {
             None
         };
-        if let Some(limit_bytes) = limit {
-            if bytes > limit_bytes {
-                return Err(ProxyError::RequestMemoryExceeded {
-                    needed_bytes: bytes,
-                    limit_bytes,
-                });
-            }
-            self.charged
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
-                    charged
-                        .checked_add(bytes)
-                        .filter(|total| *total <= limit_bytes)
-                })
-                .map_err(|charged_bytes| ProxyError::RequestMemoryUnavailable {
-                    needed_bytes: bytes,
-                    charged_bytes,
-                    limit_bytes,
-                })?;
-        } else {
-            self.charged.fetch_add(bytes, Ordering::Relaxed);
+        let Some(limit_bytes) = limit_for(needed_bytes, memory) else {
+            return Ok(None);
+        };
+        if needed_bytes > limit_bytes {
+            return Err(ProxyError::RequestMemoryExceeded {
+                needed_bytes,
+                limit_bytes,
+            });
         }
-        Ok(JsonCharge {
+        self.charged
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
+                charged
+                    .checked_add(needed_bytes)
+                    .filter(|total| *total <= limit_bytes)
+            })
+            .map_err(|charged_bytes| ProxyError::RequestMemoryUnavailable {
+                needed_bytes,
+                charged_bytes,
+                limit_bytes,
+            })?;
+        Ok(Some(JsonCharge {
             memory: Arc::clone(self),
-            bytes,
-        })
+            bytes: AtomicU64::new(needed_bytes),
+            streaming_bytes: needs.streaming_bytes,
+        }))
     }
+}
+
+/// What all requests together may be charged on a process with `memory`, for
+/// one estimated at `bytes` to find its room in. `None` when it needs none:
+/// it is small, or the memory is unknown.
+fn limit_for(bytes: u64, memory: Option<u64>) -> Option<u64> {
+    let memory = memory?;
+    let small = SMALL_BYTES.max(memory / SMALL_SHARE);
+    (bytes > small).then_some(memory / MEMORY_SHARE)
 }
 
 /// What one request is charged, given back when the last holder of its
@@ -393,12 +431,33 @@ impl JsonMemory {
 #[derive(Debug)]
 pub(crate) struct JsonCharge {
     memory: Arc<JsonMemory>,
-    bytes: u64,
+    bytes: AtomicU64,
+    streaming_bytes: u64,
+}
+
+impl JsonCharge {
+    /// The response starts: the request is converted, and only what a
+    /// streamed response needs of it is left to charge.
+    pub(crate) fn response_started(&self) {
+        let before = self
+            .bytes
+            .fetch_min(self.streaming_bytes, Ordering::Relaxed);
+        self.give_back(before.saturating_sub(self.streaming_bytes));
+    }
+
+    /// Room for the next request is memory it can have. The allocator would
+    /// keep what this one freed for some seconds, and for this worker alone.
+    fn give_back(&self, bytes: u64) {
+        if bytes > 0 {
+            aisix_obs::memory::release_freed();
+            self.memory.charged.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for JsonCharge {
     fn drop(&mut self) {
-        self.memory.charged.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.give_back(self.bytes.load(Ordering::Relaxed));
     }
 }
 
@@ -412,10 +471,10 @@ pub(crate) fn admit(state: &ProxyState, endpoint: &str, body: &[u8]) -> Result<(
     let compressed = state.snapshot.load().guardrails.any(|guardrail| {
         guardrail.value.enabled && matches!(guardrail.value.config, GuardrailKind::Headroom(_))
     });
-    let charge = state
-        .json_memory
-        .charge(estimate(endpoint, compressed, body))?;
-    crate::attribution::hold_json_charge(charge);
+    let needs = estimate(endpoint, compressed, body);
+    if let Some(charge) = state.json_memory.charge(needs)? {
+        crate::attribution::hold_json_charge(charge);
+    }
     Ok(())
 }
 
@@ -575,32 +634,65 @@ mod tests {
         Arc::new(JsonMemory::of(memory_limit))
     }
 
+    /// A request that needs as much for as long as it lasts.
+    fn needs(bytes: u64) -> Needs {
+        Needs {
+            bytes,
+            streaming_bytes: bytes,
+        }
+    }
+
     #[test]
     fn a_request_over_the_limit_alone_is_refused_for_good_and_a_crowded_one_for_now() {
         let memory = ledger(100 * MIB);
         assert!(matches!(
-            memory.charge(50 * MIB + 1),
+            memory.charge(needs(50 * MIB + 1)),
             Err(ProxyError::RequestMemoryExceeded { .. })
         ));
-        let first = memory.charge(30 * MIB).expect("fits");
+        let first = memory.charge(needs(30 * MIB)).expect("fits");
         assert!(matches!(
-            memory.charge(20 * MIB + 1),
+            memory.charge(needs(20 * MIB + 1)),
             Err(ProxyError::RequestMemoryUnavailable { .. })
         ));
-        let second = memory.charge(20 * MIB).expect("fills it");
-        // A small request is served however full it is, and counted.
-        let small = memory.charge(ALWAYS_ADMITTED_BYTES).expect("small");
-        assert_eq!(memory.charged_bytes(), 50 * MIB + ALWAYS_ADMITTED_BYTES);
-        drop((first, second, small));
+        let second = memory.charge(needs(20 * MIB)).expect("fills it");
+        assert_eq!(memory.charged_bytes(), 50 * MIB);
+        // A small request is served however full it is, and takes no room.
+        assert!(memory.charge(needs(SMALL_BYTES)).expect("small").is_none());
+        assert_eq!(memory.charged_bytes(), 50 * MIB);
+        drop((first, second));
         assert_eq!(memory.charged_bytes(), 0);
-        memory.charge(50 * MIB).expect("all of it is free again");
+        memory
+            .charge(needs(50 * MIB))
+            .expect("all of it is free again");
     }
 
     #[test]
-    fn without_a_known_limit_requests_are_only_counted() {
-        let memory = Arc::new(JsonMemory::default());
-        let charge = memory.charge(ALWAYS_ADMITTED_BYTES).expect("counted");
-        assert_eq!(memory.charged_bytes(), ALWAYS_ADMITTED_BYTES);
+    fn what_is_small_and_what_is_too_much_grow_with_the_memory() {
+        for (memory, small, limit) in [
+            (Some(GIB / 2), 16 * MIB, 256 * MIB),
+            (Some(GIB), 16 * MIB, 512 * MIB),
+            (Some(4 * GIB), 64 * MIB, 2 * GIB),
+        ] {
+            assert_eq!(limit_for(small, memory), None);
+            assert_eq!(limit_for(small + 1, memory), Some(limit));
+        }
+        // Nothing is refused for want of memory nobody can tell.
+        assert_eq!(limit_for(u64::MAX, None), None);
+    }
+
+    #[test]
+    fn a_streamed_response_keeps_only_what_it_needs() {
+        let memory = ledger(GIB);
+        let request = Needs {
+            bytes: 60 * MIB,
+            streaming_bytes: 20 * MIB,
+        };
+        let charge = memory.charge(request).unwrap().expect("counted");
+        assert_eq!(memory.charged_bytes(), 60 * MIB);
+        for _ in 0..2 {
+            charge.response_started();
+            assert_eq!(memory.charged_bytes(), 20 * MIB);
+        }
         drop(charge);
         assert_eq!(memory.charged_bytes(), 0);
     }
@@ -621,11 +713,12 @@ mod tests {
                     let mut seed = thread + 1;
                     for _ in 0..5_000 {
                         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                        let bytes = ALWAYS_ADMITTED_BYTES + 1 + (seed >> 33) % (40 * MIB);
+                        let bytes = SMALL_BYTES + 1 + (seed >> 33) % (40 * MIB);
                         // `held` is raised after the charge and lowered before
                         // it is given back, so it never exceeds what is charged.
-                        match memory.charge(bytes) {
+                        match memory.charge(needs(bytes)) {
                             Ok(charge) => {
+                                let charge = charge.expect("not a small one");
                                 let now = held.fetch_add(bytes, Ordering::SeqCst) + bytes;
                                 assert!(now <= LIMIT, "{now} bytes admitted at once");
                                 charges.push(charge);
@@ -636,11 +729,11 @@ mod tests {
                         }
                         if charges.len() > (seed >> 60) as usize % 3 {
                             let charge = charges.swap_remove(0);
-                            held.fetch_sub(charge.bytes, Ordering::SeqCst);
+                            held.fetch_sub(charge.streaming_bytes, Ordering::SeqCst);
                         }
                     }
                     for charge in charges {
-                        held.fetch_sub(charge.bytes, Ordering::SeqCst);
+                        held.fetch_sub(charge.streaming_bytes, Ordering::SeqCst);
                     }
                 });
             }
@@ -743,15 +836,57 @@ mod tests {
                 format!(r#"{{"model":"m","prompt":[{token_ids}]}}"#),
             ),
         ] {
-            let estimate = estimate(endpoint, false, body.as_bytes());
-            let admitted = ledger(GIB).charge(estimate);
+            let needs = estimate(endpoint, false, body.as_bytes());
             assert!(
-                admitted.is_ok(),
+                ledger(GIB).charge(needs).is_ok(),
                 "{endpoint}, {what}: estimated at {} MiB for {} MiB of JSON",
-                estimate / MIB,
+                needs.bytes / MIB,
                 body.len() as u64 / MIB,
             );
         }
+    }
+
+    /// A coding agent's session: `turns` tool calls with their results of about
+    /// 650 tokens each, and the definitions of `tools`.
+    fn agent_session(turns: usize, tools: usize) -> String {
+        let join = |items: Vec<String>| items.join(",");
+        let text = |length: usize| "the parser reads a file, then ".repeat(length / 30);
+        let (short, description, result) = (text(120), text(90), text(2_600));
+        let turn = format!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":"{short}"}},{{"type":"tool_use","id":"toolu_0","name":"edit","input":{{"path":"{short}","old":"{short}","new":"{short}"}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_0","content":"{result}"}}]}}"#
+        );
+        let property =
+            |i: usize| format!(r#""field_{i}":{{"type":"string","description":"{description}"}}"#);
+        let tool = format!(
+            r#"{{"name":"edit","description":"{description}","input_schema":{{"type":"object","properties":{{{}}},"required":["field_0","field_1","field_2"]}}}}"#,
+            join((0..10).map(property).collect())
+        );
+        format!(
+            r#"{{"model":"m","messages":[{}],"tools":[{}]}}"#,
+            join(vec![turn; turns]),
+            join(vec![tool; tools])
+        )
+    }
+
+    /// Sessions of ordinary length are small, so they leave the room to the
+    /// long ones.
+    #[test]
+    fn a_long_session_fits_beside_a_hundred_ordinary_ones() {
+        let needs = |body: String| estimate("/v1/messages", false, body.as_bytes());
+        // 200k tokens of context, and a million.
+        let ordinary = needs(agent_session(250, 60));
+        let long = needs(agent_session(1_500, 150));
+        assert!(
+            100 * ordinary.bytes + long.bytes > GIB,
+            "premise: together they are over half of 2 GiB"
+        );
+        let memory = ledger(2 * GIB);
+        let in_progress: Vec<_> = (0..100)
+            .map(|_| memory.charge(ordinary).expect("an ordinary session"))
+            .collect();
+        assert!(memory.charge(long).expect("a long one").is_some());
+        drop(in_progress);
+        assert_eq!(memory.charged_bytes(), 0);
     }
 
     /// Surfaces that take a POST and hand no JSON body of the caller's to a
@@ -828,7 +963,7 @@ mod tests {
 
     /// One estimated at about `bytes` on `endpoint`.
     fn estimated_at(endpoint: &str, bytes: u64) -> String {
-        let each = estimate(endpoint, false, records(1_000).as_bytes()) / 1_000;
+        let each = estimate(endpoint, false, records(1_000).as_bytes()).bytes / 1_000;
         records(bytes / each)
     }
 
@@ -874,7 +1009,7 @@ mod tests {
             // The same request finds no room beside another, and enough once
             // that one is over. A small one is served either way.
             let fitting = estimated_at(endpoint, 20 * MIB);
-            let other = state.json_memory.charge(20 * MIB).expect("the first");
+            let other = state.json_memory.charge(needs(20 * MIB)).unwrap();
             let crowded = post(&path, "application/json", fitting.clone());
             let (status, headers, body) = answer(&app, crowded).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{surface}: {body}");
@@ -954,7 +1089,7 @@ mod tests {
             ),
         ] {
             let (app, state) = census_app(64 * MIB);
-            let _other = state.json_memory.charge(20 * MIB).expect("the first");
+            let _other = state.json_memory.charge(needs(20 * MIB)).unwrap();
             let log = crate::test_log::Capture::install();
             let request = post(path, "application/json", estimated_at(path, needed * MIB));
             let (answered, ..) = answer(&app, request).await;

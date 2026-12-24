@@ -972,7 +972,14 @@ impl RequestAttribution {
     }
 
     pub(crate) fn note_head_written(&self) {
-        self.lock().head_written = true;
+        let charge = {
+            let mut cell = self.lock();
+            cell.head_written = true;
+            cell.json_charge.clone()
+        };
+        if let Some(charge) = charge {
+            charge.response_started();
+        }
     }
 
     pub(crate) fn add_request_bytes(&self, n: u64) {
@@ -1056,8 +1063,9 @@ impl RequestAttribution {
         let sizes = self.body_sizes(cell.head_written);
         let span = cell.request_span.clone();
         let body_end_e2e = cell.body_end_e2e.take();
-        cell.json_charge = None;
+        let charge = cell.json_charge.take();
         drop(cell);
+        drop(charge);
         if let Some(line) = line {
             write_line(line, sizes, span);
         }
@@ -1340,8 +1348,8 @@ pub(crate) fn current() -> Option<Resolved> {
 
 /// Keep what the request's parsed body is charged until the request is over
 /// ([`RequestAttribution::finish`]): its response delivered or dropped, or its
-/// handler dropped before there was one. A streamed response counts to its
-/// end, since a token count can parse the request again there.
+/// handler dropped before there was one. Part of it is given back when the
+/// response starts ([`RequestAttribution::note_head_written`]).
 pub(crate) fn hold_json_charge(charge: crate::json_admission::JsonCharge) {
     let _ = CURRENT.try_with(|a| a.lock().json_charge = Some(Arc::new(charge)));
 }

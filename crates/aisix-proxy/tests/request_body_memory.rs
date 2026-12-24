@@ -11,8 +11,8 @@
 //! body length is the in-flight multiplier.
 //!
 //! A request whose JSON holds many small values takes far more than its text
-//! once parsed, and is charged for that before it is parsed
-//! (`json_admission`). The same allocator checks the charge against the most
+//! once parsed, which the gateway estimates before it parses one
+//! (`json_admission`). The same allocator checks the estimate against the most
 //! memory each route holds for such a request.
 //!
 //! The counter is process-wide, so two measurements must never overlap: the
@@ -34,7 +34,7 @@ use aisix_provider_azure_openai::AzureOpenAiBridge;
 use aisix_provider_bedrock::BedrockBridge;
 use aisix_provider_openai::OpenAiBridge;
 use aisix_provider_vertex::VertexBridge;
-use aisix_proxy::{build_router, ProxyState};
+use aisix_proxy::{build_router, JsonMemory, ProxyState};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
@@ -118,6 +118,9 @@ struct HeldUpstream {
     received: mpsc::UnboundedReceiver<usize>,
     hold: watch::Sender<bool>,
     streaming: Arc<AtomicBool>,
+    /// Whether a stream reports no usage, which leaves the counting of its
+    /// tokens to the gateway.
+    unmetered: Arc<AtomicBool>,
     stream_hold: watch::Sender<bool>,
     /// How many of the next calls are answered at once, without being
     /// held or reported — the calls a request makes before the one being
@@ -130,15 +133,18 @@ fn start_upstream() -> HeldUpstream {
     let (hold, held) = watch::channel(true);
     let (stream_hold, stream_held) = watch::channel(true);
     let streaming = Arc::new(AtomicBool::new(false));
+    let unmetered = Arc::new(AtomicBool::new(false));
     let pass = Arc::new(AtomicUsize::new(0));
     let app = Router::new().fallback({
         let pass = pass.clone();
         let streaming = streaming.clone();
+        let unmetered = unmetered.clone();
         move |req: Request<Body>| {
             let tx = tx.clone();
             let mut held = held.clone();
             let mut stream_held = stream_held.clone();
             let streaming = streaming.clone();
+            let unmetered = unmetered.clone();
             let pass = pass.clone();
             async move {
                 let path = req.uri().path().to_string();
@@ -164,17 +170,26 @@ fn start_upstream() -> HeldUpstream {
                         (SSE_MESSAGES_START, SSE_MESSAGES_END)
                     } else if path.ends_with("/responses") {
                         (SSE_RESPONSES_START, SSE_RESPONSES_END)
+                    } else if path.ends_with(":streamGenerateContent") {
+                        (SSE_GEMINI_START, SSE_GEMINI_END)
                     } else {
                         let first = SSE_CHAT_RESPONSE.find("\n\n").unwrap() + 2;
                         SSE_CHAT_RESPONSE.split_at(first)
                     };
+                    let [first, last] = [first, last].map(|sse| {
+                        bytes::Bytes::from(if unmetered.load(Ordering::SeqCst) {
+                            without_usage(sse)
+                        } else {
+                            sse.to_string()
+                        })
+                    });
                     let stream = async_stream::stream! {
-                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                        yield Ok::<_, std::io::Error>(first);
                         stream_held
                             .wait_for(|holding| !*holding)
                             .await
                             .expect("stream hold control channel closed");
-                        yield Ok(bytes::Bytes::from_static(last.as_bytes()));
+                        yield Ok(last);
                     };
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
@@ -213,6 +228,7 @@ fn start_upstream() -> HeldUpstream {
         received,
         hold,
         streaming,
+        unmetered,
         stream_hold,
         pass,
     }
@@ -237,6 +253,28 @@ const SSE_MESSAGES_END: &str = concat!(
     "\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 );
+
+const SSE_GEMINI_START: &str = concat!(
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"o\"}]}}],",
+    "\"usageMetadata\":{}}\n\n",
+);
+const SSE_GEMINI_END: &str = concat!(
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"k\"}]},",
+    "\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,",
+    "\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n",
+);
+
+/// `sse` with its token counts left out.
+fn without_usage(sse: &str) -> String {
+    let mut rest = sse;
+    let mut out = String::new();
+    while let Some(at) = rest.find("\"usage") {
+        let counts = at + rest[at..].find('{').unwrap() + 1;
+        out.push_str(&rest[..counts]);
+        rest = &rest[counts + rest[counts..].find('}').unwrap()..];
+    }
+    out + rest
+}
 
 const SSE_CHAT_RESPONSE: &str = concat!(
     "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",",
@@ -1478,15 +1516,61 @@ async fn uploaded_file(app: &Router) -> String {
     file["id"].as_str().expect("a file id").to_string()
 }
 
-/// `json_admission` charges a request for what it takes once parsed and
-/// converted, before anything parses it. Too low a charge would let requests
-/// take more memory together than they are allowed.
+/// Streamed requests whose upstream counts no tokens: the gateway parses each
+/// again to do so when its stream ends, and renders its tools.
+fn streamed_requests() -> Vec<(&'static str, String)> {
+    use serde_json::json;
+
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let schema = json!({"type": "object", "enum": [LIST]});
+    let mut requests = vec![(
+        "/v1beta/models/vision:streamGenerateContent?alt=sse",
+        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [{
+            "functionDeclarations": [{"name": "f", "parametersJsonSchema": schema}]
+        }]}),
+    )];
+    for model in ["vision", "claude", "gemini"] {
+        requests.extend([
+            (
+                "/v1/chat/completions",
+                json!({"model": model, "stream": true, "messages": hi, "tools": [
+                    {"type": "function", "function": {"name": "f", "parameters": schema}}
+                ]}),
+            ),
+            (
+                "/v1/messages",
+                json!({"model": model, "stream": true, "max_tokens": 5, "messages": hi, "tools": [
+                    {"name": "f", "input_schema": schema}
+                ]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model": model, "stream": true, "input": "hi", "tools": [
+                    {"type": "function", "name": "f", "parameters": schema}
+                ]}),
+            ),
+        ]);
+    }
+    requests.push((
+        "/relay/v1/chat/completions",
+        json!({"model": "gpt-4o", "stream": true, "messages": hi, "x": [LIST]}),
+    ));
+    requests
+        .into_iter()
+        .map(|(path, template)| (path, with_list(&template, r#"{"a":1}"#)))
+        .collect()
+}
+
+/// `json_admission` estimates what a request takes once parsed and converted,
+/// before anything parses it. Too low an estimate would let requests take more
+/// memory together than they are allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_takes_no_more_memory_than_it_is_charged() {
+async fn a_request_takes_no_more_memory_than_estimated() {
     let _turn = TURN.lock().await;
     COUNT_MOVES.store(true, Ordering::Relaxed);
     let upstream = start_upstream();
     upstream.hold.send_replace(false);
+    upstream.stream_hold.send_replace(false);
     let secret = "0123456789abcdef0123456789abcdef".to_string();
     let plain = state(every_surface(&upstream.base)).with_id_signing_key(Some(secret.into()));
     let file_id = uploaded_file(&build_router(plain.clone())).await;
@@ -1495,39 +1579,60 @@ async fn a_request_takes_no_more_memory_than_it_is_charged() {
     guard(&compressed, compress);
 
     let mut over = Vec::new();
-    for (state, requests) in [
-        (plain, requests_of_small_values(&file_id)),
-        (state(compressed), requests_to_compress()),
+    for (state, requests, compressed, streaming) in [
+        (
+            plain.clone(),
+            requests_of_small_values(&file_id),
+            false,
+            false,
+        ),
+        (state(compressed), requests_to_compress(), true, false),
+        (plain, streamed_requests(), false, true),
     ] {
-        let app = build_router(state.clone());
+        upstream.streaming.store(streaming, Ordering::SeqCst);
+        upstream.unmetered.store(streaming, Ordering::SeqCst);
+        let app = build_router(state);
         for (path, body) in requests {
             let what = format!("{path} {:.60}", body.replace('"', ""));
-            let mut charged = 0;
-            let mut peak = isize::MAX;
+            let endpoint = match path.split(['?', ':']).next().unwrap() {
+                "/v1beta/models/vision" if streaming => {
+                    "/v1beta/models/:model:streamGenerateContent"
+                }
+                "/v1beta/models/vision" => "/v1beta/models/:model:generateContent",
+                "/a2a/agent" => "/a2a",
+                "/relay/v1/chat/completions" => "/passthrough_route",
+                path => path,
+            };
+            let needs = aisix_proxy::estimate_json_memory(endpoint, compressed, body.as_bytes());
+            // Until the response starts, and while it is streamed.
+            let mut peaks = [isize::MAX; 2];
             // Whatever is loaded once, a connection for one, counts against
             // the request that is first to need it.
             for _ in 0..3 {
-                // The one before can end a moment after its answer.
-                while state.json_memory.charged_bytes() > 0 {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
                 let request = post(path, "application/json", body.clone());
                 let before = live();
                 PEAK.store(before, Ordering::Relaxed);
                 let response = app.clone().oneshot(request).await.unwrap();
-                assert!(
-                    response.status().is_success(),
-                    "{what}: {}",
-                    response.status()
-                );
-                charged = state.json_memory.charged_bytes();
-                let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-                peak = peak.min(PEAK.load(Ordering::Relaxed) - before);
+                let status = response.status();
+                let until_response = PEAK.swap(live(), Ordering::Relaxed) - before;
+                let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+                let while_streamed = PEAK.load(Ordering::Relaxed) - before;
+                assert!(status.is_success(), "{what}: {status} {answer:?}");
+                peaks[0] = peaks[0].min(until_response);
+                peaks[1] = peaks[1].min(while_streamed);
+                // A request can end a moment after its answer.
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let share = peak as f64 / charged as f64;
-            eprintln!("{share:.2} of its charge at most: {what}");
-            if share > 1.0 {
-                over.push(format!("{share:.2} of its charge: {what}"));
+            let mut phases = vec![("until its response", peaks[0], needs.bytes)];
+            if streaming {
+                phases.push(("while streamed", peaks[1], needs.streaming_bytes));
+            }
+            for (phase, peak, estimate) in phases {
+                let share = peak as f64 / estimate as f64;
+                eprintln!("{share:.2} of the estimate {phase}: {what}");
+                if share > 1.0 {
+                    over.push(format!("{share:.2} of the estimate {phase}: {what}"));
+                }
             }
         }
     }
@@ -1541,7 +1646,8 @@ async fn a_request_takes_no_more_memory_than_it_is_charged() {
 async fn a_request_is_charged_until_it_is_over() {
     let _turn = TURN.lock().await;
     let mut upstream = start_upstream();
-    let state = state(every_surface(&upstream.base));
+    let mut state = state(every_surface(&upstream.base));
+    state.json_memory = Arc::new(JsonMemory::of(1 << 30));
     let app = build_router(state.clone());
     let charged = || state.json_memory.charged_bytes();
 
@@ -1559,24 +1665,25 @@ async fn a_request_is_charged_until_it_is_over() {
         } else {
             "messages"
         };
-        let request = |stream: bool| {
-            let mut body = serde_json::json!({"model": model, "stream": stream});
+        let body = |stream: bool| {
+            let mut body = serde_json::json!({"model": model, "stream": stream, "x": [LIST]});
             body[turns] = serde_json::json!([{"role": "user", "content": "hi"}]);
             if path == "/v1/messages" {
                 body["max_tokens"] = 5.into();
             }
-            post(path, "application/json", body.to_string())
+            with_list(&body, r#"{"a":1}"#)
         };
+        let request = |stream: bool| post(path, "application/json", body(stream));
+        let needs =
+            |stream: bool| aisix_proxy::estimate_json_memory(path, false, body(stream).as_bytes());
 
         upstream.hold.send_replace(true);
         let call = tokio::spawn(app.clone().oneshot(request(false)));
         upstream.received.recv().await.unwrap();
-        let whole = charged();
-        assert!(whole > 0, "{case}: waiting for its answer");
+        assert_eq!(charged(), needs(false).bytes, "{case}: waiting");
         upstream.hold.send_replace(false);
         let response = call.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{case}");
-        assert_eq!(charged(), whole, "{case}: its answer not delivered yet");
         axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1585,7 +1692,7 @@ async fn a_request_is_charged_until_it_is_over() {
         upstream.hold.send_replace(true);
         let call = tokio::spawn(app.clone().oneshot(request(false)));
         upstream.received.recv().await.unwrap();
-        assert_eq!(charged(), whole, "{case}: waiting for its answer");
+        assert_eq!(charged(), needs(false).bytes, "{case}: waiting");
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         assert_eq!(charged(), 0, "{case}: its caller left before the answer");
@@ -1597,12 +1704,12 @@ async fn a_request_is_charged_until_it_is_over() {
             let response = app.clone().oneshot(request(true)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{case}");
             let mut stream = response.into_body().into_data_stream();
-            let whole = charged();
-            assert!(whole > 0, "{case}: stream open");
+            let streaming = needs(true).streaming_bytes;
+            assert_eq!(charged(), streaming, "{case}: stream open");
             if ending != "never read" {
                 // Not every upstream's first event makes a frame.
                 let _ = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
-                assert_eq!(charged(), whole, "{case}: stream under way");
+                assert_eq!(charged(), streaming, "{case}: stream under way");
             }
             if ending == "read to its end" {
                 upstream.stream_hold.send_replace(false);

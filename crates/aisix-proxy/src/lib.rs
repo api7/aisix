@@ -129,7 +129,7 @@ pub use health::{
     HealthTracker, LivezState, ModelRuntimeStatusTracker, RuntimeStatus, RuntimeStatusSnapshot,
 };
 pub use held_content::holdback_bytes;
-pub use json_admission::JsonMemory;
+pub use json_admission::{estimate as estimate_json_memory, JsonMemory};
 pub use request_body_account::in_flight_request_bodies;
 pub use request_id::DownstreamScheme;
 pub use state::{CacheBackends, ProxyState, SemanticRedisCell};

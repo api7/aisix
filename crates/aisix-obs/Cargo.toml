@@ -57,6 +57,8 @@ hostname.workspace = true
 # directory, which a read-only root filesystem does not have.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "profiling", "use_std"] }
+# `arena.<i>.purge` takes no value, which `tikv-jemalloc-ctl` cannot express.
+tikv-jemalloc-sys = "0.6"
 pprof_util = { version = "0.8", features = ["symbolize"] }
 mappings = "0.7"
 # The symbolizer `pprof_util` resolves through; its cache is dropped after
