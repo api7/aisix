@@ -1061,6 +1061,13 @@ fn finish(
                 let (state, auth, client) = (state.clone(), auth.clone(), client.clone());
                 let record: OnRelayEnd = Box::new(move |reached_end, failure| {
                     let ended = crate::attempt::stream_status(reached_end, failure.as_ref());
+                    let failure = failure.or_else(|| {
+                        (!reached_end).then(|| crate::attempt::StreamFailure {
+                            status: ended,
+                            error_class: crate::CLIENT_DISCONNECTED_KIND,
+                            error_message: crate::cancel::CANCELLED_MID_STREAM.to_string(),
+                        })
+                    });
                     emit_job_usage_event(
                         &state,
                         // A relay can outlive several config generations.
@@ -1484,7 +1491,7 @@ pub(crate) async fn get_file(
             upstream_path: "/files/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1507,7 +1514,7 @@ pub(crate) async fn delete_file(
             upstream_path: "/files/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1517,6 +1524,7 @@ pub(crate) async fn file_content(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    method: Method,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1530,7 +1538,7 @@ pub(crate) async fn file_content(
             upstream_path: "/files/{id}/content",
             id,
             rewrite_ids: false,
-            relay_raw_body: true,
+            relay_raw_body: Some(method),
         },
     )
     .await
@@ -1571,6 +1579,9 @@ async fn check_input_models(
     if !resp.status().is_success() {
         return read_upstream(state, target, resp, budget).await.map(Some);
     }
+    // The file is not the answer to this request, so no failure row may
+    // report it as one.
+    aisix_gateway::response_tap::discard_upstream_body();
 
     let key = auth.key();
     let any_model = key.can_access_all_models(snapshot);
@@ -1624,9 +1635,6 @@ async fn check_input_models(
     crate::attribution::note_upstream_wait_end(refused.is_ok());
     let refused = refused.map_err(|e| note_upstream_failure(state, target, e))?;
     crate::attempt::RoutingTelemetry::record_deployment(state, &target.model_entry.id, status);
-    // The file is not the answer to this request, so no failure row may
-    // report it as one.
-    aisix_gateway::response_tap::clear_upstream_body();
     refused.map_or(Ok(None), Err)
 }
 
@@ -1935,7 +1943,7 @@ pub(crate) async fn cancel_batch(
             upstream_path: "/batches/{id}/cancel",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -2174,7 +2182,7 @@ pub(crate) async fn get_ft_job(
             upstream_path: "/fine_tuning/jobs/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -2197,7 +2205,7 @@ pub(crate) async fn cancel_ft_job(
             upstream_path: "/fine_tuning/jobs/{id}/cancel",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -2515,8 +2523,9 @@ struct FwdSpec {
     id: String,
     rewrite_ids: bool,
     /// Relay the upstream body verbatim (file content download) instead
-    /// of JSON id rewriting.
-    relay_raw_body: bool,
+    /// of JSON id rewriting: the caller's method, a `HEAD` being served as
+    /// the `GET` it asks about.
+    relay_raw_body: Option<Method>,
 }
 
 /// Relay a file's bytes as they arrive, with the upstream's status, content
@@ -2526,6 +2535,7 @@ async fn relay_file(
     state: &ProxyState,
     target: &JobTarget,
     url: &str,
+    asked: &Method,
     request_id: &str,
     reservation: crate::quota::QuotaReservations,
 ) -> Result<Response, ProxyError> {
@@ -2586,8 +2596,11 @@ async fn relay_file(
         if let Some(ct) = content_type {
             resp.headers_mut().insert(header::CONTENT_TYPE, ct);
         }
-        // The server never reads an empty body, so nothing would end it.
-        if expected_len != Some(0) {
+        // The server never reads a body it does not send, so nothing would
+        // end it.
+        let sends_body =
+            *asked != Method::HEAD && status != StatusCode::NO_CONTENT && expected_len != Some(0);
+        if sends_body {
             resp.extensions_mut().insert(on_end);
         }
         resp
@@ -2653,8 +2666,8 @@ async fn forward_simple(
         .await?;
 
         let url = upstream_url(&target, &spec.upstream_path.replace("{id}", &owned.raw), "")?;
-        if spec.relay_raw_body {
-            let resp = relay_file(&state, &target, &url, &request_id, reservation).await?;
+        if let Some(asked) = &spec.relay_raw_body {
+            let resp = relay_file(&state, &target, &url, asked, &request_id, reservation).await?;
             return Ok((resp, target));
         }
         // The files surface carries opaque payloads, not model output: an

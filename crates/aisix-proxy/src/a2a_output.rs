@@ -336,11 +336,11 @@ enum Mode {
     Live,
 }
 
-/// What a live relay carried since it was last scanned.
+/// What a live relay carried, all of it: the end-of-stream scans of the model
+/// endpoints read the whole answer too.
 #[derive(Default)]
 struct Observed {
     segments: Vec<ScanSegment>,
-    len: usize,
     /// Which segment holds the text of each artifact.
     artifacts: BTreeMap<String, usize>,
 }
@@ -353,7 +353,6 @@ impl Observed {
             for segment in collect_segments(|g| {
                 walk(g, Direction::Output, event, std::slice::from_ref(item));
             }) {
-                self.len += segment.text.len();
                 self.segments.push(segment);
             }
             // A later event may append to what a task carries of an artifact.
@@ -376,7 +375,6 @@ impl Observed {
             return;
         };
         let text = pieces_of(event, &chunk.texts).concat();
-        self.len += text.len();
         match self.artifacts.get(&chunk.artifact_id) {
             Some(&i) if chunk.append => self.segments[i].text.push_str(&text),
             _ => {
@@ -474,14 +472,8 @@ impl OutputRelay {
             Mode::Live => return Step::out(vec![event]),
             Mode::Observe(observed) => {
                 observed.push(&mut event);
-                // Scanned in parts, so a long stream is neither held whole
-                // nor left unread past a point.
-                let full = observed.len >= crate::token_estimate::OUTPUT_ACCUMULATION_CAP;
-                if ends || full {
+                if ends {
                     self.observe().await;
-                }
-                if full && !ends {
-                    self.mode = Mode::Observe(Observed::default());
                 }
                 return Step::out(vec![event]);
             }

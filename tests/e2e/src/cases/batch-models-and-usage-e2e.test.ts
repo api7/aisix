@@ -200,7 +200,7 @@ describe("batch input models, output usage and file downloads", () => {
       },
       body: JSON.stringify({ input_file_id: fileId, endpoint: "/v1/responses", completion_window: "24h" }),
     });
-    return { status: res.status, json: (await res.json()) as any, calls: upstream!.calls.slice(before) };
+    return { status: res.status, id: res.headers.get("x-aisix-request-id"), json: (await res.json()) as any, calls: upstream!.calls.slice(before) };
   };
   const line = (model: string, n = 1) =>
     JSON.stringify({ custom_id: `r${n}`, method: "POST", url: "/v1/responses", body: { model, input: "hi" } });
@@ -330,6 +330,8 @@ describe("batch input models, output usage and file downloads", () => {
     });
     const cut = await createBatch(LIMITED, signedJobId("file-cut", "bm-first", limitedKeyId, "team-1"));
     expect(cut.status).toBe(502);
+    await expect.poll(() => otlp!.spans.filter((s) => s.attributes["aisix.request_id"] === cut.id).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(otlp!.spans.map((s) => JSON.stringify(s.attributes)).filter((a) => a.includes("custom_id"))).toEqual([]);
     expect(cut.calls).toEqual(["GET /v1/files/file-cut/content"]);
   });
 
@@ -466,10 +468,17 @@ describe("batch input models, output usage and file downloads", () => {
       res.write("first");
       finish = () => res.end("-last");
     });
-    const get = (raw: string) =>
+    const get = (raw: string, init: RequestInit = {}) =>
       fetch(`${app!.proxyUrl}/v1/files/${signedJobId(raw, "bm-first", freeKeyId, "team-1")}/content`, {
+        ...init,
         headers: { authorization: `Bearer ${FREE}` },
       });
+    const recorded = (res: Response) =>
+      expect.poll(() =>
+        otlp!.spans
+          .filter((s) => s.name === "files up-first" && s.attributes["aisix.request_id"] === res.headers.get("x-aisix-request-id"))
+          .map((s) => [s.attributes["http.response.status_code"], s.attributes["aisix.error_class"]]),
+      { timeout: 15_000 });
     // Answered while the upstream still holds the rest back.
     const res = await get("file-slow");
     expect(res.status).toBe(200);
@@ -491,11 +500,17 @@ describe("batch input models, output usage and file downloads", () => {
     });
     const empty = await get("file-empty");
     expect(await empty.text()).toBe("");
-    const recorded = () =>
-      otlp!.spans
-        .filter((s) => s.name === "files up-first" && s.attributes["aisix.request_id"] === empty.headers.get("x-aisix-request-id"))
-        .map((s) => s.attributes["http.response.status_code"]);
-    await expect.poll(recorded, { timeout: 15_000 }).toEqual([200]);
+    await recorded(empty).toEqual([[200, undefined]]);
+    upstream!.downloads.set("file-none", (none) => none.writeHead(204).end());
+    await recorded(await get("file-none")).toEqual([[204, undefined]]);
+    await recorded(await get("file-slow", { method: "HEAD" })).toEqual([[200, undefined]]);
+
+    // A caller that leaves is no failure of the provider.
+    const abort = new AbortController();
+    const left = await get("file-slow", { signal: abort.signal });
+    await left.body!.getReader().read();
+    abort.abort();
+    await recorded(left).toEqual([[499, "client_disconnected"]]);
 
     // One that breaks off fails the download: it must not pass for complete.
     upstream!.downloads.set("file-broken", (broken) => {
