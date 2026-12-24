@@ -13,18 +13,18 @@
 //! control (the key's `allowed_agents`), rate-limit + budget (`quota::enforce`),
 //! and a usage event into the shared sink. The upstream credential is held
 //! gateway-side and never reaches the caller. Guardrails over A2A message
-//! content run on the INPUT hook: the caller's message text is screened
-//! before the agent is contacted, on the same env / api-key / team scopes
-//! an LLM request resolves. `/a2a` carries no model or MCP-server id, so a
-//! guardrail attached to one of those scopes does not apply here (the
-//! attachment schema says as much) — an env-wide DLP rule does. The OUTPUT
-//! hook is not wired: an A2A answer arrives as artifacts and status updates
-//! across a stream that may run for hours, and moderating it needs the
-//! streamed-output machinery the LLM surfaces have, not a one-shot check.
+//! content run on both hooks, on the same env / api-key / team scopes an LLM
+//! request resolves: the caller's message before the agent is contacted, and
+//! the agent's answer to a send, a stream or a task operation before it
+//! reaches the caller ([`crate::a2a_output`]). `/a2a` carries no model or
+//! MCP-server id, so a guardrail attached to one of those scopes does not
+//! apply here (the attachment schema says as much) — an env-wide DLP rule
+//! does.
 //!
-//! The request body is forwarded verbatim to the upstream agent, so the caller
-//! speaks whichever A2A wire version the agent is pinned to; the gateway does
-//! not translate between the 0.3 and 1.0 formats here.
+//! The request body is forwarded to the upstream agent as sent unless a
+//! guardrail masked it, so the caller speaks whichever A2A wire version the
+//! agent is pinned to; the gateway does not translate between the 0.3 and 1.0
+//! formats here.
 //!
 //! `message/stream` and `tasks/resubscribe` are relayed as a live SSE stream —
 //! each event reaches the caller as the agent pushes it, which is the whole
@@ -48,6 +48,9 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 
+use aisix_guardrails::Guardrail;
+
+use crate::a2a_output::{Findings, OutputRelay, Step};
 use crate::auth::AuthenticatedKey;
 use crate::reject::AisixPath;
 use crate::request_id::new_request_id;
@@ -86,6 +89,8 @@ struct A2aCall {
     applied_guardrails: Vec<aisix_core::AppliedGuardrail>,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
     guardrail_audit: crate::usage_attr::GuardrailAudit,
+    /// Per-detector mask counts, both hooks.
+    redactions: crate::redact::RedactionCounts,
     /// `UsageEvent::request_headers`, captured off the inbound request.
     request_headers: std::collections::BTreeMap<String, String>,
     /// When the gateway received the request — the origin of the
@@ -118,9 +123,24 @@ impl A2aCall {
             applied_guardrails: Vec::new(),
             guardrail_monitor_hits: Vec::new(),
             guardrail_audit: None,
+            redactions: Default::default(),
             request_headers,
             request_started: started,
             client_type: crate::attribution::client_type(),
+        }
+    }
+
+    fn record(&mut self, found: Findings) {
+        self.guardrail_monitor_hits.extend(found.hits);
+        crate::redact::merge_counts(&mut self.redactions, found.redactions);
+    }
+
+    /// Read the agent's words off what the caller is handed.
+    fn observe_words(&mut self, response: &serde_json::Value) {
+        if meters_content(self.operation) {
+            self.text
+                .response
+                .observe(response, crate::token_estimate::push_capped);
         }
     }
 }
@@ -173,6 +193,22 @@ struct A2aStreamProgress {
 /// answer as many times as a client cared to look at it.
 fn meters_content(operation: &str) -> bool {
     matches!(operation, "message/send" | "message/stream")
+}
+
+/// Whether an operation answers with what an agent said: its reply, or a task
+/// carrying it. A method this gateway does not know may: its answer is judged
+/// by what it carries.
+fn answers_with_content(operation: &str) -> bool {
+    matches!(
+        operation,
+        "message/send"
+            | "message/stream"
+            | "tasks/get"
+            | "tasks/list"
+            | "tasks/cancel"
+            | "tasks/resubscribe"
+            | aisix_a2a::telemetry::UNKNOWN_OPERATION
+    )
 }
 
 /// Serve a JSON-RPC request to `/a2a/:agent`. Authentication (`401`), per-agent
@@ -376,9 +412,15 @@ async fn dispatch(
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON-RPC body").into_response(),
+    let mut value = match serde_json::from_slice(&bytes) {
+        Ok(value @ serde_json::Value::Object(_)) => value,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(rpc_error(None, INVALID_REQUEST, "invalid JSON-RPC request")),
+            )
+                .into_response()
+        }
     };
     let method = value
         .get("method")
@@ -411,17 +453,26 @@ async fn dispatch(
     // endpoint used to run no chain at all, so an operator's env-wide
     // policy was a no-op the moment a caller switched from `/v1/*` to
     // `/a2a/*` with the same key.
-    let guardrail_chain = state
-        .guardrail_index
-        .resolve(&aisix_guardrails::RequestContext {
-            passthrough_route_id: "",
-            model_id: "",
-            model_tags: None,
-            mcp_server_id: "",
-            api_key_id: &auth.entry.id,
-            team_id: auth.key().team_id.as_deref(),
-        });
-    call.applied_guardrails = guardrail_chain.applied().to_vec();
+    let context = aisix_guardrails::RequestContext {
+        passthrough_route_id: "",
+        model_id: "",
+        model_tags: None,
+        mcp_server_id: "",
+        api_key_id: &auth.entry.id,
+        team_id: auth.key().team_id.as_deref(),
+    };
+    let guardrail_chain = std::sync::Arc::new(if answers_with_content(operation) {
+        state.resolve_output_guardrails(&context)
+    } else {
+        state.guardrail_index.resolve(&context)
+    });
+    // An output row joins once the answer has been screened.
+    call.applied_guardrails = guardrail_chain
+        .applied()
+        .iter()
+        .filter(|g| g.hook != "output")
+        .cloned()
+        .collect();
     call.guardrail_audit = guardrail_chain.audit_log();
     if let Some(response) = guardrail_block_response(
         state,
@@ -431,7 +482,7 @@ async fn dispatch(
         agent,
         &guardrail_chain,
         &mut call,
-        &value,
+        &mut value,
         rpc_id.clone(),
         trace.as_ref(),
     )
@@ -486,6 +537,7 @@ async fn dispatch(
             call,
             rpc_id,
             reservation,
+            &guardrail_chain,
         )
         .await;
     }
@@ -499,16 +551,53 @@ async fn dispatch(
     let latency = started.elapsed();
 
     match result {
-        Ok(response_value) => {
+        Ok(mut response_value) => {
             call.facts.observe_result(&response_value);
             let in_band = A2aFailure::in_band(&response_value);
+            let mut refusal = None;
+            // An error is no answer to judge, unless content comes with it.
+            let judged = answers_with_content(call.operation)
+                && (crate::a2a_output::has_content(&response_value)
+                    || (in_band.is_none()
+                        && call.operation != aisix_a2a::telemetry::UNKNOWN_OPERATION));
+            if judged && guardrail_chain.runs_on_output() {
+                let mut found = Findings::default();
+                refusal = crate::a2a_output::screen_response(
+                    &guardrail_chain,
+                    &mut response_value,
+                    agent,
+                    &mut found,
+                )
+                .await
+                .err();
+                call.record(found);
+                call.applied_guardrails = guardrail_chain.applied().to_vec();
+            }
             if in_band.is_some() {
                 crate::usage_attr::note_client_error_body(&snapshot, || response_value.to_string());
             }
-            if meters_content(call.operation) {
-                call.text
-                    .response
-                    .observe(&response_value, crate::token_estimate::push_capped);
+            call.observe_words(&response_value);
+            if let Some(refusal) = refusal {
+                let message = refusal.to_string();
+                crate::usage_attr::note_client_error_body(&snapshot, || {
+                    a2a_error_envelope(rpc_id.clone(), &message).to_string()
+                });
+                emit_a2a_usage(
+                    state,
+                    &snapshot,
+                    &auth,
+                    request_id,
+                    agent,
+                    &call,
+                    StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                    latency,
+                    trace.as_ref(),
+                    /* dispatched */ true,
+                    Some(&refusal),
+                    None,
+                )
+                .await;
+                return a2a_error_response(rpc_id, StatusCode::UNPROCESSABLE_ENTITY, &message);
             }
             emit_a2a_usage(
                 state,
@@ -584,6 +673,13 @@ struct StreamUsageOnDrop {
     status: u16,
     /// What faulted the stream, for that same event.
     failure: Option<A2aFailure>,
+    /// The guardrail refusal that ended the stream.
+    refusal: Option<crate::error::ProxyError>,
+    /// The output guardrails, `None` when none reads the answer.
+    output: Option<OutputRelay>,
+    /// The agent's words as they arrived, kept beside `output` for the count
+    /// alone.
+    arrived: Option<ResultText>,
     /// The request's trace bundle (AISIX-Cloud#1279) — the Drop emit is
     /// the request's terminal emission, so it carries the terminal spans.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
@@ -628,9 +724,17 @@ impl StreamUsageOnDrop {
             crate::CLIENT_CLOSED_REQUEST
         };
         let text = &self.call.text;
-        let counted = self.counted.take_or(&words_key(text), || {
-            count_a2a_words(&text.request, text.response.joined())
-        });
+        let counted = match &self.arrived {
+            // What a caller that hung up never got, the agent still said. It
+            // is counted, and not captured: no guardrail has passed it.
+            Some(arrived) if !self.call.stream.reached_end => A2aCounted {
+                response_text: text.response.joined(),
+                ..count_a2a_words(&text.request, arrived.joined())
+            },
+            _ => self.counted.take_or(&words_key(text), || {
+                count_a2a_words(&text.request, text.response.joined())
+            }),
+        };
         // A stream can outlive several config generations, so the
         // end-of-stream emit reads a FRESH snapshot rather than the one the
         // request started on (#941).
@@ -645,7 +749,7 @@ impl StreamUsageOnDrop {
             self.started.elapsed(),
             self.trace.as_ref(),
             /* dispatched */ true,
-            /* refusal */ None,
+            self.refusal.as_ref(),
             self.failure.as_ref(),
             counted,
         );
@@ -672,7 +776,9 @@ impl Drop for StreamUsageOnDrop {
 ///
 /// The gateway does not buffer the task: each event the upstream pushes is
 /// relayed as it arrives, which is the entire point of `message/stream` — a
-/// caller watches a long-running task progress instead of waiting for it.
+/// caller watches a long-running task progress instead of waiting for it. An
+/// output guardrail holds an event back only until the text it carries has
+/// been judged ([`OutputRelay`]).
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_stream(
     auth: AuthenticatedKey,
@@ -687,6 +793,7 @@ async fn dispatch_stream(
     call: A2aCall,
     rpc_id: Option<serde_json::Value>,
     reservation: aisix_ratelimit::MultiReservation,
+    guardrail_chain: &std::sync::Arc<aisix_guardrails::GuardrailChain>,
 ) -> Response {
     let started = Instant::now();
     let bridge = HttpBridge::new(upstream).with_forwarded_client_headers(forwarded);
@@ -724,6 +831,8 @@ async fn dispatch_stream(
         }
     };
 
+    let output = OutputRelay::new(guardrail_chain, agent);
+    let operation = call.operation;
     let mut guard = StreamUsageOnDrop {
         state: state.clone(),
         auth,
@@ -733,12 +842,19 @@ async fn dispatch_stream(
         started,
         status: StatusCode::OK.as_u16(),
         failure: None,
+        refusal: None,
+        arrived: output
+            .is_some()
+            .then(ResultText::default)
+            .filter(|_| meters_content(operation)),
+        output,
         trace,
         _concurrency: reservation.into_stream_hold(),
         counted: Default::default(),
         emitted: false,
     };
     let agent_label = agent.to_string();
+    let applied = guardrail_chain.applied().to_vec();
 
     // Re-attach the request span: the body is polled after the request-id
     // middleware has returned, so a mid-stream failure would otherwise be
@@ -746,11 +862,13 @@ async fn dispatch_stream(
     // the request (AISIX-Cloud#1060).
     let sse = crate::request_id::in_request_span(async_stream::stream! {
         let mut events = events;
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(value) => {
-                    // Read the task's progress off the event on its way past —
-                    // the relay itself stays verbatim.
+        loop {
+            // `ends`: a caller reads no further than what this turn hands it.
+            let (mut arrived, mut broken, mut ends) = (None, None, true);
+            let mut error_event = false;
+            let open = match events.next().await {
+                Some(Ok(value)) => {
+                    // Read the task's progress off the event on its way past.
                     guard.call.facts.observe_result(&value);
                     // An agent may refuse a streaming call with a JSON-RPC
                     // error at HTTP 200, which arrives here as a lone
@@ -759,57 +877,29 @@ async fn dispatch_stream(
                     // inflate the event counter and put a near-zero
                     // observation into the time-to-first-event histogram,
                     // dragging the percentile of real streams down with it.
-                    if meters_content(guard.call.operation) {
-                        guard
-                            .call
-                            .text
-                            .response
-                            .observe(&value, crate::token_estimate::push_capped);
-                    }
+                    //
                     // A caller stops reading at an in-band error, as at a
                     // terminal event, and that is not abandoning the stream.
-                    let mut ends_stream = is_stream_end(&value);
+                    ends = is_stream_end(&value);
                     if let Some(failure) = A2aFailure::in_band(&value) {
                         guard.failure.get_or_insert(failure);
-                        ends_stream = true;
-                        crate::usage_attr::note_client_error_body(
-                            &guard.state.snapshot.load(),
-                            || value.to_string(),
-                        );
+                        ends = true;
+                        error_event = true;
+                    }
+                    if let Some(words) = &mut guard.arrived {
+                        words.observe(&value, crate::token_estimate::push_capped);
                     }
                     if value.get("result").is_some() {
-                        guard.call.stream.event_count += 1;
                         // The agent's own time to first byte. Stamped on the
                         // first event of any kind, matching how the LLM paths
                         // stamp TTFT, so the two figures answer the same
                         // question.
                         guard.call.stream.ttfb.get_or_insert_with(|| started.elapsed());
-                        let request_started = guard.call.request_started;
-                        guard
-                            .call
-                            .stream
-                            .downstream_ttfb
-                            .get_or_insert_with(|| request_started.elapsed());
                     }
-                    // Forwarding the terminal event IS the end of the
-                    // response, and it has to be recorded BEFORE the yield:
-                    // an A2A client stops reading here, and the loop below
-                    // only resumes when the consumer pulls again — which,
-                    // for an agent that leaves the connection open after
-                    // finishing, never happens. Marking the end at the loop
-                    // exit instead reported every such completed task as
-                    // abandoned. The words are counted ahead first, so a
-                    // caller gone during that count is still recorded as
-                    // abandoned: the event never reached it.
-                    if ends_stream {
-                        guard.count_ahead().await;
-                        guard.call.stream.reached_end = true;
-                    }
-                    yield Ok::<_, std::convert::Infallible>(
-                        axum::response::sse::Event::default().data(value.to_string()),
-                    );
+                    arrived = Some(value);
+                    true
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     // Mid-stream the status line is long gone, so the failure
                     // can only be told to the caller in-band. Relay it as a
                     // JSON-RPC error event and stop, rather than cutting the
@@ -817,10 +907,88 @@ async fn dispatch_stream(
                     tracing::warn!(agent = %agent_label, error = %err.diagnostic_message(), "A2A stream failed mid-flight");
                     guard.status = a2a_error_status(&err).as_u16();
                     guard.failure = Some(A2aFailure::of(&err));
-                    yield Ok(axum::response::sse::Event::default()
-                        .data(a2a_error_envelope(rpc_id.clone(), &err.client_message()).to_string()));
-                    break;
+                    broken = Some(a2a_error_envelope(rpc_id.clone(), &err.client_message()));
+                    false
                 }
+                None => false,
+            };
+            let failed = guard.failure.is_some();
+            let mut step = match (guard.output.as_mut(), arrived) {
+                (Some(relay), Some(event)) => relay.offer(event, ends, failed).await,
+                (Some(relay), None) => relay.finish(failed).await,
+                (None, event) => Step { events: event.into_iter().collect(), refusal: None },
+            };
+            if let Some(relay) = guard.output.as_mut() {
+                guard.call.record(relay.take_findings());
+                if relay.ran() {
+                    guard.call.applied_guardrails.clone_from(&applied);
+                }
+            }
+            // As the caller is handed it.
+            if let Some(event) = step.events.last().filter(|_| error_event) {
+                crate::usage_attr::note_client_error_body(
+                    &guard.state.snapshot.load(),
+                    || event.to_string(),
+                );
+            }
+            let mut last = broken;
+            let mut withheld = Vec::new();
+            if let Some(refused) = step.refusal.take() {
+                // The status line is out, so the event stands in for the
+                // unary 422.
+                withheld = refused.withheld;
+                let envelope = a2a_error_envelope(rpc_id.clone(), &refused.error.to_string());
+                crate::usage_attr::note_client_error_body(
+                    &guard.state.snapshot.load(),
+                    || envelope.to_string(),
+                );
+                guard.status = StatusCode::UNPROCESSABLE_ENTITY.as_u16();
+                guard.failure = None;
+                guard.refusal = Some(refused.error);
+                last = Some(envelope);
+            }
+            let refused = guard.refusal.is_some();
+            let mut going = step.events.into_iter().peekable();
+            while let Some(value) = going.next() {
+                guard.call.observe_words(&value);
+                if value.get("result").is_some() {
+                    guard.call.stream.event_count += 1;
+                    let request_started = guard.call.request_started;
+                    guard
+                        .call
+                        .stream
+                        .downstream_ttfb
+                        .get_or_insert_with(|| request_started.elapsed());
+                }
+                // Forwarding the terminal event IS the end of the
+                // response, and it has to be recorded BEFORE the yield:
+                // an A2A client stops reading here, and the loop only
+                // resumes when the consumer pulls again — which, for an
+                // agent that leaves the connection open after finishing,
+                // never happens. Marking the end at the loop exit instead
+                // reported every such completed task as abandoned. The
+                // words are counted ahead first, so a caller gone during
+                // that count is still recorded as abandoned: the event
+                // never reached it.
+                if ends && last.is_none() && going.peek().is_none() {
+                    guard.count_ahead().await;
+                    guard.call.stream.reached_end = true;
+                }
+                yield Ok::<_, std::convert::Infallible>(
+                    axum::response::sse::Event::default().data(value.to_string()),
+                );
+            }
+            // The agent said it, so it is counted; the capture reads it masked.
+            for event in &withheld {
+                guard.call.observe_words(event);
+            }
+            if let Some(envelope) = last {
+                guard.count_ahead().await;
+                guard.call.stream.reached_end = true;
+                yield Ok(axum::response::sse::Event::default().data(envelope.to_string()));
+            }
+            if refused || !open {
+                break;
             }
         }
         // The upstream ran out or faulted without ever marking the stream
@@ -1037,19 +1205,15 @@ impl A2aFailure {
     }
 }
 
-/// Screen the caller's A2A message text on the input hook. `Some(response)`
-/// = blocked, and the blocked call is recorded as an undispatched usage
-/// event the way a quota refusal is.
+/// Screen the caller's A2A message on the input hook, masking it in place.
+/// `Some(response)` = blocked, and the blocked call is recorded as an
+/// undispatched usage event the way a quota refusal is.
 ///
-/// The scanned text is `params.message` — the only caller-authored content
-/// the protocol carries — extracted with the same walker telemetry uses, but
-/// uncapped: the telemetry cap exists to bound a metric, and scanning a
-/// prefix would leave the tail of a long message unscreened. The body is
-/// already bounded by `request_body_limit_bytes`.
-///
-/// Operations that carry no message (`tasks/get`, `tasks/cancel`) still run
-/// the chain on empty text. That is the point: a guardrail that decides
-/// about the CALL rather than about its words must get to decide.
+/// What is read is `params.message` — the only caller-authored content the
+/// protocol carries. Operations that carry no message (`tasks/get`,
+/// `tasks/cancel`) still run the chain on empty text. That is the point: a
+/// guardrail that decides about the CALL rather than about its words must get
+/// to decide.
 #[allow(clippy::too_many_arguments)]
 async fn guardrail_block_response(
     state: &ProxyState,
@@ -1059,41 +1223,24 @@ async fn guardrail_block_response(
     agent: &str,
     chain: &aisix_guardrails::GuardrailChain,
     call: &mut A2aCall,
-    value: &serde_json::Value,
+    value: &mut serde_json::Value,
     rpc_id: Option<serde_json::Value>,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
 ) -> Option<Response> {
     if chain.is_empty() {
         return None;
     }
-    let text = request_text(value, |buf, s| buf.push_str(s));
-    let chat = aisix_gateway::ChatFormat::new(
-        A2A_MODEL_LABEL,
-        vec![aisix_gateway::ChatMessage::user(text)],
-    );
-    let (verdict, hits) =
-        aisix_guardrails::Guardrail::check_input_unmaskable_observed(chain, &chat).await;
-    call.guardrail_monitor_hits.extend(hits);
-    let aisix_guardrails::GuardrailVerdict::Block {
-        reason,
-        guardrail_name,
-        unavailable,
-    } = verdict
-    else {
-        return None;
-    };
-    tracing::warn!(
-        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-        guardrail_hook = "input",
-        agent = %agent,
-        reason = %reason,
-        "guardrail blocked A2A request",
-    );
-    let refusal = crate::error::guardrail_block_error(
-        "request",
-        guardrail_name.as_deref(),
-        unavailable.as_deref(),
-    );
+    let mut found = Findings::default();
+    let screened = crate::a2a_output::screen_request(chain, value, agent, &mut found).await;
+    if !found.redactions.is_empty() {
+        // What is captured and counted is what is sent.
+        crate::usage_attr::note_failure_request(snapshot, || value.to_string());
+        if meters_content(call.operation) {
+            call.text.request = request_text(value, crate::token_estimate::push_capped);
+        }
+    }
+    call.record(found);
+    let refusal = screened.err()?;
     crate::usage_attr::note_client_error_body(snapshot, || {
         a2a_error_envelope(rpc_id.clone(), &refusal.to_string()).to_string()
     });
@@ -1136,10 +1283,17 @@ fn a2a_error_response(
 /// is no status line left to carry the failure, so the same envelope has to
 /// travel as an event.
 fn a2a_error_envelope(id: Option<serde_json::Value>, message: &str) -> serde_json::Value {
+    rpc_error(id, -32000, message)
+}
+
+/// JSON-RPC's "Invalid Request": the body is not a request object.
+const INVALID_REQUEST: i32 = -32600;
+
+fn rpc_error(id: Option<serde_json::Value>, code: i32, message: &str) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(serde_json::Value::Null),
-        "error": { "code": -32000, "message": message },
+        "error": { "code": code, "message": message },
     })
 }
 
@@ -1333,6 +1487,7 @@ fn emit_a2a_usage_counted(
             .or(failure.map(|f| f.message.clone()))
             .unwrap_or_default(),
         applied_guardrails: call.applied_guardrails.clone(),
+        redacted_entity_counts: call.redactions.clone(),
         guardrail_monitor_hits: call.guardrail_monitor_hits.clone(),
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(&call.guardrail_audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(&call.guardrail_audit),

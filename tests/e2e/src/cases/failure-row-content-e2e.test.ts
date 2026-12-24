@@ -949,11 +949,10 @@ describe("failure rows carry request and response bodies", () => {
 
   const jobId = (raw: string, model: string) => signedJobId(raw, model, callerKeyId);
   test.each([
-    ["/v1/batches/{batch_1}", "row-jobs-cut", false],
-    ["/v1/fine_tuning/jobs", "row-jobs-cut", false],
-    ["/v1/fine_tuning/jobs/{job_1}", "row-jobs-error-cut", false],
-    ["/v1/files/{file_1}/content", "row-jobs-cut", true],
-  ] as const)("%s records a partial response according to its output guardrail path", async (route, model, opaque) => {
+    ["/v1/batches/{batch_1}", "row-jobs-cut"],
+    ["/v1/fine_tuning/jobs", "row-jobs-cut"],
+    ["/v1/fine_tuning/jobs/{job_1}", "row-jobs-error-cut"],
+  ] as const)("%s keeps a partial response its output guardrail could not judge out of the row", async (route, model) => {
     if (!etcdReachable) return;
     const path = route.replace(/\{(\w+)\}/, (_, raw: string) => jobId(raw, model));
     const query = path.includes("aisix-") ? "" : `?model=${model}`;
@@ -961,14 +960,25 @@ describe("failure rows carry request and response bodies", () => {
     const body = await res.text();
     expect(res.status).toBe(502);
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, `the failed ${path} row`);
-    expect(row.get("response")).toBe(opaque ? JOBS_OUTPUT_PREFIX : body);
-    if (model === "row-jobs-cut" && !opaque) {
+    expect(row.get("response")).toBe(body);
+    if (model === "row-jobs-cut") {
       expect(clientMessage(body)).toBe("upstream returned an unparseable body");
       expect(row.get("error_class")).toBe("upstream_decode");
       expect(row.get("error_message")).toBe(
         "failed to read upstream response body: connection closed before the response finished",
       );
     }
+  });
+
+  test("a file download the upstream breaks off is recorded as the failure it is", async () => {
+    if (!etcdReachable) return;
+    const res = await fetch(`${app!.proxyUrl}/v1/files/${jobId("file_1", "row-jobs-cut")}/content`, { headers });
+    expect(res.status).toBe(200);
+    await expect(res.text()).rejects.toThrow();
+    const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the broken download row");
+    expect(row.get("status_code")).toBe("502");
+    expect(row.get("error_class")).not.toBe("");
+    expect(row.get("response")).toBe(JOBS_OUTPUT_PREFIX);
   });
 
   test("jobs records the complete upstream error after its output guardrail allows it", async () => {

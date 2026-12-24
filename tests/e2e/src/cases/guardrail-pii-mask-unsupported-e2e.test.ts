@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { WebSocket as WsClient, WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -7,12 +7,10 @@ import {
   SeedClient,
   signedJobId,
   spawnApp,
-  startA2aUpstream,
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
   waitForSlsLog,
-  type A2aUpstream,
   type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -22,8 +20,7 @@ import {
 // mask back is reported, not silent.
 //
 // A passthrough route relays the caller's body and the provider's reply as
-// bytes, and so do a job's body, a realtime frame, an A2A message and a video
-// prompt. A mask rule that matches there cannot rewrite
+// bytes, and so do a job's body, a realtime frame and a video prompt. A mask rule that matches there cannot rewrite
 // anything: the content is forwarded unmodified. Before this, the enforcing
 // row left no trace at all — the event read exactly like a request with no
 // PII in it — and the monitor row previewed `would_mask`, promising a
@@ -48,7 +45,6 @@ const ENFORCE = "pmu-enforce";
 const MONITOR = "pmu-monitor";
 const ROUTE = "pmu-tunnel";
 const STREAM_ROUTE = "pmu-stream-tunnel";
-const AGENT = "pmu-a2a";
 
 // Two addresses in every caller-authored body, one in every provider reply,
 // so a count that merely says "something matched" cannot pass.
@@ -114,7 +110,6 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
 describe("a pii mask rule where content cannot be rewritten is reported, not silent", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
-  let a2a: A2aUpstream | undefined;
   let realtime: RealtimeUpstream | undefined;
   let chatUp: OpenAiUpstream | undefined;
   let streamUp: OpenAiUpstream | undefined;
@@ -142,7 +137,6 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     });
     upstreams.push(chatUp, streamUp, videoUp);
     realtime = await startRealtimeUpstream();
-    a2a = await startA2aUpstream({ wireShape: "0.3" });
 
     app = await spawnApp({
       extraEnv: {
@@ -199,13 +193,6 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
       target_url: `${streamUp.baseUrl}/v1`,
       provider_key_id: streamPk.id,
     });
-    await seed.update("a2a_agents", randomUUID(), {
-      name: AGENT,
-      url: a2a.url,
-      protocol_version: "0.3",
-      auth_type: "none",
-      enabled: true,
-    });
     for (const [name, mode] of [
       [ENFORCE, "block"],
       [MONITOR, "monitor"],
@@ -225,7 +212,6 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
       key_hash: sha256(KEY),
       allowed_models: ["*"],
       allowed_routes: ["*"],
-      allowed_agents: ["*"],
     })).id;
     const proxy = new ProxyClient(app.proxyUrl, KEY);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -235,7 +221,6 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     await app?.exit();
     await Promise.all(upstreams.map((u) => u.close()));
     await realtime?.close();
-    await a2a?.close();
     await sls?.close();
   });
 
@@ -383,27 +368,6 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     expect(res.status).toBe(200);
     const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === "pmu-video", "videos");
     expectReported(log, "/v1/videos", [{ hook: "input", email: 2 }]);
-  });
-
-  test("/a2a: the message is reported", async (ctx) => {
-    if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await postJson(`/a2a/${AGENT}`, {
-      jsonrpc: "2.0",
-      id: "pmu",
-      method: "message/send",
-      params: {
-        message: {
-          role: "user",
-          parts: [{ kind: "text", text: PROMPT }],
-          messageId: "pmu-message",
-        },
-      },
-    });
-    expect(res.status).toBe(200);
-    const sent = a2a!.requests.map((r) => JSON.stringify(r.body ?? {})).join("\n");
-    expect(sent, "the message reached the agent as the caller sent it").toContain(IN_A);
-    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("a2a_agent_name") === AGENT, "a2a");
-    expectReported(log, "/a2a", [{ hook: "input", email: 2 }]);
   });
 
   test("/v1/realtime: both directions' frames are reported", async (ctx) => {

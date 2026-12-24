@@ -25,12 +25,14 @@
 #![deny(rust_2018_idioms)]
 
 mod a2a;
+mod a2a_output;
 mod answer_finish;
 mod attempt;
 mod attribution;
 mod audio;
 mod auth;
 pub mod background;
+mod batch_lines;
 pub mod budget;
 mod cancel;
 mod chat;
@@ -88,6 +90,7 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_file_ids;
 mod request_id;
 mod request_metrics;
 mod rerank;

@@ -914,6 +914,12 @@ impl FrameWindow {
         }
     }
 
+    /// Name the response's own id when the frames offered carry another, one
+    /// written for the caller. The first id noted wins.
+    pub(crate) fn note_upstream_id(&mut self, id: &str) {
+        self.hold.note_upstream_id(id);
+    }
+
     /// Hold the complete frame `raw` and scan whatever window is now due.
     /// `synth` builds the response a scan reads; monitor observations go to
     /// `hits`, a bypass reason to `bypass` (when empty). A frame that need
@@ -1285,6 +1291,11 @@ impl FrameWindow {
         self.pending
             .iter()
             .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || !h.class.tool().is_empty())
+    }
+
+    /// Whether any window has been scanned.
+    pub(crate) fn scanned(&self) -> bool {
+        self.hold.scanned_any()
     }
 
     /// Whether the stream carried any text or tool call, held or sent.

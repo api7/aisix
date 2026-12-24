@@ -132,6 +132,18 @@ impl KeyState {
         }
     }
 
+    fn check_tokens(&mut self, limits: &RateLimit, now: u64) -> Result<(), RateLimitError> {
+        for d in token_dims(limits) {
+            if let Some(retry) = self.is_exceeded(&d, now) {
+                return Err(RateLimitError::Tokens {
+                    scope: RateLimitScope::Tokens,
+                    detail: LimitDetail::window(d.name, d.limit, self.current(&d, now), retry),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn add_tokens(&mut self, now: u64, tokens: u64, window_type: RateLimitWindowType) {
         for name in [DIM_TPM, DIM_TPD] {
             match window_type {
@@ -202,14 +214,7 @@ impl<C: Clock> RateStore for LocalStore<C> {
 
         // Token limits — checked but not incremented. We refuse new
         // requests if the window already reached the cap.
-        for d in token_dims(limits) {
-            if let Some(retry) = s.is_exceeded(&d, now) {
-                return Err(RateLimitError::Tokens {
-                    scope: RateLimitScope::Tokens,
-                    detail: LimitDetail::window(d.name, d.limit, s.current(&d, now), retry),
-                });
-            }
-        }
+        s.check_tokens(limits, now)?;
 
         // Request limits — checked AND incremented. Layered chain
         // (rps → rpm → rph → rpd) so a tighter window short-circuits a
@@ -237,6 +242,13 @@ impl<C: Clock> RateStore for LocalStore<C> {
 
         s.in_flight += 1;
         Ok(AcquireStamp::local(now))
+    }
+
+    async fn check_tokens(&self, key: &str, limits: &RateLimit) -> Result<(), RateLimitError> {
+        let now = self.clock.unix_secs();
+        let state = self.state_for(key);
+        let mut s = state.lock();
+        s.check_tokens(limits, now)
     }
 
     async fn refund(&self, key: &str, limits: &RateLimit, _member: &str, stamp: AcquireStamp) {

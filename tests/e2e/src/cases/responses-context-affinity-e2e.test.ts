@@ -13,7 +13,8 @@
 // The gateway tags the ciphertext any model produced
 // (`aisix_enc_v1:<b64url("<target id>;<provider key id>")>;<original>`) and
 // the response id a group's target produced
-// (`resp_<b64url("aisix:v1;<target id>;<original>")>`), and must route a
+// (`resp_<b64url("aisix:v1;<target id>;<original>")>`, sealed for the caller
+// once the upstream stores the response), and must route a
 // follow-up back to an account that can read it — or strip what the account
 // it lands on cannot read — while never letting a tag reach an upstream.
 // Ciphertext stays readable by the model that produced it, by the provider
@@ -28,6 +29,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  openResponseId,
   SeedClient,
   spawnApp,
   waitConfigPropagation,
@@ -186,7 +188,8 @@ class AccountsUpstream {
   }
 }
 
-function decodeResponseId(id: string): { target: string; original: string } | undefined {
+function decodeResponseId(sent: string): { target: string; original: string } | undefined {
+  const id = openResponseId(sent)?.id ?? sent;
   if (!id.startsWith("resp_")) return undefined;
   const text = Buffer.from(id.slice(5), "base64url").toString("utf8");
   if (!text.startsWith("aisix:v1;")) return undefined;
@@ -369,7 +372,10 @@ describe("/v1/responses context affinity", () => {
       for (const r of upstream.received) {
         expect(r.raw).not.toContain("aisix_enc_v1:");
         const prev = r.body.previous_response_id;
-        if (typeof prev === "string") expect(decodeResponseId(prev)).toBeUndefined();
+        if (typeof prev === "string") {
+          expect(openResponseId(prev)).toBeUndefined();
+          expect(decodeResponseId(prev)).toBeUndefined();
+        }
       }
     }
     await app?.exit();
@@ -801,7 +807,7 @@ describe("/v1/responses context affinity", () => {
     expect(r.status, r.text).toBe(200);
     expect(upstream.received.at(-1)!.account).toBe("acct-s");
     expect(decodeResponseId(r.json.id)).toBeUndefined();
-    expect(r.json.id).toMatch(/^resp_acct-s_\d+$/);
+    expect(openResponseId(r.json.id)?.id).toMatch(/^resp_acct-s_\d+$/);
     const enc = decodeEncrypted(r.json.output.find((i: any) => i.type === "reasoning").encrypted_content);
     expect(enc).toEqual({ target: ids["dr-o"], key: pks["acct-s"], original: expect.stringMatching(/^enc:acct-s:\d+$/) });
 

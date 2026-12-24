@@ -25,8 +25,6 @@
 //! values tokenize on punctuation, so the raw fingerprint string (which
 //! contains `:` separators) is hashed to a plain hex token first.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use aisix_core::RedisConnConfig;
@@ -34,6 +32,7 @@ use aisix_gateway::ChatResponse;
 use aisix_obs::metrics::Metrics;
 use aisix_redis::RedisConn;
 use async_trait::async_trait;
+use aws_lc_rs::digest;
 use dashmap::DashMap;
 
 use crate::cache::CacheError;
@@ -238,12 +237,9 @@ impl RedisSemanticCache {
 
     /// TAG-safe token for the partition fingerprint: TAG fields
     /// tokenize on punctuation and the raw value contains separators,
-    /// so it is hashed to bare hex (same 64-bit space as the cache
-    /// fingerprints themselves).
+    /// so it is hashed to bare hex, as the cache fingerprints are.
     fn scope_tag(scope_fp: &str) -> String {
-        let mut h = DefaultHasher::new();
-        scope_fp.hash(&mut h);
-        format!("{:016x}", h.finish())
+        crate::key::hex(digest::digest(&digest::SHA256, scope_fp.as_bytes()))
     }
 
     /// Make sure the index for `(policy, generation, dims)` exists,
@@ -618,6 +614,17 @@ impl SemanticCacheStore for RedisSemanticCache {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scope_tag_tests {
+    #[test]
+    fn a_scope_tag_is_a_whole_sha256_digest() {
+        assert_eq!(
+            super::RedisSemanticCache::scope_tag("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }
 

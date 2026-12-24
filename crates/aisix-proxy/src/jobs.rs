@@ -356,9 +356,41 @@ enum UpstreamBody {
     Multipart(reqwest::multipart::Form),
 }
 
-/// Send one upstream request with per-adapter auth, the model's E2E
-/// timeout, and cooldown accounting on transport failures (parity with
-/// `/passthrough`, #701).
+/// How the wait for an upstream is bounded.
+enum ReadBudget {
+    /// The Model's request timeout, over the whole exchange.
+    Whole,
+    /// Its stream timeout, over the wait for the head and for each chunk: a
+    /// file takes as long as it takes.
+    PerChunk,
+}
+
+fn stream_budget(state: &ProxyState, target: &JobTarget) -> Option<Duration> {
+    crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)
+        .stream
+}
+
+/// Record a failed exchange with the target: its deployment status and its
+/// cooldown.
+fn note_upstream_failure(
+    state: &ProxyState,
+    target: &JobTarget,
+    err: aisix_gateway::BridgeError,
+) -> ProxyError {
+    crate::attempt::RoutingTelemetry::record_deployment(
+        state,
+        &target.model_entry.id,
+        err.http_status(),
+    );
+    ProxyError::Bridge(crate::cooldown::note_failure(
+        &state.runtime_status,
+        &target.model_entry.id,
+        target.model_entry.value.cooldown.as_ref(),
+        err,
+    ))
+}
+
+/// One buffered upstream exchange, under the Model's request timeout.
 async fn send_upstream(
     state: &ProxyState,
     target: &JobTarget,
@@ -367,6 +399,31 @@ async fn send_upstream(
     body: UpstreamBody,
     request_id: &str,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
+    let resp = open_upstream(
+        state,
+        target,
+        method,
+        url,
+        body,
+        request_id,
+        ReadBudget::Whole,
+    )
+    .await?;
+    read_upstream(state, target, resp, None).await
+}
+
+/// Send one upstream request with per-adapter auth and cooldown accounting
+/// on transport failures (parity with `/passthrough`, #701), and return at
+/// the response head. The caller reads the body and closes the upstream wait.
+async fn open_upstream(
+    state: &ProxyState,
+    target: &JobTarget,
+    method: Method,
+    url: &str,
+    body: UpstreamBody,
+    request_id: &str,
+    budget: ReadBudget,
+) -> Result<reqwest::Response, ProxyError> {
     let client =
         crate::http_client::client_for(target.pk_entry.value.upstream_connection().as_ref());
     let mut builder = client.request(
@@ -424,70 +481,98 @@ async fn send_upstream(
         UpstreamBody::Multipart(form) => builder.multipart(form),
     };
 
-    if let Some(d) =
-        crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)
+    let head_deadline = match budget {
+        ReadBudget::Whole => {
+            if let Some(d) = crate::routing::effective_timeouts(
+                &target.model_entry.value,
+                None,
+                state.default_timeouts,
+            )
             .request
-    {
-        builder = builder.timeout(d);
-    }
+            {
+                builder = builder.timeout(d);
+            }
+            None
+        }
+        ReadBudget::PerChunk => stream_budget(state, target),
+    };
 
     crate::attribution::note_upstream_wait_begin();
     let caller_credential = target.forwarded_client.claims(auth_header.as_str());
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
-    let sent = builder.send().await;
+    let sent = async {
+        builder
+            .send()
+            .await
+            .map_err(|e| aisix_gateway::BridgeError::http_transport(&e))
+    };
+    let sent = match head_deadline {
+        Some(d) => tokio::time::timeout(d, sent)
+            .await
+            .unwrap_or_else(|_| Err(timed_out(d))),
+        None => sent.await,
+    };
     if sent.is_ok() && !caller_credential {
         crate::attribution::note_confirmed_provider_key(&target.pk_entry.id);
     }
     if sent.is_err() {
         crate::attribution::note_upstream_wait_end(false);
     }
-    let note_deployment = |status: u16| {
-        crate::attempt::RoutingTelemetry::record_deployment(state, &target.model_entry.id, status)
-    };
-    let resp = sent
-        .map_err(|e| {
-            let err = aisix_gateway::BridgeError::http_transport(&e);
-            note_deployment(err.http_status());
-            crate::cooldown::note_failure(
-                &state.runtime_status,
-                &target.model_entry.id,
-                target.model_entry.value.cooldown.as_ref(),
-                err,
-            )
-        })
-        .map_err(ProxyError::Bridge)?;
-
-    let status = resp.status();
-    let headers = resp.headers().clone();
+    let resp = sent.map_err(|e| note_upstream_failure(state, target, e))?;
     // Jobs' output chain examines error bodies too. Only a completed scan
     // can release one, even if the read or the scan ends early.
-    let bytes = if aisix_gateway::response_tap::upstream_output_is_protected() {
-        aisix_gateway::note_upstream_response(&headers);
-        resp.bytes().await
-    } else {
-        aisix_gateway::upstream_body(aisix_gateway::tap_upstream_response(resp)).await
+    Ok(
+        if aisix_gateway::response_tap::upstream_output_is_protected() {
+            aisix_gateway::note_upstream_response(resp.headers());
+            resp
+        } else {
+            aisix_gateway::tap_upstream_response(resp)
+        },
+    )
+}
+
+fn timed_out(after: Duration) -> aisix_gateway::BridgeError {
+    aisix_gateway::BridgeError::Timeout {
+        elapsed_ms: after.as_millis() as u64,
+        cause: String::new(),
+    }
+}
+
+/// Read an opened exchange to its end, within `deadline` when the request
+/// carries no timeout of its own.
+async fn read_upstream(
+    state: &ProxyState,
+    target: &JobTarget,
+    resp: reqwest::Response,
+    deadline: Option<Duration>,
+) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let read = async {
+        aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            if status.is_success() {
+                aisix_gateway::upstream_body_read_error(&e)
+            } else {
+                aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
+            }
+        })
+    };
+    let bytes = match deadline {
+        Some(d) => tokio::time::timeout(d, read)
+            .await
+            .unwrap_or_else(|_| Err(timed_out(d))),
+        None => read.await,
     };
     crate::attribution::note_upstream_wait_end(bytes.is_ok());
     if let (false, Ok(body)) = (status.is_success(), &bytes) {
         crate::attribution::note_relayed_error_body(body);
     }
-    let bytes = bytes
-        .map_err(|e| {
-            let err = if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
-            } else {
-                aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
-            };
-            note_deployment(err.http_status());
-            crate::cooldown::note_failure(
-                &state.runtime_status,
-                &target.model_entry.id,
-                target.model_entry.value.cooldown.as_ref(),
-                err,
-            )
-        })
-        .map_err(ProxyError::Bridge)?;
-    note_deployment(status.as_u16());
+    let bytes = bytes.map_err(|e| note_upstream_failure(state, target, e))?;
+    crate::attempt::RoutingTelemetry::record_deployment(
+        state,
+        &target.model_entry.id,
+        status.as_u16(),
+    );
 
     Ok((
         StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -800,6 +885,8 @@ fn emit_job_usage_event(
     auth: &AuthenticatedKey,
     target: &JobTarget,
     status_code: u16,
+    // What cut a relayed body short after its head went out.
+    relay_failure: Option<crate::attempt::StreamFailure>,
     elapsed: Duration,
     client: &ClientContext,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -812,7 +899,9 @@ fn emit_job_usage_event(
 ) {
     // A refused job call is answered with the upstream's own response, so no
     // error reaches this point.
-    let (error_class, error_message) = if crate::attempt::relayed_response_failed(status_code) {
+    let (error_class, error_message) = if let Some(failure) = relay_failure {
+        (failure.error_class.to_string(), failure.error_message)
+    } else if crate::attempt::relayed_response_failed(status_code) {
         let (class, message) = crate::attempt::relayed_failure(
             status_code,
             &crate::attribution::relayed_error_body().unwrap_or_default(),
@@ -942,6 +1031,67 @@ fn finish(
     match result {
         Ok((mut resp, target)) => {
             let status = resp.status().as_u16();
+            if let Ok(hv) = HeaderValue::from_str(&request_id) {
+                resp.headers_mut().insert("x-aisix-request-id", hv);
+            }
+            if let Some(on_end) = resp.extensions_mut().remove::<RelayEnd>() {
+                // How the request ended is known when the relay ends, so the
+                // log line and the metrics wait for its usage event.
+                crate::attribution::defer_access_log(
+                    crate::attribution::PendingAccessLog::new(
+                        method.as_str(),
+                        &path,
+                        &request_id,
+                        &auth.entry.id,
+                        started,
+                    )
+                    .with_model(target.provider_label(), target.display_name()),
+                    crate::request_metrics::PendingRequestMetrics::at_stream_end(
+                        state,
+                        endpoint,
+                        crate::request_metrics::Caller::new(auth),
+                        crate::request_metrics::Upstream {
+                            provider: target.provider_label(),
+                            model: target.display_name(),
+                            ..Default::default()
+                        },
+                        started,
+                    ),
+                );
+                let (state, auth, client) = (state.clone(), auth.clone(), client.clone());
+                let record: OnRelayEnd = Box::new(move |reached_end, failure| {
+                    let ended = crate::attempt::stream_status(reached_end, failure.as_ref());
+                    let failure = failure.or_else(|| {
+                        (!reached_end).then(|| crate::attempt::StreamFailure {
+                            status: ended,
+                            error_class: crate::CLIENT_DISCONNECTED_KIND,
+                            error_message: crate::cancel::CANCELLED_MID_STREAM.to_string(),
+                        })
+                    });
+                    emit_job_usage_event(
+                        &state,
+                        // A relay can outlive several config generations.
+                        &state.snapshot.load(),
+                        surface,
+                        &request_id,
+                        &auth,
+                        &target,
+                        if ended == 200 { status } else { ended },
+                        failure,
+                        started.elapsed(),
+                        &client,
+                        monitor_hits,
+                        applied,
+                        enforced_hits,
+                        scores,
+                        bypass,
+                    );
+                });
+                if let Ok(mut slot) = on_end.0.lock() {
+                    *slot = Some(record);
+                }
+                return resp;
+            }
             emit_access_log(
                 &method,
                 &path,
@@ -973,6 +1123,7 @@ fn finish(
                 auth,
                 &target,
                 status,
+                None,
                 elapsed,
                 client,
                 monitor_hits,
@@ -981,9 +1132,6 @@ fn finish(
                 scores,
                 bypass,
             );
-            if let Ok(hv) = HeaderValue::from_str(&request_id) {
-                resp.headers_mut().insert("x-aisix-request-id", hv);
-            }
             resp
         }
         Err(err) => {
@@ -1063,6 +1211,16 @@ fn json_response(
 
 // ──────────────────────────── /v1/files ────────────────────────────
 
+/// One part of an upload, in the order it came.
+enum FilePart {
+    Text(String, String),
+    File {
+        name: String,
+        content_type: Option<String>,
+        bytes: Bytes,
+    },
+}
+
 pub(crate) async fn create_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
@@ -1100,7 +1258,8 @@ pub(crate) async fn create_file(
         // Re-build the outbound multipart form, extracting the gateway-only
         // `model` routing field. Text fields (purpose, expires_after[...])
         // forward verbatim.
-        let mut form = reqwest::multipart::Form::new();
+        let mut parts: Vec<FilePart> = Vec::new();
+        let mut batch_input = false;
         let mut form_model: Option<String> = None;
         let mut saw_file = false;
         // The upload as a failure row reports it: the text fields, with the
@@ -1147,16 +1306,11 @@ pub(crate) async fn create_file(
                         format!("{:x}", sha2::Sha256::digest(&bytes)),
                     );
                 }
-                // Over the `Bytes` itself, not a `Vec` copy of the file.
-                let len = bytes.len() as u64;
-                let mut part =
-                    reqwest::multipart::Part::stream_with_length(bytes, len).file_name(file_name);
-                if let Some(ct) = content_type {
-                    part = part.mime_str(&ct).map_err(|e| {
-                        ProxyError::InvalidRequest(format!("invalid file content-type: {e}"))
-                    })?;
-                }
-                form = form.part("file", part);
+                parts.push(FilePart::File {
+                    name: file_name,
+                    content_type,
+                    bytes,
+                });
                 saw_file = true;
                 continue;
             }
@@ -1170,7 +1324,8 @@ pub(crate) async fn create_file(
             if capture {
                 push_captured(&mut captured, name.clone(), v.clone());
             }
-            form = form.text(name, v);
+            batch_input |= name == "purpose" && v.trim() == "batch";
+            parts.push(FilePart::Text(name, v));
         }
 
         let snapshot = &**snapshot.insert(state.load_dispatch_snapshot());
@@ -1185,6 +1340,51 @@ pub(crate) async fn create_file(
         let signer = IdSigner::resolve(&state, snapshot)?;
         let wanted = form_model.or_else(|| explicit_model(&params, &headers));
         let target = resolve_target(snapshot, &auth, wanted.as_deref(), &client)?;
+
+        // The provider knows the Model by its upstream name only.
+        let renamed = wanted
+            .as_deref()
+            .filter(|_| batch_input)
+            .zip(target.model_entry.value.model_name.as_deref())
+            .filter(|(alias, upstream)| alias != upstream);
+        let ids = crate::job_ids::IdOpener::new(&state, snapshot, &auth);
+        let mut form = reqwest::multipart::Form::new();
+        for part in parts {
+            form = match part {
+                FilePart::Text(name, value) => form.text(name, value),
+                FilePart::File {
+                    name,
+                    content_type,
+                    bytes,
+                } => {
+                    // The provider runs the lines itself, and knows only
+                    // its own ids.
+                    let opened = if batch_input {
+                        crate::batch_lines::open_ids(&bytes, &ids).await?
+                    } else {
+                        None
+                    };
+                    let bytes = opened.map_or(bytes, Bytes::from);
+                    let renamed = match renamed {
+                        Some((alias, upstream)) => {
+                            crate::batch_lines::rename_model(&bytes, alias, upstream).await
+                        }
+                        None => None,
+                    };
+                    let bytes = renamed.map_or(bytes, Bytes::from);
+                    // Over the `Bytes` itself, not a `Vec` copy of the file.
+                    let len = bytes.len() as u64;
+                    let mut part =
+                        reqwest::multipart::Part::stream_with_length(bytes, len).file_name(name);
+                    if let Some(ct) = content_type {
+                        part = part.mime_str(&ct).map_err(|e| {
+                            ProxyError::InvalidRequest(format!("invalid file content-type: {e}"))
+                        })?;
+                    }
+                    form.part("file", part)
+                }
+            };
+        }
 
         let _reservation = crate::quota::enforce_single_attempt(
             &state,
@@ -1291,7 +1491,7 @@ pub(crate) async fn get_file(
             upstream_path: "/files/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1314,7 +1514,7 @@ pub(crate) async fn delete_file(
             upstream_path: "/files/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1324,6 +1524,7 @@ pub(crate) async fn file_content(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    method: Method,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1337,13 +1538,105 @@ pub(crate) async fn file_content(
             upstream_path: "/files/{id}/content",
             id,
             rewrite_ids: false,
-            relay_raw_body: true,
+            relay_raw_body: Some(method),
         },
     )
     .await
 }
 
 // ─────────────────────────── /v1/batches ───────────────────────────
+
+/// Refuse a batch whose input file names a model the caller may not use. The
+/// provider reads the names, so what counts is which Models the caller may
+/// use that upstream model through ([`crate::model_resolve::callable_for_upstream`]):
+/// the batch's own, or any its key may call and its address is allowed on. A
+/// key that may use every model may also name one no Model stands for.
+///
+/// `Some` is the provider's answer when it would not hand out the file.
+async fn check_input_models(
+    state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    target: &JobTarget,
+    raw_file_id: &str,
+    source_ip: &str,
+    request_id: &str,
+) -> Result<Option<(StatusCode, HeaderMap, Bytes)>, ProxyError> {
+    use std::ops::ControlFlow;
+
+    let url = upstream_url(target, &format!("/files/{raw_file_id}/content"), "")?;
+    let resp = open_upstream(
+        state,
+        target,
+        Method::GET,
+        &url,
+        UpstreamBody::Empty,
+        request_id,
+        ReadBudget::PerChunk,
+    )
+    .await?;
+    let budget = stream_budget(state, target);
+    if !resp.status().is_success() {
+        return read_upstream(state, target, resp, budget).await.map(Some);
+    }
+    // The file is not the answer to this request, so no failure row may
+    // report it as one.
+    aisix_gateway::response_tap::discard_upstream_body();
+
+    let key = auth.key();
+    let any_model = key.can_access_all_models(snapshot);
+    let refusal = |model: &str, line: u64| {
+        if target.model_entry.value.model_name.as_deref() == Some(model) {
+            return None;
+        }
+        let usable =
+            crate::model_resolve::callable_for_upstream(snapshot, key, &target.pk_entry.id, model);
+        let model = model.to_owned();
+        match usable.first() {
+            None if any_model => None,
+            None => Some(ProxyError::BatchLineModelForbidden { model, line }),
+            Some(_) if usable.iter().any(|m| m.value.ip_allowed(source_ip)) => None,
+            Some(entry) => crate::dispatch::check_ip_access(&entry.value, source_ip)
+                .err()
+                .map(|_| ProxyError::BatchLineModelIpRestricted { model, line }),
+        }
+    };
+    let status = resp.status().as_u16();
+    let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
+    let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+        aisix_gateway::upstream_body_stream(resp),
+        budget,
+        stalled.clone(),
+    );
+    let mut line_no = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    let refused = crate::batch_lines::for_each_line(chunks, |line| {
+        line_no += 1;
+        let Ok(models) = crate::batch_lines::line_models(line) else {
+            return ControlFlow::Break(ProxyError::BatchLineUnreadable { line: line_no });
+        };
+        for model in models {
+            if seen.contains(&model) {
+                continue;
+            }
+            if let Some(refused) = refusal(&model, line_no) {
+                return ControlFlow::Break(refused);
+            }
+            seen.insert(model);
+        }
+        ControlFlow::Continue(())
+    })
+    .await
+    .map_err(|e| aisix_gateway::upstream_body_read_error(&e));
+    let refused = match stalled.fired() {
+        Some(timeout) => Err(timeout),
+        None => refused,
+    };
+    crate::attribution::note_upstream_wait_end(refused.is_ok());
+    let refused = refused.map_err(|e| note_upstream_failure(state, target, e))?;
+    crate::attempt::RoutingTelemetry::record_deployment(state, &target.model_entry.id, status);
+    refused.map_or(Ok(None), Err)
+}
 
 pub(crate) async fn create_batch(
     State(state): State<ProxyState>,
@@ -1410,7 +1703,7 @@ pub(crate) async fn create_batch(
         // Forward the provider wire shape: raw file id, no gateway-only
         // routing fields.
         if let Some(obj) = req_json.as_object_mut() {
-            obj.insert("input_file_id".into(), Value::String(file.raw));
+            obj.insert("input_file_id".into(), Value::String(file.raw.clone()));
             obj.remove("model");
             obj.remove("provider");
         }
@@ -1451,15 +1744,40 @@ pub(crate) async fn create_batch(
 
         let url = upstream_url(&target, "/batches", "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
-        let response = send_upstream(
-            &state,
-            &target,
-            Method::POST,
-            &url,
-            UpstreamBody::Json(out_body),
-            &request_id,
-        )
-        .await?;
+        // The lines, not the batch, name the models that run.
+        let unreadable = if auth.key().can_access_all_models(&snapshot)
+            && !crate::model_resolve::upstream_names_may_be_ip_restricted(
+                &snapshot,
+                &target.pk_entry.id,
+                &client.source_ip,
+            ) {
+            None
+        } else {
+            check_input_models(
+                &state,
+                &snapshot,
+                &auth,
+                &target,
+                &file.raw,
+                &client.source_ip,
+                &request_id,
+            )
+            .await?
+        };
+        let response = match unreadable {
+            Some(answer) => answer,
+            None => {
+                send_upstream(
+                    &state,
+                    &target,
+                    Method::POST,
+                    &url,
+                    UpstreamBody::Json(out_body),
+                    &request_id,
+                )
+                .await?
+            }
+        };
         scan_output_blob(
             &output_chain,
             &target,
@@ -1625,7 +1943,7 @@ pub(crate) async fn cancel_batch(
             upstream_path: "/batches/{id}/cancel",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1864,7 +2182,7 @@ pub(crate) async fn get_ft_job(
             upstream_path: "/fine_tuning/jobs/{id}",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -1887,7 +2205,7 @@ pub(crate) async fn cancel_ft_job(
             upstream_path: "/fine_tuning/jobs/{id}/cancel",
             id,
             rewrite_ids: true,
-            relay_raw_body: false,
+            relay_raw_body: None,
         },
     )
     .await
@@ -2205,9 +2523,106 @@ struct FwdSpec {
     id: String,
     rewrite_ids: bool,
     /// Relay the upstream body verbatim (file content download) instead
-    /// of JSON id rewriting.
-    relay_raw_body: bool,
+    /// of JSON id rewriting: the caller's method, a `HEAD` being served as
+    /// the `GET` it asks about.
+    relay_raw_body: Option<Method>,
 }
+
+/// Relay a file's bytes as they arrive, with the upstream's status, content
+/// type and length. A file that ends early fails the download rather than
+/// passing for a complete one.
+async fn relay_file(
+    state: &ProxyState,
+    target: &JobTarget,
+    url: &str,
+    asked: &Method,
+    request_id: &str,
+    reservation: crate::quota::QuotaReservations,
+) -> Result<Response, ProxyError> {
+    let upstream = open_upstream(
+        state,
+        target,
+        Method::GET,
+        url,
+        UpstreamBody::Empty,
+        request_id,
+        ReadBudget::PerChunk,
+    )
+    .await?;
+    let budget = stream_budget(state, target);
+    let resp = if upstream.status().is_success() {
+        crate::attribution::note_upstream_wait_end(true);
+        crate::attempt::RoutingTelemetry::record_deployment(
+            state,
+            &target.model_entry.id,
+            upstream.status().as_u16(),
+        );
+        let status = upstream.status();
+        let length = upstream.headers().get(header::CONTENT_LENGTH).cloned();
+        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+        let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
+        let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+            aisix_gateway::upstream_body_stream(upstream),
+            budget,
+            stalled.clone(),
+        );
+        let stream_hold = reservation.into_combined().into_stream_hold();
+        let on_end = RelayEnd::default();
+        let ended = on_end.clone();
+        let chunks = async_stream::stream! {
+            let _hold = stream_hold;
+            futures::pin_mut!(chunks);
+            while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+                yield chunk;
+            }
+        };
+        let expected_len = length
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        // A stall always breaks the body: a short file must not pass for a
+        // complete one.
+        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, true, move |outcome| {
+            let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(f) = on_end {
+                f(outcome.reached_end, outcome.failure);
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(body));
+        *resp.status_mut() = status;
+        if let Some(length) = length {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, length);
+        }
+        if let Some(ct) = content_type {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        // The server never reads a body it does not send, so nothing would
+        // end it.
+        let sends_body =
+            *asked != Method::HEAD && status != StatusCode::NO_CONTENT && expected_len != Some(0);
+        if sends_body {
+            resp.extensions_mut().insert(on_end);
+        }
+        resp
+    } else {
+        let (status, headers, bytes) = read_upstream(state, target, upstream, budget).await?;
+        let mut resp = Response::new(Body::from(bytes));
+        *resp.status_mut() = status;
+        if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct.clone());
+        }
+        resp
+    };
+    Ok(resp)
+}
+
+type OnRelayEnd = Box<dyn FnOnce(bool, Option<crate::attempt::StreamFailure>) + Send>;
+
+/// Carried by a response whose body is still arriving when the handler
+/// returns: [`finish`] leaves here what records the request once the relay
+/// ends, given whether the body ran to its end and what cut it short.
+#[derive(Clone, Default)]
+struct RelayEnd(Arc<std::sync::Mutex<Option<OnRelayEnd>>>);
 
 async fn forward_simple(
     state: ProxyState,
@@ -2235,7 +2650,7 @@ async fn forward_simple(
         require_safe_upstream_id(&owned.raw)?;
         let target = resolve_target(&snapshot, &auth, Some(&owned.model), &client)?;
 
-        let _reservation = crate::quota::enforce_single_attempt(
+        let reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -2251,6 +2666,10 @@ async fn forward_simple(
         .await?;
 
         let url = upstream_url(&target, &spec.upstream_path.replace("{id}", &owned.raw), "")?;
+        if let Some(asked) = &spec.relay_raw_body {
+            let resp = relay_file(&state, &target, &url, asked, &request_id, reservation).await?;
+            return Ok((resp, target));
+        }
         // The files surface carries opaque payloads, not model output: an
         // uploaded batch file is thousands of independent requests and a
         // download is whatever the provider stored under an id. Screening
@@ -2282,23 +2701,12 @@ async fn forward_simple(
         }
 
         let (status, resp_headers, bytes) = response;
-        let resp = if spec.relay_raw_body {
-            let mut resp = Response::builder()
-                .status(status)
-                .body(Body::from(bytes))
-                .unwrap();
-            if let Some(ct) = resp_headers.get(header::CONTENT_TYPE) {
-                resp.headers_mut().insert(header::CONTENT_TYPE, ct.clone());
-            }
-            resp
-        } else {
-            let rewrite = spec.rewrite_ids.then_some(Rewrite {
-                model: target.display_name(),
-                owner: &owned.owner,
-                signer: &signer,
-            });
-            json_response(status, &resp_headers, bytes, rewrite)
-        };
+        let rewrite = spec.rewrite_ids.then_some(Rewrite {
+            model: target.display_name(),
+            owner: &owned.owner,
+            signer: &signer,
+        });
+        let resp = json_response(status, &resp_headers, bytes, rewrite);
         Ok((resp, target))
     }
     .await;
@@ -2490,7 +2898,7 @@ fn maybe_attribute_batch(
     if state.billed_batches.contains(raw_batch_id) {
         return; // already attributed by this process
     }
-    // Each download buffers a whole output file; past the bound the batch is
+    // Each download reads a whole output file; past the bound the batch is
     // left unclaimed, so a later retrieve or list settles it.
     let Ok(slot) = Arc::clone(&ATTRIBUTION_SLOTS).try_acquire_owned() else {
         tracing::debug!(batch_id = %raw_batch_id, "batch attribution deferred: downloads at capacity");
@@ -2620,10 +3028,6 @@ async fn attribute_batch_usage(
     if !resp.status().is_success() {
         return Err(format!("output file download returned {}", resp.status()));
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| aisix_gateway::transport_error_message(&e))?;
 
     // Aggregate per provider-billed model (`response.body.model`).
     #[derive(Default)]
@@ -2637,22 +3041,30 @@ async fn attribute_batch_usage(
         service_tier: TierAgreement,
     }
     let mut per_model: std::collections::BTreeMap<String, Agg> = Default::default();
-    for line in body.split(|b| *b == b'\n') {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
+    crate::batch_lines::for_each_line(resp.bytes_stream(), |line| {
+        let next = std::ops::ControlFlow::<()>::Continue(());
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
+            return next;
         };
         let resp_body = &v["response"]["body"];
         let usage = &resp_body["usage"];
-        let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
-        let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
-        let cached = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
+        // A line has the shape of the endpoint it ran on: the Responses API
+        // names input and output what the others name prompt and completion.
+        let (input, output) =
+            if usage["prompt_tokens"].is_u64() || usage["completion_tokens"].is_u64() {
+                ("prompt", "completion")
+            } else {
+                ("input", "output")
+            };
+        let count = |side: &str| usage[format!("{side}_tokens")].as_u64().unwrap_or(0);
+        let details = |side: &str| usage.get(format!("{side}_tokens_details"));
+        let prompt = count(input);
+        let completion = count(output);
+        let cached = details(input)
+            .and_then(|d| d["cached_tokens"].as_u64())
             .unwrap_or(0);
         if prompt == 0 && completion == 0 {
-            continue; // errored line or embeddings-shape without usage
+            return next; // errored line or embeddings-shape without usage
         }
         let model = resp_body["model"].as_str().unwrap_or("").to_string();
         let agg = per_model.entry(model).or_default();
@@ -2664,12 +3076,15 @@ async fn attribute_batch_usage(
         agg.modality =
             agg.modality
                 .saturating_add(&aisix_gateway::ModalityTokens::from_openai_details(
-                    usage.get("prompt_tokens_details"),
-                    usage.get("completion_tokens_details"),
+                    details(input),
+                    details(output),
                 ));
         agg.lines += 1;
         agg.service_tier.observe(resp_body["service_tier"].as_str());
-    }
+        next
+    })
+    .await
+    .map_err(|e| aisix_gateway::transport_error_message(&e))?;
 
     if per_model.is_empty() {
         tracing::info!(batch_id = %raw_batch_id, "completed batch output contained no usage lines");

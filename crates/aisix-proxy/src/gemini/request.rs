@@ -9,9 +9,30 @@ fn invalid(message: impl Into<String>) -> ProxyError {
     ProxyError::InvalidRequest(message.into())
 }
 
-// ProtoJSON parsers accept the proto field name as well as its lowerCamelCase name.
+// ProtoJSON parsers accept the proto field name as well as its lowerCamelCase
+// name, and read a null as the field left out.
 fn field<'a>(object: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
-    object.get(camel).or_else(|| object.get(snake))
+    present(object, camel).or_else(|| present(object, snake))
+}
+
+fn present<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+    object.get(key).filter(|v| !v.is_null())
+}
+
+/// Every spelling of a field the object carries, for a reader that must miss
+/// nothing: each is forwarded.
+fn spellings<'a>(
+    object: &'a Value,
+    camel: &'static str,
+    snake: &'static str,
+) -> impl Iterator<Item = &'a Value> {
+    [camel, snake]
+        .into_iter()
+        .filter_map(move |key| present(object, key))
+}
+
+fn system_instructions(body: &Value) -> impl Iterator<Item = &Value> {
+    spellings(body, "systemInstruction", "system_instruction")
 }
 
 pub(super) fn number(value: &Value) -> Option<f64> {
@@ -140,6 +161,10 @@ fn content(blocks: Vec<Value>) -> Value {
 }
 
 pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str)> {
+    execution_slots(part).next()
+}
+
+fn execution_slots(part: &Value) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     [
         ("executableCode", "code"),
         ("executable_code", "code"),
@@ -147,7 +172,7 @@ pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str
         ("code_execution_result", "output"),
     ]
     .into_iter()
-    .find(|&(key, child)| part.get(key).and_then(|v| v.get(child)).is_some())
+    .filter(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
 }
 
 pub(super) fn contents(body: &Value) -> &[Value] {
@@ -182,11 +207,24 @@ pub(super) fn counted_request(mut body: Value) -> Value {
 }
 
 pub(crate) fn has_execution(body: &Value) -> bool {
-    field(body, "systemInstruction", "system_instruction")
-        .into_iter()
+    request_parts(body).any(|part| execution_slot(part).is_some())
+}
+
+/// Whether [`translate`] leaves out text the body forwards, so an input
+/// guardrail has to read [`policy_input`].
+pub(crate) fn needs_policy_input(body: &Value) -> bool {
+    let twice = |part, camel, snake| spellings(part, camel, snake).nth(1).is_some();
+    has_execution(body)
+        || request_parts(body).any(|part| {
+            twice(part, "functionCall", "function_call")
+                || twice(part, "functionResponse", "function_response")
+        })
+}
+
+fn request_parts(body: &Value) -> impl Iterator<Item = &Value> {
+    system_instructions(body)
         .chain(contents(body))
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
-        .any(|part| execution_slot(part).is_some())
 }
 
 #[derive(Default)]
@@ -212,7 +250,7 @@ impl History<'_> {
         for part in array(&turn["parts"])? {
             if let Some(call) = field(part, "functionCall", "function_call") {
                 let name = string(call, "name")?;
-                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args = present(call, "args").cloned().unwrap_or_else(|| json!({}));
                 if role != "assistant" || !args.is_object() {
                     return Err(invalid("invalid functionCall"));
                 }
@@ -236,6 +274,15 @@ impl History<'_> {
                     call["extra_content"] = json!({"google":{"thought_signature":signature}});
                 }
                 calls.push(call);
+                // Read, not validated: the first spelling is the call.
+                for other in spellings(part, "functionCall", "function_call")
+                    .skip(1)
+                    .filter(|_| policy_view)
+                {
+                    let name = other["name"].as_str().unwrap_or_default();
+                    let args = present(other, "args").map_or_else(String::new, Value::to_string);
+                    calls.push(json!({"id":"","type":"function","function":{"name":name,"arguments":args}}));
+                }
             } else if let Some(result) = field(part, "functionResponse", "function_response") {
                 let name = string(result, "name")?;
                 let queue = self.pending.entry(name.into()).or_default();
@@ -256,7 +303,7 @@ impl History<'_> {
                     .filter(|v| v.is_object())
                     .ok_or_else(|| invalid("expected functionResponse.response object"))?;
                 let mut blocks = vec![json!({"type":"text","text":response.to_string()})];
-                if let Some(parts) = result.get("parts") {
+                if let Some(parts) = present(result, "parts") {
                     for media_part in array(parts)? {
                         if let Some(block) = media(media_part)? {
                             blocks.push(block);
@@ -264,7 +311,15 @@ impl History<'_> {
                     }
                 }
                 results.push(json!({"role":"tool","tool_call_id":id,"content":content(blocks)}));
-            } else if let Some(text) = part.get("text") {
+                for other in spellings(part, "functionResponse", "function_response")
+                    .skip(1)
+                    .filter(|_| policy_view)
+                    .filter_map(|other| present(other, "response"))
+                {
+                    let text = other.to_string();
+                    results.push(json!({"role":"tool","tool_call_id":"","content":text}));
+                }
+            } else if let Some(text) = present(part, "text") {
                 let text = text
                     .as_str()
                     .ok_or_else(|| invalid("expected text string"))?;
@@ -273,8 +328,8 @@ impl History<'_> {
                 } else {
                     blocks.push(json!({"type":"text","text":text}));
                 }
-            } else if let Some((key, child)) = execution_slot(part) {
-                if policy_view {
+            } else if execution_slot(part).is_some() {
+                for (key, child) in execution_slots(part).filter(|_| policy_view) {
                     if let Some(text) = part[key][child].as_str() {
                         execution_text.push('\n');
                         execution_text.push_str(text);
@@ -323,9 +378,7 @@ fn messages(body: &Value, policy_view: bool) -> Result<Vec<Value>, ProxyError> {
         explicit_ids,
         ..Default::default()
     };
-    if let Some(system) =
-        field(body, "systemInstruction", "system_instruction").filter(|v| !v.is_null())
-    {
+    for system in system_instructions(body) {
         history.messages(system, "system", &mut messages, policy_view)?;
     }
     for turn in contents {
@@ -431,7 +484,7 @@ pub(crate) fn translate(
     {
         req["reasoning_effort"] = level.to_ascii_lowercase().into();
     }
-    if let Some(tools) = body.get("tools") {
+    if let Some(tools) = present(body, "tools") {
         let mut declarations = Vec::new();
         for tool in array(tools)? {
             if let Some(functions) = field(tool, "functionDeclarations", "function_declarations") {
@@ -547,7 +600,7 @@ pub(crate) fn redact(
             }
         }
         for part in parts {
-            if let Some((key, child)) = execution_slot(part) {
+            for (key, child) in execution_slots(part).collect::<Vec<_>>() {
                 redact_value_strings(chain, dir, &mut part[key][child], &mut counts);
             }
             for (field, child) in [
@@ -603,7 +656,7 @@ pub(crate) fn with_model_effort<'a>(
     use aisix_core::EffortAction;
     use std::borrow::Cow;
     let key = |v: &Value, camel: &'static str, snake: &'static str| {
-        if v.get(camel).is_none() && v.get(snake).is_some() {
+        if present(v, camel).is_none() && present(v, snake).is_some() {
             snake
         } else {
             camel
@@ -613,7 +666,7 @@ pub(crate) fn with_model_effort<'a>(
     let thinking = key(&body[generation], "thinkingConfig", "thinking_config");
     let cfg = &body[generation][thinking];
     let level = key(cfg, "thinkingLevel", "thinking_level");
-    if cfg.get(level).is_none() && field(cfg, "thinkingBudget", "thinking_budget").is_some() {
+    if present(cfg, level).is_none() && field(cfg, "thinkingBudget", "thinking_budget").is_some() {
         return Cow::Borrowed(body);
     }
     let effort = cfg[level].as_str().map(str::to_ascii_lowercase);
@@ -634,5 +687,33 @@ pub(crate) fn with_model_effort<'a>(
             Cow::Owned(changed)
         }
         EffortAction::Remove => Cow::Borrowed(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_field_is_absent_and_both_system_spellings_are_read() {
+        let view = |body: Value| {
+            serde_json::to_string(&policy_input("m", &body).unwrap().messages).unwrap()
+        };
+        let contents = json!([{"role":"user","parts":[{"text":"hi"}]}]);
+        let turn = |text: &str| json!({"parts":[{"text":text}]});
+        let read = view(json!({
+            "contents": contents, "systemInstruction": null, "system_instruction": turn("SNAKE")
+        }));
+        assert!(read.contains("SNAKE"), "{read}");
+        let read = view(json!({
+            "contents": contents, "systemInstruction": turn("CAMEL"), "system_instruction": turn("SNAKE")
+        }));
+        assert!(read.contains("CAMEL") && read.contains("SNAKE"), "{read}");
+        let read = view(json!({"contents": [
+            {"role":"model","parts":[
+                {"functionCall": null, "function_call": {"name":"f","args":{"q":"ARGUMENT"}}}
+            ]}
+        ]}));
+        assert!(read.contains("ARGUMENT"), "{read}");
     }
 }

@@ -1440,7 +1440,7 @@ fn chat_committed_tokens(usage: &aisix_gateway::chat::UsageStats) -> u64 {
 /// Preserve any provider-reported overhead while ensuring Anthropic-shaped
 /// cache counters, which sit beside input tokens, are included in the
 /// canonical total used for quotas and Prometheus.
-fn cache_inclusive_total(
+pub(crate) fn cache_inclusive_total(
     reported_total: u64,
     prompt_tokens: u32,
     completion_tokens: u32,
@@ -1717,6 +1717,8 @@ async fn dispatch(
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
             .map_err(with_model)?;
+    crate::request_file_ids::open_chat(req, &crate::job_ids::IdOpener::new(state, snapshot, auth))
+        .map_err(with_model)?;
 
     // Resolve the per-request guardrail chain from the index.
     // Done once here; `resolved_chain` is reused for both the input
@@ -1769,7 +1771,7 @@ async fn dispatch(
     // ANONYMIZE masks back into `req` (#932 bedrock follow-up).
     let policy_req = native_body
         .as_ref()
-        .filter(|raw| resolved_chain.runs_on_input() && gemini::has_execution(raw))
+        .filter(|raw| resolved_chain.runs_on_input() && gemini::needs_policy_input(raw))
         .map(|raw| gemini::policy_input(&req.model, raw))
         .transpose()
         .map_err(&with_model)?;

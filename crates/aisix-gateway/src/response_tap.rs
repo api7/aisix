@@ -457,6 +457,12 @@ pub fn clear_upstream_body() {
     });
 }
 
+/// Keep the body of the current response out of the telemetry, what is still
+/// to be read included: one the gateway reads for itself is no answer.
+pub fn discard_upstream_body() {
+    let _ = TAP.try_with(|tap| tap.lock().body = None);
+}
+
 /// Move the current response evidence out, leaving none, so a fallback
 /// call can record its own and the caller can put this back with
 /// [`restore_upstream_response`] when it reports this response instead.

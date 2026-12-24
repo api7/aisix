@@ -802,6 +802,21 @@ describe("per-user OAuth to an upstream MCP server", () => {
     expect(landed.searchParams.get("code")).toBeNull();
   });
 
+  test("a sign-in that fails before the client is approved is shown in the browser, not sent to a remote client", async () => {
+    if (!etcdReachable) return;
+    const browser = new Browser();
+    const authorize = authorizeUrl(url("main"), { redirect_uri: "https://chat.example.org/oauth/cb" });
+    const toUpstream = new URL((await browser.request(authorize.toString())).headers.get("location")!);
+    const callback = `${stack.base}/mcp-oauth/callback?state=${toUpstream.searchParams.get("state")}&error=access_denied`;
+    const back = await browser.request(callback);
+    expect(back.status).toBe(400);
+    expect(back.headers.get("location")).toBeNull();
+    expect(back.headers.get("content-type")).toContain("text/html");
+    expect(await back.text()).toContain("This sign-in did not finish");
+    // The browser forgot the sign-in.
+    expect(back.headers.get("set-cookie")).toMatch(/Max-Age=0/i);
+  });
+
   test("the discovery documents are what the client relies on", async () => {
     if (!etcdReachable) return;
     const resource = await (await fetch(`${stack.base}/.well-known/oauth-protected-resource/mcp/main`)).json();

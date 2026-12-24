@@ -8,6 +8,8 @@
 //! This extractor short-circuits with an `AdminError::Unauthorized`
 //! envelope before any handler runs.
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::digest::{digest, SHA256};
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
 
@@ -43,9 +45,20 @@ where
 /// carries a valid admin key.
 pub(crate) fn is_admin_authorized(headers: &axum::http::HeaderMap, admin_keys: &[String]) -> bool {
     match extract_bearer(headers) {
-        Ok(token) => admin_keys.iter().any(|k| k == &token),
+        Ok(token) => is_admin_key(&token, admin_keys),
         Err(_) => false,
     }
+}
+
+/// Whether `token` is one of `admin_keys`, taking the same time whichever
+/// key matches and however much of one does: digests are compared, each in
+/// constant time and all of them every time.
+fn is_admin_key(token: &str, admin_keys: &[String]) -> bool {
+    let digest = |s: &str| digest(&SHA256, s.as_bytes());
+    let presented = digest(token);
+    admin_keys.iter().fold(false, |found, key| {
+        found | verify_slices_are_equal(presented.as_ref(), digest(key).as_ref()).is_ok()
+    })
 }
 
 fn extract_bearer(headers: &axum::http::HeaderMap) -> Result<String, AdminError> {
@@ -75,6 +88,18 @@ fn extract_bearer(headers: &axum::http::HeaderMap) -> Result<String, AdminError>
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, Request};
+
+    #[test]
+    fn any_configured_key_and_nothing_else_is_an_admin_key() {
+        let keys = ["first-key".to_owned(), "second-key".to_owned()];
+        for key in &keys {
+            assert!(is_admin_key(key, &keys));
+        }
+        for token in ["", "first", "first-key2", "First-key", "second-ke"] {
+            assert!(!is_admin_key(token, &keys), "{token}");
+        }
+        assert!(!is_admin_key("", &[]));
+    }
 
     fn parts_with(headers: HeaderMap) -> Parts {
         let mut req = Request::builder().uri("/").body(()).unwrap();

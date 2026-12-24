@@ -713,7 +713,7 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
-            let relayed = speech_relay(
+            let relayed = relay_bytes(
                 body,
                 read_timeout,
                 expected_len,
@@ -1114,7 +1114,7 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 
 /// What the relayed transcription stream observed by the time it ended.
 #[derive(Default)]
-struct StreamedTranscript {
+pub(crate) struct StreamedTranscript {
     /// The terminal event's `usage` block — `None` when the stream ended
     /// before one arrived (a client that disconnected, an upstream that
     /// reports no tokens).
@@ -1137,13 +1137,13 @@ struct StreamedTranscript {
     /// the terminal event alone still yields a scannable transcript.
     terminal: Option<String>,
     /// False when the caller disconnected before the upstream ended.
-    reached_end: bool,
+    pub(crate) reached_end: bool,
     /// When the first upstream frame arrived — relayed to the caller at the
     /// same moment, the frames being forwarded verbatim.
     first_frame: Option<std::time::Instant>,
     /// The upstream failure that ended the stream after its `200` went out:
     /// a transport error, a read timeout, or an in-band error envelope.
-    failure: Option<crate::attempt::StreamFailure>,
+    pub(crate) failure: Option<crate::attempt::StreamFailure>,
     /// End-of-stream monitor observations (AISIX-Cloud#1010), or a window
     /// hold's.
     output_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -1240,10 +1240,10 @@ impl<F: FnOnce(StreamedTranscript)> Drop for TranscriptGuard<F> {
     }
 }
 
-/// Relay synthesized speech verbatim, firing `on_complete` once when the
-/// audio ends or the caller leaves, with how it ended: the upstream's
+/// Relay a binary body verbatim, firing `on_complete` once when it ends or
+/// the caller leaves, with how it ended: the upstream's
 /// failure, if one cut it short, and whether it ran to its end.
-fn speech_relay<S, F>(
+pub(crate) fn relay_bytes<S, F>(
     upstream: S,
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     // The `Content-Length` relayed to the caller, if any. The server stops
@@ -3020,10 +3020,12 @@ fn transcription_output_text(body: &[u8]) -> TranscriptScan {
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) from the speech `input`
 /// text so the input guardrail chain can scan it (#545). Never sent upstream.
 fn speech_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
-    let messages = match body.get("input").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => vec![aisix_gateway::ChatMessage::user(s.to_string())],
-        _ => Vec::new(),
-    };
+    let messages = ["input", "instructions"]
+        .iter()
+        .filter_map(|key| body.get(key).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| aisix_gateway::ChatMessage::user(s.to_string()))
+        .collect();
     aisix_gateway::ChatFormat::new(model, messages)
 }
 
@@ -3033,7 +3035,7 @@ fn speech_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat 
 /// the tuple it used to be, matching `AudioDispatchSuccess` above.
 struct SpeechDispatchSuccess {
     /// Headers only: the handler attaches the body through
-    /// [`speech_relay`], which owns the request's usage event.
+    /// [`relay_bytes`], which owns the request's usage event.
     response: Response,
     /// The upstream audio, bounded by the per-chunk read timeout and
     /// holding the key's concurrency slot until it ends.

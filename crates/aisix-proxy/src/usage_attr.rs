@@ -877,9 +877,9 @@ pub(crate) struct EventError {
 impl EventError {
     pub(crate) fn of(err: &ProxyError) -> Self {
         let model = match err {
-            ProxyError::ModelNotFound(model) | ProxyError::ModelForbidden(model) => {
-                Some(model.clone())
-            }
+            ProxyError::ModelNotFound(model)
+            | ProxyError::ModelForbidden(model)
+            | ProxyError::BatchLineModelForbidden { model, .. } => Some(model.clone()),
             _ => None,
         };
         Self {

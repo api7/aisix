@@ -32,7 +32,9 @@ use async_trait::async_trait;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde_json::{json, Map, Value};
 
-use crate::bridge::{McpBridge, McpTool, McpToolResult, OAuthClientConfig};
+use crate::bridge::{
+    McpBridge, McpTool, McpToolResult, OAuthClientConfig, MAX_UPSTREAM_MESSAGE_BYTES,
+};
 use crate::error::{McpError, ToolCallFailure};
 
 /// Header the API key is sent under for `auth_type: api_key` when the
@@ -336,10 +338,24 @@ impl OpenApiBridge {
         };
 
         let status = response.status();
-        let body = tokio::time::timeout_at(deadline, response.text())
-            .await
-            .map_err(|_| openapi_timed_out("reading the upstream OpenAPI response"))?
-            .map_err(|e| transport_error("reading the upstream OpenAPI response", e))?;
+        let body = tokio::time::timeout_at(
+            deadline,
+            read_text_within(response, MAX_UPSTREAM_MESSAGE_BYTES),
+        )
+        .await
+        .map_err(|_| openapi_timed_out("reading the upstream OpenAPI response"))?
+        .map_err(|e| transport_error("reading the upstream OpenAPI response", e))?;
+        let Some(body) = body else {
+            let message = format!(
+                "the upstream response is larger than the {MAX_UPSTREAM_MESSAGE_BYTES} bytes \
+                 the gateway accepts"
+            );
+            crate::gateway::note_tool_failure(ToolCallFailure::Undecodable(message.clone()));
+            return Ok(McpToolResult {
+                upstream_status: (!status.is_success()).then_some(status.as_u16()),
+                ..tool_error(message)
+            });
+        };
 
         if status.is_success() {
             Ok(McpToolResult {
@@ -355,6 +371,22 @@ impl OpenApiBridge {
             })
         }
     }
+}
+
+/// The response body as text, or `None` once it outgrows `limit` bytes. The
+/// chunks are the decompressed body, and each is measured before it is kept.
+async fn read_text_within(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<String>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 fn openapi_timed_out(phase: &str) -> McpError {
@@ -1413,6 +1445,35 @@ mod tests {
         let text = err.to_string();
         assert!(text.to_lowercase().contains("refused"), "{text}");
         assert!(!text.contains("secret-arg"), "{text}");
+    }
+
+    /// The cap is on the bytes kept, whatever the response declares.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_not_kept() {
+        async fn body(limit: usize) -> Option<String> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = sock.read(&mut request).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                          4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n",
+                    )
+                    .await;
+            });
+            let response = http_client()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap();
+            read_text_within(response, limit).await.unwrap()
+        }
+        assert_eq!(body(8).await.as_deref(), Some("abcdefgh"));
+        assert_eq!(body(7).await, None);
     }
 
     /// Answers one request with a `200` whose body stops short of its length.

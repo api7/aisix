@@ -23,7 +23,7 @@
 use std::ops::Range;
 
 /// One step of the path from the document root to a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathSeg {
     /// Object member, key decoded (escapes resolved).
     Key(String),

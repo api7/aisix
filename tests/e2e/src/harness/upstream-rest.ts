@@ -4,6 +4,10 @@ import {
   type Server as HttpServer,
   type ServerResponse,
 } from "node:http";
+import { gzipSync } from "node:zlib";
+
+/** The item whose answer is one byte over 64 MiB once decompressed. */
+export const OVERSIZED_ITEM = 64 * 1024 * 1024 + 1;
 
 export interface RestUpstream {
   /** Base URL of the fake REST API (`http://127.0.0.1:<port>/v1`). */
@@ -69,6 +73,11 @@ async function handle(
   }
 
   const itemMatch = /^\/v1\/items\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "GET" && itemMatch?.[1] === String(OVERSIZED_ITEM)) {
+    res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+    res.end(gzipSync(Buffer.alloc(OVERSIZED_ITEM, "x")));
+    return;
+  }
   if (req.method === "GET" && itemMatch) {
     send(200, {
       id: decodeURIComponent(itemMatch[1]),

@@ -3315,7 +3315,10 @@ pub fn parse_inbound_request_replaying(
 /// Reasoning replayed by the caller is text entering the model like any
 /// other, so the scan has to see it; the dispatch parse carries it in
 /// `reasoning_content` instead, which the upstream body needs and the
-/// scan text does not double-count. `redacted_thinking`
+/// scan text does not double-count. The same goes for what a conversion
+/// has no place for but Anthropic itself reads: a `document`'s inline text,
+/// `title` and `context`, and replayed `mcp_tool_use` / `mcp_tool_result`
+/// blocks. `redacted_thinking`
 /// carries only the provider's encrypted `data` blob — there is no
 /// plaintext in it for a scan to read, so it contributes nothing here (a
 /// mask-action hit inside either block is forwarded unchanged — see
@@ -3392,7 +3395,7 @@ fn parse_inbound(
             }
             ("system", Some(Value::String(s))) => messages.push(ChatMessage::system(s.clone())),
             ("user", Some(Value::Array(blocks))) => {
-                translate_user_blocks(blocks, markers, &mut messages);
+                translate_user_blocks(blocks, purpose, markers, &mut messages);
             }
             ("assistant", Some(Value::Array(blocks))) => {
                 messages.push(translate_assistant_blocks(blocks, purpose, markers, replay));
@@ -3607,14 +3610,75 @@ fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_j
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
 }
 
+/// The text of a `document` block, for the scan: its `title` and `context`,
+/// then what a `text` or `content` source holds inline.
+fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    use serde_json::Value;
+    fn string(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+    }
+    let mut texts: Vec<&str> = [block.get("title"), block.get("context")]
+        .into_iter()
+        .filter_map(string)
+        .collect();
+    if let Some(source) = block.get("source") {
+        match string(source.get("type")) {
+            Some("text") => texts.extend(string(source.get("data"))),
+            Some("content") => texts.extend(content_scan_texts(source.get("content"))),
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// The text of a `search_result` block, for the scan: its `title` and its
+/// content's.
+fn search_result_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    let title = block.get("title").and_then(serde_json::Value::as_str);
+    let mut texts: Vec<&str> = title.into_iter().collect();
+    texts.extend(content_scan_texts(block.get("content")));
+    texts
+}
+
+/// The texts of a content value the scan reads: a bare string, or its
+/// `text`, `document` and `search_result` blocks.
+fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
+    use serde_json::Value;
+    match content {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .flat_map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect(),
+                Some("document") => document_scan_texts(block),
+                Some("search_result") => search_result_scan_texts(block),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
-/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input).
+/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input). The scan
+/// reads a block no upstream could be sent, and a name in full.
 fn tool_call_from_tool_use(
     block: &serde_json::Value,
+    purpose: InboundUse,
     markers: CacheMarkers,
 ) -> Option<serde_json::Value> {
-    let id = block.get("id").and_then(serde_json::Value::as_str)?;
-    let name = block.get("name").and_then(serde_json::Value::as_str)?;
+    let scan = purpose == InboundUse::Scan;
+    let field = |key| {
+        let value = block.get(key).and_then(serde_json::Value::as_str);
+        value.or(scan.then_some(""))
+    };
+    let id = field("id")?;
+    let name = field("name")?;
+    let name = if scan { name } else { truncate_tool_name(name) };
     let input = block
         .get("input")
         .cloned()
@@ -3624,7 +3688,7 @@ fn tool_call_from_tool_use(
             "id": id,
             "type": "function",
             "function": {
-                "name": truncate_tool_name(name),
+                "name": name,
                 "arguments": input.to_string(),
             }
         }),
@@ -3638,7 +3702,11 @@ fn tool_call_from_tool_use(
 /// text-only array → its concatenated text; an array carrying images or
 /// documents keeps them as content parts — mapped the way a user turn's
 /// are — beside its text parts, for each provider bridge to place.
-fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarkers) -> ChatMessage {
+fn tool_message_from_tool_result(
+    block: &serde_json::Value,
+    purpose: InboundUse,
+    markers: CacheMarkers,
+) -> ChatMessage {
     use serde_json::Value;
     let tool_use_id = block
         .get("tool_use_id")
@@ -3658,6 +3726,20 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             text.push_str(t);
                             parts.push(serde_json::json!({"type": "text", "text": t}));
+                        }
+                    }
+                    Some("document") if purpose == InboundUse::Scan => {
+                        for t in document_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
+                        }
+                    }
+                    Some("search_result") if purpose == InboundUse::Scan => {
+                        for t in search_result_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
                         }
                     }
                     Some("image") | Some("document") => {
@@ -3718,6 +3800,7 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
 /// blocks form the user message itself.
 fn translate_user_blocks(
     blocks: &[serde_json::Value],
+    purpose: InboundUse,
     markers: CacheMarkers,
     out: &mut Vec<ChatMessage>,
 ) {
@@ -3742,6 +3825,20 @@ fn translate_user_blocks(
                     non_text |= marked;
                 }
             }
+            Some("document") if purpose == InboundUse::Scan => {
+                for t in document_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
+            Some("search_result") if purpose == InboundUse::Scan => {
+                for t in search_result_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
             Some("image") | Some("document") => {
                 if let Some(p) = openai_media_part_from_anthropic(block) {
                     parts.push(with_marker_of(p, block, markers));
@@ -3754,7 +3851,10 @@ fn translate_user_blocks(
                 }
             }
             Some("tool_result") => {
-                tool_messages.push(tool_message_from_tool_result(block, markers))
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
+            }
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
             }
             other => {
                 tracing::debug!(
@@ -3830,13 +3930,25 @@ fn translate_assistant_blocks(
                 }
             }
             Some("tool_use") => {
-                if let Some(tc) = tool_call_from_tool_use(block, markers) {
+                if let Some(tc) = tool_call_from_tool_use(block, purpose, markers) {
                     tool_calls.push(tc);
                 } else {
                     tracing::debug!(
                         "dropping malformed tool_use block (missing id/name) on \
                          cross-provider dispatch",
                     );
+                }
+            }
+            Some("mcp_tool_use") if purpose == InboundUse::Scan => {
+                tool_calls.extend(tool_call_from_tool_use(block, purpose, markers));
+            }
+            // Its own line of the scanned text, so it neither joins nor
+            // splits the turn's.
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                for t in content_scan_texts(block.get("content")) {
+                    text.push('\n');
+                    text.push_str(t);
+                    text.push('\n');
                 }
             }
             Some("thinking") => {

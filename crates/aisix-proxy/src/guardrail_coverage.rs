@@ -198,6 +198,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
     ("/mcp", Posture::Enforced),
     ("/mcp/", Posture::Enforced),
     ("/mcp/:server", Posture::Enforced),
+    // The output hook runs over the agent's answer too: `a2a_output`'s tests.
     ("/a2a/:agent", Posture::Enforced),
     (
         "/api-ws/v1/inference",

@@ -673,6 +673,11 @@ impl<K: Ord + Clone> WindowHold<K> {
         consulted.then_some((verdict, hits))
     }
 
+    /// Whether any member has scanned a window.
+    pub(crate) fn scanned_any(&self) -> bool {
+        self.members.iter().any(|m| m.scans > 0)
+    }
+
     /// Whether every member that can refuse has scanned `extra_len` bytes of
     /// the relay's whole-scanned text — the events carrying it (tool calls)
     /// may go out only then, since a member scans it on its own window.

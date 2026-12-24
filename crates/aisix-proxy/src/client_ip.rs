@@ -6,7 +6,8 @@
 //! IP resolution mirrors nginx `set_real_ip_from` + `real_ip_recursive`:
 //! the immediate TCP peer is the client unless it's a configured trusted
 //! proxy, in which case the configured forwarded header (default
-//! `x-forwarded-for`) is walked to find the originating address. With no
+//! `x-forwarded-for`) is walked from the right to find the originating
+//! address. With no
 //! trusted proxies configured (the default) the peer is always logged.
 
 use std::collections::BTreeMap;
@@ -46,59 +47,65 @@ impl ResolvedRealIp {
 /// nginx `set_real_ip_from` + `real_ip_recursive` equivalent.
 ///
 /// - `peer`      – TCP peer address (from `ConnectInfo`).
-/// - `forwarded` – parsed forwarded-header list, left-to-right as received.
+/// - `forwarded` – the forwarded header's hops, left-to-right as received
+///   ([`forwarded_hops`]); `None` for one that is not an address.
 /// - `trusted`   – pre-parsed trusted-proxy CIDRs.
 /// - `recursive` – nginx `real_ip_recursive` on/off.
+///
+/// The walk goes from the right and ends at the first hop that is not an
+/// address: whatever is left of it was not written by a proxy this gateway
+/// can vouch for, so the last address accepted before it stands (the peer
+/// when there is none).
+///
+/// The address returned is canonical: an IPv4 address in its IPv4-mapped
+/// IPv6 form is the IPv4 address, so an IPv4 CIDR matches it.
 pub fn resolve_client_ip(
     peer: IpAddr,
-    forwarded: &[IpAddr],
+    forwarded: &[Option<IpAddr>],
     trusted: &[IpNet],
     recursive: bool,
 ) -> IpAddr {
-    // An IPv4 address written in its IPv4-mapped IPv6 form is the same
-    // address, and an IPv4 CIDR has to match it.
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(&ip.to_canonical()));
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
+    let mut client = peer.to_canonical();
     // nginx only rewrites $remote_addr when the connection itself comes
     // from a trusted proxy. An untrusted peer IS the client.
-    if !is_trusted(&peer) {
-        return peer;
-    }
-    if recursive {
-        // Walk right-to-left; the first untrusted address is the client.
-        for ip in forwarded.iter().rev() {
-            if !is_trusted(ip) {
-                return *ip;
-            }
+    for hop in forwarded.iter().rev() {
+        if !is_trusted(&client) {
+            break;
         }
-        // Every forwarded entry trusted (or list empty): leftmost, else peer.
-        forwarded.first().copied().unwrap_or(peer)
-    } else {
-        // Non-recursive: the rightmost forwarded entry (the address
-        // immediately upstream of the trusted peer). Empty list → peer.
-        forwarded.last().copied().unwrap_or(peer)
+        let Some(ip) = hop else { break };
+        client = ip.to_canonical();
+        if !recursive {
+            break;
+        }
     }
+    client
 }
 
-/// Parse the configured forwarded header into a left-to-right IP list.
+/// The configured forwarded header as a left-to-right list of hops.
 /// Concatenates every header field instance (a client may send several)
-/// in received order, splits each on `,`, trims whitespace, strips an
-/// optional `:port` (or `[v6]:port`) suffix, and skips tokens that don't
-/// parse as an IP. Using `get_all` (not `get`) so a spoofed extra
-/// `x-forwarded-for` field can't hide entries from the trusted-proxy walk.
-fn parse_forwarded(headers: &axum::http::HeaderMap, header: &str) -> Vec<IpAddr> {
+/// in received order, splits the raw bytes on `,`, trims whitespace, strips
+/// an optional `:port` (or `[v6]:port`) suffix, and skips empty tokens. A
+/// token that is not an address is `None`. Using `get_all` (not `get`) so a
+/// spoofed extra `x-forwarded-for` field can't hide entries from the
+/// trusted-proxy walk, and bytes (not `to_str`) so a byte outside ASCII
+/// spoils only its own token.
+fn forwarded_hops(headers: &axum::http::HeaderMap, header: &str) -> Vec<Option<IpAddr>> {
     headers
         .get_all(header)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|raw| raw.split(','))
-        .filter_map(|tok| parse_forwarded_token(tok.trim()))
+        .flat_map(|raw| raw.as_bytes().split(|b| *b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| {
+            std::str::from_utf8(tok)
+                .ok()
+                .and_then(parse_forwarded_token)
+        })
         .collect()
 }
 
 fn parse_forwarded_token(tok: &str) -> Option<IpAddr> {
-    if tok.is_empty() {
-        return None;
-    }
     // Bracketed IPv6, optionally with a port: `[::1]` or `[::1]:443`.
     if let Some(rest) = tok.strip_prefix('[') {
         let inner = rest.split(']').next().unwrap_or("");
@@ -279,7 +286,7 @@ pub(crate) fn source_ip_from_parts(parts: &Parts, cfg: &ResolvedRealIp) -> Strin
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip())
         .map(|peer| {
-            let forwarded = parse_forwarded(&parts.headers, &cfg.header);
+            let forwarded = forwarded_hops(&parts.headers, &cfg.header);
             resolve_client_ip(peer, &forwarded, &cfg.trusted, cfg.recursive).to_string()
         })
         .unwrap_or_default()
@@ -462,112 +469,95 @@ mod tests {
         assert!(parse_routing_tags("  ,  ").is_empty());
     }
 
-    #[test]
-    fn untrusted_peer_is_the_client_and_xff_is_ignored() {
-        let peer = ip("203.0.113.9");
-        let fwd = [ip("1.2.3.4")];
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(resolve_client_ip(peer, &fwd, &trusted, true), peer);
+    /// The client a request from `peer` with these `x-forwarded-for` lines
+    /// resolves to, behind proxies in 10.0.0.0/8.
+    fn client(peer: &str, lines: &[&[u8]], recursive: bool) -> String {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(line).unwrap(),
+            );
+        }
+        let hops = forwarded_hops(&headers, "x-forwarded-for");
+        resolve_client_ip(
+            ip(peer),
+            &hops,
+            &nets(&["10.0.0.0/8", "::1/128"]),
+            recursive,
+        )
+        .to_string()
     }
 
     #[test]
-    fn an_ipv4_mapped_forwarded_entry_matches_an_ipv4_cidr() {
-        let peer = ip("10.0.0.1");
-        let fwd = [ip("203.0.113.7"), ip("::ffff:10.0.0.2")];
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(
-            resolve_client_ip(peer, &fwd, &trusted, true),
-            ip("203.0.113.7")
-        );
+    fn the_walk_finds_the_client_behind_trusted_proxies() {
+        // (peer, header lines, recursive answer, non-recursive answer)
+        let cases: &[(&str, &[&[u8]], &str, &str)] = &[
+            // An untrusted peer is the client whatever it sends.
+            ("203.0.113.9", &[b"1.2.3.4"], "203.0.113.9", "203.0.113.9"),
+            // No hops: the peer.
+            ("10.0.0.1", &[], "10.0.0.1", "10.0.0.1"),
+            ("10.0.0.1", &[b" , ,"], "10.0.0.1", "10.0.0.1"),
+            (
+                "10.0.0.1",
+                &[b"203.0.113.7, 10.0.0.2, 10.0.0.3"],
+                "203.0.113.7",
+                "10.0.0.3",
+            ),
+            // Every hop trusted: the leftmost.
+            ("10.0.0.1", &[b"10.0.0.9, 10.0.0.8"], "10.0.0.9", "10.0.0.8"),
+            // Several header lines are one list, in received order.
+            (
+                "10.0.0.1",
+                &[b"198.51.100.1", b"203.0.113.7, 10.0.0.2"],
+                "203.0.113.7",
+                "10.0.0.2",
+            ),
+            // Empty tokens are skipped.
+            (
+                "10.0.0.1",
+                &[b"203.0.113.7,, 10.0.0.2 , "],
+                "203.0.113.7",
+                "10.0.0.2",
+            ),
+            // Ports and brackets.
+            (
+                "::1",
+                &[b"[2001:db8::1]:443, 10.0.0.2:1234"],
+                "2001:db8::1",
+                "10.0.0.2",
+            ),
+        ];
+        for (peer, lines, recursive, single) in cases {
+            assert_eq!(client(peer, lines, true), *recursive, "{lines:?}");
+            assert_eq!(client(peer, lines, false), *single, "{lines:?}");
+        }
     }
 
     #[test]
-    fn trusted_peer_recursive_returns_first_untrusted_from_right() {
-        // XFF as received: client, edge, internal-lb. peer = internal-lb.
-        let peer = ip("10.0.0.1");
-        let fwd = [ip("203.0.113.7"), ip("10.0.0.2"), ip("10.0.0.3")];
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(
-            resolve_client_ip(peer, &fwd, &trusted, true),
-            ip("203.0.113.7")
-        );
+    fn the_walk_stops_at_a_hop_that_is_not_an_address() {
+        // What is left of it is never read.
+        let line: &[u8] = b"198.51.100.1, unknown, 10.0.0.2";
+        assert_eq!(client("10.0.0.1", &[line], true), "10.0.0.2");
+        assert_eq!(client("10.0.0.1", &[line], false), "10.0.0.2");
+        // Rightmost: the peer stands.
+        let line: &[u8] = b"198.51.100.1, unknown";
+        assert_eq!(client("10.0.0.1", &[line], true), "10.0.0.1");
+        assert_eq!(client("10.0.0.1", &[line], false), "10.0.0.1");
     }
 
     #[test]
-    fn trusted_peer_non_recursive_returns_rightmost_entry() {
-        let peer = ip("10.0.0.1");
-        let fwd = [ip("203.0.113.7"), ip("198.51.100.4")];
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(
-            resolve_client_ip(peer, &fwd, &trusted, false),
-            ip("198.51.100.4")
-        );
+    fn a_non_ascii_byte_spoils_only_its_own_hop() {
+        let line: &[u8] = b"caf\xe9, 203.0.113.7, 10.0.0.2";
+        assert_eq!(client("10.0.0.1", &[line], true), "203.0.113.7");
+        assert_eq!(client("10.0.0.1", &[line], false), "10.0.0.2");
     }
 
     #[test]
-    fn trusted_peer_all_forwarded_trusted_recursive_falls_back_to_leftmost() {
-        let peer = ip("10.0.0.1");
-        let fwd = [ip("10.0.0.9"), ip("10.0.0.8")];
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(
-            resolve_client_ip(peer, &fwd, &trusted, true),
-            ip("10.0.0.9")
-        );
-    }
-
-    #[test]
-    fn trusted_peer_empty_forwarded_falls_back_to_peer() {
-        let peer = ip("10.0.0.1");
-        let trusted = nets(&["10.0.0.0/8"]);
-        assert_eq!(resolve_client_ip(peer, &[], &trusted, true), peer);
-        assert_eq!(resolve_client_ip(peer, &[], &trusted, false), peer);
-    }
-
-    #[test]
-    fn ipv6_peer_and_forwarded_resolve() {
-        let peer = ip("::1");
-        let fwd = [ip("2001:db8::1")];
-        let trusted = nets(&["::1/128"]);
-        assert_eq!(
-            resolve_client_ip(peer, &fwd, &trusted, true),
-            ip("2001:db8::1")
-        );
-    }
-
-    #[test]
-    fn header_parser_handles_whitespace_ports_and_garbage() {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            "x-forwarded-for",
-            "203.0.113.7:1234, garbage, 198.51.100.4 , [2001:db8::1]:443"
-                .parse()
-                .unwrap(),
-        );
-        let parsed = parse_forwarded(&h, "x-forwarded-for");
-        assert_eq!(
-            parsed,
-            vec![ip("203.0.113.7"), ip("198.51.100.4"), ip("2001:db8::1")]
-        );
-    }
-
-    #[test]
-    fn header_parser_absent_header_is_empty() {
-        let h = axum::http::HeaderMap::new();
-        assert!(parse_forwarded(&h, "x-forwarded-for").is_empty());
-    }
-
-    #[test]
-    fn header_parser_concatenates_multiple_header_fields_in_order() {
-        // A client may send several x-forwarded-for fields; all must be
-        // parsed in received order so a spoofed extra field can't hide
-        // entries from the trusted-proxy walk.
-        let mut h = axum::http::HeaderMap::new();
-        h.append("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
-        h.append("x-forwarded-for", "10.0.0.2".parse().unwrap());
-        let parsed = parse_forwarded(&h, "x-forwarded-for");
-        assert_eq!(
-            parsed,
-            vec![ip("203.0.113.7"), ip("10.0.0.1"), ip("10.0.0.2")]
-        );
+    fn a_mapped_ipv4_address_is_the_ipv4_address() {
+        let line: &[u8] = b"::ffff:203.0.113.7, ::ffff:10.0.0.2";
+        assert_eq!(client("::ffff:10.0.0.1", &[line], true), "203.0.113.7");
+        assert_eq!(client("::ffff:10.0.0.1", &[line], false), "10.0.0.2");
+        assert_eq!(client("::ffff:192.0.2.1", &[line], true), "192.0.2.1");
     }
 }

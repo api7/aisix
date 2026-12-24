@@ -637,7 +637,7 @@ fn transport_error_redactor(
 /// broken upstream. Kept well above what MCP clients themselves accept
 /// (Claude Code already fails at 16 MiB), so a result a client could use is
 /// never the one the gateway refuses.
-const MAX_UPSTREAM_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_UPSTREAM_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 impl RmcpBridge {
     /// Open a session to `upstream`: build the Streamable HTTP transport
