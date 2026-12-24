@@ -203,6 +203,10 @@ describe("a2a guardrails", () => {
       { kind: "data", data: { cc: [MASK], count: 3 } },
       { kind: "file", file: { bytes: "a2VwdA==" } },
     ]);
+    // Two addresses in the message, four in the answer, all rewritten.
+    const log = await row(res.requestId);
+    expect(JSON.parse(log.get("redacted_entity_counts")!)).toEqual({ email: 6 });
+    expect(log.get("guardrail_enforced_hits") ?? "").not.toContain("mask_unsupported");
   });
 
   test("a message no guardrail changed is forwarded as sent", async (ctx) => {
