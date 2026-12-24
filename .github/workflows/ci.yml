@@ -318,18 +318,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # The e2e shards split the suite by the durations the latest main run
-      # recorded (e2e-gate saves them). Looked up once, here, so every shard
-      # of this run reads the same entry even if main saves a newer one
-      # meanwhile: shards planning from different timings would run some
-      # files twice and others never.
-      - name: find the e2e shard timings
+      # recorded (e2e-gate saves them). Restored once, here, and handed to
+      # the shards as an artifact: shards planning from different timings
+      # would run some files twice and others never, and the cache entry can
+      # be evicted before the shards start.
+      - name: restore the e2e shard timings
         id: e2e-timings
         uses: actions/cache/restore@v6
         with:
           path: tests/e2e/.shard-timings
           key: e2e-shard-timings-${{ github.run_id }}
           restore-keys: e2e-shard-timings-
-          lookup-only: true
+      - uses: actions/upload-artifact@v7
+        if: steps.e2e-timings.outputs.cache-matched-key != ''
+        with:
+          name: e2e-shard-timings
+          path: tests/e2e/.shard-timings
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
       - uses: ./.github/actions/setup-rust
         with:
           components: llvm-tools-preview
@@ -512,13 +519,12 @@ jobs:
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
       # The type check runs once, in the lint job.
-      - name: restore the e2e shard timings
+      - name: download the e2e shard timings
         if: needs.build-bin.outputs.e2e-timings != ''
-        uses: actions/cache/restore@v6
+        uses: actions/download-artifact@v8
         with:
+          name: e2e-shard-timings
           path: tests/e2e/.shard-timings
-          key: ${{ needs.build-bin.outputs.e2e-timings }}
-          fail-on-cache-miss: true
       - name: run e2e
         working-directory: tests/e2e
         # Read by the harness, which writes it into every spawned
