@@ -1717,6 +1717,8 @@ async fn dispatch(
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
             .map_err(with_model)?;
+    crate::request_file_ids::open_chat(req, &crate::job_ids::IdOpener::new(state, snapshot, auth))
+        .map_err(with_model)?;
 
     // Resolve the per-request guardrail chain from the index.
     // Done once here; `resolved_chain` is reused for both the input

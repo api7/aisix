@@ -232,9 +232,14 @@ pub async fn responses(
             );
         }
     };
-    // Before anything reads the body: no gateway context tag may reach a
-    // guardrail, a log, or an upstream.
-    let affinity = crate::responses_affinity::ContextAffinity::unwrap_request(&mut body);
+    // One snapshot for the whole request (#941) — see `embeddings`.
+    let snapshot = state.load_dispatch_snapshot();
+    // Before anything reads the body: no gateway context tag or sealed id
+    // may reach a guardrail, a log, or an upstream.
+    let (affinity, opened) = crate::responses_affinity::ContextAffinity::open_request(
+        &mut body,
+        &crate::job_ids::IdOpener::new(&state, &snapshot, &auth),
+    );
     let request_id = client.request_id.clone();
     crate::span_facts::note_request(
         &client,
@@ -271,14 +276,13 @@ pub async fn responses(
     // ENFORCE-mode audit handle (AISIX-Cloud#1330 / #1024), same lifecycle
     // again — read back by whichever emit below is the terminal one.
     let mut audit = crate::usage_attr::GuardrailAudit::default();
-    // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.load_dispatch_snapshot();
     match dispatch(
         &state,
         &snapshot,
         &auth,
         &mut body,
         &affinity,
+        opened,
         &request_id,
         started,
         &client,
@@ -577,6 +581,8 @@ async fn dispatch(
     body: &mut Value,
     // The context tags `responses` removed from `body`.
     affinity: &crate::responses_affinity::ContextAffinity,
+    // Whether the caller may use the stored objects `body` names.
+    opened: Result<(), ProxyError>,
     request_id: &str,
     // Request-scoped clock + downstream client attribution, threaded so the
     // streaming path's Drop guard can stamp latency + client IP/UA on the
@@ -614,6 +620,7 @@ async fn dispatch(
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
+    opened?;
 
     // #719: /v1/responses must run input guardrails like /v1/chat/completions
     // and /v1/messages. Before this, user input reached the upstream without
@@ -777,6 +784,7 @@ async fn dispatch(
     // has arrived under `stream_timeout` (#554) — so the 200 is committed to
     // exactly one target and a slow first chunk fails over.
     let mut last_err: Option<ProxyError> = None;
+    let sealer = crate::job_ids::ResponseSealer::new(state, snapshot, auth);
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&model_entry),
         &model_name,
@@ -904,7 +912,7 @@ async fn dispatch(
                         state,
                         snapshot,
                         native_body.as_ref().unwrap_or(attempt_body),
-                        mark,
+                        mark.sealed(sealer.clone(), &target.model.display_name),
                         &target.model,
                         &target.id,
                         timeouts,
@@ -4184,6 +4192,10 @@ impl VerbatimWindow {
         let mut hits = Vec::new();
         let mut bypass = String::new();
         let model = self.upstream_model.clone();
+        // The frames carry the id the caller gets; a scan names the upstream's.
+        if let Some(usage) = guard.parts().0 {
+            self.hold.note_upstream_id(&usage.provider_request_id);
+        }
         let (mut out, end) = self
             .hold
             .offer_all(

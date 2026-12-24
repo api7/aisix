@@ -261,6 +261,12 @@ pub enum ProxyError {
     /// All read the same, so an id leaks nothing about what exists.
     #[error("No such object: {0}")]
     JobObjectNotFound(String),
+    /// A sealed `/v1/responses` id that names no response this caller may
+    /// use: it does not verify, or it was issued to an API key outside the
+    /// caller's team. Both read as the upstream's own answer to an unknown
+    /// `previous_response_id`, so an id leaks nothing about what exists.
+    #[error("Previous response with id '{0}' not found.")]
+    PreviousResponseNotFound(String),
     /// A line of a batch's input file names a model the caller's API key may
     /// not use, so the batch is not created.
     #[error("API key is not allowed to use model {model:?} (line {line} of the batch input file)")]
@@ -526,6 +532,7 @@ impl ProxyError {
             ProxyError::ModelNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::VideoNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::JobObjectNotFound(_) => StatusCode::NOT_FOUND,
+            ProxyError::PreviousResponseNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::BatchLineModelForbidden { .. } => StatusCode::FORBIDDEN,
             ProxyError::JobListForbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::IdSigningKeyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -581,6 +588,7 @@ impl ProxyError {
             ProxyError::ModelNotFound(_) => "model_not_found",
             ProxyError::VideoNotFound(_) => "video_not_found",
             ProxyError::JobObjectNotFound(_) => "invalid_request_error",
+            ProxyError::PreviousResponseNotFound(_) => "invalid_request_error",
             ProxyError::BatchLineModelForbidden { .. } => "permission_denied",
             ProxyError::JobListForbidden(_) => "permission_denied",
             // A gateway-side dependency is missing, like `JwksUnavailable`;
@@ -755,6 +763,11 @@ impl ProxyError {
             }),
             ProxyError::SemanticDecisionFailed { .. } => env.with_code("semantic_routing_failed"),
             ProxyError::JobObjectNotFound(_) => env.with_code("not_found"),
+            ProxyError::PreviousResponseNotFound(_) => {
+                let mut env = env.with_code("previous_response_not_found");
+                env.error.param = Some("previous_response_id".into());
+                env
+            }
             ProxyError::JobListForbidden(_) => env.with_code("list_not_supported"),
             ProxyError::IdSigningKeyUnavailable => env.with_code("id_signing_key_unavailable"),
             // Same stable-code convention, for the one distinction a

@@ -5,7 +5,7 @@ export { ProxyClient, type ProxyResponse } from "./proxy.js";
 export { EtcdClient, etcdEndpoint } from "./etcd.js";
 export { startEtcdRelay, type EtcdRelay } from "./etcd-relay.js";
 export { SeedClient, waitStatusConfigSynced, type StatusConfigApplied } from "./seed.js";
-export { E2E_ID_SIGNING_KEY, legacy as legacyIds, signedJobId, signedVideoId } from "./job-ids.js";
+export { E2E_ID_SIGNING_KEY, legacy as legacyIds, openResponseId, signedJobId, signedVideoId } from "./job-ids.js";
 export {
   startOpenAiUpstream,
   type OpenAiUpstream,

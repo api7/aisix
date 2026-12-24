@@ -15,8 +15,8 @@
 //! exactly when their payloads are, and that is all a sealed id reveals.
 //!
 //! Each kind of sealed value — an id, an owner token, a list cursor, a video
-//! id — has a key of its own, derived (HKDF-SHA256) under its own label, so
-//! one can never pass as another.
+//! id, a `/v1/responses` id — has a key of its own, derived (HKDF-SHA256)
+//! under its own label, so one can never pass as another.
 //!
 //! A sealed value of the current format starts with [`SEALED_PREFIX`]. The
 //! earlier format — ChaCha20-Poly1305 with a keyed hash of the payload as the
@@ -27,6 +27,10 @@
 //! belong to the same team. Anything else — another key's id, a tampered
 //! one, a provider's raw id, an id of an unknown format — is answered as an
 //! object that does not exist.
+//!
+//! A `/v1/responses` id is sealed the same way, with one difference: a raw
+//! provider id is still accepted there, since ids were handed out unsealed
+//! before and a client may hold one the provider issued to it directly.
 //!
 //! Lists cannot carry the proof in an id the caller already holds, so a
 //! batch or fine-tuning job is created with an owner token in its
@@ -47,6 +51,10 @@ pub(crate) const ID_PREFIX: &str = "aisix-";
 /// The `metadata` key a batch or fine-tuning job carries its owner token
 /// under. Reserved: a caller-supplied value is overwritten at create.
 pub(crate) const OWNER_METADATA_KEY: &str = "aisix_owner";
+
+/// Prefix of a `/v1/responses` id the gateway sealed. It keeps the provider's
+/// `resp_`, which clients check to tell a response id from another one.
+const RESPONSE_ID_PREFIX: &str = "resp_aisix-";
 
 /// The providers' limit on one metadata value.
 const MAX_METADATA_VALUE_CHARS: usize = 512;
@@ -84,6 +92,7 @@ enum Domain {
     Owner,
     Cursor,
     Video,
+    Response,
 }
 
 impl Domain {
@@ -95,6 +104,7 @@ impl Domain {
             Self::Owner => b"aisix/jobs/owner\0",
             Self::Cursor => b"aisix/jobs/cursor\0",
             Self::Video => b"aisix/videos/id\0",
+            Self::Response => b"aisix/responses/id\0",
         }
     }
 }
@@ -213,6 +223,7 @@ pub(crate) struct IdSigner {
     owner: WrapKey,
     cursor: WrapKey,
     video: WrapKey,
+    response: WrapKey,
     #[cfg(not(feature = "fips"))]
     legacy: legacy::Opener,
 }
@@ -273,6 +284,7 @@ impl IdSigner {
             owner: WrapKey::derive(&prk, Domain::Owner),
             cursor: WrapKey::derive(&prk, Domain::Cursor),
             video: WrapKey::derive(&prk, Domain::Video),
+            response: WrapKey::derive(&prk, Domain::Response),
             #[cfg(not(feature = "fips"))]
             legacy: legacy::Opener::new(secret),
         }
@@ -284,6 +296,7 @@ impl IdSigner {
             Domain::Owner => &self.owner,
             Domain::Cursor => &self.cursor,
             Domain::Video => &self.video,
+            Domain::Response => &self.response,
         }
     }
 
@@ -466,6 +479,33 @@ impl IdSigner {
         .then_some((entry_id, alias, task_id, owner))
     }
 
+    /// The `/v1/responses` id handed to the caller for `inner` — the id it
+    /// would get unsealed, a routing group's context tag included — served
+    /// by Model `model`. Access is key- and team-based, so no token identity
+    /// rides in it.
+    pub(crate) fn sign_response_id(&self, inner: &str, model: &str, owner: &Owner) -> String {
+        let payload = serde_json::json!([inner, model, owner.key_id, owner.team_id]);
+        format!(
+            "{RESPONSE_ID_PREFIX}{}",
+            self.seal(Domain::Response, &payload)
+        )
+    }
+
+    fn open_response(&self, id: &str) -> Option<(String, Owner)> {
+        let sealed = id.strip_prefix(RESPONSE_ID_PREFIX)?;
+        let payload = self.opened_payload(Domain::Response, sealed)?;
+        let (inner, _model, key_id, team_id): (String, String, String, Option<String>) =
+            leading(&payload, 4)?;
+        (!inner.is_empty() && !key_id.is_empty()).then_some((
+            inner,
+            Owner {
+                key_id,
+                team_id,
+                jwt: None,
+            },
+        ))
+    }
+
     /// The Model (when the token had room for it) and the owner.
     pub(crate) fn open_owner(&self, token: &str) -> Option<(Option<String>, Owner)> {
         let payload = self.opened_payload(Domain::Owner, token)?;
@@ -478,6 +518,101 @@ impl IdSigner {
                 jwt,
             },
         ))
+    }
+}
+
+/// Opens the sealed ids inside one caller's request, under the environment's
+/// secret. A deployment without a secret issues no sealed id, so there one
+/// that claims to be sealed never verifies.
+pub(crate) struct IdOpener<'a> {
+    state: &'a ProxyState,
+    snapshot: &'a aisix_core::AisixSnapshot,
+    auth: &'a AuthenticatedKey,
+}
+
+impl<'a> IdOpener<'a> {
+    pub(crate) fn new(
+        state: &'a ProxyState,
+        snapshot: &'a aisix_core::AisixSnapshot,
+        auth: &'a AuthenticatedKey,
+    ) -> Self {
+        Self {
+            state,
+            snapshot,
+            auth,
+        }
+    }
+
+    /// Derived per sealed id met, which most requests carry none of.
+    fn signer(&self) -> Option<IdSigner> {
+        environment_secret(self.state, self.snapshot).map(|secret| IdSigner::new(&secret))
+    }
+
+    /// The id a sealed `/v1/responses` id wraps, once the caller is found to
+    /// be its owner. `Ok(None)` for an id that is not sealed, which is used
+    /// as sent; a sealed one that does not verify or belongs to someone else
+    /// reads as a response that does not exist.
+    pub(crate) fn response_id(&self, id: &str) -> Result<Option<String>, ProxyError> {
+        if !id.starts_with(RESPONSE_ID_PREFIX) {
+            return Ok(None);
+        }
+        match self.signer().and_then(|s| s.open_response(id)) {
+            Some((inner, owner)) if owner.admits(self.auth) => Ok(Some(inner)),
+            _ => Err(ProxyError::PreviousResponseNotFound(id.to_string())),
+        }
+    }
+
+    /// Replace a Files API id with the provider's own. An id the gateway did
+    /// not issue stays as sent; one the caller may not use is refused as the
+    /// Files API refuses it.
+    pub(crate) fn open_file_id(&self, slot: &mut serde_json::Value) -> Result<(), ProxyError> {
+        let Some(id) = slot.as_str().filter(|id| id.starts_with(ID_PREFIX)) else {
+            return Ok(());
+        };
+        let owned = match self.signer() {
+            Some(signer) => signer.open_for(id, self.auth)?,
+            None => return Err(ProxyError::JobObjectNotFound(id.to_string())),
+        };
+        *slot = serde_json::Value::String(owned.raw);
+        Ok(())
+    }
+}
+
+/// Whether `text` could hold a sealed `/v1/responses` id.
+pub(crate) fn mentions_sealed_response_id(text: &[u8]) -> bool {
+    let needle = RESPONSE_ID_PREFIX.as_bytes();
+    text.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Seals the ids of the responses one caller is given.
+#[derive(Clone)]
+pub(crate) struct ResponseSealer {
+    signer: IdSigner,
+    owner: Owner,
+}
+
+/// Written out so the key can never be printed.
+impl std::fmt::Debug for ResponseSealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResponseSealer")
+    }
+}
+
+impl ResponseSealer {
+    /// `None` without a signing secret: ids then leave as they are.
+    pub(crate) fn new(
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+        auth: &AuthenticatedKey,
+    ) -> Option<Self> {
+        environment_secret(state, snapshot).map(|secret| Self {
+            signer: IdSigner::new(&secret),
+            owner: Owner::of(auth),
+        })
+    }
+
+    pub(crate) fn seal(&self, inner: &str, model: &str) -> String {
+        self.signer.sign_response_id(inner, model, &self.owner)
     }
 }
 

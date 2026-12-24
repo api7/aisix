@@ -90,6 +90,7 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_file_ids;
 mod request_id;
 mod request_metrics;
 mod rerank;

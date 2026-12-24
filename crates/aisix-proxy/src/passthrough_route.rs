@@ -603,7 +603,13 @@ async fn dispatch(
     // (#164) only applies when an operator-written prefix joins an
     // operator-written target; a host-matched full path is the real
     // client's own URL and is never rewritten.
-    let rest_raw = matched.remainder.trim_start_matches('/');
+    let ids = crate::job_ids::IdOpener::new(state, snapshot, &auth);
+    let remainder = crate::responses_affinity::passthrough_path(&matched.remainder, &ids)
+        .map_err(|e| RouteError::of(e, &auth))?;
+    let rest_raw = remainder
+        .as_deref()
+        .unwrap_or(&matched.remainder)
+        .trim_start_matches('/');
     let rest = if matched.prefix_matched {
         strip_redundant_version_segment(&base, rest_raw)
     } else {
@@ -731,6 +737,9 @@ async fn dispatch(
 
     // The rewrites of a relayed body: the gateway's own markers, which no
     // upstream can read, go before anything else reads it.
+    let body_bytes = crate::responses_affinity::passthrough_response_ids(&body_bytes, &ids)
+        .map_err(|e| RouteError::of(e, &auth))?
+        .map_or(body_bytes, Bytes::from);
     let body_bytes = match protocol {
         PassthroughProtocol::OpenaiResponses => crate::responses_affinity::passthrough_body(
             snapshot,

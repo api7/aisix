@@ -1,4 +1,4 @@
-import { createCipheriv, createHmac, hkdfSync } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync } from "node:crypto";
 
 /**
  * The startup `id_signing_key` every spawned gateway gets unless a case
@@ -12,16 +12,14 @@ const DOMAINS = {
   owner: "aisix/jobs/owner\0",
   cursor: "aisix/jobs/cursor\0",
   video: "aisix/videos/id\0",
+  response: "aisix/responses/id\0",
 } as const;
 type Domain = keyof typeof DOMAINS;
 
-/**
- * `v2.` and the base64url of the payload wrapped with AES-256 key wrap with
- * padding (RFC 5649) under a key derived from `secret` for `domain` — what
- * the gateway hands out, so a case can build a value it accepts.
- */
-function seal(secret: string, domain: Domain, payload: unknown[]): string {
-  const key = Buffer.from(
+const WRAP_IV = Buffer.from("A65959A6", "hex");
+
+const wrapKey = (secret: string, domain: Domain) =>
+  Buffer.from(
     hkdfSync(
       "sha256",
       secret,
@@ -30,7 +28,14 @@ function seal(secret: string, domain: Domain, payload: unknown[]): string {
       32,
     ),
   );
-  const cipher = createCipheriv("id-aes256-wrap-pad", key, Buffer.from("A65959A6", "hex"));
+
+/**
+ * `v2.` and the base64url of the payload wrapped with AES-256 key wrap with
+ * padding (RFC 5649) under a key derived from `secret` for `domain` — what
+ * the gateway hands out, so a case can build a value it accepts.
+ */
+function seal(secret: string, domain: Domain, payload: unknown[]): string {
+  const cipher = createCipheriv("id-aes256-wrap-pad", wrapKey(secret, domain), WRAP_IV);
   const wrapped = Buffer.concat([cipher.update(JSON.stringify(payload)), cipher.final()]);
   return `v2.${wrapped.toString("base64url")}`;
 }
@@ -90,6 +95,22 @@ export function signedVideoId(
   secret: string = E2E_ID_SIGNING_KEY,
 ): string {
   return seal(secret, "video", [modelId, alias, task, keyId, teamId]);
+}
+
+/**
+ * What a `/v1/responses` id the gateway sealed wraps: the id the caller would
+ * get unsealed, and whom it was issued to. `undefined` for an unsealed id.
+ */
+export function openResponseId(
+  id: string,
+  secret: string = E2E_ID_SIGNING_KEY,
+): { id: string; model: string; keyId: string; teamId: string | null } | undefined {
+  const prefix = "resp_aisix-v2.";
+  if (!id.startsWith(prefix)) return undefined;
+  const decipher = createDecipheriv("id-aes256-wrap-pad", wrapKey(secret, "response"), WRAP_IV);
+  const payload = Buffer.concat([decipher.update(id.slice(prefix.length), "base64url"), decipher.final()]);
+  const [inner, model, keyId, teamId] = JSON.parse(payload.toString("utf8"));
+  return { id: inner, model, keyId, teamId };
 }
 
 /** The values an earlier release issued, for the cases that pin they still work. */

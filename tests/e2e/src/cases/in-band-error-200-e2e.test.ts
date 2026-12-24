@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  openResponseId,
   metricDelta,
   ProxyClient,
   scrapeMetrics,
@@ -532,7 +533,9 @@ describe("an upstream 200 that reports a failure in its body", () => {
       const before = await scrapeMetrics(app.metricsUrl);
       const res = await post(path, { model, input: "hi" });
       expect(res.status).toBe(200);
-      expect(JSON.parse(res.text)).toEqual({
+      const relayed = JSON.parse(res.text);
+      if (route === "native") relayed.id = openResponseId(relayed.id)?.id;
+      expect(relayed).toEqual({
         ...FAILED_RESPONSE,
         model: route === "native" ? model : FAILED_RESPONSE.model,
       });
