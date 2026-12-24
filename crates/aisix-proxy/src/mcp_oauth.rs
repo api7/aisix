@@ -304,15 +304,19 @@ pub(crate) fn refuse_to_client(
             &[("error", error), ("error_description", description)],
         );
     }
-    let status = match error {
+    oauth_error(refusal_status(error), error, description)
+}
+
+/// The status answering in this browser an error the client was not told.
+pub(crate) fn refusal_status(error: &str) -> StatusCode {
+    match error {
         "temporarily_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         "server_error" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
-    };
-    oauth_error(status, error, description)
+    }
 }
 
-fn may_receive_unconsented_redirect(redirect_uri: &str) -> bool {
+pub(crate) fn may_receive_unconsented_redirect(redirect_uri: &str) -> bool {
     url::Url::parse(redirect_uri).is_ok_and(|url| {
         !matches!(url.scheme(), "http" | "https") || url.host().is_some_and(|h| is_loopback(&h))
     })
