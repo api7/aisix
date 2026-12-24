@@ -146,18 +146,27 @@ fn empty_sketch() -> Summary {
     Summary::new(SUMMARY_ERROR, SUMMARY_MAX_COUNTERS, SUMMARY_MIN_VALUE)
 }
 
+/// Whether a window that began at `begin` still counts at `at`.
+fn covered(begin: Instant, at: Instant) -> bool {
+    at.duration_since(begin) < SUMMARY_WINDOW * SUMMARY_WINDOWS
+}
+
 /// Quantiles over the last [`SUMMARY_WINDOWS`] windows, and the sum and count
 /// of every sample since the series began.
 ///
 /// Windows begin and expire when those of the exporter's `RollingSummary`
 /// do. That type is not used because its accuracy cannot be set, and because
-/// it holds expired windows until the series' next sample.
-/// The default labels name the API key, so most series belong to a key that
-/// is idle or deleted, and would hold theirs for good.
+/// it holds expired windows until the series' next sample. The default labels
+/// name the API key, so most series belong to a key that is idle or deleted,
+/// and would hold theirs for good.
 #[derive(Default)]
 struct RollingSummary {
-    /// Newest first, a whole number of windows apart.
+    /// A whole number of windows apart.
     windows: Vec<Window>,
+    /// When the newest window began. Kept once that window is dropped: a
+    /// sample can be stamped before that and queued after it, and its window
+    /// still has to begin where it would have.
+    newest: Option<Instant>,
     sum: f64,
     count: u64,
 }
@@ -179,28 +188,27 @@ impl RollingSummary {
             window.samples.add(value);
             return;
         }
-        self.expire(at);
-        let begin = match self.windows.first() {
-            None => at,
+        let begin = match self.newest {
             // Too late for the window it belonged to; it still counts above.
-            Some(newest) if at < newest.begin => return,
-            Some(newest) => {
-                let mut begin = newest.begin + SUMMARY_WINDOW;
+            Some(newest) if at < newest => return,
+            Some(newest) if covered(newest, at) => {
+                let mut begin = newest;
                 while at >= begin + SUMMARY_WINDOW {
                     begin += SUMMARY_WINDOW;
                 }
                 begin
             }
+            _ => at,
         };
+        self.newest = Some(begin);
         let mut samples = empty_sketch();
         samples.add(value);
-        self.windows.insert(0, Window { begin, samples });
+        self.windows.push(Window { begin, samples });
     }
 
     /// Drop the windows that are over by `now`, and their memory.
     fn expire(&mut self, now: Instant) {
-        self.windows
-            .retain(|window| now.duration_since(window.begin) < SUMMARY_WINDOW * SUMMARY_WINDOWS);
+        self.windows.retain(|window| covered(window.begin, now));
         if self.windows.is_empty() {
             self.windows = Vec::new();
         }
@@ -1006,31 +1014,36 @@ mod tests {
         });
     }
 
-    /// Samples on the edge of a window, after a gap, and older than the one
-    /// queued before them (two threads can queue theirs out of order) count,
-    /// or stop counting, in the same second as in the library.
+    /// Samples on the edge of a window, after a gap, and stamped well before
+    /// they are queued (a thread can be held up in between) count, or stop
+    /// counting, in the same second as in the library. Upkeep runs just
+    /// before each is queued, and may have let go of the window it belongs to.
     #[test]
     fn windows_match_the_library_at_edges_after_gaps_and_for_late_samples() {
         let (clock, time) = quanta::Clock::mock();
         time.increment(Duration::from_secs(3600));
         quanta::with_clock(&clock, || {
             let metadata = Metadata::new("test", metrics::Level::INFO, None);
-            // The second each sample is stamped with, in the order queued.
-            for stamps in [
-                &[0, 20][..],
-                &[0, 40],
-                &[0, 65, 70],
-                &[0, 25, 19],
-                &[0, 45, 25],
-                &[10, 5],
+            // The second each sample is queued in, and the one it is stamped with.
+            for samples in [
+                &[(0, 0), (20, 20)][..],
+                &[(0, 0), (40, 40)],
+                &[(0, 0), (65, 65), (70, 70)],
+                &[(0, 0), (25, 25), (25, 19)],
+                &[(0, 0), (45, 45), (45, 25)],
+                &[(10, 10), (10, 5)],
+                &[(0, 0), (61, 59)],
+                &[(0, 0), (61, 19)],
+                &[(5, 5), (66, 4)],
             ] {
                 let recorder = Recorder::new(distributions());
                 let reference = PrometheusBuilder::new().build_recorder();
                 let mut now = 0;
-                for (value, &stamp) in (1..).zip(stamps) {
-                    time.increment(Duration::from_secs(stamp.max(now) - now));
-                    now = stamp.max(now);
-                    let late = Duration::from_secs(now - stamp);
+                for (value, &(queued, stamp)) in (1..).zip(samples) {
+                    time.increment(Duration::from_secs(queued - now));
+                    now = queued;
+                    recorder.run_upkeep();
+                    let late = Duration::from_secs(queued - stamp);
                     time.decrement(late);
                     for sink in [&recorder as &dyn MetricsRecorder, &reference] {
                         sink.register_histogram(&Key::from_name("duration"), &metadata)
