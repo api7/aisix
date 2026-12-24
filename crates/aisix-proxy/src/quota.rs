@@ -477,7 +477,7 @@ async fn reserve_layers(
 #[derive(Default)]
 pub(crate) struct QuotaReservations {
     regular: MultiReservation,
-    pub(crate) resource: MultiReservation,
+    resource: MultiReservation,
 }
 
 impl QuotaReservations {

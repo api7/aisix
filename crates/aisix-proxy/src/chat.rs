@@ -1440,7 +1440,7 @@ fn chat_committed_tokens(usage: &aisix_gateway::chat::UsageStats) -> u64 {
 /// Preserve any provider-reported overhead while ensuring Anthropic-shaped
 /// cache counters, which sit beside input tokens, are included in the
 /// canonical total used for quotas and Prometheus.
-fn cache_inclusive_total(
+pub(crate) fn cache_inclusive_total(
     reported_total: u64,
     prompt_tokens: u32,
     completion_tokens: u32,

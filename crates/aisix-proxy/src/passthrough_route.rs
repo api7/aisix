@@ -1022,7 +1022,7 @@ async fn dispatch(
         }
     }
 
-    let mut reservation = crate::quota::enforce_single_attempt(
+    let reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,
         &auth,
@@ -1032,7 +1032,8 @@ async fn dispatch(
         pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )
     .await
-    .map_err(|e| RouteError::of(e, &auth))?;
+    .map_err(|e| RouteError::of(e, &auth))?
+    .into_combined();
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 
@@ -1146,6 +1147,7 @@ async fn dispatch(
         usage: None,
         labelled_usage: None,
         stream_token_buckets: Vec::new(),
+        hangup: None,
         service_tier: None,
         requested_model,
         metering,
@@ -1204,8 +1206,12 @@ async fn dispatch(
 
     if is_sse {
         telemetry.streaming = true;
-        telemetry.stream_token_buckets = reservation.resource.keys();
-        let stream_hold = reservation.into_combined().into_stream_hold();
+        telemetry.stream_token_buckets = reservation.keys();
+        if reservation.limits_tokens() && status.is_success() && !bypass_uninspectable_output {
+            telemetry.hangup =
+                HangupEstimate::new(metering, &telemetry.requested_model, &body_bytes);
+        }
+        let stream_hold = reservation.into_stream_hold();
         // Non-success replies, and encoded fail-open success replies, are
         // opaque relay contracts. They must remain byte-for-byte data: no
         // output guardrail, heartbeat, or SSE parsing may rewrite them.
@@ -1261,10 +1267,8 @@ async fn dispatch(
     })?;
 
     let observed = observe_buffered_response(metering, &resp_body);
-    if let Some(usage) = observed.usage {
-        std::mem::take(&mut reservation.resource)
-            .commit_tokens(usage.token_charge())
-            .await;
+    if let Some(charge) = observed.charge {
+        reservation.commit_tokens(charge).await;
     }
 
     // Output guardrails govern generated successful answers. A provider's
@@ -3812,19 +3816,28 @@ struct PassthroughUsage {
 }
 
 impl PassthroughUsage {
-    fn token_charge(self) -> aisix_ratelimit::TokenCharge {
-        let tokens = self
-            .upstream_total_tokens
-            .map(u64::from)
-            .unwrap_or_else(|| {
-                crate::usage_attr::total_tokens_with_cache(
-                    self.prompt_tokens,
-                    self.completion_tokens,
-                    self.cache_creation_tokens,
-                    self.cache_read_tokens,
-                )
-            });
-        aisix_ratelimit::TokenCharge::reported(tokens)
+    /// The tokens this usage costs the caller's token limits: what the typed
+    /// endpoint for the metered protocol charges for the same usage. Where no
+    /// typed endpoint serves it, the upstream's total counts as on chat.
+    fn charged_tokens(self, metering: Metering) -> u64 {
+        let reported_total = match metering {
+            Metering::Chat
+            | Metering::Embeddings
+            | Metering::DashscopeNative
+            | Metering::Opaque => self.upstream_total_tokens.unwrap_or(0),
+            Metering::Anthropic
+            | Metering::Responses
+            | Metering::Completions
+            | Metering::Images
+            | Metering::Rerank => 0,
+        };
+        crate::chat::cache_inclusive_total(
+            u64::from(reported_total),
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.cache_creation_tokens,
+            self.cache_read_tokens,
+        )
     }
 
     /// One report as the typed endpoint's parser read it.
@@ -3868,6 +3881,142 @@ impl PassthroughUsage {
             .upstream_total_tokens
             .zip(other.upstream_total_tokens)
             .map(|(a, b)| a.max(b));
+    }
+}
+
+/// What a stream the client abandons charges to its token limits: the counts
+/// the upstream had reported by then, and a local estimate of the ones it had
+/// not, as the typed endpoint for the same protocol charges. Only token
+/// limits read it; the usage event records the reported counts.
+struct HangupEstimate {
+    metering: Metering,
+    model: String,
+    request: Bytes,
+    /// The counts that arrived as final: a `message_start` output count is a
+    /// placeholder.
+    reported: aisix_gateway::ReportedCounts,
+    output: String,
+    responses: crate::responses::SseTextCapture,
+}
+
+impl HangupEstimate {
+    /// `None` for a protocol no typed streaming endpoint serves.
+    fn new(metering: Metering, model: &str, request: &Bytes) -> Option<Self> {
+        matches!(
+            metering,
+            Metering::Chat | Metering::Anthropic | Metering::Responses
+        )
+        .then(|| Self {
+            metering,
+            model: model.to_owned(),
+            request: request.clone(),
+            reported: Default::default(),
+            output: String::new(),
+            responses: crate::responses::SseTextCapture::new(
+                crate::token_estimate::OUTPUT_ACCUMULATION_CAP,
+            ),
+        })
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        use crate::token_estimate::push_capped;
+        let kind = event.get("type").and_then(|t| t.as_str());
+        let usage = match kind {
+            Some("message_start") => event.pointer("/message/usage"),
+            _ => event
+                .get("usage")
+                .or_else(|| event.pointer("/response/usage")),
+        };
+        if let Some(usage) = usage {
+            let has = |keys: [&str; 2]| {
+                keys.iter()
+                    .any(|k| usage.get(*k).is_some_and(serde_json::Value::is_u64))
+            };
+            self.reported.prompt |= has(["prompt_tokens", "input_tokens"]);
+            self.reported.completion |=
+                kind != Some("message_start") && has(["completion_tokens", "output_tokens"]);
+        }
+        if self.metering == Metering::Responses {
+            self.responses.observe(event);
+            return;
+        }
+        match kind {
+            // A chat-shaped request can be answered by an Anthropic stream.
+            Some("message_start") => self.metering = Metering::Anthropic,
+            Some("content_block_start" | "content_block_delta") => {
+                crate::messages::push_anthropic_estimate_text(&mut self.output, event)
+            }
+            _ => {}
+        }
+        for delta in event
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("delta"))
+        {
+            for text in [
+                delta.get("content"),
+                delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning")),
+                delta.pointer("/function_call/name"),
+                delta.pointer("/function_call/arguments"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str())
+            {
+                push_capped(&mut self.output, text);
+            }
+            for call in delta
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .into_iter()
+                .flatten()
+            {
+                for text in crate::token_estimate::tool_call_texts(call) {
+                    push_capped(&mut self.output, text);
+                }
+            }
+        }
+    }
+
+    /// `delivered` is whether any frame reached the client: without one, the
+    /// chat and messages endpoints charge the prompt alone.
+    fn charge(self, mut usage: PassthroughUsage, delivered: bool) -> aisix_ratelimit::TokenCharge {
+        use crate::token_estimate::{Estimator, PromptInput};
+        let (input, output, count_output) = match self.metering {
+            Metering::Responses => (
+                PromptInput::ResponsesWire(self.request),
+                self.responses.into_text(),
+                true,
+            ),
+            Metering::Anthropic => (
+                PromptInput::AnthropicWire(self.request),
+                self.output,
+                delivered,
+            ),
+            _ => (PromptInput::ChatWire(self.request), self.output, delivered),
+        };
+        if !count_output {
+            usage = PassthroughUsage {
+                prompt_tokens: usage.prompt_tokens,
+                ..Default::default()
+            };
+        }
+        let filled = crate::token_estimate::fill_missing(
+            &Estimator::new(self.model, input),
+            self.reported.prompt.then_some(usage.prompt_tokens),
+            (count_output && self.reported.completion).then_some(usage.completion_tokens),
+            count_output.then_some(output.as_str()),
+        );
+        if filled.estimated {
+            usage.prompt_tokens = filled.prompt_tokens;
+            usage.completion_tokens = filled.completion_tokens.max(usage.completion_tokens);
+            usage.upstream_total_tokens = None;
+        }
+        aisix_ratelimit::TokenCharge::new(usage.charged_tokens(self.metering), filled.estimated)
     }
 }
 
@@ -3919,6 +4068,8 @@ fn response_usage(metering: Metering, body: &[u8]) -> Option<PassthroughUsage> {
 #[derive(Default)]
 struct BufferedResponseObservation {
     usage: Option<PassthroughUsage>,
+    /// What `usage` costs the caller's token limits.
+    charge: Option<aisix_ratelimit::TokenCharge>,
     service_tier: Option<String>,
     response_failure: Option<aisix_gateway::BridgeError>,
 }
@@ -3942,8 +4093,14 @@ fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedRespons
             .and_then(aisix_gateway::chat::anthropic_usage_service_tier),
         _ => None,
     };
+    let usage = buffered_usage(metering, wire, &v);
+    let charged_as = match metering {
+        Metering::Rerank | Metering::DashscopeNative => metering,
+        _ => wire,
+    };
     BufferedResponseObservation {
-        usage: buffered_usage(metering, wire, &v),
+        usage,
+        charge: usage.map(|u| aisix_ratelimit::TokenCharge::reported(u.charged_tokens(charged_as))),
         service_tier,
         response_failure: (wire == Metering::Responses)
             .then(|| crate::responses::failed_response_in_band_error(&v))
@@ -5996,7 +6153,7 @@ fn frame_parts(
     metering: Metering,
     frame: &[u8],
 ) -> (crate::held_content::Parts, Option<PassthroughUsage>) {
-    let (parts, usage, _, _) = frame_parts_and_tier(protocol, metering, frame);
+    let (parts, usage, _, _) = frame_parts_and_tier(protocol, metering, frame, None);
     (parts, usage)
 }
 
@@ -6013,6 +6170,7 @@ fn frame_parts_and_tier(
     protocol: PassthroughProtocol,
     metering: Metering,
     frame: &[u8],
+    hangup: Option<&mut HangupEstimate>,
 ) -> (
     crate::held_content::Parts,
     Option<PassthroughUsage>,
@@ -6087,6 +6245,9 @@ fn frame_parts_and_tier(
             );
             break 'payload;
         };
+        if let Some(hangup) = hangup {
+            hangup.observe(&v);
+        }
         // Each frame is read by the typed endpoint's parser for the
         // protocol that frame belongs to. Anthropic events are identified
         // by their own `type` (disjoint from an OpenAI chunk's), so a chat
@@ -6527,7 +6688,7 @@ fn stream_response(
                     telemetry.record_failure(&err);
                 }
                 let (parts, usage, tier, labelled) =
-                    frame_parts_and_tier(protocol, telemetry.metering, &frame);
+                    frame_parts_and_tier(protocol, telemetry.metering, &frame, telemetry.hangup.as_mut());
                 if let Some(u) = labelled {
                     merge_usage(&mut telemetry.labelled_usage, u);
                 }
@@ -6902,7 +7063,7 @@ fn stream_response(
                     anthropic = anthropic_stream_frame(&rest);
                 }
                 let (parts, usage, tier, labelled) =
-                    frame_parts_and_tier(protocol, telemetry.metering, &rest);
+                    frame_parts_and_tier(protocol, telemetry.metering, &rest, telemetry.hangup.as_mut());
                 if let Some(u) = labelled {
                     merge_usage(&mut telemetry.labelled_usage, u);
                 }
@@ -7577,7 +7738,11 @@ struct RouteTelemetry {
     /// a stream whose protocol was detected. The stream is metered with it
     /// only when the protocol's own parser read no usage at all.
     labelled_usage: Option<PassthroughUsage>,
+    /// Every token layer the request reserved, charged once by the emit of a
+    /// streamed relay. Empty on the buffered path, which commits directly.
     stream_token_buckets: Vec<aisix_ratelimit::BucketKey>,
+    /// Set on a stream whose tokens count against a limit.
+    hangup: Option<HangupEstimate>,
     /// The tier the upstream reported serving on, by the metered protocol's
     /// rule; the last one reported on a stream.
     service_tier: Option<String>,
@@ -7768,7 +7933,16 @@ impl RouteTelemetry {
         let elapsed = self.started.elapsed();
         let snapshot = self.state.snapshot.load();
         let usage = self.usage.or(self.labelled_usage).unwrap_or_default();
-        let charge = usage.token_charge();
+        let client_left = self.streaming
+            && !self.stream_reached_end
+            && !self.guardrail_blocked
+            && self.failure_status.is_none();
+        let charge = match self.hangup.take() {
+            Some(hangup) if client_left && self.labelled_usage.is_none() => {
+                hangup.charge(usage, self.downstream_first_ms.is_some())
+            }
+            _ => aisix_ratelimit::TokenCharge::reported(usage.charged_tokens(self.metering)),
+        };
         for bucket in &self.stream_token_buckets {
             self.state.limiter.add_tokens_post_stream(bucket, charge);
         }
@@ -8925,7 +9099,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         );
 
         let frame_tier = |p: PassthroughProtocol, m: Metering, payload: serde_json::Value| {
-            frame_parts_and_tier(p, m, format!("data: {payload}\n\n").as_bytes()).2
+            frame_parts_and_tier(p, m, format!("data: {payload}\n\n").as_bytes(), None).2
         };
         let chat = PassthroughProtocol::OpenaiChat;
         assert_eq!(
@@ -12583,5 +12757,62 @@ data: [DONE]\n\n";
         assert!(!body.contains(JWT), "{body}");
         assert!(!body.contains("The end. "), "{body}");
         assert!(ev.guardrail_blocked);
+    }
+
+    /// The abandoned stream's counts, per protocol: what was reported stands
+    /// (a `message_start` output count is a placeholder), the rest is counted
+    /// from the request and what was generated.
+    #[test]
+    fn an_abandoned_stream_estimates_only_what_was_not_reported() {
+        let request = Bytes::from(
+            serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hello there"}],
+                "input": "hello there",
+            })
+            .to_string(),
+        );
+        let text = "The regional sales team grew revenue in every month.";
+        let output = u64::from(crate::token_estimate::count_text("m", text));
+        let charge = |metering, events: &[serde_json::Value], delivered| {
+            let mut hangup = HangupEstimate::new(metering, "m", &request).unwrap();
+            let mut usage = None;
+            for event in events {
+                let frame = format!("data: {event}\n\n");
+                let protocol = match metering {
+                    Metering::Responses => PassthroughProtocol::OpenaiResponses,
+                    Metering::Anthropic => PassthroughProtocol::AnthropicMessages,
+                    _ => PassthroughProtocol::OpenaiChat,
+                };
+                let (_, report, _, _) =
+                    frame_parts_and_tier(protocol, metering, frame.as_bytes(), Some(&mut hangup));
+                if let Some(report) = report {
+                    merge_usage(&mut usage, report);
+                }
+            }
+            hangup.charge(usage.unwrap_or_default(), delivered)
+        };
+
+        let start = serde_json::json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 100, "output_tokens": 1, "cache_read_input_tokens": 50}}});
+        let block = serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}});
+        let end = serde_json::json!({"type": "message_delta", "usage": {"output_tokens": 7}});
+        // The same stream behind an Anthropic- and a chat-identified request.
+        for metering in [Metering::Anthropic, Metering::Chat] {
+            let cut = charge(metering, &[start.clone(), block.clone()], true);
+            assert_eq!((cut.tokens, cut.estimated), (150 + output, true));
+            let undelivered = charge(metering, &[start.clone(), block.clone()], false);
+            assert_eq!((undelivered.tokens, undelivered.estimated), (100, false));
+            let whole = charge(metering, &[start.clone(), block.clone(), end.clone()], true);
+            assert_eq!((whole.tokens, whole.estimated), (157, false));
+        }
+
+        let delta = serde_json::json!({"type": "response.output_text.delta", "delta": text});
+        let cut = charge(Metering::Responses, &[delta], true);
+        assert!(cut.estimated && cut.tokens > output, "{cut:?}");
+        let chat = serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}}]});
+        let cut = charge(Metering::Chat, &[chat], true);
+        assert!(cut.estimated && cut.tokens > output, "{cut:?}");
     }
 }
