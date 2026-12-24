@@ -618,6 +618,17 @@ impl SemanticCacheStore for RedisSemanticCache {
 }
 
 #[cfg(test)]
+mod scope_tag_tests {
+    #[test]
+    fn a_scope_tag_is_a_whole_sha256_digest() {
+        assert_eq!(
+            super::RedisSemanticCache::scope_tag("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
+
+#[cfg(test)]
 mod probe_classification_tests {
     use super::*;
 

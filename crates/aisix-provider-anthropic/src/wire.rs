@@ -3631,8 +3631,17 @@ fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
     texts
 }
 
+/// The text of a `search_result` block, for the scan: its `title` and its
+/// content's.
+fn search_result_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    let title = block.get("title").and_then(serde_json::Value::as_str);
+    let mut texts: Vec<&str> = title.into_iter().collect();
+    texts.extend(content_scan_texts(block.get("content")));
+    texts
+}
+
 /// The texts of a content value the scan reads: a bare string, or its
-/// `text` and `document` blocks.
+/// `text`, `document` and `search_result` blocks.
 fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
     use serde_json::Value;
     match content {
@@ -3646,6 +3655,7 @@ fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
                     .into_iter()
                     .collect(),
                 Some("document") => document_scan_texts(block),
+                Some("search_result") => search_result_scan_texts(block),
                 _ => Vec::new(),
             })
             .collect(),
@@ -3720,6 +3730,13 @@ fn tool_message_from_tool_result(
                     }
                     Some("document") if purpose == InboundUse::Scan => {
                         for t in document_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
+                        }
+                    }
+                    Some("search_result") if purpose == InboundUse::Scan => {
+                        for t in search_result_scan_texts(item) {
                             text.push_str(t);
                             parts.push(serde_json::json!({"type": "text", "text": t}));
                             has_media = true;
@@ -3810,6 +3827,13 @@ fn translate_user_blocks(
             }
             Some("document") if purpose == InboundUse::Scan => {
                 for t in document_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
+            Some("search_result") if purpose == InboundUse::Scan => {
+                for t in search_result_scan_texts(block) {
                     text.push_str(t);
                     parts.push(serde_json::json!({"type": "text", "text": t}));
                     non_text = true;

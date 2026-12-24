@@ -939,6 +939,14 @@ fn redact_anthropic_content(
                     Some("document") if dir.is_input() => {
                         redact_anthropic_document(chain, dir, block, counts);
                     }
+                    Some("search_result") if dir.is_input() => {
+                        if let Some(title) = block.get_mut("title") {
+                            apply_to_value_string(chain, dir, title, counts);
+                        }
+                        if let Some(inner) = block.get_mut("content") {
+                            redact_anthropic_content(chain, dir, inner, counts);
+                        }
+                    }
                     Some(ty @ ("tool_use" | "mcp_tool_use" | "server_tool_use"))
                         if ty != "server_tool_use" || !dir.is_input() =>
                     {
@@ -2854,6 +2862,11 @@ mod tests {
             json!({"type": "document", "title": format!("title{n}@corp.example"),
                    "context": format!("context{n}@corp.example"), "source": source})
         };
+        let search_result = |n: u32| {
+            json!({"type": "search_result", "source": "https://kb.example/1",
+                   "title": format!("title{n}@corp.example"),
+                   "content": [{"type": "text", "text": format!("data{n}@corp.example")}]})
+        };
         json!({
             "model": "claude",
             "messages": [
@@ -2864,6 +2877,7 @@ mod tests {
                         {"type": "text", "text": "data3@corp.example"}
                     ]})),
                     doc(4, json!({"type": "base64", "media_type": "application/pdf", "data": "QUJD"})),
+                    search_result(7),
                 ]},
                 {"role": "assistant", "content": [
                     {"type": "mcp_tool_use", "id": "m1", "server_name": "crm", "name": "crm_lookup",
@@ -2876,6 +2890,7 @@ mod tests {
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "t1", "content": [
                         doc(6, json!({"type": "text", "media_type": "text/plain", "data": "data6@corp.example"})),
+                        search_result(8),
                     ]},
                 ]},
             ]
@@ -2885,7 +2900,7 @@ mod tests {
     /// Both readers of a `/v1/messages` request see the same document and
     /// MCP-block text, and a mask rewrites all of it.
     #[test]
-    fn documents_and_replayed_mcp_blocks_are_read_by_both_views_and_masked() {
+    fn documents_search_results_and_replayed_mcp_blocks_are_read_by_both_views_and_masked() {
         let mut body = document_request();
         let walked = offered(|g| {
             redact_anthropic_request(g, &mut body);
@@ -2894,11 +2909,12 @@ mod tests {
             &aisix_provider_anthropic::parse_inbound_request_for_scan(&body).unwrap(),
         )
         .unwrap();
-        let mut wanted: Vec<String> = (1..=6).map(|n| format!("data{n}@corp.example")).collect();
+        let mut wanted: Vec<String> = (1..=8).map(|n| format!("data{n}@corp.example")).collect();
         for n in [1, 2, 3, 4, 6] {
             wanted.push(format!("title{n}@corp.example"));
             wanted.push(format!("context{n}@corp.example"));
         }
+        wanted.extend([7, 8].map(|n| format!("title{n}@corp.example")));
         wanted.push("crm_lookup".into());
         for text in &wanted {
             assert!(walked.contains(text), "walker: {text}");
@@ -2916,7 +2932,9 @@ mod tests {
             &aisix_provider_anthropic::parse_inbound_request(&document_request()).unwrap(),
         )
         .unwrap();
-        assert!(!dispatched.contains("data1@") && !dispatched.contains("data5@"));
+        for n in [1, 5, 7, 8] {
+            assert!(!dispatched.contains(&format!("data{n}@")), "{dispatched}");
+        }
     }
 
     #[test]

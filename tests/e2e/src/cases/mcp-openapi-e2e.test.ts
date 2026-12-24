@@ -10,6 +10,7 @@ import {
   type RestUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { OVERSIZED_ITEM } from "../harness/upstream-rest.js";
 
 // E2E: an OpenAPI-backed MCP server (`type: openapi`) against a real gateway
 // + etcd + a real (fake-ERP) REST upstream. No MCP upstream exists — the
@@ -367,6 +368,14 @@ describe("mcp openapi e2e: REST API exposed as MCP tools", () => {
       await etcd.delete(`${app!.etcdPrefix}/mcp_servers/${badId}`);
       await etcd.delete(`${app!.etcdPrefix}/mcp_servers/${dupId}`);
     }
+  });
+
+  test("an answer over 64 MiB once decompressed is a tool error", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await initialize(KEY_FULL);
+    const reply = await callTool(KEY_FULL, "erp__getItem", { id: OVERSIZED_ITEM });
+    expect(reply.isError, reply.rpcError).toBe(true);
+    expect(reply.text).toContain("larger than");
   });
 });
 

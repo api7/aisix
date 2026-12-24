@@ -26,6 +26,12 @@ const messages = (content: unknown[], before: unknown[] = []) => ({
   messages: [...before, { role: "user", content }],
 });
 const document = (more: object) => ({ type: "document", ...more });
+const searchResult = (name: string) => ({
+  type: "search_result",
+  source: "https://kb.example/1",
+  title: planted(`${name}TITLE`),
+  content: [{ type: "text", text: planted(`${name}TEXT`) }],
+});
 
 const CASES: Record<string, { path: string; body: object; fields: string[] }> = {
   "messages: a text document": {
@@ -50,6 +56,19 @@ const CASES: Record<string, { path: string; body: object; fields: string[] }> = 
       [hi, { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] }],
     ),
     fields: ["NESTED"],
+  },
+  "messages: a search result": {
+    path: "/v1/messages",
+    body: messages([searchResult("TOP")]),
+    fields: ["TOPTITLE", "TOPTEXT"],
+  },
+  "messages: a search result inside a tool result": {
+    path: "/v1/messages",
+    body: messages(
+      [{ type: "tool_result", tool_use_id: "t1", content: [searchResult("INNER")] }],
+      [hi, { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] }],
+    ),
+    fields: ["INNERTITLE", "INNERTEXT"],
   },
   "messages: a replayed MCP call": {
     path: "/v1/messages",
