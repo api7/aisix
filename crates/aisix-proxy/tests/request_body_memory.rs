@@ -1197,9 +1197,11 @@ fn every_surface(api_base: &str) -> AisixSnapshot {
             snap.models.insert(ResourceEntry::new(&entry.id, model, 2));
         }
     }
-    // Two panel members at once, one of them converting the request.
+    // Many members at once, one of every protocol among them.
+    let members = ["vision", "claude", "gemini", "nova", "azure", "vision-b"];
     let panel = serde_json::json!({"display_name": "mixed-panel", "ensemble": {
-        "panel": [{"model": "vision"}, {"model": "claude"}], "judge": {"model": "vision"}
+        "panel": members.map(|name| serde_json::json!({"model": name})),
+        "judge": {"model": "vision"}
     }});
     snap.models.insert(ResourceEntry::new(
         "mixed-panel",
@@ -1240,17 +1242,23 @@ fn every_surface(api_base: &str) -> AisixSnapshot {
     guard(
         &snap,
         serde_json::json!({"kind": "pii", "detectors": [mask]}),
+        None,
     );
     snap
 }
 
-/// Attach a guardrail to every request.
-fn guard(snap: &AisixSnapshot, mut guardrail: serde_json::Value) {
+/// Attach a guardrail to every request, or to those for one model.
+fn guard(snap: &AisixSnapshot, mut guardrail: serde_json::Value, model_id: Option<&str>) {
     let id = guardrail["kind"].as_str().unwrap().to_string();
     guardrail["name"] = id.clone().into();
     guardrail["hook_point"] = "input".into();
     guardrail["fail_open"] = false.into();
-    let attachment = serde_json::json!({"guardrail_id": id, "scope_type": "env", "priority": 1});
+    let mut attachment =
+        serde_json::json!({"guardrail_id": id, "scope_type": "env", "priority": 1});
+    if let Some(model_id) = model_id {
+        attachment["scope_type"] = "model".into();
+        attachment["scope_id"] = model_id.into();
+    }
     let guardrail = serde_json::from_value(guardrail).unwrap();
     snap.guardrails
         .insert(ResourceEntry::new(&id, guardrail, 1));
@@ -1258,6 +1266,19 @@ fn guard(snap: &AisixSnapshot, mut guardrail: serde_json::Value) {
     snap.guardrail_attachments
         .insert(ResourceEntry::new(&id, attachment, 1));
 }
+
+/// The length of a text that a conversion writes out for each item of a list.
+const LONG_TEXT: usize = 2_000;
+
+/// A namespace of a [`LIST`] of [`NAMESPACE_MEMBER`]s, each of which a
+/// conversion gives its name and its description.
+fn namespace_tool() -> serde_json::Value {
+    let text = |letter: &str| letter.repeat(LONG_TEXT);
+    serde_json::json!({
+        "type": "namespace", "name": text("n"), "description": text("d"), "tools": [LIST]
+    })
+}
+const NAMESPACE_MEMBER: &str = r##"{"type":"function","name":"f#"}"##;
 
 /// Requests a conversion writes out longest, for the guardrail that has them
 /// compressed to parse again.
@@ -1297,6 +1318,11 @@ fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
         })
     };
     let document = format!(r#"{{"a":[{LIST_IN_TEXT}]}}"#);
+    let mut long_call = chat_call("{}");
+    long_call["tool_calls"][0]["function"]["name"] = "n".repeat(LONG_TEXT).into();
+    let turn = json!({"role": "user", "parts": [{"text": "hi"}]});
+    let allowed = json!({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [LIST]}});
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"});
     let mut requests = vec![
         (
             "/v1/chat/completions",
@@ -1341,12 +1367,23 @@ fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
             ]}),
             record,
         ),
+        // The name of the tool that was called goes into each result.
+        (
+            "/v1/chat/completions",
+            json!({"model": "gemini", "messages": [hi, long_call, LIST]}),
+            r#"{"role":"tool","tool_call_id":"a","content":"x"}"#,
+        ),
         (
             "/v1beta/models/vision:generateContent",
-            json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [{
+            json!({"contents": [turn], "tools": [{
                 "functionDeclarations": [{"name": "f", "parametersJsonSchema": schema}]
             }]}),
             record,
+        ),
+        (
+            "/v1beta/models/vision:generateContent",
+            json!({"contents": [turn], "tools": [{"functionDeclarations": [LIST]}]}),
+            r#"{"name":""}"#,
         ),
         (
             "/v1/embeddings",
@@ -1397,6 +1434,13 @@ fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
             r##""#":"a""##,
         ),
         (
+            "/v1/systemone",
+            json!({"model": "vision", "state": [LIST], "questions": {
+                "a": {"type": "noul", "instructions": "q"}
+            }}),
+            record,
+        ),
+        (
             "/v1/decisions",
             json!({"model": "vision", "input": "s", "x": [LIST], "questions": [
                 {"name": "a", "type": "predicate", "instructions": "q"}
@@ -1418,7 +1462,7 @@ fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
             json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {
                 "message": {"messageId": "m", "role": "user", "parts": [LIST]}
             }}),
-            r#"{"kind":"text","text":"a"}"#,
+            record,
         ),
         (
             "/mcp",
@@ -1454,8 +1498,35 @@ fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
             ));
         }
     }
+    for path in [
+        "/v1beta/models/vision:generateContent",
+        "/v1beta/models/gemini:generateContent",
+        "/v1beta/models/vision:countTokens",
+    ] {
+        requests.push((
+            path,
+            json!({"contents": [turn], "toolConfig": allowed}),
+            r#""a""#,
+        ));
+    }
     for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+        for model in ["claude", "gemini"] {
+            requests.push((
+                path,
+                json!({"model": model, "input": "hi", "tools": [namespace_tool()]}),
+                NAMESPACE_MEMBER,
+            ));
+        }
         requests.extend([
+            (
+                path,
+                json!({"model": "claude", "input": [
+                    hi,
+                    {"type": "function_call", "call_id": "a", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "a", "output": [image, LIST]}
+                ]}),
+                r#""a""#,
+            ),
             (path, json!({"model": "gemini", "input": [LIST]}), r#""a""#),
             (
                 path,
@@ -1555,10 +1626,40 @@ fn streamed_requests() -> Vec<(&'static str, String)> {
         "/relay/v1/chat/completions",
         json!({"model": "gpt-4o", "stream": true, "messages": hi, "x": [LIST]}),
     ));
-    requests
+    let records = requests
         .into_iter()
-        .map(|(path, template)| (path, with_list(&template, r#"{"a":1}"#)))
+        .map(|(path, template)| (path, template, r#"{"a":1}"#));
+    let others = [
+        (
+            "/v1beta/models/vision:streamGenerateContent?alt=sse",
+            json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "toolConfig": {
+                "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [LIST]}
+            }}),
+            r#""a""#,
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "claude", "stream": true, "input": "hi", "tools": [namespace_tool()]}),
+            NAMESPACE_MEMBER,
+        ),
+    ];
+    records
+        .chain(others)
+        .map(|(path, template, item)| (path, with_list(&template, item)))
         .collect()
+}
+
+/// The label of the route that serves `path`, which the estimate goes by.
+fn label(path: &str) -> &str {
+    let path = path.split('?').next().unwrap();
+    match path.split_once(':') {
+        Some((_, "generateContent")) => "/v1beta/models/:model:generateContent",
+        Some((_, "streamGenerateContent")) => "/v1beta/models/:model:streamGenerateContent",
+        Some((_, "countTokens")) => "/v1beta/models/:model:countTokens",
+        _ if path.starts_with("/a2a/") => "/a2a",
+        _ if path.starts_with("/relay/") => "/passthrough_route",
+        _ => path,
+    }
 }
 
 /// `json_admission` estimates what a request takes once parsed and converted,
@@ -1576,7 +1677,7 @@ async fn a_request_takes_no_more_memory_than_estimated() {
     let file_id = uploaded_file(&build_router(plain.clone())).await;
     let compressed = every_surface(&upstream.base);
     let compress = serde_json::json!({"kind": "headroom", "api_base": upstream.base});
-    guard(&compressed, compress);
+    guard(&compressed, compress, None);
 
     let mut over = Vec::new();
     for (state, requests, compressed, streaming) in [
@@ -1594,16 +1695,8 @@ async fn a_request_takes_no_more_memory_than_estimated() {
         let app = build_router(state);
         for (path, body) in requests {
             let what = format!("{path} {:.60}", body.replace('"', ""));
-            let endpoint = match path.split(['?', ':']).next().unwrap() {
-                "/v1beta/models/vision" if streaming => {
-                    "/v1beta/models/:model:streamGenerateContent"
-                }
-                "/v1beta/models/vision" => "/v1beta/models/:model:generateContent",
-                "/a2a/agent" => "/a2a",
-                "/relay/v1/chat/completions" => "/passthrough_route",
-                path => path,
-            };
-            let needs = aisix_proxy::estimate_json_memory(endpoint, compressed, body.as_bytes());
+            let needs = aisix_proxy::estimate_json_memory(label(path), body.as_bytes());
+            let compression_bytes = u64::from(compressed) * needs.compression_bytes;
             // Until the response starts, and while it is streamed.
             let mut peaks = [isize::MAX; 2];
             // Whatever is loaded once, a connection for one, counts against
@@ -1623,7 +1716,8 @@ async fn a_request_takes_no_more_memory_than_estimated() {
                 // A request can end a moment after its answer.
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let mut phases = vec![("until its response", peaks[0], needs.bytes)];
+            let until_response = needs.bytes + compression_bytes;
+            let mut phases = vec![("until its response", peaks[0], until_response)];
             if streaming {
                 phases.push(("while streamed", peaks[1], needs.streaming_bytes));
             }
@@ -1637,6 +1731,42 @@ async fn a_request_takes_no_more_memory_than_estimated() {
         }
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
+/// A request refused for what it would take has not been parsed: a list of
+/// small values takes many times its text once it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_refused_before_it_is_parsed() {
+    let _turn = TURN.lock().await;
+    COUNT_MOVES.store(true, Ordering::Relaxed);
+    let upstream = start_upstream();
+    let mut state = state(every_surface(&upstream.base));
+    // One request may take 16 MiB, and no more.
+    state.json_memory = Arc::new(JsonMemory::of(32 << 20));
+    let app = build_router(state);
+    let mut routes = std::collections::BTreeMap::new();
+    for (path, body) in requests_of_small_values("file-1") {
+        let refused = routes.entry(label(path)).or_insert(false);
+        let needs = aisix_proxy::estimate_json_memory(label(path), body.as_bytes());
+        if needs.bytes <= 16 << 20 {
+            continue;
+        }
+        *refused = true;
+        let what = format!("{path} {:.60}", body.replace('"', ""));
+        let mut peak = isize::MAX;
+        for _ in 0..3 {
+            let request = post(path, "application/json", body.clone());
+            let before = live();
+            PEAK.store(before, Ordering::Relaxed);
+            let response = app.clone().oneshot(request).await.unwrap();
+            peak = peak.min(PEAK.load(Ordering::Relaxed) - before);
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{what}");
+        }
+        let copies = peak as f64 / body.len() as f64;
+        eprintln!("{copies:.2} copies of its text: {what}");
+        assert!(copies < 1.0, "{copies:.2} copies of its text: {what}");
+    }
+    assert!(routes.values().all(|refused| *refused), "{routes:?}");
 }
 
 /// The charge covers the parsed body for as long as something may hold it:
@@ -1674,8 +1804,7 @@ async fn a_request_is_charged_until_it_is_over() {
             with_list(&body, r#"{"a":1}"#)
         };
         let request = |stream: bool| post(path, "application/json", body(stream));
-        let needs =
-            |stream: bool| aisix_proxy::estimate_json_memory(path, false, body(stream).as_bytes());
+        let needs = |stream: bool| aisix_proxy::estimate_json_memory(path, body(stream).as_bytes());
 
         upstream.hold.send_replace(true);
         let call = tokio::spawn(app.clone().oneshot(request(false)));
@@ -1721,6 +1850,86 @@ async fn a_request_is_charged_until_it_is_over() {
             assert_eq!(charged(), 0, "{case}: stream {ending}");
         }
         upstream.streaming.store(false, Ordering::SeqCst);
+        while upstream.received.try_recv().is_ok() {}
+    }
+}
+
+/// A guardrail that has requests compressed is no charge on those it leaves
+/// alone: the ones for another model, on a route that knows no compression,
+/// or that ask to be left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_request_that_is_compressed_is_charged_for_it() {
+    use serde_json::json;
+
+    let _turn = TURN.lock().await;
+    let mut upstream = start_upstream();
+    let snapshot = every_surface(&upstream.base);
+    let compress = json!({"kind": "headroom", "api_base": upstream.base});
+    guard(&snapshot, compress, Some("model-chat"));
+    let state = state(snapshot);
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let chat = |model| json!({"model": model, "max_tokens": 5, "messages": hi, "x": [LIST]});
+    let record = r#"{"a":1}"#;
+    for (path, body, item, bypass, compressed) in [
+        ("/v1/chat/completions", chat("vision"), record, false, true),
+        ("/v1/messages", chat("vision"), record, false, true),
+        (
+            "/v1/responses",
+            json!({"model": "vision", "input": hi, "x": [LIST]}),
+            record,
+            false,
+            true,
+        ),
+        ("/v1/chat/completions", chat("vision"), record, true, false),
+        ("/v1/chat/completions", chat("claude"), record, false, false),
+        (
+            "/v1/embeddings",
+            json!({"model": "embedder", "input": [LIST]}),
+            "1",
+            false,
+            false,
+        ),
+    ] {
+        let case = format!("{path} to {}, bypassed: {bypass}", body["model"]);
+        let body = with_list(&body, item);
+        let needs = aisix_proxy::estimate_json_memory(path, body.as_bytes());
+        let with_compression = needs.bytes + needs.compression_bytes;
+        let call = |memory: &Arc<JsonMemory>| {
+            let mut state = state.clone();
+            state.json_memory = memory.clone();
+            let mut request = post(path, "application/json", body.clone());
+            if bypass {
+                let headers = request.headers_mut();
+                headers.insert("x-headroom-bypass", "true".parse().unwrap());
+            }
+            tokio::spawn(build_router(state).oneshot(request))
+        };
+
+        let memory = Arc::new(JsonMemory::of(1 << 30));
+        upstream.hold.send_replace(true);
+        let waiting = call(&memory);
+        upstream.received.recv().await.unwrap();
+        let charged = if compressed {
+            with_compression
+        } else {
+            needs.bytes
+        };
+        assert_eq!(memory.charged_bytes(), charged, "{case}");
+        upstream.hold.send_replace(false);
+        let response = waiting.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+
+        // Where there is room for the request, and none for compressing it.
+        let memory = Arc::new(JsonMemory::of(2 * (with_compression - 1)));
+        let response = call(&memory).await.unwrap().unwrap();
+        let answer = if compressed {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(response.status(), answer, "{case}: little memory");
+        drop(response);
+        assert_eq!(memory.charged_bytes(), 0, "{case}: over");
         while upstream.received.try_recv().is_ok() {}
     }
 }

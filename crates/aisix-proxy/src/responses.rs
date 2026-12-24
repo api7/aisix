@@ -638,10 +638,12 @@ async fn dispatch(
     // response body (which outlives this handler) for end-of-stream output
     // guardrails (#825), mirroring /v1/messages.
     let resolved_chain = Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
-    let headroom = (body["background"] != true)
-        .then(|| crate::headroom::policy(&resolved_chain, client))
-        .flatten();
     *audit_out = resolved_chain.audit_log();
+    let headroom = if body["background"] != true {
+        crate::headroom::policy(&resolved_chain, client)?
+    } else {
+        None
+    };
     if !resolved_chain.is_empty() {
         let chat = responses_input_to_chat(&model_name, body);
         let (verdict, hits) = aisix_guardrails::Guardrail::check_input_non_segment_observed(

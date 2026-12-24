@@ -593,12 +593,12 @@ async fn dispatch(
     // Arc so the chain can be cloned into the streaming-response body
     // (which outlives this handler) for end-of-stream output guardrails.
     let resolved_chain = std::sync::Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
-    let headroom = crate::headroom::policy(&resolved_chain, client);
     // Surface the applied `{kind, hook}` set to the caller so the telemetry
     // event records which guardrails governed the request even when the input
     // check below blocks it (#379 / closes the anthropic gap in #519).
     *applied_out = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
+    let headroom = crate::headroom::policy(&resolved_chain, client)?;
     'input_screen: {
         if resolved_chain.is_empty() {
             break 'input_screen;

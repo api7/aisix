@@ -13,7 +13,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use aisix_core::models::GuardrailKind;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderMap};
@@ -58,9 +57,9 @@ const COLON_BYTES: u64 = 48;
 /// Copies of the document a string holds, where a conversion parses it.
 const TEXT_COPIES: u64 = 3;
 
-/// Copies that a guardrail which has requests compressed elsewhere adds: it
-/// parses the outbound request, builds the one it sends from that, and
-/// parses what comes back.
+/// Copies more that a request needs which a guardrail has compressed elsewhere
+/// ([`admit_compression`]): the outbound request is parsed, what is sent built
+/// from that, and what comes back parsed again.
 const COMPRESSION_COPIES: u64 = 4;
 
 /// Strings of a list no deeper than this may be items of the request, like
@@ -82,40 +81,40 @@ struct Holds {
     /// And while a streamed response lasts: the copy kept to count the tokens
     /// of a request whose upstream does not, and what that count builds.
     streaming_copies: u64,
-    /// What a string that is an item takes besides: some conversions build
-    /// objects around each.
-    item_bytes: u64,
+    /// Whether a conversion builds objects the request does not have.
+    adds_objects: bool,
 }
 
 fn holds(endpoint: &str) -> Holds {
-    let (copies, streaming_copies, item_bytes) = match endpoint {
+    let (copies, streaming_copies, adds_objects) = match endpoint {
         // Relayed, or converted once.
         "/v1/audio/speech"
         | "/v1/videos"
         | "/v1/decisions"
         | "/v1/batches"
         | "/v1/fine_tuning/jobs"
-        | "/a2a" => (3, 3, 0),
-        "/passthrough_route" => (3, 2, 0),
-        // Likewise, with each text taken out on its own to be scanned.
-        "/v1/completions" | "/v1/rerank" => (3, 3, 256),
-        "/v1/embeddings" => (3, 3, 1280),
+        | "/a2a" => (3, 3, false),
+        "/passthrough_route" => (3, 2, false),
+        "/v1/completions" | "/v1/embeddings" | "/v1/rerank" => (3, 3, true),
+        // Relayed too, but read more than once.
+        "/v1/images/generations" | "/mcp" | "/mcp/{server}" => (6, 6, false),
         // Each choice of a question becomes an object.
-        "/v1/systemone" => (8, 8, 1280),
-        // Converted for its target, or for two of an ensemble at once.
-        "/v1/chat/completions"
-        | "/v1/messages"
-        | crate::gemini::ENDPOINT
-        | crate::gemini::STREAM_ENDPOINT => (6, 3, 0),
+        "/v1/systemone" => (8, 8, true),
+        // Converted for its target.
+        "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" => (6, 3, true),
         // Converted to Chat Completions, and from there to the target's own
         // protocol.
-        "/v1/responses" | "/v1/responses/input_tokens" => (7, 5, 4096),
-        _ => (6, 6, 0),
+        crate::gemini::ENDPOINT
+        | crate::gemini::STREAM_ENDPOINT
+        | crate::gemini::COUNT_ENDPOINT => (7, 4, true),
+        "/v1/responses" | "/v1/responses/input_tokens" => (7, 5, true),
+        // Not measured: the most of any.
+        _ => (8, 8, true),
     };
     Holds {
         copies,
         streaming_copies,
-        item_bytes,
+        adds_objects,
     }
 }
 
@@ -124,24 +123,28 @@ fn holds(endpoint: &str) -> Holds {
 pub struct Needs {
     /// Until its response starts.
     pub bytes: u64,
+    /// And this much more when a guardrail has it compressed.
+    pub compression_bytes: u64,
     /// While a streamed response lasts.
     pub streaming_bytes: u64,
 }
 
 /// What a request to `endpoint`, a route's label in the metrics, needs.
-/// `compressed` when a guardrail may have it compressed on the way.
-pub fn estimate(endpoint: &str, compressed: bool, body: &[u8]) -> Needs {
-    let mut holds = holds(endpoint);
-    if compressed {
-        holds.copies += COMPRESSION_COPIES;
-    }
+pub fn estimate(endpoint: &str, body: &[u8]) -> Needs {
+    let holds = holds(endpoint);
     let found = scan(body);
-    let copy = found.document.bytes();
+    let mut copy = found.document;
+    if holds.adds_objects {
+        // One around an item, and those of a schema for a custom tool's text.
+        copy.objects += found.items + 4 * found.custom_tools;
+    }
+    let copy = copy.bytes();
+    let repeated = found.repeated_text();
+    let bytes = copy * holds.copies + found.texts.bytes() * TEXT_COPIES;
     Needs {
-        bytes: copy * holds.copies
-            + found.texts.bytes() * TEXT_COPIES
-            + found.items * holds.item_bytes,
-        streaming_bytes: copy * holds.streaming_copies,
+        bytes: bytes.saturating_add(repeated),
+        compression_bytes: copy * COMPRESSION_COPIES,
+        streaming_bytes: (copy * holds.streaming_copies).saturating_add(repeated / 2),
     }
 }
 
@@ -190,39 +193,163 @@ struct Found {
     document: Tokens,
     /// In the strings a conversion parses.
     texts: Tokens,
-    /// Strings that may be items of the request (see [`ITEM_DEPTH`]).
+    /// Items of its lists that some conversion builds an object around: the
+    /// strings that may be items of the request (see [`ITEM_DEPTH`]), and
+    /// what a [`Member::Tools`] holds that is no object.
     items: u64,
+    custom_tools: u64,
+    /// The longest name of a `namespace`, its longest description, and the
+    /// tools in all of them.
+    namespace_name: u64,
+    namespace_description: u64,
+    namespace_tools: u64,
+    /// The longest name of any, and the results of tool calls.
+    longest_name: u64,
+    tool_results: u64,
+}
+
+impl Found {
+    /// What the texts take that some conversion writes out for each of
+    /// several items. The factors are the most copies there are of each at
+    /// once before the response starts; no more than half of them are left
+    /// while a streamed one lasts.
+    ///
+    /// A namespace gives its name and its description to each of its tools.
+    /// They may be declared in more than one place, so any of the texts can
+    /// go to any of the tools. The name of a tool, with the one of its
+    /// namespace before it, goes into each result of a call to it.
+    fn repeated_text(&self) -> u64 {
+        let of_namespace = 18 * self.namespace_name + 7 * self.namespace_description;
+        let of_tool = 4 * 2 * self.longest_name;
+        of_namespace
+            .saturating_mul(self.namespace_tools)
+            .saturating_add(of_tool.saturating_mul(self.tool_results))
+    }
+}
+
+/// The members of an object that [`scan`] looks at, by name.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Name,
+    Namespace,
+    Description,
+    Type,
+    Role,
+    Text,
+    /// A text that some conversion parses: a tool call's arguments, the
+    /// session id some clients put in `user_id`, and the body argument of an
+    /// MCP server's REST tool.
+    Document,
+    /// A list each item of which some conversion makes a tool, or a part of
+    /// a tool's result, whatever it is.
+    Tools,
+    /// The result of a tool call in a Gemini request.
+    Result,
+    /// Spelled with an escape in it, so that it may be any of them.
+    Any,
+    #[default]
+    Other,
+}
+
+impl Member {
+    fn named(name: &[u8]) -> Self {
+        match name {
+            b"name" => Self::Name,
+            b"namespace" => Self::Namespace,
+            b"description" => Self::Description,
+            b"type" => Self::Type,
+            b"role" => Self::Role,
+            b"text" => Self::Text,
+            b"arguments" | b"user_id" | b"body" => Self::Document,
+            b"functions" | b"output" | b"allowedFunctionNames" | b"allowed_function_names" => {
+                Self::Tools
+            }
+            b"functionResponse" | b"function_response" => Self::Result,
+            _ if is_escaped(name) => Self::Any,
+            _ => Self::Other,
+        }
+    }
+
+    fn may_be(self, other: Self) -> bool {
+        self == other || self == Self::Any
+    }
+}
+
+/// What [`scan`] notes of an object or array while it is inside of it.
+#[derive(Default, Clone, Copy)]
+struct Open {
+    /// The member it is the value of.
+    member: Member,
+    /// The items of an array, but the last, and which of them are strings
+    /// or objects.
+    commas: u64,
+    strings: u64,
+    objects: u64,
+    /// For an object: whether it is a `namespace`, the lengths of its name
+    /// and description, and the items of its arrays.
+    is_namespace: bool,
+    name: u64,
+    description: u64,
+    items: u64,
+    /// Whether it is the result of a tool call, and the documents its texts
+    /// would be, should it or an object around it be one.
+    is_result: bool,
+    documents: Tokens,
 }
 
 /// Count what is in `body` as far as a parser would read it: to the end of
 /// the root value, the first byte that cannot be JSON, or [`MAX_DEPTH`].
 ///
-/// A string is text and counts for nothing, unless a conversion parses it: a
-/// tool call's `arguments`, and, in a request that carries a tool's result, a
-/// text that starts like a JSON document.
+/// A string is text and counts for nothing, unless a conversion parses it (a
+/// tool call's `arguments`, and a text in a tool's result that starts like a
+/// JSON document) or writes it out more than once ([`Found::repeated_text`]).
 fn scan(body: &[u8]) -> Found {
     let mut found = Found::default();
-    let mut maybe_results = Tokens::default();
-    let mut has_tool_result = false;
     let mut depth = 0;
+    let mut open = [Open::default(); MAX_DEPTH + 1];
     // A result's text parts are joined, so once one starts like a document,
     // any string at this depth or deeper may go on with it.
     let mut joined_parts = usize::MAX;
-    let mut key: &[u8] = b"";
-    let mut after_colon = false;
+    // The member whose value comes next, until something else does.
+    let mut member = Member::Other;
     let mut at = 0;
     while let Some(&byte) = body.get(at) {
         at += 1;
         match byte {
             b' ' | b'\n' | b'\r' | b'\t' => continue,
             b'{' | b'[' if depth < MAX_DEPTH => {
-                depth += 1;
                 found.document.count(byte);
+                open[depth].objects += u64::from(byte == b'{');
+                depth += 1;
+                open[depth] = Open {
+                    member,
+                    ..Open::default()
+                };
             }
             // Outside a container there is only a scalar, which is its text.
             _ if depth == 0 => break,
             b'}' | b']' => {
+                let closed = open[depth];
                 depth -= 1;
+                if closed.is_result {
+                    found.texts += closed.documents;
+                } else {
+                    open[depth].documents += closed.documents;
+                }
+                if byte == b']' {
+                    let items = closed.commas + 1;
+                    open[depth].items += items;
+                    if closed.member.may_be(Member::Tools) {
+                        found.items += items.saturating_sub(closed.objects);
+                    } else if depth < ITEM_DEPTH {
+                        found.items += closed.strings;
+                    }
+                } else if closed.is_namespace {
+                    found.namespace_name = found.namespace_name.max(closed.name);
+                    found.namespace_description =
+                        found.namespace_description.max(closed.description);
+                    found.namespace_tools += closed.items;
+                }
                 if depth == 0 {
                     break;
                 }
@@ -230,27 +357,52 @@ fn scan(body: &[u8]) -> Found {
                     joined_parts = usize::MAX;
                 }
             }
-            b',' | b':' => found.document.count(byte),
+            b',' => {
+                found.document.count(byte);
+                open[depth].commas += 1;
+            }
+            b':' => {
+                found.document.count(byte);
+                // Its member is not over.
+                continue;
+            }
             b'"' => {
                 let text = string_text(&body[at..]);
                 at += text.len() + 1;
                 if next_token(body, at) == Some(b':') {
-                    key = text;
-                } else {
-                    if !after_colon {
-                        key = b"";
-                        found.items += u64::from(depth <= ITEM_DEPTH);
+                    member = Member::named(text);
+                    found.tool_results += u64::from(member.may_be(Member::Result));
+                    continue;
+                }
+                let within = &mut open[depth];
+                within.strings += 1;
+                let length = text.len() as u64;
+                if member.may_be(Member::Name) {
+                    within.name += length;
+                }
+                if member.may_be(Member::Description) {
+                    within.description += length;
+                }
+                if member.may_be(Member::Name) || member.may_be(Member::Namespace) {
+                    found.longest_name = found.longest_name.max(length);
+                }
+                if member.may_be(Member::Type) {
+                    let is = |tool_type| text == tool_type || is_escaped(text);
+                    within.is_namespace |= is(b"namespace".as_slice());
+                    found.custom_tools += u64::from(is(b"custom"));
+                }
+                if marks_tool_result(member, text) {
+                    within.is_result = true;
+                    found.tool_results += 1;
+                }
+                if starts_like_json(text) || depth >= joined_parts {
+                    if member.may_be(Member::Document) {
+                        found.texts += tokens_in_text(text);
+                    } else {
+                        within.documents += tokens_in_text(text);
                     }
-                    has_tool_result |= marks_tool_result(key, text);
-                    if starts_like_json(text) || depth >= joined_parts {
-                        if is_parsed_text(key) {
-                            found.texts += tokens_in_text(text);
-                        } else {
-                            maybe_results += tokens_in_text(text);
-                        }
-                        if key == b"text" {
-                            joined_parts = joined_parts.min(depth - 1);
-                        }
+                    if member.may_be(Member::Text) {
+                        joined_parts = joined_parts.min(depth - 1);
                     }
                 }
             }
@@ -267,10 +419,7 @@ fn scan(body: &[u8]) -> Found {
             b'n' if body[at..].starts_with(b"ull") => at += 3,
             _ => break,
         }
-        after_colon = byte == b':';
-    }
-    if has_tool_result {
-        found.texts += maybe_results;
+        member = Member::Other;
     }
     found
 }
@@ -296,28 +445,21 @@ fn next_token(body: &[u8], at: usize) -> Option<u8> {
         .find(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
 }
 
-/// Whether the raw text of a key or a name spells some of it as an escape,
-/// so that it may stand for any other.
+/// Whether the raw text of a name spells some of it as an escape, so that it
+/// may stand for any other.
 fn is_escaped(name: &[u8]) -> bool {
     name.contains(&b'\\')
 }
 
-/// Whether some conversion parses the member `key` when it is a string: a
-/// tool call's arguments, the session id some clients put in `user_id`, and
-/// the body argument of an MCP server's REST tool.
-fn is_parsed_text(key: &[u8]) -> bool {
-    matches!(key, b"arguments" | b"user_id" | b"body") || is_escaped(key)
-}
-
-/// Whether a member says the request carries the result of a tool call, which
-/// is an object to some targets: a text holding one is parsed for them.
-fn marks_tool_result(key: &[u8], value: &[u8]) -> bool {
-    match key {
-        b"role" => matches!(value, b"tool" | b"function") || is_escaped(value),
-        b"type" => {
+/// Whether a member says its object is the result of a tool call. That is an
+/// object to some targets, so a text holding one is parsed for them.
+fn marks_tool_result(member: Member, value: &[u8]) -> bool {
+    match member {
+        Member::Role => matches!(value, b"tool" | b"function") || is_escaped(value),
+        Member::Type => {
             value.ends_with(b"tool_result") || value.ends_with(b"_output") || is_escaped(value)
         }
-        _ => is_escaped(key),
+        _ => member == Member::Any,
     }
 }
 
@@ -381,39 +523,15 @@ impl JsonMemory {
             .or_else(aisix_obs::memory::host_memory_bytes)
     }
 
-    /// Charge a request, `None` when it needs no room.
-    fn charge(self: &Arc<Self>, needs: Needs) -> Result<Option<JsonCharge>, ProxyError> {
-        let needed_bytes = needs.bytes;
-        let memory = if needed_bytes > SMALL_BYTES {
-            self.memory_limit()
-        } else {
-            None
-        };
-        let Some(limit_bytes) = limit_for(needed_bytes, memory) else {
-            return Ok(None);
-        };
-        if needed_bytes > limit_bytes {
-            return Err(ProxyError::RequestMemoryExceeded {
-                needed_bytes,
-                limit_bytes,
-            });
-        }
-        self.charged
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
-                charged
-                    .checked_add(needed_bytes)
-                    .filter(|total| *total <= limit_bytes)
-            })
-            .map_err(|charged_bytes| ProxyError::RequestMemoryUnavailable {
-                needed_bytes,
-                charged_bytes,
-                limit_bytes,
-            })?;
-        Ok(Some(JsonCharge {
+    /// Charge a request, which is nothing for a small one.
+    fn charge(self: &Arc<Self>, needs: Needs) -> Result<JsonCharge, ProxyError> {
+        let charge = JsonCharge {
             memory: Arc::clone(self),
-            bytes: AtomicU64::new(needed_bytes),
-            streaming_bytes: needs.streaming_bytes,
-        }))
+            needs,
+            bytes: AtomicU64::new(0),
+        };
+        charge.raise_to(needs.bytes)?;
+        Ok(charge)
     }
 }
 
@@ -431,18 +549,52 @@ fn limit_for(bytes: u64, memory: Option<u64>) -> Option<u64> {
 #[derive(Debug)]
 pub(crate) struct JsonCharge {
     memory: Arc<JsonMemory>,
+    needs: Needs,
     bytes: AtomicU64,
-    streaming_bytes: u64,
 }
 
 impl JsonCharge {
+    /// Charge the request `needed_bytes` in all, where that is more than it
+    /// is charged, or refuse it.
+    fn raise_to(&self, needed_bytes: u64) -> Result<(), ProxyError> {
+        let memory = if needed_bytes > SMALL_BYTES {
+            self.memory.memory_limit()
+        } else {
+            None
+        };
+        let Some(limit_bytes) = limit_for(needed_bytes, memory) else {
+            return Ok(());
+        };
+        if needed_bytes > limit_bytes {
+            return Err(ProxyError::RequestMemoryExceeded {
+                needed_bytes,
+                limit_bytes,
+            });
+        }
+        let own = self.bytes.load(Ordering::Relaxed);
+        let more = needed_bytes.saturating_sub(own);
+        self.memory
+            .charged
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
+                charged
+                    .checked_add(more)
+                    .filter(|total| *total <= limit_bytes)
+            })
+            .map_err(|charged| ProxyError::RequestMemoryUnavailable {
+                needed_bytes,
+                charged_bytes: charged.saturating_sub(own),
+                limit_bytes,
+            })?;
+        self.bytes.fetch_add(more, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The response starts: the request is converted, and only what a
     /// streamed response needs of it is left to charge.
     pub(crate) fn response_started(&self) {
-        let before = self
-            .bytes
-            .fetch_min(self.streaming_bytes, Ordering::Relaxed);
-        self.give_back(before.saturating_sub(self.streaming_bytes));
+        let left = self.needs.streaming_bytes;
+        let before = self.bytes.fetch_min(left, Ordering::Relaxed);
+        self.give_back(before.saturating_sub(left));
     }
 
     /// Room for the next request is memory it can have. The allocator would
@@ -468,14 +620,19 @@ impl Drop for JsonCharge {
 /// Call it once the caller is authenticated and before anything parses the
 /// body, content capture included.
 pub(crate) fn admit(state: &ProxyState, endpoint: &str, body: &[u8]) -> Result<(), ProxyError> {
-    let compressed = state.snapshot.load().guardrails.any(|guardrail| {
-        guardrail.value.enabled && matches!(guardrail.value.config, GuardrailKind::Headroom(_))
-    });
-    let needs = estimate(endpoint, compressed, body);
-    if let Some(charge) = state.json_memory.charge(needs)? {
-        crate::attribution::hold_json_charge(charge);
-    }
+    let charge = state.json_memory.charge(estimate(endpoint, body))?;
+    crate::attribution::hold_json_charge(charge);
     Ok(())
+}
+
+/// Charge the current request for being compressed as well, or refuse it.
+/// Its attempts follow one another, so once is enough for all of them.
+pub(crate) fn admit_compression() -> Result<(), ProxyError> {
+    let Some(charge) = crate::attribution::json_charge() else {
+        return Ok(());
+    };
+    let needs = charge.needs;
+    charge.raise_to(needs.bytes.saturating_add(needs.compression_bytes))
 }
 
 /// The body of a route that parses it itself, read and admitted. Goes after
@@ -579,10 +736,65 @@ mod tests {
     }
 
     #[test]
-    fn strings_of_a_list_are_items_unless_they_lie_deep() {
-        let body =
-            r#"{"input":["a",{"content":["b"]}],"tools":[{"parameters":{"required":["c"]}}]}"#;
-        assert_eq!(scan(body.as_bytes()).items, 2);
+    fn what_a_conversion_builds_an_object_around_is_an_item() {
+        for (body, items) in [
+            // Strings, unless their list lies deep.
+            (r#"{"input":["a",{"content":["b"]}]}"#, 2),
+            (r#"{"tools":[{"parameters":{"required":["c"]}}]}"#, 0),
+            // Token ids are no items.
+            (r#"{"input":[1,2,3]}"#, 0),
+            (r#"{"input":[[1,2],[3]]}"#, 0),
+            // A list of tools, or of the parts of a result, may hold anything.
+            (r#"{"functions":[{},"a",0,[1,2]]}"#, 3),
+            (r#"{"input":[{"output":["a",null,{}]}]}"#, 2),
+            (
+                r#"{"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":["a",0]}}}"#,
+                2,
+            ),
+            (
+                r#"{"r":{"tool_config":{"c":{"allowed_function_names":["a",0]}}}}"#,
+                2,
+            ),
+            (r#"{"f\u0075nctions":[1,2]}"#, 2),
+        ] {
+            assert_eq!(scan(body.as_bytes()).items, items, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_goes_to_each_of_several_items_counts_for_each() {
+        let repeated = |body: &str| scan(body.as_bytes()).repeated_text();
+
+        // What a namespace is called and described as goes to all its tools.
+        let namespace =
+            r#"{"type":"namespace","name":"abc","description":"de","tools":[{"name":"f"},0,{}]}"#;
+        assert_eq!(repeated(namespace), (18 * 3 + 7 * 2) * 3);
+        let escaped = r#"{"tools":[0,0],"n\u0061me":"abc","type":"n\u0061mespace"}"#;
+        assert!(repeated(escaped) >= 18 * 3 * 2);
+        // It may be declared in parts: each text can go to the tools of any.
+        let parts = r#"{"tools":[{"type":"namespace","name":"a","tools":[0,0,0]}],"input":[{"tools":[{"type":"namespace","name":"a","description":"bcd","tools":[0]}]}]}"#;
+        assert_eq!(repeated(parts), (18 + 7 * 3) * 4);
+
+        // The name of a tool goes to every result of a call to it, with the
+        // namespace the tool is in before it.
+        let call = r#"{"type":"function_call","namespace":"abc","name":"de","call_id":"i"}"#;
+        for result in [
+            r#"{"type":"function_call_output","call_id":"i","output":""}"#,
+            r#"{"type":"tool_result","tool_use_id":"i","content":""}"#,
+            r#"{"role":"tool","tool_call_id":"i","content":""}"#,
+            r#"{"functionResponse":{"id":"i","response":{}}}"#,
+        ] {
+            let body = format!("[{call},{result},{result}]");
+            assert_eq!(repeated(&body), 4 * (3 + 3) * 2, "{body}");
+        }
+
+        // Nothing else is written out more than once.
+        for body in [
+            r#"{"type":"function","name":"abc","description":"de","parameters":{"enum":[1,2,3]}}"#,
+            r#"{"role":"user","name":"abc","content":["de","f"]}"#,
+        ] {
+            assert_eq!(repeated(body), 0, "{body}");
+        }
     }
 
     /// A passthrough route takes any body. What a parser gives up on takes no
@@ -620,9 +832,25 @@ mod tests {
             ] {
                 assert_eq!(scan(body.as_bytes()).texts, tokens(2, 1, 2, 1), "{body}");
             }
-            // Nothing parses what a user or a model wrote.
-            let message = format!(r#"{{"role":"user","content":"{text}"}}"#);
-            assert_eq!(scan(message.as_bytes()).texts, Tokens::default());
+            // Nothing parses what a user or a model wrote, whatever tools
+            // were called before or after.
+            let user = [
+                format!(r#"{{"role":"user","content":"{text}"}}"#),
+                format!(r#"{{"content":[{{"text":"{text}","type":"text"}}],"role":"user"}}"#),
+            ]
+            .join(",");
+            assert_eq!(scan(user.as_bytes()).texts, Tokens::default());
+            for result in [
+                format!(r#"{{"role":"tool","content":"{text}"}}"#),
+                format!(r#"{{"content":[{{"text":"{text}","type":"text"}}],"role":"tool"}}"#),
+                format!(
+                    r#"{{"role":"user","content":[{{"type":"tool_result","content":"{text}"}},{{"type":"text","text":"{text}"}}]}}"#
+                ),
+            ] {
+                let history = format!(r#"{{"messages":[{user},{result},{user}]}}"#);
+                let texts = scan(history.as_bytes()).texts;
+                assert_eq!(texts, tokens(2, 1, 2, 1), "{history}");
+            }
         }
 
         // The text parts of one result are joined before they are parsed.
@@ -638,6 +866,7 @@ mod tests {
     fn needs(bytes: u64) -> Needs {
         Needs {
             bytes,
+            compression_bytes: 0,
             streaming_bytes: bytes,
         }
     }
@@ -657,7 +886,7 @@ mod tests {
         let second = memory.charge(needs(20 * MIB)).expect("fills it");
         assert_eq!(memory.charged_bytes(), 50 * MIB);
         // A small request is served however full it is, and takes no room.
-        assert!(memory.charge(needs(SMALL_BYTES)).expect("small").is_none());
+        let _small = memory.charge(needs(SMALL_BYTES)).expect("small");
         assert_eq!(memory.charged_bytes(), 50 * MIB);
         drop((first, second));
         assert_eq!(memory.charged_bytes(), 0);
@@ -684,16 +913,42 @@ mod tests {
     fn a_streamed_response_keeps_only_what_it_needs() {
         let memory = ledger(GIB);
         let request = Needs {
-            bytes: 60 * MIB,
             streaming_bytes: 20 * MIB,
+            ..needs(60 * MIB)
         };
-        let charge = memory.charge(request).unwrap().expect("counted");
+        let charge = memory.charge(request).unwrap();
         assert_eq!(memory.charged_bytes(), 60 * MIB);
         for _ in 0..2 {
             charge.response_started();
             assert_eq!(memory.charged_bytes(), 20 * MIB);
         }
         drop(charge);
+        assert_eq!(memory.charged_bytes(), 0);
+    }
+
+    #[test]
+    fn a_request_that_is_compressed_as_well_is_charged_for_it_once() {
+        let memory = ledger(100 * MIB);
+        // Small by itself, and not with what its compression needs.
+        let charge = memory.charge(needs(10 * MIB)).unwrap();
+        assert_eq!(memory.charged_bytes(), 0);
+        for _attempt in 0..3 {
+            charge.raise_to(30 * MIB).unwrap();
+            assert_eq!(memory.charged_bytes(), 30 * MIB);
+        }
+
+        // One that finds no room for it keeps what it has until it is over.
+        let other = memory.charge(needs(20 * MIB)).unwrap();
+        for (bytes, others) in [(20 * MIB + 1, Some(30 * MIB)), (50 * MIB + 1, None)] {
+            match other.raise_to(bytes).unwrap_err() {
+                ProxyError::RequestMemoryUnavailable { charged_bytes, .. } => {
+                    assert_eq!(Some(charged_bytes), others);
+                }
+                err => assert!(others.is_none(), "{err}"),
+            }
+            assert_eq!(memory.charged_bytes(), 50 * MIB);
+        }
+        drop((charge, other));
         assert_eq!(memory.charged_bytes(), 0);
     }
 
@@ -718,7 +973,6 @@ mod tests {
                         // it is given back, so it never exceeds what is charged.
                         match memory.charge(needs(bytes)) {
                             Ok(charge) => {
-                                let charge = charge.expect("not a small one");
                                 let now = held.fetch_add(bytes, Ordering::SeqCst) + bytes;
                                 assert!(now <= LIMIT, "{now} bytes admitted at once");
                                 charges.push(charge);
@@ -729,11 +983,11 @@ mod tests {
                         }
                         if charges.len() > (seed >> 60) as usize % 3 {
                             let charge = charges.swap_remove(0);
-                            held.fetch_sub(charge.streaming_bytes, Ordering::SeqCst);
+                            held.fetch_sub(charge.needs.bytes, Ordering::SeqCst);
                         }
                     }
                     for charge in charges {
-                        held.fetch_sub(charge.streaming_bytes, Ordering::SeqCst);
+                        held.fetch_sub(charge.needs.bytes, Ordering::SeqCst);
                     }
                 });
             }
@@ -836,7 +1090,7 @@ mod tests {
                 format!(r#"{{"model":"m","prompt":[{token_ids}]}}"#),
             ),
         ] {
-            let needs = estimate(endpoint, false, body.as_bytes());
+            let needs = estimate(endpoint, body.as_bytes());
             assert!(
                 ledger(GIB).charge(needs).is_ok(),
                 "{endpoint}, {what}: estimated at {} MiB for {} MiB of JSON",
@@ -872,7 +1126,7 @@ mod tests {
     /// long ones.
     #[test]
     fn a_long_session_fits_beside_a_hundred_ordinary_ones() {
-        let needs = |body: String| estimate("/v1/messages", false, body.as_bytes());
+        let needs = |body: String| estimate("/v1/messages", body.as_bytes());
         // 200k tokens of context, and a million.
         let ordinary = needs(agent_session(250, 60));
         let long = needs(agent_session(1_500, 150));
@@ -884,9 +1138,9 @@ mod tests {
         let in_progress: Vec<_> = (0..100)
             .map(|_| memory.charge(ordinary).expect("an ordinary session"))
             .collect();
-        assert!(memory.charge(long).expect("a long one").is_some());
+        let _long = memory.charge(long).expect("a long one");
+        assert_eq!(memory.charged_bytes(), long.bytes);
         drop(in_progress);
-        assert_eq!(memory.charged_bytes(), 0);
     }
 
     /// Surfaces that take a POST and hand no JSON body of the caller's to a
@@ -963,7 +1217,7 @@ mod tests {
 
     /// One estimated at about `bytes` on `endpoint`.
     fn estimated_at(endpoint: &str, bytes: u64) -> String {
-        let each = estimate(endpoint, false, records(1_000).as_bytes()).bytes / 1_000;
+        let each = estimate(endpoint, records(1_000).as_bytes()).bytes / 1_000;
         records(bytes / each)
     }
 
@@ -1051,6 +1305,42 @@ mod tests {
         );
     }
 
+    /// [`AdmittedJson`] takes the bodies `axum::Json` takes, and no others.
+    #[tokio::test]
+    async fn a_body_is_taken_as_json_when_axum_would() {
+        let (_, state) = census_app(GIB);
+        for content_type in [
+            None,
+            Some("application/json"),
+            Some("Application/JSON; charset=utf-8"),
+            Some("application/problem+json"),
+            Some("application/json;"),
+            Some("text/json"),
+            Some("text/plain"),
+            Some("json"),
+        ] {
+            for body in [r#"{"a":1}"#, r#"{"a":"#, "1 2", ""] {
+                let request = || {
+                    let mut request = post("/v1/embeddings", "", body.into());
+                    let headers = request.headers_mut();
+                    headers.remove(header::CONTENT_TYPE);
+                    if let Some(value) = content_type {
+                        headers.insert(header::CONTENT_TYPE, value.parse().unwrap());
+                    }
+                    request
+                };
+                let case = format!("{content_type:?}, {body:?}");
+                let ours = AdmittedJson::<serde_json::Value>::from_request(request(), &state).await;
+                let axum = Json::<serde_json::Value>::from_request(request(), &state).await;
+                match (ours, axum) {
+                    (Ok(AdmittedJson(ours)), Ok(Json(axum))) => assert_eq!(ours, axum, "{case}"),
+                    (Err(err), Err(_)) => assert_eq!(err.status(), 400, "{case}"),
+                    (ours, _) => panic!("{case}: only one took it, ours {}", ours.is_ok()),
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unauthenticated_body_is_not_judged() {
         let (app, _) = census_app(64 * MIB);
@@ -1078,33 +1368,35 @@ mod tests {
     /// what it needed and what was left, and in the request counters.
     #[tokio::test]
     async fn a_refusal_is_logged_and_counted() {
-        let path = "/v1/chat/completions";
-        for (needed, status, class, detail) in [
-            (40, 413, "invalid_request_error", "needs about 40 MiB"),
-            (
-                20,
-                503,
-                "request_memory_unavailable",
-                "charged 20 of 32 MiB",
-            ),
-        ] {
-            let (app, state) = census_app(64 * MIB);
-            let _other = state.json_memory.charge(needs(20 * MIB)).unwrap();
-            let log = crate::test_log::Capture::install();
-            let request = post(path, "application/json", estimated_at(path, needed * MIB));
-            let (answered, ..) = answer(&app, request).await;
-            assert_eq!(answered.as_u16(), status);
-            let line = log.only("a refused body");
-            assert_eq!(line.status(), u64::from(status));
-            assert_eq!(line.field("error_class").as_deref(), Some(class));
-            let error = line.field("error").unwrap();
-            assert!(error.contains(detail), "{error}");
-            let scrape = state.metrics.render();
-            assert!(
-                scrape.lines().any(|l| l.starts_with("aisix_requests_total")
-                    && l.contains(&format!(r#"status="{status}""#))),
-                "{scrape}"
-            );
+        for path in ["/v1/chat/completions", "/mcp", "/mcp/census", "/a2a/census"] {
+            for (needed, status, class, detail) in [
+                (40, 413, "invalid_request_error", "needs about 40 MiB"),
+                (
+                    20,
+                    503,
+                    "request_memory_unavailable",
+                    "charged 20 of 32 MiB",
+                ),
+            ] {
+                let (app, state) = census_app(64 * MIB);
+                let _other = state.json_memory.charge(needs(20 * MIB)).unwrap();
+                let log = crate::test_log::Capture::install();
+                let endpoint = crate::normalize_endpoint_label(path);
+                let body = estimated_at(endpoint, needed * MIB);
+                let (answered, ..) = answer(&app, post(path, "application/json", body)).await;
+                assert_eq!(answered.as_u16(), status, "{path}");
+                let line = log.only("a refused body");
+                assert_eq!(line.status(), u64::from(status), "{path}");
+                assert_eq!(line.field("error_class").as_deref(), Some(class), "{path}");
+                let error = line.field("error").unwrap();
+                assert!(error.contains(detail), "{path}: {error}");
+                let scrape = state.metrics.render();
+                assert!(
+                    scrape.lines().any(|l| l.starts_with("aisix_requests_total")
+                        && l.contains(&format!(r#"status="{status}""#))),
+                    "{path}: {scrape}"
+                );
+            }
         }
     }
 }

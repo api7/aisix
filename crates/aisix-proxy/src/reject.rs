@@ -45,6 +45,26 @@ pub(crate) enum Envelope {
     Anthropic,
 }
 
+/// What the access log says of an error whose response was rendered before
+/// the line is written.
+#[derive(Clone)]
+pub(crate) struct LoggedError {
+    pub(crate) class: &'static str,
+    pub(crate) message: String,
+}
+
+/// Render `err` where the handler's wrapper logs the response it is handed
+/// (`/mcp`, `/a2a`) and no usage event names the failure. The wrapper reads
+/// the [`LoggedError`] off the response's extensions.
+pub(crate) fn rendered_with_log(err: ProxyError) -> Response {
+    let (class, message) = crate::attempt::access_log_error(&err);
+    let mut response = err.into_response();
+    response
+        .extensions_mut()
+        .insert(LoggedError { class, message });
+    response
+}
+
 /// Emit the access log + request metrics for a request refused before
 /// dispatch, and render `err` into the caller's envelope.
 ///

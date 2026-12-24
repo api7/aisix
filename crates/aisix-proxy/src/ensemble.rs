@@ -318,7 +318,11 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 };
                 let attempt_req = req();
                 let upstream_req = match crate::chat::upstream_chat_request(&attempt_req, ctx) {
-                    Cow::Owned(mapped) => mapped,
+                    Cow::Owned(mapped) => {
+                        // Not kept until the upstream answers.
+                        drop(attempt_req);
+                        mapped
+                    }
                     Cow::Borrowed(_) => attempt_req,
                 };
                 let response = bridge.chat_cow(Cow::Owned(upstream_req), ctx).await?;

@@ -238,6 +238,7 @@ pub async fn a2a_endpoint(
         );
     } else {
         let target = crate::attribution::AccessLogTarget::current();
+        let refused = response.extensions().get::<crate::reject::LoggedError>();
         crate::attribution::emit_access_log(AccessLog {
             method: http_method.as_str(),
             path: "/a2a",
@@ -257,11 +258,12 @@ pub async fn a2a_endpoint(
             total_tokens: None,
             request_id: &request_id,
             // Same as `/mcp`: `dispatch` returns an already-rendered
-            // `Response`, so no typed error reaches this point; the
-            // request's terminal usage event names the failure on this line
-            // when it is completed (`attribution::note_terminal_event`).
-            error_kind: None,
-            error: None,
+            // `Response`. The request's terminal usage event names the
+            // failure on this line when it is completed
+            // (`attribution::note_terminal_event`), except for one there is
+            // no event for, which the response names.
+            error_kind: refused.map(|e| e.class),
+            error: refused.map(|e| e.message.as_str()),
             provider_request_id: None,
             served_by_model: None,
             routing_attempt_count: None,
@@ -377,7 +379,7 @@ async fn dispatch(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
     if let Err(err) = crate::json_admission::admit(state, "/a2a", &bytes) {
-        return err.into_response();
+        return crate::reject::rendered_with_log(err);
     }
     let value: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,

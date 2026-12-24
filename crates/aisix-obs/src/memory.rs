@@ -2,12 +2,14 @@
 //! process as the kernel sees it, the memory limit it runs under, the
 //! async runtimes' task counts, and how much each in-process store holds.
 //!
-//! Everything here is read when Prometheus asks, never on the request
-//! path. Each reading is O(1) or bounded by something small and fixed
-//! (a file under `/proc`, a runtime count, a shard count) — a probe that
-//! would have to walk a store is not added at all. The one exception is
-//! `process_open_fds`, which counts `/proc/self/fd` entries exactly as the
-//! standard process collector does, and so grows with open connections.
+//! Everything here is read when Prometheus asks. Only large JSON requests
+//! use some of it on the request path: the memory limits, and
+//! [`release_freed`]. Each reading is O(1) or bounded by something small
+//! and fixed (a file under `/proc`, a runtime count, a shard count) — a
+//! probe that would have to walk a store is not added at all. The one
+//! exception is `process_open_fds`, which counts `/proc/self/fd` entries
+//! exactly as the standard process collector does, and so grows with open
+//! connections.
 
 use std::sync::{Arc, Mutex};
 

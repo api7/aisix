@@ -27,7 +27,9 @@ import {
 //   - one that fits, but not beside the requests already there, gets a 503
 //     saying when to retry, and is served once those are over: a stream when
 //     it has ended, an abandoned request when its caller has left;
-//   - small requests are served all the while.
+//   - small requests are served all the while;
+//   - what a large request freed is back with the system before the next one
+//     is let in, so those served one after another do not add up.
 //
 // The gateway reads the memory it may use off its cgroup, so it runs in a
 // container with a limit here. The bodies are about 1 MB at most, which a
@@ -93,6 +95,7 @@ function request(path: Path, text: string, tools: number) {
 // The gateway binary goes into a Linux container as it is.
 describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed requests e2e", () => {
   const container = `aisix-e2e-request-memory-${randomUUID().slice(0, 8)}`;
+  let started = false;
   let dir: string | undefined;
   const upstreams: OpenAiUpstream[] = [];
   let endStreams = () => {};
@@ -170,6 +173,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
     // The image the gateway ships on, whose glibc runs a binary built here.
     const dockerfile = await readFile(join(REPO_ROOT, "Dockerfile"), "utf8");
     const image = /^FROM (\S+)/m.exec(dockerfile)![1];
+    started = true;
     await docker(
       "run",
       "--detach",
@@ -200,7 +204,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
 
   afterAll(async () => {
     endStreams();
-    await docker("rm", "--force", container).catch(() => {});
+    if (started) await docker("rm", "--force", container);
     if (dir !== undefined) await rm(dir, { recursive: true, force: true });
     for (const upstream of upstreams) await upstream.close();
   }, 60_000);
@@ -223,6 +227,10 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
     return { status: res.status, headers: res.headers, body: await res.json() };
   };
 
+  /** Requests the gateway has answered with `status`. */
+  const answered = async (status: number) =>
+    sumMetric(await scrapeMetrics(metricsUrl), "aisix_requests_total", { status: `${status}` });
+
   /** A streamed request with many tools, its first frame received. */
   const openStream = async (signal?: AbortSignal) => {
     const chat = "/v1/chat/completions";
@@ -243,10 +251,12 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
   ] as const)("%s refuses a request that alone needs too much", async (path, error) => {
     const tooMany = request(path, "hi", TOO_MANY_TOOLS);
     const length = JSON.stringify(tooMany).length;
+    const before = await answered(413);
     const refused = await post(path, tooMany);
     expect(refused.status, JSON.stringify(refused.body)).toBe(413);
     expect(refused.body.error).toMatchObject(error);
     expect(refused.body.error.message).toMatch(/memory/);
+    expect(await answered(413)).toBe(before + 1);
 
     // Not for its length: a text as long is served.
     const served = await post(path, request(path, "lorem ipsum ".repeat(length / 12), 0));
@@ -257,6 +267,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
     const abandoned = new AbortController();
     await openStream(abandoned.signal);
 
+    const before = await answered(503);
     for (const path of PATHS) {
       const crowded = await post(path, request(path, "hi", MANY_TOOLS));
       expect(crowded.status, `${path}: ${JSON.stringify(crowded.body)}`).toBe(503);
@@ -264,6 +275,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
       const small = await post(path, request(path, "hi", 3));
       expect(small.status, `${path}: ${JSON.stringify(small.body)}`).toBe(200);
     }
+    expect(await answered(503)).toBe(before + PATHS.length);
 
     // The caller leaves: its request is over, as soon as the gateway notices.
     abandoned.abort();
@@ -275,14 +287,21 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
     const reader = await openStream();
     expect(await again()).toBe(503);
     endStreams();
-    while (!(await reader.read()).done);
+    let read = await reader.read();
+    while (!read.done) read = await reader.read();
     await expect.poll(again, { timeout: 10_000, interval: 200 }).toBe(200);
   });
 
-  test("refusals are counted by their status", async () => {
-    const samples = await scrapeMetrics(metricsUrl);
-    for (const status of ["413", "503"]) {
-      expect(sumMetric(samples, "aisix_requests_total", { status }), status).toBeGreaterThanOrEqual(3);
+  test("large requests served one after another do not add up", async () => {
+    const path = "/v1/chat/completions";
+    const body = request(path, "hi", MANY_TOOLS);
+    for (let n = 0; n < 7; n += 1) {
+      const serve = async () => (await post(path, body)).status;
+      await expect.poll(serve, { timeout: 10_000 }).toBe(200);
     }
+    // What the allocator still holds of the system's memory and nothing uses.
+    const samples = await scrapeMetrics(metricsUrl);
+    const bytes = (stat: string) => sumMetric(samples, "aisix_allocator_bytes", { stat });
+    expect((bytes("resident") - bytes("allocated")) / 2 ** 20, "MiB").toBeLessThan(30);
   });
 });

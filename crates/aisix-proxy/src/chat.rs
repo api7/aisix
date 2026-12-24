@@ -1722,11 +1722,6 @@ async fn dispatch(
         team_id: auth.key().team_id.as_deref(),
     };
     let resolved = state.resolve_output_guardrails(&guardrail_ctx);
-    // Attachments bind the addressed entry, including routing and semantic
-    // models. Ensemble and the Gemini inbound endpoint keep their own paths.
-    let headroom = (client.endpoint == "/v1/chat/completions")
-        .then(|| crate::headroom::policy(&resolved, client))
-        .flatten();
     // Capture the applied `{kind, hook}` set before the concrete chain is
     // erased to `Arc<dyn Guardrail>` (the trait has no `applied()`). Fill the
     // caller's out-param so the failure path can surface it too, and keep a
@@ -1740,6 +1735,13 @@ async fn dispatch(
     // the MVP-era env-injected re-wrap that used to lose this handle is
     // gone.
     *audit_out = resolved.audit_log();
+    // Attachments bind the addressed entry, including routing and semantic
+    // models. Ensemble and the Gemini inbound endpoint keep their own paths.
+    let headroom = if client.endpoint == "/v1/chat/completions" {
+        crate::headroom::policy(&resolved, client).map_err(&with_model)?
+    } else {
+        None
+    };
     // Masks text only an exporter reads, so it records nothing on the request.
     let capture_chain: Option<std::sync::Arc<dyn aisix_guardrails::Guardrail>> =
         content_cap.map(|_| {

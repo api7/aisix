@@ -289,6 +289,7 @@ async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Re
         "/mcp"
     };
     let target = crate::attribution::AccessLogTarget::current();
+    let refused = response.extensions().get::<crate::reject::LoggedError>();
     crate::attribution::emit_access_log(AccessLog {
         method: method.as_str(),
         path: endpoint,
@@ -305,11 +306,12 @@ async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Re
         total_tokens: None,
         request_id: &request_id,
         // `dispatch` renders its own `Response` rather than surfacing a
-        // `ProxyError`, so there is no typed error to name here; the
-        // request's terminal usage event names the failure on this line
-        // when it is completed (`attribution::note_terminal_event`).
-        error_kind: None,
-        error: None,
+        // `ProxyError`. The request's terminal usage event names the failure
+        // on this line when it is completed
+        // (`attribution::note_terminal_event`), except for one there is no
+        // event for, which the response names.
+        error_kind: refused.map(|e| e.class),
+        error: refused.map(|e| e.message.as_str()),
         provider_request_id: None,
         served_by_model: None,
         routing_attempt_count: None,
@@ -421,7 +423,7 @@ async fn dispatch(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
     if let Err(err) = crate::json_admission::admit(state, "/mcp", &bytes) {
-        return err.into_response();
+        return crate::reject::rendered_with_log(err);
     }
 
     let peek = serde_json::from_slice::<JsonRpcPeek>(&bytes).ok();
