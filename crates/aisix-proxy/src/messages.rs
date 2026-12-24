@@ -4392,23 +4392,7 @@ fn update_anthropic_usage(
             // concatenation (no separators — a separator per frame would
             // inflate the count), plus `thinking` deltas, which are
             // billed output but out of guardrail scope.
-            {
-                use crate::token_estimate::push_capped;
-                if let Some(delta) = json.get("delta") {
-                    for key in ["text", "thinking", "partial_json"] {
-                        if let Some(t) = delta.get(key).and_then(Value::as_str) {
-                            push_capped(&mut acc.est_output_text, t);
-                        }
-                    }
-                }
-                if let Some(name) = json
-                    .get("content_block")
-                    .and_then(|cb| cb.get("name"))
-                    .and_then(Value::as_str)
-                {
-                    push_capped(&mut acc.est_output_text, name);
-                }
-            }
+            push_anthropic_estimate_text(&mut acc.est_output_text, json);
         }
         Some("message_delta") => {
             if let Some(usage) = json.get("usage") {
@@ -4486,6 +4470,26 @@ pub(crate) fn anthropic_usage_stats(body: &Value) -> Option<aisix_gateway::Usage
             m.cache_read_tokens,
         )
     })
+}
+
+/// Append what one `content_block_*` event generated to the text a missing
+/// completion count is estimated from.
+pub(crate) fn push_anthropic_estimate_text(out: &mut String, event: &Value) {
+    use crate::token_estimate::push_capped;
+    if let Some(delta) = event.get("delta") {
+        for key in ["text", "thinking", "partial_json"] {
+            if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                push_capped(out, t);
+            }
+        }
+    }
+    if let Some(name) = event
+        .get("content_block")
+        .and_then(|cb| cb.get("name"))
+        .and_then(Value::as_str)
+    {
+        push_capped(out, name);
+    }
 }
 
 /// The usage one streamed Anthropic event reports, read by this endpoint's

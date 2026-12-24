@@ -56,9 +56,17 @@
 //! The relay harvests `response.done` usage frames (and
 //! `conversation.item.input_audio_transcription.completed` token usage)
 //! from the upstream stream and emits ONE aggregated UsageEvent per
-//! session (`inbound_protocol = "realtime"`), committing total tokens to
-//! the rate-limit reservation like the other non-chat surfaces (#911
-//! [21]).
+//! session (`inbound_protocol = "realtime"`).
+//!
+//! ## Token limits
+//!
+//! Each usage frame is charged to the session's token limits as it arrives.
+//! While one of them is spent, a client's `response.create` is answered with
+//! an `error` event instead of being forwarded, and a response the upstream
+//! starts by itself is cancelled and its events withheld ([`CancelledResponses`]).
+//! Everything else keeps flowing, and responses resume once the window has
+//! room. A transcription session has no response to refuse: its tokens are
+//! charged as they are reported, and the limit applies to the next session.
 
 pub(crate) mod fun_asr;
 
@@ -1067,6 +1075,10 @@ struct SessionUsage {
 }
 
 impl SessionUsage {
+    fn total_tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens
+    }
+
     fn absorb(&mut self, text: &str) {
         // Fast path: only parse frames that can carry usage.
         if !text.contains("\"response.done\"")
@@ -1352,6 +1364,9 @@ async fn run_session(
     let mut session_error: Option<ProxyError> = None;
     let mut client_error_frame = None;
     let mut opening = SessionOpening::default();
+    let token_limited = reservation.limits_tokens();
+    let mut charged_tokens = 0;
+    let mut cancelled = CancelledResponses::default();
     let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
         .filter(|_| {
             use aisix_guardrails::Guardrail;
@@ -1419,6 +1434,20 @@ async fn run_session(
                             break;
                         }
                     }
+                    if token_limited && starts_response(&text) {
+                        if let Err(err) =
+                            crate::quota::check_session_tokens(&state, &reservation).await
+                        {
+                            let event_id = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
+                            let frame = token_limit_frame(&err, event_id.as_deref());
+                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     let text = restamp_session_model_in(text, &requested_model, &upstream_model);
                     TgMessage::Text(text)
                 }
@@ -1466,6 +1495,27 @@ async fn run_session(
                 Some(Ok(TgMessage::Text(text))) => {
                     usage.absorb(&text);
                     opening.observe(Some(&text));
+                    let uncharged = usage.total_tokens() - charged_tokens;
+                    if uncharged > 0 {
+                        reservation.add_tokens(aisix_ratelimit::TokenCharge::reported(uncharged));
+                        charged_tokens += uncharged;
+                    }
+                    if cancelled.withholds(&text) {
+                        continue;
+                    }
+                    if let Some(id) = created_response_id(&text).filter(|_| token_limited) {
+                        if let Err(err) =
+                            crate::quota::check_session_tokens(&state, &reservation).await
+                        {
+                            // A write failure here also ends the next read.
+                            let _ = up_tx.send(TgMessage::Text(cancelled.cancel(id))).await;
+                            let frame = token_limit_frame(&err, None);
+                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((content, cap)) = captured
                         .as_mut()
                         .filter(|(content, _)| !content.response_truncated)
@@ -1600,9 +1650,11 @@ async fn run_session(
     };
 
     let elapsed = started.elapsed();
-    let total_tokens = usage.input_tokens + usage.output_tokens;
+    let total_tokens = usage.total_tokens();
     reservation
-        .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
+        .commit_tokens(aisix_ratelimit::TokenCharge::reported(
+            total_tokens - charged_tokens,
+        ))
         .await;
 
     emit_access_log(
@@ -2009,6 +2061,105 @@ where
         };
         (error, frame)
     })
+}
+
+/// Whether a client frame asks for a response, read from its decoded `type`.
+fn starts_response(frame: &str) -> bool {
+    use crate::json_splice::{collect_string_values_where, PathSeg};
+    // Audio frames carry neither; anything else is cheap to read.
+    (frame.contains("response.create") || frame.contains('\\'))
+        && collect_string_values_where(
+            frame.as_bytes(),
+            |p| matches!(p, [PathSeg::Key(k)] if k == "type"),
+        )
+        .is_ok_and(|types| types.lines().any(|t| t == "response.create"))
+}
+
+/// The id of the response an upstream `response.created` event announces.
+fn created_response_id(frame: &str) -> Option<String> {
+    if !frame.contains("\"response.created\"") {
+        return None;
+    }
+    let event = serde_json::from_str::<Value>(frame).ok()?;
+    (event.get("type")?.as_str()? == "response.created")
+        .then(|| event.pointer("/response/id")?.as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// The `error` event for a response refused by a spent token limit: the
+/// `error` object a 429 carries, plus the id of the client event it answers.
+fn token_limit_frame(err: &ProxyError, client_event_id: Option<&str>) -> String {
+    let mut error = serde_json::json!(err.envelope().error);
+    error["code"] = "rate_limit_exceeded".into();
+    error["event_id"] = client_event_id.into();
+    serde_json::json!({
+        "type": "error",
+        "event_id": format!("event_{}", uuid::Uuid::new_v4().simple()),
+        "error": error,
+    })
+    .to_string()
+}
+
+const CANCEL_EVENT_PREFIX: &str = "aisix_cancel_";
+
+/// Responses the gateway cancelled at `response.created`, whose events the
+/// client does not see.
+#[derive(Default)]
+struct CancelledResponses {
+    /// Cancelled and not yet reported done.
+    running: std::collections::HashSet<String>,
+    /// Their output items, which `conversation.item.*` events name without
+    /// the response.
+    items: std::collections::HashSet<String>,
+}
+
+impl CancelledResponses {
+    /// Withhold response `id` from now on; returns the event cancelling it.
+    fn cancel(&mut self, id: String) -> String {
+        let event = serde_json::json!({
+            "type": "response.cancel",
+            "event_id": format!("{CANCEL_EVENT_PREFIX}{id}"),
+            "response_id": id,
+        })
+        .to_string();
+        self.running.insert(id);
+        event
+    }
+
+    /// Whether an upstream frame belongs to a cancelled response, or answers
+    /// the cancellation itself (it may arrive after the response ended).
+    fn withholds(&mut self, frame: &str) -> bool {
+        if self.running.is_empty()
+            && !frame.contains(CANCEL_EVENT_PREFIX)
+            && (self.items.is_empty() || !frame.contains("\"conversation.item."))
+        {
+            return false;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(frame) else {
+            return false;
+        };
+        let str_at = |path: &str| event.pointer(path).and_then(Value::as_str);
+        let kind = str_at("/type").unwrap_or_default();
+        if let Some(id) = str_at("/response_id")
+            .or_else(|| str_at("/response/id"))
+            .filter(|id| self.running.contains(*id))
+        {
+            if kind == "response.output_item.added" {
+                self.items.extend(str_at("/item/id").map(str::to_owned));
+            }
+            if kind == "response.done" {
+                self.running.remove(id);
+            }
+            return true;
+        }
+        if kind == "error" {
+            return str_at("/error/event_id").is_some_and(|id| id.starts_with(CANCEL_EVENT_PREFIX));
+        }
+        kind.starts_with("conversation.item.")
+            && str_at("/item/id")
+                .or_else(|| str_at("/item_id"))
+                .is_some_and(|id| self.items.contains(id))
+    }
 }
 
 enum Dir {

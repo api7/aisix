@@ -477,7 +477,7 @@ async fn reserve_layers(
 #[derive(Default)]
 pub(crate) struct QuotaReservations {
     regular: MultiReservation,
-    pub(crate) resource: MultiReservation,
+    resource: MultiReservation,
 }
 
 impl QuotaReservations {
@@ -534,7 +534,7 @@ async fn reserve_request_layers(
         let r = pre_commit(state, snapshot, &auth.entry.id, &key_limits)
             .await
             .map_err(|e| reject(state, e, "api_key", None))?;
-        reservations.regular.push(r);
+        reservations.regular.push(r.for_limit("api_key", None));
     }
 
     // Layer 2: Model inline rate limit.
@@ -544,7 +544,7 @@ async fn reserve_request_layers(
             let r = pre_commit(state, snapshot, &key, limits)
                 .await
                 .map_err(|e| reject(state, e, "model", None))?;
-            reservations.regular.push(r);
+            reservations.regular.push(r.for_limit("model", None));
         }
     }
 
@@ -566,7 +566,7 @@ async fn reserve_request_layers(
                 let r = pre_commit(state, snapshot, &key, &rl)
                     .await
                     .map_err(|e| reject(state, e, "mcp", None))?;
-                reservations.regular.push(r);
+                reservations.regular.push(r.for_limit("mcp", None));
             }
         }
     }
@@ -649,7 +649,8 @@ async fn reserve_policy_layers(
             .filter(|_| is_caller_facing(policy, input));
         let r = pre_commit(state, snap, &layer.bucket_key, &layer.limits)
             .await
-            .map_err(|e| reject(state, e, "policy", Some((&entry.id, &policy.name))))?;
+            .map_err(|e| reject(state, e, "policy", Some((&entry.id, &policy.name))))?
+            .for_limit("policy", Some(std::sync::Arc::clone(entry)));
         match caller_facing {
             Some(cs) => cs.taken.push((entry.id.clone(), r)),
             None if policy.references_resource_tags() => reservations.resource.push(r),
@@ -702,6 +703,24 @@ async fn pre_commit(
         .pre_commit(key, limits)
         .await?
         .excluding_estimated(snapshot.excludes_estimated_usage()))
+}
+
+/// Refuse, as the request gate would, when a token window a running session
+/// reserved under is spent. Counts no request.
+pub(crate) async fn check_session_tokens(
+    state: &ProxyState,
+    reservation: &MultiReservation,
+) -> Result<(), ProxyError> {
+    reservation.check_tokens().await.map_err(|(err, limit)| {
+        reject(
+            state,
+            err,
+            limit.layer(),
+            limit
+                .policy()
+                .map(|p| (p.id.as_str(), p.value.name.as_str())),
+        )
+    })
 }
 
 /// Convert a store-level rejection into the surfaced [`ProxyError`],
@@ -1082,7 +1101,7 @@ pub(crate) async fn reserve_semantic_group(
             let r = pre_commit(state, snapshot, &key, limits)
                 .await
                 .map_err(|e| reject(state, e, "model", None))?;
-            reservations.regular.push(r);
+            reservations.regular.push(r.for_limit("model", None));
         }
         let input = condition_input(auth, Some(&mrl), None);
         reserve_policy_layers(

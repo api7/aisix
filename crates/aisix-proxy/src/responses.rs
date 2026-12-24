@@ -3694,7 +3694,7 @@ pub(crate) fn responses_body_in_band_error(body: &Value) -> Option<aisix_gateway
 /// concatenated `*.delta` text is the fallback for streams that abort before
 /// a terminal object. Delta accumulation is bounded to the capture cap so a
 /// long stream can't grow the buffer without limit.
-struct SseTextCapture {
+pub(crate) struct SseTextCapture {
     cap: usize,
     deltas: crate::sse_window::ScanText,
     terminal: Option<String>,
@@ -3717,7 +3717,7 @@ struct SseTextCapture {
 }
 
 impl SseTextCapture {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             cap,
             deltas: crate::sse_window::ScanText::default(),
@@ -3742,7 +3742,7 @@ impl SseTextCapture {
     }
 
     /// Feed one parsed SSE event's JSON.
-    fn observe(&mut self, json: &Value) {
+    pub(crate) fn observe(&mut self, json: &Value) {
         match json.get("type").and_then(|t| t.as_str()) {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(resp) = json.get("response") {
@@ -3779,7 +3779,7 @@ impl SseTextCapture {
 
     /// The captured output text: terminal full output when seen, else the
     /// accumulated deltas. `CapturedContent::new` re-truncates to the cap.
-    fn into_text(self) -> String {
+    pub(crate) fn into_text(self) -> String {
         self.terminal
             .unwrap_or_else(|| self.deltas.plain().to_owned())
     }
