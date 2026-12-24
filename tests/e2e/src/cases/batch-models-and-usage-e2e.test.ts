@@ -2,8 +2,8 @@
 //
 // The lines of a batch's input file name the models it runs, so a key
 // limited to certain models can only create a batch whose lines name models
-// it may call: by the gateway's name, or by the upstream name of a Model on
-// the same provider key. The check reads the file as stored by the provider
+// it may call, by the upstream name the provider knows them by. A line that
+// is not JSON cannot be checked, so it refuses the batch too. The check reads the file as stored by the provider
 // when the batch is created, because a teammate may have uploaded it. A line
 // naming the Model the file was uploaded for is handed to the provider under
 // the upstream name, and the sealed response and file ids a line names are
@@ -114,6 +114,7 @@ class BatchUpstream {
 
 describe("batch input models, output usage and file downloads", () => {
   let app: SpawnedApp | undefined;
+  let fenced: SpawnedApp | undefined;
   let upstream: BatchUpstream | undefined;
   let otlp: MockOtlp | undefined;
   let etcdReachable = false;
@@ -133,6 +134,7 @@ describe("batch input models, output usage and file downloads", () => {
       enabled: true,
       kind: "otlp_http",
       endpoint: otlp.url,
+      content_mode: "full",
     });
     const pk = async (name: string) =>
       (await seed.createProviderKey({ display_name: name, api_key: "sk-up", api_base: upstream!.baseUrl })).id;
@@ -144,6 +146,11 @@ describe("batch input models, output usage and file downloads", () => {
     await model("bm-second", "up-second", near);
     await model("bm-hidden", "up-hidden", near);
     await model("bm-tuned/*", "ft:*", near);
+    await model("bm-tenant/*", "up-tenant", near);
+    // The gateway's name of one model is the provider's name of another.
+    await model("gpt-4o", "gpt-4o-mini", near);
+    // Served under its own name, on another provider key.
+    await model("bm-same", "bm-same", far);
     await seed.createModel({
       display_name: "bm-group",
       routing: { strategy: "failover", targets: [{ model: "bm-first" }], max_fallbacks: 0 },
@@ -151,7 +158,7 @@ describe("batch input models, output usage and file downloads", () => {
     // Callable, but on another provider key.
     await model("bm-far", "up-far", far);
 
-    const limited = { allowed_models: ["bm-first", "bm-second", "bm-tuned/*", "bm-far", "bm-gone", "bm-group"], team_id: "team-1" };
+    const limited = { allowed_models: ["bm-first", "bm-second", "bm-tuned/*", "bm-tenant/prod", "gpt-4o", "bm-same", "bm-far", "bm-gone", "bm-group"], team_id: "team-1" };
     limitedKeyId = (await seed.createApiKey({ key_hash: sha256(LIMITED), ...limited })).id;
     await seed.createApiKey({ key_hash: sha256(LIMITED_MATE), ...limited });
     await seed.createApiKey({ key_hash: sha256(OUTSIDER), allowed_models: ["*"], team_id: "team-2" });
@@ -165,15 +172,16 @@ describe("batch input models, output usage and file downloads", () => {
 
   afterAll(async () => {
     await app?.exit();
+    await fenced?.exit();
     await upstream?.close();
     await otlp?.close();
   });
 
-  const upload = async (key: string, content: string, fields: Record<string, string>): Promise<string> => {
+  const upload = async (key: string, content: string, fields: Record<string, string>, on = app!): Promise<string> => {
     const form = new FormData();
     for (const [name, value] of Object.entries(fields)) form.set(name, value);
     form.set("file", new Blob([content]), "input.jsonl");
-    const res = await fetch(`${app!.proxyUrl}/v1/files`, {
+    const res = await fetch(`${on.proxyUrl}/v1/files`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}` },
       body: form,
@@ -181,11 +189,15 @@ describe("batch input models, output usage and file downloads", () => {
     expect(res.status).toBe(200);
     return ((await res.json()) as { id: string }).id;
   };
-  const createBatch = async (key: string, fileId: string) => {
+  const createBatch = async (key: string, fileId: string, from?: string, on = app!) => {
     const before = upstream!.calls.length;
-    const res = await fetch(`${app!.proxyUrl}/v1/batches`, {
+    const res = await fetch(`${on.proxyUrl}/v1/batches`, {
       method: "POST",
-      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        ...(from ? { "x-forwarded-for": from } : {}),
+      },
       body: JSON.stringify({ input_file_id: fileId, endpoint: "/v1/responses", completion_window: "24h" }),
     });
     return { status: res.status, json: (await res.json()) as any, calls: upstream!.calls.slice(before) };
@@ -197,13 +209,13 @@ describe("batch input models, output usage and file downloads", () => {
   test("a limited key's batch may name the models the key may call", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const content = [
-      line("bm-second"), // a model name the key may call
-      line("bm-tuned/x"),
       line("up-first"), // the upstream name of the batch's own Model
       line("up-second"), // of another Model on the same provider key
       line("ft:custom"), // of a wildcard Model on it
+      line("up-tenant"), // of one the key may call under a single alias
+      line("gpt-4o-mini"),
+      line("bm-same"), // a name that means the same model to both
       JSON.stringify({ custom_id: "no-model", body: { input: "hi" } }),
-      "not json",
       "",
     ].join("\n");
     const created = await createBatch(LIMITED, await uploadFor(LIMITED, content));
@@ -212,7 +224,7 @@ describe("batch input models, output usage and file downloads", () => {
 
   test("any other model refuses the batch, naming the model and the line", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    for (const model of ["bm-hidden", "up-hidden", "up-far", "never-heard-of", "bm-gone"]) {
+    for (const model of ["bm-hidden", "up-hidden", "up-far", "never-heard-of", "bm-gone", "bm-second", "gpt-4o"]) {
       const file = await uploadFor(LIMITED, [line("bm-first"), "", line(model)].join("\n"));
       const refused = await createBatch(LIMITED, file);
       expect(refused.status, model).toBe(403);
@@ -222,6 +234,76 @@ describe("batch input models, output usage and file downloads", () => {
       });
       expect(refused.calls, "the batch is not created").not.toContain("POST /v1/batches");
     }
+    // The records of the refusals hold the answer, not the file read for it.
+    const records = () =>
+      otlp!.spans.map((s) => JSON.stringify(s.attributes)).filter((a) => a.includes("batch input file"));
+    await expect.poll(() => records().length, { timeout: 15_000 }).toBeGreaterThanOrEqual(5);
+    expect(otlp!.spans.map((s) => JSON.stringify(s.attributes)).filter((a) => a.includes("custom_id"))).toEqual([]);
+  });
+
+  test("a line that is not JSON refuses a limited key's batch", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const nan = '{"custom_id":"r1","n":NaN,"body":{"model":"up-hidden"}}';
+    for (const bad of ["not json", nan, `${line("up-first")} x`]) {
+      const file = await uploadFor(LIMITED, [line("up-first"), "", bad].join("\n"));
+      const refused = await createBatch(LIMITED, file);
+      expect(refused.status, bad).toBe(400);
+      expect(refused.json.error).toEqual({
+        message: "line 3 of the batch input file could not be read as JSON, so its model could not be checked",
+        type: "invalid_request_error",
+      });
+      expect(refused.calls).not.toContain("POST /v1/batches");
+    }
+    // The provider reports it to a key that may use every model.
+    expect((await createBatch(FREE, await uploadFor(FREE, "not json"))).status).toBe(200);
+  });
+
+  test("a line's model is subject to the address limits of its Models", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    fenced = await spawnApp({ realIp: { trusted_proxies: ["127.0.0.1/32"], recursive: true } });
+    const seed = new SeedClient(new EtcdClient(), fenced.etcdPrefix);
+    const provider_key_id = (
+      await seed.createProviderKey({ display_name: "fenced", api_key: "sk-up", api_base: upstream!.baseUrl })
+    ).id;
+    const model = (display_name: string, model_name: string, limits = {}) =>
+      seed.createModel({ display_name, provider: "openai", model_name, provider_key_id, ...limits });
+    const allowed_cidrs = ["10.0.0.0/8"];
+    await model("ip-open", "up-open");
+    await model("ip-fenced", "up-fenced", { allowed_cidrs });
+    await model("ip-twice", "up-twice", { allowed_cidrs });
+    await model("ip-twice-open", "up-twice");
+    await seed.createApiKey({ key_hash: sha256(LIMITED), allowed_models: ["ip-open", "ip-fenced", "ip-twice", "ip-twice-open"] });
+    await seed.createApiKey({ key_hash: sha256(FREE), allowed_models: ["*"] });
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${fenced!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${FREE}` } });
+      await res.arrayBuffer();
+      return res.status === 200;
+    });
+
+    const [inside, outside] = ["10.1.2.3", "203.0.113.7"];
+    const run = async (key: string, from: string, ...lines: string[]) => {
+      const file = await upload(key, lines.join("\n"), { purpose: "batch", model: "ip-open" }, fenced);
+      return createBatch(key, file, from, fenced);
+    };
+    for (const key of [LIMITED, FREE]) {
+      const refused = await run(key, outside, line("up-open"), line("up-fenced"));
+      expect(refused.status).toBe(403);
+      expect(refused.json.error).toEqual({
+        message: 'Access denied: your client IP is not allowed to access model "up-fenced" (line 2 of the batch input file)',
+        type: "permission_denied",
+        code: "ip_restricted",
+      });
+      expect(refused.calls).not.toContain("POST /v1/batches");
+      expect((await run(key, inside, line("up-open"), line("up-fenced"))).status).toBe(200);
+      // Another Model stands for the same upstream model without a limit.
+      expect((await run(key, outside, line("up-open"), line("up-twice"))).status).toBe(200);
+    }
+
+    // What no Model stands for stays open to a key that may use every model.
+    expect((await run(FREE, outside, line("never-heard-of"))).status).toBe(200);
+    expect((await run(FREE, outside, "not json")).status).toBe(400);
+    const admitted = await run(FREE, inside, "not json");
+    expect(admitted.calls, "no limit excludes this caller, so the file is not read").toEqual(["POST /v1/batches"]);
   });
 
   test("the key that runs the file is the one checked", async (ctx) => {
@@ -394,10 +476,26 @@ describe("batch input models, output usage and file downloads", () => {
     expect(res.headers.get("content-type")).toBe("application/x-custom");
     expect(res.headers.get("content-length")).toBe("10");
     const reader = res.body!.getReader();
-    expect(Buffer.from((await reader.read()).value!).toString()).toBe("first");
+    const received: Buffer[] = [];
+    const text = () => Buffer.concat(received).toString();
+    while (text().length < 5) received.push(Buffer.from((await reader.read()).value!));
+    expect(text()).toBe("first");
     finish();
-    expect(Buffer.from((await reader.read()).value!).toString()).toBe("-last");
-    expect((await reader.read()).done).toBe(true);
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      received.push(Buffer.from(next.value));
+    }
+    expect(text()).toBe("first-last");
+
+    upstream!.downloads.set("file-empty", (empty) => {
+      empty.writeHead(200, { "content-length": "0" }).end();
+    });
+    const empty = await get("file-empty");
+    expect(await empty.text()).toBe("");
+    const recorded = () =>
+      otlp!.spans
+        .filter((s) => s.name === "files up-first" && s.attributes["aisix.request_id"] === empty.headers.get("x-aisix-request-id"))
+        .map((s) => s.attributes["http.response.status_code"]);
+    await expect.poll(recorded, { timeout: 15_000 }).toEqual([200]);
 
     // One that breaks off fails the download: it must not pass for complete.
     upstream!.downloads.set("file-broken", (broken) => {

@@ -114,8 +114,9 @@ describe("a2a guardrails", () => {
         if (script === "hang") {
           // An artifact never finished, on a stream never closed.
           res.writeHead(200, { "content-type": "text/event-stream" });
-          res.write(`data: ${envelope({ kind: "status-update", ...agentSays("working", "started") })}\n\n`);
-          res.write(`data: ${envelope(chunk("HELDWORDS and a good dozen more words that the agent had already written by then", { lastChunk: false }))}\n\n`);
+          // One write, so whoever has read the first event has the second.
+          res.write(`data: ${envelope({ kind: "status-update", ...agentSays("working", "started") })}\n\n` +
+            `data: ${envelope(chunk("HELDWORDS and a good dozen more words that the agent had already written by then", { lastChunk: false }))}\n\n`);
           return;
         }
         const stream = body.method === "message/send" ? undefined : STREAMS[script];
@@ -318,7 +319,7 @@ describe("a2a guardrails", () => {
       const reader = res.body!.getReader();
       let seen = "";
       while (!seen.includes("started")) seen += Buffer.from((await reader.read()).value!).toString("utf8");
-      // Give the held chunk time to arrive behind the event just read.
+      // The gateway has the held chunk already; let it take it up.
       await new Promise((r) => setTimeout(r, 300));
       expect(seen).not.toContain("HELDWORDS");
       abort.abort();

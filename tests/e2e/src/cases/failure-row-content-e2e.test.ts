@@ -970,6 +970,17 @@ describe("failure rows carry request and response bodies", () => {
     }
   });
 
+  test("a file download the upstream breaks off is recorded as the failure it is", async () => {
+    if (!etcdReachable) return;
+    const res = await fetch(`${app!.proxyUrl}/v1/files/${jobId("file_1", "row-jobs-cut")}/content`, { headers });
+    expect(res.status).toBe(200);
+    await expect(res.text()).rejects.toThrow();
+    const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the broken download row");
+    expect(row.get("status_code")).toBe("502");
+    expect(row.get("error_class")).not.toBe("");
+    expect(row.get("response")).toBe(JOBS_OUTPUT_PREFIX);
+  });
+
   test("jobs records the complete upstream error after its output guardrail allows it", async () => {
     if (!etcdReachable) return;
     const res = await fetch(`${app!.proxyUrl}/v1/batches/${jobId("batch_1", "row-jobs-checked")}`, {

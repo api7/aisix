@@ -603,6 +603,19 @@ fn provider_response_id(
         }))
 }
 
+/// [`provider_response_id`] on a passthrough route, where a sealed id this
+/// gateway did not issue is left for the upstream, which may have.
+fn passthrough_response_id(
+    id: &str,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<Option<String>, crate::error::ProxyError> {
+    if ids.sealed_here(id) {
+        provider_response_id(id, ids)
+    } else {
+        Ok(None)
+    }
+}
+
 /// The path of a passthrough request with every segment that is a sealed
 /// response id replaced by the provider's own; `None` when there is none. A
 /// segment is read as the upstream would read it, percent-encoding resolved.
@@ -614,7 +627,7 @@ pub(crate) fn passthrough_path(
     let mut segments = Vec::new();
     for segment in path.split('/') {
         let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
-        match provider_response_id(&decoded, ids)? {
+        match passthrough_response_id(&decoded, ids)? {
             Some(id) => {
                 // It becomes part of the upstream URL.
                 crate::jobs::require_safe_upstream_id(&id).map_err(|_| {
@@ -647,7 +660,7 @@ pub(crate) fn passthrough_response_ids(
     };
     let mut refused = None;
     let rewritten = crate::json_splice::rewrite_string_values(body, names_response, |id| {
-        provider_response_id(id, ids).unwrap_or_else(|e| {
+        passthrough_response_id(id, ids).unwrap_or_else(|e| {
             refused.get_or_insert(e);
             None
         })

@@ -271,6 +271,15 @@ pub enum ProxyError {
     /// not use, so the batch is not created.
     #[error("API key is not allowed to use model {model:?} (line {line} of the batch input file)")]
     BatchLineModelForbidden { model: String, line: u64 },
+    /// A line of a batch's input file names a model that no Model admitting
+    /// the caller's address stands for, so the batch is not created. As
+    /// generic about the ranges as [`Self::ModelIpRestricted`].
+    #[error("Access denied: your client IP is not allowed to access model {model:?} (line {line} of the batch input file)")]
+    BatchLineModelIpRestricted { model: String, line: u64 },
+    /// A line of a batch's input file is not JSON the gateway can read, so
+    /// which model it runs is unknown and the batch is not created.
+    #[error("line {line} of the batch input file could not be read as JSON, so its model could not be checked")]
+    BatchLineUnreadable { line: u64 },
     /// A line of an uploaded batch input file names a stored object the
     /// caller may not use, so the file is not uploaded: the refusal a direct
     /// request gets, with the line.
@@ -539,6 +548,8 @@ impl ProxyError {
             ProxyError::JobObjectNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::PreviousResponseNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::BatchLineModelForbidden { .. } => StatusCode::FORBIDDEN,
+            ProxyError::BatchLineModelIpRestricted { .. } => StatusCode::FORBIDDEN,
+            ProxyError::BatchLineUnreadable { .. } => StatusCode::BAD_REQUEST,
             ProxyError::BatchLineRefused { error, .. } => error.status(),
             ProxyError::JobListForbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::IdSigningKeyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -596,6 +607,8 @@ impl ProxyError {
             ProxyError::JobObjectNotFound(_) => "invalid_request_error",
             ProxyError::PreviousResponseNotFound(_) => "invalid_request_error",
             ProxyError::BatchLineModelForbidden { .. } => "permission_denied",
+            ProxyError::BatchLineModelIpRestricted { .. } => "permission_denied",
+            ProxyError::BatchLineUnreadable { .. } => "invalid_request_error",
             ProxyError::BatchLineRefused { error, .. } => error.kind(),
             ProxyError::JobListForbidden(_) => "permission_denied",
             // A gateway-side dependency is missing, like `JwksUnavailable`;
@@ -736,7 +749,9 @@ impl ProxyError {
             // Stable machine-readable code for SDKs to branch on, distinct
             // from the generic `permission_denied` type shared with
             // ModelForbidden (#557 AC-1).
-            ProxyError::ModelIpRestricted(_) => env.with_code("ip_restricted"),
+            ProxyError::ModelIpRestricted(_) | ProxyError::BatchLineModelIpRestricted { .. } => {
+                env.with_code("ip_restricted")
+            }
             ProxyError::RouteIpRestricted(_) => env.with_code("ip_restricted"),
             // Stable machine-readable codes so SDKs can branch on the
             // lifecycle reason without parsing the message, while the

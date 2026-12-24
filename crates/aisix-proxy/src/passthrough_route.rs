@@ -738,7 +738,12 @@ async fn dispatch(
     // The rewrites of a relayed body: the gateway's own markers, which no
     // upstream can read, go before anything else reads it.
     let body_bytes = crate::responses_affinity::passthrough_response_ids(&body_bytes, &ids)
-        .map_err(|e| RouteError::of(e, &auth))?
+        .map_err(|e| {
+            crate::usage_attr::note_failure_request(snapshot, || {
+                String::from_utf8_lossy(&body_bytes).into_owned()
+            });
+            RouteError::of(e, &auth)
+        })?
         .map_or(body_bytes, Bytes::from);
     let body_bytes = match protocol {
         PassthroughProtocol::OpenaiResponses => crate::responses_affinity::passthrough_body(
@@ -3932,6 +3937,12 @@ impl HangupEstimate {
         let kind = event.get("type").and_then(|t| t.as_str());
         let usage = match kind {
             Some("message_start") => event.pointer("/message/usage"),
+            // Only the last event of a response reports what it used.
+            _ if self.metering == Metering::Responses
+                && !crate::responses::is_terminal_response_event(event) =>
+            {
+                None
+            }
             _ => event
                 .get("usage")
                 .or_else(|| event.pointer("/response/usage")),
@@ -12818,8 +12829,12 @@ data: [DONE]\n\n";
         }
 
         let delta = serde_json::json!({"type": "response.output_text.delta", "delta": text});
-        let cut = charge(Metering::Responses, &[delta], true);
-        assert!(cut.estimated && cut.tokens > output, "{cut:?}");
+        let zeros = serde_json::json!({"type": "response.in_progress",
+            "response": {"usage": {"input_tokens": 0, "output_tokens": 0}}});
+        for events in [&[delta.clone()][..], &[zeros, delta]] {
+            let cut = charge(Metering::Responses, events, true);
+            assert!(cut.estimated && cut.tokens > output, "{cut:?}");
+        }
         let chat = serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}}]});
         let cut = charge(Metering::Chat, &[chat], true);
         assert!(cut.estimated && cut.tokens > output, "{cut:?}");

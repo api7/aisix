@@ -227,7 +227,7 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
       });
       await seedRouting(seed, upstream);
       await waitConfigPropagation(async () => {
-        const r = await chat(app, {});
+        const r = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } });
         await r.text();
         return r.status === 200;
       });

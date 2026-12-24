@@ -206,12 +206,10 @@ describe("/v1/responses: a response id belongs to the key it was handed to", () 
   });
 
   afterAll(async () => {
+    await Promise.allSettled([sealing?.exit(), plain?.exit(), upstream?.close()]);
     for (const r of upstream?.received ?? []) {
       expect(`${r.path} ${r.raw}`, "no sealed id reaches an upstream").not.toContain("resp_aisix-");
     }
-    await sealing?.exit();
-    await plain?.exit();
-    await upstream?.close();
   });
 
   const call = async (who: Caller, method: string, path: string, body?: unknown, app = sealing!) => {
@@ -377,6 +375,20 @@ describe("/v1/responses: a response id belongs to the key it was handed to", () 
     await expectUnknown(id, () => call("d", "POST", base, body));
     expect((await call("a", "POST", base, body)).status).toBe(200);
     expect(upstream!.received.at(-1)!.raw).toBe(JSON.stringify({ ...body, previous_response_id: raw }));
+  });
+
+  test("a passthrough route leaves an id another gateway sealed to its upstream", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const foreign = `resp_aisix-v2.${"A".repeat(120)}`;
+    const base = "/passthrough/openai/responses";
+    await call("a", "GET", `${base}/${foreign}`);
+    expect(upstream!.received.at(-1)!.path).toBe(`/v1/responses/${foreign}`);
+    const body = { model: "gpt-4o", input: "hi", previous_response_id: foreign };
+    await call("a", "POST", base, body);
+    expect(upstream!.received.at(-1)!.raw).toBe(JSON.stringify(body));
+    // Not this gateway's, so not for the check after the last case.
+    upstream!.received.splice(-2);
+    await expectUnknown(foreign, () => respond("a", { previous_response_id: foreign }));
   });
 
   test("a group's id is retrievable through a passthrough route too", async (ctx) => {

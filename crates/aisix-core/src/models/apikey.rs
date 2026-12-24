@@ -277,6 +277,22 @@ impl ApiKey {
         }
     }
 
+    /// The names and single-`*` globs [`Self::can_access`] matches a model
+    /// name against.
+    pub fn granted_names(&self, snapshot: &super::AisixSnapshot) -> Vec<String> {
+        if self.allow_all_models {
+            return vec!["*".to_owned()];
+        }
+        match &self.allowed_model_ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| snapshot.models.get_by_id(id))
+                .map(|m| m.value.name().to_owned())
+                .collect(),
+            None => self.allowed_models.clone(),
+        }
+    }
+
     /// True if this key may use every model name, so [`Self::can_access`]
     /// cannot refuse one.
     pub fn can_access_all_models(&self, snapshot: &super::AisixSnapshot) -> bool {

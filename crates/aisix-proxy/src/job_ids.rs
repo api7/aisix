@@ -569,6 +569,13 @@ impl<'a> IdOpener<'a> {
         }
     }
 
+    /// Whether `id` is sealed under this environment's secret, whoever owns
+    /// it. A passthrough upstream may be a gateway that seals ids of its own.
+    pub(crate) fn sealed_here(&self, id: &str) -> bool {
+        id.starts_with(RESPONSE_ID_PREFIX)
+            && self.signer().is_some_and(|s| s.open_response(id).is_some())
+    }
+
     /// Replace a Files API id with the provider's own. An id the gateway did
     /// not issue stays as sent; one the caller may not use is refused as the
     /// Files API refuses it.
@@ -596,8 +603,13 @@ pub(crate) fn mentions_sealed_id(text: &[u8]) -> bool {
     mentions(text, ID_PREFIX)
 }
 
+/// JSON may spell any character of the prefix as an escape, so a text that
+/// escapes an ASCII one could hold it too.
 fn mentions(text: &[u8], prefix: &str) -> bool {
     text.windows(prefix.len()).any(|w| w == prefix.as_bytes())
+        || text
+            .windows(5)
+            .any(|w| w.starts_with(b"\\u00") && matches!(w[4], b'2'..=b'7'))
 }
 
 /// Seals the ids of the responses one caller is given.
@@ -718,6 +730,19 @@ mod legacy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sealed_id_is_noticed_however_json_spells_it() {
+        for text in [
+            r#""resp_aisix-v2.x""#,
+            r#""\u0072esp_aisix-v2.x""#,
+            r#""resp\u005faisix\u002dv2.x""#,
+        ] {
+            assert!(mentions_sealed_response_id(text.as_bytes()), "{text}");
+            assert!(mentions_sealed_id(text.as_bytes()), "{text}");
+        }
+        assert!(!mentions_sealed_response_id(br#""resp_1 caf\u00e9\n""#));
+    }
 
     const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 

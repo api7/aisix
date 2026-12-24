@@ -166,48 +166,124 @@ pub(crate) fn wildcard_upstream_model(row: &Model, requested: &str) -> Option<St
     Some(resolve_upstream_model_name(row, &capture))
 }
 
-/// Whether `requested` is a model name `key` may call: [`resolve_model`]
-/// finds a Model for it and the key's grant covers it. For a name met inside
-/// a request rather than the one it addresses, so nothing is noted.
-pub(crate) fn key_may_call(
-    snapshot: &AisixSnapshot,
-    key: &aisix_core::ApiKey,
-    requested: &str,
-) -> bool {
-    key.can_access(snapshot, requested)
-        && (snapshot.models.get_by_name(requested).is_some()
-            || best_wildcard_row(snapshot, requested).is_some())
-}
-
-/// Whether `key` may call some Model that provider key `provider_key_id`
-/// serves as `upstream`. A wildcard row serves it under the alias its
-/// pattern gives that upstream name.
-pub(crate) fn key_may_call_upstream(
+/// The Models through which `key` may use the upstream model provider key
+/// `provider_key_id` knows as `upstream`: those it may call on that provider
+/// key, under any alias a wildcard row gives that upstream name, and the one
+/// it may call by the very name `upstream`, on whichever provider key, when
+/// that is its upstream name too. For a name met inside a request rather than
+/// the one it addresses, so nothing is noted.
+pub(crate) fn callable_for_upstream(
     snapshot: &AisixSnapshot,
     key: &aisix_core::ApiKey,
     provider_key_id: &str,
     upstream: &str,
+) -> Vec<Arc<ResourceEntry<Model>>> {
+    let mut rows = snapshot.models.entries();
+    rows.retain(|entry| {
+        entry.value.provider_key_id.as_deref() == Some(provider_key_id)
+            && key_may_call_as(snapshot, key, entry, upstream)
+    });
+    if key.can_access(snapshot, upstream) {
+        rows.extend(match snapshot.models.get_by_name(upstream) {
+            Some(row) => Some(row).filter(|row| {
+                dispatches_directly(&row.value) && row.value.model_name.as_deref() == Some(upstream)
+            }),
+            None => best_wildcard_row(snapshot, upstream)
+                .filter(|(_, served)| served == upstream)
+                .map(|(row, _)| row),
+        });
+    }
+    rows
+}
+
+/// Whether `key` may call the direct Model `entry` under a name it serves as
+/// `upstream`.
+fn key_may_call_as(
+    snapshot: &AisixSnapshot,
+    key: &aisix_core::ApiKey,
+    entry: &ResourceEntry<Model>,
+    upstream: &str,
+) -> bool {
+    let model = &entry.value;
+    if !dispatches_directly(model) {
+        return false;
+    }
+    let template = model.model_name.as_deref();
+    if !model.display_name.contains('*') {
+        return template == Some(upstream) && key.can_access(snapshot, &model.display_name);
+    }
+    let serves = |alias: &str| {
+        key.can_access(snapshot, alias)
+            && snapshot
+                .models
+                .get_by_name(alias)
+                .is_none_or(|row| row.id == entry.id)
+            && best_wildcard_row(snapshot, alias).is_some_and(|(row, _)| row.id == entry.id)
+    };
+    if let Some(fixed) = template.filter(|t| !t.contains('*')) {
+        // Every alias reaches the one upstream model, so any the key is
+        // granted will do.
+        return fixed == upstream
+            && key
+                .granted_names(snapshot)
+                .iter()
+                .filter_map(|granted| common_name(granted, &model.display_name))
+                .any(|alias| serves(&alias));
+    }
+    wildcard_capture(template.unwrap_or("*"), upstream)
+        .is_some_and(|capture| serves(&model.display_name.replacen('*', &capture, 1)))
+}
+
+/// Whether [`callable_for_upstream`] could name, for some upstream name, a
+/// Model that `source_ip` may not use.
+pub(crate) fn upstream_names_may_be_ip_restricted(
+    snapshot: &AisixSnapshot,
+    provider_key_id: &str,
+    source_ip: &str,
 ) -> bool {
     snapshot.models.entries().into_iter().any(|entry| {
         let model = &entry.value;
-        if model.is_routing()
-            || model.is_ensemble()
-            || model.is_semantic()
-            || model.provider_key_id.as_deref() != Some(provider_key_id)
-        {
-            return false;
-        }
-        let template = model.model_name.as_deref();
-        if !model.display_name.contains('*') || template.is_some_and(|t| !t.contains('*')) {
-            return template == Some(upstream) && key.can_access(snapshot, &model.display_name);
-        }
-        wildcard_capture(template.unwrap_or("*"), upstream).is_some_and(|capture| {
-            let alias = model.display_name.replacen('*', &capture, 1);
-            key.can_access(snapshot, &alias)
-                && snapshot.models.get_by_name(&alias).is_none()
-                && best_wildcard_row(snapshot, &alias).is_some_and(|(row, _)| row.id == entry.id)
-        })
+        dispatches_directly(model)
+            && !model.ip_allowed(source_ip)
+            && (model.provider_key_id.as_deref() == Some(provider_key_id)
+                || may_serve_own_name(model))
     })
+}
+
+/// Whether `model` serves some name as the upstream model of that same name.
+fn may_serve_own_name(model: &Model) -> bool {
+    let name = &model.display_name;
+    let template = model.model_name.as_deref().unwrap_or("*");
+    match (name.contains('*'), template.contains('*')) {
+        (false, _) => name == template,
+        (true, false) => wildcard_capture(name, template).is_some(),
+        (true, true) => name.len() == template.len() && common_name(template, name).is_some(),
+    }
+}
+
+/// Whether requests for `model` go to an upstream model of its own.
+fn dispatches_directly(model: &Model) -> bool {
+    !(model.is_routing() || model.is_ensemble() || model.is_semantic())
+}
+
+/// A name both `granted` (a plain name or a single-`*` glob) and the glob
+/// `pattern` match. For two globs, one no narrower pattern is likely to
+/// match: what fills the `*` is a character no name uses.
+fn common_name(granted: &str, pattern: &str) -> Option<String> {
+    let Some((prefix, suffix)) = granted.split_once('*') else {
+        return Some(granted.to_owned()).filter(|name| wildcard_capture(pattern, name).is_some());
+    };
+    let (other_prefix, other_suffix) = pattern.split_once('*')?;
+    let longer = |a: &str, b: &str| if a.len() > b.len() { a } else { b }.to_owned();
+    let name = format!(
+        "{}\u{1}{}",
+        longer(prefix, other_prefix),
+        longer(suffix, other_suffix)
+    );
+    [granted, pattern]
+        .iter()
+        .all(|glob| wildcard_capture(glob, &name).is_some())
+        .then_some(name)
 }
 
 /// Concrete upstream model id for a wildcard match: substitute the captured
@@ -235,6 +311,83 @@ mod tests {
             "provider_key_id": "pk-1",
         }))
         .unwrap()
+    }
+
+    /// Which upstream names a key may reach through one provider key.
+    #[test]
+    fn an_upstream_name_is_reached_through_the_models_a_key_may_call() {
+        let snapshot = |models: &[(&str, &str)]| {
+            let snapshot = AisixSnapshot::new();
+            for (i, (name, upstream)) in models.iter().enumerate() {
+                let model = direct_model(name, Some(upstream));
+                snapshot
+                    .models
+                    .insert(ResourceEntry::new(format!("m{i}"), model, 1));
+            }
+            snapshot
+        };
+        let key = |grants: &[&str]| -> aisix_core::ApiKey {
+            serde_json::from_value(serde_json::json!({"key_hash": "h", "allowed_models": grants}))
+                .unwrap()
+        };
+        let fixed = snapshot(&[("tenant/*", "big"), ("tenant/lite", "small")]);
+        for (grants, big, small) in [
+            (&["tenant/prod"][..], true, false),
+            (&["tenant/p*"], true, false),
+            (&["*/prod"], true, false),
+            (&["*"], true, true),
+            (&["tenant/*"], true, true),
+            // Another Model serves this alias.
+            (&["tenant/lite"], false, true),
+            (&["other/*"], false, false),
+            (&[], false, false),
+        ] {
+            let may = |name| !callable_for_upstream(&fixed, &key(grants), "pk-1", name).is_empty();
+            assert_eq!((may("big"), may("small")), (big, small), "{grants:?}");
+            assert!(callable_for_upstream(&fixed, &key(grants), "pk-2", "big").is_empty());
+        }
+
+        let named = snapshot(&[
+            ("gpt-4o", "gpt-4o-mini"),
+            ("same", "same"),
+            ("*-tuned", "*-tuned"),
+        ]);
+        let all = key(&["gpt-4o", "same", "*-tuned"]);
+        for (name, allowed) in [("gpt-4o", false), ("same", true), ("x-tuned", true)] {
+            let rows = callable_for_upstream(&named, &all, "pk-2", name);
+            assert_eq!(!rows.is_empty(), allowed, "{name}");
+        }
+        assert!(callable_for_upstream(&named, &key(&["gpt-4o"]), "pk-2", "same").is_empty());
+
+        for (name, upstream, own) in [
+            ("same", Some("same"), true),
+            ("gpt-4o", Some("gpt-4o-mini"), false),
+            ("*", None, true),
+            ("openai/*", None, false),
+            ("openai/*", Some("openai/big"), true),
+            ("openai/*", Some("big"), false),
+            ("*-tuned", Some("*-tuned"), true),
+            ("a/*", Some("b/*"), false),
+        ] {
+            let model = direct_model(name, upstream);
+            assert_eq!(may_serve_own_name(&model), own, "{name} {upstream:?}");
+
+            // On another provider key, only such a Model can decide a line.
+            let mut fenced = model;
+            fenced.allowed_cidrs = Some(vec!["10.0.0.0/8".into()]);
+            let table = AisixSnapshot::new();
+            table.models.insert(ResourceEntry::new("m", fenced, 1));
+            for (pk, ip, restricted) in [
+                ("pk-1", "203.0.113.7", true),
+                ("pk-2", "203.0.113.7", own),
+                ("pk-1", "10.1.2.3", false),
+            ] {
+                assert_eq!(
+                    upstream_names_may_be_ip_restricted(&table, pk, ip),
+                    restricted
+                );
+            }
+        }
     }
 
     /// `row_serves_name` gates a name that did NOT arrive on a live request

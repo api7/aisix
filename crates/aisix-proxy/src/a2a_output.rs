@@ -308,6 +308,9 @@ struct OpenArtifact {
     /// None of its text is held: it was released at the end of the stream, or
     /// arrived whole. A chunk that continues it is read behind `tail`.
     resumes: bool,
+    /// Its last chunk arrived, so nothing waits for more of it. An agent may
+    /// append to it all the same.
+    complete: bool,
 }
 
 impl OpenArtifact {
@@ -333,7 +336,7 @@ enum Mode {
     Live,
 }
 
-/// What a live relay carried, bounded like the token estimate's buffers.
+/// What a live relay carried since it was last scanned.
 #[derive(Default)]
 struct Observed {
     segments: Vec<ScanSegment>,
@@ -345,15 +348,11 @@ struct Observed {
 impl Observed {
     fn push(&mut self, event: &mut Value) {
         let content = result_content(event);
-        let room = crate::token_estimate::OUTPUT_ACCUMULATION_CAP;
         for item in &content.whole {
             let first = self.segments.len();
             for segment in collect_segments(|g| {
                 walk(g, Direction::Output, event, std::slice::from_ref(item));
             }) {
-                if self.len >= room {
-                    return;
-                }
                 self.len += segment.text.len();
                 self.segments.push(segment);
             }
@@ -377,9 +376,6 @@ impl Observed {
             return;
         };
         let text = pieces_of(event, &chunk.texts).concat();
-        if self.len >= room {
-            return;
-        }
         self.len += text.len();
         match self.artifacts.get(&chunk.artifact_id) {
             Some(&i) if chunk.append => self.segments[i].text.push_str(&text),
@@ -478,8 +474,14 @@ impl OutputRelay {
             Mode::Live => return Step::out(vec![event]),
             Mode::Observe(observed) => {
                 observed.push(&mut event);
-                if ends {
+                // Scanned in parts, so a long stream is neither held whole
+                // nor left unread past a point.
+                let full = observed.len >= crate::token_estimate::OUTPUT_ACCUMULATION_CAP;
+                if ends || full {
                     self.observe().await;
+                }
+                if full && !ends {
+                    self.mode = Mode::Observe(Observed::default());
                 }
                 return Step::out(vec![event]);
             }
@@ -525,8 +527,10 @@ impl OutputRelay {
         if let Some(block) = self.hold(frame(frame_channel, event), &mut out).await {
             return self.refuse(out, block, None);
         }
-        if let Some((_, chunk)) = channel.filter(|(_, chunk)| chunk.last) {
-            self.open.remove(&chunk.artifact_id);
+        if let Some((_, chunk)) = channel {
+            if let Some(open) = self.open.get_mut(&chunk.artifact_id) {
+                open.complete = chunk.last;
+            }
         }
         if ends {
             return self.end(out, failed).await;
@@ -558,9 +562,7 @@ impl OutputRelay {
         if let Some(block) = self.settle(&mut out).await {
             return self.refuse(out, block, None);
         }
-        for open in self.open.values_mut() {
-            open.resumes = true;
-        }
+        self.all_released();
         if !self.ran && !failed && !matches!(self.mode, Mode::Live) {
             if let Some(block) = self.screen(&mut Value::Null, &[]).await {
                 let mut step = self.refuse(Vec::new(), block, None);
@@ -602,7 +604,16 @@ impl OutputRelay {
 
     /// Whether an artifact is still being received whose text is held.
     fn holds_text(&self) -> bool {
-        self.open.values().any(|open| !open.resumes)
+        self.open
+            .values()
+            .any(|open| !open.resumes && !open.complete)
+    }
+
+    /// The hold is empty: what continues an artifact is read behind its tail.
+    fn all_released(&mut self) {
+        for open in self.open.values_mut() {
+            open.resumes = true;
+        }
     }
 
     /// `text` is what the event about to go out carries whole of the
@@ -610,6 +621,7 @@ impl OutputRelay {
     /// the artifact held so far.
     fn adopt(&mut self, id: String, text: String) {
         if text.is_empty() {
+            self.open.remove(&id);
             return;
         }
         self.channels += 1;
@@ -617,6 +629,7 @@ impl OutputRelay {
             channel: self.channels.to_string(),
             tail: text,
             resumes: true,
+            complete: true,
         };
         open.trim_tail(self.tail_chars());
         self.open.insert(id, open);
@@ -646,6 +659,7 @@ impl OutputRelay {
                 channel: channel.clone(),
                 tail: String::new(),
                 resumes: false,
+                complete: false,
             },
         );
         Some(channel)
@@ -827,6 +841,7 @@ impl OutputRelay {
         let counts = redact(&mut raw, self.chain.as_ref());
         merge_counts(&mut self.found.redactions, counts);
         self.unwrap(&raw, out);
+        self.all_released();
         None
     }
 
@@ -1105,6 +1120,78 @@ mod tests {
             let late = texts(&out[2]);
             assert!(!late.contains("corp"), "{late}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_chunk_after_the_last_one_is_read_with_what_came_before() {
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            // With another artifact still open, the closed one's text is held.
+            for other in [false, true] {
+                let mut relay = OutputRelay::new(&chain, "a").unwrap();
+                let mut events = vec![
+                    chunk("r", "to ", false, false),
+                    chunk("r", "alice", true, true),
+                    chunk("r", "@corp.example!", true, true),
+                    status("completed", "done"),
+                ];
+                if other {
+                    events.insert(1, chunk("o", "open", false, false));
+                }
+                let out = run(&mut relay, &events).await.concat();
+                assert_eq!(out.len(), events.len());
+                let all = texts(&out);
+                assert!(!all.contains("corp"), "{all}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_artifact_replaced_by_an_empty_one_is_forgotten() {
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            let task = json!({"result": {"task": {"id": "t", "artifacts": [
+                {"artifactId": "r", "parts": [{"text": ""}]},
+            ]}}});
+            let out = run(
+                &mut relay,
+                &[
+                    chunk("r", "to alice", false, false),
+                    task,
+                    chunk("r", "@corp.example!", true, true),
+                ],
+            )
+            .await;
+            assert_eq!(out[1].len(), 2, "nothing held waits for more");
+            assert_eq!(texts(&out[2]), "@corp.example!");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_monitor_reads_a_long_answer_to_its_end() {
+        let row = serde_json::from_value(json!({
+            "name": "m", "enabled": true, "hook_point": "output", "enforcement_mode": "monitor",
+            "kind": "keyword", "patterns": [{"kind": "literal", "value": "secret"}],
+        }))
+        .unwrap();
+        let rows = aisix_core::snapshot::ResourceTable::new();
+        rows.insert(aisix_core::ResourceEntry::new("g", row, 1));
+        let chain = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+            &rows,
+            None,
+            &Default::default(),
+        ));
+        let mut relay = OutputRelay::new(&chain, "a").unwrap();
+        let long = "a ".repeat(crate::token_estimate::OUTPUT_ACCUMULATION_CAP / 2);
+        run(
+            &mut relay,
+            &[
+                status("working", &long),
+                status("working", "a secret"),
+                status("completed", "done"),
+            ],
+        )
+        .await;
+        assert_eq!(relay.take_findings().hits.len(), 1);
     }
 
     /// A resubscribed stream opens with the task so far.

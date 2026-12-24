@@ -3285,7 +3285,7 @@ fn parse_responses_terminal_usage(json: &Value) -> Option<ResponseUsage> {
         .flatten()
 }
 
-fn is_terminal_response_event(json: &Value) -> bool {
+pub(crate) fn is_terminal_response_event(json: &Value) -> bool {
     matches!(
         json.get("type").and_then(|t| t.as_str()),
         Some("response.completed" | "response.incomplete" | "response.failed")

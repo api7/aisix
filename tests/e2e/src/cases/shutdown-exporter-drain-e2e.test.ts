@@ -122,6 +122,9 @@ async function startBatchUpstream(): Promise<BatchUpstream> {
       if (req.method === "POST" && path === "/v1/files") {
         return json({ id: "file-drain-in", object: "file", purpose: "batch", filename: "in.jsonl" });
       }
+      if (req.method === "GET" && path === "/v1/files/file-drain-in/content") {
+        return res.end('{"custom_id":"r1","method":"POST","url":"/v1/chat/completions"}\n');
+      }
       if (req.method === "POST" && path === "/v1/batches") {
         return json({ id: "batch_drain", object: "batch", status: "validating", input_file_id: "file-drain-in" });
       }
