@@ -71,6 +71,7 @@ dependencies = [
  "aisix-provider-openai",
  "aisix-proxy",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "bytes",
  "chrono",
@@ -101,6 +102,7 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
 ]

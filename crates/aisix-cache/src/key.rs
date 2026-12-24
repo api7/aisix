@@ -5,13 +5,35 @@
 //! id, deadlines, the caller's ApiKey, custom headers) is excluded so
 //! two callers asking the same question hit the same entry.
 //!
-//! Hash function is `std::hash::DefaultHasher` (SipHash-1-3, u64). For an
-//! in-memory exact-match cache that's fine: collisions over the bounded
-//! request space are exceedingly rare, and a stronger hash would be a
-//! single-line drop-in if we ever need it.
+//! The hash is SHA-256: a caller chooses most of the hashed input, so an
+//! entry must not be reachable from a request that merely collides with the
+//! one that stored it.
 
 use aisix_gateway::{ChatFormat, ChatMessage, Role};
+use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
+
+/// [`Hasher`] over SHA-256, read back whole with [`Self::hex`].
+#[derive(Default)]
+pub(crate) struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    pub(crate) fn hex(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+impl Hasher for Sha256Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Required by the trait; the fingerprints never read the short form.
+    fn finish(&self) -> u64 {
+        let digest = self.0.clone().finalize();
+        u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+    }
+}
 
 /// Version of the stored entry's serialized form, hashed into every key and
 /// scope fingerprint. Bump it whenever that form changes: an entry another
@@ -101,11 +123,11 @@ impl CacheKey {
         self
     }
 
-    /// Hex-encoded u64 hash, used as the cache backend's lookup key.
+    /// Hex-encoded SHA-256, used as the cache backend's lookup key.
     pub fn fingerprint(&self) -> String {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Sha256Hasher::default();
         self.hash(&mut h);
-        format!("{:016x}", h.finish())
+        h.hex()
     }
 
     /// Fingerprint of everything EXCEPT the messages — the semantic
@@ -115,9 +137,9 @@ impl CacheKey {
     /// embedding similarity. This is what keeps a tool-calling request
     /// from ever being answered by a similar-but-toolless entry.
     pub fn scope_fingerprint(&self) -> String {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Sha256Hasher::default();
         self.hash_scope(&mut h);
-        format!("{:016x}", h.finish())
+        h.hex()
     }
 
     /// Hash the non-message fields. Shared by [`Hash`] and
@@ -129,6 +151,7 @@ impl CacheKey {
         self.temperature_milli.hash(state);
         self.top_p_milli.hash(state);
         self.max_tokens.hash(state);
+        self.extras.len().hash(state);
         for (k, v) in &self.extras {
             k.hash(state);
             v.hash(state);
@@ -501,11 +524,13 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_16_hex_chars() {
+    fn fingerprints_are_whole_sha256_digests() {
         let f = req("m", vec![ChatMessage::user("hi")], None);
-        let fp = CacheKey::from_request(&f).fingerprint();
-        assert_eq!(fp.len(), 16);
-        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        let key = CacheKey::from_request(&f);
+        for fp in [key.fingerprint(), key.scope_fingerprint()] {
+            assert_eq!(fp.len(), 64);
+            assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 
     /// Tools / response_format / seed all arrive through `ChatFormat::extra`.

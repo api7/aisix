@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 moka.workspace = true
+sha2.workspace = true
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]
