@@ -657,17 +657,11 @@ mod tests {
         (out, logged)
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
         let (private_pem, _) = test_key_pair();
-        let endpoint = refused_url("/token");
+        let endpoint = "http://127.0.0.1:1/token".to_string();
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(endpoint.clone());
         let sa = sample_sa(&private_pem, &endpoint);
         let (result, logged) = capture_logs(minter.get_token(&sa)).await;

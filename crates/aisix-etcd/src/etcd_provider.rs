@@ -573,12 +573,14 @@ mod tests {
         Some(ConnectOptions::new().with_user("root", "rootpw"))
     }
 
-    /// An address nothing is listening on: every dial is refused.
-    async fn closed_endpoint() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}")
+    /// An address that refuses every dial until the returned socket listens.
+    /// Holding the bound socket keeps the port from being handed to another
+    /// test in the meantime.
+    fn reserved_endpoint() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
     }
 
     /// An etcd that answers every call with one gRPC status and nothing
@@ -618,7 +620,7 @@ mod tests {
         // — and the boot path exited on it. An unauthenticated
         // deployment, whose connect performs no I/O, has always started
         // and waited. Both must wait.
-        let endpoint = closed_endpoint().await;
+        let endpoint = "http://127.0.0.1:1".to_string();
         let started = std::time::Instant::now();
         let provider = tokio::time::timeout(
             Duration::from_secs(5),
@@ -647,9 +649,7 @@ mod tests {
         // abandoned. Nothing about the provider has to be rebuilt for the
         // gateway to pick etcd up once it answers — which is what lets
         // the supervisor's retry loop bind a configuration on its own.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (socket, addr) = reserved_endpoint();
         let provider = EtcdConfigProvider::connect(
             &[format!("http://{addr}")],
             "/aisix",
@@ -667,7 +667,7 @@ mod tests {
         // The endpoint comes back — as a server that refuses the
         // credentials, which is an answer, and so proves the dial was
         // re-attempted rather than short-circuited by the first failure.
-        let server = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let server = socket.listen(1024).unwrap();
         tokio::spawn(async move {
             while let Ok((socket, _)) = server.accept().await {
                 tokio::spawn(async move {
@@ -854,9 +854,7 @@ mod tests {
         //
         // The endpoint is refused at connect time and only becomes the
         // silent one afterwards, so the dial under test is the read's.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (socket, addr) = reserved_endpoint();
         let provider = EtcdConfigProvider::connect(
             &[format!("http://{addr}")],
             "/aisix",
@@ -867,7 +865,7 @@ mod tests {
         .await
         .expect("an unreachable etcd must not fail the boot");
 
-        serve_silently(tokio::net::TcpListener::bind(addr).await.unwrap());
+        serve_silently(socket.listen(1024).unwrap());
 
         let err = tokio::time::timeout(Duration::from_secs(10), provider.load_all())
             .await

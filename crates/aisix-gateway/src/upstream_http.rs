@@ -1189,19 +1189,12 @@ mod tests {
     /// made AISIX-Cloud#1122 undiagnosable from the logs.
     #[tokio::test]
     async fn real_transport_error_names_the_root_cause() {
-        // Bind an ephemeral loopback port and immediately release it, so the
-        // connect is refused straight away without assuming any fixed port
-        // is free (no timeout, no external network needed).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        drop(listener);
-
         let client = client_builder().build().expect("client builds");
         let err = client
-            .get(format!("http://{addr}/v1/chat/completions"))
+            .get("http://127.0.0.1:1/v1/chat/completions")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
 
         let top_level = err.to_string();
         let with_causes = transport_error_message(&err);

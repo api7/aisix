@@ -1333,9 +1333,7 @@ managed:
     #[tokio::test]
     async fn a_failed_heartbeat_logs_its_cause() {
         let dir = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/dp/heartbeat", listener.local_addr().unwrap());
-        drop(listener);
+        let url = "http://127.0.0.1:1/dp/heartbeat".to_string();
         let cfg = cfg_with_bundle(url, write_test_bundle(dir.path()));
         let (_keep, mut cancel) = watch::channel(false);
         // The first tick fires at once; `run` never returns on its own.

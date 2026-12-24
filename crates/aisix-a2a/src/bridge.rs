@@ -1032,15 +1032,9 @@ mod tests {
         assert!(!detail.contains("314159265358979"), "{detail}");
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     #[tokio::test]
     async fn a_transport_failure_carries_a_safe_cause_and_a_detailed_diagnostic() {
-        let bridge = bridge_at(&refused_url("/a2a"));
+        let bridge = bridge_at("http://127.0.0.1:1/a2a");
         let err = bridge
             .send(&serde_json::json!({}))
             .await

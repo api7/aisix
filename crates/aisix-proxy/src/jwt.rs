@@ -1534,10 +1534,9 @@ mod tests {
     /// `jwks_unavailable`. It has to say what went wrong.
     #[tokio::test]
     async fn a_failed_fetch_names_its_transport_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
-        drop(listener);
-        let err = fetch_json(&url).await.expect_err("nothing listens");
+        let err = fetch_json("http://127.0.0.1:1/jwks")
+            .await
+            .expect_err("nothing listens on port 1");
         assert!(err.to_lowercase().contains("refused"), "{err}");
     }
 

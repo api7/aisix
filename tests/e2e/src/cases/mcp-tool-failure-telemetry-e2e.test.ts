@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   metricDelta,
+  pickFreePort,
   SeedClient,
   scrapeMetrics,
   slsLogsFor,
@@ -153,7 +153,7 @@ describe.each(["full", "metadata_only"] as const)(
         enabled: true,
         timeout_ms: 500,
       });
-      const closedPort = await unusedPort();
+      const closedPort = await pickFreePort();
       await seed.update("mcp_servers", randomUUID(), {
         name: "gone",
         url: `http://127.0.0.1:${closedPort}/mcp`,
@@ -579,11 +579,3 @@ describe.each(["full", "metadata_only"] as const)(
     });
   },
 );
-
-async function unusedPort(): Promise<number> {
-  const server = createTcpServer();
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const port = (server.address() as { port: number }).port;
-  await new Promise((r) => server.close(r));
-  return port;
-}

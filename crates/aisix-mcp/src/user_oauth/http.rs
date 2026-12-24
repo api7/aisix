@@ -142,16 +142,10 @@ mod tests {
     /// caller is only told "unavailable".
     #[tokio::test]
     async fn a_failed_request_logs_its_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/token?access_token=tok-LEAK",
-            listener.local_addr().unwrap()
-        );
-        drop(listener);
         let (result, logged) = crate::token_exchange::test_logs::capture_logs(send(
             "srv",
             Gate::Configured,
-            &url,
+            "http://127.0.0.1:1/token?access_token=tok-LEAK",
             Duration::from_secs(5),
             |client, url| client.get(url),
         ))
