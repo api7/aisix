@@ -24,7 +24,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use aisix_core::{RateLimit, RateLimitWindowType};
+use aisix_core::models::RateLimitPolicy;
+use aisix_core::{RateLimit, RateLimitWindowType, ResourceEntry};
 
 use crate::clock::Clock;
 use crate::error::RateLimitError;
@@ -178,6 +179,8 @@ impl Limiter {
             refresh_task,
             lease_loss,
             exclude_estimated: false,
+            layer: "",
+            policy: None,
             committed: false,
         })
     }
@@ -297,6 +300,9 @@ pub struct Reservation {
     lease_loss: tokio::sync::watch::Sender<bool>,
     /// Whether an estimated [`TokenCharge`] counts as zero here.
     exclude_estimated: bool,
+    /// Which limit this is, for a refusal reported after the reservation.
+    layer: &'static str,
+    policy: Option<Arc<ResourceEntry<RateLimitPolicy>>>,
     committed: bool,
 }
 
@@ -322,6 +328,30 @@ impl Reservation {
     pub fn excluding_estimated(mut self, exclude: bool) -> Self {
         self.exclude_estimated = exclude;
         self
+    }
+
+    /// Name the limit this reservation counts against, for a later
+    /// [`MultiReservation::check_tokens`] refusal.
+    pub fn for_limit(
+        mut self,
+        layer: &'static str,
+        policy: Option<Arc<ResourceEntry<RateLimitPolicy>>>,
+    ) -> Self {
+        self.layer = layer;
+        self.policy = policy;
+        self
+    }
+
+    pub fn layer(&self) -> &'static str {
+        self.layer
+    }
+
+    pub fn policy(&self) -> Option<&ResourceEntry<RateLimitPolicy>> {
+        self.policy.as_deref()
+    }
+
+    fn limits_tokens(&self) -> bool {
+        self.limits.tpm.is_some() || self.limits.tpd.is_some()
     }
 
     /// Post-deduct phase. Records the actual token cost against TPM/TPD
@@ -389,6 +419,35 @@ impl MultiReservation {
         for r in self.reservations {
             r.commit_tokens(charge).await;
         }
+    }
+
+    /// Whether any layer carries a token limit.
+    pub fn limits_tokens(&self) -> bool {
+        self.reservations.iter().any(Reservation::limits_tokens)
+    }
+
+    /// Charge tokens to every layer while keeping the reservation, for a
+    /// call that reports usage more than once. The final
+    /// [`Self::commit_tokens`] then takes only what was not charged here.
+    pub fn add_tokens(&self, charge: TokenCharge) {
+        for r in &self.reservations {
+            let tokens = charge.counted(r.exclude_estimated);
+            if tokens > 0 {
+                r.store.add_tokens(&r.key, tokens, r.window_type);
+            }
+        }
+    }
+
+    /// The first layer whose token window has reached its cap, if any.
+    /// Counts nothing.
+    pub async fn check_tokens(&self) -> Result<(), (RateLimitError, &Reservation)> {
+        for r in self.reservations.iter().filter(|r| r.limits_tokens()) {
+            r.store
+                .check_tokens(&r.key, &r.limits, &r.member)
+                .await
+                .map_err(|e| (e, r))?;
+        }
+        Ok(())
     }
 
     /// Return owned keys for post-stream token accounting.
@@ -1688,5 +1747,32 @@ mod tests {
         let _fresh = limiter.pre_commit("k", &l).await.unwrap();
         old.refund().await;
         assert!(limiter.pre_commit("k", &l).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_session_charges_and_checks_tokens_without_counting_requests() {
+        let limiter = Limiter::local_with_clock(TestClock::new(0));
+        let limits = RateLimit {
+            rpm: Some(2),
+            tpm: Some(10),
+            concurrency: Some(2),
+            ..Default::default()
+        };
+        let session = MultiReservation::new(vec![limiter.pre_commit("k", &limits).await.unwrap()]);
+        for _ in 0..5 {
+            assert!(session.check_tokens().await.is_ok());
+        }
+        session.add_tokens(TokenCharge::reported(12));
+        let (err, _) = session.check_tokens().await.unwrap_err();
+        assert_eq!(err.detail().dimension, "tpm");
+        let status = limiter.peek("k", &limits).await.unwrap();
+        assert_eq!(
+            (status.rpm_used, status.tpm_used, status.in_flight),
+            (1, 12, 1)
+        );
+
+        session.commit_tokens(TokenCharge::NONE).await;
+        let status = limiter.peek("k", &limits).await.unwrap();
+        assert_eq!((status.tpm_used, status.in_flight), (12, 0));
     }
 }

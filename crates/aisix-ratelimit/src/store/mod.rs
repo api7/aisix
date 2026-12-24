@@ -173,6 +173,28 @@ pub trait RateStore: Send + Sync + 'static {
         member: &str,
     ) -> Result<AcquireStamp, RateLimitError>;
 
+    /// Refuse when a token window of `limits` has reached its cap, as
+    /// [`Self::acquire`] would, and count nothing: no request, no slot.
+    async fn check_tokens(
+        &self,
+        key: &str,
+        limits: &RateLimit,
+        member: &str,
+    ) -> Result<(), RateLimitError> {
+        let tokens_only = RateLimit {
+            tpm: limits.tpm,
+            tpd: limits.tpd,
+            window_type: limits.window_type,
+            ..RateLimit::default()
+        };
+        let stamp = self.acquire(key, &tokens_only, member).await?;
+        // A per-process store counts every acquire as in flight.
+        if !stamp.shared {
+            self.refund(key, &tokens_only, member, stamp).await;
+        }
+        Ok(())
+    }
+
     /// Undo one successful acquire: decrement by one every request window
     /// `limits` counts, in the window / sub-bucket `stamp` names, and
     /// release `member`'s concurrency slot. A window that has rolled since

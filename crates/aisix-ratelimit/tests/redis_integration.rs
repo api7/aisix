@@ -285,6 +285,35 @@ async fn token_usage_is_shared_across_replicas() {
     );
 }
 
+/// A session's token check reads the shared counters and takes nothing: no
+/// request and no concurrency slot, on either replica.
+#[tokio::test]
+async fn a_token_check_counts_nothing_on_the_shared_backend() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let a = store(&url).await;
+    let b = store(&url).await;
+    let key = unique_key("token-check");
+    let limits = RateLimit {
+        rpm: Some(1),
+        tpm: Some(10),
+        concurrency: Some(1),
+        ..rl()
+    };
+    for _ in 0..3 {
+        a.check_tokens(&key, &limits, "a-1").await.expect("unspent");
+    }
+    b.acquire(&key, &limits, "b-1")
+        .await
+        .expect("the checks took neither the request nor the slot");
+    b.commit(&key, 10, "b-1", FIXED).await;
+    a.check_tokens(&key, &limits, "a-1")
+        .await
+        .expect_err("spent on the other replica");
+}
+
 /// #950: the shared backend must draw the boundary where the local one
 /// does. Committed usage landing EXACTLY on the token cap is a spent
 /// budget, so the next request — on any replica — is refused. A `>` here
