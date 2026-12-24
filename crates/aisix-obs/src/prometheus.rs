@@ -1,14 +1,15 @@
 //! Per-series storage keeps scrape work off the recording path. Labels are
-//! escaped once on the first scrape; histogram samples use a concurrent queue
-//! and the exporter's existing distribution/quantile implementation.
+//! escaped once on the first scrape; histogram samples use a concurrent queue,
+//! then the exporter's histogram or the rolling summary below.
 
 use std::{
     collections::HashMap,
     fmt::Write,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
 
 use crossbeam_queue::SegQueue;
@@ -18,9 +19,9 @@ use metrics::{
 };
 use metrics_exporter_prometheus::{
     formatting::{sanitize_label_key, sanitize_metric_name, write_help_line, write_type_line},
-    Distribution, DistributionBuilder,
+    DistributionBuilder,
 };
-use metrics_util::registry::Registry;
+use metrics_util::{registry::Registry, storage::Summary, Quantile};
 use quanta::Instant;
 
 struct Labels {
@@ -125,11 +126,128 @@ impl GaugeFn for Scalar {
     }
 }
 
+/// Relative error of a summary's quantiles. A sketch has one counter for every
+/// range of values that a single estimate can stand for at this error, from
+/// its fastest sample to its slowest, so accuracy is paid for in memory:
+/// samples a hundredfold apart take 2 KiB at 1%, and 180 KiB at the 0.01% the
+/// exporter's own summary is fixed to.
+const SUMMARY_ERROR: f64 = 0.01;
+/// Most counters one sketch may have. At [`SUMMARY_ERROR`] they cover 17
+/// orders of magnitude, so latencies never reach the limit.
+const SUMMARY_MAX_COUNTERS: u32 = 2048;
+/// Samples closer to zero than this count as zero.
+const SUMMARY_MIN_VALUE: f64 = 1.0e-9;
+/// How long one window takes samples.
+const SUMMARY_WINDOW: Duration = Duration::from_secs(20);
+/// How many windows the quantiles cover.
+const SUMMARY_WINDOWS: u32 = 3;
+
+fn empty_sketch() -> Summary {
+    Summary::new(SUMMARY_ERROR, SUMMARY_MAX_COUNTERS, SUMMARY_MIN_VALUE)
+}
+
+/// Quantiles over the last [`SUMMARY_WINDOWS`] windows, and the sum and count
+/// of every sample since the series began.
+///
+/// Windows begin and expire exactly when those of the exporter's
+/// `RollingSummary` do. That type is not used because its accuracy cannot be
+/// set, and because it holds expired windows until the series' next sample.
+/// The default labels name the API key, so most series belong to a key that
+/// is idle or deleted, and would hold theirs for good.
+#[derive(Default)]
+struct RollingSummary {
+    /// Newest first, a whole number of windows apart.
+    windows: Vec<Window>,
+    sum: f64,
+    count: u64,
+}
+
+struct Window {
+    begin: Instant,
+    samples: Summary,
+}
+
+impl RollingSummary {
+    fn add(&mut self, value: f64, at: Instant) {
+        self.sum += value;
+        self.count += 1;
+        if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| at >= window.begin && at < window.begin + SUMMARY_WINDOW)
+        {
+            window.samples.add(value);
+            return;
+        }
+        self.expire(at);
+        let begin = match self.windows.first() {
+            None => at,
+            // Too late for the window it belonged to; it still counts above.
+            Some(newest) if at < newest.begin => return,
+            Some(newest) => {
+                let mut begin = newest.begin + SUMMARY_WINDOW;
+                while at >= begin + SUMMARY_WINDOW {
+                    begin += SUMMARY_WINDOW;
+                }
+                begin
+            }
+        };
+        let mut samples = empty_sketch();
+        samples.add(value);
+        self.windows.insert(0, Window { begin, samples });
+    }
+
+    /// Drop the windows that are over by `now`, and their memory.
+    fn expire(&mut self, now: Instant) {
+        self.windows
+            .retain(|window| now.duration_since(window.begin) < SUMMARY_WINDOW * SUMMARY_WINDOWS);
+        if self.windows.is_empty() {
+            self.windows = Vec::new();
+        }
+    }
+
+    /// The samples of every window held, in one sketch.
+    fn merged(&self) -> Summary {
+        let mut merged = empty_sketch();
+        for window in &self.windows {
+            merged
+                .merge(&window.samples)
+                .expect("sketches share one configuration");
+        }
+        merged
+    }
+}
+
+/// What a series' samples accumulate into.
+enum Distribution {
+    Histogram(metrics_util::storage::Histogram),
+    Summary(RollingSummary, Arc<Vec<Quantile>>),
+}
+
+impl Distribution {
+    fn record_samples(&mut self, samples: &[(f64, Instant)]) {
+        match self {
+            Self::Histogram(histogram) => {
+                histogram.record_many(samples.iter().map(|(value, _)| value));
+            }
+            Self::Summary(summary, _) => {
+                for (value, at) in samples {
+                    summary.add(*value, *at);
+                }
+            }
+        }
+    }
+}
+
 struct DistributionSeries {
     labels: Labels,
     kind: &'static str,
     pending: SegQueue<(f64, Instant)>,
     distribution: Mutex<Distribution>,
+    /// Whether a summary has windows left to expire, for upkeep to read
+    /// without the lock. Written under it; a stale read only leaves the
+    /// windows to the next pass.
+    holds_windows: AtomicBool,
 }
 
 impl HistogramFn for DistributionSeries {
@@ -139,6 +257,8 @@ impl HistogramFn for DistributionSeries {
 }
 
 impl DistributionSeries {
+    /// Move the queued samples into the distribution, and let go of the
+    /// windows that have expired.
     fn drain(&self, distribution: &mut Distribution) {
         // Bound this drain to the current backlog so ongoing writers cannot
         // keep a scrape busy indefinitely. New samples stay queued for next time.
@@ -157,10 +277,18 @@ impl DistributionSeries {
         if !samples.is_empty() {
             distribution.record_samples(&samples);
         }
+        if let Distribution::Summary(summary, _) = distribution {
+            summary.expire(Instant::now());
+            self.holds_windows
+                .store(!summary.windows.is_empty(), Ordering::Relaxed);
+        }
     }
 
     fn upkeep(&self) {
-        if self.pending.is_empty() {
+        // Nearly every series is idle at any moment, and there can be
+        // hundreds of thousands: one with nothing queued and nothing left to
+        // expire costs these loads and no lock.
+        if self.pending.is_empty() && !self.holds_windows.load(Ordering::Relaxed) {
             return;
         }
         let mut distribution = self.distribution.lock().expect("metric distribution");
@@ -171,17 +299,17 @@ impl DistributionSeries {
         let mut distribution = self.distribution.lock().expect("metric distribution");
         self.drain(&mut distribution);
         let (sum, count) = match &*distribution {
-            Distribution::Summary(summary, quantiles, sum) => {
-                let snapshot = summary.snapshot(Instant::now());
+            Distribution::Summary(summary, quantiles) => {
+                let samples = summary.merged();
                 for quantile in quantiles.iter() {
                     self.labels.write(
                         output,
                         None,
                         Some(("quantile", &quantile.value().to_string())),
-                        snapshot.quantile(quantile.value()).unwrap_or(0.0),
+                        samples.quantile(quantile.value()).unwrap_or(0.0),
                     );
                 }
-                (*sum, summary.count() as u64)
+                (summary.sum, summary.count)
             }
             Distribution::Histogram(histogram) => {
                 for (bound, count) in histogram.buckets() {
@@ -273,10 +401,15 @@ impl metrics_util::registry::Storage<Key> for Storage {
         Arc::new(Scalar::new(key))
     }
     fn histogram(&self, key: &Key) -> Self::Histogram {
-        let distribution = self.distributions.get_distribution(key.name());
-        let kind = match &distribution {
-            Distribution::Histogram(_) => "histogram",
-            Distribution::Summary(..) => "summary",
+        let (distribution, kind) = match self.distributions.get_distribution(key.name()) {
+            metrics_exporter_prometheus::Distribution::Histogram(histogram) => {
+                (Distribution::Histogram(histogram), "histogram")
+            }
+            // Only the quantiles to expose are taken from the builder.
+            metrics_exporter_prometheus::Distribution::Summary(_, quantiles, _) => (
+                Distribution::Summary(RollingSummary::default(), quantiles),
+                "summary",
+            ),
         };
         self.generation[2].fetch_add(1, Ordering::Release);
         Arc::new(DistributionSeries {
@@ -284,6 +417,7 @@ impl metrics_util::registry::Storage<Key> for Storage {
             kind,
             pending: SegQueue::new(),
             distribution: Mutex::new(distribution),
+            holds_windows: AtomicBool::new(false),
         })
     }
 }
@@ -554,6 +688,39 @@ mod tests {
         lines
     }
 
+    /// The same lines as the exporter library's own recorder, except that a
+    /// quantile between the minimum and the maximum may differ by 1%.
+    ///
+    /// Those are estimates, and the two sketches are built to a different
+    /// accuracy: within 1% of the sample a quantile stands for here, within
+    /// 0.01% there. Comparing their text would pin the library's accuracy,
+    /// and the memory it costs. The minimum, the maximum and the 0 of an
+    /// expired window are not estimates and still have to match.
+    fn assert_same_exposition(ours: &str, library: &str) {
+        let (ours, library) = (lines(ours), lines(library));
+        assert_eq!(ours.len(), library.len(), "{ours:#?}\n{library:#?}");
+        for (ours, library) in ours.into_iter().zip(library) {
+            let estimated = ["0.5", "0.9", "0.95", "0.99", "0.999"]
+                .iter()
+                .any(|quantile| library.contains(&format!("quantile=\"{quantile}\"")));
+            if !estimated {
+                assert_eq!(ours, library);
+                continue;
+            }
+            let ((ours, value), (library, expected)) = (
+                ours.rsplit_once(' ').unwrap(),
+                library.rsplit_once(' ').unwrap(),
+            );
+            assert_eq!(ours, library);
+            let (value, expected): (f64, f64) = (value.parse().unwrap(), expected.parse().unwrap());
+            // 1% here on top of the library's own 0.01%.
+            assert!(
+                (value - expected).abs() <= expected * 0.0102,
+                "{ours}: {value} is not within 1% of {expected}"
+            );
+        }
+    }
+
     /// A registry big enough that a body built in one piece is what this
     /// deployment cannot afford. What must hold: the pieces concatenate
     /// to the exposition, none of them is bigger than the target
@@ -821,10 +988,7 @@ mod tests {
                 }
                 recorder.run_upkeep();
                 reference.handle().run_upkeep();
-                assert_eq!(
-                    lines(&recorder.render()),
-                    lines(&reference.handle().render())
-                );
+                assert_same_exposition(&recorder.render(), &reference.handle().render());
             }
             time.increment(Duration::from_secs(81));
             assert_eq!(
@@ -834,6 +998,70 @@ mod tests {
             assert!(recorder
                 .render()
                 .contains("duration_count{model=\"a\\\\b\\\"c\\nd\",member=\"成员\"} 20"));
+        });
+    }
+
+    /// Upkeep of a series that gets no more samples lets go of each window
+    /// when the library stops counting it, and not before.
+    #[test]
+    fn a_quiet_series_loses_each_window_when_it_expires() {
+        let (clock, time) = quanta::Clock::mock();
+        time.increment(Duration::from_secs(3600));
+        quanta::with_clock(&clock, || {
+            let recorder = Recorder::new(distributions());
+            let reference = PrometheusBuilder::new().build_recorder();
+            let metadata = Metadata::new("test", metrics::Level::INFO, None);
+            // At 0, 25 and 50 s. A window starts a whole number of windows
+            // after the first, not at its first sample: at 0, 20 and 40 s.
+            for (delay, value) in [(0, 1.0), (25, 2.0), (25, 3.0)] {
+                time.increment(Duration::from_secs(delay));
+                for sink in [&recorder as &dyn MetricsRecorder, &reference] {
+                    sink.register_histogram(&Key::from_name("duration"), &metadata)
+                        .record(value);
+                }
+                recorder.run_upkeep();
+            }
+            // So they expire at 60, 80 and 100 s.
+            let mut held = Vec::new();
+            for _ in 0..11 {
+                time.increment(Duration::from_secs(5));
+                recorder.run_upkeep();
+                // Counted before the scrape, which expires windows as well.
+                let series = recorder.series().distributions[0].clone();
+                held.push(match &*series.distribution.lock().unwrap() {
+                    Distribution::Summary(summary, _) => summary.windows.len(),
+                    Distribution::Histogram(_) => unreachable!("no buckets are configured"),
+                });
+                assert_same_exposition(&recorder.render(), &reference.handle().render());
+            }
+            assert_eq!(held, [3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0]);
+        });
+    }
+
+    /// Upkeep visits every series there is, and nearly all of them are idle.
+    #[test]
+    fn upkeep_skips_an_idle_series_without_locking_it() {
+        let (clock, time) = quanta::Clock::mock();
+        time.increment(Duration::from_secs(3600));
+        quanta::with_clock(&clock, || {
+            let recorder = Recorder::new(distributions());
+            let metadata = Metadata::new("test", metrics::Level::INFO, None);
+            recorder
+                .register_histogram(&Key::from_name("duration"), &metadata)
+                .record(1.0);
+            recorder.run_upkeep();
+            time.increment(SUMMARY_WINDOW * SUMMARY_WINDOWS);
+            recorder.run_upkeep();
+
+            // Taking a poisoned lock panics.
+            let series = recorder.series().distributions[0].clone();
+            std::thread::spawn(move || {
+                let _held = series.distribution.lock().unwrap();
+                panic!("poison the lock");
+            })
+            .join()
+            .unwrap_err();
+            recorder.run_upkeep();
         });
     }
 
