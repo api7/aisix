@@ -87,6 +87,7 @@ function postUnfinished(
         let body = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => (body += chunk));
+        res.on("error", reject);
         res.on("end", () => {
           req.destroy();
           resolve({ status: res.statusCode, body });
@@ -300,10 +301,13 @@ describe("auth baseline e2e: missing/malformed/unknown bearer all fail closed", 
     await noAuthRes.text();
   });
 
-  test.each(BODY_ENDPOINTS)(
+  test.for(BODY_ENDPOINTS)(
     "POST %s: a refused key is answered before the body is complete",
-    async (path) => {
-      if (!etcdReachable || !app || !upstream) return;
+    async (path, ctx) => {
+      if (!etcdReachable || !app || !upstream) {
+        ctx.skip();
+        return;
+      }
 
       const upstreamHitsBefore = upstream.receivedRequests.length;
       const refused: Array<Record<string, string>> = [
