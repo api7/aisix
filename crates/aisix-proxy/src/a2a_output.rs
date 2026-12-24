@@ -10,8 +10,8 @@
 //! Events go out in the order they came, so one with nothing to screen waits
 //! only behind a held one.
 //!
-//! An artifact is complete once its last chunk or its replacement arrives, and
-//! at every event that ends the stream: a client reads no further than that,
+//! An artifact is complete once its last chunk or its replacement arrives, when
+//! its update carries neither flag, and at every event that ends the stream: a client reads no further than that,
 //! and an agent may leave the connection open behind it.
 
 use std::collections::BTreeMap;
@@ -306,7 +306,7 @@ struct OpenArtifact {
     /// The end of the text the client has received.
     tail: String,
     /// None of its text is held: it was released at the end of the stream, or
-    /// arrived in a task. A chunk that continues it is read behind `tail`.
+    /// arrived whole. A chunk that continues it is read behind `tail`.
     resumes: bool,
 }
 
@@ -488,6 +488,7 @@ impl OutputRelay {
         let mut out = Vec::new();
         let content = result_content(&event);
         let mut whole = content.whole;
+        let mut complete = content.artifacts;
         let mut channel = None;
         if let Some(chunk) = content.chunk {
             let replaced = !chunk.append && self.open.remove(&chunk.artifact_id).is_some();
@@ -498,7 +499,10 @@ impl OutputRelay {
             }
             match self.channel_of(&chunk) {
                 Some(open) => channel = Some((open, chunk)),
-                None if !chunk.texts.is_empty() => whole.push(Content::Text(chunk.texts)),
+                None if !chunk.texts.is_empty() => {
+                    complete.push((chunk.artifact_id, chunk.texts.clone()));
+                    whole.push(Content::Text(chunk.texts));
+                }
                 None => {}
             }
         }
@@ -507,7 +511,7 @@ impl OutputRelay {
                 return self.refuse(out, block, Some(event));
             }
         }
-        for (id, texts) in content.artifacts {
+        for (id, texts) in complete {
             self.adopt(id, pieces_of(&event, &texts).concat());
         }
         let frame_channel = channel.as_ref().map(|(name, _)| name.as_str());
@@ -601,7 +605,7 @@ impl OutputRelay {
         self.open.values().any(|open| !open.resumes)
     }
 
-    /// `text` is what a task the client is about to receive carries of the
+    /// `text` is what the event about to go out carries whole of the
     /// artifact `id`, which a later event may append to. It replaces whatever
     /// the artifact held so far.
     fn adopt(&mut self, id: String, text: String) {
@@ -1140,6 +1144,54 @@ mod tests {
         assert!(refused.error.is_guardrail_block());
         assert_eq!(texts(&refused.withheld), "it is topsecret stuff");
         assert!(relay.ran());
+    }
+
+    /// The plain form: neither `append` nor `lastChunk`.
+    fn plain(id: &str, text: &str) -> Value {
+        json!({"result": {"kind": "artifact-update", "artifact": {
+            "artifactId": id, "parts": [{"kind": "text", "text": text}],
+        }}})
+    }
+
+    #[tokio::test]
+    async fn an_artifact_sent_in_one_plain_update_holds_nothing_up() {
+        let secret = || KeywordBlocklist::new(vec![KeywordRule::literal("topsecret")]);
+        for chain in [windowed(), chain(pii(262_144, false)), chain(secret())] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            let events = [
+                plain("r", "to alice"),
+                status("working", "one"),
+                plain("s", "it is top"),
+                status("working", "two"),
+            ];
+            let out = run(&mut relay, &events).await;
+            for (event, sent) in events.iter().zip(&out) {
+                assert_eq!(sent, std::slice::from_ref(event), "sent as it came");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_appended_to_a_plain_update_is_read_behind_it() {
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            let out = run(
+                &mut relay,
+                &[
+                    plain("r", "to alice"),
+                    chunk("r", "@corp.example!", true, true),
+                ],
+            )
+            .await;
+            assert!(!texts(&out[1]).contains("corp"), "{:?}", out[1]);
+        }
+        let secret = KeywordBlocklist::new(vec![KeywordRule::literal("topsecret")]);
+        let mut relay = OutputRelay::new(&chain(secret), "a").unwrap();
+        run(&mut relay, &[plain("r", "it is top")]).await;
+        let step = relay
+            .offer(chunk("r", "secret stuff", true, true), false, false)
+            .await;
+        assert!(step.events.is_empty() && step.refusal.is_some());
     }
 
     #[tokio::test]

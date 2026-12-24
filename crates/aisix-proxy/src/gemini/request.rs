@@ -19,12 +19,20 @@ fn present<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
     object.get(key).filter(|v| !v.is_null())
 }
 
-/// Every system instruction the body carries: each spelling is read, since
-/// each is forwarded.
-fn system_instructions(body: &Value) -> impl Iterator<Item = &Value> {
-    ["systemInstruction", "system_instruction"]
+/// Every spelling of a field the object carries, for a reader that must miss
+/// nothing: each is forwarded.
+fn spellings<'a>(
+    object: &'a Value,
+    camel: &'static str,
+    snake: &'static str,
+) -> impl Iterator<Item = &'a Value> {
+    [camel, snake]
         .into_iter()
-        .filter_map(|key| present(body, key))
+        .filter_map(move |key| present(object, key))
+}
+
+fn system_instructions(body: &Value) -> impl Iterator<Item = &Value> {
+    spellings(body, "systemInstruction", "system_instruction")
 }
 
 pub(super) fn number(value: &Value) -> Option<f64> {
@@ -153,6 +161,10 @@ fn content(blocks: Vec<Value>) -> Value {
 }
 
 pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str)> {
+    execution_slots(part).next()
+}
+
+fn execution_slots(part: &Value) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     [
         ("executableCode", "code"),
         ("executable_code", "code"),
@@ -160,7 +172,7 @@ pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str
         ("code_execution_result", "output"),
     ]
     .into_iter()
-    .find(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
+    .filter(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
 }
 
 pub(super) fn contents(body: &Value) -> &[Value] {
@@ -248,6 +260,15 @@ impl History<'_> {
                     call["extra_content"] = json!({"google":{"thought_signature":signature}});
                 }
                 calls.push(call);
+                // Read, not validated: the first spelling is the call.
+                for other in spellings(part, "functionCall", "function_call")
+                    .skip(1)
+                    .filter(|_| policy_view)
+                {
+                    let name = other["name"].as_str().unwrap_or_default();
+                    let args = present(other, "args").map_or_else(String::new, Value::to_string);
+                    calls.push(json!({"id":"","type":"function","function":{"name":name,"arguments":args}}));
+                }
             } else if let Some(result) = field(part, "functionResponse", "function_response") {
                 let name = string(result, "name")?;
                 let queue = self.pending.entry(name.into()).or_default();
@@ -276,6 +297,14 @@ impl History<'_> {
                     }
                 }
                 results.push(json!({"role":"tool","tool_call_id":id,"content":content(blocks)}));
+                for other in spellings(part, "functionResponse", "function_response")
+                    .skip(1)
+                    .filter(|_| policy_view)
+                    .filter_map(|other| present(other, "response"))
+                {
+                    let text = other.to_string();
+                    results.push(json!({"role":"tool","tool_call_id":"","content":text}));
+                }
             } else if let Some(text) = present(part, "text") {
                 let text = text
                     .as_str()
@@ -285,8 +314,8 @@ impl History<'_> {
                 } else {
                     blocks.push(json!({"type":"text","text":text}));
                 }
-            } else if let Some((key, child)) = execution_slot(part) {
-                if policy_view {
+            } else if execution_slot(part).is_some() {
+                for (key, child) in execution_slots(part).filter(|_| policy_view) {
                     if let Some(text) = part[key][child].as_str() {
                         execution_text.push('\n');
                         execution_text.push_str(text);
@@ -557,7 +586,7 @@ pub(crate) fn redact(
             }
         }
         for part in parts {
-            if let Some((key, child)) = execution_slot(part) {
+            for (key, child) in execution_slots(part).collect::<Vec<_>>() {
                 redact_value_strings(chain, dir, &mut part[key][child], &mut counts);
             }
             for (field, child) in [

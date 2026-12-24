@@ -56,7 +56,7 @@ const TASK = {
 const STREAMS: Record<string, Json[]> = {
   split: [
     { kind: "status-update", ...agentSays("working", "started") },
-    chunk("Write to ali"),
+    chunk("Write to ali", { append: false, lastChunk: false }),
     { kind: "status-update", ...agentSays("working", "halfway") },
     chunk("ce@corp.exa", { append: true }),
     chunk("mple today", { append: true, lastChunk: true }),
@@ -64,11 +64,17 @@ const STREAMS: Record<string, Json[]> = {
   ],
   "split-v1": [
     { statusUpdate: agentSays("TASK_STATE_WORKING", "started") },
-    v1Chunk("Write to ali"),
+    v1Chunk("Write to ali", { append: false, lastChunk: false }),
     { statusUpdate: agentSays("TASK_STATE_WORKING", "halfway") },
     v1Chunk("ce@corp.exa", { append: true }),
     v1Chunk("mple today", { append: true, lastChunk: true }),
     { statusUpdate: agentSays("TASK_STATE_COMPLETED", "done") },
+  ],
+  // An artifact delivered in one update with neither flag, on a stream the
+  // agent then keeps open.
+  plain: [
+    chunk("Write to plain@corp.example"),
+    { kind: "status-update", ...agentSays("working", "still going") },
   ],
   // A resubscribed stream opens with the task so far.
   snapshot: [
@@ -81,7 +87,7 @@ const STREAMS: Record<string, Json[]> = {
   ],
   blocked: [
     { kind: "status-update", ...agentSays("working", "started") },
-    chunk("the forbidden-"),
+    chunk("the forbidden-", { append: false, lastChunk: false }),
     chunk("codename is out", { append: true, lastChunk: true }),
     { kind: "status-update", final: true, ...agentSays("completed", "done") },
   ],
@@ -109,7 +115,7 @@ describe("a2a guardrails", () => {
           // An artifact never finished, on a stream never closed.
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.write(`data: ${envelope({ kind: "status-update", ...agentSays("working", "started") })}\n\n`);
-          res.write(`data: ${envelope(chunk("HELDWORDS and a good dozen more words that the agent had already written by then"))}\n\n`);
+          res.write(`data: ${envelope(chunk("HELDWORDS and a good dozen more words that the agent had already written by then", { lastChunk: false }))}\n\n`);
           return;
         }
         const stream = body.method === "message/send" ? undefined : STREAMS[script];
@@ -118,7 +124,7 @@ describe("a2a guardrails", () => {
           for (const { error, ...event } of stream) {
             res.write(`data: ${error ? JSON.stringify({ jsonrpc: "2.0", id: body.id, error, result: event }) : envelope(event)}\n\n`);
           }
-          return res.end();
+          return script === "plain" ? undefined : res.end();
         }
         res.writeHead(200, { "content-type": "application/json" });
         if (script === "error-and-result") {
@@ -273,6 +279,22 @@ describe("a2a guardrails", () => {
         expect(log.get("status_code")).toBe("200");
         expect(JSON.stringify([...log])).not.toContain("ce@corp");
       }
+    });
+
+    test(`${mode}: an artifact sent in one plain update is judged at once and holds no progress up`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const res = await fetch(`${app.proxyUrl}/a2a/worker`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "message/stream", params: { message: { role: "user", messageId: "m", parts: [text("plain")] } } }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const reader = res.body!.getReader();
+      let seen = "";
+      while (!seen.includes("still going")) seen += Buffer.from((await reader.read()).value!).toString("utf8");
+      await reader.cancel();
+      expect(seen).toContain(`Write to ${MASK}`);
+      expect(seen).not.toContain("plain@corp.example");
     });
 
     test(`${mode}: a chunk is read behind what the opening task carried`, async (ctx) => {

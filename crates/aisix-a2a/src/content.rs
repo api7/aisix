@@ -42,7 +42,9 @@ pub struct ArtifactChunk {
     /// The text continues what the artifact already carried, rather than
     /// replacing it.
     pub append: bool,
-    /// Nothing more will be appended.
+    /// The artifact is complete: marked as the last chunk, or sent with
+    /// neither `append` nor `lastChunk`, the form of an artifact delivered in
+    /// one update. A later update may append to it all the same.
     pub last: bool,
     /// The artifact's text parts, by pointer. May be empty.
     pub texts: Vec<String>,
@@ -92,7 +94,8 @@ fn read_payload(root: &Value, at: &str, out: &mut ResultContent) {
             .push((artifact_id(artifact), texts.map(|(p, _)| p).collect()));
     }
     for (i, message) in items(root, &format!("{at}/history")) {
-        // Only the agent's own messages: the user's are not its output.
+        // The user's messages repeat the caller's own input: an output rule
+        // reading them would refuse an answer for what was asked.
         let role = message.get("role").and_then(Value::as_str);
         if !matches!(role, Some("user" | "ROLE_USER")) {
             push_message(root, &format!("{at}/history/{i}"), &mut out.whole);
@@ -114,11 +117,11 @@ fn read_payload(root: &Value, at: &str, out: &mut ResultContent) {
             data => out.whole.push(data),
         }
     }
-    let flag = |key| payload.get(key).and_then(Value::as_bool) == Some(true);
+    let flag = |key| payload.get(key).and_then(Value::as_bool);
     out.chunk = Some(ArtifactChunk {
         artifact_id: artifact_id(artifact),
-        append: flag("append"),
-        last: flag("lastChunk"),
+        append: flag("append") == Some(true),
+        last: flag("lastChunk").unwrap_or_else(|| flag("append").is_none()),
         texts,
     });
 }

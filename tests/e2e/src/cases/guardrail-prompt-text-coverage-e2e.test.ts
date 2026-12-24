@@ -119,6 +119,28 @@ const CASES: Record<string, { path: string; body: object; fields: string[] }> = 
     body: { contents: [{ role: "user", parts: [{ text: null, inlineData: { mimeType: "image/png", data: "QUJD" } }] }], systemInstruction: null, system_instruction: { parts: [{ text: planted("SNAKE") }] } },
     fields: ["SNAKE"],
   },
+  "gemini: both spellings of the parts that carry calls and code": {
+    path: "/v1beta/models/gem:generateContent",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "hi" }] },
+        {
+          role: "model",
+          parts: [
+            { functionCall: { name: "f", args: { q: planted("CALLA") } }, function_call: { name: "f", args: { q: planted("CALLB") } } },
+            { executableCode: { language: "PYTHON", code: planted("CODEA") }, executable_code: { language: "PYTHON", code: planted("CODEB") } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "f", response: { r: planted("RESPA") } }, function_response: { name: "f", response: { r: planted("RESPB") } } },
+          ],
+        },
+      ],
+    },
+    fields: ["CALLA", "CALLB", "CODEA", "CODEB", "RESPA", "RESPB"],
+  },
   "gemini: both spellings of the system instruction": {
     path: "/v1beta/models/gem:generateContent",
     body: {
