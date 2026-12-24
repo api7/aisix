@@ -201,6 +201,47 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
     60_000,
   );
 
+  for (const [recursive, cases] of [
+    [true, [
+      ["203.0.113.7, unknown, 10.0.0.1", "10.0.0.1"], // stops where the chain is unreadable
+      ["198.51.100.1, 203.0.113.7,, 10.0.0.1,", "203.0.113.7"],
+      ["\u00e9, 203.0.113.7", "203.0.113.7"], // a byte outside ASCII spoils its own hop only
+      ["::ffff:203.0.113.7", "203.0.113.7"],
+      ["unknown", "127.0.0.1"],
+    ]],
+    [false, [
+      ["203.0.113.7, 10.0.0.1", "10.0.0.1"],
+      ["203.0.113.7, unknown", "127.0.0.1"],
+      ["203.0.113.7, ", "203.0.113.7"],
+    ]],
+  ] as [boolean, [string, string][]][]) {
+    test(`X-Forwarded-For is walked from the right, recursive: ${recursive}`, async (ctx) => {
+      if (!etcdReachable || !upstream || !otlp) return ctx.skip();
+      const app = await spawnApp({
+        realIp: { trusted_proxies: ["127.0.0.1/32", "10.0.0.0/8"], recursive },
+      });
+      apps.push(app);
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      await seed.createObservabilityExporter({
+        name: `mock-otlp-walk-${recursive}`, enabled: true, kind: "otlp_http", endpoint: otlp.url,
+      });
+      await seedRouting(seed, upstream);
+      await waitConfigPropagation(async () => {
+        const r = await chat(app, {});
+        await r.text();
+        return r.status === 200;
+      });
+      for (const [i, [forwarded, client]] of cases.entries()) {
+        const marker = `aisix-e2e-walk/${recursive}.${i}`;
+        const res = await chat(app, { "x-forwarded-for": forwarded, "user-agent": marker });
+        expect(res.status).toBe(200);
+        await res.text();
+        const span = await waitForSpan(otlp, (a) => a["user_agent.original"] === marker);
+        expect(span["client.address"], forwarded).toBe(client);
+      }
+    }, 60_000);
+  }
+
   test(
     "without trusted proxies, XFF is ignored and the TCP peer is logged",
     async (ctx) => {
