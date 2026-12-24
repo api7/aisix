@@ -1287,6 +1287,11 @@ impl FrameWindow {
             .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || !h.class.tool().is_empty())
     }
 
+    /// Whether any window has been scanned.
+    pub(crate) fn scanned(&self) -> bool {
+        self.hold.scanned_any()
+    }
+
     /// Whether the stream carried any text or tool call, held or sent.
     pub(crate) fn saw_output(&self) -> bool {
         self.holds_text() || !self.seen.sent.is_empty() || !self.tool_text.is_empty()

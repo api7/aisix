@@ -25,6 +25,7 @@
 #![deny(rust_2018_idioms)]
 
 mod a2a;
+mod a2a_output;
 mod answer_finish;
 mod attempt;
 mod attribution;

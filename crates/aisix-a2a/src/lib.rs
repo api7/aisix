@@ -19,6 +19,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod bridge;
+pub mod content;
 pub mod error;
 pub mod telemetry;
 
@@ -27,6 +28,7 @@ pub use bridge::{
     A2aEventStream, A2aUpstream, AgentCard, HttpBridge, A2A_PROTOCOL_HEADERS,
     DEFAULT_UPSTREAM_TIMEOUT,
 };
+pub use content::{request_content, result_content, ArtifactChunk, Content, ResultContent};
 pub use error::A2aError;
 pub use telemetry::{
     canonical_operation, is_stream_end, is_streaming_operation, request_text, A2aCallFacts,
