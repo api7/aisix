@@ -32,6 +32,7 @@ mod attribution;
 mod audio;
 mod auth;
 pub mod background;
+mod batch_lines;
 pub mod budget;
 mod cancel;
 mod chat;

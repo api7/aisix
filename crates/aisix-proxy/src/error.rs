@@ -261,6 +261,10 @@ pub enum ProxyError {
     /// All read the same, so an id leaks nothing about what exists.
     #[error("No such object: {0}")]
     JobObjectNotFound(String),
+    /// A line of a batch's input file names a model the caller's API key may
+    /// not use, so the batch is not created.
+    #[error("API key is not allowed to use model {model:?} (line {line} of the batch input file)")]
+    BatchLineModelForbidden { model: String, line: u64 },
     /// A jobs list the gateway cannot narrow to the caller's own objects:
     /// the provider keeps nothing on the object the gateway could scope it
     /// by.
@@ -522,6 +526,7 @@ impl ProxyError {
             ProxyError::ModelNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::VideoNotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::JobObjectNotFound(_) => StatusCode::NOT_FOUND,
+            ProxyError::BatchLineModelForbidden { .. } => StatusCode::FORBIDDEN,
             ProxyError::JobListForbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::IdSigningKeyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
@@ -576,6 +581,7 @@ impl ProxyError {
             ProxyError::ModelNotFound(_) => "model_not_found",
             ProxyError::VideoNotFound(_) => "video_not_found",
             ProxyError::JobObjectNotFound(_) => "invalid_request_error",
+            ProxyError::BatchLineModelForbidden { .. } => "permission_denied",
             ProxyError::JobListForbidden(_) => "permission_denied",
             // A gateway-side dependency is missing, like `JwksUnavailable`;
             // `error.code` carries the distinction.
