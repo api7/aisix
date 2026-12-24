@@ -932,13 +932,11 @@ async fn dispatch_stream(
                 );
             }
             let mut last = broken;
+            let mut withheld = Vec::new();
             if let Some(refused) = step.refusal.take() {
-                // The agent said it, so it is counted; the capture reads it
-                // masked. The status line is out, so the event stands in for
-                // the unary 422.
-                for event in &refused.withheld {
-                    guard.call.observe_words(event);
-                }
+                // The status line is out, so the event stands in for the
+                // unary 422.
+                withheld = refused.withheld;
                 let envelope = a2a_error_envelope(rpc_id.clone(), &refused.error.to_string());
                 crate::usage_attr::note_client_error_body(
                     &guard.state.snapshot.load(),
@@ -979,6 +977,10 @@ async fn dispatch_stream(
                 yield Ok::<_, std::convert::Infallible>(
                     axum::response::sse::Event::default().data(value.to_string()),
                 );
+            }
+            // The agent said it, so it is counted; the capture reads it masked.
+            for event in &withheld {
+                guard.call.observe_words(event);
             }
             if let Some(envelope) = last {
                 guard.count_ahead().await;
