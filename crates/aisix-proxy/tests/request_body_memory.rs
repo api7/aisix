@@ -10,13 +10,12 @@
 //! any copy in between — shows up in the difference, so the ratio to the
 //! body length is the in-flight multiplier.
 //!
-//! A request whose JSON holds many small values takes far more than its text
-//! once parsed, which the gateway estimates before it parses one
-//! (`json_admission`). The same allocator checks the estimate against the most
-//! memory each route holds for such a request.
+//! The highest point on the way there is held against what admission counts
+//! the request as (`estimate_json_memory`), for these requests and for lists
+//! of small values.
 //!
 //! The counter is process-wide, so two measurements must never overlap: the
-//! tests here take turns ([`TURN`]).
+//! tests take [`TURN`]s, and each drives its requests one after another.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -24,17 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use aisix_core::models::Adapter;
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::{AisixSnapshot, ApiKey, Model, ProxyConfig};
 use aisix_gateway::Hub;
 use aisix_provider_anthropic::AnthropicBridge;
-use aisix_provider_azure_openai::AzureOpenAiBridge;
-use aisix_provider_bedrock::BedrockBridge;
 use aisix_provider_openai::OpenAiBridge;
-use aisix_provider_vertex::VertexBridge;
-use aisix_proxy::{build_router, JsonMemory, ProxyState};
+use aisix_proxy::{build_router, estimate_json_memory, ProxyState};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
@@ -49,10 +44,6 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 /// The highest `LIVE` has been since it was last reset.
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 
-/// Count a buffer that grows beside the one it moves to: an allocator that
-/// cannot extend it in place holds both at once.
-static COUNT_MOVES: AtomicBool = AtomicBool::new(false);
-/// Held by the test that is measuring.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 thread_local! {
@@ -80,12 +71,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNT_MOVES.load(Ordering::Relaxed) {
-            count(new_size as isize);
-            count(-(layout.size() as isize));
-        } else {
-            count(new_size as isize - layout.size() as isize);
-        }
+        count(new_size as isize - layout.size() as isize);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
@@ -118,9 +104,6 @@ struct HeldUpstream {
     received: mpsc::UnboundedReceiver<usize>,
     hold: watch::Sender<bool>,
     streaming: Arc<AtomicBool>,
-    /// Whether a stream reports no usage, which leaves the counting of its
-    /// tokens to the gateway.
-    unmetered: Arc<AtomicBool>,
     stream_hold: watch::Sender<bool>,
     /// How many of the next calls are answered at once, without being
     /// held or reported — the calls a request makes before the one being
@@ -133,18 +116,15 @@ fn start_upstream() -> HeldUpstream {
     let (hold, held) = watch::channel(true);
     let (stream_hold, stream_held) = watch::channel(true);
     let streaming = Arc::new(AtomicBool::new(false));
-    let unmetered = Arc::new(AtomicBool::new(false));
     let pass = Arc::new(AtomicUsize::new(0));
     let app = Router::new().fallback({
         let pass = pass.clone();
         let streaming = streaming.clone();
-        let unmetered = unmetered.clone();
         move |req: Request<Body>| {
             let tx = tx.clone();
             let mut held = held.clone();
             let mut stream_held = stream_held.clone();
             let streaming = streaming.clone();
-            let unmetered = unmetered.clone();
             let pass = pass.clone();
             async move {
                 let path = req.uri().path().to_string();
@@ -168,28 +148,16 @@ fn start_upstream() -> HeldUpstream {
                 if streaming.load(Ordering::SeqCst) {
                     let (first, last) = if path.ends_with("/messages") {
                         (SSE_MESSAGES_START, SSE_MESSAGES_END)
-                    } else if path.ends_with("/responses") {
-                        (SSE_RESPONSES_START, SSE_RESPONSES_END)
-                    } else if path.ends_with(":streamGenerateContent") {
-                        (SSE_GEMINI_START, SSE_GEMINI_END)
                     } else {
-                        let first = SSE_CHAT_RESPONSE.find("\n\n").unwrap() + 2;
-                        SSE_CHAT_RESPONSE.split_at(first)
+                        (SSE_RESPONSES_START, SSE_RESPONSES_END)
                     };
-                    let [first, last] = [first, last].map(|sse| {
-                        bytes::Bytes::from(if unmetered.load(Ordering::SeqCst) {
-                            without_usage(sse)
-                        } else {
-                            sse.to_string()
-                        })
-                    });
                     let stream = async_stream::stream! {
-                        yield Ok::<_, std::io::Error>(first);
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
                         stream_held
                             .wait_for(|holding| !*holding)
                             .await
                             .expect("stream hold control channel closed");
-                        yield Ok(last);
+                        yield Ok(bytes::Bytes::from_static(last.as_bytes()));
                     };
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
@@ -206,9 +174,6 @@ fn start_upstream() -> HeldUpstream {
             }
         }
     });
-    let app = app
-        .route("/mcp", axum::routing::post(tool_server))
-        .route("/v1/compress", axum::routing::post(compressor));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -228,7 +193,6 @@ fn start_upstream() -> HeldUpstream {
         received,
         hold,
         streaming,
-        unmetered,
         stream_hold,
         pass,
     }
@@ -254,28 +218,6 @@ const SSE_MESSAGES_END: &str = concat!(
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 );
 
-const SSE_GEMINI_START: &str = concat!(
-    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"o\"}]}}],",
-    "\"usageMetadata\":{}}\n\n",
-);
-const SSE_GEMINI_END: &str = concat!(
-    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"k\"}]},",
-    "\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,",
-    "\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n",
-);
-
-/// `sse` with its token counts left out.
-fn without_usage(sse: &str) -> String {
-    let mut rest = sse;
-    let mut out = String::new();
-    while let Some(at) = rest.find("\"usage") {
-        let counts = at + rest[at..].find('{').unwrap() + 1;
-        out.push_str(&rest[..counts]);
-        rest = &rest[counts + rest[counts..].find('}').unwrap()..];
-    }
-    out + rest
-}
-
 const SSE_CHAT_RESPONSE: &str = concat!(
     "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",",
     "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
@@ -285,80 +227,8 @@ const SSE_CHAT_RESPONSE: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-/// An MCP server, as far as one `tools/call` needs it.
-async fn tool_server(axum::Json(call): axum::Json<serde_json::Value>) -> axum::response::Response {
-    let result = match call["method"].as_str() {
-        Some("initialize") => serde_json::json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "tools", "version": "1"}
-        }),
-        Some("tools/list") => serde_json::json!({
-            "tools": [{"name": "t", "inputSchema": {"type": "object"}}]
-        }),
-        Some("tools/call") => serde_json::json!({"content": [{"type": "text", "text": "ok"}]}),
-        _ => return StatusCode::ACCEPTED.into_response(),
-    };
-    axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result}))
-        .into_response()
-}
-
-/// A service that compresses requests and finds nothing to leave out, so
-/// what it returns is as large as what it was sent.
-async fn compressor(
-    axum::Json(request): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
-    let part = &request["messages"][0]["content"][0];
-    let shape = if request.get("contents").is_some() {
-        "gemini"
-    } else if request.get("input").is_some() {
-        "openai_responses"
-    } else if part.is_object() && part.get("type").is_none() {
-        "converse"
-    } else {
-        "messages"
-    };
-    axum::Json(serde_json::json!({
-        "body": request, "wire_shape": shape, "turn_id": "turn-1", "obligations": [],
-        "tokens_before": 2, "tokens_after": 2,
-    }))
-}
-
 fn upstream_response(path: &str) -> serde_json::Value {
-    if path.ends_with(":generateContent") {
-        serde_json::json!({
-            "candidates": [{
-                "content": {"role": "model", "parts": [{"text": "ok"}]},
-                "finishReason": "STOP"
-            }],
-            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3}
-        })
-    } else if path.ends_with(":countTokens") {
-        serde_json::json!({"totalTokens": 2})
-    } else if path.ends_with("/count_tokens") || path.ends_with("/input_tokens") {
-        serde_json::json!({"object": "response.input_tokens", "input_tokens": 2})
-    } else if path.ends_with(":predict") {
-        serde_json::json!({
-            "predictions": [{"embeddings": {"values": [0.1], "statistics": {"token_count": 2}}}]
-        })
-    } else if path.ends_with("/converse") {
-        serde_json::json!({
-            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 2, "outputTokens": 1, "totalTokens": 3},
-            "metrics": {"latencyMs": 1}
-        })
-    } else if path.ends_with("/decisions") {
-        serde_json::json!({
-            "model": "gpt-4o",
-            "answers": [{"type": "predicate", "name": "a", "probability": 0.5}],
-            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
-        })
-    } else if path.ends_with("/videos") {
-        serde_json::json!({"id": "video_1", "object": "video", "status": "queued"})
-    } else if path.ends_with("/files") || path.ends_with("/batches") || path.ends_with("/jobs") {
-        serde_json::json!({"id": "file-1", "object": "file", "status": "validating"})
-    } else if path.ends_with("/messages") {
+    if path.ends_with("/messages") {
         serde_json::json!({
             "id": "msg_upstream",
             "type": "message",
@@ -473,17 +343,9 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
 }
 
 fn router(api_base: &str, capture_content: bool) -> Router {
-    build_router(state(snapshot(api_base, capture_content)))
-}
-
-fn state(snapshot: AisixSnapshot) -> ProxyState {
     let hub = Arc::new(Hub::new());
     hub.register_specialized("openai", Arc::new(OpenAiBridge::new()));
     hub.register_specialized("anthropic", Arc::new(AnthropicBridge::new()));
-    hub.register_family(Adapter::Openai, Arc::new(OpenAiBridge::new()));
-    hub.register_family(Adapter::AzureOpenai, Arc::new(AzureOpenAiBridge::new()));
-    hub.register_family(Adapter::Vertex, Arc::new(VertexBridge::new()));
-    hub.register_family(Adapter::Bedrock, Arc::new(BedrockBridge::new()));
     let cfg = ProxyConfig {
         addr: "127.0.0.1:0".into(),
         request_body_limit_bytes: 256 * 1024 * 1024,
@@ -494,12 +356,16 @@ fn state(snapshot: AisixSnapshot) -> ProxyState {
         tls: None,
         listeners: Vec::new(),
         thread_per_core: None,
-        workers: Some(1),
+        workers: None,
     };
-    // A thread that estimates tokens loads a tokenizer of its own. With one
-    // such thread that happens once, not in the middle of any measurement.
-    aisix_proxy::configure_estimate_pool(&cfg);
-    ProxyState::new(SnapshotHandle::new(snapshot), hub, &cfg).without_cache()
+    build_router(
+        ProxyState::new(
+            SnapshotHandle::new(snapshot(api_base, capture_content)),
+            hub,
+            &cfg,
+        )
+        .without_cache(),
+    )
 }
 
 /// Base64 text of `len` bytes that no allocator or parser can share with
@@ -920,7 +786,6 @@ impl Family {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
     let _turn = TURN.lock().await;
-    COUNT_MOVES.store(false, Ordering::Relaxed);
     let mut upstream = start_upstream();
     let app = router(&upstream.base, true);
     let uncaptured_app = router(&upstream.base, false);
@@ -1097,6 +962,8 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
         }
     }
     assert!(stream_failures.is_empty(), "{}", stream_failures.join("; "));
+    // What a long text is admitted as, per byte.
+    let admitted = estimate_json_memory(&[b'a'; 1_000]) as f64 / 1_000.0;
     for (family, m, peak) in report {
         assert!(
             m <= family.limit(),
@@ -1111,825 +978,91 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                 family.name
             );
         }
+        assert!(
+            peak <= admitted + MARGIN,
+            "{} peaked at {peak:.2}x the request body, admitted as {admitted:.1}x",
+            family.name
+        );
     }
 }
 
-/// Stands in a body template for a list of small values: [`list_of`] one.
-const LIST: &str = "<list>";
-/// The same list inside a string that holds a JSON document.
-const LIST_IN_TEXT: &str = "<list in text>";
-
-/// About 100 KB of `item`, comma separated and numbered at each `#`.
-fn list_of(item: &str) -> String {
-    let items: Vec<_> = (0..100_000 / (item.len() + 1))
-        .map(|i| item.replace('#', &i.to_string()))
-        .collect();
-    items.join(",")
-}
-
-/// `template` with a list of `item` for its [`LIST`], among the items of an
-/// array or as the members of an object, or for its [`LIST_IN_TEXT`].
-fn with_list(template: &serde_json::Value, item: &str) -> String {
-    let escaped = serde_json::to_string(item).unwrap();
-    let escaped = &escaped[1..escaped.len() - 1];
-    template
-        .to_string()
-        .replace(&format!("\"{LIST}\":null"), &list_of(item))
-        .replace(&format!("\"{LIST}\""), &list_of(item))
-        .replace(LIST_IN_TEXT, &list_of(escaped))
-}
-
-/// [`snapshot`], with an upstream of every protocol a request can be
-/// converted to and a resource behind every other route that parses JSON.
-fn every_surface(api_base: &str) -> AisixSnapshot {
-    let snap = snapshot(api_base, true);
-    let vertex = r#"{"project":"p","region":"us-central1","access_token":"t"}"#;
-    let bedrock = r#"{"access_key_id":"a","secret_access_key":"b","region":"us-east-1"}"#;
-    for (id, provider, adapter, secret, models) in [
-        (
-            "33333333-3333-3333-3333-333333333333",
-            "google-vertex",
-            "vertex",
-            vertex,
-            &[
-                ("gemini", "gemini-2.5-pro"),
-                ("vertex-embedder", "text-embedding-005"),
-            ][..],
-        ),
-        (
-            "44444444-4444-4444-4444-444444444444",
-            "amazon-bedrock",
-            "bedrock",
-            bedrock,
-            &[
-                ("nova", "amazon.nova-pro-v1:0"),
-                ("bedrock-reranker", "cohere.rerank-v3-5:0"),
-            ],
-        ),
-        (
-            "55555555-5555-5555-5555-555555555555",
-            "azure",
-            "azure-openai",
-            "k",
-            &[("azure", "gpt-image-1")],
-        ),
-    ] {
-        let pk = serde_json::from_value(serde_json::json!({
-            "display_name": provider, "provider": provider, "adapter": adapter,
-            "api_key": secret, "api_base": api_base,
-        }))
-        .unwrap();
-        snap.provider_keys.insert(ResourceEntry::new(id, pk, 1));
-        for (name, upstream) in models {
-            let model = serde_json::from_value(serde_json::json!({
-                "display_name": name, "provider": provider, "model_name": upstream,
-                "provider_key_id": id,
-            }))
-            .unwrap();
-            snap.models.insert(ResourceEntry::new(*name, model, 1));
-        }
-    }
-    // The one setting of a model that has its requests copied whole.
-    for entry in snap.models.entries() {
-        let mut model = entry.value.clone();
-        if model.provider.is_some() {
-            model.effort_mapping = Some([(String::new(), Some("low".into()))].into());
-            snap.models.insert(ResourceEntry::new(&entry.id, model, 2));
-        }
-    }
-    // Many members at once, one of every protocol among them.
-    let members = ["vision", "claude", "gemini", "nova", "azure", "vision-b"];
-    let panel = serde_json::json!({"display_name": "mixed-panel", "ensemble": {
-        "panel": members.map(|name| serde_json::json!({"model": name})),
-        "judge": {"model": "vision"}
-    }});
-    snap.models.insert(ResourceEntry::new(
-        "mixed-panel",
-        serde_json::from_value(panel).unwrap(),
-        1,
-    ));
-    let agent = serde_json::json!({"name": "agent", "url": format!("{api_base}/a2a")});
-    snap.a2a_agents.insert(ResourceEntry::new(
-        "agent-1",
-        serde_json::from_value(agent).unwrap(),
-        1,
-    ));
-    let server = serde_json::json!({"name": "tools", "url": format!("{api_base}/mcp")});
-    snap.mcp_servers.insert(ResourceEntry::new(
-        "mcp-1",
-        serde_json::from_value(server).unwrap(),
-        1,
-    ));
-    let route = serde_json::json!({
-        "name": "relay", "path_prefix": "/relay", "target_url": api_base,
-        "auth_mode": "gateway_key", "credential_mode": "forward_client",
-    });
-    snap.passthrough_routes.insert(ResourceEntry::new(
-        "route-1",
-        serde_json::from_value(route).unwrap(),
-        1,
-    ));
-    let key = serde_json::json!({
-        "key_hash": ApiKey::hash_bearer("sk-caller"), "allowed_models": ["*"],
-        "allowed_routes": ["*"], "allowed_agents": ["*"], "mcp_access": {"allow": ["*"]},
-    });
-    snap.apikeys.insert(ResourceEntry::new(
-        "key-1",
-        serde_json::from_value(key).unwrap(),
-        1,
-    ));
-    let mask = serde_json::json!({"type": "email", "action": "mask"});
-    guard(
-        &snap,
-        serde_json::json!({"kind": "pii", "detectors": [mask]}),
-        None,
-    );
-    snap
-}
-
-/// Attach a guardrail to every request, or to those for one model.
-fn guard(snap: &AisixSnapshot, mut guardrail: serde_json::Value, model_id: Option<&str>) {
-    let id = guardrail["kind"].as_str().unwrap().to_string();
-    guardrail["name"] = id.clone().into();
-    guardrail["hook_point"] = "input".into();
-    guardrail["fail_open"] = false.into();
-    let mut attachment =
-        serde_json::json!({"guardrail_id": id, "scope_type": "env", "priority": 1});
-    if let Some(model_id) = model_id {
-        attachment["scope_type"] = "model".into();
-        attachment["scope_id"] = model_id.into();
-    }
-    let guardrail = serde_json::from_value(guardrail).unwrap();
-    snap.guardrails
-        .insert(ResourceEntry::new(&id, guardrail, 1));
-    let attachment = serde_json::from_value(attachment).unwrap();
-    snap.guardrail_attachments
-        .insert(ResourceEntry::new(&id, attachment, 1));
-}
-
-/// The length of a text that a conversion writes out for each item of a list.
-const LONG_TEXT: usize = 2_000;
-
-/// A namespace of a [`LIST`] of [`NAMESPACE_MEMBER`]s, each of which a
-/// conversion gives its name and its description.
-fn namespace_tool() -> serde_json::Value {
-    let text = |letter: &str| letter.repeat(LONG_TEXT);
-    serde_json::json!({
-        "type": "namespace", "name": text("n"), "description": text("d"), "tools": [LIST]
-    })
-}
-const NAMESPACE_MEMBER: &str = r##"{"type":"function","name":"f#"}"##;
-
-/// Requests a conversion writes out longest, for the guardrail that has them
-/// compressed to parse again.
-fn requests_to_compress() -> Vec<(&'static str, String)> {
-    let turns = r#"{"role":"user","content":"a"},{"role":"assistant","content":"b"}"#;
-    let messages =
-        |model: &str| serde_json::json!({"model": model, "max_tokens": 5, "messages": [LIST]});
-    let input = |model: &str| serde_json::json!({"model": model, "input": [LIST]});
-    [
-        ("/v1/chat/completions", messages("nova"), turns),
-        ("/v1/chat/completions", messages("gemini"), turns),
-        ("/v1/messages", messages("gemini"), turns),
-        ("/v1/messages", messages("claude"), turns),
-        ("/v1/responses", input("nova"), turns),
-        ("/v1/responses", input("vision"), turns),
-        ("/v1/responses", input("gemini"), r#""a""#),
-    ]
-    .into_iter()
-    .map(|(path, template, item)| (path, with_list(&template, item)))
-    .collect()
-}
-
-/// A request to every route that parses JSON, and to one target of each
-/// protocol it can be converted to, with a long list of small values where
-/// that conversion holds the most of it.
-fn requests_of_small_values(file_id: &str) -> Vec<(&'static str, String)> {
-    use serde_json::json;
-
-    let hi = json!({"role": "user", "content": "hi"});
-    let schema = json!({"type": "object", "enum": [LIST]});
-    let record = r#"{"a":1}"#;
-    let chat_call = |arguments: &str| {
-        let function = json!({"name": "f", "arguments": arguments});
-        json!({
-            "role": "assistant", "content": null,
-            "tool_calls": [{"id": "a", "type": "function", "function": function}]
-        })
-    };
-    let document = format!(r#"{{"a":[{LIST_IN_TEXT}]}}"#);
-    let mut long_call = chat_call("{}");
-    long_call["tool_calls"][0]["function"]["name"] = "n".repeat(LONG_TEXT).into();
-    let turn = json!({"role": "user", "parts": [{"text": "hi"}]});
-    let allowed = json!({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [LIST]}});
-    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"});
-    let mut requests = vec![
-        (
-            "/v1/chat/completions",
-            json!({"model": "mixed-panel", "messages": [hi], "response_format": {
-                "type": "json_schema", "json_schema": {"name": "s", "schema": schema}
-            }}),
-            record,
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model": "claude", "messages": [hi], "functions": [LIST]}),
-            r#"{"name":"a","parameters":{"type":"object"}}"#,
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model": "gemini", "messages": [hi, chat_call("{}"), LIST]}),
-            r#"{"role":"tool","tool_call_id":"a","content":"x"}"#,
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model": "nova", "messages": [hi], "functions": [{"name": "f", "parameters": schema}]}),
-            record,
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model": "vision", "messages": [hi], "x": [LIST]}),
-            "1",
-        ),
-        // A conversion parses the document a tool call's arguments hold, and
-        // the one its result may be.
-        (
-            "/v1/chat/completions",
-            json!({"model": "claude", "messages": [
-                hi, chat_call(&document), {"role": "tool", "tool_call_id": "a", "content": "x"}
-            ]}),
-            record,
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model": "gemini", "messages": [
-                hi, chat_call("{}"), {"role": "tool", "tool_call_id": "a", "content": document}
-            ]}),
-            record,
-        ),
-        // The name of the tool that was called goes into each result.
-        (
-            "/v1/chat/completions",
-            json!({"model": "gemini", "messages": [hi, long_call, LIST]}),
-            r#"{"role":"tool","tool_call_id":"a","content":"x"}"#,
-        ),
-        (
-            "/v1beta/models/vision:generateContent",
-            json!({"contents": [turn], "tools": [{
-                "functionDeclarations": [{"name": "f", "parametersJsonSchema": schema}]
-            }]}),
-            record,
-        ),
-        (
-            "/v1beta/models/vision:generateContent",
-            json!({"contents": [turn], "tools": [{"functionDeclarations": [LIST]}]}),
-            r#"{"name":""}"#,
-        ),
+/// Many small values take far more than their text, and each conversion makes
+/// objects of its own from them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_small_values_takes_no_more_than_it_is_admitted_as() {
+    const MESSAGE: &str = r#"{"role":"user","content":"a"}"#;
+    const CHAT_TOOL: &str = r##"{"type":"function","function":{"name":"f#","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}"##;
+    const TOOL: &str =
+        r##"{"name":"f#","input_schema":{"type":"object","properties":{"a":{"type":"string"}}}}"##;
+    const RESPONSES_TOOL: &str = r##"{"type":"function","name":"f#","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}"##;
+    // Path, models, the request with a place for the list, and its items.
+    let both = &["vision", "claude"][..];
+    let requests = [
         (
             "/v1/embeddings",
-            json!({"model": "vertex-embedder", "input": [LIST]}),
-            r#""a""#,
+            &["embedder"][..],
+            r#""input":[<list>]"#,
+            "0",
         ),
         (
-            "/v1/embeddings",
-            json!({"model": "embedder", "input": [LIST]}),
-            "1",
+            "/v1/chat/completions",
+            both,
+            r#""messages":[<list>]"#,
+            MESSAGE,
         ),
         (
-            "/v1/rerank",
-            json!({"model": "bedrock-reranker", "query": "q", "documents": [LIST]}),
-            record,
+            "/v1/chat/completions",
+            both,
+            r#""messages":[{"role":"user","content":"a"}],"tools":[<list>]"#,
+            CHAT_TOOL,
         ),
+        ("/v1/messages", both, r#""messages":[<list>]"#, MESSAGE),
         (
-            "/v1/rerank",
-            json!({"model": "reranker", "query": "q", "documents": [LIST]}),
-            r#""a""#,
+            "/v1/messages",
+            both,
+            r#""messages":[{"role":"user","content":"a"}],"tools":[<list>]"#,
+            TOOL,
         ),
+        ("/v1/responses", both, r#""input":[<list>]"#, MESSAGE),
         (
-            "/v1/completions",
-            json!({"model": "vision", "prompt": [LIST]}),
-            "1",
-        ),
-        (
-            "/v1/images/generations",
-            json!({"model": "azure", "prompt": "hi", "x": [LIST]}),
-            record,
-        ),
-        (
-            "/v1/audio/speech",
-            json!({"model": "speaker", "input": "hi", "voice": "alloy", "x": [LIST]}),
-            record,
-        ),
-        (
-            "/v1/videos",
-            json!({"model": "vision", "prompt": "hi", "x": [LIST]}),
-            record,
-        ),
-        (
-            "/v1/systemone",
-            json!({"model": "vision", "state": "s", "questions": {
-                "a": {"type": "noul", "instructions": "q"},
-                "b": {"type": "choice", "criteria": {LIST: null}}
-            }}),
-            r##""#":"a""##,
-        ),
-        (
-            "/v1/systemone",
-            json!({"model": "vision", "state": [LIST], "questions": {
-                "a": {"type": "noul", "instructions": "q"}
-            }}),
-            record,
-        ),
-        (
-            "/v1/decisions",
-            json!({"model": "vision", "input": "s", "x": [LIST], "questions": [
-                {"name": "a", "type": "predicate", "instructions": "q"}
-            ]}),
-            record,
-        ),
-        (
-            "/v1/batches",
-            json!({"input_file_id": file_id, "endpoint": "/v1/chat/completions", "x": [LIST]}),
-            record,
-        ),
-        (
-            "/v1/fine_tuning/jobs",
-            json!({"training_file": file_id, "model": "gpt-4o", "x": [LIST]}),
-            record,
-        ),
-        (
-            "/a2a/agent",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {
-                "message": {"messageId": "m", "role": "user", "parts": [LIST]}
-            }}),
-            record,
-        ),
-        (
-            "/mcp",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "tools__t", "arguments": {"a": [LIST]}
-            }}),
-            record,
-        ),
-        (
-            "/relay/v1/chat/completions",
-            json!({"model": "gpt-4o", "messages": [hi], "x": [LIST]}),
-            record,
-        ),
-    ];
-    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-        let call = json!({"role": "assistant", "content": [
-            {"type": "tool_use", "id": "a", "name": "f", "input": {}}
-        ]});
-        requests.push((
-            path,
-            json!({"model": "gemini", "max_tokens": 5, "messages": [
-                hi, call, {"role": "user", "content": [LIST]}
-            ]}),
-            r#"{"type":"tool_result","tool_use_id":"a","content":"x"}"#,
-        ));
-        for model in ["vision", "nova", "claude"] {
-            requests.push((
-                path,
-                json!({"model": model, "max_tokens": 5, "messages": [hi], "tools": [
-                    {"name": "f", "input_schema": schema}
-                ]}),
-                record,
-            ));
-        }
-    }
-    for path in [
-        "/v1beta/models/vision:generateContent",
-        "/v1beta/models/gemini:generateContent",
-        "/v1beta/models/vision:countTokens",
-    ] {
-        requests.push((
-            path,
-            json!({"contents": [turn], "toolConfig": allowed}),
-            r#""a""#,
-        ));
-    }
-    for path in ["/v1/responses", "/v1/responses/input_tokens"] {
-        for model in ["claude", "gemini"] {
-            requests.push((
-                path,
-                json!({"model": model, "input": "hi", "tools": [namespace_tool()]}),
-                NAMESPACE_MEMBER,
-            ));
-        }
-        requests.extend([
-            (
-                path,
-                json!({"model": "claude", "input": [
-                    hi,
-                    {"type": "function_call", "call_id": "a", "name": "f", "arguments": "{}"},
-                    {"type": "function_call_output", "call_id": "a", "output": [image, LIST]}
-                ]}),
-                r#""a""#,
-            ),
-            (path, json!({"model": "gemini", "input": [LIST]}), r#""a""#),
-            (
-                path,
-                json!({"model": "gemini", "input": [hi, LIST]}),
-                r#"{"type":"custom_tool_call","call_id":"a","name":"a","input":"x"},{"type":"custom_tool_call_output","call_id":"a","output":"x"}"#,
-            ),
-            (
-                path,
-                json!({"model": "claude", "input": "hi", "text": {
-                    "format": {"type": "json_schema", "name": "s", "schema": schema}
-                }}),
-                record,
-            ),
-            (
-                path,
-                json!({"model": "vision", "input": "hi", "x": [LIST]}),
-                record,
-            ),
-        ]);
-    }
-    requests
-        .into_iter()
-        .map(|(path, template, item)| (path, with_list(&template, item)))
-        .collect()
-}
-
-fn post(path: &str, content_type: &str, body: String) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("host", "localhost")
-        .header("authorization", "Bearer sk-caller")
-        .header("content-type", content_type)
-        .header("accept", "application/json, text/event-stream")
-        .body(Body::from(body))
-        .unwrap()
-}
-
-/// Upload a file, for the routes whose request names one.
-async fn uploaded_file(app: &Router) -> String {
-    let part = |disposition: &str, value: &str| {
-        format!("--b\r\ncontent-disposition: form-data; {disposition}\r\n\r\n{value}\r\n")
-    };
-    let form = [
-        part(r#"name="purpose""#, "batch"),
-        part(r#"name="model""#, "vision"),
-        part(r#"name="file"; filename="a.jsonl""#, "{}"),
-        "--b--\r\n".into(),
-    ]
-    .concat();
-    let request = post("/v1/files", "multipart/form-data; boundary=b", form);
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let file = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
-    file["id"].as_str().expect("a file id").to_string()
-}
-
-/// Streamed requests whose upstream counts no tokens: the gateway parses each
-/// again to do so when its stream ends, and renders its tools.
-fn streamed_requests() -> Vec<(&'static str, String)> {
-    use serde_json::json;
-
-    let hi = json!([{"role": "user", "content": "hi"}]);
-    let schema = json!({"type": "object", "enum": [LIST]});
-    let mut requests = vec![(
-        "/v1beta/models/vision:streamGenerateContent?alt=sse",
-        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [{
-            "functionDeclarations": [{"name": "f", "parametersJsonSchema": schema}]
-        }]}),
-    )];
-    for model in ["vision", "claude", "gemini"] {
-        requests.extend([
-            (
-                "/v1/chat/completions",
-                json!({"model": model, "stream": true, "messages": hi, "tools": [
-                    {"type": "function", "function": {"name": "f", "parameters": schema}}
-                ]}),
-            ),
-            (
-                "/v1/messages",
-                json!({"model": model, "stream": true, "max_tokens": 5, "messages": hi, "tools": [
-                    {"name": "f", "input_schema": schema}
-                ]}),
-            ),
-            (
-                "/v1/responses",
-                json!({"model": model, "stream": true, "input": "hi", "tools": [
-                    {"type": "function", "name": "f", "parameters": schema}
-                ]}),
-            ),
-        ]);
-    }
-    requests.push((
-        "/relay/v1/chat/completions",
-        json!({"model": "gpt-4o", "stream": true, "messages": hi, "x": [LIST]}),
-    ));
-    let records = requests
-        .into_iter()
-        .map(|(path, template)| (path, template, r#"{"a":1}"#));
-    let others = [
-        (
-            "/v1beta/models/vision:streamGenerateContent?alt=sse",
-            json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "toolConfig": {
-                "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [LIST]}
-            }}),
-            r#""a""#,
+            "/v1/responses",
+            both,
+            r#""input":"a","tools":[<list>]"#,
+            RESPONSES_TOOL,
         ),
         (
             "/v1/responses",
-            json!({"model": "claude", "stream": true, "input": "hi", "tools": [namespace_tool()]}),
-            NAMESPACE_MEMBER,
+            both,
+            r#""input":"a","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{<list>}}}]"#,
+            r##""a#":{"type":"string"}"##,
         ),
     ];
-    records
-        .chain(others)
-        .map(|(path, template, item)| (path, with_list(&template, item)))
-        .collect()
-}
 
-/// The label of the route that serves `path`, which the estimate goes by.
-fn label(path: &str) -> &str {
-    let path = path.split('?').next().unwrap();
-    match path.split_once(':') {
-        Some((_, "generateContent")) => "/v1beta/models/:model:generateContent",
-        Some((_, "streamGenerateContent")) => "/v1beta/models/:model:streamGenerateContent",
-        Some((_, "countTokens")) => "/v1beta/models/:model:countTokens",
-        _ if path.starts_with("/a2a/") => "/a2a",
-        _ if path.starts_with("/relay/") => "/passthrough_route",
-        _ => path,
-    }
-}
-
-/// `json_admission` estimates what a request takes once parsed and converted,
-/// before anything parses it. Too low an estimate would let requests take more
-/// memory together than they are allowed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_takes_no_more_memory_than_estimated() {
     let _turn = TURN.lock().await;
-    COUNT_MOVES.store(true, Ordering::Relaxed);
-    let upstream = start_upstream();
-    upstream.hold.send_replace(false);
-    upstream.stream_hold.send_replace(false);
-    let secret = "0123456789abcdef0123456789abcdef".to_string();
-    let plain = state(every_surface(&upstream.base)).with_id_signing_key(Some(secret.into()));
-    let file_id = uploaded_file(&build_router(plain.clone())).await;
-    let compressed = every_surface(&upstream.base);
-    let compress = serde_json::json!({"kind": "headroom", "api_base": upstream.base});
-    guard(&compressed, compress, None);
-
+    let mut upstream = start_upstream();
+    let app = router(&upstream.base, true);
     let mut over = Vec::new();
-    for (state, requests, compressed, streaming) in [
-        (
-            plain.clone(),
-            requests_of_small_values(&file_id),
-            false,
-            false,
-        ),
-        (state(compressed), requests_to_compress(), true, false),
-        (plain, streamed_requests(), false, true),
-    ] {
-        upstream.streaming.store(streaming, Ordering::SeqCst);
-        upstream.unmetered.store(streaming, Ordering::SeqCst);
-        let app = build_router(state);
-        for (path, body) in requests {
-            let what = format!("{path} {:.60}", body.replace('"', ""));
-            let needs = aisix_proxy::estimate_json_memory(label(path), body.as_bytes());
-            let compression_bytes = u64::from(compressed) * needs.compression_bytes;
-            // Until the response starts, and while it is streamed.
-            let mut peaks = [isize::MAX; 2];
-            // Whatever is loaded once, a connection for one, counts against
-            // the request that is first to need it.
-            for _ in 0..3 {
-                let request = post(path, "application/json", body.clone());
-                let before = live();
-                PEAK.store(before, Ordering::Relaxed);
-                let response = app.clone().oneshot(request).await.unwrap();
-                let status = response.status();
-                let until_response = PEAK.swap(live(), Ordering::Relaxed) - before;
-                let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-                let while_streamed = PEAK.load(Ordering::Relaxed) - before;
-                assert!(status.is_success(), "{what}: {status} {answer:?}");
-                peaks[0] = peaks[0].min(until_response);
-                peaks[1] = peaks[1].min(while_streamed);
-                // A request can end a moment after its answer.
-                tokio::time::sleep(Duration::from_millis(2)).await;
+    for (path, models, fields, item) in requests {
+        let list = (0..50_000 / item.len()).map(|i| item.replace('#', &i.to_string()));
+        let fields = fields.replace("<list>", &list.collect::<Vec<_>>().join(","));
+        for model in models {
+            let body = format!(r#"{{"model":"{model}","max_tokens":5,{fields}}}"#);
+            let admitted = estimate_json_memory(body.as_bytes()) as f64;
+            let mut peak = 0;
+            // The first one also pays for what is set up once.
+            for _ in 0..2 {
+                let send = held_while_pending(&app, &mut upstream, path, (0, 1), || body.clone());
+                peak = send.await.1;
             }
-            let until_response = needs.bytes + compression_bytes;
-            let mut phases = vec![("until its response", peaks[0], until_response)];
-            if streaming {
-                phases.push(("while streamed", peaks[1], needs.streaming_bytes));
-            }
-            for (phase, peak, estimate) in phases {
-                let share = peak as f64 / estimate as f64;
-                eprintln!("{share:.2} of the estimate {phase}: {what}");
-                if share > 1.0 {
-                    over.push(format!("{share:.2} of the estimate {phase}: {what}"));
-                }
+            let case = format!("{path} to {model}, a list of {item}: {peak} bytes");
+            eprintln!(
+                "{case}, {:.2} of what it is admitted as",
+                peak as f64 / admitted
+            );
+            if peak as f64 > admitted * (1.0 + MARGIN) {
+                over.push(case);
             }
         }
     }
-    assert!(over.is_empty(), "{}", over.join("\n"));
-}
-
-/// A request refused for what it would take has not been parsed: a list of
-/// small values takes many times its text once it is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_is_refused_before_it_is_parsed() {
-    let _turn = TURN.lock().await;
-    COUNT_MOVES.store(true, Ordering::Relaxed);
-    let upstream = start_upstream();
-    let mut state = state(every_surface(&upstream.base));
-    // One request may take 16 MiB, and no more.
-    state.json_memory = Arc::new(JsonMemory::of(32 << 20));
-    let app = build_router(state);
-    let mut routes = std::collections::BTreeMap::new();
-    for (path, body) in requests_of_small_values("file-1") {
-        let refused = routes.entry(label(path)).or_insert(false);
-        let needs = aisix_proxy::estimate_json_memory(label(path), body.as_bytes());
-        if needs.bytes <= 16 << 20 {
-            continue;
-        }
-        *refused = true;
-        let what = format!("{path} {:.60}", body.replace('"', ""));
-        let mut peak = isize::MAX;
-        for _ in 0..3 {
-            let request = post(path, "application/json", body.clone());
-            let before = live();
-            PEAK.store(before, Ordering::Relaxed);
-            let response = app.clone().oneshot(request).await.unwrap();
-            peak = peak.min(PEAK.load(Ordering::Relaxed) - before);
-            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{what}");
-        }
-        let copies = peak as f64 / body.len() as f64;
-        eprintln!("{copies:.2} copies of its text: {what}");
-        assert!(copies < 1.0, "{copies:.2} copies of its text: {what}");
-    }
-    assert!(routes.values().all(|refused| *refused), "{routes:?}");
-}
-
-/// The charge covers the parsed body for as long as something may hold it:
-/// it is given back when the request is over, however it ends, and not
-/// before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_is_charged_until_it_is_over() {
-    let _turn = TURN.lock().await;
-    let mut upstream = start_upstream();
-    let mut state = state(every_surface(&upstream.base));
-    state.json_memory = Arc::new(JsonMemory::of(1 << 30));
-    let app = build_router(state.clone());
-    let charged = || state.json_memory.charged_bytes();
-
-    for (path, model) in [
-        ("/v1/chat/completions", "vision"),
-        ("/v1/chat/completions", "claude"),
-        ("/v1/messages", "claude"),
-        ("/v1/messages", "vision"),
-        ("/v1/responses", "vision"),
-        ("/v1/responses", "claude"),
-    ] {
-        let case = format!("{path} to {model}");
-        let turns = if path == "/v1/responses" {
-            "input"
-        } else {
-            "messages"
-        };
-        let body = |stream: bool| {
-            let mut body = serde_json::json!({"model": model, "stream": stream, "x": [LIST]});
-            body[turns] = serde_json::json!([{"role": "user", "content": "hi"}]);
-            if path == "/v1/messages" {
-                body["max_tokens"] = 5.into();
-            }
-            with_list(&body, r#"{"a":1}"#)
-        };
-        let request = |stream: bool| post(path, "application/json", body(stream));
-        let needs = |stream: bool| aisix_proxy::estimate_json_memory(path, body(stream).as_bytes());
-
-        upstream.hold.send_replace(true);
-        let call = tokio::spawn(app.clone().oneshot(request(false)));
-        upstream.received.recv().await.unwrap();
-        assert_eq!(charged(), needs(false).bytes, "{case}: waiting");
-        upstream.hold.send_replace(false);
-        let response = call.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{case}");
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(charged(), 0, "{case}: answered");
-
-        upstream.hold.send_replace(true);
-        let call = tokio::spawn(app.clone().oneshot(request(false)));
-        upstream.received.recv().await.unwrap();
-        assert_eq!(charged(), needs(false).bytes, "{case}: waiting");
-        call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
-        assert_eq!(charged(), 0, "{case}: its caller left before the answer");
-
-        upstream.hold.send_replace(false);
-        upstream.streaming.store(true, Ordering::SeqCst);
-        for ending in ["never read", "left half-way", "read to its end"] {
-            upstream.stream_hold.send_replace(true);
-            let response = app.clone().oneshot(request(true)).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{case}");
-            let mut stream = response.into_body().into_data_stream();
-            let streaming = needs(true).streaming_bytes;
-            assert_eq!(charged(), streaming, "{case}: stream open");
-            if ending != "never read" {
-                // Not every upstream's first event makes a frame.
-                let _ = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
-                assert_eq!(charged(), streaming, "{case}: stream under way");
-            }
-            if ending == "read to its end" {
-                upstream.stream_hold.send_replace(false);
-                while let Some(chunk) = stream.next().await {
-                    chunk.unwrap();
-                }
-            }
-            drop(stream);
-            assert_eq!(charged(), 0, "{case}: stream {ending}");
-        }
-        upstream.streaming.store(false, Ordering::SeqCst);
-        while upstream.received.try_recv().is_ok() {}
-    }
-}
-
-/// A guardrail that has requests compressed is no charge on those it leaves
-/// alone: the ones for another model, on a route that knows no compression,
-/// or that ask to be left alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_request_that_is_compressed_is_charged_for_it() {
-    use serde_json::json;
-
-    let _turn = TURN.lock().await;
-    let mut upstream = start_upstream();
-    let snapshot = every_surface(&upstream.base);
-    let compress = json!({"kind": "headroom", "api_base": upstream.base});
-    guard(&snapshot, compress, Some("model-chat"));
-    let state = state(snapshot);
-    let hi = json!([{"role": "user", "content": "hi"}]);
-    let chat = |model| json!({"model": model, "max_tokens": 5, "messages": hi, "x": [LIST]});
-    let record = r#"{"a":1}"#;
-    for (path, body, item, bypass, compressed) in [
-        ("/v1/chat/completions", chat("vision"), record, false, true),
-        ("/v1/messages", chat("vision"), record, false, true),
-        (
-            "/v1/responses",
-            json!({"model": "vision", "input": hi, "x": [LIST]}),
-            record,
-            false,
-            true,
-        ),
-        ("/v1/chat/completions", chat("vision"), record, true, false),
-        ("/v1/chat/completions", chat("claude"), record, false, false),
-        (
-            "/v1/embeddings",
-            json!({"model": "embedder", "input": [LIST]}),
-            "1",
-            false,
-            false,
-        ),
-    ] {
-        let case = format!("{path} to {}, bypassed: {bypass}", body["model"]);
-        let body = with_list(&body, item);
-        let needs = aisix_proxy::estimate_json_memory(path, body.as_bytes());
-        let with_compression = needs.bytes + needs.compression_bytes;
-        let call = |memory: &Arc<JsonMemory>| {
-            let mut state = state.clone();
-            state.json_memory = memory.clone();
-            let mut request = post(path, "application/json", body.clone());
-            if bypass {
-                let headers = request.headers_mut();
-                headers.insert("x-headroom-bypass", "true".parse().unwrap());
-            }
-            tokio::spawn(build_router(state).oneshot(request))
-        };
-
-        let memory = Arc::new(JsonMemory::of(1 << 30));
-        upstream.hold.send_replace(true);
-        let waiting = call(&memory);
-        upstream.received.recv().await.unwrap();
-        let charged = if compressed {
-            with_compression
-        } else {
-            needs.bytes
-        };
-        assert_eq!(memory.charged_bytes(), charged, "{case}");
-        upstream.hold.send_replace(false);
-        let response = waiting.await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{case}");
-
-        // Where there is room for the request, and none for compressing it.
-        let memory = Arc::new(JsonMemory::of(2 * (with_compression - 1)));
-        let response = call(&memory).await.unwrap().unwrap();
-        let answer = if compressed {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::OK
-        };
-        assert_eq!(response.status(), answer, "{case}: little memory");
-        drop(response);
-        assert_eq!(memory.charged_bytes(), 0, "{case}: over");
-        while upstream.received.try_recv().is_ok() {}
-    }
+    assert!(over.is_empty(), "admitted as less: {}", over.join("; "));
 }

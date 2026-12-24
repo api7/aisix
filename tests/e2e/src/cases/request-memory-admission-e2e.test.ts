@@ -17,23 +17,19 @@ import {
   type OpenAiUpstream,
 } from "../harness/index.js";
 
-// A JSON body made of many small values takes far more memory once it is
-// parsed than its length says. The gateway estimates that before it parses a
-// request, and gives the large requests it is working on half of the memory
-// it may use between them:
+// The gateway estimates what a JSON request takes before it parses it, and the
+// large requests it is working on share half of the memory it may use:
 //
-//   - one that needs more than that alone is refused with a 413, as it would
-//     be every time;
+//   - one that needs more than that alone is refused with a 413;
 //   - one that fits, but not beside the requests already there, gets a 503
 //     saying when to retry, and is served once those are over: a stream when
 //     it has ended, an abandoned request when its caller has left;
 //   - small requests are served all the while;
-//   - what a large request freed is back with the system before the next one
-//     is let in, so those served one after another do not add up.
+//   - those served one after another do not add up.
 //
 // The gateway reads the memory it may use off its cgroup, so it runs in a
-// container with a limit here. The bodies are about 1 MB at most, which a
-// container of this size has room for even when they are parsed unchecked.
+// container with a limit here. The bodies are 1 MB at most, which a container
+// of this size has room for even when they are parsed unchecked.
 
 const execFile = promisify(execFileCb);
 
@@ -48,7 +44,7 @@ const MEMORY_LIMIT = "256m";
 /** Tool definitions a gateway of that size can hold once, but not twice. */
 const MANY_TOOLS = 3_250;
 /** More than it can hold at all. */
-const TOO_MANY_TOOLS = 7_500;
+const TOO_MANY_TOOLS = 6_000;
 
 const docker = async (...args: string[]) =>
   (await execFile("docker", args, { maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
@@ -302,6 +298,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("memory of parsed re
     // What the allocator still holds of the system's memory and nothing uses.
     const samples = await scrapeMetrics(metricsUrl);
     const bytes = (stat: string) => sumMetric(samples, "aisix_allocator_bytes", { stat });
+    expect(bytes("allocated")).toBeGreaterThan(0);
     expect((bytes("resident") - bytes("allocated")) / 2 ** 20, "MiB").toBeLessThan(30);
   });
 });

@@ -3841,31 +3841,6 @@ mod tests {
         );
     }
 
-    /// What a request freed has to be back with the system when its room goes
-    /// to the next one, which may run on another thread.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[test]
-    fn freed_memory_goes_back_to_the_system_on_request() {
-        const MIB: u64 = 1024 * 1024;
-        let resident = || {
-            let stats = aisix_obs::memory::allocator_stats().unwrap();
-            let resident = stats.iter().find(|(stat, _)| *stat == "resident");
-            resident.unwrap().1
-        };
-        let nodes: Vec<Box<[u8; 640]>> = (0..100_000).map(|_| Box::new([1; 640])).collect();
-        drop(nodes);
-        let freed = resident();
-        aisix_obs::memory::release_freed();
-        let released = resident();
-        // Most of the 61 MiB. The other tests of this process allocate too.
-        assert!(
-            released + 20 * MIB < freed,
-            "{} MiB resident before, {} after",
-            freed / MIB,
-            released / MIB
-        );
-    }
-
     fn live(snap: &AisixSnapshot, series: aisix_obs::LiveGaugeSeries<'_>) -> bool {
         gauge_series_is_live(snap, series) == aisix_obs::GaugeLiveness::Live
     }

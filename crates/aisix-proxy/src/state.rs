@@ -319,8 +319,8 @@ pub struct ProxyStateInner {
     /// no-exporters case = empty snapshot table = no spawned tasks).
     pub otlp_fan_out: OtlpHttpFanOut,
     pub request_body_limit_bytes: usize,
-    /// What the parsed JSON bodies in flight are charged of the process's
-    /// memory. One for every listener and worker, like the rest of the state.
+    /// What the JSON requests in flight use of the process's memory. One for
+    /// every listener and worker, like the rest of the state.
     pub json_memory: Arc<crate::json_admission::JsonMemory>,
     /// Pre-parsed `proxy.real_ip` config for resolving the downstream
     /// client IP on each request (#492). Default = trust nothing → the

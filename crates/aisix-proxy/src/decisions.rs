@@ -151,8 +151,8 @@ fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
 const FORM_REQUEST_PART: &str = "request";
 
 /// The JSON request a multipart `/v1/systemone` body carries, each asset
-/// that names a part inlined as base64. Admitted as it was sent: inlining
-/// adds text to the document and next to no values.
+/// that names a part inlined as base64. Admitted before it is parsed, and
+/// again with the assets in it.
 async fn systemone_form(
     mut form: axum::extract::Multipart,
     state: &ProxyState,
@@ -176,18 +176,20 @@ async fn systemone_form(
             "a multipart body needs exactly one `{FORM_REQUEST_PART}` part holding the JSON request"
         )));
     };
-    crate::json_admission::admit(state, SYSTEMONE.path, request)?;
+    crate::json_admission::admit(state, request)?;
     let doc = serde_json::from_slice::<Json>(request).map_err(|_| {
         invalid(format!(
             "the `{FORM_REQUEST_PART}` part must hold a JSON request"
         ))
     })?;
     let doc = convert::inline_form_assets(doc, files).map_err(invalid)?;
-    serde_json::to_vec(&doc).map(Bytes::from).map_err(|e| {
+    let body = serde_json::to_vec(&doc).map(Bytes::from).map_err(|e| {
         ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
             "serialize request body: {e}"
         )))
-    })
+    })?;
+    crate::json_admission::admit(state, &body)?;
+    Ok(body)
 }
 
 /// What a successful dispatch hands the handler for its telemetry.

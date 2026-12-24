@@ -422,7 +422,7 @@ async fn dispatch(
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
-    if let Err(err) = crate::json_admission::admit(state, "/mcp", &bytes) {
+    if let Err(err) = crate::json_admission::admit(state, &bytes) {
         return crate::reject::rendered_with_log(err);
     }
 

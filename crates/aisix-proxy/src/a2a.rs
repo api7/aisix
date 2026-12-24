@@ -378,7 +378,7 @@ async fn dispatch(
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
-    if let Err(err) = crate::json_admission::admit(state, "/a2a", &bytes) {
+    if let Err(err) = crate::json_admission::admit(state, &bytes) {
         return crate::reject::rendered_with_log(err);
     }
     let value: serde_json::Value = match serde_json::from_slice(&bytes) {

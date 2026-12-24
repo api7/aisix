@@ -226,9 +226,10 @@ pub fn resident_bytes() -> Option<u64> {
     None
 }
 
-/// The cgroup memory limit this process runs under: v2 `memory.max`, or
-/// v1 `memory.limit_in_bytes`. `None` when there is none — an unlimited
-/// cgroup, or no cgroup filesystem at all.
+/// The cgroup memory limit this process runs under: the strictest of those
+/// set on its own cgroup and on the ones above it, as far up as it can see
+/// (v2 `memory.max`, or v1 `memory.limit_in_bytes`). `None` when there is
+/// none, or no cgroup filesystem at all.
 ///
 /// Read fresh each time rather than cached: a pod's limit can be resized
 /// in place.
@@ -237,55 +238,37 @@ pub fn memory_limit_bytes() -> Option<u64> {
     memory_limit_from(&cgroups, |path| std::fs::read_to_string(path).ok())
 }
 
-/// A v1 cgroup reports "no limit" as the largest page-aligned `i64`, not
-/// as a word; anything this large is not a limit anyone set.
-const V1_UNLIMITED_FLOOR: u64 = 1 << 62;
+/// v2 reports "no limit" as `max`, which is no number. v1 reports it as the
+/// largest page-aligned `i64`; anything this large is not a limit anyone set.
+const UNLIMITED_FLOOR: u64 = 1 << 62;
 
 fn memory_limit_from(cgroups: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let mut strictest = None;
     for line in cgroups.lines() {
         let mut parts = line.splitn(3, ':');
         let (Some(id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        let (candidates, v1) = if id == "0" && controllers.is_empty() {
-            (
-                [
-                    format!("/sys/fs/cgroup{path}/memory.max"),
-                    "/sys/fs/cgroup/memory.max".to_string(),
-                ],
-                false,
-            )
+        let (mount, file) = if id == "0" && controllers.is_empty() {
+            ("/sys/fs/cgroup", "memory.max")
         } else if controllers.split(',').any(|c| c == "memory") {
-            (
-                [
-                    format!("/sys/fs/cgroup/memory{path}/memory.limit_in_bytes"),
-                    "/sys/fs/cgroup/memory/memory.limit_in_bytes".to_string(),
-                ],
-                true,
-            )
+            ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
         } else {
             continue;
         };
-        // Inside a container the cgroup namespace usually makes the
-        // listed path `/`, but without one the host path is listed and the
-        // container sees its own cgroup at the mount root instead.
-        for candidate in &candidates {
-            let Some(raw) = read(candidate) else {
-                continue;
-            };
-            let raw = raw.trim();
-            if raw == "max" {
-                return None;
-            }
-            return match raw.parse::<u64>() {
-                Ok(limit) if v1 && limit >= V1_UNLIMITED_FLOOR => None,
-                Ok(limit) => Some(limit),
-                Err(_) => None,
-            };
-        }
+        // Up to the mount root, which has the limit of a container that no
+        // cgroup namespace hides the host's path from: that path is listed,
+        // and does not exist in the container.
+        let own = Some(path.trim_end_matches('/'));
+        let cgroups = std::iter::successors(own, |cgroup| Some(cgroup.rsplit_once('/')?.0));
+        let limits = cgroups
+            .filter_map(|cgroup| read(&format!("{mount}{cgroup}/{file}")))
+            .filter_map(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|limit| *limit < UNLIMITED_FLOOR);
+        strictest = strictest.into_iter().chain(limits).min();
     }
-    None
+    strictest
 }
 
 /// The host's total memory, the auto-dump fallback denominator when the
@@ -347,6 +330,45 @@ mod tests {
             "9223372036854771712\n",
         )]);
         assert_eq!(memory_limit_from(cgroups, unset), None);
+    }
+
+    /// A limit binds every cgroup below it, so a service with none of its own
+    /// may still run under that of its slice.
+    #[test]
+    fn the_strictest_limit_up_the_hierarchy_counts() {
+        const V2: &str = "0::/tenant.slice/aisix.service\n";
+        const V1: &str = "9:memory:/tenant.slice/aisix.service\n3:cpu:/\n";
+        const UNSET: &str = "9223372036854771712";
+        for (own, slice, root, strictest) in [
+            ("max", "1024", None, Some(1024)),
+            ("2048", "1024", None, Some(1024)),
+            ("512", "1024", None, Some(512)),
+            ("max", "max", Some("4096"), Some(4096)),
+            ("2048", "max", Some("4096"), Some(2048)),
+            ("max", "max", None, None),
+        ] {
+            for (cgroups, mount, file) in [
+                (V2, "/sys/fs/cgroup", "memory.max"),
+                (V1, "/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+            ] {
+                let read = |path: &str| {
+                    let cgroup = path.strip_prefix(mount)?.strip_suffix(file)?;
+                    let limit = match cgroup {
+                        "/tenant.slice/aisix.service/" => Some(own),
+                        "/tenant.slice/" => Some(slice),
+                        "/" => root,
+                        _ => panic!("read {path}"),
+                    }?;
+                    let unset = limit == "max" && cgroups == V1;
+                    Some(format!("{}\n", if unset { UNSET } else { limit }))
+                };
+                assert_eq!(
+                    memory_limit_from(cgroups, read),
+                    strictest,
+                    "{own} in {slice} in {root:?}, {file}"
+                );
+            }
+        }
     }
 
     #[test]

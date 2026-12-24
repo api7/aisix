@@ -646,8 +646,6 @@ async fn dispatch(
                     &auth,
                 )
             })?;
-    crate::json_admission::admit(state, ENDPOINT_LABEL, &body_bytes)
-        .map_err(|err| RouteError::of(err, &auth))?;
     // Guardrail chain for this route (+ the caller's key/team/env scopes).
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: route_id,
@@ -671,6 +669,12 @@ async fn dispatch(
         JsonProbe::Protocol(protocol) => (protocol, None),
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
     };
+    // Any other body is relayed without being parsed.
+    let is_json = probe_error.is_none() && raw_json_container_like(&body_bytes);
+    if is_json {
+        crate::json_admission::admit(state, &body_bytes)
+            .map_err(|err| RouteError::of(err, &auth))?;
+    }
     let protocol = refine_request_protocol(protocol, &path, &incoming_headers);
     // A route forwards the caller's headers by default, so the operator's
     // `forward_client_headers` is an OVERRIDE of the strip set above: the
@@ -780,7 +784,9 @@ async fn dispatch(
     crate::usage_attr::note_failure_request(snapshot, || {
         String::from_utf8_lossy(&body_bytes).into_owned()
     });
-    let raw_shape = detect_raw_usage_shape(protocol, &body_bytes);
+    let raw_shape = is_json
+        .then(|| detect_raw_usage_shape(protocol, &body_bytes))
+        .flatten();
     let metering = metering_protocol(protocol, raw_shape, &path);
 
     // INPUT guardrails on the (envelope-extracted) request text.

@@ -12,31 +12,24 @@ use serde_json::{json, Value};
 use crate::attribution::{InternalCall, RequestAttribution, Resolved};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
-use crate::error::ProxyError;
 use crate::quota::{RedriveQuota, TargetGate};
 use crate::request_metrics::{self, Caller, Upstream};
 use crate::token_estimate::{self, CancelledUsage, Estimator, PromptInput, RateCommit};
 use crate::ProxyState;
 
-/// The guardrail that has this request compressed, which it is charged for
-/// from here on. An error when that much is not to be had.
 pub(crate) fn policy(
     chain: &aisix_guardrails::GuardrailChain,
     client: &ClientContext,
-) -> Result<Option<Arc<Policy>>, ProxyError> {
+) -> Option<Arc<Policy>> {
     if client
         .headers
         .get("x-headroom-bypass")
         .and_then(|h| h.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     {
-        return Ok(None);
+        return None;
     }
-    let policy = chain.headroom().cloned();
-    if policy.is_some() {
-        crate::json_admission::admit_compression()?;
-    }
-    Ok(policy)
+    chain.headroom().cloned()
 }
 
 pub(crate) struct Attempt<'a> {

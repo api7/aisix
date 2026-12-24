@@ -972,14 +972,7 @@ impl RequestAttribution {
     }
 
     pub(crate) fn note_head_written(&self) {
-        let charge = {
-            let mut cell = self.lock();
-            cell.head_written = true;
-            cell.json_charge.clone()
-        };
-        if let Some(charge) = charge {
-            charge.response_started();
-        }
+        self.lock().head_written = true;
     }
 
     pub(crate) fn add_request_bytes(&self, n: u64) {
@@ -1346,10 +1339,9 @@ pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
 }
 
-/// Keep what the request's parsed body is charged until the request is over
+/// Keep what the request's body is charged until the request is over
 /// ([`RequestAttribution::finish`]): its response delivered or dropped, or its
-/// handler dropped before there was one. Part of it is given back when the
-/// response starts ([`RequestAttribution::note_head_written`]).
+/// handler dropped before there was one.
 pub(crate) fn hold_json_charge(charge: crate::json_admission::JsonCharge) {
     let _ = CURRENT.try_with(|a| a.lock().json_charge = Some(Arc::new(charge)));
 }
