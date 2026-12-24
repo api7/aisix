@@ -3020,10 +3020,12 @@ fn transcription_output_text(body: &[u8]) -> TranscriptScan {
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) from the speech `input`
 /// text so the input guardrail chain can scan it (#545). Never sent upstream.
 fn speech_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
-    let messages = match body.get("input").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => vec![aisix_gateway::ChatMessage::user(s.to_string())],
-        _ => Vec::new(),
-    };
+    let messages = ["input", "instructions"]
+        .iter()
+        .filter_map(|key| body.get(key).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| aisix_gateway::ChatMessage::user(s.to_string()))
+        .collect();
     aisix_gateway::ChatFormat::new(model, messages)
 }
 

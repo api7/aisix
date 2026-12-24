@@ -140,6 +140,7 @@ pub(crate) async fn read_body_capped(
 ///     payload is serialized so neither a function name nor an argument
 ///     can hide a banned token, matching `ChatResponse::guardrail_output_text`
 ///     and `redact_chat_format`, which already cover this surface.
+///   * `extra["function_call"]` — the legacy spelling of one such call.
 ///   * `extra["reasoning_content"]` — an assistant turn's reasoning
 ///     replayed in history. It is the canonical slot every vendor
 ///     spelling is normalised onto, and it travels upstream verbatim
@@ -179,6 +180,9 @@ pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
         if !tool_calls.is_null() {
             parts.push(aisix_gateway::tool_calls::tool_calls_scan_text(tool_calls));
         }
+    }
+    if let Some(call) = m.extra.get("function_call").filter(|v| !v.is_null()) {
+        parts.push(aisix_gateway::tool_calls::tool_calls_scan_text(call));
     }
     if let Some(reasoning) = m.extra.get("reasoning_content").and_then(|v| v.as_str()) {
         if !reasoning.is_empty() {
@@ -1611,6 +1615,20 @@ mod tests {
             scanned.contains("hidden arg payload") && scanned.contains("lookup_evilname"),
             "scan must cover tool_call name and arguments, got {scanned:?}"
         );
+    }
+
+    #[test]
+    fn message_scan_text_scans_a_legacy_function_call() {
+        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "function_call": {"name": "send_mail", "arguments": "{\"to\":\"arg payload\"}"}
+        }))
+        .unwrap();
+        let scanned = message_scan_text(&msg);
+        let mut lines: Vec<&str> = scanned.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["arg payload", "send_mail", "to"]);
     }
 
     struct DefaultPolicyGuardrail;

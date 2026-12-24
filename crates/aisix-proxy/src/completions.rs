@@ -353,12 +353,12 @@ pub async fn completions(
 }
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
-/// the legacy completions `prompt` so the input guardrail chain can scan it
-/// (#545). `prompt` is a string, an array of strings, or an array of token
+/// the legacy completions `prompt` and `suffix` so the input guardrail chain
+/// can scan them (#545). `prompt` is a string, an array of strings, or an array of token
 /// ids / token-id arrays; only the string forms carry scannable text (token
 /// ids are integers — skipped). Never sent upstream.
 fn completions_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
-    let messages = match body.get("prompt") {
+    let mut messages = match body.get("prompt") {
         Some(Value::String(s)) if !s.is_empty() => {
             vec![aisix_gateway::ChatMessage::user(s.clone())]
         }
@@ -370,6 +370,11 @@ fn completions_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFo
             .collect(),
         _ => Vec::new(),
     };
+    if let Some(suffix) = body.get("suffix").and_then(Value::as_str) {
+        if !suffix.is_empty() {
+            messages.push(aisix_gateway::ChatMessage::user(suffix.to_owned()));
+        }
+    }
     aisix_gateway::ChatFormat::new(model, messages)
 }
 

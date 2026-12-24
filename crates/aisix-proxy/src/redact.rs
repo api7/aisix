@@ -758,6 +758,12 @@ pub fn redact_chat_format(chain: &dyn Guardrail, req: &mut ChatFormat) -> Redact
         if let Some(tool_calls) = msg.extra.get_mut("tool_calls") {
             redact_tool_call_arguments(chain, dir, tool_calls, &mut counts);
         }
+        // The legacy spelling of one call, `{name, arguments}` on the message
+        // itself.
+        if let Some(call) = msg.extra.get_mut("function_call") {
+            offer_tool_name(chain, dir, call.get("name"));
+            redact_call_arguments(chain, dir, call, &mut counts);
+        }
         // Same reason for replayed reasoning: `reasoning_content` is the
         // canonical slot the provider overrides normalise every vendor
         // spelling onto, and it rides `extra` to the upstream untouched.
@@ -803,11 +809,8 @@ fn redact_tool_call_arguments(
     };
     for tc in items {
         offer_tool_name(chain, dir, tc.get("function").and_then(|f| f.get("name")));
-        if let Some(Value::String(s)) = tc.get_mut("function").and_then(|f| f.get_mut("arguments"))
-        {
-            let mut owned = std::mem::take(s);
-            redact_json_encoded(chain, dir, &mut owned, counts);
-            *s = owned;
+        if let Some(function) = tc.get_mut("function") {
+            redact_call_arguments(chain, dir, function, counts);
         }
         offer_tool_name(chain, dir, tc.get("custom").and_then(|c| c.get("name")));
         if let Some(input) = tc.get_mut("custom").and_then(|c| c.get_mut("input")) {
@@ -816,10 +819,25 @@ fn redact_tool_call_arguments(
     }
 }
 
+/// Mask the JSON-encoded `arguments` string of one `{name, arguments}` call.
+fn redact_call_arguments(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    call: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    if let Some(Value::String(s)) = call.get_mut("arguments") {
+        let mut owned = std::mem::take(s);
+        redact_json_encoded(chain, dir, &mut owned, counts);
+        *s = owned;
+    }
+}
+
 /// Mask an Anthropic-native `/v1/messages` request body in place:
 /// `system` (string or text blocks) and `messages[].content` (string or
-/// blocks — `text` blocks and nested `tool_result` content). `tool_use`
-/// input objects in history are walked as JSON strings.
+/// blocks — `text` and `document` blocks and nested `tool_result` content).
+/// `tool_use` input objects in history are walked as JSON strings, and
+/// `mcp_tool_use` / `mcp_tool_result` blocks as `tool_use` / `tool_result`.
 pub fn redact_anthropic_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
@@ -866,9 +884,11 @@ fn anthropic_latest_turn_start(messages: &[Value]) -> usize {
 
 /// Anthropic `content` is either a bare string or an array of typed
 /// blocks. Rewrites `text` blocks, `tool_result` nested content,
-/// `tool_use` input objects, and, on the request, the text of an unsigned
-/// `thinking` block, which no upstream verifies; leaves image/document
-/// blocks alone.
+/// `tool_use` and `mcp_tool_use` input objects, and, on the request, a
+/// `document`'s `title`, `context` and inline text, `mcp_tool_result`
+/// content and the text of an unsigned `thinking` block, which no upstream
+/// verifies. A `server_tool_use` input is walked on the response only.
+/// Image blocks and the bytes or address of a document are left alone.
 ///
 /// **Deliberate exception to "no write-back channel means block".** A
 /// signed `thinking` block (a non-empty `signature`) or a
@@ -910,7 +930,18 @@ fn redact_anthropic_content(
                             redact_anthropic_content(chain, dir, inner, counts);
                         }
                     }
-                    Some("tool_use") => {
+                    // A hosted tool's result is out of the output scope.
+                    Some("mcp_tool_result") if dir.is_input() => {
+                        if let Some(inner) = block.get_mut("content") {
+                            redact_anthropic_content(chain, dir, inner, counts);
+                        }
+                    }
+                    Some("document") if dir.is_input() => {
+                        redact_anthropic_document(chain, dir, block, counts);
+                    }
+                    Some(ty @ ("tool_use" | "mcp_tool_use" | "server_tool_use"))
+                        if ty != "server_tool_use" || !dir.is_input() =>
+                    {
                         offer_tool_name(chain, dir, block.get("name"));
                         if let Some(input) = block.get_mut("input") {
                             redact_value_strings(chain, dir, input, counts);
@@ -924,6 +955,39 @@ fn redact_anthropic_content(
                     }
                     _ => {}
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A request's `document` block: `title`, `context`, and the text its source
+/// holds inline — `source.data` of a `text` source, `source.content` of a
+/// `content` one. The same slots, in the same order, as the parsed view the
+/// other kinds read (`parse_inbound_request_for_scan`).
+fn redact_anthropic_document(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    block: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    for key in ["title", "context"] {
+        if let Some(text) = block.get_mut(key) {
+            apply_to_value_string(chain, dir, text, counts);
+        }
+    }
+    let Some(source) = block.get_mut("source") else {
+        return;
+    };
+    match source.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(data) = source.get_mut("data") {
+                apply_to_value_string(chain, dir, data, counts);
+            }
+        }
+        Some("content") => {
+            if let Some(content) = source.get_mut("content") {
+                redact_anthropic_content(chain, dir, content, counts);
             }
         }
         _ => {}
@@ -1013,13 +1077,13 @@ pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
 }
 
 /// Mask an Anthropic-native `/v1/messages` RESPONSE body in place (the
-/// non-streaming passthrough JSON): top-level `content` blocks (`text` +
-/// `tool_use` input). Server-tool blocks (`server_tool_use`,
-/// `mcp_tool_use`, and the `*_tool_result` blocks) are not walked, so the
-/// kinds judged by this walk (`keyword`, `pii`, and the segment-moderating
-/// kinds) neither scan nor mask them; the block-only kinds that read the
-/// serialized content in `messages.rs` still see them. The stream differs,
-/// see [`redact_anthropic_sse`].
+/// non-streaming passthrough JSON): top-level `content` blocks — `text`, and
+/// the name and input of `tool_use`, `server_tool_use` and `mcp_tool_use`,
+/// as on the stream ([`redact_anthropic_sse`]). A hosted tool's result (the
+/// `*_tool_result` blocks) is not walked, so the kinds judged by this walk
+/// (`keyword`, `pii`, and the segment-moderating kinds) neither scan nor
+/// mask it; the block-only kinds that read the serialized content in
+/// `messages.rs` still see it.
 pub fn redact_anthropic_response(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_output() {
@@ -1303,7 +1367,8 @@ pub fn redact_responses_response(chain: &dyn Guardrail, body: &mut Value) -> Red
 }
 
 /// Mask a legacy `/v1/completions` request body in place: `prompt` as a
-/// bare string or an array of strings (token-id arrays carry no text).
+/// bare string or an array of strings (token-id arrays carry no text), then
+/// `suffix`.
 pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
@@ -1321,6 +1386,9 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
             }
         }
         _ => {}
+    }
+    if let Some(suffix) = body.get_mut("suffix") {
+        apply_to_value_string(chain, Direction::Input, suffix, &mut counts);
     }
     counts
 }
@@ -1369,15 +1437,17 @@ pub fn redact_images_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
 }
 
 /// Mask a `/v1/audio/speech` request body in place: the `input` field (the
-/// text to synthesize) — the same surface `check_input` scans via
+/// text to synthesize) and `instructions` (how to say it) — the same surface `check_input` scans via
 /// `speech_input_to_chat` (#696).
 pub fn redact_speech_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    if let Some(input) = body.get_mut("input") {
-        apply_to_value_string(chain, Direction::Input, input, &mut counts);
+    for key in ["input", "instructions"] {
+        if let Some(text) = body.get_mut(key) {
+            apply_to_value_string(chain, Direction::Input, text, &mut counts);
+        }
     }
     counts
 }
@@ -2159,9 +2229,8 @@ fn excise_unscannable_frames(buf: &mut Vec<u8>) -> (Vec<String>, usize) {
 /// `index` (a masked span can cross frame boundaries), masked once, and
 /// the full masked text re-emitted on the channel's first frame;
 /// `input_json_delta` channels are masked as complete JSON documents — for
-/// every block that streams one, so a `server_tool_use` / `mcp_tool_use`
-/// input is masked here although the non-streaming walk
-/// ([`redact_anthropic_response`]) does not reach it. Tool-result blocks
+/// every block that streams one, `server_tool_use` and `mcp_tool_use`
+/// included, as [`redact_anthropic_response`] does. Tool-result blocks
 /// arriving in `content_block_start` are not scanned or masked. `None` =
 /// nothing matched, forward the original bytes byte-identical.
 pub fn redact_anthropic_sse(
@@ -2773,6 +2842,152 @@ mod tests {
 
     fn both() -> Arc<dyn Guardrail> {
         mask_chain(aisix_core::models::GuardrailHookPoint::Both)
+    }
+
+    /// Everything `walk` is offered, in order.
+    fn offered(walk: impl FnOnce(&dyn Guardrail)) -> Vec<String> {
+        collect_segments(walk).into_iter().map(|s| s.text).collect()
+    }
+
+    fn document_request() -> Value {
+        let doc = |n: u32, source: Value| {
+            json!({"type": "document", "title": format!("title{n}@corp.example"),
+                   "context": format!("context{n}@corp.example"), "source": source})
+        };
+        json!({
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": [
+                    doc(1, json!({"type": "text", "media_type": "text/plain", "data": "data1@corp.example"})),
+                    doc(2, json!({"type": "content", "content": "data2@corp.example"})),
+                    doc(3, json!({"type": "content", "content": [
+                        {"type": "text", "text": "data3@corp.example"}
+                    ]})),
+                    doc(4, json!({"type": "base64", "media_type": "application/pdf", "data": "QUJD"})),
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "mcp_tool_use", "id": "m1", "server_name": "crm", "name": "crm_lookup",
+                     "input": {"q": "data4@corp.example"}},
+                    {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": false,
+                     "content": [{"type": "text", "text": "data5@corp.example"}]},
+                    {"type": "server_tool_use", "id": "s1", "name": "web_search",
+                     "input": {"query": "left@corp.example"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        doc(6, json!({"type": "text", "media_type": "text/plain", "data": "data6@corp.example"})),
+                    ]},
+                ]},
+            ]
+        })
+    }
+
+    /// Both readers of a `/v1/messages` request see the same document and
+    /// MCP-block text, and a mask rewrites all of it.
+    #[test]
+    fn documents_and_replayed_mcp_blocks_are_read_by_both_views_and_masked() {
+        let mut body = document_request();
+        let walked = offered(|g| {
+            redact_anthropic_request(g, &mut body);
+        });
+        let parsed = serde_json::to_string(
+            &aisix_provider_anthropic::parse_inbound_request_for_scan(&body).unwrap(),
+        )
+        .unwrap();
+        let mut wanted: Vec<String> = (1..=6).map(|n| format!("data{n}@corp.example")).collect();
+        for n in [1, 2, 3, 4, 6] {
+            wanted.push(format!("title{n}@corp.example"));
+            wanted.push(format!("context{n}@corp.example"));
+        }
+        wanted.push("crm_lookup".into());
+        for text in &wanted {
+            assert!(walked.contains(text), "walker: {text}");
+            assert!(parsed.contains(text.as_str()), "parsed view: {text}");
+        }
+        assert!(!walked.iter().any(|t| t.contains("QUJD")));
+        assert!(!parsed.contains("left@corp.example") && !parsed.contains("QUJD"));
+
+        redact_anthropic_request(both().as_ref(), &mut body);
+        let sent = body.to_string();
+        assert_eq!(sent.matches("@corp.example").count(), 1, "{sent}");
+        assert!(sent.contains("left@corp.example"));
+        // What a conversion drops stays dropped.
+        let dispatched = serde_json::to_string(
+            &aisix_provider_anthropic::parse_inbound_request(&document_request()).unwrap(),
+        )
+        .unwrap();
+        assert!(!dispatched.contains("data1@") && !dispatched.contains("data5@"));
+    }
+
+    #[test]
+    fn a_legacy_function_call_is_masked_like_a_tool_call() {
+        let mut req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "send_mail", "arguments": "{\"to\":\"a@corp.example\"}"}},
+            ],
+        }))
+        .unwrap();
+        let walked = offered(|g| {
+            redact_chat_format(g, &mut req);
+        });
+        assert_eq!(walked, ["send_mail", "to", "a@corp.example"]);
+        let counts = redact_chat_format(both().as_ref(), &mut req);
+        assert_eq!(counts.get("email"), Some(&1));
+        assert!(!req.messages[0].extra["function_call"]
+            .to_string()
+            .contains("a@corp.example"));
+    }
+
+    #[test]
+    fn completions_suffix_and_speech_instructions_are_masked() {
+        let mut body =
+            json!({"model": "m", "prompt": "a@corp.example", "suffix": "b@corp.example"});
+        redact_completions_request(both().as_ref(), &mut body);
+        assert!(!body.to_string().contains("@corp.example"), "{body}");
+        let mut body =
+            json!({"model": "m", "input": "a@corp.example", "instructions": "b@corp.example"});
+        redact_speech_request(both().as_ref(), &mut body);
+        assert!(!body.to_string().contains("@corp.example"), "{body}");
+        // A value of another type is left to the upstream.
+        let mut body = json!({"model": "m", "input": "hi", "instructions": ["b@corp.example"]});
+        redact_speech_request(both().as_ref(), &mut body);
+        assert_eq!(body["instructions"], json!(["b@corp.example"]));
+    }
+
+    #[test]
+    fn a_response_masks_hosted_tool_inputs_and_leaves_their_results() {
+        let mut body = json!({"content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search",
+             "input": {"query": "a@corp.example"}},
+            {"type": "mcp_tool_use", "id": "m1", "server_name": "crm", "name": "lookup",
+             "input": {"q": "b@corp.example"}},
+            {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": false,
+             "content": [{"type": "text", "text": "kept@corp.example"}]},
+        ]});
+        let walked = offered(|g| {
+            redact_anthropic_response(g, &mut body);
+        });
+        assert_eq!(
+            walked,
+            [
+                "web_search",
+                "query",
+                "a@corp.example",
+                "lookup",
+                "q",
+                "b@corp.example"
+            ]
+        );
+        let counts = redact_anthropic_response(both().as_ref(), &mut body);
+        assert_eq!(counts.get("email"), Some(&2));
+        let sent = body.to_string();
+        assert!(
+            !sent.contains("a@corp") && !sent.contains("b@corp"),
+            "{sent}"
+        );
+        assert!(sent.contains("kept@corp.example"));
     }
 
     // ── latest-turn window, wire level (AISIX-Cloud#1558) ────────────────

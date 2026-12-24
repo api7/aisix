@@ -9,9 +9,22 @@ fn invalid(message: impl Into<String>) -> ProxyError {
     ProxyError::InvalidRequest(message.into())
 }
 
-// ProtoJSON parsers accept the proto field name as well as its lowerCamelCase name.
+// ProtoJSON parsers accept the proto field name as well as its lowerCamelCase
+// name, and read a null as the field left out.
 fn field<'a>(object: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
-    object.get(camel).or_else(|| object.get(snake))
+    present(object, camel).or_else(|| present(object, snake))
+}
+
+fn present<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+    object.get(key).filter(|v| !v.is_null())
+}
+
+/// Every system instruction the body carries: each spelling is read, since
+/// each is forwarded.
+fn system_instructions(body: &Value) -> impl Iterator<Item = &Value> {
+    ["systemInstruction", "system_instruction"]
+        .into_iter()
+        .filter_map(|key| present(body, key))
 }
 
 pub(super) fn number(value: &Value) -> Option<f64> {
@@ -147,7 +160,7 @@ pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str
         ("code_execution_result", "output"),
     ]
     .into_iter()
-    .find(|&(key, child)| part.get(key).and_then(|v| v.get(child)).is_some())
+    .find(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
 }
 
 pub(super) fn contents(body: &Value) -> &[Value] {
@@ -182,8 +195,7 @@ pub(super) fn counted_request(mut body: Value) -> Value {
 }
 
 pub(crate) fn has_execution(body: &Value) -> bool {
-    field(body, "systemInstruction", "system_instruction")
-        .into_iter()
+    system_instructions(body)
         .chain(contents(body))
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
         .any(|part| execution_slot(part).is_some())
@@ -323,9 +335,7 @@ fn messages(body: &Value, policy_view: bool) -> Result<Vec<Value>, ProxyError> {
         explicit_ids,
         ..Default::default()
     };
-    if let Some(system) =
-        field(body, "systemInstruction", "system_instruction").filter(|v| !v.is_null())
-    {
+    for system in system_instructions(body) {
         history.messages(system, "system", &mut messages, policy_view)?;
     }
     for turn in contents {
@@ -603,7 +613,7 @@ pub(crate) fn with_model_effort<'a>(
     use aisix_core::EffortAction;
     use std::borrow::Cow;
     let key = |v: &Value, camel: &'static str, snake: &'static str| {
-        if v.get(camel).is_none() && v.get(snake).is_some() {
+        if present(v, camel).is_none() && present(v, snake).is_some() {
             snake
         } else {
             camel
@@ -613,7 +623,7 @@ pub(crate) fn with_model_effort<'a>(
     let thinking = key(&body[generation], "thinkingConfig", "thinking_config");
     let cfg = &body[generation][thinking];
     let level = key(cfg, "thinkingLevel", "thinking_level");
-    if cfg.get(level).is_none() && field(cfg, "thinkingBudget", "thinking_budget").is_some() {
+    if present(cfg, level).is_none() && field(cfg, "thinkingBudget", "thinking_budget").is_some() {
         return Cow::Borrowed(body);
     }
     let effort = cfg[level].as_str().map(str::to_ascii_lowercase);
@@ -634,5 +644,33 @@ pub(crate) fn with_model_effort<'a>(
             Cow::Owned(changed)
         }
         EffortAction::Remove => Cow::Borrowed(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_field_is_absent_and_both_system_spellings_are_read() {
+        let view = |body: Value| {
+            serde_json::to_string(&policy_input("m", &body).unwrap().messages).unwrap()
+        };
+        let contents = json!([{"role":"user","parts":[{"text":"hi"}]}]);
+        let turn = |text: &str| json!({"parts":[{"text":text}]});
+        let read = view(json!({
+            "contents": contents, "systemInstruction": null, "system_instruction": turn("SNAKE")
+        }));
+        assert!(read.contains("SNAKE"), "{read}");
+        let read = view(json!({
+            "contents": contents, "systemInstruction": turn("CAMEL"), "system_instruction": turn("SNAKE")
+        }));
+        assert!(read.contains("CAMEL") && read.contains("SNAKE"), "{read}");
+        let read = view(json!({"contents": [
+            {"role":"model","parts":[
+                {"functionCall": null, "function_call": {"name":"f","args":{"q":"ARGUMENT"}}}
+            ]}
+        ]}));
+        assert!(read.contains("ARGUMENT"), "{read}");
     }
 }
