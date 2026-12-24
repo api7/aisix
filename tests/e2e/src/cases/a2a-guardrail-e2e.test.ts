@@ -70,6 +70,12 @@ const STREAMS: Record<string, Json[]> = {
     v1Chunk("mple today", { append: true, lastChunk: true }),
     { statusUpdate: agentSays("TASK_STATE_COMPLETED", "done") },
   ],
+  // A resubscribed stream opens with the task so far.
+  snapshot: [
+    { kind: "task", id: "t-1", status: { state: "working" }, artifacts: [{ artifactId: "report", parts: [text("Write to alice")] }] },
+    chunk("@corp.example today", { append: true, lastChunk: true }),
+    { kind: "status-update", final: true, ...agentSays("completed", "done") },
+  ],
   blocked: [
     { kind: "status-update", ...agentSays("working", "started") },
     chunk("the forbidden-"),
@@ -96,6 +102,13 @@ describe("a2a guardrails", () => {
         const body = JSON.parse(raw) as Json;
         const script = body.params?.message?.parts?.[0]?.text ?? "";
         const envelope = (result: unknown) => JSON.stringify({ jsonrpc: "2.0", id: body.id, result });
+        if (script === "hang") {
+          // An artifact never finished, on a stream never closed.
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(`data: ${envelope({ kind: "status-update", ...agentSays("working", "started") })}\n\n`);
+          res.write(`data: ${envelope(chunk("HELDWORDS so far"))}\n\n`);
+          return;
+        }
         const stream = STREAMS[script];
         if (stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
@@ -103,6 +116,9 @@ describe("a2a guardrails", () => {
           return res.end();
         }
         res.writeHead(200, { "content-type": "application/json" });
+        if (script === "error-and-result") {
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1, message: "partial" }, result: TASK }));
+        }
         res.end(envelope(script === "block-me" ? { ...TASK, ...agentSays("completed", BLOCKED) } : TASK));
       });
     });
@@ -157,7 +173,7 @@ describe("a2a guardrails", () => {
   afterAll(async () => {
     await app?.exit();
     await sls?.close();
-    await new Promise<void>((resolve) => (agent ? agent.close(() => resolve()) : resolve()));
+    await new Promise<void>((resolve) => (agent ? (agent.closeAllConnections(), agent.close(() => resolve())) : resolve()));
   });
 
   const post = async (key: string, body: string) => {
@@ -209,6 +225,16 @@ describe("a2a guardrails", () => {
     }
   });
 
+  test("a unary answer is judged by what it carries, under any method and beside an error", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const [method, script] of [["tasks/list", "go"], ["vendor/ask", "go"], ["message/send", "error-and-result"]]) {
+      const res = await send(WINDOW, method, [text(script)]);
+      expect(res.status, method).toBe(200);
+      expect(JSON.parse(res.raw).result.status.message.parts[0].text, method).toBe(`Mail ${MASK}`);
+      expect(res.raw, method).not.toContain("@corp.example");
+    }
+  });
+
   test("a blocked unary answer is a 422 in the JSON-RPC envelope", async (ctx) => {
     if (!app) return ctx.skip();
     const res = await send(WINDOW, "message/send", [text("block-me")]);
@@ -238,6 +264,36 @@ describe("a2a guardrails", () => {
         expect(log.get("status_code")).toBe("200");
         expect(JSON.stringify([...log])).not.toContain("ce@corp");
       }
+    });
+
+    test(`${mode}: a chunk is read behind what the opening task carried`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const res = await send(key, "tasks/resubscribe", [text("snapshot")]);
+      expect(events(res.raw), res.raw).toHaveLength(3);
+      expect(res.raw).not.toContain("corp.example");
+      expect(res.raw).toContain(" today");
+    });
+
+    test(`${mode}: a caller that hangs up on held text is counted for it`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const abort = new AbortController();
+      const res = await fetch(`${app.proxyUrl}/a2a/worker`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "message/stream", params: { message: { role: "user", messageId: "m", parts: [text("hang")] } } }),
+        signal: abort.signal,
+      });
+      const id = res.headers.get("x-aisix-request-id")!;
+      const reader = res.body!.getReader();
+      let seen = "";
+      while (!seen.includes("started")) seen += Buffer.from((await reader.read()).value!).toString("utf8");
+      // Give the held chunk time to arrive behind the event just read.
+      await new Promise((r) => setTimeout(r, 300));
+      expect(seen).not.toContain("HELDWORDS");
+      abort.abort();
+      const log = await row(id);
+      expect(log.get("status_code")).toBe("499");
+      expect(JSON.stringify([...log])).toContain("HELDWORDS");
     });
 
     test(`${mode}: a blocked artifact ends the stream with one error event`, async (ctx) => {

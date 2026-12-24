@@ -373,7 +373,7 @@ describe("mcp openapi e2e: REST API exposed as MCP tools", () => {
   test("an answer over 64 MiB once decompressed is a tool error", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     await initialize(KEY_FULL);
-    const reply = await callTool(KEY_FULL, "erp__getItem", { id: OVERSIZED_ITEM });
+    const reply = await callTool(KEY_FULL, "erp__getitem", { id: OVERSIZED_ITEM });
     expect(reply.isError, reply.rpcError).toBe(true);
     expect(reply.text).toContain("larger than");
   });

@@ -32,8 +32,8 @@ use aisix_gateway::ChatResponse;
 use aisix_obs::metrics::Metrics;
 use aisix_redis::RedisConn;
 use async_trait::async_trait;
+use aws_lc_rs::digest;
 use dashmap::DashMap;
-use sha2::{Digest, Sha256};
 
 use crate::cache::CacheError;
 use crate::semantic::{SemanticCacheStore, SemanticHit};
@@ -239,7 +239,7 @@ impl RedisSemanticCache {
     /// tokenize on punctuation and the raw value contains separators,
     /// so it is hashed to bare hex, as the cache fingerprints are.
     fn scope_tag(scope_fp: &str) -> String {
-        format!("{:x}", Sha256::digest(scope_fp))
+        crate::key::hex(digest::digest(&digest::SHA256, scope_fp.as_bytes()))
     }
 
     /// Make sure the index for `(policy, generation, dims)` exists,

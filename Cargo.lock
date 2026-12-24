@@ -97,12 +97,12 @@ dependencies = [
  "aisix-obs",
  "aisix-redis",
  "async-trait",
+ "aws-lc-rs",
  "dashmap",
  "moka",
  "redis",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
 ]

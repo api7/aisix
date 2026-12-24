@@ -271,6 +271,11 @@ fn whole_content(response: &Value) -> Vec<Content> {
     whole
 }
 
+/// Whether `response` carries anything an agent said.
+pub(crate) fn has_content(response: &Value) -> bool {
+    !whole_content(response).is_empty()
+}
+
 /// Screen the one envelope a unary call answers with. A refused one is left
 /// as [`screen_request`] leaves a request.
 pub(crate) async fn screen_response(
@@ -300,9 +305,18 @@ struct OpenArtifact {
     channel: String,
     /// The end of the text the client has received.
     tail: String,
-    /// `tail` was released at the end of the stream, so a chunk that
-    /// continues it is read behind it.
+    /// None of its text is held: it was released at the end of the stream, or
+    /// arrived in a task. A chunk that continues it is read behind `tail`.
     resumes: bool,
+}
+
+impl OpenArtifact {
+    fn trim_tail(&mut self, keep: usize) {
+        let extra = self.tail.chars().count().saturating_sub(keep);
+        if let Some((cut, _)) = self.tail.char_indices().nth(extra) {
+            self.tail.drain(..cut);
+        }
+    }
 }
 
 enum Mode {
@@ -459,7 +473,7 @@ impl OutputRelay {
         let mut channel = None;
         if let Some(chunk) = content.chunk {
             let replaced = !chunk.append && self.open.remove(&chunk.artifact_id).is_some();
-            if replaced && self.open.is_empty() {
+            if replaced && !self.holds_text() {
                 if let Some(block) = self.settle(&mut out).await {
                     return self.refuse(out, block, Some(event));
                 }
@@ -474,6 +488,9 @@ impl OutputRelay {
             if let Some(block) = self.screen(&mut event, &whole).await {
                 return self.refuse(out, block, Some(event));
             }
+        }
+        for (id, texts) in content.artifacts {
+            self.adopt(id, pieces_of(&event, &texts).concat());
         }
         let frame_channel = channel.as_ref().map(|(name, _)| name.as_str());
         if let Some((name, chunk)) = &channel {
@@ -492,7 +509,7 @@ impl OutputRelay {
         if ends {
             return self.end(out, failed).await;
         }
-        if self.open.is_empty() {
+        if !self.holds_text() {
             if let Some(block) = self.settle(&mut out).await {
                 return self.refuse(out, block, None);
             }
@@ -559,6 +576,34 @@ impl OutputRelay {
         );
         let hits = scan.observe(&text, Some(observed.segments)).await;
         self.found.hits.extend(hits);
+    }
+
+    /// Whether an artifact is still being received whose text is held.
+    fn holds_text(&self) -> bool {
+        self.open.values().any(|open| !open.resumes)
+    }
+
+    /// `text` is what a task the client is about to receive carries of the
+    /// artifact `id`, which a later event may append to.
+    fn adopt(&mut self, id: String, text: String) {
+        if text.is_empty() || self.open.get(&id).is_some_and(|open| !open.resumes) {
+            return;
+        }
+        self.channels += 1;
+        let mut open = OpenArtifact {
+            channel: self.channels.to_string(),
+            tail: text,
+            resumes: true,
+        };
+        open.trim_tail(self.tail_chars());
+        self.open.insert(id, open);
+    }
+
+    fn tail_chars(&self) -> usize {
+        match self.policy {
+            StreamOutputPolicy::Window { overlap_chars, .. } => overlap_chars.max(RESUME_CHARS),
+            _ => RESUME_CHARS,
+        }
     }
 
     /// The channel `chunk`'s text accumulates on, or `None` when the text is
@@ -713,14 +758,15 @@ impl OutputRelay {
                 if raw.is_empty() {
                     return None;
                 }
-                let raw = std::mem::take(raw);
-                let share = std::mem::take(share);
-                self.mode = fresh;
-                let text = crate::sse_window::read_held(&raw, classify).scan_text();
+                // Still held while it is judged: a caller may hang up here.
+                let text = crate::sse_window::read_held(raw, classify).scan_text();
                 let (verdict, hits) = self
                     .chain
                     .check_output_non_segment_observed(&synth(text))
                     .await;
+                let raw = std::mem::take(raw);
+                let share = std::mem::take(share);
+                self.mode = fresh;
                 (None, raw, verdict, hits, share)
             }
             Mode::Observe(_) | Mode::Live => return None,
@@ -766,6 +812,29 @@ impl OutputRelay {
     /// not.
     fn refuse(&mut self, events: Vec<Value>, block: Block, event: Option<Value>) -> Step {
         self.ran = true;
+        let mut withheld = self.take_held();
+        if let Some(mut event) = event {
+            let contents = whole_content(&event);
+            mask(
+                &self.chain.without_audit(),
+                Direction::Output,
+                &mut event,
+                &contents,
+            );
+            withheld.push(event);
+        }
+        Step {
+            events,
+            refusal: Some(Refused {
+                error: block.into_error(false, &self.agent),
+                withheld,
+            }),
+        }
+    }
+
+    /// Take the events held back, masked by the chain's local rules: they go
+    /// out no more, only to the count and the content capture.
+    pub(crate) fn take_held(&mut self) -> Vec<Value> {
         let mut raw = match std::mem::replace(&mut self.mode, Mode::Live) {
             Mode::Window(mut window) => {
                 window.place_held_rewrites();
@@ -778,29 +847,15 @@ impl OutputRelay {
         if let Some((masked, _)) = crate::sse_window::redact_frames(&raw, classify, &quiet) {
             raw = masked;
         }
-        let mut withheld = Vec::new();
-        self.unwrap(&raw, &mut withheld);
-        if let Some(mut event) = event {
-            let contents = whole_content(&event);
-            mask(&quiet, Direction::Output, &mut event, &contents);
-            withheld.push(event);
-        }
-        Step {
-            events,
-            refusal: Some(Refused {
-                error: block.into_error(false, &self.agent),
-                withheld,
-            }),
-        }
+        let mut held = Vec::new();
+        self.unwrap(&raw, &mut held);
+        held
     }
 
     /// The events `raw`'s frames carry, noting what the client now has of each
     /// open artifact.
     fn unwrap(&mut self, raw: &[u8], out: &mut Vec<Value>) {
-        let keep = match self.policy {
-            StreamOutputPolicy::Window { overlap_chars, .. } => overlap_chars.max(RESUME_CHARS),
-            _ => RESUME_CHARS,
-        };
+        let keep = self.tail_chars();
         for frame in crate::sse_window::split_frames(raw) {
             let Some(mut wrapped) = parse(&frame) else {
                 continue;
@@ -815,10 +870,7 @@ impl OutputRelay {
                 for slot in slots(&wrapped) {
                     open.tail.push_str(&slot.text);
                 }
-                let extra = open.tail.chars().count().saturating_sub(keep);
-                if let Some((cut, _)) = open.tail.char_indices().nth(extra) {
-                    open.tail.drain(..cut);
-                }
+                open.trim_tail(keep);
             }
             out.push(wrapped["event"].take());
         }
@@ -1034,6 +1086,30 @@ mod tests {
         }
     }
 
+    /// A resubscribed stream opens with the task so far.
+    #[tokio::test]
+    async fn a_chunk_is_read_behind_what_a_task_already_carried() {
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            let task = json!({"result": {"task": {"id": "t", "artifacts": [
+                {"artifactId": "r", "parts": [{"text": "to alice"}]},
+            ]}}});
+            let out = run(
+                &mut relay,
+                &[
+                    task.clone(),
+                    chunk("other", "fine", false, false),
+                    chunk("other", " too", true, true),
+                    chunk("r", "@corp.example!", true, true),
+                ],
+            )
+            .await;
+            assert_eq!(out[0], [task], "a task with whole texts waits for nothing");
+            assert_eq!(texts(&out[2]), "fine too", "nor holds up another artifact");
+            assert!(!texts(&out[3]).contains("corp"), "{:?}", out[3]);
+        }
+    }
+
     #[tokio::test]
     async fn a_block_ends_the_stream_and_withholds_what_was_held() {
         let secret = KeywordBlocklist::new(vec![KeywordRule::literal("topsecret")]);
@@ -1047,6 +1123,22 @@ mod tests {
         assert!(refused.error.is_guardrail_block());
         assert_eq!(texts(&refused.withheld), "it is topsecret stuff");
         assert!(relay.ran());
+    }
+
+    #[tokio::test]
+    async fn what_a_caller_hung_up_on_can_still_be_counted() {
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            let out = run(
+                &mut relay,
+                &[chunk("r", "mail a@corp.example", false, false)],
+            )
+            .await;
+            assert!(out[0].is_empty());
+            let held = texts(&relay.take_held());
+            assert!(held.starts_with("mail ") && !held.contains("@"), "{held}");
+            assert!(relay.take_held().is_empty());
+        }
     }
 
     #[tokio::test]

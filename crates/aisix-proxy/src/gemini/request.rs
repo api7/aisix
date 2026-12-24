@@ -224,7 +224,7 @@ impl History<'_> {
         for part in array(&turn["parts"])? {
             if let Some(call) = field(part, "functionCall", "function_call") {
                 let name = string(call, "name")?;
-                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args = present(call, "args").cloned().unwrap_or_else(|| json!({}));
                 if role != "assistant" || !args.is_object() {
                     return Err(invalid("invalid functionCall"));
                 }
@@ -268,7 +268,7 @@ impl History<'_> {
                     .filter(|v| v.is_object())
                     .ok_or_else(|| invalid("expected functionResponse.response object"))?;
                 let mut blocks = vec![json!({"type":"text","text":response.to_string()})];
-                if let Some(parts) = result.get("parts") {
+                if let Some(parts) = present(result, "parts") {
                     for media_part in array(parts)? {
                         if let Some(block) = media(media_part)? {
                             blocks.push(block);
@@ -276,7 +276,7 @@ impl History<'_> {
                     }
                 }
                 results.push(json!({"role":"tool","tool_call_id":id,"content":content(blocks)}));
-            } else if let Some(text) = part.get("text") {
+            } else if let Some(text) = present(part, "text") {
                 let text = text
                     .as_str()
                     .ok_or_else(|| invalid("expected text string"))?;
@@ -441,7 +441,7 @@ pub(crate) fn translate(
     {
         req["reasoning_effort"] = level.to_ascii_lowercase().into();
     }
-    if let Some(tools) = body.get("tools") {
+    if let Some(tools) = present(body, "tools") {
         let mut declarations = Vec::new();
         for tool in array(tools)? {
             if let Some(functions) = field(tool, "functionDeclarations", "function_declarations") {

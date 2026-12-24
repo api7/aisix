@@ -196,7 +196,8 @@ fn meters_content(operation: &str) -> bool {
 }
 
 /// Whether an operation answers with what an agent said: its reply, or a task
-/// carrying it.
+/// carrying it. A method this gateway does not know may: its answer is judged
+/// by what it carries.
 fn answers_with_content(operation: &str) -> bool {
     matches!(
         operation,
@@ -206,6 +207,7 @@ fn answers_with_content(operation: &str) -> bool {
             | "tasks/list"
             | "tasks/cancel"
             | "tasks/resubscribe"
+            | aisix_a2a::telemetry::UNKNOWN_OPERATION
     )
 }
 
@@ -552,14 +554,13 @@ async fn dispatch(
         Ok(mut response_value) => {
             call.facts.observe_result(&response_value);
             let in_band = A2aFailure::in_band(&response_value);
-            if in_band.is_some() {
-                crate::usage_attr::note_client_error_body(&snapshot, || response_value.to_string());
-            }
             let mut refusal = None;
-            if in_band.is_none()
-                && answers_with_content(call.operation)
-                && guardrail_chain.runs_on_output()
-            {
+            // An error is no answer to judge, unless content comes with it.
+            let judged = answers_with_content(call.operation)
+                && (crate::a2a_output::has_content(&response_value)
+                    || (in_band.is_none()
+                        && call.operation != aisix_a2a::telemetry::UNKNOWN_OPERATION));
+            if judged && guardrail_chain.runs_on_output() {
                 let mut found = Findings::default();
                 refusal = crate::a2a_output::screen_response(
                     &guardrail_chain,
@@ -571,6 +572,9 @@ async fn dispatch(
                 .err();
                 call.record(found);
                 call.applied_guardrails = guardrail_chain.applied().to_vec();
+            }
+            if in_band.is_some() {
+                crate::usage_attr::note_client_error_body(&snapshot, || response_value.to_string());
             }
             call.observe_words(&response_value);
             if let Some(refusal) = refusal {
@@ -671,6 +675,8 @@ struct StreamUsageOnDrop {
     failure: Option<A2aFailure>,
     /// The guardrail refusal that ended the stream.
     refusal: Option<crate::error::ProxyError>,
+    /// The output guardrails, `None` when none reads the answer.
+    output: Option<OutputRelay>,
     /// The request's trace bundle (AISIX-Cloud#1279) — the Drop emit is
     /// the request's terminal emission, so it carries the terminal spans.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
@@ -709,6 +715,12 @@ impl StreamUsageOnDrop {
         // outcome the LLM streaming paths record for the same event. Only a
         // still-successful call is downgraded: a stream that already faulted
         // has a truer status than the hang-up that followed it.
+        if let Some(relay) = &mut self.output {
+            // What a caller that hung up never got, the agent still said.
+            for event in relay.take_held() {
+                self.call.observe_words(&event);
+            }
+        }
         let status = if self.call.stream.reached_end || self.status != StatusCode::OK.as_u16() {
             self.status
         } else {
@@ -824,13 +836,13 @@ async fn dispatch_stream(
         status: StatusCode::OK.as_u16(),
         failure: None,
         refusal: None,
+        output: OutputRelay::new(guardrail_chain, agent),
         trace,
         _concurrency: reservation.into_stream_hold(),
         counted: Default::default(),
         emitted: false,
     };
     let agent_label = agent.to_string();
-    let mut output = OutputRelay::new(guardrail_chain, agent);
     let applied = guardrail_chain.applied().to_vec();
 
     // Re-attach the request span: the body is polled after the request-id
@@ -889,12 +901,12 @@ async fn dispatch_stream(
                 None => false,
             };
             let failed = guard.failure.is_some();
-            let mut step = match (output.as_mut(), arrived) {
+            let mut step = match (guard.output.as_mut(), arrived) {
                 (Some(relay), Some(event)) => relay.offer(event, ends, failed).await,
                 (Some(relay), None) => relay.finish(failed).await,
                 (None, event) => Step { events: event.into_iter().collect(), refusal: None },
             };
-            if let Some(relay) = output.as_mut() {
+            if let Some(relay) = guard.output.as_mut() {
                 guard.call.record(relay.take_findings());
                 if relay.ran() {
                     guard.call.applied_guardrails.clone_from(&applied);

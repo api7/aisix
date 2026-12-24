@@ -116,7 +116,7 @@ const CASES: Record<string, { path: string; body: object; fields: string[] }> = 
   },
   "gemini: a null spelling hides nothing": {
     path: "/v1beta/models/gem:generateContent",
-    body: { contents: [{ role: "user", parts: [{ text: "hi" }] }], systemInstruction: null, system_instruction: { parts: [{ text: planted("SNAKE") }] } },
+    body: { contents: [{ role: "user", parts: [{ text: null, inlineData: { mimeType: "image/png", data: "QUJD" } }] }], systemInstruction: null, system_instruction: { parts: [{ text: planted("SNAKE") }] } },
     fields: ["SNAKE"],
   },
   "gemini: both spellings of the system instruction": {

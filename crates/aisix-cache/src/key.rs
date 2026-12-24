@@ -10,17 +10,26 @@
 //! one that stored it.
 
 use aisix_gateway::{ChatFormat, ChatMessage, Role};
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest;
 use std::hash::{Hash, Hasher};
 
 /// [`Hasher`] over SHA-256, read back whole with [`Self::hex`].
-#[derive(Default)]
-pub(crate) struct Sha256Hasher(Sha256);
+pub(crate) struct Sha256Hasher(digest::Context);
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self(digest::Context::new(&digest::SHA256))
+    }
+}
 
 impl Sha256Hasher {
     pub(crate) fn hex(self) -> String {
-        format!("{:x}", self.0.finalize())
+        hex(self.0.finish())
     }
+}
+
+pub(crate) fn hex(digest: digest::Digest) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Hasher for Sha256Hasher {
@@ -30,8 +39,8 @@ impl Hasher for Sha256Hasher {
 
     /// Required by the trait; the fingerprints never read the short form.
     fn finish(&self) -> u64 {
-        let digest = self.0.clone().finalize();
-        u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+        let digest = self.0.clone().finish();
+        u64::from_be_bytes(digest.as_ref()[..8].try_into().expect("eight bytes"))
     }
 }
 

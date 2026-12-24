@@ -30,6 +30,9 @@ pub struct ResultContent {
     pub whole: Vec<Content>,
     /// The text of an artifact a later event may append to.
     pub chunk: Option<ArtifactChunk>,
+    /// The artifacts of a task, by id with their text parts' pointers. Their
+    /// content is in `whole`; a later event may still append to them.
+    pub artifacts: Vec<(String, Vec<String>)>,
 }
 
 /// An artifact update event's text.
@@ -81,11 +84,15 @@ fn read_payload(root: &Value, at: &str, out: &mut ResultContent) {
     };
     push_message(root, at, &mut out.whole);
     push_message(root, &format!("{at}/status/message"), &mut out.whole);
-    for (i, _) in items(root, &format!("{at}/artifacts")) {
-        push_artifact(root, &format!("{at}/artifacts/{i}"), &mut out.whole);
+    for (i, artifact) in items(root, &format!("{at}/artifacts")) {
+        let at = format!("{at}/artifacts/{i}");
+        push_artifact(root, &at, &mut out.whole);
+        let texts = parts(root, &at).into_iter().filter(|(_, text)| *text);
+        out.artifacts
+            .push((artifact_id(artifact), texts.map(|(p, _)| p).collect()));
     }
     for (i, message) in items(root, &format!("{at}/history")) {
-        // The caller's own words were screened on their way in.
+        // Only the agent's own messages: the user's are not its output.
         let role = message.get("role").and_then(Value::as_str);
         if !matches!(role, Some("user" | "ROLE_USER")) {
             push_message(root, &format!("{at}/history/{i}"), &mut out.whole);
@@ -109,15 +116,16 @@ fn read_payload(root: &Value, at: &str, out: &mut ResultContent) {
     }
     let flag = |key| payload.get(key).and_then(Value::as_bool) == Some(true);
     out.chunk = Some(ArtifactChunk {
-        artifact_id: artifact
-            .get("artifactId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        artifact_id: artifact_id(artifact),
         append: flag("append"),
         last: flag("lastChunk"),
         texts,
     });
+}
+
+fn artifact_id(artifact: &Value) -> String {
+    let id = artifact.get("artifactId").and_then(Value::as_str);
+    id.unwrap_or_default().to_owned()
 }
 
 /// The parts of the object at `at`: `(pointer, is_text)` for each text or
