@@ -179,9 +179,10 @@ checks ran once, so the request's terminal event carries it and a superseded
 attempt or a non-terminal ensemble row never does. A failed or cancelled
 request reads all of it off the log, because the values a check returned are
 gone with the dispatch frame: an emitter calls
-`usage_attr::report_findings` on the event it built. That works only for a chain resolved through
-`ProxyState::resolve_guardrails` (or `resolve_output_guardrails`), never
-`guardrail_index` directly.
+`usage_attr::report_findings` on the event it built. A cancelled request has no
+emitter of its own, so resolve every chain through
+`ProxyState::resolve_guardrails` (or `resolve_output_guardrails`), which notes
+the log for its row, never through `guardrail_index` directly.
 
 Deliberately not recorded, so the next person does not read the gated
 unscannable sites as the full set: the places that scan a mangled copy

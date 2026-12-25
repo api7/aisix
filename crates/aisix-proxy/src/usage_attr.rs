@@ -178,9 +178,9 @@ pub(crate) fn terminal_monitor_hits(
 /// what the checks returned to it. A refusal, an upstream failure or a caller
 /// that leaves mid-check ends the request before some of that is returned,
 /// while `audit` holds each finding from the moment it was made. When every
-/// check returned, the two name the same findings. Called by every emitter on the event
-/// it built, whatever its status: a caller that leaves while a finished
-/// answer is being checked ends on a `200`.
+/// check returned, the two name the same findings. Called by every emitter on
+/// the event it built, whatever its status: a caller that leaves while a
+/// finished answer is being checked ends on a `200`.
 pub(crate) fn report_findings(event: &mut UsageEvent, terminal: bool, audit: &GuardrailAudit) {
     if audit.is_none() || !terminal {
         return;
