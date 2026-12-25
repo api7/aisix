@@ -123,6 +123,12 @@ mod tests {
             lo_seq,
             vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
         );
+
+        let mut odd_lower = ExpBackoff::new(1, 5);
+        let odd_lo: Vec<u64> = (0..4)
+            .map(|_| odd_lower.next_delay_with(|lo, _hi| lo).as_millis() as u64)
+            .collect();
+        assert_eq!(odd_lo, vec![1, 1, 2, 3]);
     }
 
     #[test]
@@ -156,8 +162,37 @@ mod tests {
                 "jittered step {d}ms outside [{lo}, {hi}]"
             );
         }
-        let g = graceful_delay().as_millis() as u64;
-        assert!((GRACEFUL_MIN_MS..=GRACEFUL_MAX_MS).contains(&g));
+
+        let graceful_samples: Vec<u64> = (0..32)
+            .map(|_| graceful_delay().as_millis() as u64)
+            .collect();
+        assert!(graceful_samples
+            .iter()
+            .all(|d| (GRACEFUL_MIN_MS..=GRACEFUL_MAX_MS).contains(d)));
+        assert!(
+            graceful_samples
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 4,
+            "graceful_delay() did not vary across 32 samples: {graceful_samples:?}"
+        );
+
+        let step1_samples: Vec<u64> = (0..32)
+            .map(|_| ExpBackoff::default().next_delay().as_millis() as u64)
+            .collect();
+        assert!(step1_samples.iter().all(|d| (500..=1_000).contains(d)));
+        assert!(
+            step1_samples.iter().any(|&d| d < 1_000)
+                && step1_samples
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 4,
+            "ExpBackoff::next_delay() did not jitter across 32 samples: {step1_samples:?}"
+        );
     }
 
     #[test]

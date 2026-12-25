@@ -6289,8 +6289,10 @@ mod tests {
         /// it after this long.
         Cancelled(Duration),
         /// The read succeeds and the watch stream closes cleanly after this
-        /// long (`Ok` EOF, e.g. compaction or graceful close).
+        /// long (`Ok` EOF, e.g. graceful close).
         GracefulEnd(Duration),
+        /// The read succeeds and the watch stream reports revision compaction.
+        Compacted(Duration),
         /// The read succeeds and the watch create fails after this long:
         /// the cycle never reaches steady state.
         WatchFails(Duration),
@@ -6350,6 +6352,14 @@ mod tests {
                         }))
                         .filter_map(futures::future::ready),
                     ));
+                }
+                Some(Flake::Compacted(after)) => {
+                    let failures = self.failures.clone();
+                    return Ok(Box::new(stream::once(Box::pin(async move {
+                        tokio::time::sleep(after).await;
+                        failures.lock().unwrap().push(tokio::time::Instant::now());
+                        Err(ProviderError::Compacted)
+                    }))));
                 }
                 Some(Flake::WatchFails(after)) => {
                     tokio::time::sleep(after).await;
@@ -6464,28 +6474,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn production_run_jitters_graceful_and_failure_reconnects_and_cancels_promptly() {
+        const PAIRS: usize = 12;
+        let mut steps = Vec::with_capacity(PAIRS * 2 + 3);
+        for _ in 0..PAIRS {
+            steps.push(Flake::GracefulEnd(Duration::ZERO));
+            steps.push(Flake::ReadFails(Duration::ZERO));
+        }
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        steps.push(Flake::Cancelled(S(10)));
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        let total_events = steps.len();
+
         let provider = Arc::new(FlakyProvider {
-            script: Mutex::new(
-                vec![
-                    // 1) Graceful stream close -> pause in [100ms, 1500ms].
-                    Flake::GracefulEnd(Duration::ZERO),
-                    // 2) Two immediate failures -> steps in [500ms, 1000ms] and [1000ms, 2000ms].
-                    Flake::ReadFails(Duration::ZERO),
-                    Flake::ReadFails(Duration::ZERO),
-                    // 3) Healthy for 10s (> preceding 2s ceiling) -> resets next failure to [500ms, 1000ms].
-                    Flake::Cancelled(S(10)),
-                    // 4) Final failure enters backoff sleep; we cancel mid-sleep.
-                    Flake::ReadFails(Duration::ZERO),
-                ]
-                .into(),
-            ),
+            script: Mutex::new(steps.into()),
             reads: Mutex::new(Vec::new()),
             failures: Arc::new(Mutex::new(Vec::new())),
         });
         let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let run = tokio::spawn(sup.run(cancel_rx));
-        while provider.failures.lock().unwrap().len() < 5 {
+        while provider.failures.lock().unwrap().len() < total_events {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let cancel_at = tokio::time::Instant::now();
@@ -6495,20 +6503,46 @@ mod tests {
 
         let reads = provider.reads.lock().unwrap().clone();
         let events = provider.failures.lock().unwrap().clone();
-        let graceful_ms = (reads[1] - events[0]).as_millis() as u64;
-        let fail1_ms = (reads[2] - events[1]).as_millis() as u64;
-        let fail2_ms = (reads[3] - events[2]).as_millis() as u64;
-        let reset_ms = (reads[4] - events[3]).as_millis() as u64;
+        let mut graceful_delays = Vec::with_capacity(PAIRS);
+        let mut step1_delays = Vec::with_capacity(PAIRS);
+        for i in 0..PAIRS {
+            let g_ms = (reads[2 * i + 1] - events[2 * i]).as_millis() as u64;
+            let f1_ms = (reads[2 * i + 2] - events[2 * i + 1]).as_millis() as u64;
+            assert!(
+                (crate::backoff::GRACEFUL_MIN_MS..=crate::backoff::GRACEFUL_MAX_MS).contains(&g_ms),
+                "graceful delay {g_ms}ms outside [100, 1500]"
+            );
+            assert!(
+                (500..=1_000).contains(&f1_ms),
+                "step 1 {f1_ms}ms outside [500, 1000]"
+            );
+            graceful_delays.push(g_ms);
+            step1_delays.push(f1_ms);
+        }
+        assert!(
+            graceful_delays
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 3,
+            "Supervisor::run graceful delays did not jitter: {graceful_delays:?}"
+        );
+        assert!(
+            step1_delays.iter().any(|&d| d < 1_000)
+                && step1_delays
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 3,
+            "Supervisor::run failure delays did not jitter: {step1_delays:?}"
+        );
 
-        assert!(
-            (crate::backoff::GRACEFUL_MIN_MS..=crate::backoff::GRACEFUL_MAX_MS)
-                .contains(&graceful_ms),
-            "graceful delay {graceful_ms}ms outside [100, 1500]"
-        );
-        assert!(
-            (500..=1_000).contains(&fail1_ms),
-            "step 1 {fail1_ms}ms outside [500, 1000]"
-        );
+        let fail2_idx = 2 * PAIRS;
+        let reset_idx = 2 * PAIRS + 1;
+        let fail2_ms = (reads[fail2_idx + 1] - events[fail2_idx]).as_millis() as u64;
+        let reset_ms = (reads[reset_idx + 1] - events[reset_idx]).as_millis() as u64;
         assert!(
             (1_000..=2_000).contains(&fail2_ms),
             "step 2 {fail2_ms}ms outside [1000, 2000]"
@@ -6530,8 +6564,12 @@ mod tests {
                     Flake::ReadFails(Duration::ZERO),
                     // Midpoint of [1000ms, 2000ms] = 1500ms.
                     Flake::ReadFails(Duration::ZERO),
-                    // Healthy for 1600ms (>= preceding 1500ms, < 2000ms ceiling) -> resets to 750ms.
-                    Flake::Cancelled(Duration::from_millis(1_600)),
+                    // Healthy for 1400ms (> 1000ms floor, < 1500ms preceding_delay) -> escalates to 3000ms.
+                    Flake::Cancelled(Duration::from_millis(1_400)),
+                    // Healthy for 3100ms (>= 3000ms preceding_delay, < 4000ms ceiling) -> resets to 750ms.
+                    Flake::Cancelled(Duration::from_millis(3_100)),
+                    // Compaction triggers Ok(()) -> resets backoff and pauses 800ms.
+                    Flake::Compacted(Duration::ZERO),
                 ]
                 .into(),
             ),
@@ -6547,7 +6585,7 @@ mod tests {
                 .await;
             sup_task.drain_pending_cache_writes().await;
         });
-        while provider.reads.lock().unwrap().len() <= 4 {
+        while provider.reads.lock().unwrap().len() <= 6 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         cancel_tx.send(true).unwrap();
@@ -6560,6 +6598,6 @@ mod tests {
             .zip(reads.iter().skip(1))
             .map(|(ev, next)| (*next - *ev).as_millis() as u64)
             .collect();
-        assert_eq!(delays_ms, vec![800, 750, 1_500, 750]);
+        assert_eq!(delays_ms, vec![800, 750, 1_500, 3_000, 750, 800]);
     }
 }
