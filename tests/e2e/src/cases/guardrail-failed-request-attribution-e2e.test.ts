@@ -152,7 +152,7 @@ describe("guardrail attribution on failed requests", () => {
       return pk;
     };
     await direct(
-      [...Object.keys(ENDPOINTS).map((name) => `fa-${name}`), "fa-limited"],
+      [...Object.keys(ENDPOINTS).map((name) => `fa-${name}`), "fa-limited", "fa-tunnel"],
       notFound,
     );
     await direct(["fa-target-a", "fa-target-b"], failing);
@@ -285,13 +285,17 @@ describe("guardrail attribution on failed requests", () => {
       signal,
     });
 
-  /** The `count` usage events matching `pred`, once all were exported. */
+  /**
+   * The usage events matching `pred`, exactly `count` of them: read once a
+   * later request's own event is out too, which any surplus one precedes.
+   */
   const rowsOf = async (pred: (row: Map<string, string>) => boolean, count: number) => {
-    let rows: Map<string, string>[] = [];
-    await waitConfigPropagation(async () => {
-      rows = slsLogsFor(sls!, LOGSTORE).filter(pred);
-      return rows.length >= count;
-    });
+    const matching = () => slsLogsFor(sls!, LOGSTORE).filter(pred);
+    await waitConfigPropagation(async () => matching().length >= count);
+    const marker = `fa-marker-${randomUUID()}`;
+    await (await post("/v1/chat/completions", { model: marker, messages })).text();
+    await waitConfigPropagation(async () => slsLogsFor(sls!, LOGSTORE).some(byModel(marker)));
+    const rows = matching();
     expect(rows).toHaveLength(count);
     return rows;
   };
@@ -338,7 +342,7 @@ describe("guardrail attribution on failed requests", () => {
 
   test.concurrent("a passthrough call that reaches no upstream", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const res = await post("/passthrough/fa/v1/chat/completions", { model: "fa-chat", messages });
+    const res = await post("/passthrough/fa/v1/chat/completions", { model: "fa-tunnel", messages });
     expect(res.status, await res.text()).toBeGreaterThanOrEqual(500);
     // This surface relays the body as sent, so it never masks.
     expectAttributedOnce(
