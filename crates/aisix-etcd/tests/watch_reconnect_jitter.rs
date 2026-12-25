@@ -94,10 +94,10 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
                                 t.gaps.push((closed_at, now));
                             }
                         }
-                        if n >= 5 {
-                            // Fail Range #5+ (after Cycle 3's probe + load_all at rev=3
+                        if n >= 7 {
+                            // Fail Range #7+ (after Cycle 3's probe + load_all at rev=3
                             // and Watch #3's failure) so the supervisor enters escalated
-                            // backoff ([1000ms, 2000ms]), giving cancellation plenty of room.
+                            // backoff ([2000ms, 4000ms]), giving cancellation plenty of room.
                             let unavailable = http::Response::builder()
                                 .status(200)
                                 .header("content-type", "application/grpc")
@@ -110,9 +110,10 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
                             continue;
                         }
                         let rev = match n {
-                            1 => 1,
-                            2 => 2,
-                            // Cycle 3 runs `probe()` (Range #3) followed by `load_all()` (Range #4).
+                            // Each healthy `load_all()` with `request_timeout: None` runs
+                            // `probe()` followed by prefix `get()` (two Range RPCs per cycle).
+                            1..=2 => 1,
+                            3..=4 => 2,
                             _ => 3,
                         };
                         let ok = http::Response::builder()
@@ -142,7 +143,9 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
                     let timings = Arc::clone(&timings);
                     tokio::spawn(async move {
                         let _hold_req = request;
-                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        if w <= 2 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
                         let mut trailers = http::HeaderMap::new();
                         if w == 1 {
                             // Clean server-initiated stream EOF -> graceful_delay ([100ms, 1500ms]).
@@ -155,7 +158,9 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
                                 http::HeaderValue::from_static("stream reset"),
                             );
                         }
-                        timings.lock().unwrap().pending_close_at = Some(Instant::now());
+                        if w <= 2 {
+                            timings.lock().unwrap().pending_close_at = Some(Instant::now());
+                        }
                         let _ = body.send_trailers(trailers);
                     });
                 }
@@ -185,9 +190,11 @@ async fn supervisor_applies_jittered_graceful_and_failure_reconnects_over_grpc()
         loop {
             let ready = {
                 let t = timings.lock().unwrap();
-                t.gaps.len() >= 2 && t.entered_third_backoff.is_some()
+                t.gaps.len() >= 2
+                    && t.entered_third_backoff
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(25))
             };
-            if ready && status.snapshot().revision >= 3 {
+            if ready && status.snapshot().revision == 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
