@@ -4336,11 +4336,13 @@ fn update_anthropic_usage(
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as u32;
-                if created >= acc.cache_creation_tokens {
+                let ttl =
+                    aisix_gateway::CacheCreationTtl::from_anthropic(usage.get("cache_creation"));
+                if created > acc.cache_creation_tokens
+                    || (created == acc.cache_creation_tokens && !ttl.is_empty())
+                {
                     acc.cache_creation_tokens = created;
-                    acc.cache_creation_ttl = aisix_gateway::CacheCreationTtl::from_anthropic(
-                        usage.get("cache_creation"),
-                    );
+                    acc.cache_creation_ttl = ttl;
                 }
                 if let Some(t) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
                     acc.cache_read_tokens = acc.cache_read_tokens.max(t as u32);
@@ -5940,6 +5942,11 @@ mod stream_failure_tests {
             }}});
             update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
         }
+        // The same count without its split keeps the split already read.
+        let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+            "cache_creation_input_tokens": 20,
+        }}});
+        update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
         assert_eq!(usage.prompt_tokens, 100);
         assert_eq!(usage.cache_creation_tokens, 20);
         assert_eq!(usage.cache_read_tokens, 30);

@@ -3802,8 +3802,10 @@ fn media_answer_text(body: &[u8]) -> Option<String> {
         model: Option<&'a RawValue>,
         #[serde(default, borrow)]
         usage: Option<&'a RawValue>,
+        #[serde(default)]
+        provider: Option<String>,
         #[serde(default, borrow)]
-        provider: Option<&'a RawValue>,
+        expires_at: Option<&'a RawValue>,
         #[serde(default, borrow)]
         background: Option<&'a RawValue>,
         #[serde(default, borrow)]
@@ -3826,6 +3828,8 @@ fn media_answer_text(body: &[u8]) -> Option<String> {
         b64_json: Option<&'a RawValue>,
         #[serde(default, borrow)]
         url: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        media_type: Option<&'a RawValue>,
         #[serde(default)]
         revised_prompt: Option<String>,
         // Azure OpenAI's moderation verdicts.
@@ -3842,14 +3846,16 @@ fn media_answer_text(body: &[u8]) -> Option<String> {
         answer.id,
         answer.created,
         answer.model,
-        answer.provider,
+        answer.expires_at,
         answer.background,
         answer.output_format,
         answer.quality,
         answer.size,
     ];
     let item_metadata = |item: &Item<'_>| {
-        [item.index, item.size].into_iter().all(is_label)
+        [item.index, item.size, item.media_type]
+            .into_iter()
+            .all(is_label)
             && [item.content_filter_results, item.prompt_filter_results]
                 .into_iter()
                 .all(|v| has_no_text_but(v, is_label_text))
@@ -3874,8 +3880,14 @@ fn media_answer_text(body: &[u8]) -> Option<String> {
         && answer.data.iter().all(item_metadata)
         && (answer.data.iter().all(embeddings) || answer.data.iter().all(image));
     standard.then(|| {
+        // A provider's name can be several words, which only a scan can tell
+        // from any other text.
+        let provider = answer.provider.filter(|name| !is_label_text(name));
         let prompts = answer.data.into_iter().filter_map(|i| i.revised_prompt);
-        prompts.collect::<Vec<_>>().join("\n")
+        let text = provider.into_iter().chain(prompts);
+        text.filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     })
 }
 
@@ -3921,6 +3933,8 @@ fn is_url(value: &serde_json::value::RawValue) -> bool {
             .iter()
             .any(|scheme| text.starts_with(scheme))
             && !text.contains(char::is_whitespace)
+            // Some servers send every field, unused ones empty.
+            || text.is_empty()
     })
 }
 
@@ -3942,7 +3956,11 @@ fn image_event_has_no_text(payload: &[u8]) -> bool {
         #[serde(borrow)]
         b64_json: &'a RawValue,
         #[serde(default, borrow)]
+        created: Option<&'a RawValue>,
+        #[serde(default, borrow)]
         created_at: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        media_type: Option<&'a RawValue>,
         #[serde(default, borrow)]
         partial_image_index: Option<&'a RawValue>,
         #[serde(default, borrow)]
@@ -3958,7 +3976,9 @@ fn image_event_has_no_text(payload: &[u8]) -> bool {
     }
     serde_json::from_slice::<Event<'_>>(payload).is_ok_and(|event| {
         let labels = [
+            event.created,
             event.created_at,
+            event.media_type,
             event.partial_image_index,
             event.background,
             event.output_format,
@@ -6896,11 +6916,7 @@ fn stream_response(
                                 }
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
-                                telemetry.mark_first_delivery();
-                                yield Ok(Bytes::from(frame));
-                                continue;
-                            }
-
+                            } else {
                             tracing::warn!(
                                 guardrail_name = crate::guardrail_stream::output_buffer_owner(&chain),
                                 route = %route_name,
@@ -6914,6 +6930,7 @@ fn stream_response(
                             pending_held.clear();
                             yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
+                            }
                         }
                     }
                 }
@@ -6966,12 +6983,7 @@ fn stream_response(
                                 }
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
-                                telemetry.capture_sent(&captured);
-                                telemetry.mark_first_delivery();
-                                yield Ok(Bytes::from(frame));
-                                continue;
-                            }
-
+                            } else {
                             tracing::warn!(
                                 guardrail_name = crate::guardrail_stream::output_buffer_owner(&chain),
                                 route = %route_name,
@@ -6985,6 +6997,7 @@ fn stream_response(
                             pending_held.clear();
                             yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
+                            }
                         }
                     }
                 }
@@ -7048,7 +7061,7 @@ fn stream_response(
                 let frame = Bytes::from(frame);
                 match &policy {
                     _ if fail_opened => {
-                        telemetry.note_last_frame();
+                        telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok::<_, std::convert::Infallible>(frame);
@@ -7063,7 +7076,7 @@ fn stream_response(
                                 text,
                             );
                         }
-                        telemetry.note_last_frame();
+                        telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(frame);
@@ -7092,7 +7105,7 @@ fn stream_response(
                         // A frame with no text goes out at once when nothing
                         // is held ahead of it.
                         if spans.is_empty() && pending.is_empty() {
-                            telemetry.note_last_frame();
+                            telemetry.note_last_frame(0);
                             telemetry.capture_sent(&captured);
                             telemetry.mark_first_delivery();
                             yield Ok(frame);
@@ -7112,11 +7125,14 @@ fn stream_response(
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for (f, captured) in pending.drain(..) {
+                                let mut released = pending.drain(..);
+                                while let Some((f, captured)) = released.next() {
+                                    telemetry.note_last_frame(released.len());
                                     telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
                                 }
+                                drop(released);
                                 pending_spans.clear();
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
@@ -7165,7 +7181,9 @@ fn stream_response(
                                 }
                                 let args_vouched = w.vouches_for_extra(window_args.received);
                                 let whole = release_window_frames(w, &pending_spans, args_vouched);
-                                for (f, captured) in pending.drain(..whole) {
+                                let kept = pending.len() - whole;
+                                for (i, (f, captured)) in pending.drain(..whole).enumerate() {
+                                    telemetry.note_last_frame(kept + whole - 1 - i);
                                     telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
@@ -7210,11 +7228,14 @@ fn stream_response(
                             if *on_exceeded_fail_open {
                                 fail_opened = true;
                                 crate::guardrail_stream::release_output_buffer_unscanned(&chain);
-                                for (f, captured) in pending.drain(..) {
+                                let mut released = pending.drain(..);
+                                while let Some((f, captured)) = released.next() {
+                                    telemetry.note_last_frame(released.len());
                                     telemetry.capture_sent(&captured);
                                     telemetry.mark_first_delivery();
                                     yield Ok(f);
                                 }
+                                drop(released);
                                 pending_held.clear();
                                 held_content = crate::held_content::HeldBuffer::default();
                             } else {
@@ -7487,6 +7508,7 @@ fn stream_response(
                             yield Ok(f);
                         }
                         pending_held.clear();
+                        telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(rest);
@@ -7496,6 +7518,7 @@ fn stream_response(
                         pending.push((rest, captured))
                     }
                     None => {
+                        telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(rest);
@@ -7583,12 +7606,14 @@ fn stream_response(
                     }
                 }
             }
-            telemetry.note_last_frame();
-            for (f, captured) in pending.drain(..) {
+            let mut released = pending.drain(..);
+            while let Some((f, captured)) = released.next() {
+                telemetry.note_last_frame(released.len());
                 telemetry.capture_sent(&captured);
                 telemetry.mark_first_delivery();
                 yield Ok(f);
             }
+            drop(released);
             pending_held.clear();
         } else {
             telemetry.guardrail_blocked = true;
@@ -8086,11 +8111,12 @@ impl RouteTelemetry {
         }
     }
 
-    /// Call before releasing a frame. Clients close the connection at the
+    /// Call before releasing a frame that has `behind` read frames held after
+    /// it. Clients close the connection at the
     /// protocol's last frame, which drops the relay before it sees the
     /// upstream's end: the answer was delivered whole all the same.
-    fn note_last_frame(&mut self) {
-        self.reached_end |= self.record.as_ref().is_some_and(|r| r.ended);
+    fn note_last_frame(&mut self, behind: usize) {
+        self.reached_end |= behind == 0 && self.record.as_ref().is_some_and(|r| r.ended);
     }
 
     /// A stream's own end.
@@ -12526,6 +12552,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 "https://img.test/a.png?sig=a%2Bb".into(),
             ),
             with(image.clone(), "revised_prompt", serde_json::Value::Null),
+            with(image.clone(), "url", "".into()),
+            with(image.clone(), "media_type", "image/png".into()),
         ] {
             assert_eq!(text(&standard).as_deref(), Some(""), "{standard}");
         }
@@ -12547,6 +12575,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         ] {
             assert_eq!(text(&hiding), None, "{hiding}");
         }
+        let named = serde_json::json!({"provider": "Several Words", "data": [vector]});
+        assert_eq!(text(&named).as_deref(), Some("Several Words"));
         let event = |b64: serde_json::Value| {
             let event = serde_json::json!({"type": "image_generation.completed", "b64_json": b64});
             image_event_has_no_text(event.to_string().as_bytes())

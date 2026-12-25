@@ -209,6 +209,21 @@ const ANSWERS: Record<string, Answer> = {
     ],
   }),
   "done-chat": sse(answerFrames("chat"), "hang"),
+  "done-responses": sse(answerFrames("responses"), "hang"),
+  // Its last frame alone is past what the `tight` route's guardrail holds.
+  "done-long-responses": sse(
+    [
+      ...answerFrames("responses").slice(0, -1),
+      frame(
+        {
+          type: "response.completed",
+          response: { ...answerBody("responses", ANSWER.repeat(4)), usage: USAGE.responses },
+        },
+        "response.completed",
+      ),
+    ],
+    "hang",
+  ),
   "unscanned-chat": json({ ...answerBody("chat", UNANSWERED), usage: USAGE.chat }),
   "b64-images": json({ created: 0, data: [{ b64_json: "aGVsbG8=" }], usage: USAGE.images }),
   "sse-images": sse([
@@ -321,9 +336,10 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
     pkIds.relay = relay.id;
     // `open` has no guardrail; `closed` refuses what it cannot read;
-    // `lenient` lets it through and records the bypass.
-    const routes = {} as Record<"open" | "closed" | "lenient", string>;
-    for (const name of ["open", "closed", "lenient"] as const) {
+    // `lenient` lets it through and records the bypass. `tight` holds little
+    // more than the answer's text, and releases it all past that.
+    const routes = {} as Record<"open" | "closed" | "lenient" | "tight", string>;
+    for (const name of ["open", "closed", "lenient", "tight"] as const) {
       const route = await seed.createPassthroughRoute({
         name: `pt-parity-${name}`,
         path_prefix: `/${name}`,
@@ -356,6 +372,21 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       { attach: false },
     );
     await seed.attachGuardrailToRoute(lenient.id, routes.lenient);
+
+    const tight = await seed.createGuardrail(
+      {
+        name: "pt-parity-tight",
+        enabled: true,
+        hook_point: "output",
+        kind: "pii",
+        detectors: [{ type: "email", action: "block" }],
+        stream_processing_mode: "buffer_full",
+        max_buffer_bytes: ANSWER.length + 8,
+        on_buffer_exceeded: "fail_open",
+      },
+      { attach: false },
+    );
+    await seed.attachGuardrailToRoute(tight.id, routes.tight);
 
     // The same answers behind the first-class endpoints.
     for (const [answer, protocol] of [
@@ -654,26 +685,37 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     }
   });
 
-  test("a client that closes at the last frame got the whole answer", async (ctx) => {
-    if (!app) return ctx.skip();
-    const abort = new AbortController();
-    const res = await post(`/open/done-chat${PATHS.chat}`, requestBody("chat", "m-done", true), CALLER, abort.signal);
-    await readUntil(res, "[DONE]");
-    abort.abort();
-    const event = await eventOf(res);
-    expect(event.status_code).toBe(200);
-    expect(event.finish_reason).toBe("length");
-    expect(event.usage_estimated).toBe(true);
-  });
+  for (const [route, answer, protocol, last] of [
+    ["open", "done-chat", "chat", "[DONE]"],
+    ["open", "done-responses", "responses", "response.completed"],
+    ["tight", "done-long-responses", "responses", "response.completed"],
+  ] as [string, string, Protocol, string][]) {
+    test(`a client that closes at the last frame of ${answer} got the whole answer`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const abort = new AbortController();
+      const path = `/${route}/${answer}${PATHS[protocol]}`;
+      const res = await post(path, requestBody(protocol, "m-done", true), CALLER, abort.signal);
+      await readUntil(res, last);
+      abort.abort();
+      const event = await eventOf(res);
+      expect(event.status_code).toBe(200);
+      expect(event.provider_request_id).toBeTruthy();
+      expect(event.completion_tokens).toBeGreaterThan(0);
+      if (answer === "done-long-responses") expect(event.completion_tokens).toBe(USAGE.responses.output_tokens);
+    });
+  }
 
   test("a client that leaves while its answer is scanned is recorded as gone, with the usage", async (ctx) => {
     if (!app) return ctx.skip();
     const asked = new Promise<void>((resolve) => (moderationAsked = resolve));
     const abort = new AbortController();
     const call = post(`/lenient/unscanned-chat${PATHS.chat}`, requestBody("chat", "m-left"), CALLER, abort.signal);
-    call.catch(() => {});
-    await asked;
+    const answered = call.then((res) => {
+      throw new Error(`answered ${res.status} before the scan`);
+    });
+    await Promise.race([asked, answered]);
     abort.abort();
+    await expect(answered).rejects.toThrow(/abort/i);
     const log = await waitForDatadogLog(dd, (l) => l["aisix.requested_model"] === "m-left", "the abandoned call");
     readIds.add(log["aisix.request_id"] as string);
     expect(log).toMatchObject({
