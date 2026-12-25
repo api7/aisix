@@ -813,8 +813,8 @@ fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String
 
 /// How many values of each label each rewritten segment was masked for. A
 /// chunk does not say which of its segments a value was found in, so each
-/// goes to the first of them that has it and is not yet counted for it, and
-/// one that none has literally to the first that was rewritten.
+/// goes to the first of them that lost it and is not yet counted for it, and
+/// one that none lost literally to the first that was rewritten.
 fn slot_values(texts: &[String], masked: &[String], scanned: &[ScannedChunk]) -> Vec<LabelCounts> {
     let mut counts = vec![LabelCounts::new(); texts.len()];
     // Where each segment starts and ends in the joined text.
@@ -849,6 +849,10 @@ fn slot_values(texts: &[String], masked: &[String], scanned: &[ScannedChunk]) ->
                     rewritten.iter().copied().find(|&i| {
                         let (s, e) = (spans[i].0.max(from), spans[i].1.min(end));
                         let part = &chunk.content[s - from..e - from];
+                        let has = |t: &str| t.matches(value).count();
+                        if has(&masked[i]) >= has(&texts[i]) {
+                            return false;
+                        }
                         let taken = taken.entry((i, value)).or_insert(0);
                         let free = part.matches(value).count() > *taken;
                         *taken += usize::from(free);
@@ -1488,6 +1492,37 @@ mod tests {
         // All of it, then 8 groups of 256 (2 calls each), 32, 4 and 4 of one.
         let calls = server.received_requests().await.unwrap().len();
         assert_eq!(calls, 10 + 16 + 8 + 8 + 4);
+    }
+
+    /// A text rewritten for another value and still showing this one was not
+    /// masked for it.
+    #[test]
+    fn a_value_is_counted_for_the_text_that_lost_it() {
+        let own = |v: &[&str]| -> Vec<String> { v.iter().map(|t| (*t).to_owned()).collect() };
+        let chunk = ScannedChunk {
+            content: "7 of a@b.c\nroom 7".to_owned(),
+            reply: CallReply {
+                suggestion: "mask".to_owned(),
+                desensitization: Some("7 of [E]\nroom [N]".to_owned()),
+                values: vec![
+                    ("N".to_owned(), Some("7".to_owned())),
+                    ("E".to_owned(), Some("a@b.c".to_owned())),
+                ],
+            },
+            request_id: String::new(),
+        };
+        let counts = slot_values(
+            &own(&["7 of a@b.c", "room 7"]),
+            &own(&["7 of [E]", "room [N]"]),
+            &[chunk],
+        );
+        assert_eq!(
+            counts,
+            [
+                LabelCounts::from([("E".to_owned(), 1)]),
+                LabelCounts::from([("N".to_owned(), 1)])
+            ]
+        );
     }
 
     /// Counts are of the values masked, however many texts share the check.
