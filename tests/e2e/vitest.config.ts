@@ -22,6 +22,8 @@ export default defineConfig({
     // means a dead one silently drops the quarter of the suite bound to
     // it while the leg still reports green.
     globalSetup: "./src/harness/global-setup.ts",
+    // Keeps mock servers from closing idle connections under the gateway.
+    setupFiles: "./src/harness/mock-keepalive.ts",
 
     // E2E tests spin up the aisix binary, so what bounds concurrency is
     // the shared infrastructure underneath. CPU is the thing to suspect
@@ -55,6 +57,9 @@ export default defineConfig({
     maxWorkers: forkBudget(),
     testTimeout: 60_000,
     hookTimeout: 60_000,
+    // Tests marked concurrent mostly wait for an exporter's one-second flush,
+    // so how many share a flush decides how long their file takes.
+    maxConcurrency: 20,
     globals: false,
     // `--shard` splits by recorded duration when CI supplies timings.
     sequence: { sequencer: DurationSequencer },

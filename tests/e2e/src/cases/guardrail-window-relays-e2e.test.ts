@@ -948,7 +948,7 @@ export async function checkOutput(ctx) {
   // The caller already has the 200 head and reads the refusal in-stream; the
   // request is recorded as the 422 a refused non-streamed response gets.
   const REFUSED = [...WINDOWED.map((r) => `${r}-block`), "chat-status", "gemini-status", "route-status"];
-  test.for(REFUSED)("%s: a refused stream is recorded as a 422 guardrail block", async (alias, ctx) => {
+  test.concurrent.for(REFUSED)("%s: a refused stream is recorded as a 422 guardrail block", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const res = await send(env.app, alias, relay);
@@ -1268,7 +1268,7 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(false);
   });
 
-  test.for([...FRAME_RELAYS, ...CHUNK_RELAYS])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
+  test.concurrent.for([...FRAME_RELAYS, ...CHUNK_RELAYS])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[r]!;
     const res = await send(env.app, `${r}-maskopen`, relay);
@@ -2085,7 +2085,7 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(sse.raw).not.toContain(T.at(-1)!);
   });
 
-  test.for(relays)("%s: fail_open lets the call out unscanned, on the record, and the text by window", async (r, ctx) => {
+  test.concurrent.for(relays)("%s: fail_open lets the call out unscanned, on the record, and the text by window", async (r, ctx) => {
     if (!env || !sls) return ctx.skip();
     const alias = `badargs-${r}-open`;
     const res = await send(env.app, alias, RELAYS[r]!);

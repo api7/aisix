@@ -50,8 +50,6 @@ jobs:
         working-directory: tests/e2e
         run: pnpm exec tsc --noEmit
       - uses: ./.github/actions/setup-rust
-        with:
-          components: rustfmt clippy
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -265,8 +263,6 @@ jobs:
           nohup bash -c 'scripts/rust-unit-services.sh > /tmp/rust-unit-services.log 2>&1; echo $? > /tmp/rust-unit-services.rc' \
             > /dev/null 2>&1 &
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -340,8 +336,6 @@ jobs:
           retention-days: 1
           overwrite: true
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -750,3 +744,48 @@ jobs:
           name: coverage-combined
           path: cov/combined.info
           retention-days: 7
+
+  rust-cache-prune:
+    # A commit that changes a Cargo.toml or the lockfile saves a full new set
+    # of rust caches. Two sets do not fit in the repository's 10 GB, and
+    # GitHub then evicts by last use, whatever is still needed. The set this
+    # run restored or saved is the live one; older ones have no reader left.
+    name: prune superseded rust caches
+    needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: delete the caches this run did not use
+        shell: bash # with pipefail, so a failed listing fails the step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # An older commit's run, or a re-run of one, does not know the live set.
+          tip="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; its own run prunes"
+            exit 0
+          fi
+          export SINCE
+          SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # Keys end in -<environment hash>-<lockfile hash>. A job that saved a
+          # new cache may have started from the old one, so there only the new
+          # one counts as used. The newest of each job always stays: the image
+          # workflow may not have restored it yet.
+          gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
+              .actions_caches
+              | group_by(.key | split("-")[:-2])[]
+              | sort_by(.created_at)
+              | any(.[]; .created_at >= env.SINCE) as $saved
+              | .[:-1][]
+              | select((if $saved then .created_at else .last_accessed_at end) < env.SINCE)
+              | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "deleting $key"
+              # GitHub may have evicted it meanwhile.
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" || echo "::warning::could not delete $key"
+            done

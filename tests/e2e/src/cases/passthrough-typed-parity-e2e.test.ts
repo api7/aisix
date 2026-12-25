@@ -488,7 +488,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
 
   for (const kind of ["silent", "usage"] as const) {
     for (const protocol of PROTOCOLS) {
-      test(`a ${kind} ${protocol} answer is recorded as ${PATHS[protocol]} records it`, async (ctx) => {
+      test.concurrent(`a ${kind} ${protocol} answer is recorded as ${PATHS[protocol]} records it`, async (ctx) => {
         if (!app) return ctx.skip();
         const answer = `${kind}-${protocol}`;
         const typed = await post(PATHS[protocol], requestBody(protocol, `m-${answer}`));
@@ -513,7 +513,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   }
 
   for (const protocol of STREAMED) {
-    test(`a silent streamed ${protocol} answer is recorded as ${PATHS[protocol]} records it`, async (ctx) => {
+    test.concurrent(`a silent streamed ${protocol} answer is recorded as ${PATHS[protocol]} records it`, async (ctx) => {
       if (!app) return ctx.skip();
       const answer = `silent-sse-${protocol}`;
       const typed = await post(PATHS[protocol], requestBody(protocol, `m-${answer}`, true));
@@ -530,7 +530,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
   }
 
-  test("a silent streamed completions answer is estimated", async (ctx) => {
+  test.concurrent("a silent streamed completions answer is estimated", async (ctx) => {
     if (!app) return ctx.skip();
     const { status, event } = await relay("open", "silent-sse-completions", "completions", true);
     expect(status).toBe(200);
@@ -543,7 +543,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   });
 
   for (const protocol of TEXT_PROTOCOLS) {
-    test(`a ${protocol} stream the upstream breaks off records and spends what it generated`, async (ctx) => {
+    test.concurrent(`a ${protocol} stream the upstream breaks off records and spends what it generated`, async (ctx) => {
       if (!app) return ctx.skip();
       const key = await limitedCaller();
       const answer = `broken-sse-${protocol}`;
@@ -558,7 +558,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       expect((await post(path, requestBody(protocol, "unregistered", true), key)).status).toBe(429);
     });
 
-    test(`a ${protocol} stream the client abandons records and spends what it generated`, async (ctx) => {
+    test.concurrent(`a ${protocol} stream the client abandons records and spends what it generated`, async (ctx) => {
       if (!app) return ctx.skip();
       const key = await limitedCaller();
       const answer = `hung-sse-${protocol}`;
@@ -577,7 +577,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   }
 
   for (const answer of ["error-503", "gzip", "gzip-sse", "in-band-error", "unknown-shape", "unknown-sse"]) {
-    test(`nothing is estimated for a ${answer} answer`, async (ctx) => {
+    test.concurrent(`nothing is estimated for a ${answer} answer`, async (ctx) => {
       if (!app) return ctx.skip();
       const { event } = await relay("open", answer, "chat", answer.endsWith("sse"));
       expect(Boolean(event.usage_estimated)).toBe(false);
@@ -595,7 +595,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["azure-images", "images"],
     ["sse-images", "images"],
   ] as [string, Protocol][]) {
-    test(`a ${answer} answer passes an output guardrail with no bypass`, async (ctx) => {
+    test.concurrent(`a ${answer} answer passes an output guardrail with no bypass`, async (ctx) => {
       if (!app) return ctx.skip();
       for (const route of ["closed", "lenient"]) {
         const { status, event } = await relay(route, answer, protocol, answer.startsWith("sse"));
@@ -613,7 +613,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["nested-embeddings", "embeddings"],
     ["nested-images", "images"],
   ] as [string, Protocol][]) {
-    test(`a ${protocol} call answered with ${answer} is still judged unreadable`, async (ctx) => {
+    test.concurrent(`a ${protocol} call answered with ${answer} is still judged unreadable`, async (ctx) => {
       if (!app) return ctx.skip();
       const closed = await relay("closed", answer, protocol);
       expect(closed.status).toBe(422);
@@ -624,7 +624,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
   }
 
-  test("the prompt a model rewrote for its image is scanned", async (ctx) => {
+  test.concurrent("the prompt a model rewrote for its image is scanned", async (ctx) => {
     if (!app) return ctx.skip();
     const { status, text, event } = await relay("closed", "raw-forbidden-images", "images");
     expect(status).toBe(422);
@@ -634,7 +634,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     expect(event.guardrail_blocked).toBe(true);
   });
 
-  test("an answer to a multipart image edit is still scanned as opaque text", async (ctx) => {
+  test.concurrent("an answer to a multipart image edit is still scanned as opaque text", async (ctx) => {
     if (!app) return ctx.skip();
     const form = new FormData();
     form.set("model", "m-images");
@@ -649,7 +649,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   });
 
   for (const protocol of TEXT_PROTOCOLS) {
-    test(`a ${protocol} answer an output guardrail refuses keeps what the upstream billed`, async (ctx) => {
+    test.concurrent(`a ${protocol} answer an output guardrail refuses keeps what the upstream billed`, async (ctx) => {
       if (!app) return ctx.skip();
       const answer = `forbidden-${protocol}`;
       const { status, text, event } = await relay("closed", answer, protocol);
@@ -667,7 +667,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
   }
 
-  test("a refused answer without usage is recorded estimated and spends the limit, buffered and streamed", async (ctx) => {
+  test.concurrent("a refused answer without usage is recorded estimated and spends the limit, buffered and streamed", async (ctx) => {
     if (!app) return ctx.skip();
     for (const [answer, stream] of [
       ["forbidden-silent-chat", false],
@@ -690,7 +690,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["open", "done-responses", "responses", "response.completed"],
     ["tight", "done-long-responses", "responses", "response.completed"],
   ] as [string, string, Protocol, string][]) {
-    test(`a client that closes at the last frame of ${answer} got the whole answer`, async (ctx) => {
+    test.concurrent(`a client that closes at the last frame of ${answer} got the whole answer`, async (ctx) => {
       if (!app) return ctx.skip();
       const abort = new AbortController();
       const path = `/${route}/${answer}${PATHS[protocol]}`;
@@ -705,7 +705,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
   }
 
-  test("a client that leaves while its answer is scanned is recorded as gone, with the usage", async (ctx) => {
+  test.concurrent("a client that leaves while its answer is scanned is recorded as gone, with the usage", async (ctx) => {
     if (!app) return ctx.skip();
     const asked = new Promise<void>((resolve) => (moderationAsked = resolve));
     const abort = new AbortController();
@@ -727,7 +727,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
   });
 
-  test("an answer that cannot be read to its end keeps its model and provider key", async (ctx) => {
+  test.concurrent("an answer that cannot be read to its end keeps its model and provider key", async (ctx) => {
     if (!app) return ctx.skip();
     const { status, event } = await relay("open", "cut-body", "chat");
     expect(status).toBe(502);
