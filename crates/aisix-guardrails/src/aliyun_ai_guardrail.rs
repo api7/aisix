@@ -302,13 +302,8 @@ impl AliyunAiGuardrail {
         if !scan.chunks.iter().any(ScannedChunk::asks_to_mask) {
             return SegmentsOutcome::allow();
         }
-        // What was found in the texts together and masked in none of them
-        // goes out as it was.
-        let mut left;
         let mut masks = Masks::none(texts);
-        if masks.place(texts, 0..texts.len(), &scan.chunks) {
-            left = label_counts(&scan.chunks, |t| t.left);
-        } else {
+        if !masks.place(texts, 0..texts.len(), &scan.chunks) {
             let request_id = scan.mask_request_id();
             if texts.len() == 1 {
                 return self.mask_not_applicable(request_id);
@@ -325,14 +320,9 @@ impl AliyunAiGuardrail {
             {
                 return outcome;
             }
-            left = found_values(&scan.chunks);
-            for (label, n) in masks.counts.iter().flatten() {
-                if let Some(left) = left.get_mut(label) {
-                    *left = left.saturating_sub(*n);
-                }
-            }
-            left.retain(|_, n| *n > 0);
+            masks.leave_unlisted(&scan.chunks);
         }
+        let left = masks.left;
         let unplaced = (masks.texts == texts || !left.is_empty()).then_some(left);
         self.warn_unplaced(unplaced.as_ref());
         SegmentsOutcome {
@@ -746,6 +736,8 @@ type LabelCounts = std::collections::BTreeMap<String, u32>;
 /// What became of one value the service listed for a chunk.
 struct Tally<'a> {
     label: &'a str,
+    /// The value as listed, if it was.
+    listed: Option<&'a str>,
     /// The value, when the chunk has it to count.
     value: Option<&'a str>,
     masked: u32,
@@ -755,7 +747,8 @@ struct Tally<'a> {
 
 /// The service lists a value once however often the text has it, so each is
 /// counted in the text and its rewrite. One it does not name, or names
-/// otherwise than the text has it, counts as one.
+/// otherwise than the text has it, counts as one. A value listed under two
+/// labels was replaced once, and counts for the first label by name.
 fn tally(chunk: &ScannedChunk) -> Vec<Tally<'_>> {
     if !chunk.asks_to_mask() {
         return Vec::new();
@@ -764,7 +757,9 @@ fn tally(chunk: &ScannedChunk) -> Vec<Tally<'_>> {
     let rewrite = chunk.reply.rewrite().unwrap_or(content);
     let mut seen = std::collections::HashSet::new();
     let mut tallies: Vec<Tally<'_>> = Vec::new();
-    for (label, value) in &chunk.reply.values {
+    let mut listed: Vec<_> = chunk.reply.values.iter().collect();
+    listed.sort_unstable();
+    for (label, value) in listed {
         let value = value.as_deref().filter(|v| !v.is_empty());
         if value.is_some_and(|v| !seen.insert(v)) {
             continue;
@@ -772,6 +767,7 @@ fn tally(chunk: &ScannedChunk) -> Vec<Tally<'_>> {
         let masked = u32::from(chunk.is_masked());
         tallies.push(Tally {
             label,
+            listed: value,
             value: value.filter(|v| content.contains(v)),
             masked,
             left: 1 - masked,
@@ -793,12 +789,15 @@ fn tally(chunk: &ScannedChunk) -> Vec<Tally<'_>> {
 fn label_counts(chunks: &[ScannedChunk], of: impl Fn(&Tally<'_>) -> u32) -> LabelCounts {
     let mut counts = LabelCounts::new();
     for tally in chunks.iter().flat_map(tally) {
-        let n = of(&tally);
-        if n > 0 {
-            *counts.entry(tally.label.to_owned()).or_insert(0) += n;
-        }
+        add(&mut counts, tally.label, of(&tally));
     }
     counts
+}
+
+fn add(counts: &mut LabelCounts, label: &str, n: u32) {
+    if n > 0 {
+        *counts.entry(label.to_owned()).or_insert(0) += n;
+    }
 }
 
 /// How many values of each label `chunks` were to be masked for.
@@ -810,6 +809,10 @@ fn found_values(chunks: &[ScannedChunk]) -> LabelCounts {
 struct Masks {
     texts: Vec<String>,
     counts: Vec<LabelCounts>,
+    /// What was to be masked and goes out as it was.
+    left: LabelCounts,
+    /// The values the placed answers list, masked or left.
+    listed: std::collections::HashSet<String>,
 }
 
 impl Masks {
@@ -817,6 +820,27 @@ impl Masks {
         Self {
             texts: texts.to_vec(),
             counts: vec![LabelCounts::new(); texts.len()],
+            left: LabelCounts::new(),
+            listed: Default::default(),
+        }
+    }
+
+    /// Count as left what `joined`, the scan of the texts together, found and
+    /// no answer placed since lists. One it did not name can only be told by
+    /// how many of its label were masked.
+    fn leave_unlisted(&mut self, joined: &[ScannedChunk]) {
+        let mut unnamed = LabelCounts::new();
+        for tally in joined.iter().flat_map(tally) {
+            let n = tally.masked + tally.left;
+            match tally.listed {
+                Some(value) if self.listed.contains(value) => {}
+                Some(_) => add(&mut self.left, tally.label, n),
+                None => add(&mut unnamed, tally.label, n),
+            }
+        }
+        for (label, n) in unnamed {
+            let masked: u32 = self.counts.iter().filter_map(|c| c.get(&label)).sum();
+            add(&mut self.left, &label, n.saturating_sub(masked));
         }
     }
 
@@ -836,6 +860,10 @@ impl Masks {
         for ((i, new), counts) in group.zip(rewrites).zip(counts) {
             self.texts[i] = new;
             self.counts[i] = counts;
+        }
+        for tally in chunks.iter().flat_map(tally) {
+            add(&mut self.left, tally.label, tally.left);
+            self.listed.extend(tally.listed.map(str::to_owned));
         }
         true
     }
@@ -915,13 +943,11 @@ fn slot_values(texts: &[String], scanned: &[ScannedChunk]) -> Vec<LabelCounts> {
             let mut placed = false;
             for ((slot, ..), lost) in rewritten.iter().zip(&per_slot) {
                 let n = value.map_or(0, |v: usize| lost[v]);
-                if n > 0 {
-                    *counts[*slot].entry(tally.label.to_owned()).or_insert(0) += n;
-                    placed = true;
-                }
+                add(&mut counts[*slot], tally.label, n);
+                placed |= n > 0;
             }
             if let (false, true, Some((slot, ..))) = (placed, tally.masked > 0, rewritten.first()) {
-                *counts[*slot].entry(tally.label.to_owned()).or_insert(0) += tally.masked;
+                add(&mut counts[*slot], tally.label, tally.masked);
             }
         }
     }
@@ -1658,6 +1684,55 @@ mod tests {
         assert_eq!(out.unplaced, Some(counts([("1782", 1)])));
     }
 
+    /// Nothing is left when every text on its own came back masked, whatever
+    /// else in the texts reads like a value found in them together.
+    #[tokio::test]
+    async fn values_masked_text_by_text_are_not_reported_as_left() {
+        let answer = |rewrite: Option<&str>| {
+            let mut ext = json!({ "SensitiveData": ["13812345678@163.com"] });
+            if let Some(rewrite) = rewrite {
+                ext["Desensitization"] = json!(rewrite);
+            }
+            json!({
+                "Code": 200,
+                "Data": { "Suggestion": "mask", "Detail": [
+                    { "Type": "sensitiveData", "Level": "S2", "Suggestion": "mask", "Result": [
+                        { "Label": "1786", "Level": "S1", "Ext": ext },
+                        // The same value under another label is one value.
+                        { "Label": "1900", "Level": "S1",
+                          "Ext": { "SensitiveData": ["13812345678@163.com"] } },
+                        { "Label": "1814", "Level": "S2",
+                          "Ext": { "SensitiveData": ["13812345678"] } }
+                    ] }
+                ] }
+            })
+        };
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body = percent_decode(&String::from_utf8_lossy(&request.body));
+                ResponseTemplate::new(200).set_body_json(if body.contains("\\n") {
+                    answer(None)
+                } else if body.contains("mail") {
+                    answer(Some("mail [P]@163.com, [P]"))
+                } else {
+                    suggestion_body("pass")
+                })
+            })
+            .mount(&server)
+            .await;
+        let texts = [
+            "mail 13812345678@163.com, 13812345678",
+            "order 991381234567800",
+        ]
+        .map(str::to_owned);
+        let out = build(&server.uri(), false)
+            .moderate_input_segments(&texts)
+            .await;
+        assert_eq!(out.counts, counts([("1814", 2)]));
+        assert_eq!(out.unplaced, None);
+    }
+
     /// What is released is counted the same way, with a rewrite or without.
     #[tokio::test]
     async fn every_occurrence_released_is_counted() {
@@ -2075,7 +2150,10 @@ mod tests {
                 let detail: Vec<_> = findings
                     .iter()
                     .map(|(suggestion, label, values)| {
-                        let mut ext = json!({ "SensitiveData": (0..*values).map(|i| format!("{label}-{i}")).collect::<Vec<_>>() });
+                        // The name in the first text is not the second's.
+                        let second =
+                            usize::from(!joined && *label == "1811" && body.contains("phone"));
+                        let mut ext = json!({ "SensitiveData": (0..*values).map(|i| format!("{label}-{}", i + second)).collect::<Vec<_>>() });
                         if *suggestion == "mask" {
                             ext["Desensitization"] = json!("[X]");
                         }
