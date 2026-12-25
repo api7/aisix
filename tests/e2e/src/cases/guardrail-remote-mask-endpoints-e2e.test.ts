@@ -36,6 +36,8 @@ const KEY = "sk-remote-mask-endpoints-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const SLS = { project: "aisix-e2e-obs", logstore: "remote-mask-endpoints", credential_ref: "mock" };
 const FULL = "remote-mask-endpoints-full";
+/** Too small for the structured output, so its rows carry the flat text. */
+const FLAT = "remote-mask-endpoints-flat";
 /** The upstream refuses a request with this in it. */
 const FAIL_WORD = "FAILNOW";
 const EMAIL = "zoe.probe@example.com";
@@ -72,7 +74,24 @@ async function startUpstream() {
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify(value));
       };
-      if (body.includes(FAIL_WORD)) {
+      const said = `${TEXT} ${UNNAMED_WORD}`;
+      if (path.endsWith("/messages")) {
+        res.setHeader("content-type", "text/event-stream");
+        const message = { id: "msg", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 1, output_tokens: 1 } };
+        for (const e of [
+          { type: "message_start", message },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: said } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+          { type: "message_stop" },
+        ]) res.write(`event: ${e.type}\n${frame(e)}`);
+        res.end();
+      } else if (path.endsWith("/chat/completions") && body.includes("SAY")) {
+        res.setHeader("content-type", "text/event-stream");
+        const chunk = (choice: object) => frame({ id: "c", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, ...choice }] });
+        res.end(`${chunk({ delta: { content: said } })}${chunk({ delta: {}, finish_reason: "stop" })}data: [DONE]\n\n`);
+      } else if (body.includes(FAIL_WORD)) {
         res.statusCode = 400;
         json({ error: { message: "refused", type: "invalid_request_error" } });
       } else if (path.endsWith("/audio/transcriptions") && body.includes('name="stream"')) {
@@ -195,6 +214,10 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     await seed.createObservabilityExporter({
       name: "rme-full", enabled: true, kind: "aliyun_sls", endpoint: sls.url, content_mode: "full", ...SLS, logstore: FULL,
     });
+    await seed.createObservabilityExporter({
+      name: "rme-flat", enabled: true, kind: "aliyun_sls", endpoint: sls.url, content_mode: "full",
+      content_max_bytes: 80, ...SLS, logstore: FLAT,
+    });
     const pk = await seed.createProviderKey({ display_name: "rme-pk", api_key: "sk-mock", api_base: upstream.url });
     const models: Record<string, string> = {};
     const model = async (display_name: string, model_name = "m") => {
@@ -223,6 +246,20 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     }
     await model("unnamed-in");
     await guard("rme-unnamed-in", "input", services.row("presidio"), ["unnamed-in"]);
+    const bridged = await seed.createProviderKey({
+      display_name: "rme-bridged", api_key: "sk-mock", api_base: upstream.url, apis: {},
+    });
+    const native = await seed.createProviderKey({
+      display_name: "rme-native", provider: "anthropic", adapter: "anthropic", api_key: "sk-mock",
+      api_base: upstream.url.replace("/v1", ""),
+    });
+    for (const [display_name, provider, key] of [
+      ["unnamed-responses", "openai", bridged.id], ["unnamed-messages", "anthropic", native.id],
+    ] as const) {
+      const row = await seed.createModel({ display_name, provider, model_name: "m", provider_key_id: key });
+      models[display_name] = row.id;
+      await guard(`rme-${display_name}`, "output", services.row("presidio"), [display_name]);
+    }
     await model("transcript-pii");
     await guard(
       "rme-out-pii", "output", { kind: "pii", detectors: [{ type: "email", action: "mask" }] }, ["transcript-pii"],
@@ -457,6 +494,20 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     expect(res.status, res.text).toBe(200);
     expect(res.sent[0]).toContain("<EMAIL_ADDRESS>");
     expect(res.sent[0]).not.toContain(EMAIL);
+  });
+
+  test.for([
+    ["unnamed-responses", "/v1/responses", { input: "SAY", stream: true }],
+    ["unnamed-messages", "/v1/messages", { max_tokens: 9, stream: true, messages: [{ role: "user", content: "SAY" }] }],
+  ] as const)("%s: a held stream is exported as masked when the service names nothing", async ([model, path, body], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await post(path, JSON.stringify({ model, ...body }));
+    expect(res.status, res.text).toBe(200);
+    expect(res.text).toContain("<EMAIL_ADDRESS>");
+    expect(res.text).not.toContain(EMAIL);
+    const row = await waitForSlsLog(sls!, FLAT, (l) => l.get("request_id") === res.requestId, res.requestId);
+    expect(row.get("response")).toContain("<EMAIL_ADDRESS>");
+    expect([...row.values()].join("\n")).not.toContain(EMAIL);
   });
 
   test("each masked value is counted, not each text or call", async (ctx) => {
