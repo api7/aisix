@@ -9212,14 +9212,8 @@ data: [DONE]\n\n";
 
     /// Same contract, but with an output guardrail attached — the shape that
     /// puts an awaiting end-of-stream scan between the upstream's last chunk
-    /// and `[DONE]`. `reached_end` must be set before that scan, so pin the
-    /// outcome with one configured.
-    ///
-    /// This fixes the placement contract; it cannot reproduce the race
-    /// itself. A keyword guardrail scans locally, so its await completes
-    /// immediately and a consumer cannot realistically be dropped inside it.
-    /// The actual protection is that all five stream paths mark the flag at
-    /// upstream EOF, ahead of any scan.
+    /// and `[DONE]`, and holds the answer back until it passes. A caller that
+    /// leaves during that scan is covered by `stream-end-check-disconnect-e2e`.
     #[tokio::test]
     async fn streaming_chat_with_output_guardrail_reports_200_when_fully_consumed() {
         use aisix_obs::UsageSink;

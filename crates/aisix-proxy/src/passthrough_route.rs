@@ -7530,6 +7530,10 @@ fn stream_response(
                 }
                 }
             }
+            // The upstream is done: with nothing held back, the caller has all
+            // of it, and one that leaves during the checks below abandoned
+            // nothing.
+            telemetry.reached_end |= pending.is_empty();
             if let (Some(w), true, false) = (
                 window.as_mut(),
                 matches!(policy, StreamOutputPolicy::Window { .. }),
@@ -7609,7 +7613,7 @@ fn stream_response(
             }
             let mut released = pending.drain(..);
             while let Some((f, captured)) = released.next() {
-                telemetry.note_last_frame(released.len());
+                telemetry.reached_end |= released.len() == 0;
                 telemetry.capture_sent(&captured);
                 telemetry.mark_first_delivery();
                 yield Ok(f);

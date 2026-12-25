@@ -438,6 +438,7 @@ describe("guardrail attribution on failed requests", () => {
     await expect(reading).rejects.toThrow();
 
     const [row] = await rowsOf(byModel("fa-held"), 1);
+    expect(row.get("status_code")).toBe("499");
     // What the first output check had found is kept, beside the input hit.
     expect(parsed(row, "guardrail_monitor_hits")).toMatchObject([
       { guardrail_name: "fa-monitor", hook: "input", action: "would_mask" },

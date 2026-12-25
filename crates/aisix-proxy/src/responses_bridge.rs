@@ -3456,7 +3456,8 @@ pub fn build_responses_bridge_stream(
         if let (Some(w), Some(chain), false, false) =
             (window.as_mut(), output_guardrail.as_ref(), overflowed, released)
         {
-            guard.comp().reached_end = true;
+            // Delivered unless chunks are still held back.
+            guard.comp().reached_end = held_chunks.is_empty();
             let counts = w.held_rewrites(&mut held_chunks);
             crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
             let synth = |text: String| ChatResponse {
@@ -3529,6 +3530,7 @@ pub fn build_responses_bridge_stream(
                     if let Some(filled) = guard.counted_ahead().await {
                         encoder.estimate_into_terminal(&mut events, &filled);
                     }
+                    guard.comp().reached_end = true;
                 }
                 for ev in events {
                     downstream_mark!();
@@ -3538,6 +3540,7 @@ pub fn build_responses_bridge_stream(
                     break;
                 }
             }
+            guard.comp().reached_end = true;
         }
         // A fail-closed window cap: what it held goes to the capture masked.
         if let (true, Some(w), Some(chain), Some(cap)) =
@@ -3643,10 +3646,11 @@ pub fn build_responses_bridge_stream(
             }
         }
 
-        // Upstream EOF — the response was received in full. Record it before
-        // the guardrail work below, which awaits a remote provider and is a
-        // routine drop point for clients that close on the terminal frame.
-        guard.comp().reached_end = true;
+        // Upstream EOF: the response is delivered unless it is still held
+        // back. Record it before the guardrail work below, which awaits a
+        // remote provider and is a routine drop point for clients that close
+        // on the terminal frame.
+        guard.comp().reached_end = !buffering || released;
 
         // No output-hook guardrail, or its cap was exceeded under fail-open:
         // nothing to scan.
@@ -3820,15 +3824,21 @@ pub fn build_responses_bridge_stream(
                     counts,
                 );
                 downstream_mark!();
+                guard.comp().reached_end = true;
                 yield Ok(bytes::Bytes::from(rewritten));
                 return;
             }
         }
         // Release the held events verbatim.
-        for b in held {
+        let mut releasing = held.into_iter();
+        while let Some(b) = releasing.next() {
             downstream_mark!();
+            if releasing.len() == 0 {
+                guard.comp().reached_end = true;
+            }
             yield Ok(b);
         }
+        guard.comp().reached_end = true;
         held_bytes.clear();
     };
     // Re-attach the request span: the body is polled after the request-id

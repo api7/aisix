@@ -142,12 +142,12 @@ impl From<ProxyError> for ResponsesDispatchError {
 /// the ones below.
 #[derive(Default, Clone)]
 struct ResponseUsage {
-    /// `true` once the upstream stream reached EOF, i.e. the response was
-    /// delivered in full. Stays `false` when the consumer went away first,
+    /// `true` once the upstream stream reached EOF and nothing of it is held
+    /// back, i.e. the response was delivered in full. Stays `false` when the consumer went away first,
     /// which is what the telemetry closure turns into `499`.
     ///
-    /// Set at upstream EOF rather than after the end-of-stream guardrail
-    /// scan: SDK clients routinely close right after the terminal frame and
+    /// Without a hold, set at upstream EOF rather than after the end-of-stream
+    /// guardrail scan: SDK clients routinely close right after the terminal frame and
     /// drop this generator at that await, and such a request was delivered
     /// in full — marking it later would report it as abandoned.
     reached_end: bool,
@@ -4881,8 +4881,10 @@ where
             }
             let (mut out, refusal, _) = win.offer(&mut guard, &tail).await;
             {
+                // Delivered unless something still has to go out.
                 let (usage_acc, _) = guard.parts();
-                usage_acc.get_or_insert_with(Default::default).reached_end = true;
+                usage_acc.get_or_insert_with(Default::default).reached_end =
+                    out.is_empty() && !win.hold.holds_frames();
             }
             let refusal = match refusal {
                 Some(r) => Some(r),
@@ -4900,6 +4902,8 @@ where
                         out = estimated_usage_into_sse(&out, &filled);
                     }
                 }
+                let (usage_acc, _) = guard.parts();
+                usage_acc.get_or_insert_with(Default::default).reached_end = refusal.is_none();
                 yield Ok(bytes::Bytes::from(out));
             }
             if let Some((guardrail_name, unavailable)) = refusal {

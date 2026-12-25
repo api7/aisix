@@ -5728,9 +5728,9 @@ struct StreamCompletion {
     /// output checks (AISIX-Cloud#562). Merged with the input-side hits
     /// by the on_complete telemetry closure.
     monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    /// `true` once the generator reached its own end — upstream EOF, an
-    /// error frame, or an output-guardrail block. It stays `false` only
-    /// when the consumer went away first, because `async_stream::stream!`
+    /// `true` once the generator reached its own end — upstream EOF with
+    /// nothing held back, an error frame, or an output-guardrail block. It
+    /// stays `false` only when the consumer went away first, because `async_stream::stream!`
     /// then simply stops resuming the body and the tail never runs. That
     /// makes it the one signal at the Drop site that distinguishes a
     /// delivered response from an abandoned one, which the telemetry
@@ -7163,15 +7163,14 @@ where
             // a post-yield increment under-counts by 1 on every
             // abort path (#419, audit follow-up).
         }
-        // Upstream EOF — the response was delivered in full. Record it here,
-        // BEFORE the end-of-stream guardrail work below, which awaits remote
-        // provider calls and is a routine drop point: SDK clients close on
-        // the terminal frame, and a flag set after the scan would report a
-        // fully-delivered response as abandoned. This also keeps it ahead of
-        // the final `[DONE]` yield, since `async_stream::stream!` resumes the
-        // body only when the consumer pulls again. Same placement as the
-        // sibling streams in messages.rs and responses_bridge.rs.
-        guard.comp().reached_end = true;
+        // Upstream EOF: the answer is delivered unless chunks are still held
+        // back, which the release below settles. Recorded BEFORE the
+        // end-of-stream guardrail work, which awaits remote provider calls
+        // and is a routine drop point: a caller that has the whole answer and
+        // leaves there must not be reported as having abandoned it. Same rule
+        // as the sibling streams in messages.rs and responses_bridge.rs.
+        guard.comp().reached_end =
+            errored || !hold_back || cap_released || pending.is_empty();
         // The `include_usage` chunk. An ensemble's (#617) is the judge's
         // field-wise max plus the panel sum, as reported, like the buffered
         // ensemble's body, whether or not the judge reported any; a single upstream's is the last report with the
@@ -7354,7 +7353,11 @@ where
                                 counts,
                             );
                         }
-                        for chunk in pending.drain(..) {
+                        let mut releasing = pending.drain(..);
+                        while let Some(chunk) = releasing.next() {
+                            if releasing.len() == 0 {
+                                guard.comp().reached_end = true;
+                            }
                             if let Some(ev) = chunk_event!(chunk) {
                                 yield Ok::<_, Infallible>(ev);
                             }
@@ -7831,8 +7834,13 @@ where
                 }
             }
         }
-        // The generator reached its own end; see `build_sse_stream`.
-        guard.comp().reached_end = true;
+        // Delivered unless frames are still held; see `build_sse_stream`.
+        guard.comp().reached_end = errored
+            || !holding
+            || match window.as_ref() {
+                Some(w) => !w.holds_frames(),
+                None => held.is_empty(),
+            };
         if let (false, Some(ctx)) = (errored, output_guardrail.as_ref()) {
             if released {
                 // Released past a fail-open cap: nothing left to scan.
@@ -7918,6 +7926,7 @@ where
                 }
                 if refusal.is_none() {
                     guard.count_ahead(true).await;
+                    guard.comp().reached_end = true;
                 }
                 emit!(out);
                 if let Some((name, unavailable)) = refusal {
@@ -7987,6 +7996,7 @@ where
                         push_capture(&mut guard.comp().response_text, content_cap, &text);
                         held_bytes.clear();
                         guard.count_ahead(true).await;
+                        guard.comp().reached_end = true;
                         emit!(std::mem::take(&mut held));
                     }
                 }

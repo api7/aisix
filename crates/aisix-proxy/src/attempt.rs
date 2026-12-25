@@ -505,9 +505,13 @@ pub(crate) fn stream_error_fields(
 
 /// The usage-event status of a stream no guardrail refused: its upstream
 /// failure's status if it had one, `499` if the caller went away first,
-/// otherwise `200`. A failure outranks the disconnect: a relay that passes
-/// a transport error on aborts the connection, which reads as the caller
-/// leaving, and the failure is what ended the stream.
+/// otherwise `200`. `reached_end` is whether the answer was delivered: a relay
+/// sets it at the upstream's end when it holds nothing back, and otherwise
+/// only as it hands over the last of what it held, so a caller that leaves
+/// during the output checks of a held answer is a `499`. A failure outranks
+/// the disconnect: a relay that passes a transport error on aborts the
+/// connection, which reads as the caller leaving, and the failure is what
+/// ended the stream.
 pub(crate) fn stream_status(reached_end: bool, failure: Option<&StreamFailure>) -> u16 {
     match failure {
         Some(f) => f.status,

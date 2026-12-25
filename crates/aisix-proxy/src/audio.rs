@@ -1459,12 +1459,14 @@ where
                 partial.extend_from_slice(if partial.ends_with(b"\n") { b"\n" } else { b"\n\n" });
             }
             let (mut out, refusal, _) = win.offer(guard.observed(), &partial).await;
-            guard.observed().reached_end = true;
+            // Delivered unless something still has to go out.
+            guard.observed().reached_end = out.is_empty() && !win.hold.holds_frames();
             let refusal = match refusal {
                 Some(r) => Some(r),
                 None => win.finish(guard.observed(), &mut out).await,
             };
             if !out.is_empty() {
+                guard.observed().reached_end = refusal.is_none();
                 yield Ok(Bytes::from(out));
             }
             if let Some((name, unavailable)) = refusal {

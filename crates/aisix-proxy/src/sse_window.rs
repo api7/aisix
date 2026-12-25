@@ -1418,6 +1418,11 @@ impl FrameWindow {
             .any(|h| h.slots().iter().any(|s| !s.text.is_empty()) || !h.class.tool().is_empty())
     }
 
+    /// Whether any frame is still held back, with or without text.
+    pub(crate) fn holds_frames(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Whether any window has been scanned.
     pub(crate) fn scanned(&self) -> bool {
         self.hold.scanned_any()
