@@ -187,9 +187,11 @@ impl MemorySemanticCache {
 
     /// Evict expired and oldest entries one policy write lock at a time until
     /// `total_bytes <= max_total_bytes`. Batch-evicts up to the needed byte
-    /// excess from the chosen largest policy before rescanning policies, and
-    /// never holds two DashMap shard locks simultaneously.
+    /// excess from the chosen largest policy before rescanning policies,
+    /// dropping each `DashMap` item read guard before advancing and never
+    /// holding two policy write locks simultaneously.
     fn evict_to_global_budget(&self, now: Instant) {
+        let mut empty_races = 0usize;
         loop {
             let current = self.total_bytes.load(Ordering::Acquire);
             if current <= self.max_total_bytes {
@@ -199,20 +201,35 @@ impl MemorySemanticCache {
             let victim = self
                 .policies
                 .iter()
-                .filter(|p| !p.entries.is_empty())
-                .max_by_key(|p| {
-                    let has_expired = p.entries.front().is_some_and(|e| e.expires_at <= now);
-                    (has_expired, p.bytes)
+                .fold(None::<((bool, usize), String)>, |best, p| {
+                    if p.entries.is_empty() {
+                        return best;
+                    }
+                    let score = (
+                        p.entries.front().is_some_and(|e| e.expires_at <= now),
+                        p.bytes,
+                    );
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(best_score, _)| score >= *best_score);
+                    let key = replace.then(|| p.key().clone());
+                    drop(p);
+                    match key {
+                        Some(k) => Some((score, k)),
+                        None => best,
+                    }
                 })
-                .map(|p| p.key().clone());
+                .map(|(_, k)| k);
             let Some(victim_id) = victim else {
                 break;
             };
             let mut reclaimed = 0usize;
+            let mut popped_any = false;
             let mut remove_empty = false;
             if let Some(mut p) = self.policies.get_mut(&victim_id) {
                 while p.entries.front().is_some_and(|e| e.expires_at <= now) {
                     if let Some(removed) = p.entries.pop_front() {
+                        popped_any = true;
                         p.bytes = p.bytes.saturating_sub(removed.bytes);
                         reclaimed += removed.bytes;
                     }
@@ -221,6 +238,7 @@ impl MemorySemanticCache {
                     let Some(removed) = p.entries.pop_front() else {
                         break;
                     };
+                    popped_any = true;
                     p.bytes = p.bytes.saturating_sub(removed.bytes);
                     reclaimed += removed.bytes;
                 }
@@ -234,6 +252,16 @@ impl MemorySemanticCache {
                 self.policies
                     .remove_if(&victim_id, |_, p| p.entries.is_empty() && p.generation == 0);
             }
+            if !popped_any {
+                // Selected victim was concurrently drained between scan and
+                // get_mut; rescan remaining policies (bounded against churn).
+                empty_races += 1;
+                if empty_races > 64 {
+                    break;
+                }
+                continue;
+            }
+            empty_races = 0;
             if reclaimed == 0 {
                 break;
             }
@@ -911,5 +939,66 @@ mod tests {
             .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
             .sum();
         assert_eq!(store.local_byte_count(), exact_sum_after_purge);
+
+        // 6. Concurrent multi-policy stores racing with short-TTL expired
+        //    victims and oversized early-return sweeps preserve global budget
+        //    and exact byte accounting.
+        let shared = std::sync::Arc::new(MemorySemanticCache::with_budgets(
+            MAX_ENTRY, MAX_POLICY, MAX_TOTAL,
+        ));
+        let mut tasks = Vec::new();
+        for worker in 0..8usize {
+            let s = std::sync::Arc::clone(&shared);
+            tasks.push(tokio::spawn(async move {
+                for step in 0..24usize {
+                    let policy = format!("cp-{}", (worker + step) % 6);
+                    let ttl = if step % 5 == 0 {
+                        Duration::from_millis(1)
+                    } else {
+                        TTL
+                    };
+                    let size = if step % 7 == 0 { 300 * 1024 } else { 48 * 1024 };
+                    s.store(
+                        &policy,
+                        1,
+                        "fp",
+                        &format!("w{worker}-s{step}"),
+                        vec![1.0; 256],
+                        ChatResponse {
+                            logprobs: None,
+                            more_choices: Vec::new(),
+                            id: "cmpl".into(),
+                            model: "gpt-4.1".into(),
+                            message: ChatMessage::assistant("z".repeat(size)),
+                            finish_reason: FinishReason::Stop,
+                            usage: UsageStats::new(10, 10),
+                            service_tier: None,
+                        },
+                        ttl,
+                        1000,
+                    )
+                    .await
+                    .unwrap();
+                    if step % 4 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(
+            shared.local_byte_count() <= MAX_TOTAL,
+            "concurrent global bytes {} > {}",
+            shared.local_byte_count(),
+            MAX_TOTAL
+        );
+        let concurrent_exact_sum: usize = shared
+            .policies
+            .iter()
+            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
+            .sum();
+        assert_eq!(shared.local_byte_count(), concurrent_exact_sum);
     }
 }

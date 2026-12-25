@@ -100,10 +100,12 @@ impl MemoryCache {
             .max_capacity(max_bytes)
             .expire_after(PerEntryExpiry)
             .build();
+        let effective_max_entry =
+            max_entry_bytes.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
         Self {
             inner,
             ttl,
-            max_entry_bytes: Some(max_entry_bytes),
+            max_entry_bytes: Some(effective_max_entry),
             min_entry_weight: min_entry_weight.max(1),
         }
     }
@@ -328,31 +330,40 @@ mod tests {
         assert_eq!(cache.weighted_size(), 0);
 
         // 2. Empty assistant text with oversized reasoning blocks, raw blocks,
-        //    multi-choice reasoning, or FinishReason::Other is counted and rejected.
-        let origin = ReasoningOrigin::new(Publisher::Claude, &"p".repeat(8 * 1024));
-        let mut reasoning_only = sample_response();
-        reasoning_only.message.content = None;
-        reasoning_only.message.reasoning_blocks = vec![
-            ReasoningItem::thinking(
-                origin.clone(),
-                "t".repeat(150 * 1024),
-                Some("s".repeat(150 * 1024)),
-            ),
-            ReasoningItem::redacted(origin.clone(), "r".repeat(16 * 1024)),
-            ReasoningItem::raw(
-                origin.clone(),
-                RawWire::Responses,
-                json!({"enc": "e".repeat(16 * 1024)}),
-            ),
-        ];
+        //    provider_key origin, multi-choice reasoning, or FinishReason::Other
+        //    is counted independently and rejected when > MAX_ENTRY (256 KiB).
+        let small_origin = ReasoningOrigin::new(Publisher::Claude, "prov");
+        let mut thinking_oversize = sample_response();
+        thinking_oversize.message.content = None;
+        thinking_oversize.message.reasoning_blocks = vec![ReasoningItem::thinking(
+            small_origin.clone(),
+            "t".repeat(140 * 1024),
+            Some("s".repeat(140 * 1024)),
+        )];
         cache
-            .put("reasoning-oversize", reasoning_only)
+            .put("thinking-oversize", thinking_oversize)
+            .await
+            .unwrap();
+
+        let mut raw_and_origin_oversize = sample_response();
+        raw_and_origin_oversize.message.content = None;
+        raw_and_origin_oversize.message.reasoning_blocks = vec![ReasoningItem::raw(
+            ReasoningOrigin::new(Publisher::Claude, &"p".repeat(140 * 1024)),
+            RawWire::Responses,
+            json!({"enc": "e".repeat(140 * 1024)}),
+        )];
+        cache
+            .put("raw-origin-oversize", raw_and_origin_oversize)
             .await
             .unwrap();
         cache.inner.run_pending_tasks().await;
         assert!(
-            cache.get("reasoning-oversize").await.unwrap().is_none(),
-            "response exceeding max_entry_bytes via reasoning_blocks must bypass cache"
+            cache.get("thinking-oversize").await.unwrap().is_none(),
+            "response exceeding max_entry_bytes via thinking+signature must bypass cache"
+        );
+        assert!(
+            cache.get("raw-origin-oversize").await.unwrap().is_none(),
+            "response exceeding max_entry_bytes via Raw block + origin.provider_key must bypass cache"
         );
 
         let mut choice_oversize = sample_response();
@@ -360,7 +371,10 @@ mod tests {
             index: 1,
             message: {
                 let mut m = ChatMessage::assistant("");
-                m.reasoning_blocks = vec![ReasoningItem::redacted(origin, "d".repeat(200 * 1024))];
+                m.reasoning_blocks = vec![ReasoningItem::redacted(
+                    small_origin,
+                    "d".repeat(200 * 1024),
+                )];
                 m
             },
             finish_reason: FinishReason::Other("f".repeat(80 * 1024)),
@@ -401,11 +415,32 @@ mod tests {
         }
         cache.inner.run_pending_tasks().await;
         assert!(
-            cache.inner.entry_count() <= DEFAULT_CAPACITY,
-            "entry_count {} exceeded DEFAULT_CAPACITY {}",
+            cache.inner.entry_count() >= 9_000 && cache.inner.entry_count() <= DEFAULT_CAPACITY,
+            "entry_count {} outside expected [9000, {}]",
             cache.inner.entry_count(),
             DEFAULT_CAPACITY
         );
         assert!(cache.weighted_size() <= DEFAULT_MAX_BYTES);
+
+        // max_entry_bytes larger than max_bytes is clamped to max_bytes.
+        let clamped = MemoryCache::with_byte_budget(Duration::from_secs(60), 64 * 1024, 512 * 1024);
+        clamped
+            .put(
+                "too-big-for-cache",
+                ChatResponse {
+                    logprobs: None,
+                    more_choices: Vec::new(),
+                    id: "cmpl-99".into(),
+                    model: "gpt-4.1".into(),
+                    message: ChatMessage::assistant("x".repeat(128 * 1024)),
+                    finish_reason: FinishReason::Stop,
+                    usage: UsageStats::new(10, 20),
+                    service_tier: None,
+                },
+            )
+            .await
+            .unwrap();
+        clamped.inner.run_pending_tasks().await;
+        assert!(clamped.get("too-big-for-cache").await.unwrap().is_none());
     }
 }
