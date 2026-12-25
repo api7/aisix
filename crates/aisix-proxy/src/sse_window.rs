@@ -40,7 +40,9 @@ use crate::stream_window::{Released, WindowHold};
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScanText {
     text: String,
-    last: Option<String>,
+    /// Where each piece of `text` starts that does not continue the one
+    /// before it, with its key.
+    runs: Vec<(Option<String>, usize)>,
     /// Tool names: judged, never rewritten.
     names: Vec<String>,
     arguments: Vec<(Option<String>, StreamedArguments)>,
@@ -54,13 +56,14 @@ impl ScanText {
             return;
         }
         self.len += piece.len();
-        if !self.text.is_empty() && (key.is_none() || key != self.last.as_deref()) {
-            self.text.push('\n');
+        let last = self.runs.last().map(|(k, _)| k.as_deref());
+        if key.is_none() || last != Some(key) {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.runs.push((key.map(str::to_owned), self.text.len()));
         }
         self.text.push_str(piece);
-        if self.last.as_deref() != key {
-            self.last = key.map(str::to_owned);
-        }
     }
 
     /// A tool call's name, whole.
@@ -113,8 +116,8 @@ impl ScanText {
     /// `chain`: for a check of a response already sent whose frames were not
     /// kept.
     pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
-        if !self.text.is_empty() {
-            let _ = chain.redact_output_text(&self.text);
+        for text in self.channel_texts() {
+            let _ = chain.redact_output_text(&text);
         }
         for name in &self.names {
             crate::redact::offer_unrewritable(
@@ -132,6 +135,25 @@ impl ScanText {
                 &mut crate::redact::RedactionCounts::new(),
             );
         }
+    }
+
+    /// Each key's text, joined; a text pushed with no key on its own.
+    fn channel_texts(&self) -> Vec<String> {
+        let mut texts: Vec<(Option<&str>, String)> = Vec::new();
+        for (i, (key, start)) in self.runs.iter().enumerate() {
+            // Less the line break before the next run.
+            let end = self
+                .runs
+                .get(i + 1)
+                .map_or(self.text.len(), |(_, next)| next - 1);
+            let run = &self.text[*start..end];
+            let key = key.as_deref();
+            match texts.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+                Some((_, text)) => text.push_str(run),
+                None => texts.push((key, run.to_owned())),
+            }
+        }
+        texts.into_iter().map(|(_, text)| text).collect()
     }
 
     /// The text a window scan reads while the response streams, and the
@@ -1931,6 +1953,22 @@ pub(crate) fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check of a response already sent reads each channel on its own, as
+    /// the pass over its frames does.
+    #[test]
+    fn channels_are_offered_apart() {
+        let mut text = ScanText::default();
+        text.push(Some("a"), "le");
+        text.push(Some("b"), "right");
+        text.push(Some("a"), "ft");
+        text.push(None, "x");
+        text.push(None, "y");
+        assert_eq!(text.plain(), "le\nright\nft\nx\ny");
+        let offered = crate::redact::collect_segments(|g| text.offer(g));
+        let offered: Vec<_> = offered.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(offered, ["left", "right", "x", "y"]);
+    }
 
     #[test]
     fn streamed_arguments_are_whole_exactly_when_they_parse() {

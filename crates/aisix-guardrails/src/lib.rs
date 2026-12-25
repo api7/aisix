@@ -934,16 +934,22 @@ impl SegmentsOutcome {
     /// saying what can be done with `texts[i]`:
     ///
     /// a text that cannot be rewritten is forwarded as it was, and its mask
-    /// moves from `counts` to `unplaced`. An outcome that masked nothing else
+    /// moves from `counts` to `unplaced`, or nowhere for a
+    /// [`SegmentRole::ScanOnly`] text. An outcome that masked nothing else
     /// masked nothing.
     ///
     /// A mask misaligned with `texts` is left for the caller to refuse.
     fn settle_unwritable(self, texts: &[String], marks: &[SegmentMark]) -> Self {
-        self.release_unless(texts, |i, _| {
-            marks.get(i).is_none_or(|mark| {
-                !mark.signed && matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo)
-            })
-        })
+        let mark = |i: usize| marks.get(i);
+        self.release_unless(
+            texts,
+            |i, _| {
+                mark(i).is_none_or(|mark| {
+                    !mark.signed && matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo)
+                })
+            },
+            |i| mark(i).is_none_or(|mark| mark.role != SegmentRole::ScanOnly),
+        )
     }
 
     /// The same for one window of a streamed response: a text whose rewrite
@@ -952,12 +958,21 @@ impl SegmentsOutcome {
     /// A value in the part of the window that stays held is read again, so it
     /// can be reported here and then be masked.
     pub fn release_unaligned(self, texts: &[String]) -> Self {
-        self.release_unless(texts, |i, new| align_rewrite(&texts[i], new).is_some())
+        self.release_unless(
+            texts,
+            |i, new| align_rewrite(&texts[i], new).is_some(),
+            |_| true,
+        )
     }
 
     /// Keep the rewrite of text `i` when `placed(i, rewrite)`; the text goes
-    /// out as it was otherwise and its mask is `unplaced`.
-    fn release_unless(mut self, texts: &[String], placed: impl Fn(usize, &str) -> bool) -> Self {
+    /// out as it was otherwise and its mask is `unplaced` when `reported(i)`.
+    fn release_unless(
+        mut self,
+        texts: &[String],
+        placed: impl Fn(usize, &str) -> bool,
+        reported: impl Fn(usize) -> bool,
+    ) -> Self {
         let Some(masked) = self
             .masked
             .as_mut()
@@ -977,11 +992,16 @@ impl SegmentsOutcome {
         }
         let mut dropped = std::collections::BTreeMap::new();
         for i in reverted {
-            if let Some(slot) = self.slot_counts.get_mut(i) {
-                Redaction::merge_counts(&mut dropped, &std::mem::take(slot));
+            let slot = self
+                .slot_counts
+                .get_mut(i)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            Redaction::merge_counts(&mut dropped, &slot);
+            if reported(i) {
+                Redaction::merge_counts(self.unplaced.get_or_insert_default(), &slot);
             }
         }
-        Redaction::merge_counts(self.unplaced.get_or_insert_default(), &dropped);
         if masked == texts {
             self.masked = None;
             self.counts.clear();

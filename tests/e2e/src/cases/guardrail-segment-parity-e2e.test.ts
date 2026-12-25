@@ -307,8 +307,11 @@ describe("guardrail segment parity e2e: /mcp", () => {
   ])("$server: a pii mask rule masks the value and releases the number or key", async ({ server, args, echoed, detector }) => {
     if (!etcdReachable || !app || !sls) return;
 
+    const before = upstream!.received.length;
     const res = await callTool(`${server}__echo`, args);
     expect(res.status).toBe(200);
+    const sent = upstream!.received.slice(before).map((b) => JSON.parse(b || "{}")).find((m) => m.method === "tools/call");
+    expect(sent?.params.arguments).toEqual({ ...args, text: echoed.slice("t:".length) });
     expect(res.json?.result?.isError).toBeFalsy();
     expect(res.json?.result?.content?.[0]?.text).toBe(echoed);
 

@@ -519,9 +519,9 @@ impl BedrockGuardrail {
                 .filter(|(_, n)| *n > 0)
                 .collect();
             if !rewrote || !missing.is_empty() {
-                // A slot of its own that could not be rewritten is in
-                // `missing` already.
-                *unplaced = Some(missing);
+                // Beside what a slot could not be rewritten for on its own,
+                // less the names `missing` has already.
+                unplaced.get_or_insert_default().extend(missing);
             }
             if let Some(unplaced) = unplaced {
                 tracing::warn!(
@@ -2284,6 +2284,24 @@ mod tests {
         assert_eq!(outcome.masked.unwrap(), ["a", "mail {EMAIL}"]);
         assert_eq!(outcome.counts, [("EMAIL".to_owned(), 1)].into());
         assert_eq!(outcome.unplaced, left("NAME"));
+
+        // An entity found in a slot on its own only, with no usable output.
+        let (outcome, _) = run("mail a@b.c", |text| {
+            if !text.contains('@') {
+                return json!({"action": "NONE", "outputs": [], "assessments": []});
+            }
+            let mut body = anonymized_body(vec!["x", "y"]);
+            body["assessments"][0]["sensitiveInformationPolicy"]["piiEntities"][0]["type"] =
+                json!("PHONE");
+            body
+        })
+        .await;
+        assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
+        let both = ["EMAIL", "PHONE"].map(|name| (name.to_owned(), 1));
+        assert_eq!(
+            (outcome.masked, outcome.unplaced),
+            (None, Some(both.into()))
+        );
     }
 
     /// A hard block (BLOCKED PII entity) on the segment path still

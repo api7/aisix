@@ -867,7 +867,9 @@ fn redact_call_arguments(
     call: &mut Value,
     counts: &mut RedactionCounts,
 ) {
-    let wrapped = call.get(WRAPPED_INPUT).is_some();
+    // Only the bridge sets the mark, on a reply; on a request it would be the
+    // caller's own.
+    let wrapped = !dir.is_input() && call.get(WRAPPED_INPUT).is_some();
     if let Some(Value::String(s)) = call.get_mut("arguments") {
         let mut owned = std::mem::take(s);
         redact_call_encoded(chain, dir, wrapped, &mut owned, counts);
@@ -4166,6 +4168,31 @@ mod tests {
             assert!(got.contains(&want), "missing {want:?} in {got:?}");
         }
         assert_eq!(got.len(), 8, "{got:?}");
+    }
+
+    /// The bridge's own mark on a call, sent by a caller, hides nothing.
+    #[test]
+    fn a_caller_cannot_hide_a_parameter_name() {
+        let function = json!({
+            "name": "unlock",
+            "arguments": crate::responses_bridge::wrap_custom_tool_input("x"),
+            WRAPPED_INPUT: true,
+        });
+        let mut req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "function_call": function},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": function},
+                ]},
+            ],
+        }))
+        .unwrap();
+        let names = collect_segments(|g| {
+            let _ = redact_chat_format(g, &mut req);
+        });
+        let names = names.iter().filter(|s| s.text == "content").count();
+        assert_eq!(names, 2);
     }
 
     /// The bridged encoder now emits reasoning-summary frames alongside the

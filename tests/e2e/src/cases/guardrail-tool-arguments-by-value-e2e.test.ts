@@ -365,8 +365,8 @@ describe("output guardrails read tool-call arguments by value", () => {
         expect(res.body).not.toContain(EMAIL);
         const args = surface.args(res.body, stream) ?? "null";
         expect(JSON.parse(args)).toEqual({ to: MASKED, note: "你好", order: Number(WIDE) });
-        // A buffered Messages `input` is an object, which this test's own
-        // JSON.parse rounds.
+        // A buffered Messages `input` is an object the gateway parses and
+        // writes again, guardrail or not, which rounds an integer this wide.
         if (stream || surface.path("") !== "/v1/messages") expect(args).toContain(`"order":${WIDE}`);
         if (stream) {
           expect(surface.ended(res.body), res.body).toBe(true);

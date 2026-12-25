@@ -1576,7 +1576,9 @@ fn build_index_from_snapshot_reported(
         };
 
         let row = &guardrail_arc.value;
-        if !row.enabled {
+        // A row rejected once in this build is not tried again for its next
+        // attachment: it is served on all of them or reported.
+        if !row.enabled || rejected.contains_key(gid) {
             continue;
         }
 
@@ -3558,6 +3560,43 @@ mod tests {
         };
         let chain = index.resolve(&ctx);
         assert!(chain.check_input(&req("here AKIA")).await.is_block());
+    }
+
+    /// A client that could not be created is not tried again within a build:
+    /// the row would be served on one attachment and reported as skipped.
+    #[test]
+    fn a_rejected_row_is_tried_once_for_all_its_attachments() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::FAIL_HTTP_CLIENT.set(false);
+            }
+        }
+        let _reset = Reset;
+        crate::FAIL_HTTP_CLIENT.set(true);
+        let guardrails: ResourceTable<DomainGuardrail> = ResourceTable::default();
+        guardrails.insert(entry(
+            "remote",
+            "g-1",
+            parse(
+                r#"{"name":"remote","kind":"custom","script":"export function checkInput() { return { action: 'none' }; }"}"#,
+            ),
+        ));
+        let attachments: ResourceTable<GuardrailAttachment> = ResourceTable::default();
+        for id in ["a-1", "a-2"] {
+            attachments.insert(attachment_entry(
+                id,
+                parse_attachment(r#"{"guardrail_id":"g-1","scope_type":"env","priority":50}"#),
+            ));
+        }
+        let (index, rejected, reuse) = build_index_from_snapshot_reported(
+            &guardrails,
+            &attachments,
+            None,
+            &GuardrailEmbedderSlot::none(),
+            &mut GuardrailInstances::default(),
+        );
+        assert_eq!((index.len(), rejected.len(), reuse.constructed), (0, 1, 1));
     }
 
     #[tokio::test]

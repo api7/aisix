@@ -469,7 +469,7 @@ impl AliyunAiGuardrail {
                 "mask" => match reply.rewrite() {
                     Some(rewrite) if rewrite == piece => masked[*i].push_str(piece),
                     Some(rewrite) => {
-                        for d in &diag.detections {
+                        for d in diag.detections.iter().filter(|d| d.mask) {
                             if let Some(left) = found.get_mut(&d.label) {
                                 *left = left.saturating_sub(d.values);
                             }
@@ -1930,6 +1930,12 @@ mod tests {
                 vec![phone, ("name", ("watch", "1811", 1))],
                 Some(1),
             ),
+            // The same beside a value of that text that is masked.
+            (
+                vec![("mask", "1814", 1), ("mask", "1811", 1)],
+                vec![phone, ("phone", ("watch", "1811", 1))],
+                Some(1),
+            ),
             // Two names, and one of them in no text on its own.
             (vec![("mask", "1811", 2)], vec![name], Some(1)),
             (vec![("Mask", "1811", 2)], vec![name], Some(1)),
@@ -2763,6 +2769,8 @@ mod tests {
             let masked = out.masked.expect("masked");
             assert_eq!(masked, ["[X]", &texts[1], &texts[2]]);
             assert_eq!(out.counts, [("1814".to_owned(), 1)].into());
+            // The signed text; the scan-only one is another slot's.
+            assert_eq!(out.unplaced, Some([("1814".to_owned(), 1)].into()));
         }
     }
 
