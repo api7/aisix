@@ -585,7 +585,22 @@ impl BedrockGuardrail {
             _ => None,
         };
         let Some(rewrites) = rewrites else {
-            return self.apply_segments(source, texts).await;
+            let mut apart = self.apply_segments(source, texts).await;
+            if !apart.verdict.is_block() {
+                // What is found in the texts joined and in none of them.
+                let mut missing = named.clone();
+                missing.retain(|name, _| {
+                    !apart.counts.contains_key(name)
+                        && !apart
+                            .unplaced
+                            .as_ref()
+                            .is_some_and(|u| u.contains_key(name))
+                });
+                if !missing.is_empty() {
+                    merge_unplaced(&mut apart.unplaced, Some(missing));
+                }
+            }
+            return apart;
         };
         let mut rewrites = rewrites.into_iter();
         let masked = texts
@@ -2463,6 +2478,63 @@ mod tests {
             assert_eq!(out.masked.unwrap(), ["clean", "", "{EMAIL}"]);
             assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
         }
+    }
+
+    /// What Bedrock finds in the texts joined and in none of them on its own
+    /// is released and named.
+    #[tokio::test]
+    async fn a_mask_of_the_joined_texts_alone_is_released_and_named() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let answer = match body["content"].as_array().unwrap().len() {
+                    1 => anonymized_body(vec!["one line"]),
+                    _ => json!({ "action": "NONE", "outputs": [], "assessments": [] }),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = ["a", "b"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, true).await;
+        assert_eq!(
+            out,
+            SegmentsOutcome::released([("EMAIL".to_owned(), 1)].into())
+        );
+    }
+
+    /// Outputs that never line up cost calls for the text the mask is on, not
+    /// for each of the texts.
+    #[tokio::test]
+    async fn finding_the_masked_text_is_bounded_by_the_hits() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let blocks = body["content"].as_array().unwrap();
+                let hit = blocks
+                    .iter()
+                    .any(|b| b["text"]["text"].as_str().unwrap().contains('@'));
+                ResponseTemplate::new(200).set_body_json(if hit {
+                    anonymized_body(vec!["{EMAIL}"])
+                } else {
+                    json!({ "action": "NONE", "outputs": [], "assessments": [] })
+                })
+            })
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let mut texts: Vec<String> = (0..2048).map(|i| format!("text {i}")).collect();
+        texts[700] = "a@b.io".to_owned();
+        let out = g.moderate_joined(&texts, true).await;
+        texts[700] = "{EMAIL}".to_owned();
+        assert_eq!(out.masked.as_ref(), Some(&texts));
+        assert_eq!(out.unplaced, None);
+        // All joined, a block each, then 8 groups of 256, 32, 4 and 4 of one.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2 + 28);
     }
 
     /// Segment-path failures keep the fail-open/closed contract: a 5xx

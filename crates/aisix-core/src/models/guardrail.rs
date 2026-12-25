@@ -1127,8 +1127,8 @@ fn default_semantic_text_source() -> String {
 ///
 /// A script can allow, block, or rewrite content. Rewriting returns a
 /// replacement for each slot in `ctx.segments`; where the call site cannot
-/// substitute text back, a rewrite request blocks instead of releasing the
-/// original. The slots of a tool call are its arguments' string values and,
+/// substitute text back, the original is released and the rewrite is reported
+/// as `mask_unsupported`. The slots of a tool call are its arguments' string values and,
 /// after every text that can be rewritten, its name and its arguments'
 /// parameter names and numbers: return those unchanged, since a rewrite of
 /// one is not applied and is reported as `mask_unsupported`.

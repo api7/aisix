@@ -24,9 +24,8 @@
 //!   detected span (offsets from `payload`) with `[MASKED <TYPE>]` and
 //!   continue — honored on the segment path
 //!   (`moderate_*_segments`); the blob path (`check_*`) has no mask
-//!   write-back channel, so a maskable outcome maps to Block there
-//!   (same contract as kind=bedrock ANONYMIZE). A detection without a
-//!   usable position is released on the segment path and reported.
+//!   write-back channel, so the text is released there and the mask
+//!   reported, as is a detection without a usable position on either.
 //! - `flagged=true` with any non-PII detector (prompt injection,
 //!   jailbreak, moderated content) → Block.
 //!

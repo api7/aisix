@@ -83,3 +83,11 @@ export {
   type AigMock,
   type AigMockRequest,
 } from "./aliyun-aig-mock.js";
+export {
+  BLOCK_WORD,
+  MASK_KINDS,
+  MASKS,
+  startMaskServices,
+  type MaskKind,
+  type MaskServices,
+} from "./mask-services.js";

@@ -1107,7 +1107,10 @@ pub trait Guardrail: Send + Sync + 'static {
     /// Stable name for log/metric labels.
     fn name(&self) -> &'static str;
 
-    /// Inspect the incoming request. Default: allow everything.
+    /// Inspect the incoming request. Default: allow everything. A mask is not
+    /// in the verdict: a call site asks for it by the segment pass where it
+    /// can write it back, and by [`Self::check_input_unmaskable_observed`]
+    /// where it cannot.
     async fn check_input(&self, _req: &ChatFormat) -> GuardrailVerdict {
         GuardrailVerdict::Allow
     }

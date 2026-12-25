@@ -1460,6 +1460,36 @@ mod tests {
         assert!(out.verdict.is_block() && out.unplaced.is_none());
     }
 
+    /// A rewrite that never lines up costs calls for the text the mask is
+    /// on, not for each of the texts.
+    #[tokio::test]
+    async fn finding_the_masked_text_is_bounded_by_the_hits() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("SECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mask_body(Some("[X]"))))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Code": 200, "Data": { "Suggestion": "pass", "Detail": [] }
+            })))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        // 8 chars and a line break: 2,048 of them fill 10 calls.
+        let mut texts: Vec<String> = (0..2048).map(|i| format!("txt {i:04}")).collect();
+        texts[700] = "a SECRET".to_owned();
+        let out = g.moderate_input_segments(&texts).await;
+        texts[700] = "[X]".to_owned();
+        assert_eq!(out.masked.as_ref(), Some(&texts));
+        assert_eq!(out.unplaced, None);
+        // All of it, then 8 groups of 256 (2 calls each), 32, 4 and 4 of one.
+        let calls = server.received_requests().await.unwrap().len();
+        assert_eq!(calls, 10 + 16 + 8 + 8 + 4);
+    }
+
     /// Counts are of the values masked, however many texts share the check.
     #[tokio::test]
     async fn every_masked_value_is_counted_once() {
