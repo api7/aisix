@@ -262,7 +262,15 @@ impl LakeraGuardrail {
                     SegmentsOutcome::from_verdict(self.block_verdict(&detectors))
                 }
                 LakeraOutcome::MaskPiiOnly(_) => {
-                    let Some((masked, counts)) = mask_slots(texts, &slot_of_message, &resp.payload)
+                    let located = resp.detected().all(|b| {
+                        resp.payload.iter().any(|p| {
+                            p.detector_type == b.detector_type
+                                && (b.message_id.is_none() || p.message_id == b.message_id)
+                        })
+                    });
+                    let Some((masked, counts)) = located
+                        .then(|| mask_slots(texts, &slot_of_message, &resp.payload))
+                        .flatten()
                     else {
                         // Flagged with a PII-only breakdown but a detection
                         // names no usable span — it cannot be rewritten, and
@@ -360,9 +368,7 @@ fn classify_response(resp: &GuardResponse) -> LakeraOutcome {
         return LakeraOutcome::Allow;
     }
     let detected: Vec<String> = resp
-        .breakdown
-        .iter()
-        .filter(|b| b.detected)
+        .detected()
         .map(|b| b.detector_type.clone().unwrap_or_else(|| "unknown".into()))
         .collect();
     if detected.is_empty() {
@@ -469,6 +475,12 @@ struct GuardResponse {
     breakdown: Vec<BreakdownItem>,
 }
 
+impl GuardResponse {
+    fn detected(&self) -> impl Iterator<Item = &BreakdownItem> {
+        self.breakdown.iter().filter(|b| b.detected)
+    }
+}
+
 #[derive(Deserialize)]
 struct PayloadItem {
     #[serde(default)]
@@ -483,6 +495,9 @@ struct PayloadItem {
 
 #[derive(Deserialize)]
 struct BreakdownItem {
+    /// Absent when the answer does not break down by message.
+    #[serde(default)]
+    message_id: Option<usize>,
     #[serde(default)]
     detected: bool,
     #[serde(default)]
@@ -989,6 +1004,36 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "lakera guard call failed", 403);
+    }
+
+    /// A detector that names no position blocks, beside one that does.
+    #[tokio::test]
+    async fn a_detection_without_a_position_blocks_beside_a_located_one() {
+        let found = |message: Option<usize>, detector: &str, detected: bool| json!({ "message_id": message, "detector_type": detector, "detected": detected });
+        for (other, blocks) in [
+            (found(None, "pii/name", true), true),
+            (found(None, "pii/name", false), false),
+            // The same detector, in another message.
+            (found(Some(1), "pii/email", true), true),
+            (found(Some(1), "pii/email", false), false),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "flagged": true,
+                    "payload": [
+                        { "message_id": 0, "start": 5, "end": 10, "detector_type": "pii/email" }
+                    ],
+                    "breakdown": [found(Some(0), "pii/email", true), other]
+                })))
+                .mount(&server)
+                .await;
+            let g = build(&server.uri(), false);
+            let texts = ["mail a@b.c for jane", "or d@e.f"].map(str::to_owned);
+            let out = g.moderate_output_segments(&texts).await;
+            assert_eq!(out.verdict.is_block(), blocks, "{other}: {out:?}");
+            assert_eq!(out.masked.is_some(), !blocks, "{other}: {out:?}");
+        }
     }
 
     /// A mask of a text that is forwarded as it was is not counted.

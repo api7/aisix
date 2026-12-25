@@ -388,20 +388,30 @@ impl AliyunAiGuardrail {
             "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
              checking each on its own",
         );
-        self.mask_each_segment(texts, service, fail_open, session_id)
+        let mut found = std::collections::BTreeMap::new();
+        for d in scanned.iter().flat_map(|c| &c.diag.detections) {
+            if d.mask {
+                *found.entry(d.label.clone()).or_insert(0) += d.values;
+            }
+        }
+        self.mask_each_segment(texts, service, fail_open, session_id, &found)
             .await
     }
 
     /// Check each segment on its own, for a `mask` whose rewrite of the
     /// joined text cannot be told apart by segment. At most
     /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are
-    /// read in order: the first piece that blocks or fails decides.
+    /// read in order: the first piece that blocks or fails decides. When
+    /// the segments on their own hold fewer values of a label than `found`,
+    /// the values the joined text was to be masked for, one is still in
+    /// there and this blocks.
     async fn mask_each_segment(
         &self,
         texts: &[String],
         service: &str,
         fail_open: bool,
         session_id: Option<&str>,
+        found: &std::collections::BTreeMap<String, usize>,
     ) -> SegmentsOutcome {
         // A segment over the cap is several pieces; none loses its tail.
         let pieces: Vec<(usize, String)> = texts
@@ -427,6 +437,7 @@ impl AliyunAiGuardrail {
         let mut masked = vec![String::new(); texts.len()];
         let mut counts: Vec<std::collections::BTreeMap<String, u32>> =
             vec![Default::default(); texts.len()];
+        let mut found = found.clone();
         for (i, piece) in &pieces {
             let Some(Some((outcome, diag))) = answers.next().await else {
                 masked[*i].push_str(piece);
@@ -440,6 +451,11 @@ impl AliyunAiGuardrail {
                     )
                 }
             };
+            for d in &diag.detections {
+                if let Some(left) = found.get_mut(&d.label) {
+                    *left = left.saturating_sub(d.values);
+                }
+            }
             match reply.suggestion.as_str() {
                 // Strictest wins: a piece that blocks on its own refuses.
                 "block" => {
@@ -463,10 +479,11 @@ impl AliyunAiGuardrail {
                 _ => masked[*i].push_str(piece),
             }
         }
-        if masked == texts {
+        if masked == texts || found.values().any(|left| *left > 0) {
             return self.mask_not_applicable(
                 "",
-                "it asked to mask the texts together, and nothing in any one of them",
+                "it asked to mask something in the texts together that it does not \
+                 find in any one of them",
             );
         }
         SegmentsOutcome::masked(masked, counts)
@@ -891,6 +908,18 @@ struct AigDiagnostics {
     /// Clean-scan labels are omitted so a pass isn't a wall of
     /// `none`-level category names.
     labels: Vec<String>,
+    /// One entry per entry of `labels`.
+    detections: Vec<Detection>,
+}
+
+/// One matched category of one dimension, without what matched.
+#[derive(Debug, Clone, PartialEq)]
+struct Detection {
+    label: String,
+    /// How many values it matched, one when the service does not list them.
+    values: usize,
+    /// Whether its dimension asked for a mask.
+    mask: bool,
 }
 
 impl AigDiagnostics {
@@ -927,6 +956,14 @@ impl AigDiagnostics {
                     let level = r.level.as_deref().unwrap_or("");
                     if !matches!(level, "" | "none" | "S0") {
                         if let Some(label) = r.label.clone() {
+                            self.detections.push(Detection {
+                                label: label.clone(),
+                                values: r.values(),
+                                mask: d
+                                    .suggestion
+                                    .as_deref()
+                                    .is_none_or(|s| s.eq_ignore_ascii_case("mask")),
+                            });
                             self.labels.push(label);
                         }
                     }
@@ -1049,29 +1086,36 @@ struct AigResult {
     level: Option<String>,
     /// Extension blob. Kept as a raw `Value` because Aliyun types it
     /// inconsistently — a JSON object on sensitive-data detections, but
-    /// the literal string `"{}"` elsewhere — and only the
-    /// `Desensitization` member is ever read out of it.
+    /// the literal string `"{}"` elsewhere. Only the `Desensitization`
+    /// member and the length of `SensitiveData` are ever read out of it.
     #[serde(rename = "Ext", default)]
     ext: Option<serde_json::Value>,
 }
 
 impl AigResult {
-    /// `Ext.Desensitization`, tolerating both `Ext` encodings (object,
-    /// or a JSON document nested inside a string).
+    /// A member of `Ext`, tolerating both `Ext` encodings (object, or a
+    /// JSON document nested inside a string).
+    fn ext(&self, key: &str) -> Option<serde_json::Value> {
+        match self.ext.as_ref()? {
+            serde_json::Value::Object(o) => o.get(key).cloned(),
+            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+                .ok()?
+                .get_mut(key)
+                .map(serde_json::Value::take),
+            _ => None,
+        }
+    }
+
     fn desensitization(&self) -> Option<String> {
-        let ext = self.ext.as_ref()?;
-        let owned;
-        let obj = match ext {
-            serde_json::Value::Object(o) => o,
-            serde_json::Value::String(s) => {
-                owned = serde_json::from_str::<serde_json::Value>(s).ok()?;
-                owned.as_object()?
-            }
-            _ => return None,
-        };
-        obj.get("Desensitization")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
+        self.ext("Desensitization")?.as_str().map(str::to_owned)
+    }
+
+    /// The length of `Ext.SensitiveData`, the matched values.
+    fn values(&self) -> usize {
+        let listed = self.ext("SensitiveData");
+        listed
+            .and_then(|v| v.as_array().map(Vec::len))
+            .map_or(1, |n| n.max(1))
     }
 }
 
@@ -1613,7 +1657,16 @@ mod tests {
                     .replace("13812345678", "【手机号（中国内地）】")
                     .replace("zhangwei@163.com", "【邮箱】");
                 let answer = match self.0.filter(|_| content.contains('\n')) {
-                    Some(joined) => mask_body(Some(joined)),
+                    Some(joined) => {
+                        let mut body = mask_body(Some(joined));
+                        if joined.contains("【姓名】") {
+                            body["Data"]["Detail"][0]["Result"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({ "Label": "1811", "Level": "S2" }));
+                        }
+                        body
+                    }
                     None if rewrite != content => mask_body(Some(&rewrite)),
                     None => suggestion_body("pass"),
                 };
@@ -1738,10 +1791,90 @@ mod tests {
         assert!(out.verdict.is_block(), "{out:?}");
         assert!(out.masked.is_none());
         assert_eq!(calls(&server).await, 4);
+        // Nor does the mask of another text beside it make up for it.
+        let server = masking_service(Some("姓名【姓名】【手机号（中国内地）】42")).await;
+        let out = judged(&server, &["姓名", "张伟", "13812345678 ok", "42"], true).await;
+        assert!(out.verdict.is_block(), "{out:?}");
+        assert!(out.masked.is_none());
         // The same rewrite with its lines kept applies.
         let server = masking_service(Some("姓名\n【姓名】\n42")).await;
         let out = judged(&server, &["姓名", "张伟", "42"], true).await;
         assert_eq!(out.masked.unwrap(), ["姓名", "【姓名】", "42"]);
+    }
+
+    /// The joined text's findings against those of each text, whose rewrite
+    /// is `[X]` where a dimension asks for a mask.
+    #[tokio::test]
+    async fn every_value_to_mask_has_to_turn_up_in_some_text() {
+        type Finding = (&'static str, &'static str, usize);
+        struct R(Vec<Finding>, Vec<(&'static str, Finding)>);
+        impl wiremock::Respond for R {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let joined = body.contains("%5Cn");
+                let findings: Vec<Finding> = if joined {
+                    self.0.clone()
+                } else {
+                    self.1
+                        .iter()
+                        .filter(|(text, _)| body.contains(text))
+                        .map(|(_, f)| *f)
+                        .collect()
+                };
+                let detail: Vec<_> = findings
+                    .iter()
+                    .map(|(suggestion, label, values)| {
+                        let mut ext = json!({ "SensitiveData": vec!["v"; *values] });
+                        if *suggestion == "mask" {
+                            ext["Desensitization"] = json!("[X]");
+                        }
+                        json!({ "Type": "sensitiveData", "Level": "S2", "Suggestion": suggestion,
+                                "Result": [{ "Label": label, "Level": "S2", "Ext": ext }] })
+                    })
+                    .collect();
+                let overall = ["mask", "watch"]
+                    .into_iter()
+                    .find(|s| findings.iter().any(|f| f.0.eq_ignore_ascii_case(s)))
+                    .unwrap_or("pass");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Code": 200, "RequestId": "r",
+                    "Data": { "Suggestion": overall, "Detail": detail }
+                }))
+            }
+        }
+        let phone = ("phone", ("mask", "1814", 1));
+        let name = ("name", ("mask", "1811", 1));
+        for (joined, alone, applied) in [
+            // Another dimension only watches: it asks for no mask.
+            (
+                vec![("mask", "1814", 1), ("watch", "ad", 1)],
+                vec![phone],
+                true,
+            ),
+            // On its own a value is of a level that is not masked.
+            (
+                vec![("mask", "1814", 1), ("mask", "1811", 1)],
+                vec![phone, ("name", ("watch", "1811", 1))],
+                true,
+            ),
+            // Two names, and one of them in no text on its own.
+            (vec![("mask", "1811", 2)], vec![name], false),
+            (vec![("Mask", "1811", 2)], vec![name], false),
+            (
+                vec![("mask", "1811", 2)],
+                vec![name, ("phone", ("mask", "1811", 1))],
+                true,
+            ),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(R(joined.clone(), alone))
+                .mount(&server)
+                .await;
+            let out = judged(&server, &["phone", "name", "42"], true).await;
+            assert_eq!(out.masked.is_some(), applied, "{joined:?}: {out:?}");
+            assert_eq!(out.verdict.is_block(), !applied, "{joined:?}: {out:?}");
+        }
     }
 
     #[tokio::test]

@@ -345,7 +345,10 @@ impl BedrockGuardrail {
                 match SplitOutcome::from_response(&resp, texts, &self.guardrail_id, &self.row_name)
                 {
                     Some(outcome) => Ok(outcome),
-                    None => self.apply_each(source, texts).await,
+                    None => {
+                        self.apply_each(source, texts, &anonymized_counts(&resp))
+                            .await
+                    }
                 }
             }
             Err(BedrockFailure::TooLarge { detail }) => {
@@ -463,12 +466,14 @@ impl BedrockGuardrail {
     /// Send each slot on its own, for a mask whose outputs cannot be told
     /// apart by slot. At most [`MAX_CONCURRENT_CALLS`] calls are open at a
     /// time; the first slot that blocks or fails decides. When no slot can be
-    /// rewritten either, this blocks: AWS said the content must not go out as
+    /// rewritten either, or fewer entities are found than AWS `found` in the
+    /// slots together, this blocks: AWS said the content must not go out as
     /// it is.
     async fn apply_each(
         &self,
         source: GuardrailContentSource,
         texts: &[String],
+        found: &std::collections::BTreeMap<String, u32>,
     ) -> Result<SplitOutcome, BedrockFailure> {
         let mut combined = SplitOutcome::Allow {
             masked: Vec::new(),
@@ -487,7 +492,7 @@ impl BedrockGuardrail {
                     None => return Ok(SplitOutcome::Block),
                 };
             }
-            if combined.rewrote(texts) {
+            if combined.rewrote(texts) && combined.counts_at_least(found) {
                 return Ok(combined);
             }
         }
@@ -660,6 +665,11 @@ impl SplitOutcome {
                 }
             }
         })
+    }
+
+    fn counts_at_least(&self, found: &std::collections::BTreeMap<String, u32>) -> bool {
+        matches!(self, Self::Allow { counts, .. }
+            if found.iter().all(|(name, n)| counts.get(name).is_some_and(|c| c >= n)))
     }
 
     /// Append `other`'s slots after this one's. `None` means the merge
@@ -2150,11 +2160,22 @@ mod tests {
                 let content = body["content"].as_array().unwrap();
                 ResponseTemplate::new(200).set_body_json(match content.as_slice() {
                     [one] => (self.0)(one["text"]["text"].as_str().unwrap()),
+                    [_, name] if name["text"]["text"] == "mail a@b.c, jane" => {
+                        let mut body = anonymized_body(vec!["one blob"]);
+                        body["assessments"][0]["sensitiveInformationPolicy"]["piiEntities"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"match": "jane", "type": "NAME", "action": "ANONYMIZED"}));
+                        body
+                    }
                     _ => anonymized_body(vec!["one blob"]),
                 })
             }
         }
-        async fn run(alone: fn(&str) -> serde_json::Value) -> (SegmentsOutcome, usize) {
+        async fn run(
+            second: &str,
+            alone: fn(&str) -> serde_json::Value,
+        ) -> (SegmentsOutcome, usize) {
             let server = MockServer::builder().start().await;
             Mock::given(method("POST"))
                 .and(path_regex(r"^/guardrail/.+/apply$"))
@@ -2162,29 +2183,36 @@ mod tests {
                 .mount(&server)
                 .await;
             let g = build_with_endpoint(server.uri(), true);
-            let texts = ["a".to_owned(), "mail a@b.c".to_owned()];
+            let texts = ["a".to_owned(), second.to_owned()];
             let outcome = g
                 .apply_segments(GuardrailContentSource::Input, &texts)
                 .await;
             (outcome, server.received_requests().await.unwrap().len())
         }
-        let (outcome, calls) = run(|text| {
+        fn email_only(text: &str) -> serde_json::Value {
             if text.contains('@') {
                 anonymized_body(vec!["mail {EMAIL}"])
             } else {
                 json!({"action": "NONE", "outputs": [], "assessments": []})
             }
-        })
-        .await;
+        }
+        let (outcome, calls) = run("mail a@b.c", email_only).await;
         assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
         assert_eq!(outcome.masked.unwrap(), ["a", "mail {EMAIL}"]);
         assert_eq!(calls, 3);
 
         // Nothing to mask in any one slot, or no usable output for one.
-        let (outcome, _) =
-            run(|_| json!({"action": "NONE", "outputs": [], "assessments": []})).await;
+        let (outcome, _) = run(
+            "mail a@b.c",
+            |_| json!({"action": "NONE", "outputs": [], "assessments": []}),
+        )
+        .await;
         assert!(outcome.verdict.is_block(), "{outcome:?}");
-        let (outcome, _) = run(|_| anonymized_body(vec!["x", "y"])).await;
+        let (outcome, _) = run("mail a@b.c", |_| anonymized_body(vec!["x", "y"])).await;
+        assert!(outcome.verdict.is_block(), "{outcome:?}");
+
+        // An entity found in the slots together and in none on its own.
+        let (outcome, _) = run("mail a@b.c, jane", email_only).await;
         assert!(outcome.verdict.is_block(), "{outcome:?}");
     }
 
