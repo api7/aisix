@@ -3115,4 +3115,100 @@ mod tests {
         assert!(!json.contains("\"usage\""));
         assert!(json.contains("\"content\":\"hello\""));
     }
+
+    #[test]
+    fn chat_response_heap_bytes_counts_every_heap_owning_field() {
+        use crate::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
+
+        let base = ChatResponse {
+            id: String::new(),
+            model: String::new(),
+            message: ChatMessage {
+                role: Role::Assistant,
+                content: None,
+                content_blocks: None,
+                name: None,
+                tool_call_id: None,
+                extra: serde_json::Map::new(),
+                reasoning_blocks: Vec::new(),
+            },
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: Vec::new(),
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        assert_eq!(base.heap_bytes(), 0);
+
+        let assert_counted = |mutate: fn(&mut ChatResponse)| {
+            let mut r = base.clone();
+            mutate(&mut r);
+            assert!(
+                r.heap_bytes() >= 4096,
+                "heap_bytes={} < 4096",
+                r.heap_bytes()
+            );
+        };
+
+        assert_counted(|r| r.id = String::with_capacity(4096));
+        assert_counted(|r| r.model = String::with_capacity(4096));
+        assert_counted(|r| r.message.content = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message.content_blocks = Some(vec![serde_json::json!({"text": "x".repeat(4096)})]);
+        });
+        assert_counted(|r| r.message.name = Some(String::with_capacity(4096)));
+        assert_counted(|r| r.message.tool_call_id = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("tool_calls".into(), serde_json::json!(["x".repeat(4096)]));
+        });
+        assert_counted(|r| r.finish_reason = FinishReason::Other(String::with_capacity(4096)));
+        assert_counted(|r| r.logprobs = Some(serde_json::json!({"tokens": ["x".repeat(4096)]})));
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::Native(String::with_capacity(4096)));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, &"p".repeat(4096)),
+                String::new(),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "t".repeat(4096),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                String::new(),
+                Some("s".repeat(4096)),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::redacted(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "r".repeat(4096),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::raw(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                RawWire::Responses,
+                serde_json::json!({"encrypted_content": "e".repeat(4096)}),
+            ));
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant("c".repeat(4096)),
+                finish_reason: FinishReason::Stop,
+                logprobs: None,
+            });
+        });
+    }
 }
