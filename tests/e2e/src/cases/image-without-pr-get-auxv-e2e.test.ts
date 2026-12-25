@@ -1,6 +1,6 @@
 import { execFile as execFileCb } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -72,6 +72,12 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     const staged = join(context, "bin", `aisix-${arch}`);
     // The debug binary is hundreds of megabytes; /tmp is often another device.
     await link(BINARY, staged).catch(() => copyFile(BINARY, staged));
+    // `docker build` makes one attempt at the registry, but takes a base image
+    // that is already on the machine.
+    const base = /^FROM (\S+)/m.exec(await readFile(join(context, "Dockerfile"), "utf8"))![1];
+    await docker("image", "inspect", base).catch(() =>
+      execFile(join(REPO_ROOT, "scripts", "registry-retry.sh"), ["docker", "pull", base]),
+    );
     await docker("build", "--quiet", "-t", image, context);
 
     const seccomp = join(dir, "seccomp.json");
