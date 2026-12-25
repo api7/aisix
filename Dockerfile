@@ -74,7 +74,7 @@ RUN --mount=type=bind,source=bin,target=/mnt/bin \
     && apt-get purge -y --auto-remove libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
-COPY LICENSE NOTICE /usr/local/share/aisix/
+COPY --chmod=0644 LICENSE NOTICE /usr/local/share/aisix/
 
 # Bake the managed-mode bootstrap config so gateways connected to AISIX
 # Enterprise or AISIX Cloud can `docker run` without mounting a configuration file.

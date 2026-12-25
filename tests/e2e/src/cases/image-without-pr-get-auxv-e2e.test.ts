@@ -67,6 +67,8 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     await mkdir(join(context, "bin"), { recursive: true });
     await mkdir(join(context, "docker"));
     await copyFile(join(REPO_ROOT, "Dockerfile"), join(context, "Dockerfile"));
+    await copyFile(join(REPO_ROOT, "LICENSE"), join(context, "LICENSE"));
+    await copyFile(join(REPO_ROOT, "NOTICE"), join(context, "NOTICE"));
     await copyFile(join(REPO_ROOT, "config.managed.yaml"), join(context, "config.managed.yaml"));
     await copyFile(join(REPO_ROOT, "docker", "entrypoint.sh"), join(context, "docker", "entrypoint.sh"));
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
@@ -224,5 +226,12 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
 
   test("nothing panicked", async () => {
     expect(await containerLogs()).not.toContain("panicked");
+  });
+
+  test("ships world-readable LICENSE and NOTICE in /usr/local/share/aisix", async () => {
+    expect(await inContainer("cat /usr/local/share/aisix/LICENSE")).toContain("Apache License");
+    const notice = await inContainer("cat /usr/local/share/aisix/NOTICE");
+    expect(notice).toContain("OpenSSL Project");
+    expect(notice).toContain("Eric Young");
   });
 });

@@ -112,7 +112,10 @@ class SpdxLicenseCheckTests(unittest.TestCase):
     def test_graph_excludes_dev_dependencies_and_catches_bad_runtime_dep(self) -> None:
         repo_root = Path("/repo")
         metadata = {
-            "workspace_members": ["aisix-server 0.0.0 (path+file:///repo/crates/aisix-server)"],
+            "workspace_members": [
+                "aisix-server 0.0.0 (path+file:///repo/crates/aisix-server)",
+                "aisix-pii-wasm 0.0.0 (path+file:///repo/crates/aisix-pii-wasm)",
+            ],
             "packages": [
                 {
                     "id": "aisix-server 0.0.0 (path+file:///repo/crates/aisix-server)",
@@ -122,11 +125,25 @@ class SpdxLicenseCheckTests(unittest.TestCase):
                     "manifest_path": "/repo/crates/aisix-server/Cargo.toml",
                 },
                 {
+                    "id": "aisix-pii-wasm 0.0.0 (path+file:///repo/crates/aisix-pii-wasm)",
+                    "name": "aisix-pii-wasm",
+                    "version": "0.0.0",
+                    "license": "Apache-2.0",
+                    "manifest_path": "/repo/crates/aisix-pii-wasm/Cargo.toml",
+                },
+                {
                     "id": "good-dep 1.0.0",
                     "name": "good-dep",
                     "version": "1.0.0",
                     "license": "MIT",
                     "manifest_path": "/cargo/good-dep/Cargo.toml",
+                },
+                {
+                    "id": "wasm-dep 1.0.0",
+                    "name": "wasm-dep",
+                    "version": "1.0.0",
+                    "license": "MIT OR Apache-2.0",
+                    "manifest_path": "/cargo/wasm-dep/Cargo.toml",
                 },
                 {
                     "id": "dev-only-copyleft 1.0.0",
@@ -148,7 +165,14 @@ class SpdxLicenseCheckTests(unittest.TestCase):
                             },
                         ],
                     },
+                    {
+                        "id": "aisix-pii-wasm 0.0.0 (path+file:///repo/crates/aisix-pii-wasm)",
+                        "deps": [
+                            {"pkg": "wasm-dep 1.0.0", "dep_kinds": [{"kind": None}]},
+                        ],
+                    },
                     {"id": "good-dep 1.0.0", "deps": []},
+                    {"id": "wasm-dep 1.0.0", "deps": []},
                     {"id": "dev-only-copyleft 1.0.0", "deps": []},
                 ]
             },
@@ -157,14 +181,30 @@ class SpdxLicenseCheckTests(unittest.TestCase):
             check_licenses.evaluate_metadata(metadata, repo_root, fips_graph=False),
             [],
         )
+        self.assertEqual(
+            check_licenses.evaluate_metadata(
+                metadata, repo_root, fips_graph=False, root_name="aisix-pii-wasm"
+            ),
+            [],
+        )
 
         # Mutate normal dependency to MPL-2.0 -> must fail closed:
-        metadata["packages"][1]["license"] = "MPL-2.0"
+        metadata["packages"][2]["license"] = "MPL-2.0"
         violations = check_licenses.evaluate_metadata(
             metadata, repo_root, fips_graph=False
         )
         self.assertEqual(len(violations), 1)
         self.assertIn("good-dep@1.0.0", violations[0])
+
+        # Mutate pii-wasm dependency to `license: None, license_file: "LICENSE"` -> must fail closed:
+        metadata["packages"][3]["license"] = None
+        metadata["packages"][3]["license_file"] = "LICENSE"
+        wasm_violations = check_licenses.evaluate_metadata(
+            metadata, repo_root, fips_graph=False, root_name="aisix-pii-wasm"
+        )
+        self.assertEqual(len(wasm_violations), 1)
+        self.assertIn("wasm-dep@1.0.0", wasm_violations[0])
+        self.assertIn("license_file='LICENSE'", wasm_violations[0])
 
 
 if __name__ == "__main__":

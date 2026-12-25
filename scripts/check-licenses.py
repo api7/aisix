@@ -4,6 +4,7 @@
 Evaluates `cargo metadata --format-version 1 --locked` across:
 1. Default runtime build graph (`aisix-server` / `--bin aisix`)
 2. FIPS runtime build graph (`--features aisix-server/fips`)
+3. Browser PII WebAssembly module build graph (`aisix-pii-wasm`)
 
 Excludes `dev-dependencies` and excluded `bench/` workspaces.
 """
@@ -156,8 +157,13 @@ def is_license_permitted(
     return True, "ok"
 
 
-def collect_runtime_packages(metadata: dict, repo_root: Path) -> list[dict]:
-    """Return all packages reachable from `aisix-server` via non-dev dependencies."""
+def collect_runtime_packages(
+    metadata: dict,
+    repo_root: Path,
+    *,
+    root_name: str = "aisix-server",
+) -> list[dict]:
+    """Return all packages reachable from `root_name` via non-dev dependencies."""
     packages_by_id = {pkg["id"]: pkg for pkg in metadata.get("packages", [])}
     workspace_ids = set(metadata.get("workspace_members", []))
     resolve = metadata.get("resolve") or {}
@@ -166,11 +172,11 @@ def collect_runtime_packages(metadata: dict, repo_root: Path) -> list[dict]:
     roots = [
         pid
         for pid in workspace_ids
-        if packages_by_id.get(pid, {}).get("name") == "aisix-server"
+        if packages_by_id.get(pid, {}).get("name") == root_name
     ]
     if len(roots) != 1:
         raise RuntimeError(
-            f"expected unique workspace root 'aisix-server', found {len(roots)}"
+            f"expected unique workspace root {root_name!r}, found {len(roots)}"
         )
 
     bench_prefix = str((repo_root / "bench").resolve()) + os.sep
@@ -204,10 +210,16 @@ def collect_runtime_packages(metadata: dict, repo_root: Path) -> list[dict]:
     return result
 
 
-def evaluate_metadata(metadata: dict, repo_root: Path, *, fips_graph: bool) -> list[str]:
-    """Validate all runtime packages in `metadata` and return violation messages."""
+def evaluate_metadata(
+    metadata: dict,
+    repo_root: Path,
+    *,
+    fips_graph: bool,
+    root_name: str = "aisix-server",
+) -> list[str]:
+    """Validate all runtime packages reachable from `root_name`."""
     workspace_ids = set(metadata.get("workspace_members", []))
-    packages = collect_runtime_packages(metadata, repo_root)
+    packages = collect_runtime_packages(metadata, repo_root, root_name=root_name)
     violations: list[str] = []
 
     for pkg in packages:
@@ -222,6 +234,9 @@ def evaluate_metadata(metadata: dict, repo_root: Path, *, fips_graph: bool) -> l
             continue
         ok, reason = is_license_permitted(name, lic, fips_graph=fips_graph)
         if not ok:
+            lic_file = pkg.get("license_file")
+            if lic_file:
+                reason = f"{reason} (license_file={lic_file!r} without SPDX license field)"
             violations.append(f"{name}@{version}: {reason}")
 
     return violations
@@ -236,15 +251,21 @@ def run_cargo_metadata(repo_root: Path, extra_args: list[str]) -> dict:
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     graphs = [
-        ("default (--bin aisix)", [], False),
-        ("fips (--features aisix-server/fips)", ["--features", "aisix-server/fips"], True),
+        ("default (--bin aisix)", (), False, "aisix-server"),
+        ("fips (--features aisix-server/fips)", ("--features", "aisix-server/fips"), True, "aisix-server"),
+        ("pii-wasm (-p aisix-pii-wasm)", (), False, "aisix-pii-wasm"),
     ]
 
+    metadata_cache: dict[tuple[str, ...], dict] = {}
     all_violations: list[str] = []
-    for label, extra_args, fips_graph in graphs:
-        metadata = run_cargo_metadata(repo_root, extra_args)
-        pkgs = collect_runtime_packages(metadata, repo_root)
-        violations = evaluate_metadata(metadata, repo_root, fips_graph=fips_graph)
+    for label, extra_args, fips_graph, root_name in graphs:
+        if extra_args not in metadata_cache:
+            metadata_cache[extra_args] = run_cargo_metadata(repo_root, list(extra_args))
+        metadata = metadata_cache[extra_args]
+        pkgs = collect_runtime_packages(metadata, repo_root, root_name=root_name)
+        violations = evaluate_metadata(
+            metadata, repo_root, fips_graph=fips_graph, root_name=root_name
+        )
         if violations:
             for v in violations:
                 all_violations.append(f"[{label}] {v}")
