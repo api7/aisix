@@ -455,9 +455,13 @@ impl OutputRelay {
         }
     }
 
-    /// Whether events wait for their checks instead of going out live.
+    /// Whether some event still waits for its check.
     pub(crate) fn holds_back(&self) -> bool {
-        !matches!(self.mode, Mode::Observe(_) | Mode::Live)
+        match &self.mode {
+            Mode::Window(window) => window.holds_frames(),
+            Mode::Buffer { raw, .. } => !raw.is_empty(),
+            Mode::Observe(_) | Mode::Live => false,
+        }
     }
 
     /// Whether the output hook has judged anything of this answer.
@@ -1098,6 +1102,20 @@ mod tests {
             .offer(json!({"result": {"final": true}}), true, false)
             .await;
         assert_eq!(done.events.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_held_back_only_while_an_event_waits() {
+        let bare = json!({"result": {"id": "t", "status": {"state": "submitted"}}});
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            run(&mut relay, std::slice::from_ref(&bare)).await;
+            assert!(!relay.holds_back(), "the caller has everything so far");
+            run(&mut relay, &[chunk("r", "held", false, false)]).await;
+            assert!(relay.holds_back());
+            relay.finish(false).await;
+            assert!(!relay.holds_back());
+        }
     }
 
     #[tokio::test]
