@@ -13,6 +13,9 @@
 //! Sealing is deterministic, so the same object always gets the same id, as
 //! callers that compare ids across responses expect. Two ids are equal
 //! exactly when their payloads are, and that is all a sealed id reveals.
+//! That holds within one format: an object whose id was issued in the earlier
+//! format (below) is returned under a new id after the upgrade, and the old
+//! id still opens.
 //!
 //! Each kind of sealed value — an id, an owner token, a list cursor, a video
 //! id, a `/v1/responses` id — has a key of its own, derived (HKDF-SHA256)
