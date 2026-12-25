@@ -152,32 +152,27 @@ fn embeddings_input_to_chat(model: &str, input: &InputField) -> ChatFormat {
     ChatFormat::new(model, messages)
 }
 
-/// Rewrite the input's text through the chain's mask rules (#932).
+/// Rewrite the input's texts through the chain's mask rules (#932).
 fn mask_input(
-    chain: &aisix_guardrails::GuardrailChain,
+    chain: &dyn aisix_guardrails::Guardrail,
     input: &mut InputField,
-    redactions: &mut crate::redact::RedactionCounts,
-) {
-    if !aisix_guardrails::Guardrail::redacts_input(chain) {
-        return;
+) -> crate::redact::RedactionCounts {
+    let mut redactions = crate::redact::RedactionCounts::new();
+    let texts = match input {
+        InputField::Single(s) => std::slice::from_mut(s),
+        InputField::Multi(items) => items.as_mut_slice(),
+        InputField::Tokens(_) | InputField::TokenArrays(_) => return redactions,
+    };
+    if !chain.redacts_input() {
+        return redactions;
     }
-    match input {
-        InputField::Single(s) => {
-            if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, s) {
-                *s = r.text;
-                crate::redact::merge_counts(redactions, r.counts);
-            }
+    for s in texts.iter_mut().filter(|s| !s.is_empty()) {
+        if let Some(r) = chain.redact_input_text(s) {
+            *s = r.text;
+            crate::redact::merge_counts(&mut redactions, r.counts);
         }
-        InputField::Multi(items) => {
-            for s in items {
-                if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, s) {
-                    *s = r.text;
-                    crate::redact::merge_counts(redactions, r.counts);
-                }
-            }
-        }
-        InputField::Tokens(_) | InputField::TokenArrays(_) => {}
     }
+    redactions
 }
 
 pub async fn embeddings(
@@ -515,11 +510,19 @@ async fn dispatch(
     // path — the one a Block takes — can surface the enforced hits too.
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
         let chat = embeddings_input_to_chat(&body.model, &body.input);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+        // A mask rewrites the input in place, so the masked text is what gets
+        // embedded and the matched values never reach the provider (#932).
+        let verdict = crate::redact::screen_body(
+            &resolved_chain,
+            crate::redact::ScreenedText::Request(&chat),
+            &mut redactions,
+            &mut monitor_hits,
+            |g| mask_input(g, &mut body.input),
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -537,11 +540,7 @@ async fn dispatch(
             );
             // A blocked request exports what the success path would have sent.
             if crate::usage_attr::content_cap(snapshot).is_some() {
-                mask_input(
-                    &resolved_chain.without_audit(),
-                    &mut body.input,
-                    &mut crate::redact::RedactionCounts::new(),
-                );
+                mask_input(&resolved_chain.without_audit(), &mut body.input);
                 crate::usage_attr::note_failure_request(snapshot, || {
                     serde_json::to_string(&body).unwrap_or_default()
                 });
@@ -554,11 +553,6 @@ async fn dispatch(
         }
     }
 
-    // #932: mask-action PII rules rewrite the embeddings input in place
-    // AFTER the block check passes — the masked text is what gets embedded,
-    // so the matched values never reach the provider.
-    let mut redactions = crate::redact::RedactionCounts::new();
-    mask_input(&resolved_chain, &mut body.input, &mut redactions);
     if !redactions.is_empty() {
         crate::usage_attr::note_failure_request(snapshot, || {
             serde_json::to_string(&body).unwrap_or_default()

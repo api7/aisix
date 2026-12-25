@@ -995,15 +995,15 @@ impl MonitorGuardrail {
         self.observe_redaction(hook, r);
     }
 
-    /// `check_input_observed`, recording a suppressed mask under
-    /// `mask_action`.
-    async fn observe_input(
+    /// What `checked`, the inner check of `req`, would have done, recording
+    /// what the sync redactor would have masked under `mask_action`.
+    fn observe_input(
         &self,
         req: &ChatFormat,
+        checked: SegmentsOutcome,
         mask_action: &'static str,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        let mut hits = Vec::new();
-        let verdict = self.observe_hit("input", self.inner.check_input(req).await, &mut hits);
+    ) -> SegmentsOutcome {
+        let mut outcome = self.observe_segments("input", checked);
         // Recover the would-mask counts the suppressed sync redactor
         // (kind=pii) would have produced, from the same text its
         // check_input scans.
@@ -1019,29 +1019,28 @@ impl MonitorGuardrail {
             mask_action,
             self.inner.redacts_input() && !text.is_empty(),
             || self.inner.redact_input_text(&text),
-            &mut hits,
+            &mut outcome.monitor_hits,
         );
-        (verdict, hits)
+        outcome
     }
 
-    /// `check_output_observed`, recording a suppressed mask under
-    /// `mask_action`.
-    async fn observe_output(
+    /// [`Self::observe_input`] for the response side.
+    fn observe_output(
         &self,
         resp: &ChatResponse,
+        checked: SegmentsOutcome,
         mask_action: &'static str,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        let mut hits = Vec::new();
-        let verdict = self.observe_hit("output", self.inner.check_output(resp).await, &mut hits);
+    ) -> SegmentsOutcome {
+        let mut outcome = self.observe_segments("output", checked);
         let text = resp.guardrail_output_text();
         self.probe_redaction(
             "output",
             mask_action,
             self.inner.redacts_output() && !text.is_empty(),
             || self.inner.redact_output_text(&text),
-            &mut hits,
+            &mut outcome.monitor_hits,
         );
-        (verdict, hits)
+        outcome
     }
 }
 
@@ -1067,35 +1066,34 @@ impl Guardrail for MonitorGuardrail {
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.observe_input(req, ACTION_WOULD_MASK).await
+        let checked = SegmentsOutcome::from_verdict(self.inner.check_input(req).await);
+        let outcome = self.observe_input(req, checked, ACTION_WOULD_MASK);
+        (outcome.verdict, outcome.monitor_hits)
     }
 
     async fn check_output_observed(
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.observe_output(resp, ACTION_WOULD_MASK).await
+        let checked = SegmentsOutcome::from_verdict(self.inner.check_output(resp).await);
+        let outcome = self.observe_output(resp, checked, ACTION_WOULD_MASK);
+        (outcome.verdict, outcome.monitor_hits)
     }
 
-    async fn check_input_unmaskable_observed(
-        &self,
-        req: &ChatFormat,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.observe_input(req, ACTION_WOULD_MASK_UNSUPPORTED).await
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        let checked = self.inner.check_input_unmaskable(req).await;
+        self.observe_input(req, checked, ACTION_WOULD_MASK_UNSUPPORTED)
     }
 
-    async fn check_output_unmaskable_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.observe_output(resp, ACTION_WOULD_MASK_UNSUPPORTED)
-            .await
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        let checked = self.inner.check_output_unmaskable(resp).await;
+        self.observe_output(resp, checked, ACTION_WOULD_MASK_UNSUPPORTED)
     }
 
     /// Delegate so a monitored segment moderator (bedrock/lakera/presidio)
     /// is consulted through the segment pass — ONE provider call whose
     /// verdict AND mask are observed with full fidelity — instead of the
-    /// blob path, where a maskable outcome degrades to a would-block.
+    /// blob path, where a mask is one that cannot be applied.
     fn moderates_segments(&self) -> bool {
         self.inner.moderates_segments()
     }
@@ -1202,6 +1200,21 @@ impl Guardrail for MonitorGuardrail {
             if input { "input" } else { "output" },
             self.inner
                 .moderate_marked_segments(texts, marks, input, model)
+                .await,
+        )
+    }
+
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[crate::SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.observe_segments(
+            if input { "input" } else { "output" },
+            self.inner
+                .moderate_joined_segments(texts, marks, input, model)
                 .await,
         )
     }

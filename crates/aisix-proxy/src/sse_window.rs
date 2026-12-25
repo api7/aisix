@@ -1724,14 +1724,14 @@ fn redact_classified(
 pub(crate) struct HeldStream {
     /// The frames as the client receives them.
     pub(crate) bytes: Vec<u8>,
-    pub(crate) counts: RedactionCounts,
     /// The text the frames carry as the client receives it, each repeat
     /// read once, for the content capture.
     pub(crate) text: String,
 }
 
 /// A stream held whole, its frames read as one pass reads them: the scan
-/// reads [`Self::scan_text`], and [`Self::redact`] masks the same text.
+/// reads [`Self::scan_text`], [`Self::mask`] masks the same text, and
+/// [`Self::finish`] gives the frames as the client receives them.
 pub(crate) struct HeldFrames {
     frames: Vec<Held>,
     seen: Seen,
@@ -1792,42 +1792,52 @@ impl HeldFrames {
     }
 
     /// Mask each channel's text whole with `chain`'s output mask rules and
-    /// spread it back over the frames that carried it; a frame repeating a
-    /// part or a whole text reads as the client received it, so a masked
-    /// value is masked in every frame and counted once. A frame whose
-    /// payload is not one JSON document is masked as raw text. Other frames
-    /// go out as they came.
-    pub(crate) fn redact(self, chain: &dyn Guardrail) -> HeldStream {
-        let Self {
-            mut frames,
-            mut seen,
-            ..
-        } = self;
+    /// spread it back over the frames that carried it. A frame whose
+    /// payload is not one JSON document is masked as raw text, and one that
+    /// is no text at all is offered as one that cannot be rewritten.
+    pub(crate) fn mask(&mut self, chain: &dyn Guardrail) -> RedactionCounts {
+        let frames = &mut self.frames;
         let mut counts = RedactionCounts::new();
-        if chain.redacts_output() {
-            for h in &mut frames {
-                if unscannable(&h.raw).is_none() {
-                    continue;
-                }
-                if let Some(r) = std::str::from_utf8(&h.raw)
-                    .ok()
-                    .and_then(|t| chain.redact_output_text(t))
-                {
-                    h.raw = r.text.into_bytes();
-                    crate::redact::merge_counts(&mut counts, r.counts);
-                }
-            }
-            for key in Held::keys(&frames) {
-                let text: String = Held::sites(&frames, &key)
-                    .into_iter()
-                    .map(|(i, j)| frames[i].slots()[j].text.as_str())
-                    .collect();
-                if let Some(r) = chain.redact_output_text(&text) {
-                    place(&mut frames, &key, &r.text);
-                    crate::redact::merge_counts(&mut counts, r.counts);
-                }
+        if !chain.redacts_output() {
+            return counts;
+        }
+        for h in frames.iter_mut() {
+            let Some(payload) = unscannable(&h.raw) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&h.raw) else {
+                chain.observe_unrewritable(
+                    &payload,
+                    aisix_guardrails::SegmentRole::Unwritable,
+                    true,
+                );
+                continue;
+            };
+            if let Some(r) = chain.redact_output_text(text) {
+                h.raw = r.text.into_bytes();
+                crate::redact::merge_counts(&mut counts, r.counts);
             }
         }
+        for key in Held::keys(frames) {
+            let text: String = Held::sites(frames, &key)
+                .into_iter()
+                .map(|(i, j)| frames[i].slots()[j].text.as_str())
+                .collect();
+            if let Some(r) = chain.redact_output_text(&text) {
+                place(frames, &key, &r.text);
+                crate::redact::merge_counts(&mut counts, r.counts);
+            }
+        }
+        counts
+    }
+
+    /// The frames as the client receives them: one repeating a part or a
+    /// whole text reads as that part does now, so a masked value is masked
+    /// in every frame and counted once. Other frames go out as they came.
+    pub(crate) fn finish(self) -> HeldStream {
+        let Self {
+            frames, mut seen, ..
+        } = self;
         let mut text = String::new();
         for slot in frames.iter().flat_map(Held::slots) {
             seen.note_client(slot);
@@ -1841,11 +1851,7 @@ impl HeldFrames {
             }
             bytes.extend_from_slice(&h.raw);
         }
-        HeldStream {
-            bytes,
-            counts,
-            text,
-        }
+        HeldStream { bytes, text }
     }
 }
 

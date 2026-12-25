@@ -805,24 +805,25 @@ pub(crate) fn build_openai_url(base: &str, path: &str) -> String {
 
 /// Rewrite every multipart `prompt` field through the chain's mask rules.
 pub(crate) fn mask_prompt_fields(
-    chain: &aisix_guardrails::GuardrailChain,
+    chain: &dyn aisix_guardrails::Guardrail,
     fields: &mut [(String, Option<String>, Option<String>, bytes::Bytes)],
-    redactions: &mut crate::redact::RedactionCounts,
-) {
-    if !aisix_guardrails::Guardrail::redacts_input(chain) {
-        return;
+) -> crate::redact::RedactionCounts {
+    let mut redactions = crate::redact::RedactionCounts::new();
+    if !chain.redacts_input() {
+        return redactions;
     }
-    for (name, _, _, data) in fields.iter_mut() {
-        if name != "prompt" {
-            continue;
-        }
+    for (.., data) in fields
+        .iter_mut()
+        .filter(|(name, .., data)| name == "prompt" && !data.is_empty())
+    {
         if let Ok(text) = std::str::from_utf8(data) {
-            if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, text) {
+            if let Some(r) = chain.redact_input_text(text) {
                 *data = bytes::Bytes::from(r.text.into_bytes());
-                crate::redact::merge_counts(redactions, r.counts);
+                crate::redact::merge_counts(&mut redactions, r.counts);
             }
         }
     }
+    redactions
 }
 
 /// Reject a multipart `prompt` field that is not valid UTF-8 (#1016).

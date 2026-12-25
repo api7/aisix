@@ -32,6 +32,7 @@ mod chain;
 mod chunk;
 mod custom;
 mod index;
+mod joined;
 mod keyword;
 #[cfg(feature = "lakera")]
 mod lakera;
@@ -886,24 +887,49 @@ pub struct SegmentsOutcome {
 }
 
 impl SegmentsOutcome {
-    /// Allow with `masked` in place of the texts, `slot_counts[i]` saying
-    /// what was masked in slot `i`.
+    /// Allow with `masked` in place of `texts`, `slot_counts[i]` saying
+    /// what was masked in slot `i`. A slot that reads as it did was not
+    /// masked, and an answer that changes none masks nothing.
     pub(crate) fn masked(
+        texts: &[String],
         masked: Vec<String>,
-        slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+        mut slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
     ) -> Self {
+        if masked == texts {
+            return Self::allow();
+        }
         let mut counts = std::collections::BTreeMap::new();
-        for slot in &slot_counts {
+        for (slot, (new, text)) in slot_counts.iter_mut().zip(masked.iter().zip(texts)) {
+            if new == text {
+                slot.clear();
+            }
             Redaction::merge_counts(&mut counts, slot);
         }
         Self {
-            verdict: GuardrailVerdict::Allow,
             masked: Some(masked),
             counts,
             slot_counts,
-            unplaced: None,
-            monitor_hits: Vec::new(),
+            ..Self::allow()
         }
+    }
+
+    /// Allow, with a mask asked for and not applied ([`Self::unplaced`]).
+    pub(crate) fn released(unplaced: std::collections::BTreeMap<String, u32>) -> Self {
+        Self {
+            unplaced: Some(unplaced),
+            ..Self::allow()
+        }
+    }
+
+    /// This outcome where the content goes out as it is: the mask is
+    /// `unplaced` whole.
+    pub(crate) fn release_mask(mut self) -> Self {
+        if self.masked.take().is_some() {
+            let counts = std::mem::take(&mut self.counts);
+            Redaction::merge_counts(self.unplaced.get_or_insert_default(), &counts);
+            self.slot_counts.clear();
+        }
+        self
     }
 
     /// Plain Allow: nothing detected, nothing rewritten.
@@ -1385,6 +1411,22 @@ pub trait Guardrail: Send + Sync + 'static {
         outcome.settle_unwritable(texts, marks)
     }
 
+    /// [`Self::moderate_marked_segments`] for an endpoint whose texts are not a
+    /// conversation, and may be thousands (an embeddings input). A clean pass
+    /// makes the calls `check_*` makes for the same texts, and a mask at most
+    /// a number that grows with the texts it is on, not with `texts`: a kind
+    /// whose segment pass does not keep to that overrides this.
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate_marked_segments(texts, marks, input, model)
+            .await
+    }
+
     // --- local segment checks (#1027) ---------------------------------------
     //
     // The in-process kinds (`keyword`, `pii`) judge the same slots the mask
@@ -1477,17 +1519,30 @@ pub trait Guardrail: Send + Sync + 'static {
         (self.check_output(resp).await, Vec::new())
     }
 
-    /// [`Self::check_input_observed`] for a call site that has no channel
-    /// to write a mask back (a passthrough body, a job body, a realtime
-    /// frame, …): the request is forwarded unmodified, so a mask rule that
-    /// matches is reported as `mask_unsupported` / `would_mask_unsupported`
-    /// rather than as a mask. Only the chain and the monitor decorator
-    /// override it.
+    /// [`Self::check_input`] for a call site that has no channel to write a
+    /// mask back (a passthrough body, a job body, a realtime frame, …): the
+    /// request is forwarded as it is, so what a mask was asked for is
+    /// [`SegmentsOutcome::unplaced`], and `masked` is always `None`. A kind
+    /// whose mask comes from the check itself overrides it; a sync mask rule
+    /// is probed by the chain and the monitor decorator.
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        SegmentsOutcome::from_verdict(self.check_input(req).await)
+    }
+
+    /// [`Self::check_input_unmaskable`] for the response side.
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        SegmentsOutcome::from_verdict(self.check_output(resp).await)
+    }
+
+    /// [`Self::check_input_unmaskable`] on a chain, which records a mask as
+    /// `mask_unsupported` itself: the verdict plus any monitor-mode
+    /// observations (`would_mask_unsupported` for a mask).
     async fn check_input_unmaskable_observed(
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.check_input_observed(req).await
+        let outcome = self.check_input_unmaskable(req).await;
+        (outcome.verdict, outcome.monitor_hits)
     }
 
     /// [`Self::check_input_unmaskable_observed`] for the response side.
@@ -1495,7 +1550,8 @@ pub trait Guardrail: Send + Sync + 'static {
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.check_output_observed(resp).await
+        let outcome = self.check_output_unmaskable(resp).await;
+        (outcome.verdict, outcome.monitor_hits)
     }
 
     /// [`Self::check_input_non_segment`] plus any monitor-mode observations.

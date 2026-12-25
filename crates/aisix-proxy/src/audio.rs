@@ -2128,9 +2128,14 @@ async fn multipart_dispatch(
         // that carry nothing to match.
         {
             let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-            monitor_hits.extend(hits);
+            let verdict = crate::redact::screen_body(
+                &resolved_chain,
+                crate::redact::ScreenedText::Request(&chat),
+                &mut redactions,
+                &mut monitor_hits,
+                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+            )
+            .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -2150,7 +2155,6 @@ async fn multipart_dispatch(
                     crate::dispatch::mask_prompt_fields(
                         &resolved_chain.without_audit(),
                         &mut fields,
-                        &mut crate::redact::RedactionCounts::new(),
                     );
                     crate::usage_attr::note_failure_request(snapshot, || {
                         captured_transcription_fields(&fields)
@@ -2163,7 +2167,6 @@ async fn multipart_dispatch(
                 ));
             }
         }
-        crate::dispatch::mask_prompt_fields(&resolved_chain, &mut fields, &mut redactions);
     }
 
     // Content capture (#700, LiteLLM parity): the audio bytes are NOT
@@ -2783,7 +2786,8 @@ async fn multipart_dispatch(
     // whole, and a keyword that only appears in the framing is not.
     // A stream of no shape the frames are read by is still scanned and
     // masked as raw text.
-    let held = (is_event_stream(&upstream_headers) && !over_cap)
+    let mut body_bytes = body_bytes;
+    let mut held = (is_event_stream(&upstream_headers) && !over_cap)
         .then(|| crate::sse_window::read_held(&body_bytes, transcript_frame_class))
         .filter(crate::sse_window::HeldFrames::recognised);
     if aisix_guardrails::Guardrail::runs_on_output(&resolved_chain) {
@@ -2844,9 +2848,26 @@ async fn multipart_dispatch(
                 usage: UsageStats::default(),
                 service_tier: None,
             };
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_output_observed(&resolved_chain, &synth).await;
-            monitor_hits.extend(hits);
+            // A mask rewrites the transcript before it reaches the caller. A
+            // held stream is masked by the text the check read, so a value
+            // split across deltas is masked, in every frame repeating it.
+            let verdict = crate::redact::screen_body(
+                &resolved_chain,
+                crate::redact::ScreenedText::Response(&synth),
+                &mut redactions,
+                &mut monitor_hits,
+                |g| {
+                    if let Some(held) = &mut held {
+                        return held.mask(g);
+                    }
+                    let masked = crate::redact::redact_transcription_response(g, &body_bytes);
+                    masked.map_or_else(Default::default, |(rewritten, counts)| {
+                        body_bytes = Bytes::from(rewritten);
+                        counts
+                    })
+                },
+            )
+            .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -2904,25 +2925,12 @@ async fn multipart_dispatch(
         }
     }
 
-    // #932/#696: mask-action PII rules rewrite the transcript AFTER the
-    // block check passes, BEFORE it reaches the caller. A held stream is
-    // masked by the same text the block check read, so a value split across
-    // deltas is masked, and masked in every frame repeating it.
-    let (body_bytes, transcript) = if let Some(held) = held {
-        let held = held.redact(&resolved_chain);
-        crate::redact::merge_counts(&mut redactions, held.counts);
-        (Bytes::from(held.bytes), Some(held.text))
-    } else {
-        let body_bytes =
-            match crate::redact::redact_transcription_response(&resolved_chain, &body_bytes) {
-                Some((rewritten, counts)) => {
-                    crate::redact::merge_counts(&mut redactions, counts);
-                    Bytes::from(rewritten)
-                }
-                None => body_bytes,
-            };
-        (body_bytes, None)
-    };
+    let mut transcript = None;
+    if let Some(held) = held {
+        let held = held.finish();
+        body_bytes = Bytes::from(held.bytes);
+        transcript = Some(held.text);
+    }
 
     // Content capture (#700): the transcript the caller sees — read from
     // the POST-redaction body so masked PII stays masked in the exported
@@ -3106,11 +3114,18 @@ async fn speech_dispatch(
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
         let chat = speech_input_to_chat(&model_name, &body);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+        // A mask rewrites the body in place, before it is forwarded (#932).
+        let verdict = crate::redact::screen_body(
+            &resolved_chain,
+            crate::redact::ScreenedText::Request(&chat),
+            &mut redactions,
+            &mut monitor_hits,
+            |g| crate::redact::redact_speech_request(g, &mut body),
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -3138,10 +3153,6 @@ async fn speech_dispatch(
         }
     }
 
-    // #932/#696: mask-action PII rules rewrite the `input` text in place
-    // AFTER the block check passes, BEFORE the body is forwarded upstream.
-    // Pre-#696 a mask-action detector was a silent no-op here.
-    let redactions = crate::redact::redact_speech_request(&resolved_chain, &mut body);
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
     // Content capture (#700, LiteLLM parity): the post-redaction request
