@@ -294,23 +294,33 @@ that returned `Pending`) hands every delivered stream a second, contradicting
 generator, so it fires on an unpolled drop, and that scope is the only reason
 the guard can see that it already spoke.
 
-## A passthrough route meters an identified protocol with the typed endpoint's parser
+## A passthrough route records an identified protocol with the typed endpoint's code
 
 `passthrough_route.rs` relays bytes verbatim (only the gateway's own
 markers are removed or resolved first), but it *identifies* the
-protocol of the exchange and extracts from it — there is no bridge behind it
-to fill anything in. Its usage is read by the typed endpoint's own parser for
-that protocol, never by a reader of its own — and never by guessing a
-protocol from a usage object's field names: a token field's
+protocol of the exchange and records it as the typed endpoint would. The answer
+goes to that endpoint's own code, never to a reader of the route's: buffered to
+its `read_relayed_answer`, streamed to its `token_estimate::StreamReader`. What
+comes back (`token_estimate::AnswerRecord`) is the usage, the token-limit
+charge, the estimate of counts the upstream left out, the response id, the
+served model, the finish reason and the service tier. So a fix to a typed
+endpoint reaches passthrough by itself as long as it lands in the function both
+share; a new field the typed event reads off the answer belongs in
+`AnswerRecord`; a new protocol needs one dispatch arm. Observations that are
+not parsed from the body still need setting on `RouteTelemetry` by hand.
+
+Never guess a protocol from a usage object's field names: a token field's
 meaning depends on the protocol that produced it (`cache_read_input_tokens`
 is additive beside Anthropic's `input_tokens` and a subset of an agent
 backend's whole-input `prompt_tokens`), so a reader keyed on field names
-mis-bills one of them. A new token dimension or a fix to a typed parser
-therefore reaches passthrough by itself; a new protocol needs one dispatch
-arm, and a shape no typed endpoint serves needs an adapter that states which
-counters are subsets and which are additive. Observations that are not
-parsed from the body still need wiring here by hand: a new attribution field
-needs setting on `RouteTelemetry`.
+mis-bills one of them. A shape no typed endpoint serves needs an adapter that
+states which counters are subsets and which are additive.
+
+Estimate only an answer that is the request's own protocol: not a non-2xx one,
+one the upstream compressed anyway, an in-band error, or a body no envelope
+identifies. And once the upstream has answered, a failure or a refusal goes
+through `RouteTelemetry::fail_answered`, not `RouteError`: the upstream may
+have billed, and `RouteError`'s event names no model, usage or provider key.
 
 Guardrail text and capture are the exception, and deliberately wider than
 the typed scans: the relay forwards every field, so they read every decoded
