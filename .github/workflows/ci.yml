@@ -771,13 +771,17 @@ jobs:
           fi
           export SINCE
           SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
-          # Keys end in -<environment hash>-<lockfile hash>. The newest of each
-          # job stays too: the image workflow may not have restored it yet.
+          # Keys end in -<environment hash>-<lockfile hash>. A job that saved a
+          # new cache may have started from the old one, so there only the new
+          # one counts as used. The newest of each job always stays: the image
+          # workflow may not have restored it yet.
           gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
               .actions_caches
               | group_by(.key | split("-")[:-2])[]
-              | sort_by(.created_at)[:-1][]
-              | select(.last_accessed_at < env.SINCE)
+              | sort_by(.created_at)
+              | any(.[]; .created_at >= env.SINCE) as $saved
+              | .[:-1][]
+              | select((if $saved then .created_at else .last_accessed_at end) < env.SINCE)
               | "\(.id) \(.key)"' |
             while read -r id key; do
               echo "deleting $key"
