@@ -5,33 +5,15 @@ use std::collections::HashSet;
 
 /// How many of each of `values`, distinct ones, `text` lost in `rewrite`.
 ///
-/// The two are read side by side: what differs has to be one of the values,
-/// and where several fit, one inside another, it is the shortest whose
-/// surroundings are still there. When the difference is not made of `values`
-/// alone, each is counted by how much less often it occurs.
+/// The two are read side by side: what differs has to be one of the values.
+/// The reading that replaces the fewest is taken, and of those the one with
+/// the shorter value first, since a value inside another is replaced alone
+/// when its surroundings are still there. When the difference is not made of
+/// `values` alone, each is counted by how much less often it occurs.
 pub(crate) fn replaced(text: &str, rewrite: &str, values: &[&str]) -> Vec<u32> {
-    let mut spans: Vec<Span> = values
-        .iter()
-        .enumerate()
-        .flat_map(|(value, v)| {
-            text.match_indices(v).map(move |(start, v)| Span {
-                start,
-                end: start + v.len(),
-                value,
-            })
-        })
-        .collect();
-    spans.sort_unstable_by_key(|s| (s.end - s.start, s.start));
-    let mut reading = Reading {
-        text,
-        rewrite,
-        spans,
-        seen: HashSet::new(),
-        taken: Vec::new(),
-    };
-    if reading.read(0, 0) {
+    if let Some(taken) = read(text, rewrite, values) {
         let mut counts = vec![0; values.len()];
-        for value in reading.taken {
+        for value in taken {
             counts[value] += 1;
         }
         return counts;
@@ -60,61 +42,62 @@ pub(crate) fn occurrences(text: &str, values: &[&str]) -> Vec<u32> {
     counts
 }
 
-/// Where one of the values is in the text.
-struct Span {
-    start: usize,
-    end: usize,
-    value: usize,
-}
-
-/// Bounds the work on a rewrite that cannot be read; a text that can takes
-/// about one step per value replaced.
+/// Bounds the work on a rewrite that cannot be read, or in too many ways.
 const MAX_STEPS: usize = 4096;
 
-struct Reading<'a> {
-    text: &'a str,
-    rewrite: &'a str,
-    /// Shortest first.
-    spans: Vec<Span>,
-    seen: HashSet<(usize, usize)>,
-    /// The value of each span found replaced.
-    taken: Vec<usize>,
-}
-
-impl Reading<'_> {
-    /// Whether `rewrite[j..]` is `text[i..]` with some of the spans replaced.
-    fn read(&mut self, i: usize, j: usize) -> bool {
-        if self.seen.len() >= MAX_STEPS || !self.seen.insert((i, j)) {
-            return false;
-        }
-        let (text, rewrite) = (self.text, self.rewrite);
+/// The value of each span of `text` that `rewrite` replaced, searched breadth
+/// first by the number of them.
+fn read(text: &str, rewrite: &str, values: &[&str]) -> Option<Vec<usize>> {
+    // Where each value is, shortest first.
+    let mut spans: Vec<(usize, usize, usize)> = values
+        .iter()
+        .enumerate()
+        .flat_map(|(value, v)| {
+            text.match_indices(v)
+                .map(move |(start, v)| (start, start + v.len(), value))
+        })
+        .collect();
+    spans.sort_unstable_by_key(|(start, end, _)| (end - start, *start));
+    let starts: HashSet<usize> = spans.iter().map(|(start, ..)| *start).collect();
+    // How far both are read, and the step and value that led there.
+    let mut steps = vec![(0, 0, 0, None)];
+    let mut seen = HashSet::from([(0, 0)]);
+    let mut next = 0;
+    while let Some(&(i, j, _, _)) = steps.get(next) {
         let same = common_prefix(&text[i..], &rewrite[j..]);
         let at = i + same;
         if at == text.len() && j + same == rewrite.len() {
-            return true;
+            let mut taken = Vec::new();
+            while let (_, _, from, Some(value)) = steps[next] {
+                taken.push(value);
+                next = from;
+            }
+            return Some(taken);
         }
-        for s in 0..self.spans.len() {
-            let Span { start, end, value } = self.spans[s];
+        for &(start, end, value) in &spans {
             // It covers the first difference.
             if start < i || start > at || end < at || (end == at && at < text.len()) {
                 continue;
             }
-            self.taken.push(value);
-            if end == text.len() {
-                return true;
-            }
             let from = j + (start - i);
-            let next = text[end..].chars().next();
-            let adjacent = self.spans.iter().any(|s| s.start == end);
-            for (k, c) in rewrite[from..].char_indices() {
-                if (adjacent || Some(c) == next) && self.read(end, from + k) {
-                    return true;
+            let after = text[end..].chars().next();
+            let ends = rewrite[from..]
+                .char_indices()
+                .filter(|(_, c)| after == Some(*c) || (after.is_some() && starts.contains(&end)))
+                .map(|(k, _)| from + k)
+                .chain(after.is_none().then_some(rewrite.len()));
+            for k in ends {
+                if seen.insert((end, k)) {
+                    if seen.len() > MAX_STEPS {
+                        return None;
+                    }
+                    steps.push((end, k, next, Some(value)));
                 }
             }
-            self.taken.pop();
         }
-        false
+        next += 1;
     }
+    None
 }
 
 /// The length in bytes of what `a` and `b` both start with.
@@ -177,6 +160,23 @@ mod tests {
                 &["张三", "李四"],
                 &[2, 1],
             ),
+            // Side by side with one that was left.
+            ("张三李四", "【名】李四", &["张三", "李四"], &[1, 0]),
+            (
+                "张三1381234567800，13812345678",
+                "【姓名】1381234567800，【手机号】",
+                &["张三", PHONE],
+                &[1, 1],
+            ),
+            // One value made of two others.
+            (
+                "住北京市朝阳区。",
+                "住【地址】。",
+                &["北京市", "朝阳区", "北京市朝阳区"],
+                &[0, 0, 1],
+            ),
+            // The replacement has what follows the value in it.
+            ("a@x.cn a@x.cn", "[E MAIL] a@x.cn", &["a@x.cn"], &[1]),
             // Nothing replaced.
             ("a@x.cn", "a@x.cn", &["a@x.cn"], &[0]),
             // Something else was too: by how much less often each occurs.
