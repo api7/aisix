@@ -20,7 +20,7 @@ use aisix_core::models::{
     GuardrailScopeType, KeywordPattern,
 };
 use aisix_core::snapshot::ResourceTable;
-use aisix_core::{ConfigStatus, IncomingRejection, SnapshotHandle};
+use aisix_core::{ConfigStatus, IncomingRejection, PrepareSnapshot, SnapshotHandle};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 
@@ -272,6 +272,115 @@ impl GuardrailInstances {
     fn retain_present(&mut self, guardrails: &ResourceTable<DomainGuardrail>) {
         self.by_id
             .retain(|id, _| guardrails.get_by_id(id).is_some());
+    }
+}
+
+/// What a live adapter last built, for the snapshot being served and for the
+/// one about to be.
+///
+/// The configuration apply builds ahead of publishing, on a thread the
+/// kernel schedules last, so no request may wait for it: the build runs
+/// under `instances` only, and `slots` is held just long enough to read or
+/// install a result. Until the new snapshot is published, requests still
+/// find the build of the old one in `previous`.
+struct LiveBuild<K, T> {
+    slots: Mutex<BuildSlots<K, T>>,
+    /// Single-flights the builds. Taken before `slots`, never after.
+    instances: Mutex<GuardrailInstances>,
+}
+
+struct BuildSlots<K, T> {
+    latest: (K, Arc<T>),
+    previous: Option<(K, Arc<T>)>,
+}
+
+impl<K: PartialEq, T> LiveBuild<K, T> {
+    fn new(key: K, built: T, instances: GuardrailInstances) -> Self {
+        Self {
+            slots: Mutex::new(BuildSlots {
+                latest: (key, Arc::new(built)),
+                previous: None,
+            }),
+            instances: Mutex::new(instances),
+        }
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, BuildSlots<K, T>> {
+        self.slots.lock().expect("guardrail build mutex poisoned")
+    }
+
+    fn instances(&self) -> std::sync::MutexGuard<'_, GuardrailInstances> {
+        self.instances
+            .lock()
+            .expect("guardrail instances mutex poisoned")
+    }
+
+    /// The build of the published snapshot, if there is one. The snapshot is
+    /// loaded under the lock, so it cannot fall behind the slots.
+    fn published(
+        &self,
+        snapshot: &SnapshotHandle<AisixSnapshot>,
+        key_of: fn(&AisixSnapshot) -> K,
+    ) -> Option<Arc<T>> {
+        // Declared before the guard, so what it holds is freed after unlock.
+        let _retired;
+        let mut slots = self.slots();
+        let key = key_of(&snapshot.load());
+        if slots.latest.0 == key {
+            _retired = slots.previous.take();
+            return Some(Arc::clone(&slots.latest.1));
+        }
+        slots
+            .previous
+            .as_ref()
+            .filter(|(previous, _)| *previous == key)
+            .map(|(_, built)| Arc::clone(built))
+    }
+
+    /// The build of the published snapshot. Builds it only if it is not at
+    /// hand, which takes two publishers racing each other.
+    fn current(
+        &self,
+        snapshot: &SnapshotHandle<AisixSnapshot>,
+        key_of: fn(&AisixSnapshot) -> K,
+        build: impl FnOnce(&AisixSnapshot, &mut GuardrailInstances) -> T,
+    ) -> Arc<T> {
+        if let Some(built) = self.published(snapshot, key_of) {
+            return built;
+        }
+        let mut instances = self.instances();
+        if let Some(built) = self.published(snapshot, key_of) {
+            return built;
+        }
+        let snap = snapshot.load();
+        let built = build(&snap, &mut instances);
+        self.install(key_of(&snap), built)
+    }
+
+    /// Build for a snapshot that is about to be published, unless what it
+    /// reads did not change.
+    fn prepare(
+        &self,
+        next: &AisixSnapshot,
+        key_of: fn(&AisixSnapshot) -> K,
+        build: impl FnOnce(&AisixSnapshot, &mut GuardrailInstances) -> T,
+    ) {
+        let key = key_of(next);
+        let mut instances = self.instances();
+        if self.slots().latest.0 == key {
+            return;
+        }
+        let built = build(next, &mut instances);
+        self.install(key, built);
+    }
+
+    fn install(&self, key: K, built: T) -> Arc<T> {
+        let built = Arc::new(built);
+        let _retired;
+        let mut slots = self.slots();
+        let replaced = std::mem::replace(&mut slots.latest, (key, Arc::clone(&built)));
+        _retired = slots.previous.replace(replaced);
+        built
     }
 }
 
@@ -1128,13 +1237,14 @@ impl Guardrail for MonitorGuardrail {
 }
 
 /// Adapter that wraps a snapshot handle and rebuilds the runtime chain
-/// whenever the `guardrails` table changes. The chat handler holds an
-/// `Arc<dyn Guardrail>` pointing at this; it never sees the rebuild.
+/// whenever the `guardrails` table changes, before the snapshot carrying the
+/// change is published. The chat handler holds an `Arc<dyn Guardrail>`
+/// pointing at this; it never sees the rebuild.
 ///
-/// Cheap path (cache hit): one snapshot load + one generation compare,
-/// then a clone of an `Arc<GuardrailChain>`. Rebuild path (cache miss):
-/// runs through the entries table, reusing the runtime instance of every
-/// row whose content did not change. Keyed on
+/// A request costs one snapshot load + one generation compare, then a clone
+/// of an `Arc<GuardrailChain>`. A rebuild runs through the entries table,
+/// reusing the runtime instance of every row whose content did not change.
+/// Keyed on
 /// [`ResourceTable::generation`] and NOT on the snapshot version, so a
 /// write to any other resource kind rebuilds nothing (AISIX-Cloud#1542).
 ///
@@ -1147,16 +1257,12 @@ pub struct LiveGuardrailChain {
     bedrock_endpoint_url: Option<String>,
     embedder: GuardrailEmbedderSlot,
     config_status: Option<ConfigStatus>,
-    cache: Mutex<Cache>,
+    live: LiveBuild<u64, GuardrailChain>,
 }
 
-struct Cache {
-    /// The `guardrails` table generation the cached chain was built
-    /// from — NOT the snapshot version, which moves on every published
-    /// write of any kind. See [`ResourceTable::generation`].
-    last_generation: u64,
-    chain: Arc<GuardrailChain>,
-    instances: GuardrailInstances,
+/// What a chain build reads: the `guardrails` table.
+fn chain_key(snap: &AisixSnapshot) -> u64 {
+    snap.guardrails.generation()
 }
 
 impl LiveGuardrailChain {
@@ -1177,11 +1283,7 @@ impl LiveGuardrailChain {
         embedder: GuardrailEmbedderSlot,
         config_status: Option<ConfigStatus>,
     ) -> Arc<Self> {
-        // The generation is read from the snapshot that is built from, so
-        // the two can never disagree — unlike a version read beside the
-        // load, which has to be ordered by hand.
         let snap = snapshot.load();
-        let last_generation = snap.guardrails.generation();
         let mut instances = GuardrailInstances::default();
         let (chain, rejected) = build_chain_from_snapshot_reported(
             &snap.guardrails,
@@ -1190,41 +1292,42 @@ impl LiveGuardrailChain {
             &mut instances,
         );
         publish_build_rejections(config_status.as_ref(), rejected);
-        Arc::new(Self {
+        let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
             embedder,
             config_status,
-            cache: Mutex::new(Cache {
-                last_generation,
-                chain: Arc::new(chain),
-                instances,
-            }),
-        })
+            live: LiveBuild::new(chain_key(&snap), chain, instances),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
+        this.snapshot.prepare_with(&preparer);
+        this
+    }
+
+    fn build(&self, snap: &AisixSnapshot, instances: &mut GuardrailInstances) -> GuardrailChain {
+        let (chain, rejected) = build_chain_from_snapshot_reported(
+            &snap.guardrails,
+            self.bedrock_endpoint_url.as_deref(),
+            &self.embedder,
+            instances,
+        );
+        publish_build_rejections(self.config_status.as_ref(), rejected);
+        chain
     }
 
     fn current(&self) -> Arc<GuardrailChain> {
-        let mut cache = self
-            .cache
-            .lock()
-            .expect("LiveGuardrailChain mutex poisoned");
-        // Loaded under the lock, so the chain installed is always the one
-        // built from the newest snapshot any caller has seen and an older
-        // build can never replace a newer one.
-        let snap = self.snapshot.load();
-        let generation = snap.guardrails.generation();
-        if cache.last_generation != generation {
-            let (chain, rejected) = build_chain_from_snapshot_reported(
-                &snap.guardrails,
-                self.bedrock_endpoint_url.as_deref(),
-                &self.embedder,
-                &mut cache.instances,
-            );
-            publish_build_rejections(self.config_status.as_ref(), rejected);
-            cache.chain = Arc::new(chain);
-            cache.last_generation = generation;
-        }
-        Arc::clone(&cache.chain)
+        self.live
+            .current(&self.snapshot, chain_key, |snap, instances| {
+                self.build(snap, instances)
+            })
+    }
+}
+
+impl PrepareSnapshot<AisixSnapshot> for LiveGuardrailChain {
+    fn prepare(&self, next: &AisixSnapshot) {
+        self.live.prepare(next, chain_key, |snap, instances| {
+            self.build(snap, instances)
+        });
     }
 }
 
@@ -1728,13 +1831,7 @@ fn presence_timestamps(
 ///   - a gateway restarts onto standing configuration. Nothing has changed,
 ///     so nothing rebuilds, so nothing is said.
 ///
-/// Riding the build also put the emit on the request path, where
-/// `LiveGuardrailIndex::current()` built outside the lock and every request
-/// arriving during one rebuild ran its own — which is how the original
-/// "seen in two consecutive builds" rule managed to see two builds inside a
-/// single snapshot version. That build is single-flighted now
-/// (AISIX-Cloud#1542), but the timer is what makes the two cases above
-/// reportable at all, so it stays.
+/// The timer is what makes the two cases above reportable at all.
 pub fn sweep_unattached_guardrails(
     guardrails: &ResourceTable<DomainGuardrail>,
     attachments: &ResourceTable<GuardrailAttachment>,
@@ -1766,7 +1863,7 @@ pub fn sweep_unattached_guardrails(
 }
 
 // ---------------------------------------------------------------------------
-// LiveGuardrailIndex — lazy-rebuild adapter over a snapshot handle
+// LiveGuardrailIndex — rebuild adapter over a snapshot handle
 // ---------------------------------------------------------------------------
 
 /// Wraps a snapshot handle and rebuilds the runtime index when — and only
@@ -1774,12 +1871,16 @@ pub fn sweep_unattached_guardrails(
 /// endpoint handlers call `resolve(ctx)` on each request to get the
 /// applicable `GuardrailChain`.
 ///
+/// The rebuild belongs to the configuration apply: it finishes before the
+/// snapshot is published, so a row that cannot be built is reported with the
+/// configuration that carries it, on a gateway serving no traffic too, and
+/// no request pays for it. It walks the attachment rows and constructs a
+/// runtime instance only for guardrail rows whose content changed.
+///
 /// Hot path: one snapshot load, one generation-pair compare, one `Arc`
-/// clone. A rebuild walks the attachment rows and constructs a runtime
-/// instance only for guardrail rows whose content changed, single-flighted
-/// across every worker thread. Keying on the tables the build reads,
-/// rather than on the snapshot version, is what keeps an unrelated
-/// configuration write off the request path (AISIX-Cloud#1542).
+/// clone. Keying on the tables the build reads, rather than on the snapshot
+/// version, is what keeps an unrelated configuration write from rebuilding
+/// anything (AISIX-Cloud#1542).
 pub struct LiveGuardrailIndex {
     snapshot: SnapshotHandle<AisixSnapshot>,
     bedrock_endpoint_url: Option<String>,
@@ -1792,7 +1893,7 @@ pub struct LiveGuardrailIndex {
     /// passes the lenient loader but fails runtime construction is visible on
     /// `/status/config` and the managed heartbeat.
     config_status: Option<ConfigStatus>,
-    cache: Mutex<IndexCache>,
+    live: LiveBuild<(u64, u64), GuardrailIndex>,
     /// Index builds this instance has run. The observable behind the
     /// invalidation and single-flight contracts — "an unrelated
     /// configuration write did not rebuild anything" has no other
@@ -1800,25 +1901,21 @@ pub struct LiveGuardrailIndex {
     rebuilds: std::sync::atomic::AtomicU64,
 }
 
-struct IndexCache {
-    /// The `(guardrails, guardrail_attachments)` table generations the
-    /// cached index was built from. Keying on these instead of the
-    /// snapshot version is the whole point: the version moves on every
-    /// published write of ANY kind, so an API-key edit used to invalidate
-    /// the index and make the next request on each worker thread rebuild
-    /// every enabled attachment synchronously (AISIX-Cloud#1542).
-    last_key: (u64, u64),
-    index: Arc<GuardrailIndex>,
-    instances: GuardrailInstances,
-}
-
-/// The invalidation key for [`IndexCache`]: the generations of exactly
+/// The invalidation key for the index: the generations of exactly
 /// the two tables [`build_index_from_snapshot_reported`] reads.
 fn index_key(snap: &AisixSnapshot) -> (u64, u64) {
     (
         snap.guardrails.generation(),
         snap.guardrail_attachments.generation(),
     )
+}
+
+impl PrepareSnapshot<AisixSnapshot> for LiveGuardrailIndex {
+    fn prepare(&self, next: &AisixSnapshot) {
+        self.live.prepare(next, index_key, |snap, instances| {
+            self.build(snap, instances)
+        });
+    }
 }
 
 impl LiveGuardrailIndex {
@@ -1846,8 +1943,8 @@ impl LiveGuardrailIndex {
         Self::new_with_sink_and_status(snapshot, bedrock_endpoint_url, metrics_sink, embedder, None)
     }
 
-    /// Production constructor: additionally reports lazy index-build
-    /// failures through the shared configuration status.
+    /// Production constructor: additionally reports index-build failures
+    /// through the shared configuration status.
     pub fn new_with_sink_and_status(
         snapshot: SnapshotHandle<AisixSnapshot>,
         bedrock_endpoint_url: Option<String>,
@@ -1856,7 +1953,6 @@ impl LiveGuardrailIndex {
         config_status: Option<ConfigStatus>,
     ) -> Arc<Self> {
         let snap = snapshot.load();
-        let last_key = index_key(&snap);
         let mut instances = GuardrailInstances::default();
         let (index, rejected, _) = build_index_from_snapshot_reported(
             &snap.guardrails,
@@ -1866,19 +1962,18 @@ impl LiveGuardrailIndex {
             &mut instances,
         );
         publish_build_rejections(config_status.as_ref(), rejected);
-        Arc::new(Self {
+        let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
             embedder,
             metrics_sink,
             config_status,
-            cache: Mutex::new(IndexCache {
-                last_key,
-                index: Arc::new(index),
-                instances,
-            }),
+            live: LiveBuild::new(index_key(&snap), index, instances),
             rebuilds: std::sync::atomic::AtomicU64::new(1),
-        })
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
+        this.snapshot.prepare_with(&preparer);
+        this
     }
 
     /// Index builds run so far, the first (in the constructor) included.
@@ -1887,72 +1982,42 @@ impl LiveGuardrailIndex {
         self.rebuilds.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The index for the current snapshot, rebuilding it only when the
-    /// guardrail or attachment tables actually changed.
-    ///
-    /// Bounded: one build per call at most, and no retry loop. The build
-    /// runs under the cache lock, which single-flights it — concurrent
-    /// callers on every worker thread used to each run their own — and
-    /// makes the install trivially monotonic, because the snapshot a
-    /// build reads is loaded while holding that same lock and `load`
-    /// never goes backwards. The previous shape read the version outside
-    /// the lock, discarded any build whose snapshot moved underneath it,
-    /// and started over with no bound on the number of attempts; a bulk
-    /// configuration edit kept that loop going while the worker's
-    /// current-thread runtime could not schedule anything else, `/livez`
-    /// included (AISIX-Cloud#1542).
-    fn current(&self) -> Arc<GuardrailIndex> {
-        let key = index_key(&self.snapshot.load());
-        {
-            let cache = self
-                .cache
-                .lock()
-                .expect("LiveGuardrailIndex mutex poisoned");
-            if cache.last_key == key {
-                return Arc::clone(&cache.index);
-            }
-        }
-
-        let mut cache = self
-            .cache
-            .lock()
-            .expect("LiveGuardrailIndex mutex poisoned");
-        let snap = self.snapshot.load();
-        let key = index_key(&snap);
-        if cache.last_key == key {
-            return Arc::clone(&cache.index);
-        }
-        let cache = &mut *cache;
-        let (new_index, rejected, reuse) = build_index_from_snapshot_reported(
+    /// Runs on the configuration-apply thread. Concurrent requests keep
+    /// resolving through the previous index meanwhile; see [`LiveBuild`].
+    fn build(&self, snap: &AisixSnapshot, instances: &mut GuardrailInstances) -> GuardrailIndex {
+        let (index, rejected, reuse) = build_index_from_snapshot_reported(
             &snap.guardrails,
             &snap.guardrail_attachments,
             self.bedrock_endpoint_url.as_deref(),
             &self.embedder,
-            &mut cache.instances,
+            instances,
         );
         tracing::info!(
             guardrails = snap.guardrails.len(),
             attachments = snap.guardrail_attachments.len(),
-            entries = new_index.len(),
+            entries = index.len(),
             constructed = reuse.constructed,
             reused = reuse.reused,
             "guardrail index rebuilt",
         );
-        cache.index = Arc::new(new_index);
-        cache.last_key = key;
         self.rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Published under the same lock so the cache and the reported
-        // rejection state advance together.
         publish_build_rejections(self.config_status.as_ref(), rejected);
-        Arc::clone(&cache.index)
+        index
+    }
+
+    /// The index for the published snapshot.
+    fn current(&self) -> Arc<GuardrailIndex> {
+        self.live
+            .current(&self.snapshot, index_key, |snap, instances| {
+                self.build(snap, instances)
+            })
     }
 
     /// Resolve the guardrail chain applicable to `ctx`.
     ///
-    /// Cheap on the cache-hit path (one lock acquire + version compare +
-    /// arc clone + `O(n)` linear walk over attachment rows). Rebuilds only
-    /// on snapshot version change.
+    /// One lock acquire + generation compare + arc clone + `O(n)` linear
+    /// walk over attachment rows.
     ///
     /// An empty index (no guardrails configured — the default) resolves
     /// to the same empty chain for every request, so that case returns
@@ -3141,8 +3206,9 @@ mod tests {
             ),
         ));
         handle.store(fixed);
-        assert!(live.check_input(&req("AKIA")).await.is_block());
+        // Before the first request, not because of it.
         assert!(status.view().rejected.is_empty());
+        assert!(live.check_input(&req("AKIA")).await.is_block());
     }
 
     #[test]
@@ -4088,7 +4154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_index_reports_and_clears_lazy_build_rejections() {
+    async fn live_index_reports_and_clears_build_rejections_without_traffic() {
         let broken = AisixSnapshot::new();
         broken.guardrails.insert(entry(
             "broken",
@@ -4235,10 +4301,7 @@ mod tests {
             is_reload: false,
             wholly_rejected: false,
         });
-        // Rebuilds are deliberately lazy, so the previous signal remains
-        // until the first request observes the new snapshot.
-        assert_eq!(status.view().rejected.len(), 1);
-        let _ = live.resolve(&any_ctx());
+        // Nothing resolved a guardrail since the repair was published.
         assert!(status.view().rejected.is_empty());
         let repaired = status.view();
         assert_eq!(repaired.state, aisix_core::ConfigState::Synced);
@@ -4252,8 +4315,8 @@ mod tests {
         // request after any snapshot change, and a build whose snapshot
         // moved underneath it was thrown away and restarted with no
         // bound — which is also how an obsolete rejection could be
-        // republished over a newer one. The build now runs under the
-        // cache lock, from a snapshot loaded while holding it.
+        // republished over a newer one. Publishing builds now, once, and
+        // the callers find the result.
         let broken = AisixSnapshot::new();
         broken.guardrails.insert(entry(
             "broken",
@@ -4343,6 +4406,79 @@ mod tests {
             "obsolete result restored: {view:?}"
         );
         assert_eq!(view.applied.unwrap().config_hash, "new");
+    }
+
+    #[test]
+    fn a_request_never_waits_for_a_build_in_progress() {
+        use std::sync::mpsc;
+
+        /// Holds every build open until told to go on.
+        struct Slow {
+            live: LiveBuild<(u64, u64), &'static str>,
+            building: Mutex<mpsc::Sender<()>>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+        impl PrepareSnapshot<AisixSnapshot> for Slow {
+            fn prepare(&self, next: &AisixSnapshot) {
+                self.live.prepare(next, index_key, |_, _| {
+                    self.building.lock().unwrap().send(()).unwrap();
+                    self.finish.lock().unwrap().recv().unwrap();
+                    "prepared"
+                });
+            }
+        }
+
+        let handle = SnapshotHandle::new(AisixSnapshot::new());
+        let (building_tx, building) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel();
+        let slow = Arc::new(Slow {
+            live: LiveBuild::new(
+                index_key(&handle.load()),
+                "initial",
+                GuardrailInstances::default(),
+            ),
+            building: Mutex::new(building_tx),
+            finish: Mutex::new(finish_rx),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = slow.clone();
+        handle.prepare_with(&preparer);
+
+        let publish = || {
+            let next = handle.load().as_ref().clone();
+            next.guardrails.insert(entry(
+                "kw",
+                "g-1",
+                parse(r#"{"name":"kw","kind":"keyword","patterns":[]}"#),
+            ));
+            handle.store(next);
+        };
+        // On its own thread, so a request that did wait fails the test
+        // instead of hanging it.
+        let request = || {
+            let (done, result) = mpsc::channel();
+            let (slow, handle) = (Arc::clone(&slow), handle.clone());
+            std::thread::spawn(move || {
+                let built = slow.live.current(&handle, index_key, |_, _| {
+                    panic!("a request built what the publish prepares")
+                });
+                let _ = done.send(*built);
+            });
+            result.recv_timeout(std::time::Duration::from_secs(5)).ok()
+        };
+
+        // Twice, with no request in between: the second build must keep the
+        // first one's result reachable, not the initial one's.
+        for serving in ["initial", "prepared"] {
+            let during = std::thread::scope(|scope| {
+                scope.spawn(publish);
+                building.recv().unwrap();
+                let during = request();
+                finish.send(()).unwrap();
+                during
+            });
+            assert_eq!(during, Some(serving), "a request during the build");
+        }
+        assert_eq!(request(), Some("prepared"));
     }
 
     #[test]

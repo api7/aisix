@@ -21,7 +21,7 @@ use crate::resource::{Resource, ResourceEntry};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 
 /// Retired configuration snapshots still held by an in-flight reader and
 /// so not yet freed.
@@ -277,7 +277,6 @@ impl<T: Resource> ResourceTable<T> {
 ///
 /// The manual `Clone` impl deliberately does *not* require `S: Clone` — the
 /// handle only clones its inner `Arc`, the `S` is never duplicated.
-#[derive(Debug)]
 pub struct SnapshotHandle<S> {
     inner: Arc<ArcSwap<S>>,
     version: Arc<AtomicU64>,
@@ -285,6 +284,28 @@ pub struct SnapshotHandle<S> {
     /// must act when configuration changes rather than when a request
     /// happens to arrive. See [`Self::subscribe`].
     published: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Held for reading across "prepare, then swap" and for writing across a
+    /// registration, which therefore never overlaps a publish.
+    /// See [`Self::prepare_with`].
+    preparers: Arc<RwLock<Vec<Weak<dyn PrepareSnapshot<S>>>>>,
+}
+
+/// Work done on the publishing thread for a snapshot about to be published,
+/// before any reader can load it. Register with [`SnapshotHandle::prepare_with`].
+pub trait PrepareSnapshot<S>: Send + Sync {
+    /// Must not publish through, or register on, the same handle. A
+    /// contended [`SnapshotHandle::rcu`] also calls this for attempts that
+    /// are then discarded.
+    fn prepare(&self, next: &S);
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for SnapshotHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotHandle")
+            .field("inner", &self.inner)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> Clone for SnapshotHandle<S> {
@@ -293,6 +314,7 @@ impl<S> Clone for SnapshotHandle<S> {
             inner: Arc::clone(&self.inner),
             version: Arc::clone(&self.version),
             published: Arc::clone(&self.published),
+            preparers: Arc::clone(&self.preparers),
         }
     }
 }
@@ -303,6 +325,28 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
             inner: Arc::new(ArcSwap::from_pointee(initial)),
             version: Arc::new(AtomicU64::new(0)),
             published: Arc::new(tokio::sync::watch::channel(0).0),
+            preparers: Arc::default(),
+        }
+    }
+
+    /// Call `preparer` with the current snapshot, and from then on with
+    /// every other one before it is published. For something derived from
+    /// the configuration that has to be ready — or whose failure has to be
+    /// reported — by the time the configuration serves, rather than when the
+    /// first request needs it.
+    ///
+    /// No publish happens meanwhile, so none is missed or seen out of order.
+    /// Only a weak reference is kept: a dropped preparer is unregistered.
+    pub fn prepare_with(&self, preparer: &Arc<dyn PrepareSnapshot<S>>) {
+        let mut preparers = self.preparers.write().expect("snapshot preparers");
+        preparer.prepare(&self.load());
+        preparers.retain(|p| p.strong_count() > 0);
+        preparers.push(Arc::downgrade(preparer));
+    }
+
+    fn prepare(preparers: &[Weak<dyn PrepareSnapshot<S>>], next: &S) {
+        for preparer in preparers.iter().filter_map(Weak::upgrade) {
+            preparer.prepare(next);
         }
     }
 
@@ -344,7 +388,10 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
     /// Atomic store. Called by the etcd watch supervisor after building a
     /// fresh snapshot.
     pub fn store(&self, new: S) {
+        let preparers = self.preparers.read().expect("snapshot preparers");
+        Self::prepare(&preparers, &new);
         let previous = self.inner.swap(Arc::new(new));
+        drop(preparers);
         self.publish();
         reclaim::retire(previous);
     }
@@ -365,7 +412,13 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
     where
         F: FnMut(&S) -> S,
     {
-        let previous = self.inner.rcu(|current| f(current.as_ref()));
+        let preparers = self.preparers.read().expect("snapshot preparers");
+        let previous = self.inner.rcu(|current| {
+            let next = f(current.as_ref());
+            Self::prepare(&preparers, &next);
+            next
+        });
+        drop(preparers);
         self.publish();
         reclaim::retire(previous);
     }
@@ -391,6 +444,48 @@ mod tests {
         fn kind() -> &'static str {
             "items"
         }
+    }
+
+    /// What the snapshot being prepared held, and what readers could still
+    /// load at that moment.
+    struct Watching {
+        handle: SnapshotHandle<u32>,
+        seen: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl PrepareSnapshot<u32> for Watching {
+        fn prepare(&self, next: &u32) {
+            self.seen.lock().unwrap().push((*next, *self.handle.load()));
+        }
+    }
+
+    #[test]
+    fn a_preparer_sees_every_snapshot_before_readers_do() {
+        let handle = SnapshotHandle::new(0_u32);
+        let watching = Arc::new(Watching {
+            handle: handle.clone(),
+            seen: Default::default(),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<u32>> = watching.clone();
+        // Registered through one clone, notified by a publish on another.
+        handle.prepare_with(&preparer);
+        drop(preparer);
+
+        let publisher = handle.clone();
+        publisher.store(1);
+        publisher.rcu(|current| current + 1);
+        assert_eq!(*watching.seen.lock().unwrap(), [(0, 0), (1, 0), (2, 1)]);
+
+        // Dropped, it neither blocks a publish nor stays registered.
+        drop(watching);
+        publisher.store(3);
+        assert_eq!(*handle.load(), 3);
+        let other: Arc<dyn PrepareSnapshot<u32>> = Arc::new(Watching {
+            handle: handle.clone(),
+            seen: Default::default(),
+        });
+        handle.prepare_with(&other);
+        assert_eq!(handle.preparers.read().unwrap().len(), 1);
     }
 
     fn entry(id: &str, name: &str) -> ResourceEntry<Item> {

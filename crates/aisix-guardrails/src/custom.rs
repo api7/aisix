@@ -75,11 +75,9 @@
 //! source. `aisix validate` reports the row through
 //! `unbuildable_guardrail_rows` and exits non-zero. A serving gateway logs
 //! it and publishes a runtime rejection to `/status/config`, metrics, and
-//! managed-mode heartbeats. For an etcd node this may happen on the first
-//! request after the snapshot version moves because `LiveGuardrailIndex`
-//! rebuilds lazily; its constructor also builds once over the snapshot it
-//! already holds. cp-api's own esbuild pass catches the common case at save
-//! time.
+//! managed-mode heartbeats, as part of applying the configuration that
+//! carries the row. cp-api's own esbuild pass catches the common case at
+//! save time.
 //!
 //! Each invocation gets a brand-new runtime and context (~215µs), so no
 //! state survives between requests and the memory ceiling applies per call.
