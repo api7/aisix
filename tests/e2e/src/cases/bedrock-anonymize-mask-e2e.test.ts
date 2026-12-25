@@ -421,7 +421,7 @@ describe("bedrock guardrail ANONYMIZE write-back (#932 follow-up)", () => {
   );
 
   test(
-    "misaligned masked outputs: each text is checked on its own, or the request is refused",
+    "misaligned masked outputs: each text is checked on its own, and released when nothing is found in it",
     async (ctx) => {
       if (!etcdReachable) {
         ctx.skip();
@@ -440,14 +440,15 @@ describe("bedrock guardrail ANONYMIZE write-back (#932 follow-up)", () => {
       expect(sent.body).toContain("second slot");
       expect(sent.body).not.toContain("bob@example.org");
 
-      // Masked together, clean apart: nothing to rewrite, so refused.
-      const refused = await chat(CALLER, "bmask-e2e", [
+      // Masked together, clean apart: nothing says where, so it goes out.
+      const released = await chat(CALLER, "bmask-e2e", [
         { role: "user", content: "TOGETHER first" },
         { role: "user", content: "second slot" },
       ]);
-      expect(refused.status).toBe(422);
-      await refused.text();
-      expect(upstream!.receivedRequests.length).toBe(upstreamBefore + 1);
+      expect(released.status).toBe(200);
+      await released.text();
+      expect(upstream!.receivedRequests.length).toBe(upstreamBefore + 2);
+      expect(upstream!.receivedRequests.at(-1)!.body).toContain("TOGETHER first");
     },
     60_000,
   );
