@@ -7,4 +7,5 @@ fn the_request_being_served_is_declared_through_the_hook() {
     assert!(source.contains(
         "\naisix_hooks::request_local! {\n    static CURRENT: Arc<RequestAttribution>;\n}\n"
     ));
+    assert!(!source.contains("tokio::task_local!"));
 }

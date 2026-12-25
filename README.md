@@ -300,7 +300,7 @@ crates/
 ├── aisix-guardrails     pre/post content-policy hooks
 ├── aisix-hooks          macros a program that embeds the gateway can replace
 ├── aisix-obs            tracing, metrics, access log, exporters
-└── aisix-server         the `aisix` binary — bootstrap + CLI
+└── aisix-server         the `aisix` library and binary — bootstrap + CLI
 ```
 
 ## 🛠️ Development

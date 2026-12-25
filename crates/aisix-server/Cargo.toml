@@ -20,6 +20,9 @@ path = "src/main.rs"
 [[bin]]
 name = "aisix"
 path = "src/bin/aisix.rs"
+# The tests are the library's. Without this, `cargo test` links the gateway once
+# more to run none.
+test = false
 
 [dependencies]
 aisix-core = { path = "../aisix-core" }
