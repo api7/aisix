@@ -778,6 +778,49 @@ impl Guardrail for CustomGuardrail {
             .settle_unwritable(texts, marks)
     }
 
+    /// A response that is no conversation (a transcript) is one message, as in
+    /// [`Self::check_output_unmaskable`], however many fields repeat it.
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        if input {
+            return self
+                .moderate_marked_segments(texts, marks, input, model)
+                .await;
+        }
+        if !self.hook_enabled(GuardrailHookPoint::Output) {
+            return SegmentsOutcome::allow();
+        }
+        let empty = [String::new()];
+        let segments = if texts.is_empty() { &empty } else { texts };
+        let text = segments.join("\n");
+        let messages = [ScriptMessage {
+            role: aisix_gateway::Role::Assistant,
+            text: text.clone(),
+        }];
+        let ctx = ScriptContext {
+            hook: "output",
+            text: &text,
+            segments,
+            messages: &messages,
+            model: None,
+            secrets: &self.secrets,
+        };
+        let json = serde_json::to_string(&ctx);
+        let outcome = self
+            .screen("checkOutput", json, segments, self.output_fail_open)
+            .await;
+        if texts.is_empty() {
+            // The body has no text to write it to.
+            return outcome.release_mask();
+        }
+        outcome.settle_unwritable(texts, marks)
+    }
+
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
         self.moderate(texts, None, false, None).await
     }
@@ -1415,6 +1458,44 @@ mod tests {
         // request under the fail-open policy rather than at config-apply.
         validate("throw new Error('boom'); export function checkInput() {}")
             .expect("parses without evaluating");
+    }
+
+    /// A transcript is one message however many fields repeat it, and one
+    /// empty message when nothing was said.
+    #[tokio::test]
+    async fn a_joined_response_is_one_message() {
+        let cfg = config(
+            "export function checkOutput(ctx) { \
+               return ctx.messages.length === 1 && ctx.messages[0].text.includes('first') \
+                 ? { action: 'block' } : { action: 'none' }; }",
+        );
+        let g = guardrail(&cfg, false);
+        let check = async |texts: &[&str]| {
+            let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+            let mark = SegmentMark {
+                role: crate::SegmentRole::Rewritable,
+                in_latest_turn: true,
+                signed: false,
+            };
+            let marks = vec![mark; texts.len()];
+            g.moderate_joined_segments(&texts, &marks, false, None)
+                .await
+        };
+        assert!(check(&["first last", "first", "last"])
+            .await
+            .verdict
+            .is_block());
+        assert_eq!(check(&["last"]).await, SegmentsOutcome::allow());
+        // Reading the last message of an empty transcript must not throw.
+        let cfg = config(
+            "export function checkOutput(ctx) { \
+               return ctx.messages.at(-1).text + ctx.segments[0] === '' \
+                 ? { action: 'none' } : { action: 'block' }; }",
+        );
+        let out = guardrail(&cfg, false)
+            .moderate_joined_segments(&[], &[], false, None)
+            .await;
+        assert_eq!(out, SegmentsOutcome::allow());
     }
 
     #[tokio::test]

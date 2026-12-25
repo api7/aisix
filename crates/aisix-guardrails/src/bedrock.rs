@@ -589,12 +589,12 @@ impl BedrockGuardrail {
             if !apart.verdict.is_block() {
                 // What is found in the texts joined and in none of them.
                 let mut missing = named.clone();
-                missing.retain(|name, _| {
-                    !apart.counts.contains_key(name)
-                        && !apart
-                            .unplaced
-                            .as_ref()
-                            .is_some_and(|u| u.contains_key(name))
+                missing.retain(|name, n| {
+                    for found in [Some(&apart.counts), apart.unplaced.as_ref()] {
+                        *n =
+                            n.saturating_sub(found.and_then(|f| f.get(name)).copied().unwrap_or(0));
+                    }
+                    *n > 0
                 });
                 if !missing.is_empty() {
                     merge_unplaced(&mut apart.unplaced, Some(missing));
@@ -2504,6 +2504,38 @@ mod tests {
             out,
             SegmentsOutcome::released([("EMAIL".to_owned(), 1)].into())
         );
+    }
+
+    /// Another value of the same name that is masked does not hide it.
+    #[tokio::test]
+    async fn a_mask_across_two_texts_is_named_beside_one_that_is_placed() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let answer = match body["content"].as_array().unwrap().len() {
+                    1 => {
+                        let mut both = anonymized_body(vec!["by {NAME}, cc {NAME}"]);
+                        let found = both["assessments"][0].clone();
+                        both["assessments"].as_array_mut().unwrap().push(found);
+                        both
+                    }
+                    _ => anonymized_body(vec!["by John", "Smith, cc {NAME}"]),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = ["by John", "Smith, cc Mary"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, true).await;
+        assert_eq!(
+            out.masked,
+            Some(vec!["by John".to_owned(), "Smith, cc {NAME}".to_owned()])
+        );
+        assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        assert_eq!(out.unplaced, Some([("EMAIL".to_owned(), 1)].into()));
     }
 
     /// Outputs that never line up cost calls for the text the mask is on, not
