@@ -284,6 +284,8 @@ export interface SpawnedApp {
    * shutdown initiated via `signal()` actually terminates the process.
    */
   waitForExit(timeoutMs?: number): Promise<void>;
+  /** Exit code once the process has exited; `null` before, or on a signal. */
+  exitCode(): number | null;
   exit(): Promise<void>;
   /**
    * Terminate the binary WITHOUT cleaning up: the etcd prefix, the tmp
@@ -630,7 +632,7 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
                 ),
               ]
             : []),
-          // The debug listener binds in a task of its own, after the others
+          // The debug listener binds after the metrics and admin ones, which
           // may already answer. A TCP connect, not a profile request: a
           // request would take a dump and move the dump counters under test.
           ...(debugEnabled ? [waitForTcp(debugAddr, READY_TIMEOUT_MS)] : []),
@@ -684,6 +686,9 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     },
     signal(signal: NodeJS.Signals) {
       if (!hasExited(child)) child.kill(signal);
+    },
+    exitCode() {
+      return child.exitCode;
     },
     waitForExit(timeoutMs = 10_000) {
       if (hasExited(child)) return Promise.resolve();
