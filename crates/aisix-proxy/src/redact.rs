@@ -532,6 +532,7 @@ async fn moderate_body_inner(
         return verdict;
     }
     let mark = |role, in_latest_turn| SegmentMark {
+        signed: false,
         role,
         in_latest_turn,
     };
@@ -562,7 +563,10 @@ async fn moderate_body_inner(
     let writable = texts.len();
     for (text, in_turn) in scan_only {
         texts.push(text);
-        marks.push(mark(SegmentRole::Rewritable, in_turn));
+        marks.push(SegmentMark {
+            signed: true,
+            ..mark(SegmentRole::Rewritable, in_turn)
+        });
     }
     // Arguments repeat their parameter names call after call, and a kind may
     // pay a provider call per text: each distinct one is read once.

@@ -2327,6 +2327,7 @@ mod tests {
         let texts = ["key 4711", "4711", "find_4711"].map(str::to_owned);
         let marks = |roles: [SegmentRole; 3]| {
             roles.map(|role| SegmentMark {
+                signed: false,
                 role,
                 in_latest_turn: true,
             })

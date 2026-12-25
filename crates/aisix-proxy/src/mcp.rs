@@ -1357,6 +1357,7 @@ async fn moderate_selected_segments(
     // returning `Keep` here meant a guardrail scoped to the MCP server was
     // never consulted: the tool executed under an unconditional block rule.
     let mark = |role| aisix_guardrails::SegmentMark {
+        signed: false,
         role,
         in_latest_turn: true,
     };

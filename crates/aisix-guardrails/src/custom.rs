@@ -24,7 +24,8 @@
 //! request or response; a changed tool name is forwarded as it was. On a
 //! call site that offers one text, `ctx.text` is that text and the names and
 //! numbers are part of it. `ctx.messages` leaves the name, the parameter
-//! names and the numbers out, so its last entry is the latest message.
+//! names and the numbers out and has the signed thinking text first, so its
+//! last entry is the latest message.
 //!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
@@ -320,9 +321,10 @@ impl CustomGuardrail {
 
     /// Run a hook at a call site that CAN write rewritten text back.
     ///
-    /// `marks[i]` says what `texts[i]` is, where the caller knows: a tool
-    /// call's names and numbers are no message of their own, so
-    /// `ctx.messages` leaves them out.
+    /// `marks[i]` says what `texts[i]` is, where the caller knows. The last
+    /// entry of `ctx.messages` has to be the latest message, so a tool call's
+    /// names and numbers, no message of their own, are left out, and signed
+    /// reasoning, whose place in the conversation is not known here, leads.
     async fn moderate(
         &self,
         texts: &[String],
@@ -352,15 +354,15 @@ impl CustomGuardrail {
         if !self.hook_enabled(want) {
             return SegmentsOutcome::allow();
         }
-        let is_message = |i: usize| {
-            marks
-                .and_then(|marks| marks.get(i))
-                .is_none_or(|mark| !matches!(mark.role, Label | ScanOnly))
-        };
-        let messages: Vec<ScriptMessage> = texts
+        let mark = |i: usize| marks.and_then(|marks| marks.get(i));
+        let (signed, rest): (Vec<_>, Vec<_>) = texts
             .iter()
             .enumerate()
-            .filter(|(i, _)| is_message(*i))
+            .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Label | ScanOnly)))
+            .partition(|(i, _)| mark(*i).is_some_and(|m| m.signed));
+        let messages: Vec<ScriptMessage> = signed
+            .into_iter()
+            .chain(rest)
             .map(|(_, t)| ScriptMessage {
                 role,
                 text: t.clone(),
@@ -1941,21 +1943,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn messages_leave_out_what_a_mask_cannot_rewrite() {
+    async fn the_last_message_is_the_latest_one() {
         use crate::SegmentRole::{Label, Rewritable, ScanOnly};
         let cfg = config(
             "const f = (ctx) => {
-               const want = ['the latest message', 'the latest message,4711,lookup'];
+               const want = ['thought,hi,the latest message', 'hi,the latest message,thought,4711,lookup'];
                const got = [ctx.messages.map(m => m.text).join(), ctx.segments.join()];
                return got.join('|') === want.join('|') && ctx.text === ctx.segments.join('\\n')
                  ? { action: 'none' } : { action: 'block' };
              };
              export { f as checkInput, f as checkOutput };",
         );
-        let texts = ["the latest message", "4711", "lookup"].map(str::to_owned);
-        let marks = [Rewritable, Label, ScanOnly].map(|role| SegmentMark {
+        let texts = ["hi", "the latest message", "thought", "4711", "lookup"].map(str::to_owned);
+        let marks = [
+            (Rewritable, false),
+            (Rewritable, false),
+            (Rewritable, true),
+            (Label, false),
+            (ScanOnly, false),
+        ]
+        .map(|(role, signed)| SegmentMark {
             role,
             in_latest_turn: true,
+            signed,
         });
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)

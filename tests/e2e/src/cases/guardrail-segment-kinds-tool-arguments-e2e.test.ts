@@ -577,6 +577,16 @@ describe("text-by-text guardrails read tool-call arguments", () => {
     });
   }
 
+  test("messages input: signed thinking in the history is not the last entry of ctx.messages", async (ctx) => {
+    if (!app) return ctx.skip();
+    const model = `messages.${lastMessageRow.id}`;
+    const thinking = { type: "thinking", thinking: "a signed thought", signature: "c2ln" };
+    const [user, assistant, result] = messagesHistory as Array<{ role: string; content: unknown }>;
+    const history = [user, { role: "assistant", content: [thinking, ...(assistant!.content as unknown[])] }, result];
+    const res = await post("/v1/messages", { ...messages.body(model, false, true), messages: history });
+    expect(res.status, res.body).toBe(200);
+  });
+
   const callTool = async (server: string, name: string, args: Record<string, unknown>) => {
     await post("/mcp", {
       jsonrpc: "2.0",

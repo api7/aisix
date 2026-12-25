@@ -959,6 +959,9 @@ pub struct SegmentMark {
     pub role: SegmentRole,
     /// See [`ScanSegment::in_latest_turn`].
     pub in_latest_turn: bool,
+    /// Signed reasoning text, which follows the texts a mask can rewrite
+    /// wherever the conversation has it.
+    pub signed: bool,
 }
 
 /// One slot of a request or response, as the wire walker that enforces a

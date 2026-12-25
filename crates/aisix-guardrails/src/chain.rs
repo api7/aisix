@@ -2505,6 +2505,7 @@ mod tests {
         in_latest_turn
             .iter()
             .map(|&in_latest_turn| SegmentMark {
+                signed: false,
                 role: crate::SegmentRole::Rewritable,
                 in_latest_turn,
             })
