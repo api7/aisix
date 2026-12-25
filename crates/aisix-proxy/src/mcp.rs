@@ -1315,6 +1315,7 @@ async fn moderate_tool_arguments(
         body,
         tool_argument_path,
         args,
+        &[],
         true,
         monitor_hits,
         counts_out,
@@ -1324,16 +1325,19 @@ async fn moderate_tool_arguments(
 
 /// Run the chain's segment-moderating members (custom scripts, Bedrock
 /// ANONYMIZE) over the string leaves `pred` selects (#1363), and after
-/// them the object keys and numbers under `structured`, which a mask
-/// cannot rewrite and so blocks on: collect the decoded slots with the
+/// them the object keys and numbers under `structured` and the `fallback`
+/// text ([`result_fallback_text`]), which a mask cannot rewrite and so
+/// blocks on: collect the decoded slots with the
 /// same byte-splice walker the write-back uses, moderate them in ONE
 /// chain pass, and splice the positionally aligned masked texts back.
 /// Every byte outside a masked span reaches the peer verbatim.
+#[allow(clippy::too_many_arguments)]
 async fn moderate_selected_segments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
     structured: Option<&serde_json::Value>,
+    fallback: &[String],
     input: bool,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
@@ -1363,7 +1367,8 @@ async fn moderate_selected_segments(
     };
     let mut marks = vec![mark(aisix_guardrails::SegmentRole::Rewritable); texts.len()];
     let mut seen = std::collections::HashSet::new();
-    for label in structured.map(json_labels).unwrap_or_default() {
+    let labels = structured.map(json_labels).unwrap_or_default();
+    for label in labels.into_iter().chain(fallback.iter().cloned()) {
         if seen.insert(label.clone()) {
             texts.push(label);
             marks.push(mark(aisix_guardrails::SegmentRole::Label));
@@ -1459,9 +1464,8 @@ fn json_labels(v: &serde_json::Value) -> Vec<String> {
 /// byte-splice walker the mask write-back uses, so the judged slots and
 /// the rewritten slots are one set — plus every object key and number
 /// under `structured`, which have no write-back and so block on a mask hit.
-/// A body with none of these is judged by `fallback`, scan-only: the
-/// content values of a tool result in no standard field
-/// ([`result_fallback_text`]).
+/// `fallback`, the content values of a tool result in no standard field
+/// ([`result_fallback_text`]), is judged scan-only.
 fn check_local_json(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
@@ -1504,13 +1508,11 @@ fn check_local_json(
                 .map(|text| segment(text, SegmentRole::Label)),
         );
     }
-    if segments.is_empty() {
-        segments.extend(
-            fallback
-                .iter()
-                .map(|text| segment(text.clone(), SegmentRole::ScanOnly)),
-        );
-    }
+    segments.extend(
+        fallback
+            .iter()
+            .map(|text| segment(text.clone(), SegmentRole::ScanOnly)),
+    );
     aisix_guardrails::Guardrail::check_local_segments(chain, &segments, input)
 }
 
@@ -1772,6 +1774,7 @@ async fn apply_output_guardrails(
             body_now,
             tool_result_path,
             result.get("structuredContent"),
+            &fallback,
             false,
             monitor_hits,
             &mut counts,
@@ -3426,6 +3429,50 @@ mod tests {
             api_key_id: "ak-1",
             team_id: None,
         })
+    }
+
+    /// A result with no standard text is read by its other content values,
+    /// beside `structuredContent` names and numbers too, by the kinds that
+    /// moderate text by text and by the local ones. A mask cannot be written
+    /// back there, so it blocks.
+    #[tokio::test]
+    async fn output_guardrail_reads_a_result_without_standard_text() {
+        let script = |action: &str| {
+            serde_json::json!({
+                "name": "g", "kind": "custom", "hook_point": "output", "timeout_ms": 5000,
+                "script": format!("export function checkOutput(ctx) {{ {action} }}"),
+            })
+            .to_string()
+        };
+        let block = script(
+            r#"return ctx.text.includes("SECRET") ? { action: "block" } : { action: "none" };"#,
+        );
+        let mask = script(
+            r#"return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll("SECRET", "[X]")) };"#,
+        );
+        let keyword = r#"{"name":"g","kind":"keyword","hook_point":"output","patterns":[{"kind":"literal","value":"SECRET"}]}"#;
+        for structured in ["", r#","structuredContent":{"n":7}"#] {
+            let body = |note: &str| {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"record","note":"{note}"}}]{structured}}}}}"#
+                )
+            };
+            for guardrail in [&block, &mask, keyword] {
+                let chain = env_chain_with(guardrail);
+                let read = |b: String| {
+                    let chain = &chain;
+                    async move {
+                        output_guardrail_block(chain, b.as_bytes(), "t", &mut Vec::new()).await
+                    }
+                };
+                assert_eq!(
+                    read(body("a SECRET")).await,
+                    Some(Some("g".to_owned())),
+                    "{guardrail} {structured}"
+                );
+                assert_eq!(read(body("clean")).await, None, "{guardrail} {structured}");
+            }
+        }
     }
 
     /// AISIX-Cloud#1330: the output hook rewrites masked spans IN PLACE —
