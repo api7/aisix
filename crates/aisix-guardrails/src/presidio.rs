@@ -127,14 +127,12 @@ impl PresidioGuardrail {
         default_action: PiiAction,
         entity_actions: BTreeMap<String, PiiAction>,
         operator: serde_json::Value,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             analyzer_url: cfg.analyzer_url.trim_end_matches('/').to_owned(),
             anonymizer_url: cfg.anonymizer_url.trim_end_matches('/').to_owned(),
@@ -155,7 +153,7 @@ impl PresidioGuardrail {
             max_buffer_bytes: usize::try_from(cfg.max_buffer_bytes).unwrap_or(usize::MAX),
             on_buffer_exceeded_fail_open: cfg.on_buffer_exceeded == "fail_open",
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -641,6 +639,7 @@ mod tests {
             entity_actions,
             operator_config("replace").unwrap(),
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -966,7 +965,8 @@ mod tests {
             PiiAction::Mask,
             BTreeMap::new(),
             operator_config("replace").unwrap(),
-        );
+        )
+        .unwrap();
         assert!(!g.runs_on_output());
         let out = g.moderate_output_segments(&["x".to_owned()]).await;
         assert_eq!(out, SegmentsOutcome::allow());

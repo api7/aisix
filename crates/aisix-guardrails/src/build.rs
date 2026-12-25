@@ -156,10 +156,10 @@ pub struct UnbuildableGuardrailRow {
 /// the row silently not existing is the defect, even though the file itself
 /// loaded successfully.
 ///
-/// [`BuildError::EmbedderUnavailable`] is deliberately excluded. The
-/// embedding dispatcher is a runtime capability, not part of the
-/// configuration, so a `kind: semantic` row fails to build here for a
-/// reason that says nothing about the file being checked.
+/// [`BuildError::is_runtime`] failures are deliberately excluded: the
+/// embedding dispatcher, the HTTP client and the script engine are runtime
+/// capabilities, not part of the configuration, so a row that fails to
+/// build for want of one says nothing about the file being checked.
 pub fn unbuildable_guardrail_rows(
     table: &ResourceTable<DomainGuardrail>,
     bedrock_endpoint_url: Option<&str>,
@@ -171,7 +171,7 @@ pub fn unbuildable_guardrail_rows(
         .filter_map(
             |entry| match build_one(&entry.value, bedrock_endpoint_url, &embedder) {
                 Ok(_) => None,
-                Err(BuildError::EmbedderUnavailable) => None,
+                Err(err) if err.is_runtime() => None,
                 Err(err) => Some(UnbuildableGuardrailRow {
                     name: entry.value.name.clone(),
                     reason: err.to_string(),
@@ -251,10 +251,17 @@ impl GuardrailInstances {
                     error = %err,
                     "skipping guardrail with invalid config",
                 );
-                Err(GuardrailBuildRejection {
+                let rejection = GuardrailBuildRejection {
                     id: entry.id.clone(),
                     reason: err.status_reason(),
-                })
+                };
+                if err.is_transient() {
+                    // Says nothing about the row, so the next build tries
+                    // again rather than remembering it.
+                    self.by_id.remove(&entry.id);
+                    return Err(rejection);
+                }
+                Err(rejection)
             }
         };
         self.by_id.insert(
@@ -518,7 +525,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "azure-content-safety"))]
@@ -536,7 +543,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "azure-content-safety"))]
@@ -554,7 +561,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "aliyun-text-moderation"))]
@@ -572,7 +579,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "aliyun-text-moderation"))]
@@ -590,7 +597,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "lakera"))]
@@ -616,7 +623,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "openai-moderation"))]
@@ -656,7 +663,7 @@ fn build_one_inner(
                 default_action,
                 entity_actions,
                 anonymizers,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "presidio"))]
@@ -711,8 +718,7 @@ fn build_one_inner(
                 row.hook_point,
                 row.fail_open,
                 embedder.clone(),
-            )
-            .map_err(BuildError::ScriptCompile)?;
+            )?;
             Ok(Some(Arc::new(g)))
         }
     }
@@ -766,6 +772,9 @@ pub(crate) enum BuildError {
     /// the operator sees the same diagnostic their editor would show.
     #[error("custom guardrail script does not compile: {0}")]
     ScriptCompile(crate::custom::CompileError),
+    /// The HTTP client that calls the row's service could not be created.
+    #[error("guardrail http client: {}", aisix_gateway::error_with_causes(.0))]
+    HttpClient(#[from] reqwest::Error),
 }
 
 impl From<aisix_pii_core::BuildError> for BuildError {
@@ -788,6 +797,19 @@ impl From<aisix_pii_core::BuildError> for BuildError {
 }
 
 impl BuildError {
+    /// The process, not the row, is at fault, and may not be next time.
+    fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpClient(_) | Self::ScriptCompile(crate::custom::CompileError::Engine(_))
+        )
+    }
+
+    /// The row lacks something the running gateway provides.
+    fn is_runtime(&self) -> bool {
+        self.is_transient() || matches!(self, Self::EmbedderUnavailable)
+    }
+
     /// Bounded, value-free diagnostic for unauthenticated status surfaces.
     /// Detailed values remain in the local warning log and validation output.
     fn status_reason(&self) -> String {
@@ -799,7 +821,11 @@ impl BuildError {
             }
             Self::FeatureDisabled(_) => ("feature_disabled", "kind"),
             Self::EmbedderUnavailable => ("runtime_unavailable", "embedding_model"),
+            Self::ScriptCompile(crate::custom::CompileError::Engine(_)) => {
+                ("runtime_unavailable", "script")
+            }
             Self::ScriptCompile(_) => ("compile_failed", "script"),
+            Self::HttpClient(_) => ("runtime_unavailable", "kind"),
         };
         format!("guardrail runtime build failed: {category} at config.{field}")
     }
@@ -2143,6 +2169,81 @@ mod tests {
 
     fn req(msg: &str) -> ChatFormat {
         ChatFormat::new("m", vec![ChatMessage::user(msg)])
+    }
+
+    /// A client that cannot be created costs the row, not the configuration:
+    /// the row is reported, the others build, and the next build tries it
+    /// again though the row did not change.
+    #[test]
+    fn a_guardrail_without_an_http_client_is_rejected_and_retried() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::FAIL_HTTP_CLIENT.set(false);
+            }
+        }
+        let _reset = Reset;
+        for config in [
+            r#""kind":"custom","script":"export function checkInput() { return { action: 'none' }; }""#,
+            #[cfg(feature = "azure-content-safety")]
+            r#""kind":"azure_content_safety","endpoint":"https://e","api_key":"k""#,
+            #[cfg(feature = "azure-content-safety")]
+            r#""kind":"azure_content_safety_text_moderation","endpoint":"https://e","api_key":"k""#,
+            #[cfg(feature = "aliyun-text-moderation")]
+            r#""kind":"aliyun_text_moderation","region":"cn-shanghai","access_key_id":"ak","access_key_secret":"sk""#,
+            #[cfg(feature = "aliyun-text-moderation")]
+            r#""kind":"aliyun_ai_guardrail","region":"cn-shanghai","access_key_id":"ak","access_key_secret":"sk""#,
+            #[cfg(feature = "lakera")]
+            r#""kind":"lakera","api_key":"k""#,
+            #[cfg(feature = "openai-moderation")]
+            r#""kind":"openai_moderation","api_key":"k""#,
+            #[cfg(feature = "presidio")]
+            r#""kind":"presidio","analyzer_url":"http://a","anonymizer_url":"http://b""#,
+        ] {
+            let table = ResourceTable::new();
+            table.insert(entry(
+                "remote",
+                "g-remote",
+                parse(&format!(r#"{{"name":"remote",{config}}}"#)),
+            ));
+            table.insert(entry(
+                "local",
+                "g-local",
+                parse(r#"{"name":"local","kind":"keyword","patterns":[{"kind":"literal","value":"X"}]}"#),
+            ));
+            let none = GuardrailEmbedderSlot::none();
+            let mut instances = GuardrailInstances::default();
+            crate::FAIL_HTTP_CLIENT.set(true);
+            let (chain, rejected) =
+                build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+            assert_eq!(chain.applied().len(), 1, "{config}");
+            assert_eq!(
+                rejected,
+                vec![GuardrailBuildRejection {
+                    id: "g-remote".into(),
+                    reason: "guardrail runtime build failed: runtime_unavailable at config.kind"
+                        .into(),
+                }],
+                "{config}"
+            );
+            assert_eq!(unbuildable_guardrail_rows(&table, None), vec![], "{config}");
+
+            crate::FAIL_HTTP_CLIENT.set(false);
+            let (chain, rejected) =
+                build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+            assert_eq!(chain.applied().len(), 2, "{config}");
+            assert_eq!(rejected, vec![], "{config}");
+        }
+
+        // The script engine is the gateway's too, a script's syntax is not.
+        let script = |e| BuildError::ScriptCompile(e);
+        let engine = script(crate::custom::CompileError::Engine("no memory".to_owned()));
+        assert!(engine.is_transient());
+        assert_eq!(
+            engine.status_reason(),
+            "guardrail runtime build failed: runtime_unavailable at config.script"
+        );
+        assert!(!script(crate::custom::CompileError::Syntax(String::new())).is_runtime());
     }
 
     #[tokio::test]

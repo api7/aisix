@@ -482,6 +482,27 @@ pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
 
+/// The HTTP client a guardrail calls its service with. Same connection-layer
+/// settings as every provider call: a bound connect phase, TCP keepalive on,
+/// and pooled connections expired before a hop in front of the service reaps
+/// them.
+pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let builder = aisix_gateway::client_builder();
+    #[cfg(test)]
+    let builder = if FAIL_HTTP_CLIENT.get() {
+        builder.user_agent("\n")
+    } else {
+        builder
+    };
+    builder.build()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`http_client`] fail on this thread.
+    pub(crate) static FAIL_HTTP_CLIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What a guardrail decided about a request or response.
 ///
 /// `Bypass` exists for remote-API guardrails (kind=bedrock) whose

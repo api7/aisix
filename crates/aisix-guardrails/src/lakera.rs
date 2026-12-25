@@ -99,14 +99,12 @@ impl LakeraGuardrail {
         cfg: &LakeraConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: cfg
                 .endpoint
@@ -123,7 +121,7 @@ impl LakeraGuardrail {
             max_buffer_bytes: usize::try_from(cfg.max_buffer_bytes).unwrap_or(usize::MAX),
             on_buffer_exceeded_fail_open: cfg.on_buffer_exceeded == "fail_open",
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -621,6 +619,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -873,7 +872,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.timeout_ms = 1;
-        let g = LakeraGuardrail::new("t", &c, GuardrailHookPoint::Both, true);
+        let g = LakeraGuardrail::new("t", &c, GuardrailHookPoint::Both, true).unwrap();
         assert_eq!(
             g.check_input(&req("x")).await,
             GuardrailVerdict::Bypass {
@@ -885,7 +884,8 @@ mod tests {
     #[tokio::test]
     async fn input_only_hook_skips_output_and_stream_holdback() {
         let server = MockServer::builder().start().await;
-        let g = LakeraGuardrail::new("t", &cfg(&server.uri()), GuardrailHookPoint::Input, false);
+        let g = LakeraGuardrail::new("t", &cfg(&server.uri()), GuardrailHookPoint::Input, false)
+            .unwrap();
         assert!(!g.runs_on_output());
         let out = g.moderate_output_segments(&["x".to_owned()]).await;
         assert_eq!(out, SegmentsOutcome::allow());

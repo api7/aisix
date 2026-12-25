@@ -254,14 +254,12 @@ impl CustomGuardrail {
         hook_point: GuardrailHookPoint,
         fail_open: bool,
         embedder: crate::GuardrailEmbedderSlot,
-    ) -> Result<Self, CompileError> {
-        validate(&cfg.script)?;
+    ) -> Result<Self, crate::build::BuildError> {
+        validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the script's destination reaps them.
-        let http = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
+        let http = crate::http_client()?;
         Ok(Self {
             row_name: row_name.into(),
             script: Arc::new(cfg.script.clone()),
