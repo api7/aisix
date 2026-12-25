@@ -608,9 +608,12 @@ pub struct RedisStore {
     /// above fires once per outage by design, so it cannot answer how
     /// long or how hard Redis is failing; the counter can.
     metrics: Option<Metrics>,
-    /// Bounded worker pool + per-key coalescing queue for detached concurrency
-    /// `ZREM` releases. Never drops queued members so admitted concurrency
-    /// slots are not stranded until `conc_ttl` expiry under burst load.
+    /// Bounded worker pool and per-key coalescing queue for detached concurrency
+    /// `ZREM` releases. Queue admission never sheds accepted members under
+    /// burst load; Redis connection or `ZREM` errors intentionally preserve
+    /// baseline single-attempt best-effort semantics (`aisix_redis_failures_total`
+    /// and `conc_ttl` expiry) so a Redis outage never retains unbounded retry
+    /// backlog in memory.
     release_queue: Arc<Mutex<ReleaseQueueState>>,
     release_max_workers: usize,
     release_max_batch: usize,
@@ -894,8 +897,10 @@ fn push_dims(args: &mut Vec<String>, dims: &[Dim]) {
 impl RedisStore {
     /// Remove `member` from the shared concurrency set via a bounded background
     /// worker pool that coalesces concurrent releases on the same `:conc` key
-    /// into multi-member `ZREM` commands. A member that was never added makes
-    /// this a no-op `ZREM`.
+    /// into multi-member `ZREM` commands. Queue admission never sheds accepted
+    /// releases under burst load, while Redis connection or command errors
+    /// remain single-attempt best-effort (bounded on the server by `conc_ttl`).
+    /// A member that was never added makes this a no-op `ZREM`.
     fn spawn_shared_release(&self, key: &str, member: &str) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
