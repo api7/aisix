@@ -6,6 +6,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { WebSocket } from "undici";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  awaitWindowHeadroom,
   EtcdClient,
   ProxyClient,
   SeedClient,
@@ -1068,6 +1069,9 @@ describe("every proxy route emits every per-request metric family", () => {
 
   test("each route moves each family it must emit", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
+    // A minute that rolls over between two rows sharing a model resets the
+    // remaining count to the value the first row left, as if nothing moved.
+    await awaitWindowHeadroom(15);
     const failures: string[] = [];
     for (const row of ROWS) {
       const before = await scrape();

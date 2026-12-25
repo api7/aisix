@@ -22,6 +22,8 @@ export default defineConfig({
     // means a dead one silently drops the quarter of the suite bound to
     // it while the leg still reports green.
     globalSetup: "./src/harness/global-setup.ts",
+    // Keeps mock servers from closing idle connections under the gateway.
+    setupFiles: "./src/harness/mock-keepalive.ts",
 
     // E2E tests spin up the aisix binary, so what bounds concurrency is
     // the shared infrastructure underneath. CPU is the thing to suspect
