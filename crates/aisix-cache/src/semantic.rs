@@ -294,40 +294,45 @@ impl MemorySemanticCache {
                 }
                 compact_deque(&mut p.entries);
 
+                let slot_bytes = std::mem::size_of::<SemanticEntry>();
                 let after_expired_bytes = p.resident_bytes();
                 let expired_reclaimed = prev_policy_bytes.saturating_sub(after_expired_bytes);
                 let mut target_total = self
                     .total_bytes
                     .load(Ordering::Acquire)
                     .saturating_sub(expired_reclaimed);
-                if target_total > self.max_total_bytes && p.entries.capacity() > p.entries.len() {
-                    let before_cap = p.entries.capacity();
-                    p.entries.shrink_to_fit();
-                    if p.entries.capacity() < before_cap {
-                        progressed = true;
-                    }
-                    target_total = self
-                        .total_bytes
-                        .load(Ordering::Acquire)
-                        .saturating_sub(prev_policy_bytes.saturating_sub(p.resident_bytes()));
-                }
                 while target_total > self.max_total_bytes {
+                    let min_resident = p
+                        .heap_bytes
+                        .saturating_add(p.entries.len().saturating_mul(slot_bytes));
+                    let max_reclaim_with_shrink = prev_policy_bytes.saturating_sub(min_resident);
+                    if p.entries.capacity() > p.entries.len()
+                        && self
+                            .total_bytes
+                            .load(Ordering::Acquire)
+                            .saturating_sub(max_reclaim_with_shrink)
+                            <= self.max_total_bytes
+                    {
+                        let before_cap = p.entries.capacity();
+                        p.entries.shrink_to_fit();
+                        if p.entries.capacity() < before_cap {
+                            progressed = true;
+                        }
+                        let total_reclaimed = prev_policy_bytes.saturating_sub(p.resident_bytes());
+                        target_total = self
+                            .total_bytes
+                            .load(Ordering::Acquire)
+                            .saturating_sub(total_reclaimed);
+                        if target_total <= self.max_total_bytes {
+                            break;
+                        }
+                    }
                     let Some(removed) = p.entries.pop_front() else {
                         break;
                     };
                     progressed = true;
                     p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
                     compact_deque(&mut p.entries);
-                    if p.resident_bytes()
-                        > p.heap_bytes.saturating_add(
-                            p.entries
-                                .len()
-                                .saturating_mul(2)
-                                .saturating_mul(std::mem::size_of::<SemanticEntry>()),
-                        )
-                    {
-                        p.entries.shrink_to_fit();
-                    }
                     let total_reclaimed = prev_policy_bytes.saturating_sub(p.resident_bytes());
                     target_total = self
                         .total_bytes
@@ -542,7 +547,21 @@ impl SemanticCacheStore for MemorySemanticCache {
                     true
                 }
             });
-            while policy.entries.len() >= max_entries as usize {
+            let slot_bytes = std::mem::size_of::<SemanticEntry>();
+            while policy.entries.len() >= max_entries as usize
+                || (!policy.entries.is_empty()
+                    && policy
+                        .heap_bytes
+                        .saturating_add(entry_heap_bytes)
+                        .saturating_add(
+                            policy
+                                .entries
+                                .len()
+                                .saturating_add(1)
+                                .saturating_mul(slot_bytes),
+                        )
+                        > self.max_policy_bytes)
+            {
                 let Some(removed) = policy.entries.pop_front() else {
                     break;
                 };
@@ -558,20 +577,13 @@ impl SemanticCacheStore for MemorySemanticCache {
                 heap_bytes: entry_heap_bytes,
             });
             compact_deque(&mut policy.entries);
-            if policy.resident_bytes() > self.max_policy_bytes
-                && policy.entries.capacity() > policy.entries.len()
-            {
-                policy.entries.shrink_to_fit();
-            }
-            while policy.resident_bytes() > self.max_policy_bytes {
-                let Some(removed) = policy.entries.pop_front() else {
-                    break;
-                };
-                policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
-                compact_deque(&mut policy.entries);
-                if policy.resident_bytes() > self.max_policy_bytes
-                    && policy.entries.capacity() > policy.entries.len()
-                {
+            if policy.resident_bytes() > self.max_policy_bytes {
+                let max_slots =
+                    self.max_policy_bytes.saturating_sub(policy.heap_bytes) / slot_bytes;
+                policy
+                    .entries
+                    .shrink_to(max_slots.max(policy.entries.len()));
+                if policy.resident_bytes() > self.max_policy_bytes {
                     policy.entries.shrink_to_fit();
                 }
             }
@@ -1344,5 +1356,49 @@ mod tests {
             warm.local_byte_count(),
             MAX_TOTAL - 96 * 1024
         );
+        let warm_reconciled: usize = warm
+            .policies
+            .iter()
+            .map(|p| {
+                let computed = p.entries.iter().map(|e| e.heap_bytes).sum::<usize>()
+                    + deque_slot_bytes(&p.entries);
+                assert_eq!(p.bytes, computed);
+                assert!(p.bytes <= MAX_POLICY);
+                computed
+            })
+            .sum();
+        assert_eq!(warm.local_byte_count(), warm_reconciled);
+
+        // 3. Tight global budget where a newly admitted entry fits exactly
+        //    (`min_entry_bytes == max_total_bytes`) after an earlier entry:
+        //    global eviction must evict the older entry and shrink spare deque
+        //    slots rather than evicting the newly admitted entry itself.
+        let probe_resp = resp("exact-fit");
+        let exact_fit_budget = std::mem::size_of::<SemanticEntry>()
+            + semantic_entry_heap_bytes("fp", "second", 2, &probe_resp);
+        let tight = MemorySemanticCache::with_budgets(
+            exact_fit_budget,
+            exact_fit_budget * 4,
+            exact_fit_budget,
+        );
+        tight
+            .store("tp", 1, "fp", "first", vec![1.0, 0.0], resp("a"), TTL, 100)
+            .await
+            .unwrap();
+        tight
+            .store(
+                "tp",
+                1,
+                "fp",
+                "second",
+                vec![1.0, 0.0],
+                probe_resp,
+                TTL,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tight.local_entry_count(), Some(1));
+        assert_eq!(tight.local_byte_count(), exact_fit_budget);
     }
 }
