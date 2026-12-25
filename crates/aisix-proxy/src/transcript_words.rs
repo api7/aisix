@@ -48,6 +48,8 @@ pub(crate) fn follow(json: &mut Value, before: &Texts) {
         // A value may start in one segment and end in the next, where only
         // the whole text shows it.
         match carry(old, new, &before.segments) {
+            // Each segment's own check already says it.
+            _ if same_but_spacing(new, &own.segments.concat()) => {}
             Some(carried) => {
                 let segments = json.get_mut("segments").and_then(Value::as_array_mut);
                 for (i, segment) in segments.into_iter().flatten().enumerate() {
@@ -59,7 +61,6 @@ pub(crate) fn follow(json: &mut Value, before: &Texts) {
                     segment["text"] = Value::from(text);
                 }
             }
-            None if same_but_spacing(new, &own.segments.concat()) => {}
             None => empty(json, "segments"),
         }
     }
@@ -507,6 +508,24 @@ mod tests {
             ),
             json!([])
         );
+    }
+
+    /// Values side by side, where the text alone does not tell which segment
+    /// has which placeholder.
+    #[test]
+    fn segments_masked_as_the_text_was_stay() {
+        for (texts, own) in [
+            (
+                [" Call 5550100", " Ann now."],
+                [" Call [PHONE NUMBER]", " [PERSON] now."],
+            ),
+            (["我是张三", "李四在这里"], ["我是[姓名]", "[姓名]在这里"]),
+            ([" ask Al now.", " Bye."], [" ask [Al] now.", " Bye."]),
+            ([" ask Al now.", " Bye."], [" ask now.", " Bye."]),
+        ] {
+            let kept = segments_of(&texts.concat(), &texts, &own.concat(), &own);
+            assert_eq!(kept, json!(own));
+        }
     }
 
     /// The text and a segment each masked something else in it.
