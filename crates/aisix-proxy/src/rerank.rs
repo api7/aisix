@@ -296,17 +296,20 @@ pub async fn rerank(
 }
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
-/// the rerank `query` + `documents` so the input guardrail chain can scan
-/// them (#545), as [`screened_entry`] reads them. Never sent upstream.
+/// what the caller asks and the text it ranks, so the input guardrail chain
+/// can scan them (#545): `query`, `instruction` and `documents`, an object by
+/// its string `text`. Its other fields are the caller's data and are not
+/// read. Never sent upstream.
 fn rerank_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
+    let query = body.get("query").and_then(content_string);
+    let instruction = body.get("instruction").and_then(Value::as_str);
     let documents = body.get("documents").and_then(Value::as_array);
-    let messages = body
-        .get("query")
+    let messages = query
         .into_iter()
-        .chain(documents.into_iter().flatten())
-        .map(screened_entry)
+        .chain(instruction)
+        .chain(documents.into_iter().flatten().filter_map(content_string))
         .filter(|text| !text.is_empty())
-        .map(|text| aisix_gateway::ChatMessage::user(text.into_owned()))
+        .map(aisix_gateway::ChatMessage::user)
         .collect();
     aisix_gateway::ChatFormat::new(model, messages)
 }
@@ -324,89 +327,9 @@ pub(crate) fn document_text(document: &Value) -> Option<std::borrow::Cow<'_, str
     Some(document.to_string().into())
 }
 
-/// The verdict on what the mask pass reads and cannot rewrite: a mask rule
-/// matching an object key or a number refuses the request, because an entry
-/// sent whole carries it upstream.
-fn check_unmaskable(
-    chain: &dyn aisix_guardrails::Guardrail,
-    body: &mut Value,
-) -> aisix_guardrails::GuardrailVerdict {
-    let mut segments = crate::redact::collect_segments(|collector| {
-        crate::redact::redact_rerank_request(collector, body);
-    });
-    segments.retain(|segment| segment.role == aisix_guardrails::SegmentRole::Label);
-    if segments.is_empty() {
-        return aisix_guardrails::GuardrailVerdict::Allow;
-    }
-    // Monitor hits were recorded on the same text by the check before this.
-    chain.check_local_segments(&segments, true).0
-}
-
-/// What the guardrails read of the `query` or a `documents` entry: a string
-/// itself, an object's `text` when it is the only field, and otherwise the
-/// whole entry, because most providers are sent it as it is.
-fn screened_entry(entry: &Value) -> std::borrow::Cow<'_, str> {
-    let only_text = entry.as_object().is_none_or(|fields| fields.len() == 1);
-    match content_string(entry).filter(|_| only_text) {
-        Some(text) => text.into(),
-        None => entry_text(entry).into(),
-    }
-}
-
-/// Every key, number and string of an entry sent whole, a line each and
-/// decoded: a rule matches the text itself, not its JSON escapes. Inline
-/// images are left out, except from the entry's own string `text`, which the
-/// mask pass always reads too.
-fn entry_text(entry: &Value) -> String {
-    fn collect(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::String(s) if is_inline_image(s) => {}
-            Value::String(s) => out.push(s.clone()),
-            Value::Number(n) => out.push(n.to_string()),
-            Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    out.push(key.clone());
-                    collect(value, out);
-                }
-            }
-            Value::Bool(_) | Value::Null => {}
-        }
-    }
-    let mut lines = Vec::new();
-    collect(entry, &mut lines);
-    lines.extend(
-        content_string(entry)
-            .filter(|text| is_inline_image(text))
-            .map(str::to_owned),
-    );
-    lines.join("\n")
-}
-
 /// The one string an entry's content is, when it is one.
-pub(crate) fn content_string(entry: &Value) -> Option<&str> {
+fn content_string(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry.get("text")?.as_str())
-}
-
-/// A base64 `data:` URL of an image: bytes no text guardrail can read, and
-/// that a mask would corrupt. The type and the image's signature must both
-/// be there, so a bare `data:` prefix excuses no text; what a caller hides
-/// inside bytes that look like an image is not seen, as with any image.
-pub(crate) fn is_inline_image(value: &str) -> bool {
-    // PNG, JPEG, GIF, WebP (RIFF).
-    const SIGNATURES: [&str; 4] = ["iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR"];
-    const TYPES: [&str; 5] = ["png", "jpeg", "jpg", "gif", "webp"];
-    let Some((subtype, payload)) = value
-        .strip_prefix("data:image/")
-        .and_then(|rest| rest.split_once(";base64,"))
-    else {
-        return false;
-    };
-    TYPES.contains(&subtype)
-        && SIGNATURES.iter().any(|s| payload.starts_with(s))
-        && payload
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Whether a `documents` entry is an object naming its own content.
@@ -468,11 +391,6 @@ async fn dispatch(
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
         monitor_hits.extend(hits);
-        let verdict = if verdict.is_block() {
-            verdict
-        } else {
-            check_unmaskable(&resolved_chain, body)
-        };
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -1207,68 +1125,34 @@ mod tests {
         assert_eq!(super::rerank_url("custom", "https://example.com/v1"), None);
     }
 
-    /// Everything a conversion sends upstream as text is offered to the
-    /// input guardrails.
     #[test]
-    fn every_field_of_a_query_or_document_object_is_screened() {
-        let chat = super::rerank_input_to_chat(
-            "m",
-            &serde_json::json!({
-                "query": {"text": "Q"},
+    fn guardrails_read_the_query_the_instruction_and_the_text_of_documents() {
+        let texts = |body: serde_json::Value| -> Vec<String> {
+            let chat = super::rerank_input_to_chat("m", &body);
+            chat.messages
+                .iter()
+                .map(|m| m.content_str().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            texts(serde_json::json!({
+                "query": {"text": "Q", "note": "unread"},
+                "instruction": "I",
                 "documents": [
                     "A",
-                    {"text": "B", "id": 1},
-                    {"title": "C\n\"D\"", "n": 7, "img": "data:image/png;base64,iVBORw0KGgoAAAA"},
+                    {"text": "B", "id": 1, "title": "unread"},
+                    {"title": "unread"},
                     {"image": "data:x"},
-                    {"text": ["E"]},
-                    "data:image/png;base64,iVBORw0KGgoAAAA",
+                    {"text": ["unread"]},
+                    42,
                 ]
-            }),
+            })),
+            ["Q", "I", "A", "B"]
         );
-        let texts: Vec<_> = chat.messages.iter().map(|m| m.content_str()).collect();
         assert_eq!(
-            texts,
-            [
-                "Q",
-                "A",
-                "id\n1\ntext\nB",
-                "img\nn\n7\ntitle\nC\n\"D\"",
-                "image\ndata:x",
-                "text\nE",
-                "data:image/png;base64,iVBORw0KGgoAAAA",
-            ]
+            texts(serde_json::json!({"query": "Q", "instruction": {"text": "unread"}})),
+            ["Q"]
         );
-
-        let extended = super::rerank_input_to_chat(
-            "m",
-            &serde_json::json!({"query": {"text": "a\nb", "note": "N"}}),
-        );
-        assert_eq!(extended.messages[0].content_str(), "note\nN\ntext\na\nb");
-
-        // The text itself is read whatever it looks like, alone or not.
-        let image = "data:image/png;base64,iVBORw0KGgo/forbidden";
-        for query in [
-            serde_json::json!({"text": image}),
-            serde_json::json!({"text": image, "note": ""}),
-        ] {
-            let chat = super::rerank_input_to_chat("m", &serde_json::json!({"query": query}));
-            assert!(chat.messages[0].content_str().contains("/forbidden"));
-        }
-    }
-
-    #[test]
-    fn only_a_real_inline_image_is_left_out_of_screening() {
-        assert!(super::is_inline_image("data:image/jpeg;base64,/9j/4AAQ"));
-        for text in [
-            "data:forbidden text;base64,",
-            "data:;base64,forbidden",
-            "data:image/png;base64,forbidden",
-            "data:image/forbidden;base64,iVBORw0KGgoAAAA",
-            "data:image/png;base64,iVBORw0KGgo a@x.com",
-            "https://example.com/a.png",
-        ] {
-            assert!(!super::is_inline_image(text), "{text}");
-        }
     }
 
     fn cfg() -> ProxyConfig {

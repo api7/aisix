@@ -112,6 +112,7 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
       {
         name: "rerank-mask",
         kind: "pii",
+        detectors: ["china_mobile", "email"].map((type) => ({ type, action: "mask" })),
         custom_patterns: [
           { name: "badge", regex: "badge-\\d+", action: "mask", replacement: "***" },
         ],
@@ -256,61 +257,50 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
     expect(nim.receivedRequests.length).toBe(before);
   });
 
-  test("guardrails read everything the conversion sends as text", async (ctx) => {
+  test("guardrails read the query, the instruction and the text of documents", async (ctx) => {
     if (!app) return ctx.skip();
     const before = nim.receivedRequests.length;
     for (const refused of [
       { query: { text: "forbidden" }, documents: ["a"] },
-      { query: { text: "q", note: "forbidden" }, documents: ["a"] },
-      { query: "q", documents: [{ title: "forbidden" }] },
-      // Neither a data URL prefix nor a JSON escape hides text.
-      { query: "q", documents: [{ title: "data:;base64,forbidden" }] },
-      { query: { text: 'say "no"', note: "" }, documents: ["a"] },
-      // A key cannot be masked, so a mask rule refuses it.
-      { query: "q", documents: [{ "badge-7": "clean" }] },
+      { query: "q", instruction: "forbidden", documents: ["a"] },
+      { query: "q", documents: [{ text: "forbidden", title: "clean" }] },
     ]) {
-      expect((await rerank({ model: GUARDED, ...refused })).status, JSON.stringify(refused)).toBe(422);
+      for (const model of [GUARDED, GUARDED_RELAY]) {
+        expect((await rerank({ model, ...refused })).status, JSON.stringify(refused)).toBe(422);
+      }
     }
     expect(nim.receivedRequests.length).toBe(before);
 
     const res = await rerank({
       model: GUARDED,
       query: { text: "who is badge-1" },
-      documents: [{ title: "badge-2" }, { image: IMAGE }, "clean"],
+      documents: [{ text: "badge-2" }, { image: IMAGE }, "clean"],
     });
     expect(res.status).toBe(200);
     expect(JSON.parse(nim.receivedRequests[before]!.body)).toEqual({
       model: UPSTREAM_MODEL,
       query: { text: "who is ***" },
-      passages: [{ text: '{"title":"***"}' }, { image: IMAGE }, { text: "clean" }],
+      passages: [{ text: "***" }, { image: IMAGE }, { text: "clean" }],
     });
   });
 
-  test("guardrails read the fields beside a document's text or image, which other providers are sent", async (ctx) => {
+  test("a document's other fields pass unread beside its masked text", async (ctx) => {
     if (!app) return ctx.skip();
     const before = nim.receivedRequests.length;
-    for (const document of [
-      { text: "clean", title: "forbidden" },
-      { image: IMAGE, title: "forbidden" },
-      { text: "clean", meta: { tags: ["forbidden"] } },
-    ]) {
-      const res = await rerank({ model: GUARDED_RELAY, query: "q", documents: [document] });
-      expect(res.status, JSON.stringify(document)).toBe(422);
-    }
-    expect(nim.receivedRequests.length).toBe(before);
-
+    const other = { id: 13800138000, title: "mail jane@example.com, forbidden", "badge-7": "badge-8" };
     const res = await rerank({
       model: GUARDED_RELAY,
       query: "q",
-      documents: [
-        { text: "badge-1", title: "badge-2" },
-        { image: IMAGE, title: "badge-3" },
-      ],
+      instruction: "prefer badge-3",
+      documents: [{ text: "call 13800138000 or badge-1", ...other }, other, { image: "https://img.test/badge-9.png" }],
     });
     expect(res.status).toBe(200);
-    expect(JSON.parse(nim.receivedRequests[before]!.body).documents).toEqual([
-      { text: "***", title: "***" },
-      { image: IMAGE, title: "***" },
+    const sent = JSON.parse(nim.receivedRequests[before]!.body);
+    expect(sent.instruction).toBe("prefer ***");
+    expect(sent.documents).toEqual([
+      { text: "call [CHINA_MOBILE_REDACTED] or ***", ...other },
+      other,
+      { image: "https://img.test/badge-9.png" },
     ]);
   });
 
