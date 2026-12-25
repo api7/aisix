@@ -76,9 +76,13 @@ describe("guardrail call failure logs its underlying cause", () => {
 
     // A port picked free and left unbound: connecting to it is refused.
     const refusedPort = await pickFreePort();
+    // A label over DNS's 63 bytes cannot be put in a query, so the lookup fails
+    // in the resolver library. A `.invalid` name can still be sent to the
+    // machine's DNS server, whose silence reads as a connect timeout.
+    const unresolvableHost = `${"x".repeat(64)}.invalid`;
     const rows = [
       { model: "cause-refused", endpoint: `http://127.0.0.1:${refusedPort}` },
-      { model: "cause-dns", endpoint: "http://aisix-guardrail-e2e.invalid" },
+      { model: "cause-dns", endpoint: `http://${unresolvableHost}` },
     ];
     for (const row of rows) {
       const model = await seed.createModel({

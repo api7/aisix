@@ -343,7 +343,9 @@ const COUNTING: Surface[] = [
   { ...gemini, name: "gemini-count", path: (model) => `/v1beta/models/${model}:countTokens` },
 ];
 
-describe("text-by-text guardrails read tool-call arguments", () => {
+// Concurrent: every test has models of its own, and most wait for their usage
+// events, which the gateway delivers once a second.
+describe.concurrent("text-by-text guardrails read tool-call arguments", () => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
   let mcp: McpUpstream | undefined;
