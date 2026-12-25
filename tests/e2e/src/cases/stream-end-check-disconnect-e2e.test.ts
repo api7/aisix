@@ -20,7 +20,8 @@ import {
 // a 499 with what the checks had found; an answer relayed live was already
 // delivered whole, so the request stays a 200.
 
-const CALLER = "sk-end-check-caller";
+// One key a case: its guardrails and its usage event are found by the key.
+const keyOf = (name: string) => `sk-${name}`;
 const LOGSTORE = "end-check-disconnect";
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const textOf = (name: string) => `write to ${name}@example.com`;
@@ -84,6 +85,13 @@ const STREAMS: Record<string, (text: string) => string> = {
       candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
     }),
+  // A lone message ends no task, so only the connection closing ends it.
+  a2a: (text) =>
+    frame({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { kind: "message", role: "agent", messageId: "m1", parts: [{ kind: "text", text }] },
+    }),
   transcript: (text) =>
     frame({ type: "transcript.text.delta", delta: text }) + frame({ type: "transcript.text.done", text }),
 };
@@ -137,6 +145,17 @@ const ROUTES: Record<string, Route> = {
     path: (name) => `/passthrough/${name}/chat/completions`,
     body: chatBody,
   },
+  a2a: {
+    stream: "a2a",
+    provider: "openai",
+    path: (name) => `/a2a/${name}`,
+    body: () => ({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "message/stream",
+      params: { message: { role: "user", messageId: "u1", parts: [{ kind: "text", text: "hello" }] } },
+    }),
+  },
 };
 
 const MODES = {
@@ -161,6 +180,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
   let service: Server | undefined;
   /** What the screening service was asked; it never answers. */
   const asked: string[] = [];
+  const keyIds: Record<string, string> = {};
 
   const listen = async (reply: (path: string, res: ServerResponse, body: string) => void) => {
     const server = createServer((req, res) => {
@@ -249,26 +269,36 @@ export async function checkOutput(ctx) {
         api_base: provider === "anthropic" ? base : `${base}/v1`,
         ...(provider === "gemini" ? { apis: { gemini: { base: `${base}/v1beta` } } } : {}),
       });
-      const target =
-        route.startsWith("passthrough")
-          ? {
-              type: "passthrough_route",
-              ...(await seed.createPassthroughRoute({
-                name,
-                path_prefix: `/passthrough/${name}`,
-                target_url: `${base}/v1`,
-                provider_key_id: pk.id,
-              })),
-            }
-          : {
-              type: "model",
-              ...(await seed.createModel({
-                display_name: name,
-                provider: provider === "gemini" ? "openai" : provider,
-                model_name: "m",
-                provider_key_id: pk.id,
-              })),
-            };
+      if (route.startsWith("passthrough")) {
+        await seed.createPassthroughRoute({
+          name,
+          path_prefix: `/passthrough/${name}`,
+          target_url: `${base}/v1`,
+          provider_key_id: pk.id,
+        });
+      } else if (route === "a2a") {
+        await seed.update("a2a_agents", randomUUID(), {
+          name,
+          url: `${base}/a2a`,
+          protocol_version: "0.3",
+          auth_type: "none",
+          enabled: true,
+        });
+      } else {
+        await seed.createModel({
+          display_name: name,
+          provider: provider === "gemini" ? "openai" : provider,
+          model_name: "m",
+          provider_key_id: pk.id,
+        });
+      }
+      const key = await seed.createApiKey({
+        key_hash: sha256(keyOf(name)),
+        allowed_models: ["*"],
+        allowed_routes: ["*"],
+        allowed_agents: ["*"],
+      });
+      keyIds[name] = key.id;
       // The higher number runs first.
       for (const [guardrail_id, priority] of [
         [found.id, 200],
@@ -276,15 +306,16 @@ export async function checkOutput(ctx) {
       ]) {
         await seed.update("guardrail_attachments", randomUUID(), {
           guardrail_id,
-          scope_type: target.type,
-          scope_id: target.id,
+          scope_type: "api_key",
+          scope_id: key.id,
           priority,
         });
       }
     }
 
-    await seed.createApiKey({ key_hash: sha256(CALLER), allowed_models: ["*"], allowed_routes: ["*"] });
-    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    const gate = "sk-end-check-gate";
+    await seed.createApiKey({ key_hash: sha256(gate), allowed_models: ["*"] });
+    const proxy = new ProxyClient(app.proxyUrl, gate);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
@@ -311,7 +342,7 @@ export async function checkOutput(ctx) {
         const res = await fetch(`${app!.proxyUrl}${path(name)}`, {
           method: "POST",
           headers: {
-            authorization: `Bearer ${CALLER}`,
+            authorization: `Bearer ${keyOf(name)}`,
             ...(payload instanceof FormData ? {} : { "content-type": "application/json" }),
           },
           body: payload instanceof FormData ? payload : JSON.stringify(payload),
@@ -321,12 +352,13 @@ export async function checkOutput(ctx) {
         for await (const bytes of res.body!) received += decoder.decode(bytes, { stream: true });
       })().catch(() => undefined);
       await waitConfigPropagation(async () => asked.some((text) => text.includes(textOf(name))));
+      if (status === "200") await waitConfigPropagation(async () => received.includes(textOf(name)));
       expect(received.includes(textOf(name))).toBe(status === "200");
       controller.abort();
       await reading;
 
       const rows = () =>
-        slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("requested_model") === name);
+        slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("api_key_id") === keyIds[name]);
       await waitConfigPropagation(async () => rows().length > 0);
       const [row, ...surplus] = rows();
       expect(surplus).toEqual([]);

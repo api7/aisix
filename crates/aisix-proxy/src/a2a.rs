@@ -177,7 +177,8 @@ struct A2aStreamProgress {
     downstream_ttfb: Option<Duration>,
     /// Events relayed downstream.
     event_count: u32,
-    /// Set when the upstream stream ends — exhausted or faulted. Still false
+    /// Set when the upstream stream ends — exhausted with nothing held back,
+    /// or faulted. Still false
     /// when the guard drops means the generator was cancelled underneath us,
     /// which is a caller that hung up mid-task.
     reached_end: bool,
@@ -910,7 +911,13 @@ async fn dispatch_stream(
                     broken = Some(a2a_error_envelope(rpc_id.clone(), &err.client_message()));
                     false
                 }
-                None => false,
+                None => {
+                    // Everything relayed live is with the caller already: one
+                    // that leaves during the check below abandoned nothing.
+                    guard.call.stream.reached_end |=
+                        guard.output.as_ref().is_none_or(|relay| !relay.holds_back());
+                    false
+                }
             };
             let failed = guard.failure.is_some();
             let mut step = match (guard.output.as_mut(), arrived) {

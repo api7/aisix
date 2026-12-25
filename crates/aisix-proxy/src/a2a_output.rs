@@ -455,6 +455,11 @@ impl OutputRelay {
         }
     }
 
+    /// Whether events wait for their checks instead of going out live.
+    pub(crate) fn holds_back(&self) -> bool {
+        !matches!(self.mode, Mode::Observe(_) | Mode::Live)
+    }
+
     /// Whether the output hook has judged anything of this answer.
     pub(crate) fn ran(&self) -> bool {
         self.ran || matches!(&self.mode, Mode::Window(w) if w.scanned())
