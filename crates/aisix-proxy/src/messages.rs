@@ -4328,19 +4328,22 @@ fn update_anthropic_usage(
                     acc.service_tier = Some(tier);
                 }
                 if let Some(t) = usage.get("input_tokens").and_then(Value::as_u64) {
-                    acc.prompt_tokens = t as u32;
+                    acc.prompt_tokens = acc.prompt_tokens.max(t as u32);
                     acc.input_tokens_reported = true;
                 }
-                if let Some(t) = usage
+                // The split belongs to the count it came with.
+                let created = usage
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
-                {
-                    acc.cache_creation_tokens = t as u32;
+                    .unwrap_or(0) as u32;
+                if created >= acc.cache_creation_tokens {
+                    acc.cache_creation_tokens = created;
+                    acc.cache_creation_ttl = aisix_gateway::CacheCreationTtl::from_anthropic(
+                        usage.get("cache_creation"),
+                    );
                 }
-                acc.cache_creation_ttl =
-                    aisix_gateway::CacheCreationTtl::from_anthropic(usage.get("cache_creation"));
                 if let Some(t) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                    acc.cache_read_tokens = t as u32;
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(t as u32);
                 }
                 // message_start carries an initial output_tokens (often
                 // 1); take it as a floor — message_delta supersedes with
@@ -5924,6 +5927,28 @@ fn emit_access_log(
 #[cfg(test)]
 mod stream_failure_tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_message_start_never_lowers_a_count() {
+        let mut usage = AnthropicStreamUsage::default();
+        for (input, created, read) in [(100, 20, 30), (1, 2, 3)] {
+            let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+                "input_tokens": input,
+                "cache_creation_input_tokens": created,
+                "cache_creation": {"ephemeral_1h_input_tokens": created},
+                "cache_read_input_tokens": read,
+            }}});
+            update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
+        }
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_creation_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 30);
+        let first = serde_json::json!({"ephemeral_1h_input_tokens": 20});
+        assert_eq!(
+            usage.cache_creation_ttl,
+            aisix_gateway::CacheCreationTtl::from_anthropic(Some(&first))
+        );
+    }
 
     /// Anthropic's in-band `error` event is the stream's failure, at the
     /// status its error type documents; one whose body does not parse is

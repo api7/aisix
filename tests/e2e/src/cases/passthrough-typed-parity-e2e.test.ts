@@ -228,6 +228,8 @@ const ANSWERS: Record<string, Answer> = {
       { object: "text", text: FORBIDDEN },
     ],
   }),
+  "nested-images": json({ created: 0, data: [{ b64_json: { text: FORBIDDEN } }] }),
+  "nested-embeddings": json({ object: "list", data: [{ object: "embedding", index: 0, embedding: { text: FORBIDDEN } }] }),
   "raw-forbidden-images": json({ created: 0, data: [{ url: "https://img.test/a.png", revised_prompt: FORBIDDEN }] }),
   "error-503": (res) =>
     res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify(answerBody("chat"))),
@@ -269,6 +271,8 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   let moderation: Server | undefined;
   let moderationAsked: () => void = () => {};
   let keys = 0;
+  /** Every request whose event a test read. */
+  const readIds = new Set<string>();
   const pkIds: Record<string, string> = {};
 
   const listen = async (server: Server): Promise<string> => {
@@ -396,12 +400,23 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       signal,
     });
 
+  /** Read `res` until `text` has arrived. */
+  const readUntil = async (res: Response, text: string) => {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    for (let seen = ""; !seen.includes(text); ) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error(`the stream ended without ${text}`);
+      seen += decoder.decode(value, { stream: true });
+    }
+  };
+
   /** The one usage event of the request `res` answered. */
   const eventOf = async (res: Response): Promise<Event> => {
     const id = res.headers.get("x-aisix-request-id")!;
     expect(id).toBeTruthy();
     const log = await waitForDatadogLog(dd, (l) => l["aisix.request_id"] === id, `request ${id}`);
-    expect(dd.logs.filter((l) => l["aisix.request_id"] === id)).toHaveLength(1);
+    readIds.add(id);
     return Object.fromEntries(
       Object.entries(log).map(([k, v]) => [SPELLED[k] ?? k.replace(/^aisix\./, ""), v]),
     );
@@ -519,7 +534,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       const path = `/open/${answer}${PATHS[protocol]}`;
       const abort = new AbortController();
       const res = await post(path, requestBody(protocol, "unregistered", true), key, abort.signal);
-      await res.body!.getReader().read();
+      await readUntil(res, "regional");
       abort.abort();
       const event = await eventOf(res);
       expect(event.status_code).toBe(499);
@@ -564,6 +579,8 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["unknown-shape", "images"],
     ["unknown-shape", "embeddings"],
     ["mixed-embeddings", "embeddings"],
+    ["nested-embeddings", "embeddings"],
+    ["nested-images", "images"],
   ] as [string, Protocol][]) {
     test(`a ${protocol} call answered with ${answer} is still judged unreadable`, async (ctx) => {
       if (!app) return ctx.skip();
@@ -641,10 +658,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     if (!app) return ctx.skip();
     const abort = new AbortController();
     const res = await post(`/open/done-chat${PATHS.chat}`, requestBody("chat", "m-done", true), CALLER, abort.signal);
-    const reader = res.body!.getReader();
-    for (let text = ""; !text.includes("[DONE]"); ) {
-      text += new TextDecoder().decode((await reader.read()).value);
-    }
+    await readUntil(res, "[DONE]");
     abort.abort();
     const event = await eventOf(res);
     expect(event.status_code).toBe(200);
@@ -661,6 +675,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     await asked;
     abort.abort();
     const log = await waitForDatadogLog(dd, (l) => l["aisix.requested_model"] === "m-left", "the abandoned call");
+    readIds.add(log["aisix.request_id"] as string);
     expect(log).toMatchObject({
       "http.response.status_code": 499,
       "aisix.error_class": "client_disconnected",
@@ -668,7 +683,6 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       "gen_ai.usage.input_tokens": 11,
       "gen_ai.usage.output_tokens": 7,
     });
-    expect(dd.logs.filter((l) => l["aisix.requested_model"] === "m-left")).toHaveLength(1);
   });
 
   test("an answer that cannot be read to its end keeps its model and provider key", async (ctx) => {
@@ -682,5 +696,15 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       passthrough_route_name: "pt-parity-open",
     });
     expect(Boolean(event.usage_estimated)).toBe(false);
+  });
+
+  // Last: a duplicate may arrive after the event a test waited for.
+  test("every request above was recorded once", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = [...readIds];
+    // Whatever was emitted before this call's event has arrived with it.
+    await relay("open", "usage-chat", "chat");
+    const counts = before.map((id) => dd.logs.filter((l) => l["aisix.request_id"] === id).length);
+    expect(counts).toEqual(before.map(() => 1));
   });
 });

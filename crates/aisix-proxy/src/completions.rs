@@ -1042,6 +1042,14 @@ impl crate::token_estimate::StreamReader for CompletionStreamReader {
         if !estimate {
             self.estimate.disable();
         }
+        // A client that received nothing is billed the prompt alone, as on
+        // the other streams.
+        if let Some(usage) = self.usage.as_mut().filter(|_| !delivered) {
+            usage.completion_tokens = 0;
+            usage.reasoning_tokens = 0;
+            usage.upstream_total_tokens = 0;
+            usage.total_tokens = usage.prompt_tokens;
+        }
         let inputs = Self::estimate_inputs(self.usage.as_ref(), &self.output, delivered);
         let filled = self.estimate.fill(inputs);
         let usage = self.usage.unwrap_or_default();

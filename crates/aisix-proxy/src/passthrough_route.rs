@@ -3782,66 +3782,96 @@ fn try_buffered_response_guardrail_text(
 
 /// The text of a standard embeddings or image answer: the prompts the model
 /// rewrote for its images, and otherwise none, because vectors and images are
-/// nothing an output guardrail reads. `None` when `body` is neither answer; a
-/// field they do not define, or one sent twice, makes it neither.
+/// nothing an output guardrail reads. `None` when `body` is neither answer: a
+/// field they do not define, one sent twice, or one whose value is not what
+/// they define may hold text.
 fn media_answer_text(body: &[u8]) -> Option<String> {
-    use serde::de::IgnoredAny;
-    #[allow(dead_code)]
+    use serde_json::value::RawValue;
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Answer {
-        data: Vec<Item>,
-        #[serde(default)]
-        object: Option<String>,
-        #[serde(default)]
-        id: IgnoredAny,
-        #[serde(default)]
-        created: IgnoredAny,
-        #[serde(default)]
-        model: IgnoredAny,
-        #[serde(default)]
-        usage: IgnoredAny,
-        #[serde(default)]
-        provider: IgnoredAny,
-        #[serde(default)]
-        background: IgnoredAny,
-        #[serde(default)]
-        output_format: IgnoredAny,
-        #[serde(default)]
-        quality: IgnoredAny,
-        #[serde(default)]
-        size: IgnoredAny,
+    struct Answer<'a> {
+        #[serde(borrow)]
+        data: Vec<Item<'a>>,
+        #[serde(default, borrow)]
+        object: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        id: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        created: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        model: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        usage: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        provider: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        background: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        output_format: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        quality: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        size: Option<&'a RawValue>,
     }
-    #[allow(dead_code)]
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Item {
+    struct Item<'a> {
         #[serde(default)]
         object: Option<String>,
-        #[serde(default)]
-        index: IgnoredAny,
-        #[serde(default)]
-        embedding: Option<IgnoredAny>,
-        #[serde(default)]
-        b64_json: Option<IgnoredAny>,
-        #[serde(default)]
-        url: Option<IgnoredAny>,
+        #[serde(default, borrow)]
+        index: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        embedding: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        b64_json: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        url: Option<&'a RawValue>,
         #[serde(default)]
         revised_prompt: Option<String>,
         // Azure OpenAI's moderation verdicts.
-        #[serde(default)]
-        content_filter_results: IgnoredAny,
-        #[serde(default)]
-        prompt_filter_results: IgnoredAny,
-        #[serde(default)]
-        size: IgnoredAny,
+        #[serde(default, borrow)]
+        content_filter_results: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        prompt_filter_results: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        size: Option<&'a RawValue>,
     }
-    let answer = serde_json::from_slice::<Answer>(body).ok()?;
-    let embeddings = |item: &Item| {
-        item.embedding.is_some() && item.object.as_deref().is_none_or(|o| o == "embedding")
+    let answer = serde_json::from_slice::<Answer<'_>>(body).ok()?;
+    let labels = [
+        answer.object,
+        answer.id,
+        answer.created,
+        answer.model,
+        answer.provider,
+        answer.background,
+        answer.output_format,
+        answer.quality,
+        answer.size,
+    ];
+    let item_metadata = |item: &Item<'_>| {
+        [item.index, item.size].into_iter().all(is_label)
+            && [item.content_filter_results, item.prompt_filter_results]
+                .into_iter()
+                .all(|v| has_no_text_but(v, is_label_text))
     };
-    let image = |item: &Item| item.b64_json.is_some() || item.url.is_some();
+    let embeddings = |item: &Item<'_>| {
+        item.object.as_deref().is_none_or(|o| o == "embedding")
+            && item.revised_prompt.is_none()
+            && item.b64_json.is_none()
+            && item.url.is_none()
+            && item.embedding.is_some_and(is_vector)
+    };
+    let image = |item: &Item<'_>| {
+        item.object.as_deref().is_none_or(|o| o == "image")
+            && item.embedding.is_none()
+            && (item.b64_json.is_some() || item.url.is_some())
+            && item.b64_json.is_none_or(is_base64)
+            && item.url.is_none_or(is_url)
+    };
     let standard = !answer.data.is_empty()
+        && labels.into_iter().all(is_label)
+        && has_no_text_but(answer.usage, |_| false)
+        && answer.data.iter().all(item_metadata)
         && (answer.data.iter().all(embeddings) || answer.data.iter().all(image));
     standard.then(|| {
         let prompts = answer.data.into_iter().filter_map(|i| i.revised_prompt);
@@ -3849,36 +3879,99 @@ fn media_answer_text(body: &[u8]) -> Option<String> {
     })
 }
 
+/// A name or an enumerated value, such as a model id or `1024x1024`: nothing
+/// that reads as a sentence.
+fn is_label_text(text: &str) -> bool {
+    text.len() <= 256
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:/@+".contains(&b))
+}
+
+/// Whether a field is left out, a number, a boolean or a label.
+fn is_label(value: Option<&serde_json::value::RawValue>) -> bool {
+    value.is_none_or(|v| !v.get().starts_with(['{', '['])) && has_no_text_but(value, is_label_text)
+}
+
+/// Whether every string in `value` passes `allowed`.
+fn has_no_text_but(value: Option<&serde_json::value::RawValue>, allowed: fn(&str) -> bool) -> bool {
+    fn walk(value: &serde_json::Value, allowed: fn(&str) -> bool) -> bool {
+        match value {
+            serde_json::Value::String(text) => allowed(text),
+            serde_json::Value::Array(items) => items.iter().all(|v| walk(v, allowed)),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .all(|(key, v)| is_label_text(key) && walk(v, allowed)),
+            _ => true,
+        }
+    }
+    value.is_none_or(|v| serde_json::from_str(v.get()).is_ok_and(|v| walk(&v, allowed)))
+}
+
+fn is_base64(value: &serde_json::value::RawValue) -> bool {
+    serde_json::from_str::<std::borrow::Cow<'_, str>>(value.get()).is_ok_and(|text| {
+        text.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b))
+    })
+}
+
+fn is_url(value: &serde_json::value::RawValue) -> bool {
+    serde_json::from_str::<String>(value.get()).is_ok_and(|text| {
+        ["http://", "https://", "data:image/"]
+            .iter()
+            .any(|scheme| text.starts_with(scheme))
+            && !text.contains(char::is_whitespace)
+    })
+}
+
+/// An embedding: numbers, or their bytes in base64.
+fn is_vector(value: &serde_json::value::RawValue) -> bool {
+    let raw = value.get();
+    (raw.starts_with('[') && !raw.contains(['"', '{'])) || is_base64(value)
+}
+
 /// Whether `payload` is one event of a streamed image answer, which carries
 /// no text.
 fn image_event_has_no_text(payload: &[u8]) -> bool {
-    use serde::de::IgnoredAny;
-    #[allow(dead_code)]
+    use serde_json::value::RawValue;
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Event {
+    struct Event<'a> {
         #[serde(rename = "type")]
         kind: String,
-        b64_json: IgnoredAny,
-        #[serde(default)]
-        created_at: IgnoredAny,
-        #[serde(default)]
-        partial_image_index: IgnoredAny,
-        #[serde(default)]
-        usage: IgnoredAny,
-        #[serde(default)]
-        background: IgnoredAny,
-        #[serde(default)]
-        output_format: IgnoredAny,
-        #[serde(default)]
-        quality: IgnoredAny,
-        #[serde(default)]
-        size: IgnoredAny,
+        #[serde(borrow)]
+        b64_json: &'a RawValue,
+        #[serde(default, borrow)]
+        created_at: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        partial_image_index: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        usage: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        background: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        output_format: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        quality: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        size: Option<&'a RawValue>,
     }
-    serde_json::from_slice::<Event>(payload).is_ok_and(|event| {
+    serde_json::from_slice::<Event<'_>>(payload).is_ok_and(|event| {
+        let labels = [
+            event.created_at,
+            event.partial_image_index,
+            event.background,
+            event.output_format,
+            event.quality,
+            event.size,
+        ];
         ["image_generation.", "image_edit."]
             .iter()
             .any(|family| event.kind.starts_with(family))
+            && is_label_text(&event.kind)
+            && labels.into_iter().all(is_label)
+            && has_no_text_but(event.usage, |_| false)
+            && is_base64(event.b64_json)
     })
 }
 
@@ -12412,6 +12505,56 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         assert!(s.take_rest().is_empty());
     }
 
+    #[test]
+    fn only_a_standard_media_answer_is_excused_from_the_text_scan() {
+        let vector =
+            serde_json::json!({"object": "embedding", "index": 0, "embedding": [0.1, -2e-3]});
+        let image = serde_json::json!({"b64_json": "iVBORw0KGgo="});
+        let with = |mut item: serde_json::Value, key: &str, value: serde_json::Value| {
+            item[key] = value;
+            serde_json::json!({"data": [item]})
+        };
+        let text = |v: &serde_json::Value| media_answer_text(v.to_string().as_bytes());
+        for standard in [
+            serde_json::json!({"object": "list", "model": "text-embedding-3", "data": [vector],
+                "usage": {"prompt_tokens": 3, "prompt_tokens_details": {"cached_tokens": 1}}}),
+            with(vector.clone(), "embedding", "zczMPQ==".into()),
+            serde_json::json!({"created": 1, "size": "1024x1024", "quality": "high", "data": [image]}),
+            with(
+                image.clone(),
+                "url",
+                "https://img.test/a.png?sig=a%2Bb".into(),
+            ),
+            with(image.clone(), "revised_prompt", serde_json::Value::Null),
+        ] {
+            assert_eq!(text(&standard).as_deref(), Some(""), "{standard}");
+        }
+        let nested = || serde_json::json!({"text": "a secret"});
+        for hiding in [
+            with(image.clone(), "b64_json", nested()),
+            with(image.clone(), "b64_json", "a secret".into()),
+            with(image.clone(), "url", nested()),
+            with(image.clone(), "url", "a secret".into()),
+            with(image.clone(), "size", nested()),
+            with(image.clone(), "revised_prompt", nested()),
+            with(image.clone(), "content_filter_results", nested()),
+            with(vector.clone(), "embedding", nested()),
+            with(vector.clone(), "embedding", serde_json::json!(["secret"])),
+            with(vector.clone(), "index", "a secret".into()),
+            serde_json::json!({"data": [image], "usage": {"text": "secret"}}),
+            serde_json::json!({"data": [image], "model": "a secret"}),
+            serde_json::json!({"data": [image], "id": {"text": "secret"}}),
+        ] {
+            assert_eq!(text(&hiding), None, "{hiding}");
+        }
+        let event = |b64: serde_json::Value| {
+            let event = serde_json::json!({"type": "image_generation.completed", "b64_json": b64});
+            image_event_has_no_text(event.to_string().as_bytes())
+        };
+        assert!(event("iVBORw0KGgo=".into()));
+        assert!(!event(nested()));
+    }
+
     /// An error frame spends no estimate, whatever envelope it comes in, and
     /// a `usage` without a count is no report.
     #[tokio::test]
@@ -12431,6 +12574,24 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 assert!(!record.reader.reported());
             }
             assert!(record.estimable());
+        }
+    }
+
+    /// A stream that reached nobody bills its prompt alone.
+    #[tokio::test]
+    async fn an_undelivered_completions_stream_bills_no_completion() {
+        let request = Bytes::from_static(br#"{"prompt":"hi"}"#);
+        for (delivered, completion) in [(false, 0), (true, 100)] {
+            let mut record = StreamRecord::new(Metering::Completions, "m", &request).unwrap();
+            record.observe(&serde_json::json!({
+                "choices": [{"text": "an answer"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 100, "total_tokens": 107}
+            }));
+            let record = record.reader.settle(delivered, true);
+            assert_eq!(record.usage.prompt_tokens, 7);
+            assert_eq!(record.usage.completion_tokens, completion);
+            assert_eq!(record.charged_tokens, u64::from(7 + completion));
+            assert!(!record.usage_estimated);
         }
     }
 
