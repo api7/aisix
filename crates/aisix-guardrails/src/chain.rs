@@ -698,7 +698,8 @@ fn record_execution(
 }
 
 /// What the sync mask rules of `guardrail` match in the segments that are
-/// forwarded as they are ([`SegmentRole::Unwritable`]); `None` when nothing.
+/// forwarded as they are ([`SegmentRole::Unwritable`]), each distinct one
+/// once, since a stream restates its tool calls; `None` when nothing.
 pub(crate) fn unwritable_mask_counts(
     guardrail: &dyn Guardrail,
     segments: &[ScanSegment],
@@ -713,8 +714,9 @@ pub(crate) fn unwritable_mask_counts(
         return None;
     }
     let mut counts = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
     for seg in segments {
-        if seg.role != crate::SegmentRole::Unwritable {
+        if seg.role != crate::SegmentRole::Unwritable || !seen.insert(seg.text.as_str()) {
             continue;
         }
         let r = if input {

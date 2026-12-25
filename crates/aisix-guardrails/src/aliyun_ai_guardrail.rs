@@ -361,15 +361,22 @@ impl AliyunAiGuardrail {
         }
         if let Some(masked) = map_rewrites(texts, &scanned) {
             let mut counts = std::collections::BTreeMap::new();
+            let mut unplaced = None;
             for chunk in scanned.iter().filter(|c| c.reply.suggestion == "mask") {
-                count_labels(&mut counts, &chunk.diag);
+                let to = if chunk.is_masked() {
+                    &mut counts
+                } else {
+                    unplaced.get_or_insert_default()
+                };
+                count_labels(to, &chunk.diag);
             }
+            self.warn_unplaced(unplaced.as_ref());
             return SegmentsOutcome {
                 verdict: GuardrailVerdict::Allow,
                 slot_counts: slot_labels(texts, &masked, &scanned),
-                masked: Some(masked),
+                masked: (masked != texts).then_some(masked),
                 counts,
-                unplaced: None,
+                unplaced,
                 monitor_hits: Vec::new(),
             };
         }
@@ -459,7 +466,8 @@ impl AliyunAiGuardrail {
                         self.row_name
                     )))
                 }
-                "mask" => match reply.rewrite_of(piece) {
+                "mask" => match reply.rewrite() {
+                    Some(rewrite) if rewrite == piece => masked[*i].push_str(piece),
                     Some(rewrite) => {
                         for d in &diag.detections {
                             if let Some(left) = found.get_mut(&d.label) {
@@ -487,14 +495,7 @@ impl AliyunAiGuardrail {
                 .map(|(label, left)| (label, u32::try_from(left).unwrap_or(u32::MAX)))
                 .collect()
         });
-        if let Some(unplaced) = &unplaced {
-            tracing::warn!(
-                guardrail_name = %self.row_name,
-                ?unplaced,
-                "aliyun AI guardrail asked to mask something in the texts together that it \
-                 does not mask in any one of them; releasing that part as it was",
-            );
-        }
+        self.warn_unplaced(unplaced.as_ref());
         let outcome = if rewrote {
             SegmentsOutcome::masked(masked, counts)
         } else {
@@ -503,6 +504,17 @@ impl AliyunAiGuardrail {
         SegmentsOutcome {
             unplaced,
             ..outcome
+        }
+    }
+
+    fn warn_unplaced(&self, unplaced: Option<&std::collections::BTreeMap<String, u32>>) {
+        if let Some(unplaced) = unplaced {
+            tracing::warn!(
+                guardrail_name = %self.row_name,
+                ?unplaced,
+                "aliyun AI guardrail asked to mask something and its rewrite of the text does \
+                 not mask it; releasing that part as it was",
+            );
         }
     }
 
@@ -793,17 +805,18 @@ struct CallReply {
 }
 
 impl CallReply {
-    /// The rewrite of `content`, when there is one and it changes something.
-    fn rewrite_of(&self, content: &str) -> Option<&str> {
-        self.desensitization
-            .as_deref()
-            .filter(|d| !d.is_empty() && *d != content)
+    /// The rewrite of what was submitted, when there is one. It may equal it,
+    /// which names nothing to mask.
+    fn rewrite(&self) -> Option<&str> {
+        self.desensitization.as_deref().filter(|d| !d.is_empty())
     }
 }
 
 /// Each segment's rewrite, read off the rewrite of the text they were joined
 /// into with line breaks. `None` when a chunk that asked for a mask came back
-/// without a rewrite, or with other line breaks than it was sent with.
+/// without a rewrite. For several texts also when one came back unchanged or
+/// with other line breaks than it was sent with, since each text on its own
+/// may tell more.
 fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String>> {
     let line_breaks = |text: &str| text.matches('\n').count();
     let mut rewritten = String::new();
@@ -812,8 +825,10 @@ fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String
             rewritten.push_str(&chunk.content);
             continue;
         }
-        let rewrite = chunk.reply.rewrite_of(&chunk.content)?;
-        if texts.len() > 1 && line_breaks(rewrite) != line_breaks(&chunk.content) {
+        let rewrite = chunk.reply.rewrite()?;
+        if texts.len() > 1
+            && (!chunk.is_masked() || line_breaks(rewrite) != line_breaks(&chunk.content))
+        {
             return None;
         }
         rewritten.push_str(rewrite);
@@ -851,7 +866,7 @@ fn slot_labels(
             let mut at = 0;
             for chunk in scanned {
                 let end = at + chunk.content.len();
-                if text != masked && chunk.reply.suggestion == "mask" && at < to && from < end {
+                if text != masked && chunk.is_masked() && at < to && from < end {
                     count_labels(&mut labels, &chunk.diag);
                 }
                 at = end;
@@ -878,6 +893,11 @@ struct ScannedChunk {
 }
 
 impl ScannedChunk {
+    /// Whether it came back with something in it masked.
+    fn is_masked(&self) -> bool {
+        self.reply.suggestion == "mask" && self.reply.rewrite().is_some_and(|r| r != self.content)
+    }
+
     /// A blank chunk, never submitted: it passes as it is.
     fn blank(content: String) -> Self {
         Self {
@@ -1823,6 +1843,36 @@ mod tests {
         let server = masking_service(Some("姓名\n【姓名】\n42")).await;
         let out = judged(&server, &["姓名", "张伟", "42"], true).await;
         assert_eq!(out.masked.unwrap(), ["姓名", "【姓名】", "42"]);
+    }
+
+    /// A rewrite equal to the text sent names nothing to mask.
+    #[tokio::test]
+    async fn an_unchanged_rewrite_releases_the_text() {
+        let left = Some([("1814".to_owned(), 1)].into());
+        for texts in [&["tel ***"][..], &["tel ***", "ok"]] {
+            let server = MockServer::builder().start().await;
+            struct R;
+            impl wiremock::Respond for R {
+                fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                    let body = percent_decode(&String::from_utf8_lossy(&request.body));
+                    let sent = ["tel ***\\nok", "tel ***"]
+                        .into_iter()
+                        .find(|t| body.contains(t));
+                    ResponseTemplate::new(200).set_body_json(match sent {
+                        Some(sent) => mask_body(Some(&sent.replace("\\n", "\n"))),
+                        None => suggestion_body("pass"),
+                    })
+                }
+            }
+            Mock::given(method("POST"))
+                .respond_with(R)
+                .mount(&server)
+                .await;
+            let out = judged(&server, texts, true).await;
+            assert_eq!(out.verdict, GuardrailVerdict::Allow, "{texts:?}");
+            assert!(out.masked.is_none() && out.counts.is_empty(), "{out:?}");
+            assert_eq!(out.unplaced, left, "{texts:?}");
+        }
     }
 
     /// The joined text's findings against those of each text, whose rewrite

@@ -2872,6 +2872,7 @@ mod tests {
         let chain = pii_chain("block", "mask").with_audit_log(Some(log.clone()));
         let segments = [
             seg("1234", Unwritable),
+            seg("1234", Unwritable),
             seg("5678", ScanOnly),
             seg("9999", Rewritable),
         ];

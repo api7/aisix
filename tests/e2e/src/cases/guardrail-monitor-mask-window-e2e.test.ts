@@ -53,7 +53,7 @@ const mask = (from: string) =>
      const segments = ctx.segments.map((s) => s.replaceAll("${from}", "[X]"));
      return segments.join() === ctx.segments.join() ? { action: "none" } : { action: "mask", segments };
    }`;
-const MONITORS = ["custom", "custom-wide", "custom-prefix", "custom-tool", "presidio", "custom-number"] as const;
+const MONITORS = ["custom", "custom-wide", "custom-prefix", "custom-tool", "presidio", "custom-number", "pii", "pii-tool", "pii-number"] as const;
 
 const pieces = (text: string) => text.match(/.{1,20}/gs)!;
 const sse = (events: unknown[]) => events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("");
@@ -224,6 +224,7 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
 
     const window = { stream_processing_mode: "window", window_size: 40, window_overlap_size: 0 };
     const custom = { kind: "custom", timeout_ms: 5000 };
+    const pii = { kind: "pii", ...window };
     const enforcing = {
       custom: { ...custom, ...window, script: `export function checkOutput() { return { action: "none" }; }` },
       aliyun: { kind: "aliyun_text_moderation", ...window, region: "cn-shanghai", endpoint: base, access_key_id: "ak", access_key_secret: "sk", risk_level_threshold: "high" },
@@ -243,6 +244,9 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
       presidio: { kind: "presidio", analyzer_url: base, anonymizer_url: base, entities: [{ type: "WHO", action: "mask" }], operator: "replace" },
       "custom-tool": { ...custom, script: mask(TOOL) },
       "custom-number": { ...custom, script: mask(String(NUMBER)) },
+      pii: { ...pii, custom_patterns: [{ name: "WHO", regex: "jane", action: "mask" }] },
+      "pii-tool": { ...pii, custom_patterns: [{ name: "TOOL", regex: TOOL, action: "mask" }] },
+      "pii-number": { ...pii, custom_patterns: [{ name: "NUM", regex: String(NUMBER), action: "mask" }] },
     };
     const create = async (rows: Record<string, Record<string, unknown>>, extra: Record<string, unknown>) =>
       Object.fromEntries(
@@ -314,7 +318,7 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
   /** What the row would have done to the one value in the response. */
   function expected(which: Case, enforcing: (typeof ENFORCING)[number], monitor: (typeof MONITORS)[number]) {
     // Neither a tool's name nor a number can be rewritten.
-    if (monitor === "custom-tool" || monitor === "custom-number") return which === "text" ? [] : ["would_mask_unsupported"];
+    if (monitor.endsWith("-tool") || monitor.endsWith("-number")) return which === "text" ? [] : ["would_mask_unsupported"];
     // Whether a window reads the text, or the check of what is still held.
     if (monitor === "custom-prefix" && which === "text") return [enforcing === "aliyun-wide" ? "would_mask" : "would_block"];
     // Beside the argument it changes the names and the number.
@@ -349,7 +353,7 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
             // `custom` counts the texts it changed, and the prefix is on all.
             const counts = hits.flatMap((h) => (h.action === "would_mask" && monitor !== "custom-prefix" ? Object.values(h.counts ?? {}) : []));
             // Two calls may be read apart, and each has the tool's name.
-            return { monitor, which, actions: monitor === "custom-tool" ? [...new Set(hits.map((h) => h.action))] : hits.map((h) => h.action), counts };
+            return { monitor, which, actions: monitor.endsWith("-tool") ? [...new Set(hits.map((h) => h.action))] : hits.map((h) => h.action), counts };
           }),
         );
         // The value is there once, so it is reported once.

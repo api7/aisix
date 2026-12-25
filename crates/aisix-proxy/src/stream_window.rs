@@ -46,7 +46,7 @@
 //! holds tool calls until the response ends, where the relay's segment pass
 //! masks them.
 //!
-//! A monitored member of such a kind (`WindowHold::observes_segments`) reads
+//! A monitored member judged by text (`WindowHold::observes_segments`) reads
 //! the same way, so it reports a mask as a mask: each channel's text on its
 //! own and tool calls in their parts. The relay's segment pass has it read
 //! what is held when the response ends, so its windows, and a last look at
@@ -58,8 +58,8 @@ use std::sync::Arc;
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::ChatResponse;
 use aisix_guardrails::{
-    Guardrail, GuardrailVerdict, RewriteSpan, ScanSegment, StreamOutputPolicy, StreamWindowMember,
-    WindowVouch,
+    Guardrail, GuardrailVerdict, RewriteSpan, ScanSegment, SegmentRole, StreamOutputPolicy,
+    StreamWindowMember, WindowVouch,
 };
 
 use crate::redact::RedactionCounts;
@@ -478,11 +478,13 @@ impl<K: Ord + Clone> WindowHold<K> {
             .fold(end, usize::min)
     }
 
-    /// Whether member `i` only observes and is of a kind that masks: over the
-    /// joined text, where no mask can be placed, it reports a block.
+    /// Whether member `i` only observes and is judged text by text: the
+    /// joined text does not say which part of it a mask can be placed on.
     fn observes_segments(&self, i: usize) -> bool {
         let m = &self.members[i];
-        !self.unmaskable && m.vouch == WindowVouch::Observes && m.guardrail.moderates_segments()
+        let g = &m.guardrail;
+        let by_text = g.moderates_segments() || g.checks_local_segments();
+        !self.unmaskable && m.vouch == WindowVouch::Observes && by_text
     }
 
     /// What member `i` scans next: each channel's text from where its next
@@ -641,9 +643,23 @@ impl<K: Ord + Clone> WindowHold<K> {
         let mut verdict = GuardrailVerdict::Allow;
         let texts = self.unread(i);
         if !texts.is_empty() {
-            let mut outcome = guardrail.moderate_output_window(&texts, stream_id).await;
-            hits.append(&mut outcome.monitor_hits);
-            verdict = outcome.verdict;
+            if guardrail.moderates_segments() {
+                let mut outcome = guardrail.moderate_output_window(&texts, stream_id).await;
+                hits.append(&mut outcome.monitor_hits);
+                verdict = outcome.verdict;
+            } else {
+                let segments: Vec<ScanSegment> = texts
+                    .into_iter()
+                    .map(|text| ScanSegment {
+                        text,
+                        role: SegmentRole::Rewritable,
+                        in_latest_turn: true,
+                    })
+                    .collect();
+                let (v, mut h) = guardrail.check_local_segments(&segments, false);
+                hits.append(&mut h);
+                verdict = v;
+            }
             let ends = self
                 .channels
                 .iter()
