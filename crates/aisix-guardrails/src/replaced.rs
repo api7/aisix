@@ -1,15 +1,17 @@
 //! Counting the values a service replaced, for a service that lists each
 //! distinct value once and returns the text rewritten, without positions.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// How many of each of `values`, distinct ones, `text` lost in `rewrite`.
 ///
 /// The two are read side by side: what differs has to be one of the values.
-/// The reading that replaces the fewest is taken, and of those the one with
-/// the shorter value first, since a value inside another is replaced alone
-/// when its surroundings are still there. When the difference is not made of
-/// `values` alone, each is counted by how much less often it occurs.
+/// The reading that leaves the most of `text` standing is taken, so that of a
+/// value and one inside it the inner one counts when its surroundings are
+/// still there, and of those the one with the fewest values. When the
+/// difference is not made of `values` alone, each is counted by how much less
+/// often it occurs.
 pub(crate) fn replaced(text: &str, rewrite: &str, values: &[&str]) -> Vec<u32> {
     if let Some(taken) = read(text, rewrite, values) {
         let mut counts = vec![0; values.len()];
@@ -29,7 +31,7 @@ pub(crate) fn replaced(text: &str, rewrite: &str, values: &[&str]) -> Vec<u32> {
 /// longer one.
 pub(crate) fn occurrences(text: &str, values: &[&str]) -> Vec<u32> {
     let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(values[i].len()));
+    order.sort_by_key(|&i| Reverse(values[i].len()));
     let mut text = text.to_owned();
     let mut counts = vec![0; values.len()];
     for i in order {
@@ -42,13 +44,23 @@ pub(crate) fn occurrences(text: &str, values: &[&str]) -> Vec<u32> {
     counts
 }
 
-/// Bounds the work on a rewrite that cannot be read, or in too many ways.
-const MAX_STEPS: usize = 4096;
+/// Bounds the work on a rewrite that can be read in too many ways, or in none.
+const MAX_TRIES: usize = 100_000;
 
-/// The value of each span of `text` that `rewrite` replaced, searched breadth
-/// first by the number of them.
+/// No replacement is longer than this, in characters, or has a line break.
+const MAX_REPLACEMENT: usize = 64;
+
+/// One reading up to `text[..i]` and `rewrite[..j]`.
+struct Step {
+    i: usize,
+    j: usize,
+    /// The value replaced last, and the step before it.
+    last: Option<(usize, usize)>,
+}
+
+/// The value of each span of `text` that `rewrite` replaced: a shortest path
+/// by the length replaced, then by the number of spans.
 fn read(text: &str, rewrite: &str, values: &[&str]) -> Option<Vec<usize>> {
-    // Where each value is, shortest first.
     let mut spans: Vec<(usize, usize, usize)> = values
         .iter()
         .enumerate()
@@ -57,45 +69,85 @@ fn read(text: &str, rewrite: &str, values: &[&str]) -> Option<Vec<usize>> {
                 .map(move |(start, v)| (start, start + v.len(), value))
         })
         .collect();
-    spans.sort_unstable_by_key(|(start, end, _)| (end - start, *start));
-    let starts: HashSet<usize> = spans.iter().map(|(start, ..)| *start).collect();
-    // How far both are read, and the step and value that led there.
-    let mut steps = vec![(0, 0, 0, None)];
-    let mut seen = HashSet::from([(0, 0)]);
-    let mut next = 0;
-    while let Some(&(i, j, _, _)) = steps.get(next) {
+    spans.sort_unstable();
+    // The last start of a span that a difference first seen at each place
+    // can be in; one at the end of the text is in a span that ends there.
+    let mut covered: Vec<Option<usize>> = vec![None; text.len() + 1];
+    for &(start, end, _) in &spans {
+        let to = end + usize::from(end == text.len());
+        covered[start..to].fill(Some(start));
+    }
+    let done = |i: usize, j: usize| i == text.len() && j == rewrite.len();
+    let read_on = |i: usize, j: usize| {
         let same = common_prefix(&text[i..], &rewrite[j..]);
-        let at = i + same;
-        if at == text.len() && j + same == rewrite.len() {
+        (i + same, j + same)
+    };
+    let mut steps = vec![Step {
+        i: 0,
+        j: 0,
+        last: None,
+    }];
+    let mut costs = HashMap::from([((0, 0), (0, 0))]);
+    let mut open = BinaryHeap::from([Reverse(((0, 0), 0))]);
+    let mut settled = HashSet::new();
+    let mut tries = 0;
+    while let Some(Reverse(((length, count), step))) = open.pop() {
+        let Step { i, j, .. } = steps[step];
+        if !settled.insert((i, j)) {
+            continue;
+        }
+        let (at, to) = read_on(i, j);
+        if done(at, to) {
             let mut taken = Vec::new();
-            while let (_, _, from, Some(value)) = steps[next] {
+            let mut last = steps[step].last;
+            while let Some((value, before)) = last {
                 taken.push(value);
-                next = from;
+                last = steps[before].last;
             }
             return Some(taken);
         }
         for &(start, end, value) in &spans {
-            // It covers the first difference.
             if start < i || start > at || end < at || (end == at && at < text.len()) {
                 continue;
             }
+            let cost = (length + end - start, count + 1);
             let from = j + (start - i);
-            let after = text[end..].chars().next();
-            let ends = rewrite[from..]
-                .char_indices()
-                .filter(|(_, c)| after == Some(*c) || (after.is_some() && starts.contains(&end)))
-                .map(|(k, _)| from + k)
-                .chain(after.is_none().then_some(rewrite.len()));
+            let replacement = rewrite[from..]
+                .chars()
+                .take(MAX_REPLACEMENT)
+                .take_while(|c| *c != '\n');
+            let mut k = from;
+            let ends = std::iter::once(from).chain(replacement.map(|c| {
+                k += c.len_utf8();
+                k
+            }));
+            // What follows is there, or is replaced as well.
+            let next = text[end..].chars().next();
+            let adjacent = covered[end].is_some_and(|start| start == end);
             for k in ends {
-                if seen.insert((end, k)) {
-                    if seen.len() > MAX_STEPS {
-                        return None;
-                    }
-                    steps.push((end, k, next, Some(value)));
+                if !adjacent && rewrite[k..].chars().next() != next {
+                    continue;
+                }
+                tries += 1;
+                if tries > MAX_TRIES {
+                    return None;
+                }
+                let (at, to) = read_on(end, k);
+                if !done(at, to) && covered[at].is_none_or(|start| start < end) {
+                    continue;
+                }
+                let best = costs.entry((end, k)).or_insert((usize::MAX, 0));
+                if cost < *best {
+                    *best = cost;
+                    open.push(Reverse((cost, steps.len())));
+                    steps.push(Step {
+                        i: end,
+                        j: k,
+                        last: Some((value, step)),
+                    });
                 }
             }
         }
-        next += 1;
     }
     None
 }
@@ -175,6 +227,13 @@ mod tests {
                 &["北京市", "朝阳区", "北京市朝阳区"],
                 &[0, 0, 1],
             ),
+            // Its parts, with what is between them still there.
+            (
+                "住北京市 朝阳区。",
+                "住【地址】 【地址】。",
+                &["北京市", "朝阳区", "北京市 朝阳区"],
+                &[1, 1, 0],
+            ),
             // The replacement has what follows the value in it.
             ("a@x.cn a@x.cn", "[E MAIL] a@x.cn", &["a@x.cn"], &[1]),
             // Nothing replaced.
@@ -183,6 +242,23 @@ mod tests {
             ("Ann a@x.cn, a@x.cn", "[N] [E], [E]", &["a@x.cn"], &[2]),
         ] {
             assert_eq!(replaced(text, rewrite, values), counts, "{text}");
+        }
+    }
+
+    /// A text of the largest size one call takes, dense with values.
+    #[test]
+    fn the_inner_value_is_told_in_a_long_text() {
+        for end in ["\n", " "] {
+            let (mut text, mut rewrite) = (String::new(), String::new());
+            let mails: Vec<String> = (0..80).map(|i| format!("138123456{i:02}@qq.com")).collect();
+            for mail in &mails {
+                text += &format!("{mail}{end}");
+                rewrite += &format!("【手机号（中国内地）】@qq.com{end}");
+            }
+            let mut values: Vec<&str> = mails.iter().map(String::as_str).collect();
+            values.extend(mails.iter().map(|m| &m[..11]));
+            let counts = replaced(&text, &rewrite, &values);
+            assert_eq!(counts, [[0; 80], [1; 80]].concat());
         }
     }
 
