@@ -1083,10 +1083,14 @@ async fn a_bypassed_surface_reports_the_bypass() {
 const MASKED_TEXT: &str = "write to jane@example.com";
 
 /// [`fixture`] with [`MASKED_TEXT`] where the surface takes caller text it
-/// can rewrite; `None` where it has no such place.
+/// can rewrite; `None` where it has no such place. One place only, so the
+/// expected count is the same everywhere.
 async fn fixture_with_text(surface: &str) -> Option<Request<Body>> {
-    // Neither jobs body is ever rewritten: a mask there refuses instead.
-    if matches!(surface, "/v1/batches" | "/v1/fine_tuning/jobs") {
+    // None of these bodies is ever rewritten, so no mask is ever applied.
+    if matches!(
+        surface,
+        "/v1/batches" | "/v1/fine_tuning/jobs" | "/v1/videos"
+    ) {
         return None;
     }
     let (parts, body) = fixture(surface)?.into_parts();
@@ -1115,9 +1119,7 @@ async fn fixture_with_text(surface: &str) -> Option<Request<Body>> {
             }},
         })
         .to_string(),
-        _ => body
-            .replace(r#""""#, &format!(r#""{MASKED_TEXT}""#))
-            .replace(r#""a cat""#, &format!(r#""{MASKED_TEXT}""#)),
+        _ => body.replacen(r#""""#, &format!(r#""{MASKED_TEXT}""#), 1),
     };
     assert!(body.contains(MASKED_TEXT), "{surface}: no text placed");
     Some(Request::from_parts(parts, Body::from(body)))

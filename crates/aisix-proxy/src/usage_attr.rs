@@ -2455,8 +2455,7 @@ mod tests {
             ] {
                 // The cancel emitter's literals spread `base_event`, which is
                 // itself a literal this scan reads.
-                let inherited =
-                    block.contains("..base_event(") && field != "guardrail_monitor_hits";
+                let inherited = block.contains("..base_event(");
                 if !inherited && !sets_field(block, field) {
                     missing.push(format!("{site} ({field})"));
                 }

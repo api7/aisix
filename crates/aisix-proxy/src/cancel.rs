@@ -178,8 +178,15 @@ pub(crate) fn emit(
             attempt_model: rec.target_model.clone(),
             error_class: rec.error_class.clone(),
             error_message: rec.error_message.clone(),
-            // `base_event` answers for the guardrails.
-            ..base_event(request_id, resolved, &ctx, &client, inbound_protocol, &pk)
+            ..base_event(
+                request_id,
+                resolved,
+                &ctx,
+                &client,
+                inbound_protocol,
+                &pk,
+                /* terminal */ false,
+            )
         };
         emit_one(
             state,
@@ -246,8 +253,6 @@ pub(crate) fn emit(
             })
         });
     let pk = ResolvedPk::resolve(&snap, &resolved.provider_key_id);
-    let audits = &ctx.guardrail_audits;
-    let enforced: Vec<_> = audits.iter().flat_map(|a| a.snapshot()).collect();
     let event = UsageEvent {
         // The target this request had committed to, in narrowing order: the
         // attempt above, else the last attempt that settled (the cancel
@@ -283,16 +288,15 @@ pub(crate) fn emit(
             .unwrap_or_default(),
         error_class: crate::CLIENT_DISCONNECTED_KIND.to_string(),
         error_message: phase.message().to_string(),
-        // Request-scoped, so on this terminal event only: the checks ran
-        // once, however many attempts followed them.
-        redacted_entity_counts: usage_attr::redaction_counts(&enforced),
-        guardrail_enforced_hits: enforced,
-        guardrail_monitor_hits: audits
-            .iter()
-            .flat_map(|a| a.monitor_hit_snapshot())
-            .collect(),
-        guardrail_scores: audits.iter().flat_map(|a| a.score_snapshot()).collect(),
-        ..base_event(request_id, resolved, &ctx, &client, inbound_protocol, &pk)
+        ..base_event(
+            request_id,
+            resolved,
+            &ctx,
+            &client,
+            inbound_protocol,
+            &pk,
+            /* terminal */ true,
+        )
     };
     let mut event = event;
     let mut dispatched = attempt.as_ref().is_some_and(|a| a.dispatched);
@@ -349,8 +353,14 @@ fn base_event(
     client: &ClientContext,
     inbound_protocol: &'static str,
     pk: &ResolvedPk<'_>,
+    // Whether this event ends the request. What the guardrails found is
+    // request-scoped, so the terminal event alone carries it: the checks ran
+    // once, however many attempts followed them.
+    terminal: bool,
 ) -> UsageEvent {
     let tags = pk.telemetry_tags();
+    let audits = || ctx.guardrail_audits.iter().filter(move |_| terminal);
+    let enforced: Vec<_> = audits().flat_map(|a| a.snapshot()).collect();
     let mut event = UsageEvent {
         request_id: request_id.to_string(),
         occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
@@ -380,6 +390,10 @@ fn base_event(
         a2a_method: ctx.route.a2a_method.clone(),
         a2a_operation: ctx.route.a2a_operation.clone(),
         applied_guardrails: applied_guardrails(ctx),
+        redacted_entity_counts: usage_attr::redaction_counts(&enforced),
+        guardrail_enforced_hits: enforced,
+        guardrail_monitor_hits: audits().flat_map(|a| a.monitor_hit_snapshot()).collect(),
+        guardrail_scores: audits().flat_map(|a| a.score_snapshot()).collect(),
         guardrail_bypassed_reason: ctx
             .guardrail_audits
             .iter()
