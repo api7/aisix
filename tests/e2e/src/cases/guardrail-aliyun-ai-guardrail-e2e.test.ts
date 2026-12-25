@@ -383,10 +383,13 @@ describe("aliyun AI guardrail e2e: MultiModalGuard suggestion drives the verdict
     expect(JSON.parse(messages[1].tool_calls[0].function.arguments)).toEqual({ note: "call [MASKED]", numbers });
     expect(aig!.requests.slice(callsBefore).filter((r) => r.service === "query_security_check_pro")).toHaveLength(1);
 
-    // A parameter name cannot be rewritten.
-    const refused = await send({ [MASK_MARKER]: 1 });
-    expect(refused.status).toBe(422);
-    expect(benignUpstream.receivedRequests).toHaveLength(sentBefore + 1);
+    // A parameter name cannot be rewritten: it goes out, the text beside it masked.
+    const released = await send({ [MASK_MARKER]: 1 });
+    expect(released.status, released.body).toBe(200);
+    expect(benignUpstream.receivedRequests).toHaveLength(sentBefore + 2);
+    const sent = JSON.parse(benignUpstream.receivedRequests.at(-1)!.body).messages;
+    expect(sent[0].content).toBe("line one\n\n[MASKED]");
+    expect(JSON.parse(sent[1].tool_calls[0].function.arguments)).toEqual({ [MASK_MARKER]: 1 });
   });
 
   test("streaming risky output → SSE error event, stable session/chat ids across windows", async (ctx) => {

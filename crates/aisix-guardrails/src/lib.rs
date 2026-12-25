@@ -875,6 +875,11 @@ pub struct SegmentsOutcome {
     /// The share of `counts` each slot of `masked` has, so that a mask that
     /// is not applied is not counted. Empty from a kind that cannot tell.
     pub slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    /// What a mask was asked for and not applied, by the names `counts`
+    /// uses (empty when the service does not say): the text goes out as it
+    /// was there, since a mask applies wherever it can be placed and
+    /// nowhere else. Reported as `mask_unsupported`.
+    pub unplaced: Option<std::collections::BTreeMap<String, u32>>,
     /// Monitor-mode observations made during this pass (what an
     /// `enforcement_mode: monitor` member WOULD have done). Callers merge
     /// them into the request's `guardrail_monitor_hits` telemetry.
@@ -897,6 +902,7 @@ impl SegmentsOutcome {
             masked: Some(masked),
             counts,
             slot_counts,
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
@@ -908,6 +914,7 @@ impl SegmentsOutcome {
             masked: None,
             counts: std::collections::BTreeMap::new(),
             slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
@@ -919,6 +926,7 @@ impl SegmentsOutcome {
             masked: None,
             counts: std::collections::BTreeMap::new(),
             slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
@@ -926,22 +934,12 @@ impl SegmentsOutcome {
     /// Settle what this outcome masks outside the writable slots, `marks[i]`
     /// saying what can be done with `texts[i]`:
     ///
-    /// - a changed [`SegmentRole::Label`] turns the whole outcome into a
-    ///   block, as [`SegmentRole::Label`] says a mask hit does. Nothing was
-    ///   masked then, so no count survives;
-    /// - a changed [`SegmentRole::ScanOnly`] or [`SegmentMark::signed`] text
-    ///   is forwarded as it was and its mask not counted, and an outcome that
-    ///   masked nothing else masked nothing.
+    /// a text that cannot be rewritten is forwarded as it was, and its mask
+    /// moves from `counts` to `unplaced`. An outcome that masked nothing else
+    /// masked nothing.
     ///
-    /// A mask misaligned with `texts` is left for the caller to refuse. The
-    /// block reason names the kind and never the text (#153).
-    fn settle_unwritable(
-        mut self,
-        texts: &[String],
-        marks: &[SegmentMark],
-        input: bool,
-        kind: &str,
-    ) -> Self {
+    /// A mask misaligned with `texts` is left for the caller to refuse.
+    fn settle_unwritable(mut self, texts: &[String], marks: &[SegmentMark]) -> Self {
         let Some(masked) = self
             .masked
             .as_mut()
@@ -954,29 +952,13 @@ impl SegmentsOutcome {
             if new == text {
                 continue;
             }
-            match mark.role {
-                SegmentRole::Rewritable | SegmentRole::Echo if !mark.signed => {}
-                SegmentRole::Label => {
-                    let side = if input { "input" } else { "output" };
-                    return Self {
-                        monitor_hits: self.monitor_hits,
-                        ..Self::from_verdict(GuardrailVerdict::block(format!(
-                            "{side} blocked by {kind} guardrail: it masks a field that cannot be masked"
-                        )))
-                    };
-                }
-                _ => {
-                    new.clone_from(text);
-                    reverted.push(i);
-                }
+            let writable = matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo);
+            if !writable || mark.signed {
+                new.clone_from(text);
+                reverted.push(i);
             }
         }
         if reverted.is_empty() {
-            return self;
-        }
-        if masked == texts {
-            self.masked = None;
-            self.counts.clear();
             return self;
         }
         let mut dropped = std::collections::BTreeMap::new();
@@ -984,6 +966,12 @@ impl SegmentsOutcome {
             if let Some(slot) = self.slot_counts.get_mut(i) {
                 Redaction::merge_counts(&mut dropped, &std::mem::take(slot));
             }
+        }
+        Redaction::merge_counts(self.unplaced.get_or_insert_default(), &dropped);
+        if masked == texts {
+            self.masked = None;
+            self.counts.clear();
+            return self;
         }
         // Counted from what is left rather than by subtraction: a service
         // may report one entity for the same value in two slots.
@@ -1011,14 +999,15 @@ pub(crate) const MAX_CONCURRENT_CALLS: usize = 8;
 pub enum SegmentRole {
     /// A slot the mask pass rewrites in place.
     Rewritable,
-    /// Judged but forwarded byte-identical, and a mask hit is forwarded
-    /// with it: a signed reasoning block (#1104), a tool name, a frame the
-    /// gateway never releases, or a body with no maskable slot.
+    /// Judged only, and a mask hit is not reported: a frame the gateway
+    /// never releases, or a text that another slot carries for the mask.
     ScanOnly,
-    /// An object key or a number of a structured payload (tool arguments,
-    /// tool results, `structuredContent`). Neither can be rewritten without
-    /// changing the payload's contract, so a mask hit on one blocks.
-    Label,
+    /// Judged and forwarded as it is: an object key or a number of a
+    /// structured payload, which cannot be rewritten without changing the
+    /// payload's contract, a tool name, signed reasoning (#1104), or a tool
+    /// result's values outside its standard fields. A mask hit is released
+    /// and reported as `mask_unsupported`.
+    Unwritable,
     /// A rewritable slot restating text another slot already carries — a
     /// Responses stream's aggregate events repeat its deltas. Rewritten
     /// and judged like [`Self::Rewritable`], counted once, as the mask
@@ -1340,8 +1329,8 @@ pub trait Guardrail: Send + Sync + 'static {
     /// all of them can be rewritten: `marks[i]` is what enforcement can do
     /// with `texts[i]`. A kind moderates them all alike through the hooks
     /// above; what it masks outside the writable slots is settled here, so
-    /// `masked` differs from `texts` on a writable slot only and a parameter
-    /// name or number a mask would change is a block.
+    /// `masked` differs from `texts` on a writable slot only and the rest of
+    /// the mask is `unplaced`.
     ///
     /// [`GuardrailChain`] overrides it to also apply each member's
     /// latest-turn window: a `latest_turn` member is offered the in-window
@@ -1359,7 +1348,7 @@ pub trait Guardrail: Send + Sync + 'static {
         } else {
             self.moderate_output_segments(texts).await
         };
-        outcome.settle_unwritable(texts, marks, input, self.name())
+        outcome.settle_unwritable(texts, marks)
     }
 
     // --- local segment checks (#1027) ---------------------------------------

@@ -21,11 +21,12 @@ import {
 // On every relay, both directions, buffered and streamed (`window` and
 // `buffer_full`), and on MCP tool calls:
 //   - a block verdict on a number or on a parameter name refuses;
-//   - a mask on a number refuses too: a number cannot be rewritten;
+//   - a mask on a number is not applied, since a number cannot be rewritten:
+//     the number goes out as it was, reported as mask_unsupported;
 //   - a mask on a string value goes out masked, beside an intact number;
-//   - a mask on the tool's name is dropped, and not counted;
-//   - monitor mode reports the same outcomes as would_block / would_mask, also
-//     for a stream too long for the gateway to keep a copy of.
+//   - a mask on the tool's name is not applied either, and reported the same;
+//   - monitor mode reports the same outcomes as would_block / would_mask /
+//     would_mask_unsupported, also for a stream too long for the gateway to keep a copy of.
 //
 // A Responses `custom` tool behind a chat upstream travels inside a wrapper
 // object the caller never sees, so the wrapper's parameter name is not read.
@@ -64,7 +65,7 @@ const PRESIDIO: Record<Rule, { type: string; action: string }> = {
   "mask-tool": { type: "TOOL", action: "mask" },
 };
 const RULES = Object.keys(CUSTOM) as Rule[];
-const REFUSES: Record<Rule, boolean> = { number: true, name: true, "mask-number": true, "mask-string": false, "mask-tool": false };
+const REFUSES: Record<Rule, boolean> = { number: true, name: true, "mask-number": false, "mask-string": false, "mask-tool": false };
 
 // Every guardrail row: `<kind>-<rule>-<variant>`.
 interface Row {
@@ -470,6 +471,8 @@ describe("text-by-text guardrails read tool-call arguments", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+  const enforced = (log: Map<string, string>) =>
+    (JSON.parse(log.get("guardrail_enforced_hits") || "[]") as Array<{ action: string }>).map((h) => h.action);
   const counts = (log: Map<string, string>) => JSON.parse(log.get("redacted_entity_counts") || "{}") as Record<string, number>;
 
   for (const row of [...wrapperRows, ...all.filter((r) => r.hook === "output" && r.rule === "mask-string")]) {
@@ -492,7 +495,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
 
   for (const surface of [...SURFACES, ...LONG]) {
     for (const row of all.filter((r) => r.hook === "output" && !r.monitor && !LONG.includes(surface))) {
-      const outcome = REFUSES[row.rule] ? "refuses the response" : row.rule === "mask-string" ? "masks the string only" : "changes nothing";
+      const outcome = REFUSES[row.rule] ? "refuses the response" : row.rule === "mask-string" ? "masks the string only" : "changes nothing and says so";
       test(`${surface.name} output: ${row.id} ${outcome}`, async (ctx) => {
         if (!app) return ctx.skip();
         const model = `${surface.name}.${row.id}`;
@@ -519,13 +522,15 @@ describe("text-by-text guardrails read tool-call arguments", () => {
           const masked = Object.values(counts(log));
           if (once) expect(masked).toEqual(row.rule === "mask-string" ? [1] : []);
           else expect(masked).toHaveLength(1);
+          if (REFUSES[row.rule]) continue;
+          expect(enforced(log)).toEqual([row.rule === "mask-string" ? "masked" : "mask_unsupported"]);
         }
       });
     }
 
     for (const row of all.filter((r) => r.monitor)) {
-      const observed = REFUSES[row.rule] ? "would_block" : row.rule === "mask-string" ? "would_mask" : undefined;
-      test(`${surface.name} output: ${row.id} reports ${observed ?? "nothing"}`, async (ctx) => {
+      const observed = REFUSES[row.rule] ? "would_block" : row.rule === "mask-string" ? "would_mask" : "would_mask_unsupported";
+      test(`${surface.name} output: ${row.id} reports ${observed}`, async (ctx) => {
         if (!app) return ctx.skip();
         const model = `${surface.name}.${row.id}`;
         for (const mode of surface.output) {
@@ -536,7 +541,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
         }
         for (const log of await logs(model, surface.output.length)) {
           const hits = JSON.parse(log.get("guardrail_monitor_hits") || "[]") as Array<{ action: string; counts?: Record<string, number> }>;
-          expect(hits.map((h) => h.action)).toEqual(observed ? [observed] : []);
+          expect(hits.map((h) => h.action)).toEqual([observed]);
           expect(JSON.stringify(hits)).not.toContain(String(NUMBER));
         }
       });
@@ -599,7 +604,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
   };
 
   for (const kind of ["custom", "presidio"]) {
-    for (const rule of ["number", "name", "mask-number"] as Rule[]) {
+    for (const rule of ["number", "name"] as Rule[]) {
       test(`mcp: ${kind}-${rule} refuses the tool call`, async (ctx) => {
         if (!app) return ctx.skip();
         const row = `${kind}-${rule}-input`;
@@ -617,15 +622,22 @@ describe("text-by-text guardrails read tool-call arguments", () => {
       expect(masked.content[0]?.text).toBe("t:ask [X]");
     });
 
-    test(`mcp: ${kind} refuses a result whose number it blocks or masks`, async (ctx) => {
+    test(`mcp: ${kind} releases a number it is to mask`, async (ctx) => {
       if (!app) return ctx.skip();
-      for (const rule of ["number", "mask-number"]) {
-        const row = `${kind}-${rule}-full`;
-        const refused = await callTool(row, "count", { n: NUMBER });
-        expect(refused.isError).toBe(true);
-        expect(refused.structuredContent).toBeUndefined();
-        expect((await callTool(row, "count", { n: 12 })).structuredContent).toEqual({ count: 12 });
-      }
+      const input = await callTool(`${kind}-mask-number-input`, "echo", { text: "hi", account_ref: NUMBER });
+      expect(input.isError).toBeFalsy();
+      expect(input.content[0]?.text).toBe("t:hi");
+      const output = await callTool(`${kind}-mask-number-full`, "count", { n: NUMBER });
+      expect(output.structuredContent).toEqual({ count: NUMBER });
+    });
+
+    test(`mcp: ${kind} refuses a result whose number it blocks`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const row = `${kind}-number-full`;
+      const refused = await callTool(row, "count", { n: NUMBER });
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toBeUndefined();
+      expect((await callTool(row, "count", { n: 12 })).structuredContent).toEqual({ count: 12 });
     });
   }
 });

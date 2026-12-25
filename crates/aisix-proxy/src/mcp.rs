@@ -1326,8 +1326,8 @@ async fn moderate_tool_arguments(
 /// Run the chain's segment-moderating members (custom scripts, Bedrock
 /// ANONYMIZE) over the string leaves `pred` selects (#1363), and after
 /// them the object keys and numbers under `structured` and the `fallback`
-/// text ([`result_fallback_text`]), which a mask cannot rewrite and so
-/// blocks on: collect the decoded slots with the
+/// text ([`result_fallback_text`]), which a mask cannot rewrite and leaves
+/// as they are: collect the decoded slots with the
 /// same byte-splice walker the write-back uses, moderate them in ONE
 /// chain pass, and splice the positionally aligned masked texts back.
 /// Every byte outside a masked span reaches the peer verbatim.
@@ -1371,7 +1371,7 @@ async fn moderate_selected_segments(
     for label in labels.into_iter().chain(fallback.iter().cloned()) {
         if seen.insert(label.clone()) {
             texts.push(label);
-            marks.push(mark(aisix_guardrails::SegmentRole::Label));
+            marks.push(mark(aisix_guardrails::SegmentRole::Unwritable));
         }
     }
     let mut outcome =
@@ -1463,9 +1463,8 @@ fn json_labels(v: &serde_json::Value) -> Vec<String> {
 /// tool call (#1027): every string leaf `pred` selects — collected by the
 /// byte-splice walker the mask write-back uses, so the judged slots and
 /// the rewritten slots are one set — plus every object key and number
-/// under `structured`, which have no write-back and so block on a mask hit.
-/// `fallback`, the content values of a tool result in no standard field
-/// ([`result_fallback_text`]), is judged scan-only.
+/// under `structured` and `fallback`, the content values of a tool result in
+/// no standard field ([`result_fallback_text`]), which have no write-back.
 fn check_local_json(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
@@ -1505,13 +1504,13 @@ fn check_local_json(
         segments.extend(
             json_labels(v)
                 .into_iter()
-                .map(|text| segment(text, SegmentRole::Label)),
+                .map(|text| segment(text, SegmentRole::Unwritable)),
         );
     }
     segments.extend(
         fallback
             .iter()
-            .map(|text| segment(text.clone(), SegmentRole::ScanOnly)),
+            .map(|text| segment(text.clone(), SegmentRole::Unwritable)),
     );
     aisix_guardrails::Guardrail::check_local_segments(chain, &segments, input)
 }
@@ -3434,7 +3433,7 @@ mod tests {
     /// A result with no standard text is read by its other content values,
     /// beside `structuredContent` names and numbers too, by the kinds that
     /// moderate text by text and by the local ones. A mask cannot be written
-    /// back there, so it blocks.
+    /// back there, so it is released and reported.
     #[tokio::test]
     async fn output_guardrail_reads_a_result_without_standard_text() {
         let script = |action: &str| {
@@ -3451,14 +3450,21 @@ mod tests {
             r#"return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll("SECRET", "[X]")) };"#,
         );
         let keyword = r#"{"name":"g","kind":"keyword","hook_point":"output","patterns":[{"kind":"literal","value":"SECRET"}]}"#;
+        let pii = r#"{"name":"g","kind":"pii","hook_point":"output","custom_patterns":[{"name":"s","regex":"SECRET","action":"mask"}]}"#;
         for structured in ["", r#","structuredContent":{"n":7}"#] {
             let body = |note: &str| {
                 format!(
                     r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"record","note":"{note}"}}]{structured}}}}}"#
                 )
             };
-            for guardrail in [&block, &mask, keyword] {
-                let chain = env_chain_with(guardrail);
+            for (guardrail, blocks) in [
+                (block.as_str(), true),
+                (keyword, true),
+                (&mask, false),
+                (pii, false),
+            ] {
+                let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+                let chain = env_chain_with(guardrail).with_audit_log(Some(log.clone()));
                 let read = |b: String| {
                     let chain = &chain;
                     async move {
@@ -3467,9 +3473,18 @@ mod tests {
                 };
                 assert_eq!(
                     read(body("a SECRET")).await,
-                    Some(Some("g".to_owned())),
+                    blocks.then(|| Some("g".to_owned())),
                     "{guardrail} {structured}"
                 );
+                let hits = log.snapshot();
+                let want = if blocks {
+                    "blocked"
+                } else {
+                    "mask_unsupported"
+                };
+                assert_eq!(hits.len(), 1, "{guardrail} {structured}: {hits:?}");
+                assert_eq!(hits[0].action, want, "{guardrail} {structured}");
+                assert!(blocks || hits[0].counts.values().eq([&1]), "{hits:?}");
                 assert_eq!(read(body("clean")).await, None, "{guardrail} {structured}");
             }
         }

@@ -845,8 +845,9 @@ impl BuildError {
 /// the strictest member).
 /// Monitor-hit action for a suppressed mask a real run would have applied.
 const ACTION_WOULD_MASK: &str = "would_mask";
-/// Monitor-hit action for a mask rule that matched at a call site with no
-/// channel to write a mask back: enforcing the rule would not mask either.
+/// Monitor-hit action for a mask of a text that cannot be rewritten, or at a
+/// call site with no channel to write one back: enforcing would not mask
+/// either.
 const ACTION_WOULD_MASK_UNSUPPORTED: &str = "would_mask_unsupported";
 
 struct MonitorGuardrail {
@@ -958,12 +959,16 @@ impl MonitorGuardrail {
             );
             hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK, outcome.counts));
         }
+        if let Some(counts) = outcome.unplaced {
+            hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK_UNSUPPORTED, counts));
+        }
         let verdict = self.observe_hit(hook, outcome.verdict, &mut hits);
         SegmentsOutcome {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
             slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: hits,
         }
     }
@@ -1146,6 +1151,11 @@ impl Guardrail for MonitorGuardrail {
                 );
             }
         }
+        if let Some(counts) =
+            crate::chain::unwritable_mask_counts(self.inner.as_ref(), segments, input)
+        {
+            hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK_UNSUPPORTED, counts));
+        }
         (verdict, hits)
     }
 
@@ -1188,7 +1198,7 @@ impl Guardrail for MonitorGuardrail {
     }
 
     /// The inner outcome as it is enforced, so a mask on a name or number is
-    /// observed as the block it would be.
+    /// observed as one that would not be applied.
     async fn moderate_marked_segments(
         &self,
         texts: &[String],
@@ -2437,9 +2447,8 @@ mod tests {
         assert_eq!(outcome.monitor_hits[0].action, "would_block");
     }
 
-    /// A mask lands on writable slots only: on a parameter name or number it
-    /// is a block (`would_block` under monitor), on a tool name it is dropped
-    /// and not counted.
+    /// A mask lands on writable slots only. On a parameter name, a number or
+    /// a tool name it is not applied, not counted as masked, and reported.
     #[tokio::test]
     async fn a_mask_outside_the_writable_slots_is_settled() {
         use crate::{SegmentMark, SegmentRole};
@@ -2451,17 +2460,17 @@ mod tests {
                 in_latest_turn: true,
             })
         };
-        let with_label = marks([
+        let some = marks([
             SegmentRole::Rewritable,
-            SegmentRole::Label,
-            SegmentRole::ScanOnly,
+            SegmentRole::Unwritable,
+            SegmentRole::Unwritable,
         ]);
-        let with_names = marks([
-            SegmentRole::Rewritable,
-            SegmentRole::ScanOnly,
-            SegmentRole::ScanOnly,
-        ]);
-        let names_only = [SegmentRole::ScanOnly; 3];
+        let none = marks([SegmentRole::Unwritable; 3]);
+        let hits = |out: &crate::SegmentsOutcome| {
+            let hits = out.monitor_hits.iter();
+            hits.map(|h| (h.action.clone(), h.counts["custom"]))
+                .collect::<Vec<_>>()
+        };
         for mode in ["block", "monitor"] {
             let table: ResourceTable<DomainGuardrail> = ResourceTable::default();
             table.insert(entry(
@@ -2475,39 +2484,45 @@ mod tests {
                 }))
                 .unwrap(),
             ));
-            let chain = build_chain_from_snapshot(&table, None, &GuardrailEmbedderSlot::none());
             for input in [true, false] {
-                let label = chain
-                    .moderate_marked_segments(&texts, &with_label, input, None)
+                let log = Arc::new(crate::GuardrailAuditLog::new());
+                let chain = build_chain_from_snapshot(&table, None, &GuardrailEmbedderSlot::none())
+                    .with_audit_log(Some(log.clone()));
+                let some = chain
+                    .moderate_marked_segments(&texts, &some, input, None)
                     .await;
-                let names = chain
-                    .moderate_marked_segments(&texts, &with_names, input, None)
-                    .await;
-                let nothing = chain
-                    .moderate_marked_segments(&texts, &marks(names_only), input, None)
-                    .await;
-                assert!(label.masked.is_none() && label.counts.is_empty());
-                if mode == "monitor" {
-                    assert_eq!(label.verdict, GuardrailVerdict::Allow);
-                    assert_eq!(label.monitor_hits[0].action, "would_block");
-                    assert_eq!(names.monitor_hits[0].action, "would_mask");
-                    assert_eq!(names.monitor_hits[0].counts["custom"], 1);
-                    assert!(names.masked.is_none());
-                    assert!(nothing.monitor_hits.is_empty());
-                    continue;
-                }
-                let GuardrailVerdict::Block { reason, .. } = &label.verdict else {
-                    panic!("{:?}", label.verdict);
+                let enforced = |log: &crate::GuardrailAuditLog| {
+                    log.snapshot()
+                        .into_iter()
+                        .map(|h| (h.action, h.counts["custom"]))
+                        .collect::<Vec<_>>()
                 };
-                assert!(!reason.contains("4711"), "{reason}");
-                assert_eq!(names.verdict, GuardrailVerdict::Allow);
-                assert_eq!(
-                    names.masked.unwrap(),
-                    ["key #", "4711", "find_4711"].map(str::to_owned)
-                );
-                assert_eq!(names.counts["custom"], 1);
-                assert_eq!(nothing.verdict, GuardrailVerdict::Allow);
-                assert!(nothing.masked.is_none() && nothing.counts.is_empty());
+                assert_eq!(some.verdict, GuardrailVerdict::Allow);
+                if mode == "monitor" {
+                    assert!(some.masked.is_none());
+                    let want = [("would_mask", 1), ("would_mask_unsupported", 2)];
+                    assert_eq!(hits(&some), want.map(|(a, n)| (a.to_owned(), n)));
+                    assert!(enforced(&log).is_empty());
+                } else {
+                    assert_eq!(
+                        some.masked.unwrap(),
+                        ["key #", "4711", "find_4711"].map(str::to_owned)
+                    );
+                    assert_eq!(some.counts["custom"], 1);
+                    let mut got = enforced(&log);
+                    got.sort();
+                    let want = [("mask_unsupported", 2), ("masked", 1)];
+                    assert_eq!(got, want.map(|(a, n)| (a.to_owned(), n)));
+                }
+                let none = chain
+                    .moderate_marked_segments(&texts, &none, input, None)
+                    .await;
+                assert_eq!(none.verdict, GuardrailVerdict::Allow);
+                assert!(none.masked.is_none() && none.counts.is_empty());
+                if mode == "monitor" {
+                    let want = vec![("would_mask_unsupported".to_owned(), 3)];
+                    assert_eq!(hits(&none), want);
+                }
             }
         }
     }
@@ -2848,52 +2863,50 @@ mod tests {
         assert_eq!(v, GuardrailVerdict::Allow);
     }
 
-    /// A mask rule that matches an object key has nowhere to write, so it
-    /// blocks; the same hit on a scan-only slot is forwarded (#1104).
+    /// A mask rule that matches an object key has nowhere to write: the key
+    /// is released, and the hit recorded.
     #[test]
-    fn a_mask_hit_on_a_key_blocks_but_not_on_a_scan_only_slot() {
-        use crate::SegmentRole::{Label, Rewritable, ScanOnly};
-        let chain = pii_chain("block", "mask");
-        assert!(chain
-            .check_local_segments(&[seg("1234", Label)], true)
-            .0
-            .is_block());
-        assert_eq!(
-            chain.check_local_segments(&[seg("1234", ScanOnly)], true).0,
-            GuardrailVerdict::Allow
-        );
-        assert_eq!(
-            chain
-                .check_local_segments(&[seg("1234", Rewritable)], true)
-                .0,
-            GuardrailVerdict::Allow,
-            "a rewritable slot is masked, not blocked"
-        );
+    fn a_mask_hit_on_a_key_is_released_and_recorded() {
+        use crate::SegmentRole::{Rewritable, ScanOnly, Unwritable};
+        let log = Arc::new(crate::GuardrailAuditLog::new());
+        let chain = pii_chain("block", "mask").with_audit_log(Some(log.clone()));
+        let segments = [
+            seg("1234", Unwritable),
+            seg("5678", ScanOnly),
+            seg("9999", Rewritable),
+        ];
+        let (v, _) = chain.check_local_segments(&segments, true);
+        assert_eq!(v, GuardrailVerdict::Allow);
+        let hits = log.snapshot();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].action, "mask_unsupported");
+        assert_eq!(hits[0].counts, [("pin".to_owned(), 1)].into());
+        let (v, _) =
+            pii_chain("block", "block").check_local_segments(&[seg("1234", Unwritable)], true);
+        assert!(v.is_block(), "a block rule still reads a key: {v:?}");
     }
 
     /// A monitored mask rule previews the counts enforcement would mask
-    /// over the same rewritable slots: one per slot, none for a key.
+    /// over the same rewritable slots, and those of a key it would release.
     #[test]
     fn monitor_would_mask_counts_the_rewritable_slots() {
-        use crate::SegmentRole::{Label, Rewritable};
+        use crate::SegmentRole::{Rewritable, Unwritable};
         let chain = pii_chain("monitor", "mask");
         let (v, hits) = chain.check_local_segments(
             &[
                 seg("1234", Rewritable),
                 seg("5678", Rewritable),
                 seg("1234 5678", Rewritable),
-                seg("9999", Label),
+                seg("9999", Unwritable),
             ],
             false,
         );
         assert_eq!(v, GuardrailVerdict::Allow, "monitor never blocks");
-        let would_mask: Vec<_> = hits.iter().filter(|h| h.action == "would_mask").collect();
-        assert_eq!(would_mask.len(), 1);
-        assert_eq!(would_mask[0].counts.get("pin"), Some(&2));
-        assert!(
-            hits.iter().any(|h| h.action == "would_block"),
-            "the key would have blocked: {hits:?}"
-        );
+        let got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.action.as_str(), h.counts["pin"]))
+            .collect();
+        assert_eq!(got, [("would_mask", 2), ("would_mask_unsupported", 1)]);
     }
 
     /// A `replacement` on a pattern whose effective action is `block`

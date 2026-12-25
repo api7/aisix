@@ -120,7 +120,7 @@ fn redact_str(
 //
 // Call sites pair this with `check_*_non_segment` so a segment-moderating
 // member is consulted exactly once per hook. Families without a wire
-// walker (embeddings, rerank, images, audio, passthrough, MCP) keep the
+// walker (embeddings, rerank, images, audio, passthrough) keep the
 // plain `check_*` path, where an ANONYMIZE disposition still maps to
 // Block — there is no write-back channel, and releasing the un-masked
 // content would defeat the operator's policy.
@@ -232,18 +232,18 @@ pub(crate) fn offer_unrewritable(
 
 /// A tool name is structural — masking it would break the call it
 /// identifies — so it is judged and forwarded: a block rule refuses, a
-/// mask hit passes.
+/// mask hit passes and is reported.
 pub(crate) fn offer_tool_name(chain: &dyn Guardrail, dir: Direction, name: Option<&Value>) {
     if let Some(name) = name.and_then(Value::as_str) {
-        offer_unrewritable(chain, dir, name, aisix_guardrails::SegmentRole::ScanOnly);
+        offer_unrewritable(chain, dir, name, aisix_guardrails::SegmentRole::Unwritable);
     }
 }
 
 /// A parameter name or number of structured arguments the walker reads
 /// apart from the document that carries it: judged as a
-/// [`aisix_guardrails::SegmentRole::Label`], never rewritten.
+/// [`aisix_guardrails::SegmentRole::Unwritable`], never rewritten.
 pub(crate) fn offer_label(chain: &dyn Guardrail, dir: Direction, text: &str) {
-    offer_unrewritable(chain, dir, text, aisix_guardrails::SegmentRole::Label);
+    offer_unrewritable(chain, dir, text, aisix_guardrails::SegmentRole::Unwritable);
 }
 
 /// Pass-3 probe: replaces the i-th offered slot with `masked[i]`.
@@ -514,7 +514,7 @@ async fn moderate_body_inner(
                 let mut segments = collected.clone();
                 segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
                     text: text.clone(),
-                    role: SegmentRole::ScanOnly,
+                    role: SegmentRole::Unwritable,
                     in_latest_turn: *in_latest_turn,
                 }));
                 segments.extend(extra);
@@ -554,7 +554,7 @@ async fn moderate_body_inner(
                 texts.push(s.text);
                 marks.push(mark(s.role, s.in_latest_turn));
             }
-            SegmentRole::Label | SegmentRole::ScanOnly => unwritable.push(s),
+            SegmentRole::Unwritable | SegmentRole::ScanOnly => unwritable.push(s),
         }
     }
     // Everything past here is judged but unwritable, and follows the
@@ -573,11 +573,7 @@ async fn moderate_body_inner(
     let mut seen = std::collections::HashSet::new();
     for s in unwritable {
         let m = mark(s.role, s.in_latest_turn);
-        if seen.insert((
-            s.text.clone(),
-            s.role == SegmentRole::Label,
-            s.in_latest_turn,
-        )) {
+        if seen.insert((s.text.clone(), s.in_latest_turn)) {
             texts.push(s.text);
             marks.push(m);
         }
@@ -679,7 +675,7 @@ fn apply_to_value_string(
 /// tree stays structurally valid — a phone number stored as a JSON number
 /// is out of scope by design (rewriting it to a mask token would corrupt
 /// the document). Each object key and each number is offered as a
-/// [`aisix_guardrails::SegmentRole::Label`]: judged, never rewritten.
+/// [`aisix_guardrails::SegmentRole::Unwritable`]: judged, never rewritten.
 pub fn redact_value_strings(
     chain: &dyn Guardrail,
     dir: Direction,
@@ -695,7 +691,7 @@ pub fn redact_value_strings(
         }
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
-                offer_unrewritable(chain, dir, key, aisix_guardrails::SegmentRole::Label);
+                offer_unrewritable(chain, dir, key, aisix_guardrails::SegmentRole::Unwritable);
                 redact_value_strings(chain, dir, val, counts);
             }
         }
@@ -704,7 +700,7 @@ pub fn redact_value_strings(
                 chain,
                 dir,
                 &n.to_string(),
-                aisix_guardrails::SegmentRole::Label,
+                aisix_guardrails::SegmentRole::Unwritable,
             );
         }
         _ => {}
@@ -963,14 +959,13 @@ fn anthropic_latest_turn_start(messages: &[Value]) -> usize {
 /// verifies. A `server_tool_use` input is walked on the response only.
 /// Image blocks and the bytes or address of a document are left alone.
 ///
-/// **Deliberate exception to "no write-back channel means block".** A
+/// **A mask never reaches signed reasoning.** A
 /// signed `thinking` block (a non-empty `signature`) or a
 /// `redacted_thinking` block is signed by the provider, so it
 /// can be neither rewritten (the signature would no longer verify and the
 /// upstream rejects the replayed turn) nor, per the ruling on #1104,
 /// blocked. A mask-action hit inside one is FORWARDED UNCHANGED, for every
-/// guardrail kind — including the kinds that otherwise turn an unmaskable
-/// result into a blocking verdict.
+/// guardrail kind, and reported as `mask_unsupported`.
 ///
 /// Why refusing it buys nothing: the same bytes already left the gateway.
 /// Generated reasoning is out of the OUTPUT scope by design, so this block
@@ -3546,6 +3541,7 @@ mod tests {
                     masked: None,
                     counts: Default::default(),
                     slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -3617,6 +3613,7 @@ mod tests {
                     masked: Some(texts.iter().map(|_| "MASKED".to_owned()).collect()),
                     counts: std::collections::BTreeMap::from([("X".to_owned(), 1)]),
                     slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -4134,7 +4131,7 @@ mod tests {
     }
 
     /// #1027: a tool call's arguments are offered value by value, each key
-    /// and number as a label, and the tool name as a scan-only slot.
+    /// number and the tool name as unwritable.
     #[test]
     fn chat_tool_call_arguments_are_offered_as_values_keys_and_a_name() {
         use aisix_guardrails::SegmentRole;
@@ -4157,14 +4154,14 @@ mod tests {
         let got: Vec<(&str, SegmentRole)> =
             segments.iter().map(|s| (s.text.as_str(), s.role)).collect();
         for want in [
-            ("unlock", SegmentRole::ScanOnly),
-            ("pin", SegmentRole::Label),
+            ("unlock", SegmentRole::Unwritable),
+            ("pin", SegmentRole::Unwritable),
             ("1234", SegmentRole::Rewritable),
-            ("door", SegmentRole::Label),
-            ("side", SegmentRole::Label),
+            ("door", SegmentRole::Unwritable),
+            ("side", SegmentRole::Unwritable),
             ("front", SegmentRole::Rewritable),
-            ("floor", SegmentRole::Label),
-            ("2", SegmentRole::Label),
+            ("floor", SegmentRole::Unwritable),
+            ("2", SegmentRole::Unwritable),
         ] {
             assert!(got.contains(&want), "missing {want:?} in {got:?}");
         }
@@ -5143,6 +5140,7 @@ mod tests {
                 }),
                 counts,
                 slot_counts: Vec::new(),
+                unplaced: None,
                 monitor_hits: Vec::new(),
             }
         }

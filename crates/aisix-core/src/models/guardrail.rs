@@ -1130,8 +1130,8 @@ fn default_semantic_text_source() -> String {
 /// substitute text back, a rewrite request blocks instead of releasing the
 /// original. The slots of a tool call are its arguments' string values and,
 /// after every text that can be rewritten, its name and its arguments'
-/// parameter names and numbers: return those unchanged, since rewriting a
-/// parameter name or number blocks and a rewritten tool name is ignored.
+/// parameter names and numbers: return those unchanged, since a rewrite of
+/// one is not applied and is reported as `mask_unsupported`.
 /// `ctx.messages` leaves those out, unless there is nothing else: then its one
 /// entry is `ctx.text`. Scripts also get signing primitives (`crypto`) and access to
 /// the environment's embedding model (`aisix.embed`), so a script can
@@ -1419,9 +1419,10 @@ pub struct GuardrailMonitorHit {
     pub hook: String,
     /// `would_block` (a Block verdict was downgraded), `would_mask`
     /// (maskable spans were observed but not rewritten), or
-    /// `would_mask_unsupported` (a mask rule matched on a surface that
-    /// cannot rewrite content, such as a passthrough route, so enforcing
-    /// the rule would forward the content unmodified too).
+    /// `would_mask_unsupported` (a mask matched on a surface that cannot
+    /// rewrite content, such as a passthrough route, or on a text that
+    /// cannot be rewritten, so enforcing it would forward the content
+    /// unmodified there too).
     pub action: String,
     /// Code-owned summary of the suppressed Block's kind and outcome
     /// (`would_block` only; empty for both mask actions).
@@ -1478,10 +1479,14 @@ pub struct GuardrailEnforcedHit {
     ///   the chain's folded one (fail-closed when any output row is), so
     ///   the named row may itself be `fail_open`. Raising that cap, not
     ///   tuning the policy, is the remedy.
-    /// - `mask_unsupported` — a mask rule matched on a surface that cannot
-    ///   rewrite content (a passthrough route, a job body, a realtime
-    ///   frame, …), so the content was forwarded unmodified. Nothing was
-    ///   redacted: `redacted_entity_counts` does not count these spans.
+    /// - `mask_unsupported` — a mask that was not applied, so that content
+    ///   was forwarded unmodified: on a surface that cannot rewrite content
+    ///   (a passthrough route, a job body, a realtime frame, …), on a text
+    ///   that cannot be rewritten (a parameter name or number of a tool
+    ///   call, a tool name, signed reasoning, …), or one the service did
+    ///   not attribute to a text. `redacted_entity_counts` does not count
+    ///   these spans. What the same check could mask is an entry of its
+    ///   own (`masked`).
     pub action: String,
     /// Why the check was unavailable, on `blocked_unavailable` only: a
     /// short, bounded cause such as `lakera_timeout` or

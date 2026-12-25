@@ -595,9 +595,10 @@ fn classify_execution<'v>(
 /// `blocked_unavailable`.
 const ACTION_BLOCKED_BUFFER_EXCEEDED: &str = "blocked_buffer_exceeded";
 
-/// `action` of the enforced hit an enforcing mask rule records at a call
-/// site that has no channel to write the mask back: the content was
-/// forwarded unmodified.
+/// `action` of the enforced hit an enforcing guardrail records for a mask
+/// that cannot be applied, at a call site that has no channel to write it
+/// back or on a text that cannot be rewritten: the content was forwarded
+/// unmodified there.
 const ACTION_MASK_UNSUPPORTED: &str = "mask_unsupported";
 
 /// The two receivers a fold reports each member execution to: the
@@ -693,6 +694,65 @@ fn record_execution(
             _ => result,
         };
         audit.record(&member.name, phase, action, error_type, elapsed, counts);
+    }
+}
+
+/// What the sync mask rules of `guardrail` match in the segments that are
+/// forwarded as they are ([`SegmentRole::Unwritable`]); `None` when nothing.
+pub(crate) fn unwritable_mask_counts(
+    guardrail: &dyn Guardrail,
+    segments: &[ScanSegment],
+    input: bool,
+) -> Option<std::collections::BTreeMap<String, u32>> {
+    let redacts = if input {
+        guardrail.redacts_input()
+    } else {
+        guardrail.redacts_output()
+    };
+    if !redacts {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for seg in segments {
+        if seg.role != crate::SegmentRole::Unwritable {
+            continue;
+        }
+        let r = if input {
+            guardrail.redact_input_text(&seg.text)
+        } else {
+            guardrail.redact_output_text(&seg.text)
+        };
+        if let Some(r) = r {
+            Redaction::merge_counts(&mut counts, &r.counts);
+        }
+    }
+    (!counts.is_empty()).then_some(counts)
+}
+
+/// Record the part of a member's mask that was not applied: an enforced hit
+/// of its own, beside the `masked` one of the part that was.
+fn record_unplaced(
+    to: Recorders<'_>,
+    member: &ChainMember,
+    phase: &'static str,
+    started: Instant,
+    counts: &std::collections::BTreeMap<String, u32>,
+) {
+    tracing::warn!(
+        guardrail_name = %member.name,
+        guardrail_hook = phase,
+        ?counts,
+        "guardrail asked to mask text that cannot be rewritten; releasing it as it was",
+    );
+    if let Some(audit) = to.audit {
+        audit.record(
+            &member.name,
+            phase,
+            ACTION_MASK_UNSUPPORTED,
+            None,
+            started.elapsed(),
+            counts,
+        );
     }
 }
 
@@ -1175,6 +1235,11 @@ impl Guardrail for GuardrailChain {
                 };
             let started = Instant::now();
             let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            if !verdict.is_block() {
+                if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
+                    record_unplaced(self.recorders(), m, phase, started, &counts);
+                }
+            }
             record_execution(
                 self.recorders(),
                 m,
@@ -1522,6 +1587,9 @@ async fn fold_segments(
             &outcome.monitor_hits,
             Some(&outcome.counts),
         );
+        if let Some(unplaced) = &outcome.unplaced {
+            record_unplaced(to, m, phase, started, unplaced);
+        }
         monitor_hits.append(&mut outcome.monitor_hits);
         match outcome.verdict {
             GuardrailVerdict::Allow => {}
@@ -1535,6 +1603,7 @@ async fn fold_segments(
                     masked: None,
                     counts: std::collections::BTreeMap::new(),
                     slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits,
                 }
             }
@@ -1583,6 +1652,7 @@ async fn fold_segments(
         masked,
         counts,
         slot_counts: Vec::new(),
+        unplaced: None,
         monitor_hits,
     }
 }
@@ -2476,6 +2546,7 @@ mod tests {
                     .then(|| texts.iter().map(|t| t.to_uppercase()).collect()),
                 counts,
                 slot_counts: Vec::new(),
+                unplaced: None,
                 monitor_hits: Vec::new(),
             }
         }
@@ -2761,6 +2832,7 @@ mod tests {
                     masked: Some(texts.iter().map(|t| format!("{t}{}", self.0)).collect()),
                     counts: std::collections::BTreeMap::new(),
                     slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -2952,6 +3024,7 @@ mod tests {
                     masked: Some(vec!["only-one".to_owned()]),
                     counts,
                     slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }

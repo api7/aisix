@@ -27,8 +27,8 @@ import {
 //   - /mcp: a monitor-mode mask rule reports `would_mask` counts equal to the
 //     counts the same rule masks when enforced, in both directions;
 //   - /mcp: a pii mask rule that matches an argument KEY or a JSON number
-//     blocks — neither has a rewrite channel, and forwarding it would
-//     defeat the rule; block rules see numbers in arguments and results;
+//     forwards it as it was and reports `mask_unsupported` — neither has a
+//     rewrite channel; block rules see numbers in arguments and results;
 //   - chat: an anchored block rule matching ONE message of a multi-turn
 //     request blocks;
 //   - chat `tool_calls` and responses `function_call` arguments: the rule
@@ -295,33 +295,30 @@ describe("guardrail segment parity e2e: /mcp", () => {
     });
   }
 
-  test("a pii mask rule matching a numeric argument blocks", async (ctx) => {
-    if (!etcdReachable || !app) return ctx.skip();
+  // One call with a value that can be masked and a match that cannot.
+  test.each([
+    { server: "numask", args: { text: "1234", pin: 1234 }, echoed: "t:[PIN_REDACTED]", detector: "pin" },
+    {
+      server: "keymask",
+      args: { text: "mail alice@example.com", "alice@example.com": "approved" },
+      echoed: "t:mail [EMAIL_REDACTED]",
+      detector: "email",
+    },
+  ])("$server: a pii mask rule masks the value and releases the number or key", async ({ server, args, echoed, detector }) => {
+    if (!etcdReachable || !app || !sls) return;
 
-    const blocked = await callTool("numask__echo", { text: "hi", pin: 1234 });
-    expect(blocked.json?.result?.isError).toBe(true);
-    expect(blocked.json?.result?.content?.[0]?.text).toContain("seg-numask");
+    const res = await callTool(`${server}__echo`, args);
+    expect(res.status).toBe(200);
+    expect(res.json?.result?.isError).toBeFalsy();
+    expect(res.json?.result?.content?.[0]?.text).toBe(echoed);
 
-    // The same value as a string is rewritable, so it is masked instead.
-    const masked = await callTool("numask__echo", { text: "1234" });
-    expect(masked.json?.result?.isError).toBeFalsy();
-    expect(masked.json?.result?.content?.[0]?.text).toBe("t:[PIN_REDACTED]");
-  });
-
-  test("a pii mask rule matching an argument key blocks; the same match in a value is masked", async (ctx) => {
-    if (!etcdReachable || !app || !upstream) return ctx.skip();
-
-    const blocked = await callTool("keymask__echo", {
-      text: "approve it",
-      "alice@example.com": "approved",
-    });
-    expect(blocked.status).toBe(200);
-    expect(blocked.json?.result?.isError).toBe(true);
-    expect(blocked.json?.result?.content?.[0]?.text).toContain("seg-keymask");
-
-    const masked = await callTool("keymask__echo", { text: "mail alice@example.com" });
-    expect(masked.json?.result?.isError).toBeFalsy();
-    expect(masked.json?.result?.content?.[0]?.text).toBe("t:mail [EMAIL_REDACTED]");
+    const event = await eventFor(server);
+    expect(countsOf(event.get("redacted_entity_counts"))).toEqual({ [detector]: 1 });
+    const hits = JSON.parse(event.get("guardrail_enforced_hits") ?? "[]") as MonitorHit[];
+    expect(hits.map((h) => [h.action, h.counts]).sort()).toEqual([
+      ["mask_unsupported", { [detector]: 1 }],
+      ["masked", { [detector]: 1 }],
+    ]);
   });
 
   test("monitor would_mask counts equal the enforced mask counts, both directions", async (ctx) => {

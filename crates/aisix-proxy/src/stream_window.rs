@@ -1060,6 +1060,7 @@ mod tests {
                 masked: Some(masked),
                 counts: [(self.name().to_owned(), 1)].into(),
                 slot_counts: Vec::new(),
+                unplaced: None,
                 monitor_hits: Vec::new(),
             }
         }

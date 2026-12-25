@@ -1402,11 +1402,15 @@ mod tests {
         assert_eq!(sent.matches("@corp.example").count(), 1, "{sent}");
         assert!(sent.contains("kept@corp.example"));
 
-        // A parameter name cannot be masked, so a match on one is refused.
+        // A parameter name cannot be masked, so a match on one goes out.
         let mut request = json!({"params": {"message": {"parts": [
             {"data": {"a@corp.example": 1}},
         ]}}});
-        let refused = screen_request(&windowed(), &mut request, "a", &mut found).await;
-        assert!(refused.is_err_and(|e| e.is_guardrail_block()));
+        let mut found = Findings::default();
+        screen_request(&windowed(), &mut request, "a", &mut found)
+            .await
+            .unwrap();
+        assert!(request.to_string().contains("a@corp.example"));
+        assert!(found.redactions.is_empty());
     }
 }

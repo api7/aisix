@@ -16,7 +16,7 @@ import {
 // `window` streaming mode, on a response long enough to be released window by
 // window: monitor mode reports what enforcing would have done, a mask of a
 // string as `would_mask` and a mask of a number, which cannot be rewritten,
-// as `would_block`. The response reaches the caller as the upstream sent it.
+// as `would_mask_unsupported`. The response reaches the caller as the upstream sent it.
 //
 // Two enforcing guardrails: a `custom` script holds tool calls until the
 // response ends, `aliyun_text_moderation` lets them go once it read them.
@@ -313,11 +313,12 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
 
   /** What the row would have done to the one value in the response. */
   function expected(which: Case, enforcing: (typeof ENFORCING)[number], monitor: (typeof MONITORS)[number]) {
-    // A tool name's mask is dropped.
-    if (monitor === "custom-tool") return [];
-    if (monitor === "custom-number") return which === "text" ? [] : ["would_block"];
+    // Neither a tool's name nor a number can be rewritten.
+    if (monitor === "custom-tool" || monitor === "custom-number") return which === "text" ? [] : ["would_mask_unsupported"];
     // Whether a window reads the text, or the check of what is still held.
-    if (monitor === "custom-prefix") return [which === "text" && enforcing === "aliyun-wide" ? "would_mask" : "would_block"];
+    if (monitor === "custom-prefix" && which === "text") return [enforcing === "aliyun-wide" ? "would_mask" : "would_block"];
+    // Beside the argument it changes the names and the number.
+    if (monitor === "custom-prefix") return ["would_mask", "would_mask_unsupported"];
     return ["would_mask"];
   }
 
@@ -347,7 +348,8 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
             const hits = await monitorHits(model);
             // `custom` counts the texts it changed, and the prefix is on all.
             const counts = hits.flatMap((h) => (h.action === "would_mask" && monitor !== "custom-prefix" ? Object.values(h.counts ?? {}) : []));
-            return { monitor, which, actions: hits.map((h) => h.action), counts };
+            // Two calls may be read apart, and each has the tool's name.
+            return { monitor, which, actions: monitor === "custom-tool" ? [...new Set(hits.map((h) => h.action))] : hits.map((h) => h.action), counts };
           }),
         );
         // The value is there once, so it is reported once.

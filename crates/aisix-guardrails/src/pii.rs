@@ -38,7 +38,7 @@ use regex::Regex;
 
 use aisix_core::models::GuardrailMonitorHit;
 
-use crate::{Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentRole, StreamOutputPolicy};
+use crate::{Guardrail, GuardrailVerdict, Redaction, ScanSegment, StreamOutputPolicy};
 
 pub use aisix_pii_core::{builtin_rule, PiiAction, PiiRule, PiiRules, BUILTIN_DETECTORS};
 
@@ -355,10 +355,9 @@ impl Guardrail for PiiGuardrail {
         true
     }
 
-    /// Each segment on its own, the way the mask pass rewrites them. A
-    /// mask-action hit blocks on a [`SegmentRole::Label`] — an object key
-    /// has no rewrite channel, and forwarding it unmasked would defeat the
-    /// rule. Reasons carry the detector NAME only (#153).
+    /// Each segment on its own, the way the mask pass rewrites them. Only a
+    /// block-action hit decides here. Reasons carry the detector NAME only
+    /// (#153).
     fn check_local_segments(
         &self,
         segments: &[ScanSegment],
@@ -383,17 +382,7 @@ impl Guardrail for PiiGuardrail {
                 );
             }
         }
-        let unmaskable = segments
-            .iter()
-            .filter(|seg| seg.role == SegmentRole::Label)
-            .find_map(|seg| self.rules.first_mask_match(&seg.text));
-        let verdict = unmaskable.map_or(GuardrailVerdict::Allow, |rule| {
-            GuardrailVerdict::block(format!(
-                "{side} blocked by pii detector '{}' on a field that cannot be masked",
-                rule.name()
-            ))
-        });
-        (verdict, Vec::new())
+        (GuardrailVerdict::Allow, Vec::new())
     }
 
     fn redacts_input(&self) -> bool {

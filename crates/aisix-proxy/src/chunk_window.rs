@@ -136,7 +136,7 @@ impl ChoiceTexts {
                 chain,
                 dir,
                 name,
-                aisix_guardrails::SegmentRole::ScanOnly,
+                aisix_guardrails::SegmentRole::Unwritable,
             );
         }
         for args in calls.arguments.values() {

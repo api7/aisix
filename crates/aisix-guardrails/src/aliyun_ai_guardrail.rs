@@ -274,8 +274,8 @@ impl AliyunAiGuardrail {
     /// kept, so [`map_rewrites`] reads each segment's rewrite off its own
     /// lines and no further call is made. A rewrite that does not line up,
     /// or none at all, sends each segment on its own
-    /// ([`Self::mask_each_segment`]). A `mask` that ends up rewriting nothing
-    /// blocks: the policy said this content must not go out as it is.
+    /// ([`Self::mask_each_segment`]). What cannot be placed then either goes
+    /// out as it was; a `mask` of a single text without a rewrite blocks.
     async fn moderate_segments(
         &self,
         texts: &[String],
@@ -369,6 +369,7 @@ impl AliyunAiGuardrail {
                 slot_counts: slot_labels(texts, &masked, &scanned),
                 masked: Some(masked),
                 counts,
+                unplaced: None,
                 monitor_hits: Vec::new(),
             };
         }
@@ -401,10 +402,9 @@ impl AliyunAiGuardrail {
     /// Check each segment on its own, for a `mask` whose rewrite of the
     /// joined text cannot be told apart by segment. At most
     /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are
-    /// read in order: the first piece that blocks or fails decides. When
-    /// the segments on their own hold fewer values of a label than `found`,
-    /// the values the joined text was to be masked for, one is still in
-    /// there and this blocks.
+    /// read in order: the first piece that blocks or fails decides. What
+    /// is left of `found`, the values the joined text was to be masked for,
+    /// once each segment is masked for its own, goes out as it was.
     async fn mask_each_segment(
         &self,
         texts: &[String],
@@ -451,11 +451,6 @@ impl AliyunAiGuardrail {
                     )
                 }
             };
-            for d in &diag.detections {
-                if let Some(left) = found.get_mut(&d.label) {
-                    *left = left.saturating_sub(d.values);
-                }
-            }
             match reply.suggestion.as_str() {
                 // Strictest wins: a piece that blocks on its own refuses.
                 "block" => {
@@ -466,6 +461,11 @@ impl AliyunAiGuardrail {
                 }
                 "mask" => match reply.rewrite_of(piece) {
                     Some(rewrite) => {
+                        for d in &diag.detections {
+                            if let Some(left) = found.get_mut(&d.label) {
+                                *left = left.saturating_sub(d.values);
+                            }
+                        }
                         count_labels(&mut counts[*i], &diag);
                         masked[*i].push_str(rewrite);
                     }
@@ -479,17 +479,34 @@ impl AliyunAiGuardrail {
                 _ => masked[*i].push_str(piece),
             }
         }
-        if masked == texts || found.values().any(|left| *left > 0) {
-            return self.mask_not_applicable(
-                "",
-                "it asked to mask something in the texts together that it does not \
-                 find in any one of them",
+        found.retain(|_, left| *left > 0);
+        let rewrote = masked != texts;
+        let unplaced = (!rewrote || !found.is_empty()).then(|| {
+            found
+                .into_iter()
+                .map(|(label, left)| (label, u32::try_from(left).unwrap_or(u32::MAX)))
+                .collect()
+        });
+        if let Some(unplaced) = &unplaced {
+            tracing::warn!(
+                guardrail_name = %self.row_name,
+                ?unplaced,
+                "aliyun AI guardrail asked to mask something in the texts together that it \
+                 does not mask in any one of them; releasing that part as it was",
             );
         }
-        SegmentsOutcome::masked(masked, counts)
+        let outcome = if rewrote {
+            SegmentsOutcome::masked(masked, counts)
+        } else {
+            SegmentsOutcome::allow()
+        };
+        SegmentsOutcome {
+            unplaced,
+            ..outcome
+        }
     }
 
-    /// `mask` was suggested and there is nothing to rewrite with: releasing
+    /// `mask` was suggested for one text and there is nothing to rewrite with: releasing
     /// the original would defeat the policy, so fail closed.
     fn mask_not_applicable(&self, request_id: &str, why: &str) -> SegmentsOutcome {
         tracing::warn!(
@@ -1704,7 +1721,7 @@ mod tests {
         let marks: Vec<SegmentMark> = (0..texts.len())
             .map(|i| SegmentMark {
                 role: if i + 1 == texts.len() {
-                    SegmentRole::Label
+                    SegmentRole::Unwritable
                 } else {
                     SegmentRole::Rewritable
                 },
@@ -1763,11 +1780,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mapped_mask_of_a_number_blocks() {
+    async fn a_mapped_mask_of_a_number_is_released() {
         let server = masking_service(None).await;
         let out = judged(&server, &["hello", "13812345678"], true).await;
-        assert!(out.verdict.is_block());
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
         assert!(out.masked.is_none() && out.counts.is_empty());
+        assert_eq!(out.unplaced, Some([("1814".to_owned(), 1)].into()));
         assert_eq!(calls(&server).await, 1);
     }
 
@@ -1785,17 +1803,22 @@ mod tests {
 
     /// Recognised from the texts together only, and the rewrite is unusable.
     #[tokio::test]
-    async fn a_mask_nothing_can_apply_blocks() {
+    async fn a_mask_nothing_can_apply_is_released() {
         let server = masking_service(Some("姓名【姓名】42")).await;
         let out = judged(&server, &["姓名", "张伟", "42"], true).await;
-        assert!(out.verdict.is_block(), "{out:?}");
-        assert!(out.masked.is_none());
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert!(out.masked.is_none() && out.counts.is_empty());
+        assert_eq!(out.unplaced.unwrap()["1811"], 1);
         assert_eq!(calls(&server).await, 4);
-        // Nor does the mask of another text beside it make up for it.
+        // The mask of another text beside it applies.
         let server = masking_service(Some("姓名【姓名】【手机号（中国内地）】42")).await;
         let out = judged(&server, &["姓名", "张伟", "13812345678 ok", "42"], true).await;
-        assert!(out.verdict.is_block(), "{out:?}");
-        assert!(out.masked.is_none());
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert_eq!(
+            out.masked.unwrap(),
+            ["姓名", "张伟", "【手机号（中国内地）】 ok", "42"]
+        );
+        assert_eq!(out.unplaced, Some([("1811".to_owned(), 1)].into()));
         // The same rewrite with its lines kept applies.
         let server = masking_service(Some("姓名\n【姓名】\n42")).await;
         let out = judged(&server, &["姓名", "张伟", "42"], true).await;
@@ -1805,7 +1828,7 @@ mod tests {
     /// The joined text's findings against those of each text, whose rewrite
     /// is `[X]` where a dimension asks for a mask.
     #[tokio::test]
-    async fn every_value_to_mask_has_to_turn_up_in_some_text() {
+    async fn a_value_no_text_is_masked_for_is_reported() {
         type Finding = (&'static str, &'static str, usize);
         struct R(Vec<Finding>, Vec<(&'static str, Finding)>);
         impl wiremock::Respond for R {
@@ -1844,26 +1867,26 @@ mod tests {
         }
         let phone = ("phone", ("mask", "1814", 1));
         let name = ("name", ("mask", "1811", 1));
-        for (joined, alone, applied) in [
+        for (joined, alone, left) in [
             // Another dimension only watches: it asks for no mask.
             (
                 vec![("mask", "1814", 1), ("watch", "ad", 1)],
                 vec![phone],
-                true,
+                None,
             ),
             // On its own a value is of a level that is not masked.
             (
                 vec![("mask", "1814", 1), ("mask", "1811", 1)],
                 vec![phone, ("name", ("watch", "1811", 1))],
-                true,
+                Some(1),
             ),
             // Two names, and one of them in no text on its own.
-            (vec![("mask", "1811", 2)], vec![name], false),
-            (vec![("Mask", "1811", 2)], vec![name], false),
+            (vec![("mask", "1811", 2)], vec![name], Some(1)),
+            (vec![("Mask", "1811", 2)], vec![name], Some(1)),
             (
                 vec![("mask", "1811", 2)],
                 vec![name, ("phone", ("mask", "1811", 1))],
-                true,
+                None,
             ),
         ] {
             let server = MockServer::builder().start().await;
@@ -1872,8 +1895,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let out = judged(&server, &["phone", "name", "42"], true).await;
-            assert_eq!(out.masked.is_some(), applied, "{joined:?}: {out:?}");
-            assert_eq!(out.verdict.is_block(), !applied, "{joined:?}: {out:?}");
+            assert_eq!(out.verdict, GuardrailVerdict::Allow, "{joined:?}");
+            assert!(out.masked.is_some(), "{joined:?}");
+            let left = left.map(|n| [("1811".to_owned(), n)].into());
+            assert_eq!(out.unplaced, left, "{joined:?}");
         }
     }
 

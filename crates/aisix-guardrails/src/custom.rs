@@ -17,16 +17,15 @@
 //! `{ action: "block", reason, reason_code }`, or `{ action: "mask",
 //! segments }` where `segments` is positionally aligned with `ctx.segments`.
 //!
-//! `ctx.segments` holds the texts a mask can rewrite first, then the ones it
-//! cannot: signed thinking text, and a tool call's name and its arguments'
-//! parameter names and numbers, each distinct one once. A script returns
-//! those as they came. Changing a parameter name or a number refuses the
-//! request or response; a changed tool name is forwarded as it was. On a
-//! call site that offers one text, `ctx.text` is that text and the names and
-//! numbers are part of it. `ctx.messages` leaves the name, the parameter
-//! names and the numbers out and has the signed thinking text first, so its
-//! last entry is the latest message. When it would have no entry, it has
-//! `ctx.text` as the only one.
+//! `ctx.segments` holds the texts a mask can rewrite first, then the ones
+//! it cannot: signed thinking text, and a tool call's name and its
+//! arguments' parameter names and numbers, each distinct one once. A script
+//! returns those as they came: a change to one is not applied, and the text
+//! goes out as it was, on the record. On a call site that offers one text,
+//! `ctx.text` is that text and the names and numbers are part of it.
+//! `ctx.messages` leaves the name, the parameter names and the numbers out
+//! and has the signed thinking text first, so its last entry is the latest
+//! message. When it would have no entry, it has `ctx.text` as the only one.
 //!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
@@ -100,7 +99,7 @@
 //! | returns `{action:"block"}`             | n/a         | Block { reason }                   |
 //! | returns `{action:"mask"}`              | n/a         | Allow with rewritten segments      |
 //! | `mask` where write-back is impossible  | n/a         | Block (never a silent Allow)       |
-//! | `mask` of a parameter name or number   | n/a         | Block                              |
+//! | `mask` of a text that cannot change    | n/a         | Allow, with that text as it was    |
 //! | `mask` with a mismatched slot count    | true        | Bypass { "custom_bad_verdict" }    |
 //! | wall-clock budget elapsed              | true        | Bypass { "custom_timeout" }        |
 //! | script threw                           | true        | Bypass { "custom_script_error" }   |
@@ -333,7 +332,7 @@ impl CustomGuardrail {
         input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        use crate::SegmentRole::{Label, ScanOnly};
+        use crate::SegmentRole::{ScanOnly, Unwritable};
         // The response side is the assistant's, as `check_output` says.
         let (func, hook, want, role, fail_open) = if input {
             (
@@ -359,7 +358,7 @@ impl CustomGuardrail {
         let (signed, rest): (Vec<_>, Vec<_>) = texts
             .iter()
             .enumerate()
-            .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Label | ScanOnly)))
+            .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Unwritable | ScanOnly)))
             .partition(|(i, _)| mark(*i).is_some_and(|m| m.signed));
         let mut messages: Vec<ScriptMessage> = signed
             .into_iter()
@@ -409,11 +408,19 @@ impl CustomGuardrail {
                         self.handle_failure(ScriptFailure::BadVerdict, fail_open),
                     );
                 }
+                let slot_counts = segments
+                    .iter()
+                    .zip(texts)
+                    .map(|(new, text)| {
+                        changed_counts(std::slice::from_ref(new), std::slice::from_ref(text))
+                    })
+                    .collect();
                 SegmentsOutcome {
                     verdict: GuardrailVerdict::Allow,
                     counts: changed_counts(&segments, texts),
                     masked: Some(segments),
-                    slot_counts: Vec::new(),
+                    slot_counts,
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -773,8 +780,6 @@ impl Guardrail for CustomGuardrail {
         self.moderate(texts, None, true, model).await
     }
 
-    /// The default, with the slots recounted once the unwritable ones are
-    /// settled: a dropped one does not count.
     async fn moderate_marked_segments(
         &self,
         texts: &[String],
@@ -782,14 +787,9 @@ impl Guardrail for CustomGuardrail {
         input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        let mut outcome = self
-            .moderate(texts, Some(marks), input, model)
+        self.moderate(texts, Some(marks), input, model)
             .await
-            .settle_unwritable(texts, marks, input, self.name());
-        if let Some(masked) = &outcome.masked {
-            outcome.counts = changed_counts(masked, texts);
-        }
-        outcome
+            .settle_unwritable(texts, marks)
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
@@ -1952,7 +1952,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_last_message_is_the_latest_one() {
-        use crate::SegmentRole::{Label, Rewritable, ScanOnly};
+        use crate::SegmentRole::{Rewritable, ScanOnly, Unwritable};
         let cfg = config(
             "const f = (ctx) => {
                const want = ['thought,hi,the latest message', 'hi,the latest message,thought,4711,lookup'];
@@ -1967,7 +1967,7 @@ mod tests {
             (Rewritable, false),
             (Rewritable, false),
             (Rewritable, true),
-            (Label, false),
+            (Unwritable, false),
             (ScanOnly, false),
         ]
         .map(|(role, signed)| SegmentMark {
@@ -1993,7 +1993,7 @@ mod tests {
         );
         let texts = ["id", "4711"].map(str::to_owned);
         let mark = SegmentMark {
-            role: crate::SegmentRole::Label,
+            role: crate::SegmentRole::Unwritable,
             in_latest_turn: true,
             signed: false,
         };

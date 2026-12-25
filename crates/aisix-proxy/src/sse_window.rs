@@ -121,7 +121,7 @@ impl ScanText {
                 chain,
                 crate::redact::Direction::Output,
                 name,
-                aisix_guardrails::SegmentRole::ScanOnly,
+                aisix_guardrails::SegmentRole::Unwritable,
             );
         }
         for (_, args) in &self.arguments {
@@ -357,7 +357,7 @@ impl ToolPiece {
     /// A tool's name.
     pub(crate) fn name(call: impl Into<Option<String>>, text: String) -> Self {
         Self {
-            role: SegmentRole::ScanOnly,
+            role: SegmentRole::Unwritable,
             ..Self::of(call, text)
         }
     }
@@ -365,7 +365,7 @@ impl ToolPiece {
     /// A parameter name or number carried apart from the arguments.
     pub(crate) fn label(text: String) -> Self {
         Self {
-            role: SegmentRole::Label,
+            role: SegmentRole::Unwritable,
             ..Self::of(None, text)
         }
     }

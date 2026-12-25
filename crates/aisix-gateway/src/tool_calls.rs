@@ -1172,8 +1172,8 @@ fn push_content_text(value: &Value, top: bool, out: &mut String) {
 ///
 /// A parameter name or number is read so a rule can refuse on it, while
 /// only a string value can be masked in place: the mask walkers
-/// (`redact_value_strings` in the proxy) offer names and numbers as labels,
-/// which a mask hit blocks.
+/// (`redact_value_strings` in the proxy) offer names and numbers as
+/// unwritable, which a mask hit leaves as they are.
 pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
     match serde_json::from_str::<Value>(raw) {
         Ok(v) => Cow::Owned(arguments_value_scan_text(&v)),
