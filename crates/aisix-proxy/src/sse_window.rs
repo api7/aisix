@@ -41,6 +41,8 @@ use crate::stream_window::{Released, WindowHold};
 pub(crate) struct ScanText {
     text: String,
     last: Option<String>,
+    /// Tool names: judged, never rewritten.
+    names: Vec<String>,
     arguments: Vec<(Option<String>, StreamedArguments)>,
     /// Bytes pushed, as received.
     len: usize,
@@ -58,6 +60,14 @@ impl ScanText {
         self.text.push_str(piece);
         if self.last.as_deref() != key {
             self.last = key.map(str::to_owned);
+        }
+    }
+
+    /// A tool call's name, whole.
+    pub(crate) fn push_name(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.len += name.len();
+            self.names.push(name.to_owned());
         }
     }
 
@@ -93,18 +103,26 @@ impl ScanText {
     /// The text to scan once the response has ended: every call's
     /// arguments are complete.
     pub(crate) fn text(&self) -> Cow<'_, str> {
-        if self.arguments.is_empty() {
+        if self.arguments.is_empty() && self.names.is_empty() {
             return Cow::Borrowed(&self.text);
         }
         Cow::Owned(self.scan(false).0)
     }
 
-    /// Offer the response's text, and each call's arguments by value, to
+    /// Offer the response's text, tool names and each call's arguments to
     /// `chain`: for a check of a response already sent whose frames were not
     /// kept.
     pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
         if !self.text.is_empty() {
             let _ = chain.redact_output_text(&self.text);
+        }
+        for name in &self.names {
+            crate::redact::offer_unrewritable(
+                chain,
+                crate::redact::Direction::Output,
+                name,
+                aisix_guardrails::SegmentRole::ScanOnly,
+            );
         }
         for (_, args) in &self.arguments {
             crate::redact::redact_json_encoded(
@@ -136,6 +154,12 @@ impl ScanText {
 
     fn scan(&self, window: bool) -> (String, usize) {
         let mut out = self.text.clone();
+        for name in &self.names {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(name);
+        }
         let mut covered = self.len;
         for (i, (key, args)) in self.arguments.iter().enumerate() {
             let raw = args.raw();

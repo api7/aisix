@@ -1062,7 +1062,7 @@ fn custom_tool_parameters(name: &str) -> Value {
 
 /// A custom tool's freeform input, wrapped as the function `arguments`
 /// string the single-parameter schema above describes.
-fn wrap_custom_tool_input(input: &str) -> String {
+pub(crate) fn wrap_custom_tool_input(input: &str) -> String {
     json!({ CUSTOM_TOOL_INPUT_PARAM: input }).to_string()
 }
 
@@ -1075,6 +1075,11 @@ fn wrap_custom_tool_input(input: &str) -> String {
 /// to receive either way, and dropping it would lose the call's whole
 /// payload.
 fn unwrap_custom_tool_input(arguments: &str) -> String {
+    wrapped_custom_tool_input(arguments).unwrap_or_else(|| arguments.to_string())
+}
+
+/// The freeform input inside `arguments`, when they are the wrapper object.
+pub(crate) fn wrapped_custom_tool_input(arguments: &str) -> Option<String> {
     serde_json::from_str::<Value>(arguments)
         .ok()
         .as_ref()
@@ -1090,7 +1095,6 @@ fn unwrap_custom_tool_input(arguments: &str) -> String {
         .and_then(|o| o.get(CUSTOM_TOOL_INPUT_PARAM))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| arguments.to_string())
 }
 
 /// What the reply translators need to know about the Responses request
@@ -1162,6 +1166,21 @@ impl ResponsesReplyContext {
     pub fn echo_previous_response_id(&mut self, id: &str) {
         self.echo
             .insert("previous_response_id".into(), Value::String(id.to_string()));
+    }
+
+    /// Mark each call to a `custom` tool for the output guardrails
+    /// ([`crate::redact::WRAPPED_INPUT`]).
+    pub(crate) fn mark_custom_calls(&self, tool_calls: &mut Value) {
+        for call in tool_calls.as_array_mut().into_iter().flatten() {
+            let name = call.pointer("/function/name").and_then(Value::as_str);
+            if name.is_some_and(|name| self.is_custom_call(name)) {
+                call["function"][crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+            }
+        }
+    }
+
+    fn is_custom_call(&self, chat_name: &str) -> bool {
+        !self.is_tool_search_call(chat_name) && self.tool_call(chat_name).custom
     }
 
     fn is_tool_search_call(&self, chat_name: &str) -> bool {
@@ -1976,6 +1995,9 @@ pub struct ResponsesSseEncoder {
     reasoning_done: Vec<ReasoningState>,
     // Tool-call items keyed by the OpenAI delta index.
     tool_calls: std::collections::BTreeMap<u64, ToolCallState>,
+    /// The delta indexes [`Self::mark_custom_calls`] found to be calls to a
+    /// `custom` tool.
+    custom_calls: std::collections::BTreeSet<u64>,
     /// What the request declared (see [`ResponsesReplyContext`]).
     reply: ResponsesReplyContext,
     /// Withheld terminal status + incomplete reason while waiting on a
@@ -2046,6 +2068,7 @@ impl ResponsesSseEncoder {
             reasoning_open: None,
             reasoning_done: Vec::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            custom_calls: std::collections::BTreeSet::new(),
             pending_status: None,
             pending_reason: None,
             prompt_tokens: 0,
@@ -2291,6 +2314,21 @@ impl ResponsesSseEncoder {
         })
     }
 
+    /// Mark the fragments of each call to a `custom` tool for the output
+    /// guardrails, as [`ResponsesReplyContext::mark_custom_calls`] does.
+    fn mark_custom_calls(&mut self, chunk: &mut ChatChunk) {
+        for call in chunk.delta.tool_calls.iter_mut().flatten() {
+            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let name = call.pointer("/function/name").and_then(Value::as_str);
+            if name.is_some_and(|name| self.reply.is_custom_call(name)) {
+                self.custom_calls.insert(index);
+            }
+            if self.custom_calls.contains(&index) && call["function"].is_object() {
+                call["function"][crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+            }
+        }
+    }
+
     /// The assembled assistant output for an end-of-stream output guardrail
     /// scan: the full accumulated text plus the fully-reassembled tool calls
     /// in canonical OpenAI `{id, type, function:{name, arguments}}` shape (so
@@ -2301,13 +2339,13 @@ impl ResponsesSseEncoder {
             .tool_calls
             .values()
             .map(|tc| {
+                let mut function = json!({"name": tc.name, "arguments": tc.arguments});
+                if tc.custom && !tc.tool_search {
+                    function[crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+                }
                 (
                     tc.output_index,
-                    json!({
-                        "id": tc.call_id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments},
-                    }),
+                    json!({"id": tc.call_id, "type": "function", "function": function}),
                 )
             })
             .collect();
@@ -3234,9 +3272,11 @@ pub fn build_responses_bridge_stream(
                     // clean; reasoning goes out as it arrives.
                     let mut release: Vec<ChatChunk> = Vec::new();
                     let mut window_end = None;
+                    let mut chunk = chunk;
                     match window.as_mut().filter(|_| !released) {
                         None => release.push(chunk),
                         Some(w) => {
+                            encoder.mark_custom_calls(&mut chunk);
                             w.push_text(&chunk);
                             if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
                                 crate::chunk_window::push_tool_call_text(&mut tool_text, tcs);

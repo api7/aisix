@@ -24,13 +24,18 @@ import {
 //   - a mask on a number refuses too: a number cannot be rewritten;
 //   - a mask on a string value goes out masked, beside an intact number;
 //   - a mask on the tool's name is dropped, and not counted;
-//   - monitor mode reports the same outcomes as would_block / would_mask.
+//   - monitor mode reports the same outcomes as would_block / would_mask, also
+//     for a stream too long for the gateway to keep a copy of.
+//
+// A Responses `custom` tool behind a chat upstream travels inside a wrapper
+// object the caller never sees, so the wrapper's parameter name is not read.
 
 const CALLER = "sk-segment-kinds-tool-arguments";
 const TOOL = "lookup_order";
 const NUMBER = 4711;
 const ARGS = JSON.stringify({ note: "ask jane\nnow", account_ref: NUMBER });
 const MASKED_ARGS = { note: "ask [X]\nnow", account_ref: NUMBER };
+const FILLER = "word ".repeat(60_000);
 const LOGSTORE = "segment-kinds-events";
 
 const script = (body: string) =>
@@ -41,6 +46,7 @@ const blockScript = (line: string) =>
   script(`return ctx.text.split("\\n").includes(${JSON.stringify(line)}) ? { action: "block" } : { action: "none" };`);
 
 type Rule = "number" | "name" | "mask-number" | "mask-string" | "mask-tool";
+const WRAPPER = blockScript("content");
 const CUSTOM: Record<Rule, string> = {
   number: blockScript(String(NUMBER)),
   name: blockScript("account_ref"),
@@ -89,11 +95,19 @@ const rows = (presidioUrl: string): Row[] =>
     ] satisfies Row[];
   });
 
+const wrapperRows: Row[] = ["window", "buffer_full", "monitor"].map((mode) => ({
+  id: `custom-wrapper-${mode}`,
+  rule: "name",
+  hook: "output",
+  monitor: mode === "monitor",
+  config: { kind: "custom", timeout_ms: 5000, script: WRAPPER, ...(mode === "monitor" ? {} : { stream_processing_mode: mode }) },
+}));
+
 const sse = (events: unknown[]) => events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("");
 const pieces = [ARGS.slice(0, 13), ARGS.slice(13, -3), ARGS.slice(-3)];
 
-function chatReply(stream: boolean): string {
-  const fn = { name: TOOL, arguments: ARGS };
+function chatReply(stream: boolean, args = ARGS): string {
+  const fn = { name: TOOL, arguments: args };
   const base = { id: "chatcmpl-1", created: 1, model: "gpt-4o" };
   if (!stream) {
     const message = { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: fn }] };
@@ -102,34 +116,42 @@ function chatReply(stream: boolean): string {
   const chunk = (delta: unknown, finish_reason: string | null = null) => ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] });
   return sse([
     chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: TOOL, arguments: "" } }] }),
-    ...pieces.map((p) => chunk({ tool_calls: [{ index: 0, function: { arguments: p } }] })),
+    ...[args.slice(0, 13), args.slice(13, -3), args.slice(-3)].map((p) => chunk({ tool_calls: [{ index: 0, function: { arguments: p } }] })),
     chunk({}, "tool_calls"),
     "[DONE]",
   ]);
 }
 
-function messagesReply(stream: boolean): string {
+function messagesReply(stream: boolean, hosted: boolean, long: boolean): string {
   const message = { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-5" };
-  const block = { type: "tool_use", id: "toolu_1", name: TOOL };
+  const block = { type: hosted ? "mcp_tool_use" : "tool_use", id: "toolu_1", name: TOOL };
   if (!stream) {
     return JSON.stringify({ ...message, content: [{ ...block, input: JSON.parse(ARGS) }], stop_reason: "tool_use", usage: { input_tokens: 1, output_tokens: 1 } });
   }
   return sse([
     { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
-    { type: "content_block_start", index: 0, content_block: { ...block, input: {} } },
-    ...pieces.map((partial_json) => ({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json } })),
+    ...(long
+      ? [
+          { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: FILLER } },
+          { type: "content_block_stop", index: 1 },
+        ]
+      : []),
+    { type: "content_block_start", index: 0, content_block: { ...block, input: hosted ? JSON.parse(ARGS) : {} } },
+    ...(hosted ? [] : pieces).map((partial_json) => ({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json } })),
     { type: "content_block_stop", index: 0 },
     { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
     { type: "message_stop" },
   ]);
 }
 
-function responsesReply(stream: boolean): string {
+function responsesReply(stream: boolean, long: boolean): string {
   const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: TOOL, arguments: ARGS, status: "completed" };
   const response = { id: "resp_1", object: "response", status: "completed", model: "gpt-4o", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
   if (!stream) return JSON.stringify(response);
   return sse([
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+    ...(long ? [{ type: "response.output_text.delta", item_id: "msg_1", output_index: 1, content_index: 0, delta: FILLER }] : []),
     { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "", status: "in_progress" } },
     ...pieces.map((delta) => ({ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta })),
     { type: "response.function_call_arguments.done", item_id: "fc_1", output_index: 0, name: TOOL, arguments: ARGS },
@@ -200,12 +222,25 @@ const messagesArgs = (body: string, stream: boolean) =>
   stream
     ? JSON.parse(events(body).map((e) => e.delta?.partial_json ?? "").join(""))
     : JSON.parse(body).content.find((b: any) => b.type === "tool_use").input;
-const responsesArgs = (body: string, stream: boolean) =>
-  JSON.parse(
-    stream
-      ? events(body).map((e) => (e.type === "response.function_call_arguments.delta" ? e.delta : "")).join("")
-      : JSON.parse(body).output.find((i: any) => i.type === "function_call").arguments,
-  );
+const responsesArgs = (body: string, stream: boolean) => {
+  if (!stream) return JSON.parse(JSON.parse(body).output.find((i: any) => i.type === "function_call").arguments);
+  const all = events(body);
+  const args = JSON.parse(all.map((e) => (e.type === "response.function_call_arguments.delta" ? e.delta : "")).join(""));
+  // The stream repeats the call whole three times.
+  const repeats = all.flatMap((e) => {
+    if (e.type === "response.function_call_arguments.done") return [e.arguments];
+    if (e.type === "response.output_item.done") return [e.item.arguments];
+    if (e.type === "response.completed") return e.response.output.map((i: any) => i.arguments);
+    return [];
+  });
+  expect(repeats.map((r) => JSON.parse(r))).toEqual([args, args, args]);
+  return args;
+};
+/** Every streamed piece of arguments in `body`, joined. */
+const sentPieces = (body: string) =>
+  events(body)
+    .map((e) => e.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? e.delta?.partial_json ?? (typeof e.delta === "string" ? e.delta : ""))
+    .join("");
 const geminiParts = (body: string, stream: boolean) =>
   (stream ? events(body) : [JSON.parse(body)]).flatMap((e) => e.candidates?.[0]?.content?.parts ?? []);
 
@@ -249,6 +284,13 @@ const gemini: Surface = {
 const SURFACES: Surface[] = [
   chat,
   messages,
+  {
+    // A hosted tool's call, its arguments whole in the event that opens it.
+    ...messages,
+    name: "messages-hosted",
+    args: (body) => events(body).find((e) => e.type === "content_block_start")!.content_block.input,
+    output: ["streamed"],
+  },
   { ...messages, name: "messages-over-chat", upstream: "openai" },
   responses,
   { ...responses, name: "responses-over-chat", upstream: "chat-only" },
@@ -267,6 +309,21 @@ const SURFACES: Surface[] = [
     output: ["streamed"],
   },
 ];
+// Monitor only: past the copy of the frames kept for the end-of-stream check.
+const LONG: Surface[] = [
+  { ...messages, name: "messages-long", output: ["streamed"] },
+  { ...responses, name: "responses-long", output: ["streamed"] },
+];
+const CUSTOM_TOOL: Surface = {
+  ...responses,
+  name: "responses-custom-tool",
+  upstream: "chat-only",
+  body: (model, stream) => ({ model, stream, input: "hi", tools: [{ type: "custom", name: TOOL }] }),
+  args: (body, stream) =>
+    (stream ? events(body).find((e) => e.type === "response.completed")!.response : JSON.parse(body)).output.find(
+      (i: any) => i.type === "custom_tool_call",
+    ).input,
+};
 // Input only: what counts a prompt screens it as the generating route does.
 const COUNTING: Surface[] = [
   { ...messages, name: "messages-count", path: () => "/v1/messages/count_tokens" },
@@ -312,9 +369,9 @@ describe("text-by-text guardrails read tool-call arguments", () => {
         if (path.endsWith(":countTokens")) return res.end(JSON.stringify({ totalTokens: 3 }));
         const stream = body.stream === true || path.includes(":streamGenerateContent");
         if (stream) res.setHeader("content-type", "text/event-stream");
-        if (path.endsWith("/chat/completions")) return res.end(chatReply(stream));
-        if (path.endsWith("/messages")) return res.end(messagesReply(stream));
-        if (path.endsWith("/responses")) return res.end(responsesReply(stream));
+        if (path.endsWith("/chat/completions")) return res.end(chatReply(stream, model.startsWith("responses-custom-tool") ? JSON.stringify({ content: "ask jane" }) : ARGS));
+        if (path.endsWith("/messages")) return res.end(messagesReply(stream, model.startsWith("messages-hosted"), model.startsWith("messages-long")));
+        if (path.endsWith("/responses")) return res.end(responsesReply(stream, model.startsWith("responses-long")));
         return res.end(geminiReply(stream, model.startsWith("gemini-partial")));
       });
     });
@@ -343,12 +400,12 @@ describe("text-by-text guardrails read tool-call arguments", () => {
       anthropic: await seed.createProviderKey({ display_name: "sk-anthropic", provider: "anthropic", adapter: "anthropic", api_key: "sk-ant-mock", api_base: base }),
       gemini: await seed.createProviderKey({ display_name: "sk-gemini", api_key: "sk-mock", api_base: `${base}/v1beta`, apis: { gemini: {} } }),
     };
-    for (const row of rows(base)) {
+    for (const row of [...rows(base), ...wrapperRows]) {
       const guardrail = await seed.createGuardrail(
         { name: row.id, enabled: true, hook_point: row.hook, ...(row.monitor ? { enforcement_mode: "monitor" } : {}), ...row.config },
         { attach: false },
       );
-      for (const surface of [...SURFACES, ...(row.hook === "input" ? COUNTING : [])]) {
+      for (const surface of [...SURFACES, ...LONG, CUSTOM_TOOL, ...(row.hook === "input" ? COUNTING : [])]) {
         const alias = `${surface.name}.${row.id}`;
         const model = await seed.createModel({
           display_name: alias,
@@ -404,8 +461,26 @@ describe("text-by-text guardrails read tool-call arguments", () => {
   }
   const counts = (log: Map<string, string>) => JSON.parse(log.get("redacted_entity_counts") || "{}") as Record<string, number>;
 
-  for (const surface of SURFACES) {
-    for (const row of all.filter((r) => r.hook === "output" && !r.monitor)) {
+  for (const row of [...wrapperRows, ...all.filter((r) => r.hook === "output" && r.rule === "mask-string")]) {
+    test(`custom tool behind a chat upstream: ${row.id}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const model = `${CUSTOM_TOOL.name}.${row.id}`;
+      const masks = row.rule === "mask-string";
+      for (const mode of CUSTOM_TOOL.output) {
+        const stream = mode === "streamed";
+        const res = await post(CUSTOM_TOOL.path(model, stream), CUSTOM_TOOL.body(model, stream, false));
+        expect(res.status, res.body).toBe(200);
+        expect(CUSTOM_TOOL.args(res.body, stream), mode).toBe(masks && !row.monitor ? "ask [X]" : "ask jane");
+      }
+      for (const log of await logs(model, CUSTOM_TOOL.output.length)) {
+        const hits = JSON.parse(log.get("guardrail_monitor_hits") || "[]") as Array<{ action: string }>;
+        expect(hits.map((h) => h.action)).toEqual(masks && row.monitor ? ["would_mask"] : []);
+      }
+    });
+  }
+
+  for (const surface of [...SURFACES, ...LONG]) {
+    for (const row of all.filter((r) => r.hook === "output" && !r.monitor && !LONG.includes(surface))) {
       const outcome = REFUSES[row.rule] ? "refuses the response" : row.rule === "mask-string" ? "masks the string only" : "changes nothing";
       test(`${surface.name} output: ${row.id} ${outcome}`, async (ctx) => {
         if (!app) return ctx.skip();
@@ -419,6 +494,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
             expect(stream ? [200, 422] : [422], res.body).toContain(res.status);
             expect(res.body, mode).toContain(refusal);
             expect(res.body, mode).not.toContain(String(NUMBER));
+            if (stream) expect(sentPieces(res.body)).not.toContain(String(NUMBER));
             continue;
           }
           expect(res.status, res.body).toBe(200);
@@ -456,7 +532,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
     }
   }
 
-  for (const surface of [...SURFACES.filter((s) => s.name !== "gemini-partial"), ...COUNTING]) {
+  for (const surface of [...SURFACES.filter((s) => s.output.includes("buffered")), ...COUNTING]) {
     for (const row of all.filter((r) => r.hook === "input")) {
       test(`${surface.name} input: ${row.id} ${REFUSES[row.rule] ? "refuses the request" : "forwards it"}`, async (ctx) => {
         if (!app) return ctx.skip();

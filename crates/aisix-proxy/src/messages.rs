@@ -4341,7 +4341,7 @@ fn update_anthropic_usage(
                 }
                 if let Some(cb) = json.get("content_block") {
                     if let Some(name) = cb.get("name").and_then(Value::as_str) {
-                        scan.push(None, name);
+                        scan.push_name(name);
                     }
                     if let Some(input) = cb.get("input").filter(|i| !i.is_null()) {
                         scan.push_arguments(None, &input.to_string());

@@ -743,7 +743,7 @@ impl Guardrail for CustomGuardrail {
     }
 
     /// The default, with the slots recounted once the unwritable ones are
-    /// settled: only a rewrite that goes out counts.
+    /// settled: a dropped one does not count.
     async fn moderate_marked_segments(
         &self,
         texts: &[String],

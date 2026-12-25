@@ -210,7 +210,7 @@ impl Guardrail for SegmentCollector {
 
 /// The segments `walk` offers, collected without rewriting anything — for
 /// a call site with no held body to hand [`moderate_body`], which builds
-/// the slots itself and runs the local pass on them directly.
+/// the slots itself ([`moderate_body_local_given`]).
 pub fn collect_segments(walk: impl FnOnce(&dyn Guardrail)) -> Vec<aisix_guardrails::ScanSegment> {
     let collector = SegmentCollector::default();
     walk(&collector);
@@ -538,7 +538,16 @@ async fn moderate_body_inner(
     let mut texts: Vec<String> = Vec::with_capacity(collected.len());
     let mut marks: Vec<SegmentMark> = Vec::with_capacity(collected.len());
     let mut unwritable = Vec::new();
+    let mut offered = std::collections::HashSet::new();
     for s in collected {
+        // Nothing is written back, so a text the stream restates (its deltas,
+        // then each event repeating them whole) is read once.
+        if !writes_back {
+            let seen = !offered.insert(s.text.clone());
+            if seen && s.role == SegmentRole::Echo {
+                continue;
+            }
+        }
         match s.role {
             SegmentRole::Rewritable | SegmentRole::Echo => {
                 texts.push(s.text);
@@ -859,10 +868,38 @@ fn redact_call_arguments(
     call: &mut Value,
     counts: &mut RedactionCounts,
 ) {
+    let wrapped = call.get(WRAPPED_INPUT).is_some();
     if let Some(Value::String(s)) = call.get_mut("arguments") {
         let mut owned = std::mem::take(s);
-        redact_json_encoded(chain, dir, &mut owned, counts);
+        redact_call_encoded(chain, dir, wrapped, &mut owned, counts);
         *s = owned;
+    }
+}
+
+/// Set on a chat call's `function` whose arguments are a Responses `custom`
+/// tool's freeform input inside the bridge's own wrapper object: the caller
+/// receives the input alone, so the wrapper's parameter name is not read.
+pub(crate) const WRAPPED_INPUT: &str = "aisix_wrapped_input";
+
+fn redact_call_encoded(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    wrapped: bool,
+    encoded: &mut String,
+    counts: &mut RedactionCounts,
+) {
+    use crate::responses_bridge::{wrap_custom_tool_input, wrapped_custom_tool_input};
+    let input = wrapped
+        .then(|| wrapped_custom_tool_input(encoded))
+        .flatten();
+    let Some(mut input) = input else {
+        return redact_json_encoded(chain, dir, encoded, counts);
+    };
+    let mut local = RedactionCounts::new();
+    apply_to_string(chain, dir, &mut input, &mut local);
+    if !local.is_empty() {
+        *encoded = wrap_custom_tool_input(&input);
+        merge_counts(counts, local);
     }
 }
 
@@ -1790,6 +1827,9 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
         function.get_mut("arguments")
     }
     for sites in channels.values() {
+        let wrapped = sites.iter().any(|&(ci, ti)| {
+            function_of(&chunks[ci], ti).is_some_and(|f| f.get(WRAPPED_INPUT).is_some())
+        });
         let joined: String = sites
             .iter()
             .filter_map(|&(ci, ti)| {
@@ -1800,7 +1840,13 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
             .collect();
         let mut rewritten = joined.clone();
         let mut local = RedactionCounts::new();
-        redact_json_encoded(chain, Direction::Output, &mut rewritten, &mut local);
+        redact_call_encoded(
+            chain,
+            Direction::Output,
+            wrapped,
+            &mut rewritten,
+            &mut local,
+        );
         if local.is_empty() {
             continue;
         }
@@ -2265,6 +2311,13 @@ fn excise_unscannable_frames(buf: &mut Vec<u8>) -> (Vec<String>, usize) {
     (excised, excised_bytes)
 }
 
+fn is_tool_use(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("tool_use" | "mcp_tool_use" | "server_tool_use")
+    )
+}
+
 /// Mask a fully-buffered Anthropic-native SSE response (the `/v1/messages`
 /// passthrough hold-back). Text deltas are reassembled per content-block
 /// `index` (a masked span can cross frame boundaries), masked once, and
@@ -2293,6 +2346,7 @@ pub fn redact_anthropic_sse(
         BlockStartText,
     }
     let mut text_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
+    let mut whole_inputs: Vec<usize> = Vec::new();
     let mut json_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
 
     for (fi, frame) in frames.iter().enumerate() {
@@ -2337,9 +2391,10 @@ pub fn redact_anthropic_sse(
                 }
             }
             Some("content_block_start") => {
-                if let Some(block) = data.get("content_block") {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        offer_tool_name(chain, Direction::Output, block.get("name"));
+                if let Some(block) = data.get("content_block").filter(|b| is_tool_use(b)) {
+                    offer_tool_name(chain, Direction::Output, block.get("name"));
+                    if block.get("input").is_some_and(|i| !i.is_null()) {
+                        whole_inputs.push(fi);
                     }
                 }
                 // A `text` block may open with non-empty initial text; it
@@ -2378,6 +2433,23 @@ pub fn redact_anthropic_sse(
             Site::BlockStartText => data
                 .get_mut("content_block")
                 .and_then(|b| b.get_mut("text")),
+        }
+    }
+
+    // Arguments a block opens with whole, instead of streaming them.
+    for fi in whole_inputs {
+        let input = frames[fi]
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("content_block"))
+            .and_then(|b| b.get_mut("input"));
+        if let Some(input) = input {
+            let mut local = RedactionCounts::new();
+            redact_value_strings(chain, Direction::Output, input, &mut local);
+            if !local.is_empty() {
+                frames[fi].dirty = true;
+                merge_counts(&mut counts, local);
+            }
         }
     }
 
@@ -2777,7 +2849,7 @@ fn repeats_only_message_text(data: &Value) -> bool {
 
 /// Mask the complete texts a Responses aggregate event (`*.done`, a part,
 /// an item, the terminal response) carries.
-fn redact_responses_aggregate(
+pub(crate) fn redact_responses_aggregate(
     chain: &dyn Guardrail,
     aggregate: Direction,
     data: &mut Value,
@@ -4946,6 +5018,7 @@ mod tests {
         verdict: GuardrailVerdict,
         mask: bool,
         panic_if_called: bool,
+        seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     }
 
     impl StubSegments {
@@ -4954,6 +5027,7 @@ mod tests {
                 verdict: GuardrailVerdict::Allow,
                 mask: true,
                 panic_if_called: false,
+                seen: Default::default(),
             }
         }
     }
@@ -4979,6 +5053,7 @@ mod tests {
             if self.panic_if_called {
                 panic!("segment moderator must not be called on this path");
             }
+            self.seen.lock().unwrap().push(texts.to_vec());
             let mut counts = RedactionCounts::new();
             counts.insert("EMAIL".to_owned(), 1);
             SegmentsOutcome {
@@ -5003,6 +5078,43 @@ mod tests {
 
     fn seg_chain(stub: StubSegments) -> GuardrailChain {
         GuardrailChain::new(vec![Arc::new(stub)])
+    }
+
+    /// A live check writes nothing back, so a text the stream restates is
+    /// judged once; the same text in two slots of its own is not a restated
+    /// one.
+    #[tokio::test]
+    async fn a_live_check_judges_a_restated_text_once() {
+        use aisix_guardrails::SegmentRole::{Echo, Rewritable};
+        let segment = |text: &str, role| aisix_guardrails::ScanSegment {
+            text: text.to_owned(),
+            role,
+            in_latest_turn: true,
+        };
+        let stub = StubSegments::masker();
+        let seen = stub.seen.clone();
+        let chain = seg_chain(stub);
+        moderate_body_local_given(
+            &chain,
+            Direction::Output,
+            None,
+            GuardrailVerdict::Allow,
+            &mut RedactionCounts::new(),
+            &mut Vec::new(),
+            Some(vec![
+                segment("one", Rewritable),
+                segment("one", Rewritable),
+                segment("one", Echo),
+                segment("only at the end", Echo),
+                segment("only at the end", Echo),
+            ]),
+            |_| RedactionCounts::new(),
+        )
+        .await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec!["one", "one", "only at the end"]]
+        );
     }
 
     /// The collect→call→apply round trip over the chat walker: every slot
@@ -5070,6 +5182,7 @@ mod tests {
             verdict: GuardrailVerdict::block("pii blocked"),
             mask: true,
             panic_if_called: false,
+            seen: Default::default(),
         });
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
@@ -5101,6 +5214,7 @@ mod tests {
             verdict: GuardrailVerdict::Allow,
             mask: false,
             panic_if_called: true,
+            seen: Default::default(),
         });
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",

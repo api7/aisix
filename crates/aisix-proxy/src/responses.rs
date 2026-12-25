@@ -3009,6 +3009,9 @@ async fn responses_cross_provider_to_target(
     let mut output_seg_counts = crate::redact::RedactionCounts::new();
     let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if aisix_guardrails::Guardrail::runs_on_output(chain.as_ref()) {
+        if let Some(calls) = resp.message.extra.get_mut("tool_calls") {
+            reply.mark_custom_calls(calls);
+        }
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_output_non_segment_observed(chain.as_ref(), &resp)
                 .await;
@@ -3702,6 +3705,9 @@ pub(crate) struct SseTextCapture {
     /// [`Self::scan_text`].
     scan_deltas: crate::sse_window::ScanText,
     terminal_scan: Option<String>,
+    /// What the events that are not deltas carry, each text once in its
+    /// role, for [`Self::offer`]; `None` when no monitor will read it.
+    event_segments: Option<EventSegments>,
     /// Bumped each time a terminal snapshot replaces the text [`Self::text`]
     /// returns, which can leave its length unchanged.
     revision: u32,
@@ -3715,20 +3721,43 @@ impl SseTextCapture {
             terminal: None,
             scan_deltas: crate::sse_window::ScanText::default(),
             terminal_scan: None,
+            event_segments: None,
             revision: 0,
         }
     }
 
-    /// Offer what [`Self::scan_text`] reads, streamed arguments by value.
+    /// Keep what [`Self::offer`] reads.
+    fn keep_segments(mut self) -> Self {
+        self.event_segments = Some(EventSegments::default());
+        self
+    }
+
+    /// Offer what [`Self::scan_text`] reads, each text in the role
+    /// [`crate::redact::redact_responses_sse`] gives it.
     fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
-        self.scan_deltas.offer(chain);
-        if let Some(terminal) = &self.terminal_scan {
-            let _ = chain.redact_output_text(terminal);
+        use aisix_guardrails::SegmentRole;
+        let Some(events) = &self.event_segments else {
+            return;
+        };
+        events.deltas.offer(chain);
+        for s in &events.rest {
+            match s.role {
+                SegmentRole::Rewritable if events.deltas.is_empty() => {
+                    let _ = chain.redact_output_text(&s.text);
+                }
+                SegmentRole::Rewritable | SegmentRole::Echo => {
+                    let _ = chain.redact_output_echo(&s.text);
+                }
+                role => chain.observe_unrewritable(&s.text, role, true),
+            }
         }
     }
 
     /// Feed one parsed SSE event's JSON.
     pub(crate) fn observe(&mut self, json: &Value) {
+        if let Some(events) = &mut self.event_segments {
+            events.observe(json, self.cap);
+        }
         match json.get("type").and_then(|t| t.as_str()) {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(resp) = json.get("response") {
@@ -3784,6 +3813,38 @@ impl SseTextCapture {
             text.push_str(terminal);
         }
         text
+    }
+}
+
+/// The texts of a Responses stream in the roles a segment guardrail reads
+/// them, kept for a stream whose frames outgrow the live copy.
+#[derive(Default)]
+struct EventSegments {
+    deltas: crate::sse_window::ScanText,
+    rest: Vec<aisix_guardrails::ScanSegment>,
+}
+
+impl EventSegments {
+    fn observe(&mut self, json: &Value, cap: usize) {
+        if json.get("delta").is_some() {
+            if self.deltas.len() < cap {
+                push_responses_scan_text(&mut self.deltas, json);
+            }
+            return;
+        }
+        let mut event = json.clone();
+        for s in crate::redact::collect_segments(|g| {
+            crate::redact::redact_responses_aggregate(
+                g,
+                crate::redact::Direction::Output,
+                &mut event,
+                &mut crate::redact::RedactionCounts::new(),
+            )
+        }) {
+            if !self.rest.contains(&s) {
+                self.rest.push(s);
+            }
+        }
     }
 }
 
@@ -4468,7 +4529,13 @@ where
                     upstream_ttft_ms,
                     ..Default::default()
                 }),
-                capture_cap.map(SseTextCapture::new),
+                capture_cap.map(SseTextCapture::new).map(|c| {
+                    if eos_scan.is_some() {
+                        c.keep_segments()
+                    } else {
+                        c
+                    }
+                }),
             )),
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
             outcome: StreamOutputOutcome::default(),
