@@ -33,6 +33,8 @@ jobs:
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
         run: scripts/is-latest-release-test.sh
+      - name: Test license compliance checker
+        run: python3 -B -m unittest discover -s scripts -p 'test_check_licenses.py'
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -54,6 +56,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check runtime dependency licenses
+        run: python3 scripts/check-licenses.py
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy

@@ -1,6 +1,8 @@
 # The image packages a binary built outside Docker (scripts/build-image-binary.sh),
 # so the build context carries only what the Dockerfile copies.
 *
+!LICENSE
+!NOTICE
 !bin/aisix-*
 !bin/pgo-verified-*.json
 !config.managed.yaml

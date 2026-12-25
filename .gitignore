@@ -29,6 +29,7 @@ coverage/
 *.swo
 
 # Local runtime / test artifacts
+__pycache__/
 /tmp
 /.claude-local
 /test-results
