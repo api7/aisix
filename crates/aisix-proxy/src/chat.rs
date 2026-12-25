@@ -1347,6 +1347,22 @@ async fn estimate_missing_chat_usage(
     .await
 }
 
+/// `answer` with an empty string for an `id` or `model` that is missing or
+/// null, which a passthrough route relays all the same. `None` when both are
+/// there.
+fn with_unnamed_fields(answer: &serde_json::Value) -> Option<serde_json::Value> {
+    let fields = answer.as_object()?;
+    let unnamed = ["id", "model"].map(|k| (k, fields.get(k).is_none_or(|v| v.is_null())));
+    if !unnamed.iter().any(|(_, unnamed)| *unnamed) {
+        return None;
+    }
+    let mut answer = answer.clone();
+    for (key, _) in unnamed.iter().filter(|(_, unnamed)| *unnamed) {
+        answer[*key] = "".into();
+    }
+    Some(answer)
+}
+
 /// This endpoint's record of a buffered answer a passthrough route relays.
 /// `call` is `None` where a missing count must stay missing. A body the
 /// endpoint could not decode records the usage it reports alone.
@@ -1356,17 +1372,11 @@ pub(crate) async fn read_relayed_answer(
 ) -> crate::token_estimate::AnswerRecord {
     use aisix_provider_openai::wire;
     use serde::Deserialize as _;
-    // The route relays an answer without an `id` all the same.
-    let decoded = match wire::OpenAiResponse::deserialize(answer) {
-        Err(_) if answer.get("id").is_none() => {
-            let mut answer = answer.clone();
-            if let Some(fields) = answer.as_object_mut() {
-                fields.insert("id".into(), "".into());
-            }
-            wire::OpenAiResponse::deserialize(&answer)
-        }
-        decoded => decoded,
-    };
+    let decoded = wire::OpenAiResponse::deserialize(answer);
+    let decoded = decoded.or_else(|e| match with_unnamed_fields(answer) {
+        Some(answer) => wire::OpenAiResponse::deserialize(&answer),
+        None => Err(e),
+    });
     let Ok(resp) = decoded.map(wire::response_into_chat_response) else {
         let usage = answer
             .get("usage")
@@ -6505,15 +6515,11 @@ impl crate::token_estimate::StreamReader for ChatStreamReader {
     fn observe(&mut self, event: &serde_json::Value) -> bool {
         use aisix_provider_openai::wire;
         use serde::Deserialize as _;
-        // The route relays a chunk without an `id` all the same.
-        let decoded = match wire::OpenAiStreamChunk::deserialize(event) {
-            Err(_) if event.get("id").is_none() && event.is_object() => {
-                let mut event = event.clone();
-                event["id"] = "".into();
-                wire::OpenAiStreamChunk::deserialize(&event)
-            }
-            decoded => decoded,
-        };
+        let decoded = wire::OpenAiStreamChunk::deserialize(event);
+        let decoded = decoded.or_else(|e| match with_unnamed_fields(event) {
+            Some(event) => wire::OpenAiStreamChunk::deserialize(&event),
+            None => Err(e),
+        });
         match decoded {
             Ok(chunk) => {
                 for chunk in wire::stream_chunk_into_chat_chunks(chunk, &mut self.indexer) {
@@ -6540,7 +6546,11 @@ impl crate::token_estimate::StreamReader for ChatStreamReader {
     }
 
     fn reported(&self) -> bool {
-        self.usage.is_some()
+        self.usage.as_ref().is_some_and(|u| {
+            u.reported_prompt_tokens().is_some()
+                || u.reported_completion_tokens().is_some()
+                || u.upstream_total_tokens > 0
+        })
     }
 
     async fn count_ahead(&mut self, delivered: bool) {

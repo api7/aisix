@@ -1183,7 +1183,7 @@ async fn dispatch(
         metering,
         upstream_ttft_ms: 0,
         downstream_first_ms: None,
-        stream_reached_end: false,
+        reached_end: false,
         streaming: false,
         error_class: String::new(),
         error_message: String::new(),
@@ -1332,13 +1332,16 @@ async fn dispatch(
     telemetry.take_record(observed.record, answered);
     reservation.commit_tokens(charge).await;
 
-    if status.is_success()
-        && !bypass_uninspectable_output
-        && output_guardrail_active
-        && (protocol == PassthroughProtocol::Raw || !answer_has_no_text(&resp_body))
-    {
-        let text = match try_buffered_response_guardrail_text(protocol, &resp_body) {
-            Ok(text) => Some(text),
+    if status.is_success() && !bypass_uninspectable_output && output_guardrail_active {
+        let media_text = (protocol != PassthroughProtocol::Raw)
+            .then(|| media_answer_text(&resp_body))
+            .flatten();
+        let text = match media_text {
+            Some(text) => Ok(Some(text).filter(|text| !text.is_empty())),
+            None => try_buffered_response_guardrail_text(protocol, &resp_body).map(Some),
+        };
+        let text = match text {
+            Ok(text) => text,
             // An error body with no answer in it is the provider's failure,
             // not an answer the guardrail could not read. One that carries
             // answer text beside its error is still scanned.
@@ -1435,6 +1438,7 @@ async fn dispatch(
             .insert(header::HeaderName::from_static("x-aisix-request-id"), hv);
     }
 
+    telemetry.reached_end = true;
     telemetry.emit();
     Ok(response)
 }
@@ -3776,11 +3780,11 @@ fn try_buffered_response_guardrail_text(
     }
 }
 
-/// Whether `body` is a standard embeddings or image answer: vectors, or
-/// images with nothing beside them but their own metadata. It carries no
-/// answer text, so an output guardrail has nothing to read. A field either
-/// answer does not define, or one sent twice, makes it neither.
-fn answer_has_no_text(body: &[u8]) -> bool {
+/// The text of a standard embeddings or image answer: the prompts the model
+/// rewrote for its images, and otherwise none, because vectors and images are
+/// nothing an output guardrail reads. `None` when `body` is neither answer; a
+/// field they do not define, or one sent twice, makes it neither.
+fn media_answer_text(body: &[u8]) -> Option<String> {
     use serde::de::IgnoredAny;
     #[allow(dead_code)]
     #[derive(serde::Deserialize)]
@@ -3823,21 +3827,30 @@ fn answer_has_no_text(body: &[u8]) -> bool {
         #[serde(default)]
         url: Option<IgnoredAny>,
         #[serde(default)]
-        revised_prompt: IgnoredAny,
+        revised_prompt: Option<String>,
+        // Azure OpenAI's moderation verdicts.
+        #[serde(default)]
+        content_filter_results: IgnoredAny,
+        #[serde(default)]
+        prompt_filter_results: IgnoredAny,
         #[serde(default)]
         size: IgnoredAny,
     }
-    let Ok(answer) = serde_json::from_slice::<Answer>(body) else {
-        return false;
-    };
+    let answer = serde_json::from_slice::<Answer>(body).ok()?;
     let embeddings = |item: &Item| {
         item.embedding.is_some() && item.object.as_deref().is_none_or(|o| o == "embedding")
     };
     let image = |item: &Item| item.b64_json.is_some() || item.url.is_some();
-    !answer.data.is_empty() && (answer.data.iter().all(embeddings) || answer.data.iter().all(image))
+    let standard = !answer.data.is_empty()
+        && (answer.data.iter().all(embeddings) || answer.data.iter().all(image));
+    standard.then(|| {
+        let prompts = answer.data.into_iter().filter_map(|i| i.revised_prompt);
+        prompts.collect::<Vec<_>>().join("\n")
+    })
 }
 
-/// [`answer_has_no_text`] for one event of a streamed image answer.
+/// Whether `payload` is one event of a streamed image answer, which carries
+/// no text.
 fn image_event_has_no_text(payload: &[u8]) -> bool {
     use serde::de::IgnoredAny;
     #[allow(dead_code)]
@@ -4103,7 +4116,9 @@ impl StreamRecord {
                 }
             }
         }
-        self.recognised |= self.reader.observe(event);
+        // An error frame is no answer, whatever envelope it comes in.
+        let error = self.metering != Metering::Responses && chat_in_band_error(event).is_some();
+        self.recognised |= self.reader.observe(event) && !error;
         self.ended |= event.get("type").and_then(|t| t.as_str()) == Some("message_stop")
             || crate::responses::is_terminal_response_event(event);
     }
@@ -6940,6 +6955,7 @@ fn stream_response(
                 let frame = Bytes::from(frame);
                 match &policy {
                     _ if fail_opened => {
+                        telemetry.note_last_frame();
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok::<_, std::convert::Infallible>(frame);
@@ -6954,6 +6970,7 @@ fn stream_response(
                                 text,
                             );
                         }
+                        telemetry.note_last_frame();
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
                         yield Ok(frame);
@@ -6982,6 +6999,7 @@ fn stream_response(
                         // A frame with no text goes out at once when nothing
                         // is held ahead of it.
                         if spans.is_empty() && pending.is_empty() {
+                            telemetry.note_last_frame();
                             telemetry.capture_sent(&captured);
                             telemetry.mark_first_delivery();
                             yield Ok(frame);
@@ -7472,6 +7490,7 @@ fn stream_response(
                     }
                 }
             }
+            telemetry.note_last_frame();
             for (f, captured) in pending.drain(..) {
                 telemetry.capture_sent(&captured);
                 telemetry.mark_first_delivery();
@@ -7888,7 +7907,7 @@ struct RouteTelemetry {
     /// upstream error, or a guardrail block. It stays `false` only when the
     /// CLIENT went away first, which is what the emit turns into a 499
     /// (same signal the typed streaming endpoints record).
-    stream_reached_end: bool,
+    reached_end: bool,
     /// Set on a streamed relay so the `Drop` emit can tell an abandoned
     /// stream from the buffered path, which never streams at all.
     streaming: bool,
@@ -7959,7 +7978,7 @@ impl RouteTelemetry {
     /// Whether the client has been, or is about to be, sent anything of a
     /// streamed answer.
     fn delivered(&self) -> bool {
-        self.downstream_first_ms.is_some() || self.stream_reached_end || self.guardrail_blocked
+        self.downstream_first_ms.is_some() || self.reached_end || self.guardrail_blocked
     }
 
     /// Count a stream's estimate on the estimation pool, so the emit does
@@ -7974,9 +7993,16 @@ impl RouteTelemetry {
         }
     }
 
+    /// Call before releasing a frame. Clients close the connection at the
+    /// protocol's last frame, which drops the relay before it sees the
+    /// upstream's end: the answer was delivered whole all the same.
+    fn note_last_frame(&mut self) {
+        self.reached_end |= self.record.as_ref().is_some_and(|r| r.ended);
+    }
+
     /// A stream's own end.
     async fn finish(&mut self) {
-        self.stream_reached_end = true;
+        self.reached_end = true;
         self.count_ahead(false).await;
         self.emit();
     }
@@ -8076,13 +8102,10 @@ impl RouteTelemetry {
         // endpoints record for it.
         match self.failure_status {
             _ if self.guardrail_blocked => {
-                self.status =
-                    crate::attempt::guarded_stream_status(true, self.stream_reached_end, None)
+                self.status = crate::attempt::guarded_stream_status(true, self.reached_end, None)
             }
             Some(status) => self.status = status,
-            None if self.streaming && !self.stream_reached_end => {
-                self.status = crate::CLIENT_CLOSED_REQUEST
-            }
+            None if !self.reached_end => self.status = crate::CLIENT_CLOSED_REQUEST,
             None if crate::attempt::relayed_response_failed(self.status)
                 && self.error_class.is_empty() =>
             {
@@ -12387,6 +12410,51 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         assert_eq!(frames[0].bytes, b"12345");
         assert!(frames[0].overflowed);
         assert!(s.take_rest().is_empty());
+    }
+
+    /// An error frame spends no estimate, whatever envelope it comes in, and
+    /// a `usage` without a count is no report.
+    #[tokio::test]
+    async fn an_error_or_an_empty_usage_in_a_chunk_records_no_answer() {
+        let request = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        for metering in [Metering::Chat, Metering::Completions] {
+            let mut record = StreamRecord::new(metering, "m", &request).unwrap();
+            record.observe(&serde_json::json!({
+                "id": "x", "choices": [], "error": {"code": 502, "message": "overloaded"}
+            }));
+            assert!(!record.estimable());
+            for usage in [
+                serde_json::json!({}),
+                serde_json::json!({"input_tokens": 5}),
+            ] {
+                record.observe(&serde_json::json!({"id": "x", "choices": [], "usage": usage}));
+                assert!(!record.reader.reported());
+            }
+            assert!(record.estimable());
+        }
+    }
+
+    /// A null `id` or `model` costs only that field.
+    #[tokio::test]
+    async fn an_unnamed_chat_chunk_still_counts_its_text() {
+        let request = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        for unnamed in [
+            serde_json::json!({"id": null, "model": null}),
+            serde_json::json!({"model": "served"}),
+        ] {
+            let mut chunk = unnamed.clone();
+            chunk["choices"] = serde_json::json!([{"index": 0, "delta": {"content": "an answer"}}]);
+            let mut record = StreamRecord::new(Metering::Chat, "m", &request).unwrap();
+            record.observe(&chunk);
+            let record = record.reader.settle(true, true);
+            assert!(record.usage.completion_tokens > 0, "{chunk}");
+
+            let mut answer = unnamed;
+            answer["choices"] = serde_json::json!([{"index": 0, "message": {"content": "an answer"}, "finish_reason": "stop"}]);
+            answer["usage"] = serde_json::json!({"prompt_tokens": 1, "completion_tokens": 2});
+            let record = crate::chat::read_relayed_answer(&answer, None).await;
+            assert_eq!(record.finish_reason, "stop", "{answer}");
+        }
     }
 
     #[test]

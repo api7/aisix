@@ -26,6 +26,8 @@ const CALLER = "sk-pt-parity";
 const DD_KEY = "dd-pt-parity";
 const FORBIDDEN = "paritysecret";
 const ANSWER = "The regional sales team grew revenue in every month of the quarter.";
+/** Text the moderation service never answers for. */
+const UNANSWERED = "please hold the line";
 const QUESTION = "How did the sales team do last quarter, month by month?";
 
 type Protocol = "chat" | "messages" | "responses" | "completions" | "embeddings" | "images";
@@ -195,6 +197,19 @@ const ANSWERS: Record<string, Answer> = {
   ),
   "forbidden-silent-chat": json(answerBody("chat", `it is ${FORBIDDEN}`)),
   "forbidden-sse-chat": sse(answerFrames("chat", `it is ${FORBIDDEN} as you see`)),
+  "azure-images": json({
+    created: 0,
+    data: [
+      {
+        url: "https://img.test/a.png",
+        revised_prompt: "a chart",
+        content_filter_results: { hate: { filtered: false, severity: "safe" } },
+        prompt_filter_results: { hate: { filtered: false, severity: "safe" } },
+      },
+    ],
+  }),
+  "done-chat": sse(answerFrames("chat"), "hang"),
+  "unscanned-chat": json({ ...answerBody("chat", UNANSWERED), usage: USAGE.chat }),
   "b64-images": json({ created: 0, data: [{ b64_json: "aGVsbG8=" }], usage: USAGE.images }),
   "sse-images": sse([
     frame(
@@ -252,6 +267,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
   let dd: MockDatadog;
   let upstream: Server | undefined;
   let moderation: Server | undefined;
+  let moderationAsked: () => void = () => {};
   let keys = 0;
   const pkIds: Record<string, string> = {};
 
@@ -271,8 +287,12 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     });
     const upstreamUrl = await listen(upstream);
     moderation = createServer((req, res) => {
-      req.resume();
-      req.on("end", () => json({ id: "modr", model: "m", results: [{ flagged: false, categories: {}, category_scores: {} }] })(res));
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        if (body.includes(UNANSWERED)) return moderationAsked();
+        json({ id: "modr", model: "m", results: [{ flagged: false, categories: {}, category_scores: {} }] })(res);
+      });
     });
     const moderationUrl = await listen(moderation);
 
@@ -526,6 +546,7 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["silent-embeddings", "embeddings"],
     ["usage-images", "images"],
     ["b64-images", "images"],
+    ["azure-images", "images"],
     ["sse-images", "images"],
   ] as [string, Protocol][]) {
     test(`a ${answer} answer passes an output guardrail with no bypass`, async (ctx) => {
@@ -554,6 +575,16 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       expect(lenient.event.guardrail_bypassed_reason).toBeTruthy();
     });
   }
+
+  test("the prompt a model rewrote for its image is scanned", async (ctx) => {
+    if (!app) return ctx.skip();
+    const { status, text, event } = await relay("closed", "raw-forbidden-images", "images");
+    expect(status).toBe(422);
+    expect(text).not.toContain(FORBIDDEN);
+    // Refused for what it says, not as an answer nobody could read.
+    expect(event.error_message).not.toMatch(/unscannable/i);
+    expect(event.guardrail_blocked).toBe(true);
+  });
 
   test("an answer to a multipart image edit is still scanned as opaque text", async (ctx) => {
     if (!app) return ctx.skip();
@@ -604,6 +635,40 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
       expect(event.completion_tokens).toBeGreaterThan(0);
       expect((await post(path, requestBody("chat", "unregistered", stream), key)).status).toBe(429);
     }
+  });
+
+  test("a client that closes at the last frame got the whole answer", async (ctx) => {
+    if (!app) return ctx.skip();
+    const abort = new AbortController();
+    const res = await post(`/open/done-chat${PATHS.chat}`, requestBody("chat", "m-done", true), CALLER, abort.signal);
+    const reader = res.body!.getReader();
+    for (let text = ""; !text.includes("[DONE]"); ) {
+      text += new TextDecoder().decode((await reader.read()).value);
+    }
+    abort.abort();
+    const event = await eventOf(res);
+    expect(event.status_code).toBe(200);
+    expect(event.finish_reason).toBe("length");
+    expect(event.usage_estimated).toBe(true);
+  });
+
+  test("a client that leaves while its answer is scanned is recorded as gone, with the usage", async (ctx) => {
+    if (!app) return ctx.skip();
+    const asked = new Promise<void>((resolve) => (moderationAsked = resolve));
+    const abort = new AbortController();
+    const call = post(`/lenient/unscanned-chat${PATHS.chat}`, requestBody("chat", "m-left"), CALLER, abort.signal);
+    call.catch(() => {});
+    await asked;
+    abort.abort();
+    const log = await waitForDatadogLog(dd, (l) => l["aisix.requested_model"] === "m-left", "the abandoned call");
+    expect(log).toMatchObject({
+      "http.response.status_code": 499,
+      "aisix.error_class": "client_disconnected",
+      "aisix.provider_key_id": pkIds.relay,
+      "gen_ai.usage.input_tokens": 11,
+      "gen_ai.usage.output_tokens": 7,
+    });
+    expect(dd.logs.filter((l) => l["aisix.requested_model"] === "m-left")).toHaveLength(1);
   });
 
   test("an answer that cannot be read to its end keeps its model and provider key", async (ctx) => {
