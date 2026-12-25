@@ -369,7 +369,8 @@ fn screened_document(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
 
 /// Every key, number and string of an entry sent whole, a line each and
 /// decoded: a rule matches the text itself, not its JSON escapes. Inline
-/// images are left out.
+/// images are left out, except from the entry's own string `text`, which the
+/// mask pass always reads too.
 fn entry_text(entry: &Value) -> String {
     fn collect(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -388,6 +389,11 @@ fn entry_text(entry: &Value) -> String {
     }
     let mut lines = Vec::new();
     collect(entry, &mut lines);
+    lines.extend(
+        content_string(entry)
+            .filter(|text| is_inline_image(text))
+            .map(str::to_owned),
+    );
     lines.join("\n")
 }
 
@@ -401,8 +407,9 @@ pub(crate) fn has_image_alone(entry: &Value) -> bool {
 }
 
 /// A base64 `data:` URL of an image: bytes no text guardrail can read, and
-/// that a mask would corrupt. Decided on the image's own signature, never on
-/// the caller's label, which could be put in front of any text.
+/// that a mask would corrupt. The type and the image's signature must both
+/// be there, so a bare `data:` prefix excuses no text; what a caller hides
+/// inside bytes that look like an image is not seen, as with any image.
 pub(crate) fn is_inline_image(value: &str) -> bool {
     // PNG, JPEG, GIF, WebP (RIFF).
     const SIGNATURES: [&str; 4] = ["iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR"];
@@ -1254,6 +1261,16 @@ mod tests {
             &serde_json::json!({"query": {"text": "a\nb", "note": "N"}}),
         );
         assert_eq!(extended.messages[0].content_str(), "note\nN\ntext\na\nb");
+
+        // The text itself is read whatever it looks like, alone or not.
+        let image = "data:image/png;base64,iVBORw0KGgo/forbidden";
+        for query in [
+            serde_json::json!({"text": image}),
+            serde_json::json!({"text": image, "note": ""}),
+        ] {
+            let chat = super::rerank_input_to_chat("m", &serde_json::json!({"query": query}));
+            assert!(chat.messages[0].content_str().contains("/forbidden"));
+        }
     }
 
     #[test]
