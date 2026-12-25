@@ -31,7 +31,9 @@ import {
 //   `gen_ai.usage.input_tokens` includes every cached token whether the
 //   upstream reported its cache inside the prompt count (OpenAI) or beside
 //   it (Anthropic), with `gen_ai.usage.cache_read.input_tokens` /
-//   `gen_ai.usage.cache_creation.input_tokens` beside it.
+//   `gen_ai.usage.cache_creation.input_tokens` beside it. Counts the gateway
+//   estimated, because the upstream reported none, carry
+//   `aisix.usage_estimated` on the same span.
 // - Success leaves span status unset; a failure sets ERROR with `error.type`
 //   on the CLIENT spans, while the SERVER span reports only a 5xx as its
 //   own error.
@@ -58,6 +60,7 @@ const EMBED_UPSTREAM_MODEL = "text-embedding-3-small";
 const FAILING_MODEL = "semconv-failing";
 const REFUSING_MODEL = "semconv-refusing";
 const STREAM_MODEL = "semconv-stream";
+const SILENT_MODEL = "semconv-silent";
 
 /** OTLP SpanKind values (opentelemetry-proto trace.proto). */
 const KIND_SERVER = 2;
@@ -81,6 +84,8 @@ const OPENAI_BODY = {
     completion_tokens_details: { reasoning_tokens: 12 },
   },
 };
+
+const { usage: _usage, ...SILENT_BODY } = OPENAI_BODY;
 
 const ANTHROPIC_BODY = {
   id: "msg_semconv",
@@ -207,6 +212,7 @@ describe("OTLP spans follow the GenAI semantic conventions", () => {
     if (!etcdReachable) return;
 
     upstreams.openai = await startOpenAiUpstream({ nonStreamBody: OPENAI_BODY });
+    upstreams.silent = await startOpenAiUpstream({ nonStreamBody: SILENT_BODY });
     upstreams.anthropic = await startOpenAiUpstream({ nonStreamBody: ANTHROPIC_BODY });
     upstreams.embed = await startOpenAiUpstream({ nonStreamBody: EMBED_BODY });
     upstreams.failing = await startOpenAiUpstream({
@@ -261,6 +267,7 @@ describe("OTLP spans follow the GenAI semantic conventions", () => {
       });
     };
     await openaiModel(OPENAI_MODEL, upstreams.openai, OPENAI_UPSTREAM_MODEL);
+    await openaiModel(SILENT_MODEL, upstreams.silent, OPENAI_UPSTREAM_MODEL);
     await openaiModel(FAILING_MODEL, upstreams.failing, OPENAI_UPSTREAM_MODEL);
     await openaiModel(REFUSING_MODEL, upstreams.refusing, OPENAI_UPSTREAM_MODEL);
     await openaiModel(STREAM_MODEL, upstreams.stream, OPENAI_UPSTREAM_MODEL);
@@ -370,6 +377,7 @@ describe("OTLP spans follow the GenAI semantic conventions", () => {
     expect(a["gen_ai.usage.cache_creation.input_tokens"]).toBe(20);
     expect(a["gen_ai.usage.output_tokens"]).toBe(30);
     expect(a["gen_ai.usage.reasoning.output_tokens"]).toBe(12);
+    expect(a["aisix.usage_estimated"]).toBeUndefined();
     expect(a["gen_ai.response.finish_reasons"]).toBe("stop");
     expect(a["gen_ai.response.model"]).toBe("gpt-4o-mini-2024-07-18");
 
@@ -391,6 +399,23 @@ describe("OTLP spans follow the GenAI semantic conventions", () => {
       expect(span.resource["service.name"]).toBe("aisix-e2e");
       expect(span.resource["service.version"]).toBeTruthy();
       expect(span.scope.version).toBe(span.resource["service.version"]);
+    }
+  });
+
+  test("usage the gateway estimated is marked on the span that carries the counts", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const { status, requestId, text } = await post("/v1/chat/completions", {
+      model: SILENT_MODEL,
+      messages: [{ role: "user", content: "estimate please" }],
+    });
+    expect(status, text).toBe(200);
+    const spans = await requestSpans(otlp!, requestId);
+    const attempt = attemptSpan(spans);
+    expect(attempt.attributes["gen_ai.usage.input_tokens"]).toBeGreaterThan(0);
+    expect(attempt.attributes["gen_ai.usage.output_tokens"]).toBeGreaterThan(0);
+    expect(attempt.attributes["aisix.usage_estimated"]).toBe(true);
+    for (const span of spans.filter((s) => s.spanId !== attempt.spanId)) {
+      expect(span.attributes["aisix.usage_estimated"], span.name).toBeUndefined();
     }
   });
 

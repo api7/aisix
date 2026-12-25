@@ -1625,6 +1625,10 @@ fn push_request_params(
 /// upstream reported them in. The cache and reasoning breakdowns appear only
 /// when the upstream reported them. An embeddings span has no output.
 fn push_usage(attributes: &mut Vec<Value>, event: &UsageEvent, operation: Option<&str>) {
+    // Beside the counts it qualifies, on every span that carries them.
+    if event.usage_estimated {
+        attributes.push(attr_bool("aisix.usage_estimated", true));
+    }
     attributes.push(attr_int(
         "gen_ai.usage.input_tokens",
         i64::from(event.genai_input_tokens()),
@@ -2385,6 +2389,46 @@ mod tests {
         assert!(attr(&plain, "aisix.cache_creation_1h_tokens").is_none());
         assert!(attr(&plain, "aisix.cache_write_30m_tokens").is_none());
         assert!(attr(&plain, "aisix.cache_write_12h_tokens").is_none());
+    }
+
+    /// Counts the gateway estimated are marked on the span that carries them,
+    /// whichever span that is, and on no other.
+    #[test]
+    fn estimated_usage_is_marked_on_every_span_that_carries_the_counts() {
+        let spans_of = |operation: &str, usage_estimated: bool| {
+            let event = UsageEvent {
+                operation: operation.into(),
+                usage_estimated,
+                ..sample_event()
+            };
+            // The counts ride the attempt span, then the logical span, then
+            // the SERVER span, then the only span of a traceless record.
+            let mut spans = hierarchy_with(event.clone(), chat_facts());
+            for dispatched in [true, false] {
+                let emission =
+                    crate::trace::RequestTraceBundle::new(None).emission(true, 0, 10, dispatched);
+                let record = SinkRecord::metadata_only(event.clone()).with_trace(Some(emission));
+                spans.extend(build_otlp_spans(&record, "x"));
+            }
+            spans.push(build_otlp_span(&SinkRecord::metadata_only(event), "x"));
+            spans
+        };
+        for operation in ["chat", "embeddings"] {
+            let mut carriers = 0;
+            for span in spans_of(operation, true) {
+                let counted = attr(&span, "gen_ai.usage.input_tokens").is_some();
+                carriers += usize::from(counted);
+                assert_eq!(
+                    attr(&span, "aisix.usage_estimated"),
+                    counted.then(|| json!({ "boolValue": true })).as_ref(),
+                    "{operation}: {span}"
+                );
+            }
+            assert_eq!(carriers, 4, "{operation}");
+            for span in spans_of(operation, false) {
+                assert!(attr(&span, "aisix.usage_estimated").is_none());
+            }
+        }
     }
 
     /// A complete chat capture becomes the conventions' structured content;
