@@ -320,7 +320,7 @@ describe("a monitored mask beside an enforcing window guardrail", () => {
     // Neither a tool's name nor a number can be rewritten.
     if (monitor.endsWith("-tool") || monitor.endsWith("-number")) return which === "text" ? [] : ["would_mask_unsupported"];
     // Whether a window reads the text, or the check of what is still held.
-    if (monitor === "custom-prefix" && which === "text") return [enforcing === "aliyun-wide" ? "would_mask" : "would_block"];
+    if (monitor === "custom-prefix" && which === "text") return [enforcing === "aliyun-wide" ? "would_mask" : "would_mask_unsupported"];
     // Beside the argument it changes the names and the number.
     if (monitor === "custom-prefix") return ["would_mask", "would_mask_unsupported"];
     return ["would_mask"];

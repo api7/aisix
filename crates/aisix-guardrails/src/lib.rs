@@ -487,14 +487,13 @@ pub use text_moderation::TextModerationGuardrail;
 /// and pooled connections expired before a hop in front of the service reaps
 /// them.
 pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    let builder = aisix_gateway::client_builder();
+    let client = aisix_gateway::client_builder().build()?;
     #[cfg(test)]
-    let builder = if FAIL_HTTP_CLIENT.get() {
-        builder.user_agent("\n")
-    } else {
-        builder
-    };
-    builder.build()
+    if FAIL_HTTP_CLIENT.get() {
+        // Fails: not a URL.
+        client.get("").build()?;
+    }
+    Ok(client)
 }
 
 #[cfg(test)]
@@ -939,7 +938,24 @@ impl SegmentsOutcome {
     /// masked nothing.
     ///
     /// A mask misaligned with `texts` is left for the caller to refuse.
-    fn settle_unwritable(mut self, texts: &[String], marks: &[SegmentMark]) -> Self {
+    fn settle_unwritable(self, texts: &[String], marks: &[SegmentMark]) -> Self {
+        self.release_unless(texts, |i, _| {
+            marks.get(i).is_none_or(|mark| {
+                !mark.signed && matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo)
+            })
+        })
+    }
+
+    /// The same for one window of a streamed response: a text whose rewrite
+    /// does not align with it ([`align_rewrite`]) goes out as it was, since
+    /// the relay cannot tell which bytes it still holds the rewrite is of.
+    pub fn release_unaligned(self, texts: &[String]) -> Self {
+        self.release_unless(texts, |i, new| align_rewrite(&texts[i], new).is_some())
+    }
+
+    /// Keep the rewrite of text `i` when `placed(i, rewrite)`; the text goes
+    /// out as it was otherwise and its mask is `unplaced`.
+    fn release_unless(mut self, texts: &[String], placed: impl Fn(usize, &str) -> bool) -> Self {
         let Some(masked) = self
             .masked
             .as_mut()
@@ -948,12 +964,8 @@ impl SegmentsOutcome {
             return self;
         };
         let mut reverted = Vec::new();
-        for (i, ((new, text), mark)) in masked.iter_mut().zip(texts).zip(marks).enumerate() {
-            if new == text {
-                continue;
-            }
-            let writable = matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo);
-            if !writable || mark.signed {
+        for (i, (new, text)) in masked.iter_mut().zip(texts).enumerate() {
+            if new != text && !placed(i, new) {
                 new.clone_from(text);
                 reverted.push(i);
             }
@@ -1120,9 +1132,9 @@ pub trait Guardrail: Send + Sync + 'static {
     /// in place of the original. `stream_id` is the same on every window of
     /// one response (empty when the upstream gave none). Every rewritten
     /// segment must align with the one given ([`align_rewrite`]):
-    /// [`GuardrailChain`] blocks one that does not, and refuses a mask with
-    /// a slot count other than the segments', rather than release the
-    /// original.
+    /// [`GuardrailChain`] releases the original of one that does not and
+    /// reports its mask as not applied. A mask with a slot count other than
+    /// the segments' is no answer to them, and blocks.
     async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
         let _ = stream_id;
         self.moderate_output_segments(texts).await

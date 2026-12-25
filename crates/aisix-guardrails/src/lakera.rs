@@ -25,7 +25,8 @@
 //!   continue — honored on the segment path
 //!   (`moderate_*_segments`); the blob path (`check_*`) has no mask
 //!   write-back channel, so a maskable outcome maps to Block there
-//!   (same contract as kind=bedrock ANONYMIZE).
+//!   (same contract as kind=bedrock ANONYMIZE). A detection without a
+//!   usable position is released on the segment path and reported.
 //! - `flagged=true` with any non-PII detector (prompt injection,
 //!   jailbreak, moderated content) → Block.
 //!
@@ -274,17 +275,7 @@ impl LakeraGuardrail {
                             *unplaced.entry(name).or_insert(0) += 1;
                         }
                     }
-                    let Some((masked, counts)) =
-                        mask_slots(texts, &slot_of_message, &resp.payload, &mut unplaced)
-                    else {
-                        // Flagged with a PII-only breakdown but no usable
-                        // span at all — nothing to rewrite, so releasing the
-                        // content would defeat the policy. Block.
-                        return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
-                            "lakera guard flagged PII but returned no maskable spans (row: {})",
-                            self.row_name
-                        )));
-                    };
+                    let masked = mask_slots(texts, &slot_of_message, &resp.payload, &mut unplaced);
                     let unplaced = (!unplaced.is_empty()).then_some(unplaced);
                     if let Some(unplaced) = &unplaced {
                         tracing::warn!(
@@ -296,7 +287,10 @@ impl LakeraGuardrail {
                     }
                     SegmentsOutcome {
                         unplaced,
-                        ..SegmentsOutcome::masked(masked, counts)
+                        ..match masked {
+                            Some((masked, counts)) => SegmentsOutcome::masked(masked, counts),
+                            None => SegmentsOutcome::allow(),
+                        }
                     }
                 }
             },
@@ -847,9 +841,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pii_only_without_payload_spans_blocks_on_segment_path() {
-        // Maskable classification but no spans to rewrite — releasing the
-        // content would defeat the policy.
+    async fn pii_only_without_payload_spans_is_released_on_segment_path() {
+        // Something to mask and nothing that says where.
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/v2/guard"))
@@ -862,7 +855,11 @@ mod tests {
             .await;
         let g = build(&server.uri(), false);
         let out = g.moderate_input_segments(&["a@b.c".to_owned()]).await;
-        assert!(out.verdict.is_block(), "got {:?}", out.verdict);
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert!(out.masked.is_none() && out.counts.is_empty());
+        assert_eq!(out.unplaced, Some([("EMAIL".to_owned(), 1)].into()));
+        // A call site that cannot rewrite refuses it.
+        assert!(g.check_input(&req("a@b.c")).await.is_block());
     }
 
     #[tokio::test]

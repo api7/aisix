@@ -744,7 +744,7 @@ fn record_unplaced(
         guardrail_name = %member.name,
         guardrail_hook = phase,
         ?counts,
-        "guardrail asked to mask text that cannot be rewritten; releasing it as it was",
+        "guardrail asked for a mask that cannot be placed; releasing that text as it was",
     );
     if let Some(audit) = to.audit {
         audit.record(
@@ -1552,24 +1552,8 @@ async fn fold_segments(
         } else {
             m.guardrail.moderate_output_segments(src).await
         };
-        // The relay releases a window's text with the mask in place of the
-        // original or not at all: a mask it cannot place is a block.
-        if stream_id.is_some() && !outcome.verdict.is_block() {
-            if let Some(why) = outcome
-                .masked
-                .as_ref()
-                .and_then(|new| unplaceable_mask(src, new))
-            {
-                tracing::warn!(
-                    guardrail_name = %m.name,
-                    why,
-                    "streamed-output mask cannot be written back; blocking instead of releasing the original",
-                );
-                outcome.verdict =
-                    GuardrailVerdict::block(format!("mask cannot be written back ({why})"));
-                outcome.masked = None;
-                outcome.counts.clear();
-            }
+        if stream_id.is_some() {
+            outcome = settle_window(outcome, src);
         }
         // Report the mask the fold will ACCEPT, not the one the member
         // returned: a drifted-length mask is refused below and the
@@ -1659,18 +1643,26 @@ async fn fold_segments(
     }
 }
 
-/// Why a window's `masked` cannot be written back over `texts`, if it
-/// cannot: a slot count other than the texts', or a slot whose rewrite does
-/// not align with its text ([`crate::align_rewrite`]).
-pub(crate) fn unplaceable_mask(texts: &[String], masked: &[String]) -> Option<&'static str> {
-    if masked.len() != texts.len() {
-        return Some("slot count");
+/// `outcome` of one window of a streamed response, `texts`, as the relay can
+/// apply it ([`SegmentsOutcome::release_unaligned`]). A mask with a slot count
+/// other than the texts' says nothing about them: the check did not work, and
+/// the window is refused. Every kind turns such an answer of its service or
+/// script into a failure of its own first, under its fail policy.
+pub(crate) fn settle_window(outcome: SegmentsOutcome, texts: &[String]) -> SegmentsOutcome {
+    let drifted = outcome
+        .masked
+        .as_ref()
+        .is_some_and(|m| m.len() != texts.len());
+    if drifted && !outcome.verdict.is_block() {
+        tracing::warn!("streamed-output mask has another number of texts than were sent; blocking");
+        return SegmentsOutcome {
+            monitor_hits: outcome.monitor_hits,
+            ..SegmentsOutcome::from_verdict(GuardrailVerdict::block(
+                "mask cannot be written back (slot count)",
+            ))
+        };
     }
-    texts
-        .iter()
-        .zip(masked)
-        .any(|(t, m)| crate::align_rewrite(t, m).is_none())
-        .then_some("unaligned rewrite")
+    outcome.release_unaligned(texts)
 }
 
 /// Fold `text` through each member's redactor, merging counts. `None`
@@ -1729,6 +1721,24 @@ mod tests {
 
     /// Each output member of a window chain keeps its own window; one that
     /// holds nothing observes on the folded window and vouches for nothing.
+    /// A window's text with a rewrite that does not align goes out as it was
+    /// beside one that does; another number of texts is no answer at all.
+    #[test]
+    fn a_window_mask_is_settled_text_by_text() {
+        let texts = ["ask jane", "ask bob"].map(str::to_owned);
+        let count = |name: &str| std::collections::BTreeMap::from([(name.to_owned(), 1)]);
+        let outcome = |masked: &[&str]| {
+            let masked = masked.iter().map(|m| (*m).to_owned()).collect();
+            SegmentsOutcome::masked(masked, vec![count("A"), count("B")])
+        };
+        let out = settle_window(outcome(&["ask [X]", "[checked] ask bob"]), &texts);
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert_eq!(out.masked.unwrap(), ["ask [X]", "ask bob"]);
+        assert_eq!((out.counts, out.unplaced), (count("A"), Some(count("B"))));
+        let out = settle_window(outcome(&["ask [X]"]), &texts);
+        assert!(out.verdict.is_block() && out.masked.is_none());
+    }
+
     #[test]
     fn window_members_keep_their_own_windows() {
         struct Policy(StreamOutputPolicy);

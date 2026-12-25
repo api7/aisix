@@ -1182,17 +1182,9 @@ impl Guardrail for MonitorGuardrail {
 
     async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
         let mut outcome = self.inner.moderate_output_window(texts, stream_id).await;
-        // Enforced on its own window, a mask that cannot be placed blocks.
+        // As enforced on its own window.
         if self.stream_observe_window().is_some() {
-            if let Some(why) = outcome
-                .masked
-                .as_ref()
-                .and_then(|new| crate::chain::unplaceable_mask(texts, new))
-            {
-                outcome.verdict =
-                    GuardrailVerdict::block(format!("mask cannot be written back ({why})"));
-                outcome.masked = None;
-            }
+            outcome = crate::chain::settle_window(outcome, texts);
         }
         self.observe_segments("output", outcome)
     }

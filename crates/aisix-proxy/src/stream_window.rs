@@ -746,22 +746,23 @@ impl<K: Ord + Clone> WindowHold<K> {
             .collect();
         let mut verdict = GuardrailVerdict::Allow;
         if !texts.is_empty() {
-            let mut outcome = guardrail.moderate_output_window(&texts, stream_id).await;
+            let mut outcome = guardrail
+                .moderate_output_window(&texts, stream_id)
+                .await
+                .release_unaligned(&texts);
             hits.append(&mut outcome.monitor_hits);
             if outcome.verdict.is_block() {
                 return outcome.verdict;
             }
             if let Some(masked) = outcome.masked {
-                // The chain refuses a mask it cannot place; a guardrail
-                // handed out on its own is held to the same.
-                let unplaceable = || GuardrailVerdict::block("mask cannot be written back");
+                // The chain refuses this; a guardrail handed out on its own
+                // is held to the same.
                 if masked.len() != texts.len() {
-                    return unplaceable();
+                    return GuardrailVerdict::block("mask cannot be written back");
                 }
                 for ((k, from, to), (seen, new)) in spans.iter().zip(texts.iter().zip(&masked)) {
-                    let Some(aligned) = aisix_guardrails::align_rewrite(seen, new) else {
-                        return unplaceable();
-                    };
+                    // `release_unaligned` left only rewrites that align.
+                    let aligned = aisix_guardrails::align_rewrite(seen, new).unwrap_or_default();
                     if !aligned.is_empty() {
                         self.channels
                             .get_mut(k)
@@ -1415,17 +1416,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rewrite_that_does_not_align_with_the_window_blocks() {
+    async fn a_rewrite_that_does_not_align_with_the_window_is_released() {
         let (g, _) = masker(16, 4, "SECRET", None);
-        let chain: Arc<dyn Guardrail> = Arc::new(GuardrailChain::new(vec![g]));
-        let mut w = hold(chain);
-        let (out, block) = stream(&mut w, "clean text here. SECRET then more", 4).await;
-        // Refused by the chain, which names the row.
-        let Some(GuardrailVerdict::Block { guardrail_name, .. }) = block else {
-            panic!("blocked: {block:?}");
-        };
-        assert!(guardrail_name.is_some());
-        assert!(!emitted("clean text here. SECRET then more", &out).contains("SECRET"));
+        let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+        let chain = GuardrailChain::new(vec![g]).with_audit_log(Some(log.clone()));
+        let mut w = hold(Arc::new(chain));
+        let text = "clean text here. SECRET then more";
+        let (out, block) = stream(&mut w, text, 4).await;
+        assert!(block.is_none(), "{block:?}");
+        let sent = emitted(text, &out);
+        assert!(sent.contains("SECRET") && text.starts_with(&sent), "{sent}");
+        let actions: Vec<_> = log.snapshot().into_iter().map(|h| h.action).collect();
+        assert_eq!(actions, ["mask_unsupported"]);
     }
 
     #[tokio::test]
