@@ -441,11 +441,6 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
       allowed_models: [MODEL_NAME],
       rate_limit: { concurrency: 1 },
     });
-    await seed.createApiKey({
-      key_hash: sha256(FRESH_KEY),
-      allowed_models: [MODEL_NAME],
-      rate_limit: { rpm: 5, tpm: 200 },
-    });
     await Promise.all(
       EPHEMERAL_KEYS.map((k) =>
         seed.createApiKey({
@@ -455,6 +450,13 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
         }),
       ),
     );
+    // Seeded strictly last so readiness probing on FRESH_KEY guarantees all 32
+    // EPHEMERAL_KEYS (at earlier etcd revisions) are already in the snapshot.
+    await seed.createApiKey({
+      key_hash: sha256(FRESH_KEY),
+      allowed_models: [MODEL_NAME],
+      rate_limit: { rpm: 5, tpm: 200 },
+    });
   });
 
   afterAll(async () => {
@@ -498,7 +500,7 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
         }),
       });
 
-    await awaitWindowHeadroom(20);
+    await awaitWindowHeadroom(30);
 
     // 1. Hold an in-flight stream (`in_flight == 1`) across the entire sweep.
     const streamOpened = new Promise<void>((resolve) => {

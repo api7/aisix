@@ -1,13 +1,13 @@
 //! In-process counter store — the historical, default backend.
 //!
-//! Behaviour-identical to the pre-#798 limiter: sharded `DashMap` partitions
-//! of per-key window counters guarded by one `parking_lot::Mutex` each.
-//! Fully expired idle keys (`in_flight == 0` and every fixed/sliding window
-//! expired) are reclaimed opportunistically one partition at a time without
-//! blocking live callers. State is per-replica and not shared, so a
-//! multi-replica cluster multiplies every limit by the replica count —
-//! exactly what [`super::redis`] exists to fix. `member` is ignored here
-//! (concurrency is a plain `in_flight` counter).
+//! Behaviour-identical to the pre-#798 limiter: 64 `parking_lot::RwLock`
+//! partitions of per-key window counters guarded by one `parking_lot::Mutex`
+//! each. Fully expired idle keys (`in_flight == 0` and every fixed/sliding
+//! window expired) are reclaimed opportunistically with a bounded resumable
+//! cursor one partition at a time without blocking live callers. State is
+//! per-replica and not shared, so a multi-replica cluster multiplies every
+//! limit by the replica count — exactly what [`super::redis`] exists to fix.
+//! `member` is ignored here (concurrency is a plain `in_flight` counter).
 
 use aisix_core::{RateLimit, RateLimitScope, RateLimitWindowType};
 use async_trait::async_trait;
@@ -356,7 +356,6 @@ impl<C: Clock> LocalStore<C> {
         // rollback between candidate probing and removal cannot delete usage
         // that remains live at the current clock reading.
         let fresh_now = self.clock.unix_secs();
-        let mut earliest_removed: Option<usize> = None;
         for k in expired {
             // Re-verify under the shard's exclusive write lock: if a concurrent
             // caller cloned `Arc` after the probe above, `strong_count > 1`
@@ -368,8 +367,6 @@ impl<C: Clock> LocalStore<C> {
                         && arc.try_lock().is_some_and(|s| s.is_reclaimable(fresh_now))
                 };
                 if can_remove {
-                    earliest_removed =
-                        Some(earliest_removed.map_or(entry_idx, |min_i| min_i.min(entry_idx)));
                     p.index.remove(&k);
                     p.entries.swap_remove(entry_idx);
                     if entry_idx < p.entries.len() {
@@ -386,20 +383,13 @@ impl<C: Clock> LocalStore<C> {
             p.entries.shrink_to(target);
             p.index.shrink_to(target);
         }
+        // Advance monotonically to `end` (wrapping at `new_len`) rather than
+        // rewinding to `earliest_removed`: trickle short-lived arrivals at the
+        // tail swapped into an early slot cannot pin the cursor and starve
+        // later slots, and any swapped-in element at `< end` is visited on the
+        // next wraparound pass.
         let new_len = p.len();
-        let next_cursor = if new_len == 0 {
-            0
-        } else if let Some(first_idx) = earliest_removed {
-            if first_idx >= new_len {
-                0
-            } else {
-                first_idx
-            }
-        } else if end >= new_len {
-            0
-        } else {
-            end
-        };
+        let next_cursor = if end >= new_len { 0 } else { end };
         slot.cursor.store(next_cursor, Ordering::Relaxed);
     }
 
@@ -987,6 +977,64 @@ mod tests {
             assert!(
                 store.get_existing(k).is_some(),
                 "live key {k} wrongly reclaimed"
+            );
+        }
+
+        // Regression against cursor-rewind starvation: place 1 expired key at
+        // slot 0, 63 live daily keys at slots 1..64, and 64 expired keys at
+        // slots 64..128, then append 1 new expired tail key before every tick.
+        // Monotonic cursor advancement must still sweep past slots 1..64 and
+        // reclaim slots 64..128 instead of pinning at slot 0.
+        let trickle_store = LocalStore::with_clock(clock.clone());
+        let mut t_seq = 0usize;
+        let next_p0_key = |prefix: &str, seq: &mut usize| -> String {
+            loop {
+                let c = format!("{prefix}-{}", *seq);
+                *seq += 1;
+                if trickle_store.partition_index(&c) == target_idx {
+                    return c;
+                }
+            }
+        };
+        let rps_five = RateLimit {
+            rps: Some(5),
+            ..RateLimit::default()
+        };
+        clock.set(T0 + 20);
+        let head_exp = next_p0_key("tr-head", &mut t_seq);
+        trickle_store
+            .acquire(&head_exp, &rps_five, "m")
+            .await
+            .unwrap();
+        trickle_store.release(&head_exp, "m");
+        for _ in 0..63 {
+            let lk = next_p0_key("tr-live", &mut t_seq);
+            trickle_store.add_tokens(&lk, 10, RateLimitWindowType::Fixed);
+        }
+        let mut mid_expired = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let ek = next_p0_key("tr-mid", &mut t_seq);
+            trickle_store.acquire(&ek, &rps_five, "m").await.unwrap();
+            trickle_store.release(&ek, "m");
+            mid_expired.push(ek);
+        }
+        let mut now_t = T0 + 22;
+        for _ in 0..4 {
+            clock.set(now_t);
+            let tail_arrival = next_p0_key("tr-tail", &mut t_seq);
+            trickle_store
+                .acquire(&tail_arrival, &rps_five, "m")
+                .await
+                .unwrap();
+            trickle_store.release(&tail_arrival, "m");
+            now_t += 2;
+            clock.set(now_t);
+            trickle_store.sweep_partition_step(target_idx, now_t, MAX_SWEEP_PROBES_PER_TICK, || {});
+        }
+        for ek in &mid_expired {
+            assert!(
+                trickle_store.get_existing(ek).is_none(),
+                "mid-table expired key {ek} starved by trickle tail arrivals"
             );
         }
     }
