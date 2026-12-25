@@ -4131,11 +4131,13 @@ fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedRespons
     if metering == Metering::Opaque {
         return BufferedResponseObservation::default();
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return BufferedResponseObservation::default();
-    };
     if metering == Metering::OpaqueJson {
-        let usage = v.get("usage").and_then(unidentified_usage);
+        // The answer is any API's, of any size: only `usage` is decoded.
+        let usage = raw_top_level_unique_object(body, "usage")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .and_then(|usage| unidentified_usage(&usage));
         return BufferedResponseObservation {
             usage,
             charge: usage
@@ -4143,6 +4145,9 @@ fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedRespons
             ..Default::default()
         };
     }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return BufferedResponseObservation::default();
+    };
     let wire = response_metering(body, &v).unwrap_or(metering);
     let service_tier = match wire {
         Metering::Chat | Metering::Responses => v

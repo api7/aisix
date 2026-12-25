@@ -43,10 +43,12 @@ pub(crate) fn endpoint_url(api_base: &str, upstream_model: &str) -> String {
         let mut url = url::Url::parse("https://ai.api.nvidia.com/v1/retrieval")
             .expect("a literal URL parses");
         // A wildcard model's upstream name comes from the caller: pushing
-        // segments keeps it from leaving the path (`..`, `?`, `#`).
+        // segments keeps it from leaving the path (`..`, `?`, `#`). The URL
+        // parser drops tabs and newlines after it has looked for `..`.
+        let model = upstream_model.replace(['\t', '\n', '\r'], "");
         url.path_segments_mut()
             .expect("an https URL has a path")
-            .extend(upstream_model.split('/'))
+            .extend(model.split('/'))
             .push("reranking");
         return url.into();
     }
@@ -268,6 +270,10 @@ mod tests {
         assert_eq!(
             endpoint_url("", "../../x?a=b#c"),
             "https://ai.api.nvidia.com/v1/retrieval/x%3Fa=b%23c/reranking"
+        );
+        assert_eq!(
+            endpoint_url("", ".\t./.\n./v9/x"),
+            "https://ai.api.nvidia.com/v1/retrieval/v9/x/reranking"
         );
     }
 

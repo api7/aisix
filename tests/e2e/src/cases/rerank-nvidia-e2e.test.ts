@@ -41,6 +41,7 @@ const HOSTED = "nim-hosted";
 const MALFORMED = "nim-malformed";
 const GROUP = "rerank-group";
 const LIMITED = "nim-limited";
+const GUARDED = "nim-guarded";
 
 describe("rerank e2e: NVIDIA ranking upstreams", () => {
   let app: SpawnedApp | undefined;
@@ -91,7 +92,7 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
         adapter: "openai",
         api_base: apiBase,
       });
-      await seed.createModel({
+      return seed.createModel({
         display_name: name,
         provider,
         model_name: UPSTREAM_MODEL,
@@ -104,6 +105,23 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
     await model(MALFORMED, "nvidia", malformed.baseUrl);
     await model(LIMITED, "nvidia", nim.baseUrl, { rate_limit: { tpm: 100 } });
     await model("jina-failing", "jina", failing.baseUrl);
+    const guarded = await model(GUARDED, "nvidia", nim.baseUrl);
+    for (const guardrail of [
+      {
+        name: "rerank-mask",
+        kind: "pii",
+        custom_patterns: [
+          { name: "badge", regex: "badge-\\d+", action: "mask", replacement: "***" },
+        ],
+      },
+      { name: "rerank-block", kind: "keyword", patterns: [{ kind: "literal", value: "forbidden" }] },
+    ]) {
+      const { id } = await seed.createGuardrail(
+        { enabled: true, hook_point: "input", ...guardrail },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(id, guarded.id);
+    }
     await seed.createModel({
       display_name: GROUP,
       routing: {
@@ -135,7 +153,11 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
       headers,
       body: JSON.stringify(body),
     });
-    return { status: res.status, body: JSON.parse(await res.text()) };
+    return {
+      status: res.status,
+      requestId: res.headers.get("x-aisix-request-id"),
+      body: JSON.parse(await res.text()),
+    };
   };
 
   test("a self-hosted NIM is sent only its own fields and answers as a rerank", async (ctx) => {
@@ -172,9 +194,10 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
     const row = await waitForSlsLog(
       sls,
       LOGSTORE,
-      (log) => log.get("requested_model") === SELF_HOSTED,
+      (log) => log.get("request_id") === res.requestId,
       "a usage row for the self-hosted rerank",
     );
+    expect(row.get("requested_model")).toBe(SELF_HOSTED);
     expect(row.get("operation")).toBe("rerank");
     expect(Number(row.get("prompt_tokens"))).toBe(161);
     expect(Number(row.get("total_tokens"))).toBe(161);
@@ -228,6 +251,33 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
     expect(res.body.error.type).toBe("invalid_request_error");
     expect(res.body.error.message).toContain("top_n");
     expect(nim.receivedRequests.length).toBe(before);
+  });
+
+  test("guardrails read everything the conversion sends as text", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = nim.receivedRequests.length;
+    for (const refused of [
+      { query: { text: "forbidden" }, documents: ["a"] },
+      { query: { text: "q", note: "forbidden" }, documents: ["a"] },
+      { query: "q", documents: [{ title: "forbidden" }] },
+      // A key cannot be masked, so a mask rule refuses it.
+      { query: "q", documents: [{ "badge-7": "clean" }] },
+    ]) {
+      expect((await rerank({ model: GUARDED, ...refused })).status, JSON.stringify(refused)).toBe(422);
+    }
+    expect(nim.receivedRequests.length).toBe(before);
+
+    const res = await rerank({
+      model: GUARDED,
+      query: { text: "who is badge-1" },
+      documents: [{ title: "badge-2" }, { image: IMAGE }, "clean"],
+    });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(nim.receivedRequests[before]!.body)).toEqual({
+      model: UPSTREAM_MODEL,
+      query: { text: "who is ***" },
+      passages: [{ text: '{"title":"***"}' }, { image: IMAGE }, { text: "clean" }],
+    });
   });
 
   test("a 200 without rankings is one failed call, not an empty answer", async (ctx) => {

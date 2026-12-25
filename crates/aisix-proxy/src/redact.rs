@@ -640,17 +640,29 @@ pub fn redact_value_strings(
     v: &mut Value,
     counts: &mut RedactionCounts,
 ) {
+    redact_value_strings_except(chain, dir, v, counts, |_| false);
+}
+
+/// [`redact_value_strings`], leaving every string `skip` accepts as it is.
+fn redact_value_strings_except(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    v: &mut Value,
+    counts: &mut RedactionCounts,
+    skip: fn(&str) -> bool,
+) {
     match v {
+        Value::String(s) if skip(s) => {}
         Value::String(_) => apply_to_value_string(chain, dir, v, counts),
         Value::Array(items) => {
             for item in items {
-                redact_value_strings(chain, dir, item, counts);
+                redact_value_strings_except(chain, dir, item, counts, skip);
             }
         }
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
                 offer_unrewritable(chain, dir, key, aisix_guardrails::SegmentRole::Label);
-                redact_value_strings(chain, dir, val, counts);
+                redact_value_strings_except(chain, dir, val, counts, skip);
             }
         }
         Value::Number(n) => {
@@ -1402,31 +1414,33 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
 }
 
 /// Mask a `/v1/rerank` request body in place: `query` plus `documents[]`
-/// (each a plain string or a `{"text": ...}` object), and every string of a
-/// document naming neither `text` nor `image` — the same surface
+/// (each a plain string or a `{"text": ...}` object), and every string but
+/// inline media in an entry of any other shape — the same surface
 /// `check_input` scans via `rerank_input_to_chat` (#696).
 pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    if let Some(q) = body.get_mut("query") {
-        let text = if q.is_object() {
-            q.get_mut("text")
-        } else {
-            Some(q)
-        };
-        if let Some(text) = text {
-            apply_to_value_string(chain, Direction::Input, text, &mut counts);
-        }
+    let mut redact_content = |content: &mut Value| {
+        redact_value_strings_except(
+            chain,
+            Direction::Input,
+            content,
+            &mut counts,
+            crate::rerank::is_inline_media,
+        );
+    };
+    if let Some(query) = body.get_mut("query") {
+        redact_content(query);
     }
     if let Some(Value::Array(docs)) = body.get_mut("documents") {
         for doc in docs {
-            if !crate::rerank::has_document_fields(doc) {
-                redact_value_strings(chain, Direction::Input, doc, &mut counts);
-            } else if let Some(text) = doc.get_mut("text") {
-                apply_to_value_string(chain, Direction::Input, text, &mut counts);
+            if crate::rerank::is_image_only(doc) {
+                continue;
             }
+            let text_only = doc.is_object() && crate::rerank::content_string(doc).is_some();
+            redact_content(if text_only { &mut doc["text"] } else { doc });
         }
     }
     counts
@@ -4856,16 +4870,19 @@ mod tests {
     /// caller may write it in.
     #[test]
     fn rerank_request_masks_a_query_object_and_an_untyped_document() {
+        const MEDIA: &str = "data:image/png;base64,13800138000AAAA";
         let chain = both();
         let mut body = json!({
-            "query": {"text": "who is a@x.com"},
-            "documents": [{"title": "b@y.org", "tags": ["c@z.io"]}, {"image": "data:image/png;base64,AA=="}]
+            "query": {"text": "who is a@x.com", "note": "d@w.net"},
+            "documents": [{"title": "b@y.org", "tags": ["c@z.io"], "img": MEDIA}, {"image": "data:image/png;base64,AA=="}]
         });
         let counts = redact_rerank_request(chain.as_ref(), &mut body);
         assert_eq!(body["query"]["text"], "who is [EMAIL_REDACTED]");
+        assert_eq!(body["query"]["note"], "[EMAIL_REDACTED]");
         assert_eq!(body["documents"][0]["title"], "[EMAIL_REDACTED]");
         assert_eq!(body["documents"][0]["tags"][0], "[EMAIL_REDACTED]");
-        assert_eq!(counts.get("email"), Some(&3));
+        assert_eq!(body["documents"][0]["img"], MEDIA);
+        assert_eq!(counts.get("email"), Some(&4));
     }
 
     /// #696: images request masking covers `prompt`.

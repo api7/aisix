@@ -297,21 +297,18 @@ pub async fn rerank(
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
 /// the rerank `query` + `documents` so the input guardrail chain can scan
-/// them (#545): the query's text, plain or as `{ "text": ... }`, and each
-/// document's ([`document_text`]). Never sent upstream.
+/// them (#545), as [`screened_query`] and [`screened_document`] read them.
+/// Never sent upstream.
 fn rerank_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
     let mut messages = Vec::new();
-    if let Some(q) = body
-        .get("query")
-        .and_then(|v| v.as_str().or_else(|| v.get("text")?.as_str()))
-    {
+    if let Some(q) = body.get("query").map(screened_query) {
         if !q.is_empty() {
             messages.push(aisix_gateway::ChatMessage::user(q.to_string()));
         }
     }
     if let Some(docs) = body.get("documents").and_then(|v| v.as_array()) {
         for d in docs {
-            if let Some(text) = document_text(d).filter(|t| !t.is_empty()) {
+            if let Some(text) = screened_document(d).filter(|t| !t.is_empty()) {
                 messages.push(aisix_gateway::ChatMessage::user(text.into_owned()));
             }
         }
@@ -330,6 +327,79 @@ pub(crate) fn document_text(document: &Value) -> Option<std::borrow::Cow<'_, str
         return Some(document.get("text")?.as_str()?.into());
     }
     Some(document.to_string().into())
+}
+
+/// The verdict on what the mask pass reads and cannot rewrite: a mask rule
+/// matching an object key or a number refuses the request, because an entry
+/// sent whole carries it upstream.
+fn check_unmaskable(
+    chain: &dyn aisix_guardrails::Guardrail,
+    body: &mut Value,
+) -> aisix_guardrails::GuardrailVerdict {
+    let mut segments = crate::redact::collect_segments(|collector| {
+        crate::redact::redact_rerank_request(collector, body);
+    });
+    segments.retain(|segment| segment.role == aisix_guardrails::SegmentRole::Label);
+    if segments.is_empty() {
+        return aisix_guardrails::GuardrailVerdict::Allow;
+    }
+    // Monitor hits were recorded on the same text by the check before this.
+    chain.check_local_segments(&segments, true).0
+}
+
+/// What the guardrails read of the `query`: a string itself, a
+/// `{ "text": ... }` object's text, and otherwise the whole value, which is
+/// sent as it is.
+fn screened_query(query: &Value) -> std::borrow::Cow<'_, str> {
+    let only_text = query.as_object().is_none_or(|fields| fields.len() == 1);
+    match content_string(query).filter(|_| only_text) {
+        Some(text) => text.into(),
+        None => text_without_inline_media(query).into(),
+    }
+}
+
+/// What the guardrails read of a `documents` entry: a string itself, an
+/// object's string `text`, and otherwise the whole entry, all of which some
+/// upstream reads. `None` for an entry that is only an image.
+fn screened_document(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(text) = content_string(document) {
+        return Some(text.into());
+    }
+    (!is_image_only(document)).then(|| text_without_inline_media(document).into())
+}
+
+fn text_without_inline_media(value: &Value) -> String {
+    let mut value = value.clone();
+    drop_inline_media(&mut value);
+    value.to_string()
+}
+
+/// The one string an entry's content is, when it is one.
+pub(crate) fn content_string(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| entry.get("text")?.as_str())
+}
+
+pub(crate) fn is_image_only(entry: &Value) -> bool {
+    entry.get("text").is_none() && entry.get("image").is_some()
+}
+
+fn drop_inline_media(value: &mut Value) {
+    match value {
+        Value::String(s) if is_inline_media(s) => s.clear(),
+        Value::Array(items) => items.iter_mut().for_each(drop_inline_media),
+        Value::Object(fields) => fields.values_mut().for_each(drop_inline_media),
+        _ => {}
+    }
+}
+
+/// A base64 `data:` URL: bytes no text guardrail can read, and that a mask
+/// would corrupt.
+pub(crate) fn is_inline_media(value: &str) -> bool {
+    crate::token_estimate::data_uri_base64(value).is_some_and(|payload| {
+        payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    })
 }
 
 /// Whether a `documents` entry is an object naming its own content.
@@ -391,6 +461,11 @@ async fn dispatch(
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
         monitor_hits.extend(hits);
+        let verdict = if verdict.is_block() {
+            verdict
+        } else {
+            check_unmaskable(&resolved_chain, body)
+        };
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -1133,11 +1208,36 @@ mod tests {
             "m",
             &serde_json::json!({
                 "query": {"text": "Q"},
-                "documents": ["A", {"text": "B", "id": 1}, {"title": "C"}, {"image": "data:x"}]
+                "documents": [
+                    "A",
+                    {"text": "B", "id": 1},
+                    {"title": "C", "img": "data:image/png;base64,AA=="},
+                    {"image": "data:x"},
+                    {"text": ["D"]},
+                    {"note": "data:text/plain;base64,not base64"},
+                ]
             }),
         );
         let texts: Vec<_> = chat.messages.iter().map(|m| m.content_str()).collect();
-        assert_eq!(texts, ["Q", "A", "B", r#"{"title":"C"}"#]);
+        let extended = super::rerank_input_to_chat(
+            "m",
+            &serde_json::json!({"query": {"text": "Q", "note": "N"}}),
+        );
+        assert_eq!(
+            extended.messages[0].content_str(),
+            r#"{"note":"N","text":"Q"}"#
+        );
+        assert_eq!(
+            texts,
+            [
+                "Q",
+                "A",
+                "B",
+                r#"{"img":"","title":"C"}"#,
+                r#"{"text":["D"]}"#,
+                r#"{"note":"data:text/plain;base64,not base64"}"#
+            ]
+        );
     }
 
     fn cfg() -> ProxyConfig {
