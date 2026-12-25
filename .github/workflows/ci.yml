@@ -765,7 +765,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # An older commit's run, or a re-run of one, does not know the live set.
-          if [ "$(gh api "repos/$REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+          tip="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
             echo "main has moved on; its own run prunes"
             exit 0
           fi
