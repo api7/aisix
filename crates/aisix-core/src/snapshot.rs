@@ -115,9 +115,9 @@ impl<T: Resource> ResourceTable<T> {
     /// **Key derived caches on this, never on
     /// [`SnapshotHandle::version`].** The snapshot version moves on every
     /// published write of any kind, so keying on it makes an API-key edit
-    /// invalidate (say) the guardrail index, which is rebuilt
-    /// synchronously on the next request that resolves one. That is the
-    /// shape of AISIX-Cloud#1542. The snapshot version remains the right
+    /// invalidate (say) the budget index, which is rebuilt synchronously on
+    /// the next request that reads it. That is the shape of
+    /// AISIX-Cloud#1542. The snapshot version remains the right
     /// tool for "has ANY configuration changed", such as an install guard
     /// that must not publish an older build over a newer one.
     pub fn generation(&self) -> u64 {

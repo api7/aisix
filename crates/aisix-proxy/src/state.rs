@@ -273,9 +273,8 @@ pub struct ProxyStateInner {
     /// logical embedding batch contains only the prompt.
     pub semantic_cache: Arc<crate::semantic::SemanticVectorCache>,
     /// Per-request guardrail index. Resolves the applicable chain from
-    /// attachment scope + priority on each request. Rebuilds lazily
-    /// when the snapshot version changes. Default is an empty index
-    /// (no-op); the server bootstrap wires a live handle at startup.
+    /// attachment scope + priority on each request. Rebuilt by the
+    /// configuration apply that changes a guardrail or an attachment.
     pub guardrail_index: Arc<LiveGuardrailIndex>,
     /// Prices by `pricing_key`, derived from the two pricing tables and
     /// rebuilt only when one of them changes. Every reader of a model's
@@ -428,12 +427,6 @@ impl ProxyState {
         }
         chain
     }
-
-    /// This state's embedding dispatcher, for callers that rebuild the
-    /// guardrail index and must not drop the embedder while doing so.
-    pub fn guardrail_embedder(&self) -> aisix_guardrails::GuardrailEmbedderSlot {
-        guardrail_embedder_slot(&self.hub, &self.snapshot, &self.semantic_cache)
-    }
 }
 
 impl ProxyState {
@@ -568,6 +561,10 @@ impl ProxyState {
     /// Full constructor used by the server bootstrap — lets the same
     /// Metrics handle be shared with the admin `/metrics` endpoint and
     /// lets the caller supply the configured cache backends.
+    ///
+    /// `guardrail_index` builds the live index around this state's embedding
+    /// dispatcher. Taken here rather than swapped in afterwards, because
+    /// creating an index builds every guardrail of the configuration.
     pub fn with_components(
         snapshot: SnapshotHandle<AisixSnapshot>,
         hub: Arc<Hub>,
@@ -575,16 +572,13 @@ impl ProxyState {
         metrics: Arc<Metrics>,
         cache: Option<CacheBackends>,
         cfg: &ProxyConfig,
+        guardrail_index: impl FnOnce(aisix_guardrails::GuardrailEmbedderSlot) -> Arc<LiveGuardrailIndex>,
     ) -> Self {
         let semantic_cache = Arc::new(crate::semantic::SemanticVectorCache::default());
         let shared_store: Arc<dyn aisix_mcp::SharedStore> =
             Arc::new(aisix_mcp::MemoryStore::default());
-        let guardrail_index = LiveGuardrailIndex::new_with_sink(
-            snapshot.clone(),
-            None,
-            Some(metrics.clone()),
-            guardrail_embedder_slot(&hub, &snapshot, &semantic_cache),
-        );
+        let guardrail_index =
+            guardrail_index(guardrail_embedder_slot(&hub, &snapshot, &semantic_cache));
         // The bootstrap constructor is the one place the tracker gets a
         // metrics sink + snapshot handle, so cooldown transitions emit
         // `aisix_deployment_*`. Clone both before they are moved into the
@@ -652,8 +646,7 @@ impl ProxyState {
         self
     }
 
-    /// Replace the guardrail index. Used by the server bootstrap to
-    /// wire a live snapshot-backed index; tests can substitute a
+    /// Replace the guardrail index, for tests that substitute a
     /// deterministic one via `LiveGuardrailIndex::new(stub_handle, None)`.
     pub fn with_guardrail_index(mut self, index: Arc<LiveGuardrailIndex>) -> Self {
         Arc::make_mut(&mut self.inner).guardrail_index = index;

@@ -527,6 +527,9 @@ struct ConfigStatusInner {
     build_rejected: BTreeMap<String, RetainedRejection>,
     build_rejected_counts: BTreeMap<String, usize>,
     build_rejected_identity_hash: Option<String>,
+    // What a runtime builder found in a snapshot that is about to be
+    // published; the `record_load` of that snapshot puts it in effect.
+    staged_build_rejections: Option<Vec<IncomingRejection>>,
 
     // Partially compatible observations for the served snapshot (#871).
     // Replaced wholesale on every load; the load paths own the retention.
@@ -578,6 +581,7 @@ impl ConfigStatus {
                 build_rejected: BTreeMap::new(),
                 build_rejected_counts: BTreeMap::new(),
                 build_rejected_identity_hash: None,
+                staged_build_rejections: None,
                 partially_compatible: Vec::new(),
                 partially_compatible_rows_by_kind: BTreeMap::new(),
                 stale_served_rows_by_kind: BTreeMap::new(),
@@ -601,6 +605,10 @@ impl ConfigStatus {
         inner.source_hash = Some(obs.source_hash);
         inner.observed_revision = obs.observed_revision;
         inner.latest_wholly_rejected = obs.wholly_rejected;
+
+        if let Some(staged) = inner.staged_build_rejections.take() {
+            inner.replace_build_rejections(staged);
+        }
 
         let applied_now = obs.applied.is_some();
         if let Some(applied) = obs.applied {
@@ -653,8 +661,7 @@ impl ConfigStatus {
 
         // Merge details, preserving first_seen for identities still present.
         let mut merged: BTreeMap<String, RetainedRejection> = BTreeMap::new();
-        let loader_limit = MAX_CONFIG_REJECTIONS.saturating_sub(inner.build_rejected.len());
-        for (identity, r) in all_rejected.into_iter().take(loader_limit) {
+        for (identity, r) in all_rejected.into_iter().take(MAX_CONFIG_REJECTIONS) {
             let first_seen_at = inner
                 .rejected
                 .get(&identity)
@@ -741,59 +748,25 @@ impl ConfigStatus {
         }
     }
 
-    /// Replace the runtime-builder rejection set while preserving loader
-    /// rejections and each still-broken row's first-seen time.
-    ///
-    /// Called after a runtime rebuild. Passing an empty vector clears
-    /// stale build failures after the offending row is fixed or removed.
-    pub fn record_build_rejections(&self, rejected: Vec<IncomingRejection>) {
+    /// Hold the runtime-builder rejections of a snapshot that is about to be
+    /// published until its [`Self::record_load`], so both take effect as the
+    /// one apply they are and no reader sees the verdict on a configuration
+    /// that is not serving yet. Staging again replaces what was staged.
+    pub fn stage_build_rejections(&self, rejected: Vec<IncomingRejection>) {
+        self.inner.lock().unwrap().staged_build_rejections = Some(rejected);
+    }
+
+    /// Put staged rejections in effect without waiting for a load. For a
+    /// builder created after the configuration it built was already recorded,
+    /// which no `record_load` will follow. No-op when nothing is staged.
+    pub fn commit_build_rejections(&self) {
         let now = Utc::now();
         let mut inner = self.inner.lock().unwrap();
-        let previous_effective_version = inner.effective_config_version();
-        let mut all_rejected = BTreeMap::new();
-        for rejection in rejected {
-            all_rejected.insert(rejection.identity.clone(), rejection);
-        }
-        let mut counts = BTreeMap::new();
-        for rejection in all_rejected.values() {
-            *counts.entry(rejection.resource_kind.clone()).or_insert(0) += 1;
-        }
-        let identity_hash = if all_rejected.is_empty() {
-            None
-        } else {
-            let mut hasher = Context::new(&SHA256);
-            hasher.update(b"aisix-runtime-rejections-v1\0");
-            for identity in all_rejected.keys() {
-                hasher.update(identity.as_bytes());
-                hasher.update(b"\n");
-            }
-            Some(hex(hasher.finish().as_ref()))
+        let Some(rejected) = inner.staged_build_rejections.take() else {
+            return;
         };
-
-        let mut merged = BTreeMap::new();
-        let build_limit = MAX_CONFIG_REJECTIONS.saturating_sub(inner.rejected.len());
-        for (identity, r) in all_rejected.into_iter().take(build_limit) {
-            let first_seen_at = inner
-                .build_rejected
-                .get(&identity)
-                .map(|prev| prev.first_seen_at)
-                .unwrap_or(r.seen_at);
-            merged.insert(
-                identity,
-                RetainedRejection {
-                    resource_kind: r.resource_kind,
-                    resource_id: r.resource_id,
-                    last_error_kind: r.last_error_kind,
-                    last_error: bounded_rejection_error(r.last_error),
-                    first_seen_at,
-                    last_seen_at: r.seen_at,
-                    serving_stale_since: r.serving_stale_since,
-                },
-            );
-        }
-        inner.build_rejected = merged;
-        inner.build_rejected_counts = counts;
-        inner.build_rejected_identity_hash = identity_hash;
+        let previous_effective_version = inner.effective_config_version();
+        inner.replace_build_rejections(rejected);
         if inner.ever_applied && previous_effective_version != inner.effective_config_version() {
             inner.apply_seq += 1;
             inner.applied_at = Some(now);
@@ -885,10 +858,8 @@ impl ConfigStatus {
     pub fn rejection_snapshots(&self) -> Vec<ConfigRejectionSnapshot> {
         let inner = self.inner.lock().unwrap();
         let mut out: Vec<_> = inner
-            .rejected
-            .iter()
+            .reported_rejections()
             .chain(inner.unknown_kind.iter())
-            .chain(inner.build_rejected.iter())
             .map(|(key, r)| ConfigRejectionSnapshot {
                 key: key.clone(),
                 kind: r.last_error_kind.clone(),
@@ -926,6 +897,65 @@ impl ConfigStatus {
 }
 
 impl ConfigStatusInner {
+    /// Replace the runtime-builder rejection set, keeping the loader's
+    /// rejections and each still-broken row's first-seen time. An empty
+    /// vector clears it.
+    fn replace_build_rejections(&mut self, rejected: Vec<IncomingRejection>) {
+        let mut all_rejected = BTreeMap::new();
+        for rejection in rejected {
+            all_rejected.insert(rejection.identity.clone(), rejection);
+        }
+        let mut counts = BTreeMap::new();
+        for rejection in all_rejected.values() {
+            *counts.entry(rejection.resource_kind.clone()).or_insert(0) += 1;
+        }
+        let identity_hash = if all_rejected.is_empty() {
+            None
+        } else {
+            let mut hasher = Context::new(&SHA256);
+            hasher.update(b"aisix-runtime-rejections-v1\0");
+            for identity in all_rejected.keys() {
+                hasher.update(identity.as_bytes());
+                hasher.update(b"\n");
+            }
+            Some(hex(hasher.finish().as_ref()))
+        };
+
+        let mut merged = BTreeMap::new();
+        for (identity, r) in all_rejected.into_iter().take(MAX_CONFIG_REJECTIONS) {
+            let first_seen_at = self
+                .build_rejected
+                .get(&identity)
+                .map(|prev| prev.first_seen_at)
+                .unwrap_or(r.seen_at);
+            merged.insert(
+                identity,
+                RetainedRejection {
+                    resource_kind: r.resource_kind,
+                    resource_id: r.resource_id,
+                    last_error_kind: r.last_error_kind,
+                    last_error: bounded_rejection_error(r.last_error),
+                    first_seen_at,
+                    last_seen_at: r.seen_at,
+                    serving_stale_since: r.serving_stale_since,
+                },
+            );
+        }
+        self.build_rejected = merged;
+        self.build_rejected_counts = counts;
+        self.build_rejected_identity_hash = identity_hash;
+    }
+
+    /// The rejection details to report, at most [`MAX_CONFIG_REJECTIONS`] of
+    /// both sources together. Bounded here and not where each is retained:
+    /// one source shrinking does not make the other report again.
+    fn reported_rejections(&self) -> impl Iterator<Item = (&String, &RetainedRejection)> {
+        self.build_rejected
+            .iter()
+            .chain(&self.rejected)
+            .take(MAX_CONFIG_REJECTIONS)
+    }
+
     fn has_rejections(&self) -> bool {
         !self.rejected_counts.is_empty() || !self.build_rejected_counts.is_empty()
     }
@@ -1030,10 +1060,8 @@ impl ConfigStatusInner {
         });
         let now = Utc::now();
         let mut rejected: Vec<RejectedResource> = self
-            .rejected
-            .values()
-            .chain(self.build_rejected.values())
-            .map(|r| RejectedResource {
+            .reported_rejections()
+            .map(|(_, r)| RejectedResource {
                 resource_kind: r.resource_kind.clone(),
                 resource_id: r.resource_id.clone(),
                 last_error_kind: r.last_error_kind.clone(),
@@ -1325,6 +1353,11 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn record_build_rejections(cs: &ConfigStatus, rejected: Vec<IncomingRejection>) {
+        cs.stage_build_rejections(rejected);
+        cs.commit_build_rejections();
+    }
+
     fn incoming(
         identity: &str,
         kind: &str,
@@ -1559,6 +1592,54 @@ mod tests {
     }
 
     #[test]
+    fn staged_build_rejections_take_effect_with_the_load_they_belong_to() {
+        let load = |hash: &str, models_rejected: usize| LoadObservation {
+            source_hash: hash.into(),
+            observed_revision: Some(1),
+            applied: Some(applied(hash, &[("guardrails", 1), ("models", 1)])),
+            rejected: (0..models_rejected)
+                .map(|i| {
+                    let id = format!("m-{i}");
+                    incoming(&format!("/aisix/models/{id}"), "models", &id, "k", "e")
+                })
+                .collect(),
+            partially_compatible: Vec::new(),
+            partially_compatible_rows_by_kind: Default::default(),
+            stale_served_rows_by_kind: Default::default(),
+            is_reload: true,
+            wholly_rejected: false,
+        };
+        let broken = || vec![incoming("/g/g-1", "guardrails", "g-1", "k", "e")];
+        let seq = |view: &ConfigStatusView| view.applied.as_ref().map(|a| a.apply_seq);
+        let cs = ConfigStatus::new(SourceKind::Etcd);
+
+        // Startup: the first applied status already carries the rejection.
+        cs.stage_build_rejections(broken());
+        assert_eq!(cs.view().state, ConfigState::NeverLoaded);
+        assert!(cs.view().rejected.is_empty());
+        cs.record_load(load("one", 0));
+        assert_eq!(cs.view().state, ConfigState::Degraded);
+        assert_eq!(seq(&cs.view()), Some(1));
+
+        // Repair: nothing moves until the configuration does, then once.
+        cs.stage_build_rejections(vec![]);
+        assert_eq!(cs.view().state, ConfigState::Degraded);
+        cs.record_load(load("two", 0));
+        assert_eq!(cs.view().state, ConfigState::Synced);
+        assert_eq!(seq(&cs.view()), Some(2));
+
+        // Broken again while the loader's own rejections fill the budget, and
+        // still named once those are gone.
+        cs.stage_build_rejections(broken());
+        for models_rejected in [MAX_CONFIG_REJECTIONS, 0] {
+            cs.record_load(load("three", models_rejected));
+            assert!(cs.view().rejected.iter().any(|r| r.resource_id == "g-1"));
+            assert!(cs.rejection_snapshots().iter().any(|r| r.key == "/g/g-1"));
+            assert!(cs.view().rejected.len() <= MAX_CONFIG_REJECTIONS);
+        }
+    }
+
+    #[test]
     fn runtime_build_rejections_merge_with_loader_state_and_clear_independently() {
         let cs = ConfigStatus::new(SourceKind::Etcd);
         cs.record_load(LoadObservation {
@@ -1575,13 +1656,16 @@ mod tests {
         let clean = cs.view();
         let clean_hash = clean.applied.as_ref().unwrap().config_hash.clone();
         let clean_seq = clean.applied.as_ref().unwrap().apply_seq;
-        cs.record_build_rejections(vec![incoming(
-            "/aisix/runtime/guardrails/g-1",
-            "guardrails",
-            "g-1",
-            "schema_failed",
-            "guardrail failed to build",
-        )]);
+        record_build_rejections(
+            &cs,
+            vec![incoming(
+                "/aisix/runtime/guardrails/g-1",
+                "guardrails",
+                "g-1",
+                "schema_failed",
+                "guardrail failed to build",
+            )],
+        );
         let runtime_rejected = cs.view();
         assert_eq!(runtime_rejected.state, ConfigState::Degraded);
         let effective = runtime_rejected.applied.as_ref().unwrap();
@@ -1625,7 +1709,7 @@ mod tests {
         });
         assert_eq!(cs.view().rejected.len(), 2);
 
-        cs.record_build_rejections(vec![]);
+        record_build_rejections(&cs, vec![]);
         let view = cs.view();
         assert_eq!(view.state, ConfigState::Degraded);
         assert_eq!(view.rejected.len(), 1);
@@ -1660,7 +1744,8 @@ mod tests {
             is_reload: true,
             wholly_rejected: false,
         });
-        cs.record_build_rejections(
+        record_build_rejections(
+            &cs,
             (0..300)
                 .map(|i| {
                     incoming(
@@ -1692,7 +1777,7 @@ mod tests {
     #[test]
     fn an_initial_empty_build_does_not_fabricate_a_reload() {
         let cs = ConfigStatus::new(SourceKind::Etcd);
-        cs.record_build_rejections(vec![]);
+        record_build_rejections(&cs, vec![]);
 
         let view = cs.view();
         assert_eq!(view.state, ConfigState::NeverLoaded);

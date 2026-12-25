@@ -1291,7 +1291,7 @@ impl LiveGuardrailChain {
             &embedder,
             &mut instances,
         );
-        publish_build_rejections(config_status.as_ref(), rejected);
+        stage_build_rejections(config_status.as_ref(), rejected);
         let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
@@ -1301,6 +1301,9 @@ impl LiveGuardrailChain {
         });
         let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
         this.snapshot.prepare_with(&preparer);
+        if let Some(status) = &this.config_status {
+            status.commit_build_rejections();
+        }
         this
     }
 
@@ -1311,7 +1314,7 @@ impl LiveGuardrailChain {
             &self.embedder,
             instances,
         );
-        publish_build_rejections(self.config_status.as_ref(), rejected);
+        stage_build_rejections(self.config_status.as_ref(), rejected);
         chain
     }
 
@@ -1594,7 +1597,7 @@ fn build_index_from_snapshot_reported(
     )
 }
 
-fn publish_build_rejections(
+fn stage_build_rejections(
     config_status: Option<&ConfigStatus>,
     rejected: Vec<GuardrailBuildRejection>,
 ) {
@@ -1602,7 +1605,7 @@ fn publish_build_rejections(
         return;
     };
     let seen_at = chrono::Utc::now();
-    config_status.record_build_rejections(
+    config_status.stage_build_rejections(
         rejected
             .into_iter()
             .map(|row| IncomingRejection {
@@ -1670,11 +1673,9 @@ pub fn unattached_guardrail_names(
 /// the notice is deduplicated per id for the process lifetime.
 ///
 /// The grace is measured in TIME, not in builds. A build is not a unit of
-/// duration: the index is rebuilt on every snapshot version change AND
-/// concurrently by every request that arrives during one rebuild, so two or
-/// more builds fit between the two writes — sometimes within a single
-/// version. Any "seen in the previous build" rule is therefore satisfied
-/// while the attachment is still in flight. Thirty seconds is far above the
+/// duration: every guardrail or attachment write is one, so several fit
+/// between the two writes, and any "seen in the previous build" rule is
+/// satisfied while the attachment is still in flight. Thirty seconds is far above the
 /// gap the control plane leaves — the two documents come from two separate
 /// API calls a client round trip apart, each with an outbox tick behind it,
 /// NOT from one batch — and short enough to name a genuinely inert rule
@@ -1961,7 +1962,7 @@ impl LiveGuardrailIndex {
             &embedder,
             &mut instances,
         );
-        publish_build_rejections(config_status.as_ref(), rejected);
+        stage_build_rejections(config_status.as_ref(), rejected);
         let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
@@ -1973,6 +1974,9 @@ impl LiveGuardrailIndex {
         });
         let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
         this.snapshot.prepare_with(&preparer);
+        if let Some(status) = &this.config_status {
+            status.commit_build_rejections();
+        }
         this
     }
 
@@ -2002,7 +2006,7 @@ impl LiveGuardrailIndex {
         );
         self.rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        publish_build_rejections(self.config_status.as_ref(), rejected);
+        stage_build_rejections(self.config_status.as_ref(), rejected);
         index
     }
 
@@ -3206,6 +3210,7 @@ mod tests {
             ),
         ));
         handle.store(fixed);
+        status.commit_build_rejections();
         // Before the first request, not because of it.
         assert!(status.view().rejected.is_empty());
         assert!(live.check_input(&req("AKIA")).await.is_block());

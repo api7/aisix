@@ -1223,6 +1223,19 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let cache = Some(cache_backends);
 
     aisix_proxy::configure_estimate_pool(&cfg.proxy);
+    // Live guardrail index: resolves per-request chains from
+    // attachment scope + priority, rebuilt as part of each configuration
+    // apply that changes a guardrail or an attachment. Dashboard
+    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
+    // take effect within one watch tick. Empty attachment table →
+    // every resolved chain is empty (no-op). See
+    // `aisix_guardrails::LiveGuardrailIndex`.
+    //
+    // `bedrock_endpoint_url` is the deployment-wide override for
+    // kind=bedrock guardrails; empty string is normalized to
+    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
+    // doesn't accidentally redirect Bedrock calls into thin air.
+    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
     let mut proxy_state = ProxyState::with_components(
         snapshot_handle.clone(),
         hub.clone(),
@@ -1230,6 +1243,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         metrics.clone(),
         cache.clone(),
         &cfg.proxy,
+        |embedder| {
+            aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
+                snapshot_handle.clone(),
+                bedrock_endpoint_url,
+                Some(metrics.clone()),
+                embedder,
+                Some(config_status.clone()),
+            )
+        },
     );
     proxy_state.managed = cfg.managed.is_managed();
     // Wire the prometheus emit/drop counters into the sink (#408)
@@ -1263,30 +1285,6 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     proxy_state = proxy_state.with_default_retries(cfg.upstream.retries);
     proxy_state =
         proxy_state.with_default_timeouts(cfg.upstream.timeout_ms, cfg.upstream.stream_timeout_ms);
-    // Live guardrail index: resolves per-request chains from
-    // attachment scope + priority, rebuilt as part of each configuration
-    // apply that changes a guardrail or an attachment. Dashboard
-    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
-    // take effect within one watch tick. Empty attachment table →
-    // every resolved chain is empty (no-op). See
-    // `aisix_guardrails::LiveGuardrailIndex`.
-    //
-    // `bedrock_endpoint_url` is the deployment-wide override for
-    // kind=bedrock guardrails; empty string is normalized to
-    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
-    // doesn't accidentally redirect Bedrock calls into thin air.
-    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
-    let guardrail_metrics_sink = proxy_state.metrics.clone();
-    let guardrail_embedder = proxy_state.guardrail_embedder();
-    proxy_state = proxy_state.with_guardrail_index(
-        aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
-            snapshot_handle.clone(),
-            bedrock_endpoint_url,
-            Some(guardrail_metrics_sink),
-            guardrail_embedder,
-            Some(config_status.clone()),
-        ),
-    );
     // Heartbeat worker — spawned after proxy_state exists so it can read
     // the exporter fan-out's delivery counters. Each tick reports:
     //   - rejected_resources: loader + runtime-build rejections (#115, #1084)
