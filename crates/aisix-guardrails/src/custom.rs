@@ -25,7 +25,8 @@
 //! call site that offers one text, `ctx.text` is that text and the names and
 //! numbers are part of it. `ctx.messages` leaves the name, the parameter
 //! names and the numbers out and has the signed thinking text first, so its
-//! last entry is the latest message.
+//! last entry is the latest message. When it would have no entry, it has
+//! `ctx.text` as the only one.
 //!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
@@ -323,6 +324,8 @@ impl CustomGuardrail {
     /// entry of `ctx.messages` has to be the latest message, so a tool call's
     /// names and numbers, no message of their own, are left out, and signed
     /// reasoning, whose place in the conversation is not known here, leads.
+    /// Where nothing else is left, the joined text is the one
+    /// message, so a script may count on a last entry.
     async fn moderate(
         &self,
         texts: &[String],
@@ -358,7 +361,7 @@ impl CustomGuardrail {
             .enumerate()
             .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Label | ScanOnly)))
             .partition(|(i, _)| mark(*i).is_some_and(|m| m.signed));
-        let messages: Vec<ScriptMessage> = signed
+        let mut messages: Vec<ScriptMessage> = signed
             .into_iter()
             .chain(rest)
             .map(|(_, t)| ScriptMessage {
@@ -367,6 +370,12 @@ impl CustomGuardrail {
             })
             .collect();
         let joined = texts.join("\n");
+        if messages.is_empty() && !texts.is_empty() {
+            messages.push(ScriptMessage {
+                role,
+                text: joined.clone(),
+            });
+        }
         let ctx = ScriptContext {
             hook,
             text: &joined,
@@ -1969,6 +1978,28 @@ mod tests {
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)
                 .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
+    }
+
+    /// A tool call without string arguments is names and numbers only.
+    #[tokio::test]
+    async fn names_and_numbers_alone_are_one_message() {
+        let cfg = config(
+            "const f = (ctx) => ctx.messages.length === 1 && ctx.messages.at(-1).text === 'id\\n4711'
+               ? { action: 'none' } : { action: 'block' };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["id", "4711"].map(str::to_owned);
+        let mark = SegmentMark {
+            role: crate::SegmentRole::Label,
+            in_latest_turn: true,
+            signed: false,
+        };
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &[mark; 2], input, None)
                 .await;
             assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
         }

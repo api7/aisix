@@ -1132,7 +1132,8 @@ fn default_semantic_text_source() -> String {
 /// after every text that can be rewritten, its name and its arguments'
 /// parameter names and numbers: return those unchanged, since rewriting a
 /// parameter name or number blocks and a rewritten tool name is ignored.
-/// `ctx.messages` leaves those out. Scripts also get signing primitives (`crypto`) and access to
+/// `ctx.messages` leaves those out, unless there is nothing else: then its one
+/// entry is `ctx.text`. Scripts also get signing primitives (`crypto`) and access to
 /// the environment's embedding model (`aisix.embed`), so a script can
 /// express what the built-in kinds express. Applies on input, output, or
 /// both, including streamed output.
