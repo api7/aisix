@@ -444,9 +444,14 @@ async fn dispatch(
         // that carry nothing to match.
         {
             let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-            monitor_hits.extend(hits);
+            let verdict = crate::redact::screen_body(
+                &resolved_chain,
+                crate::redact::ScreenedText::Request(&chat),
+                &mut redactions,
+                &mut monitor_hits,
+                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+            )
+            .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -466,7 +471,6 @@ async fn dispatch(
                     crate::dispatch::mask_prompt_fields(
                         &resolved_chain.without_audit(),
                         &mut fields,
-                        &mut crate::redact::RedactionCounts::new(),
                     );
                     crate::usage_attr::note_failure_request(snapshot, || {
                         captured_edit_fields(&fields)
@@ -479,7 +483,6 @@ async fn dispatch(
                 ));
             }
         }
-        crate::dispatch::mask_prompt_fields(&resolved_chain, &mut fields, &mut redactions);
     }
 
     // Content capture (#700): the image/mask bytes are NOT captured — a

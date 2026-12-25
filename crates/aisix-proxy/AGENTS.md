@@ -73,6 +73,20 @@ mock upstream that trickles its response, and a client read loop that
 counts chunks and measures first-byte against last-byte
 (`audio-stream-relay-e2e.test.ts`).
 
+## Every guardrail call site says whether it can write a mask back
+
+A mask is not part of a check's verdict, so a call site that only reads the
+verdict releases the content with no trace. Pick one:
+
+- The content can be rewritten: `redact::moderate_body` for a conversation,
+  `redact::screen_body` for any other body. `screen_body` checks all texts in
+  one go, for endpoints that take thousands of them.
+- It cannot (a relayed body, a job, a realtime frame):
+  `check_{input,output}_unmaskable_observed`, which records the mask as
+  `mask_unsupported`.
+
+Never call plain `check_{input,output}{,_observed}` on a chain from a handler.
+
 ## A guardrail-raised refusal is gated on the direction, not on `is_empty()`
 
 `GuardrailIndex::resolve` matches on scope only — env / model / mcp_server /

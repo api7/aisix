@@ -3749,11 +3749,10 @@ pub fn build_responses_bridge_stream(
         )
         .await;
         guard.comp().monitor_hits.extend(seg_hits);
-        // `buffering` gate: only the hold-back walk can actually rewrite
-        // wire bytes — the live walk is read-only, so a masked outcome
-        // there (unreachable today) must not clobber the capture with a
-        // rebuild from the empty `joined`.
-        if buffering && !seg_counts.is_empty() {
+        // Only the hold-back walk rewrites wire bytes; the live walk is
+        // read-only. Not read off the counts: a service may rewrite without
+        // naming anything.
+        if seg_rewrote {
             // Bedrock masked the held bytes — rebuild the content-
             // capture accumulator from the masked text channels,
             // keeping the original soft cap (#932 × AISIX-Cloud#947).

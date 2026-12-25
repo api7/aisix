@@ -386,11 +386,18 @@ async fn dispatch(
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
         let chat = rerank_input_to_chat(&model_name, &*body);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+        // A mask rewrites the body in place, before it is forwarded (#932).
+        let verdict = crate::redact::screen_body(
+            &resolved_chain,
+            crate::redact::ScreenedText::Request(&chat),
+            &mut redactions,
+            &mut monitor_hits,
+            |g| crate::redact::redact_rerank_request(g, body),
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -418,10 +425,6 @@ async fn dispatch(
         }
     }
 
-    // #932/#696: mask-action PII rules rewrite `query` + `documents[]` in
-    // place AFTER the block check passes, BEFORE the body is forwarded
-    // upstream. Pre-#696 a mask-action detector was a silent no-op here.
-    let redactions = crate::redact::redact_rerank_request(&resolved_chain, body);
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
     // Content capture (#700): the client-facing request body

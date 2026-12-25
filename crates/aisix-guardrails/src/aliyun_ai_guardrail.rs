@@ -34,8 +34,9 @@
 //! Guardrails console — there is no local risk threshold to configure.
 //! `pass` / `watch` release the content. `mask` releases Aliyun's
 //! desensitized rewrite (`Ext.Desensitization`) in place of the content
-//! where the call site can write it back, and blocks where it cannot (or
-//! when no rewrite came back). Every detection dimension
+//! where the call site can write it back (and blocks there when no rewrite
+//! came back); where it cannot, the content is released and the mask
+//! reported. Every detection dimension
 //! (`Detail[].Type/Level/Suggestion`) is logged either way.
 //! Per-dimension `Level` vocabularies differ (`none/low/medium/high` for
 //! most dimensions, `S0`–`S3` for `sensitiveData`); the DP treats them
@@ -76,6 +77,7 @@ use crate::aliyun::{
 };
 use crate::call_error::{CallClock, CallFailure};
 use crate::chunk::{chunk_text, is_blank};
+use crate::joined::{by_lines, groups, line_breaks};
 use crate::{
     Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy, MAX_CONCURRENT_CALLS,
 };
@@ -167,59 +169,63 @@ impl AliyunAiGuardrail {
     /// Check one piece of text with the given service code, on the BLOB
     /// path — the `check_input` / `check_output` families, which serve the
     /// call sites with no mask write-back channel (passthrough bodies,
-    /// jobs, realtime frames, and the streaming relays that do not release
-    /// by window with write-back). A `mask` suggestion therefore maps to
-    /// Block here: releasing the un-masked content would defeat the
-    /// operator's Aliyun-side desensitization policy. The segment path
+    /// jobs, realtime frames). What a `mask` suggestion names is released
+    /// there and reported as [`SegmentsOutcome::unplaced`]. The segment path
     /// ([`Self::moderate_segments`]) is where masking is honored.
+    async fn moderate(
+        &self,
+        text: String,
+        output: bool,
+        session_id: Option<&str>,
+    ) -> SegmentsOutcome {
+        let scan = self.scan(&[text], output, session_id).await;
+        let asked = scan.chunks.iter().any(ScannedChunk::asks_to_mask);
+        SegmentsOutcome {
+            unplaced: (asked && !scan.verdict.is_block()).then(|| found_values(&scan.chunks)),
+            ..SegmentsOutcome::from_verdict(scan.verdict)
+        }
+    }
+
+    /// Submit `texts`, joined by line breaks, and collect what Aliyun says.
     ///
     /// `session_id` (when set) is forwarded as both
     /// `ServiceParameters.sessionId` and `.chatId` so Aliyun correlates
     /// the windows of one streamed response into one console record.
     ///
     /// Content over the per-call cap is split and EVERY chunk submitted,
-    /// never clipped: the blob text is assembled oldest-message-first, so
+    /// never clipped: the text is assembled oldest-message-first, so
     /// truncating to the cap released the newest turn unscanned under a
-    /// clean verdict (AISIX-Cloud#1381).
-    async fn moderate(
-        &self,
-        service: &str,
-        text: &str,
-        session_id: Option<&str>,
-        fail_open: bool,
-    ) -> GuardrailVerdict {
-        for content in chunk_text(text, MAX_CONTENT_CHARS) {
+    /// clean verdict (AISIX-Cloud#1381). The first chunk that blocks or
+    /// fails decides.
+    async fn scan(&self, texts: &[String], output: bool, session_id: Option<&str>) -> Scan {
+        let service = service_code(&self.service_level, output);
+        let fail_open = if output {
+            self.output_fail_open
+        } else {
+            self.fail_open
+        };
+        let mut scan = Scan {
+            verdict: GuardrailVerdict::Allow,
+            chunks: Vec::new(),
+        };
+        for content in chunk_text(&texts.join("\n"), MAX_CONTENT_CHARS) {
             if is_blank(&content) {
+                scan.chunks.push(ScannedChunk::blank(content));
                 continue;
             }
-            match self
-                .moderate_chunk(service, &content, session_id, fail_open)
-                .await
-            {
-                GuardrailVerdict::Allow => continue,
-                verdict => return verdict,
-            }
-        }
-        GuardrailVerdict::Allow
-    }
-
-    /// One provider call over one already-bounded chunk.
-    async fn moderate_chunk(
-        &self,
-        service: &str,
-        content: &str,
-        session_id: Option<&str>,
-        fail_open: bool,
-    ) -> GuardrailVerdict {
-        let (outcome, diag) = self.call(service, content, session_id).await;
-        match outcome {
-            Ok(reply) => {
-                let blocked = matches!(reply.suggestion.as_str(), "block" | "mask");
-                // Diagnostics land here, once, with the verdict known. A
-                // block is what an operator traces back from a caller's
-                // 422, so it logs at info once the level is raised to
-                // diagnose one; a clean pass stays at debug.
-                if blocked {
+            let (outcome, diag) = self.call(service, &content, session_id).await;
+            let reply = match outcome {
+                Ok(reply) => reply,
+                Err(failure) => {
+                    scan.verdict = self.handle_failure(failure, &diag, fail_open);
+                    return scan;
+                }
+            };
+            // Diagnostics land here, once, with the verdict known. A block or
+            // a mask is what an operator traces back from a caller's request,
+            // so it logs at info; a clean pass stays at debug.
+            match reply.suggestion.as_str() {
+                "block" => {
                     tracing::info!(
                         guardrail_name = %self.row_name,
                         service,
@@ -230,34 +236,40 @@ impl AliyunAiGuardrail {
                         aliyun_labels = %diag.labels_field(),
                         "aliyun AI guardrail blocked content",
                     );
-                } else {
-                    tracing::debug!(
-                        guardrail_name = %self.row_name,
-                        service,
-                        aliyun_request_id = %diag.request_id,
-                        aliyun_code = %diag.code,
-                        aliyun_suggestion = %diag.suggestion,
-                        aliyun_dimensions = %diag.dimensions_field(),
-                        aliyun_labels = %diag.labels_field(),
-                        "aliyun AI guardrail passed content",
-                    );
-                }
-                match reply.suggestion.as_str() {
-                    "block" => GuardrailVerdict::block(format!(
+                    scan.verdict = GuardrailVerdict::block(format!(
                         "aliyun AI guardrail: suggestion block (row: {})",
                         self.row_name
-                    )),
-                    // No write-back channel on this path — fail toward the
-                    // policy (mask means "this must not go out as-is").
-                    "mask" => GuardrailVerdict::block(format!(
-                        "aliyun AI guardrail: content requires masking (row: {})",
-                        self.row_name
-                    )),
-                    _ => GuardrailVerdict::Allow,
+                    ));
+                    return scan;
                 }
+                "mask" => tracing::info!(
+                    guardrail_name = %self.row_name,
+                    service,
+                    aliyun_request_id = %diag.request_id,
+                    aliyun_code = %diag.code,
+                    aliyun_suggestion = %diag.suggestion,
+                    aliyun_dimensions = %diag.dimensions_field(),
+                    aliyun_labels = %diag.labels_field(),
+                    "aliyun AI guardrail asked to mask content",
+                ),
+                _ => tracing::debug!(
+                    guardrail_name = %self.row_name,
+                    service,
+                    aliyun_request_id = %diag.request_id,
+                    aliyun_code = %diag.code,
+                    aliyun_suggestion = %diag.suggestion,
+                    aliyun_dimensions = %diag.dimensions_field(),
+                    aliyun_labels = %diag.labels_field(),
+                    "aliyun AI guardrail passed content",
+                ),
             }
-            Err(failure) => self.handle_failure(failure, &diag, fail_open),
+            scan.chunks.push(ScannedChunk {
+                content,
+                reply,
+                request_id: diag.request_id,
+            });
         }
+        scan
     }
 
     /// Segment-mode moderation: verdict plus positional mask write-back,
@@ -273,8 +285,8 @@ impl AliyunAiGuardrail {
     /// `Ext.Desensitization` is the whole joined text with every line break
     /// kept, so [`map_rewrites`] reads each segment's rewrite off its own
     /// lines and no further call is made. A rewrite that does not line up,
-    /// or none at all, sends each segment on its own
-    /// ([`Self::mask_each_segment`]). What cannot be placed then either goes
+    /// or none at all, sends the segments again in [`groups`]
+    /// ([`Self::mask_groups`]). What cannot be placed then either goes
     /// out as it was; a `mask` of a single text without a rewrite blocks.
     async fn moderate_segments(
         &self,
@@ -282,229 +294,93 @@ impl AliyunAiGuardrail {
         output: bool,
         session_id: Option<&str>,
     ) -> SegmentsOutcome {
-        let service = service_code(&self.service_level, output);
-        let fail_open = if output {
-            self.output_fail_open
-        } else {
-            self.fail_open
-        };
-        let joined = texts.join("\n");
-        if is_blank(&joined) {
+        let scan = self.scan(texts, output, session_id).await;
+        if scan.verdict != GuardrailVerdict::Allow {
+            return SegmentsOutcome::from_verdict(scan.verdict);
+        }
+        if !scan.chunks.iter().any(ScannedChunk::asks_to_mask) {
             return SegmentsOutcome::allow();
         }
-        // Every cap-sized chunk of the joined text is submitted. Clipping
-        // to the cap here scanned only the OLDEST 2 000 characters and
-        // released the rest — including the newest turn — under a clean
-        // verdict (AISIX-Cloud#1381).
-        let mut scanned: Vec<ScannedChunk> = Vec::new();
-        let mut needs_mask = false;
-        for content in chunk_text(&joined, MAX_CONTENT_CHARS) {
-            if is_blank(&content) {
-                scanned.push(ScannedChunk::blank(content));
-                continue;
+        let found = found_values(&scan.chunks);
+        let mut masks = Masks::none(texts);
+        if !masks.place(texts, 0..texts.len(), &scan.chunks) {
+            let request_id = scan.mask_request_id();
+            if texts.len() == 1 {
+                return self.mask_not_applicable(request_id);
             }
-            let (outcome, diag) = self.call(service, &content, session_id).await;
-            let reply = match outcome {
-                Ok(r) => r,
-                Err(failure) => {
-                    return SegmentsOutcome::from_verdict(
-                        self.handle_failure(failure, &diag, fail_open),
-                    )
-                }
-            };
-            match reply.suggestion.as_str() {
-                "block" => {
-                    tracing::info!(
-                        guardrail_name = %self.row_name,
-                        service,
-                        aliyun_request_id = %diag.request_id,
-                        aliyun_suggestion = %diag.suggestion,
-                        aliyun_dimensions = %diag.dimensions_field(),
-                        aliyun_labels = %diag.labels_field(),
-                        "aliyun AI guardrail blocked content",
-                    );
-                    return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
-                        "aliyun AI guardrail: suggestion block (row: {})",
-                        self.row_name
-                    )));
-                }
-                "mask" => {
-                    tracing::info!(
-                        guardrail_name = %self.row_name,
-                        service,
-                        aliyun_request_id = %diag.request_id,
-                        aliyun_dimensions = %diag.dimensions_field(),
-                        aliyun_labels = %diag.labels_field(),
-                        "aliyun AI guardrail asked to mask content",
-                    );
-                    needs_mask = true;
-                }
-                _ => {
-                    tracing::debug!(
-                        guardrail_name = %self.row_name,
-                        service,
-                        aliyun_request_id = %diag.request_id,
-                        aliyun_suggestion = %diag.suggestion,
-                        aliyun_dimensions = %diag.dimensions_field(),
-                        "aliyun AI guardrail passed content",
-                    );
-                }
-            }
-            scanned.push(ScannedChunk {
-                content,
-                reply,
-                diag,
-            });
-        }
-        if !needs_mask {
-            return SegmentsOutcome::allow();
-        }
-        if let Some(masked) = map_rewrites(texts, &scanned) {
-            let mut counts = std::collections::BTreeMap::new();
-            let mut unplaced = None;
-            for chunk in scanned.iter().filter(|c| c.reply.suggestion == "mask") {
-                let to = if chunk.is_masked() {
-                    &mut counts
-                } else {
-                    unplaced.get_or_insert_default()
-                };
-                count_labels(to, &chunk.diag);
-            }
-            self.warn_unplaced(unplaced.as_ref());
-            return SegmentsOutcome {
-                verdict: GuardrailVerdict::Allow,
-                slot_counts: slot_labels(texts, &masked, &scanned),
-                masked: (masked != texts).then_some(masked),
-                counts,
-                unplaced,
-                monitor_hits: Vec::new(),
-            };
-        }
-        let request_id = scanned
-            .iter()
-            .rfind(|c| c.reply.suggestion == "mask")
-            .map_or("", |c| c.diag.request_id.as_str());
-        if texts.len() == 1 {
-            return self.mask_not_applicable(
-                request_id,
-                "it asked to mask a text and returned no rewrite of it",
+            tracing::warn!(
+                guardrail_name = %self.row_name,
+                aliyun_request_id = %request_id,
+                "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
+                 checking fewer at a time",
             );
-        }
-        tracing::warn!(
-            guardrail_name = %self.row_name,
-            aliyun_request_id = %request_id,
-            "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
-             checking each on its own",
-        );
-        let mut found = std::collections::BTreeMap::new();
-        for d in scanned.iter().flat_map(|c| &c.diag.detections) {
-            if d.mask {
-                *found.entry(d.label.clone()).or_insert(0) += d.values;
+            if let Err(outcome) = self
+                .mask_groups(texts, output, session_id, &mut masks)
+                .await
+            {
+                return outcome;
             }
         }
-        self.mask_each_segment(texts, service, fail_open, session_id, &found)
-            .await
-    }
-
-    /// Check each segment on its own, for a `mask` whose rewrite of the
-    /// joined text cannot be told apart by segment. At most
-    /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are
-    /// read in order: the first piece that blocks or fails decides. What
-    /// is left of `found`, the values the joined text was to be masked for,
-    /// once each segment is masked for its own, goes out as it was.
-    async fn mask_each_segment(
-        &self,
-        texts: &[String],
-        service: &str,
-        fail_open: bool,
-        session_id: Option<&str>,
-        found: &std::collections::BTreeMap<String, usize>,
-    ) -> SegmentsOutcome {
-        // A segment over the cap is several pieces; none loses its tail.
-        let pieces: Vec<(usize, String)> = texts
-            .iter()
-            .enumerate()
-            .flat_map(|(i, text)| {
-                chunk_text(text, MAX_CONTENT_CHARS)
-                    .into_iter()
-                    .map(move |piece| (i, piece))
-            })
-            .collect();
-        let calls: Vec<_> = pieces
-            .iter()
-            .map(|(_, piece)| async {
-                if is_blank(piece) {
-                    None
-                } else {
-                    Some(self.call(service, piece, session_id).await)
+        // What was found in the texts together and masked in none of them
+        // goes out as it was.
+        let mut left = found;
+        for slot in &masks.counts {
+            for (label, n) in slot {
+                if let Some(left) = left.get_mut(label) {
+                    *left = left.saturating_sub(*n);
                 }
-            })
-            .collect();
-        let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
-        let mut masked = vec![String::new(); texts.len()];
-        let mut counts: Vec<std::collections::BTreeMap<String, u32>> =
-            vec![Default::default(); texts.len()];
-        let mut found = found.clone();
-        for (i, piece) in &pieces {
-            let Some(Some((outcome, diag))) = answers.next().await else {
-                masked[*i].push_str(piece);
-                continue;
-            };
-            let reply = match outcome {
-                Ok(reply) => reply,
-                Err(failure) => {
-                    return SegmentsOutcome::from_verdict(
-                        self.handle_failure(failure, &diag, fail_open),
-                    )
-                }
-            };
-            match reply.suggestion.as_str() {
-                // Strictest wins: a piece that blocks on its own refuses.
-                "block" => {
-                    return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
-                        "aliyun AI guardrail: suggestion block (row: {})",
-                        self.row_name
-                    )))
-                }
-                "mask" => match reply.rewrite() {
-                    Some(rewrite) if rewrite == piece => masked[*i].push_str(piece),
-                    Some(rewrite) => {
-                        for d in diag.detections.iter().filter(|d| d.mask) {
-                            if let Some(left) = found.get_mut(&d.label) {
-                                *left = left.saturating_sub(d.values);
-                            }
-                        }
-                        count_labels(&mut counts[*i], &diag);
-                        masked[*i].push_str(rewrite);
-                    }
-                    None => {
-                        return self.mask_not_applicable(
-                            &diag.request_id,
-                            "it asked to mask a text and returned no rewrite of it",
-                        )
-                    }
-                },
-                _ => masked[*i].push_str(piece),
             }
         }
-        found.retain(|_, left| *left > 0);
-        let rewrote = masked != texts;
-        let unplaced = (!rewrote || !found.is_empty()).then(|| {
-            found
-                .into_iter()
-                .map(|(label, left)| (label, u32::try_from(left).unwrap_or(u32::MAX)))
-                .collect()
-        });
+        left.retain(|_, n| *n > 0);
+        let unplaced = (masks.texts == texts || !left.is_empty()).then_some(left);
         self.warn_unplaced(unplaced.as_ref());
-        let outcome = if rewrote {
-            SegmentsOutcome::masked(masked, counts)
-        } else {
-            SegmentsOutcome::allow()
-        };
         SegmentsOutcome {
             unplaced,
-            ..outcome
+            ..SegmentsOutcome::masked(texts, masks.texts, masks.counts)
         }
+    }
+
+    /// Check `texts` in [`groups`], for a `mask` whose rewrite of the joined
+    /// text cannot be told apart by segment, and a group whose own cannot
+    /// either in groups again, down to one segment. At most
+    /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are read
+    /// in order: the first group that blocks or fails decides.
+    async fn mask_groups(
+        &self,
+        texts: &[String],
+        output: bool,
+        session_id: Option<&str>,
+        masks: &mut Masks,
+    ) -> Result<(), SegmentsOutcome> {
+        let mut pending: Vec<std::ops::Range<usize>> = groups(texts.len()).collect();
+        while !pending.is_empty() {
+            let calls: Vec<_> = pending
+                .iter()
+                .map(|group| self.scan(&texts[group.clone()], output, session_id))
+                .collect();
+            let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
+            let mut divide = Vec::new();
+            for group in &pending {
+                let Some(scan) = answers.next().await else {
+                    break;
+                };
+                if scan.verdict != GuardrailVerdict::Allow {
+                    return Err(SegmentsOutcome::from_verdict(scan.verdict));
+                }
+                if masks.place(texts, group.clone(), &scan.chunks) {
+                    continue;
+                }
+                if group.len() == 1 {
+                    return Err(self.mask_not_applicable(scan.mask_request_id()));
+                }
+                divide.extend(
+                    groups(group.len()).map(|g| group.start + g.start..group.start + g.end),
+                );
+            }
+            drop(answers);
+            pending = divide;
+        }
+        Ok(())
     }
 
     fn warn_unplaced(&self, unplaced: Option<&std::collections::BTreeMap<String, u32>>) {
@@ -520,12 +396,11 @@ impl AliyunAiGuardrail {
 
     /// `mask` was suggested for one text and there is nothing to rewrite with: releasing
     /// the original would defeat the policy, so fail closed.
-    fn mask_not_applicable(&self, request_id: &str, why: &str) -> SegmentsOutcome {
+    fn mask_not_applicable(&self, request_id: &str) -> SegmentsOutcome {
         tracing::warn!(
             guardrail_name = %self.row_name,
             aliyun_request_id = %request_id,
-            why,
-            "aliyun AI guardrail asked for a mask that cannot be applied; blocking",
+            "aliyun AI guardrail asked to mask a text and returned no rewrite of it; blocking",
         );
         SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
             "aliyun AI guardrail: content requires masking (row: {})",
@@ -702,6 +577,7 @@ impl AliyunAiGuardrail {
                     diag.suggestion.to_lowercase()
                 },
                 desensitization: body.desensitization(),
+                values: body.mask_values(),
             }),
             // 408 on this action means the AI Guardrails commodity isn't
             // activated on the account ("you haven't activated the
@@ -802,6 +678,9 @@ struct CallReply {
     /// The desensitized full text of the submitted `content`, when
     /// Aliyun provided one.
     desensitization: Option<String>,
+    /// What the mask is for: each label with one value it matched, `None`
+    /// for one the service does not list.
+    values: Vec<(String, Option<String>)>,
 }
 
 impl CallReply {
@@ -812,16 +691,112 @@ impl CallReply {
     }
 }
 
+/// What [`AliyunAiGuardrail::scan`] was told: per chunk, up to the one that
+/// decided `verdict`.
+struct Scan {
+    verdict: GuardrailVerdict,
+    chunks: Vec<ScannedChunk>,
+}
+
+impl Scan {
+    fn mask_request_id(&self) -> &str {
+        self.chunks
+            .iter()
+            .rfind(|c| c.asks_to_mask())
+            .map_or("", |c| &c.request_id)
+    }
+}
+
+/// One cap-sized chunk of a joined scan: what was submitted and what came
+/// back. Kept so a mask can be rebuilt from the chunks already scanned
+/// instead of re-calling the provider.
+struct ScannedChunk {
+    content: String,
+    reply: CallReply,
+    request_id: String,
+}
+
+impl ScannedChunk {
+    fn asks_to_mask(&self) -> bool {
+        self.reply.suggestion == "mask"
+    }
+
+    /// Whether it came back with something in it masked.
+    fn is_masked(&self) -> bool {
+        self.asks_to_mask() && self.reply.rewrite().is_some_and(|r| r != self.content)
+    }
+
+    /// A blank chunk, never submitted: it passes as it is.
+    fn blank(content: String) -> Self {
+        Self {
+            content,
+            reply: CallReply {
+                suggestion: "pass".to_owned(),
+                desensitization: None,
+                values: Vec::new(),
+            },
+            request_id: String::new(),
+        }
+    }
+}
+
+type LabelCounts = std::collections::BTreeMap<String, u32>;
+
+/// How many values of each label `chunks` were to be masked for.
+fn found_values(chunks: &[ScannedChunk]) -> LabelCounts {
+    let mut found = LabelCounts::new();
+    for chunk in chunks.iter().filter(|c| c.asks_to_mask()) {
+        for (label, _) in &chunk.reply.values {
+            *found.entry(label.clone()).or_insert(0) += 1;
+        }
+    }
+    found
+}
+
+/// The texts of one check as masked so far, with what each was masked for.
+struct Masks {
+    texts: Vec<String>,
+    counts: Vec<LabelCounts>,
+}
+
+impl Masks {
+    fn none(texts: &[String]) -> Self {
+        Self {
+            texts: texts.to_vec(),
+            counts: vec![LabelCounts::new(); texts.len()],
+        }
+    }
+
+    /// Take over the rewrites of `texts[group]` from `chunks`, the scan of
+    /// them joined. `false` when they cannot be told apart by text.
+    fn place(
+        &mut self,
+        texts: &[String],
+        group: std::ops::Range<usize>,
+        chunks: &[ScannedChunk],
+    ) -> bool {
+        let texts = &texts[group.clone()];
+        let Some(rewrites) = map_rewrites(texts, chunks) else {
+            return false;
+        };
+        let counts = slot_values(texts, &rewrites, chunks);
+        for ((i, new), counts) in group.zip(rewrites).zip(counts) {
+            self.texts[i] = new;
+            self.counts[i] = counts;
+        }
+        true
+    }
+}
+
 /// Each segment's rewrite, read off the rewrite of the text they were joined
 /// into with line breaks. `None` when a chunk that asked for a mask came back
 /// without a rewrite. For several texts also when one came back unchanged or
-/// with other line breaks than it was sent with, since each text on its own
+/// with other line breaks than it was sent with, since fewer texts at a time
 /// may tell more.
 fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String>> {
-    let line_breaks = |text: &str| text.matches('\n').count();
     let mut rewritten = String::new();
     for chunk in scanned {
-        if chunk.reply.suggestion != "mask" {
+        if !chunk.asks_to_mask() {
             rewritten.push_str(&chunk.content);
             continue;
         }
@@ -833,82 +808,62 @@ fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String
         }
         rewritten.push_str(rewrite);
     }
-    if texts.len() == 1 {
-        return Some(vec![rewritten]);
-    }
-    let mut lines = rewritten.split('\n');
-    Some(
-        texts
-            .iter()
-            .map(|text| {
-                let own: Vec<&str> = lines.by_ref().take(line_breaks(text) + 1).collect();
-                own.join("\n")
-            })
-            .collect(),
-    )
+    by_lines(texts, &rewritten)
 }
 
-/// The labels each rewritten segment may have been masked for: those of the
-/// chunks of the joined text it is in. A chunk does not say which of its
-/// segments a label was found in.
-fn slot_labels(
-    texts: &[String],
-    masked: &[String],
-    scanned: &[ScannedChunk],
-) -> Vec<std::collections::BTreeMap<String, u32>> {
-    let mut from = 0;
-    texts
+/// How many values of each label each rewritten segment was masked for. A
+/// chunk does not say which of its segments a value was found in, so each
+/// goes to the first of them that lost it and is not yet counted for it, and
+/// one that none lost literally to the first that was rewritten.
+fn slot_values(texts: &[String], masked: &[String], scanned: &[ScannedChunk]) -> Vec<LabelCounts> {
+    let mut counts = vec![LabelCounts::new(); texts.len()];
+    // Where each segment starts and ends in the joined text.
+    let mut at = 0;
+    let spans: Vec<(usize, usize)> = texts
         .iter()
-        .zip(masked)
-        .map(|(text, masked)| {
-            let to = from + text.len();
-            let mut labels = Default::default();
-            let mut at = 0;
-            for chunk in scanned {
-                let end = at + chunk.content.len();
-                if text != masked && chunk.is_masked() && at < to && from < end {
-                    count_labels(&mut labels, &chunk.diag);
-                }
-                at = end;
-            }
-            from = to + 1;
-            labels
+        .map(|text| {
+            let from = at;
+            at += text.len() + 1;
+            (from, from + text.len())
         })
-        .collect()
-}
-
-fn count_labels(counts: &mut std::collections::BTreeMap<String, u32>, diag: &AigDiagnostics) {
-    for label in &diag.labels {
-        *counts.entry(label.clone()).or_insert(0) += 1;
-    }
-}
-
-/// One cap-sized chunk of a joined scan: what was submitted, what came
-/// back, and the diagnostics that go with it. Kept so a mask can be rebuilt
-/// from the chunks already scanned instead of re-calling the provider.
-struct ScannedChunk {
-    content: String,
-    reply: CallReply,
-    diag: AigDiagnostics,
-}
-
-impl ScannedChunk {
-    /// Whether it came back with something in it masked.
-    fn is_masked(&self) -> bool {
-        self.reply.suggestion == "mask" && self.reply.rewrite().is_some_and(|r| r != self.content)
-    }
-
-    /// A blank chunk, never submitted: it passes as it is.
-    fn blank(content: String) -> Self {
-        Self {
-            content,
-            reply: CallReply {
-                suggestion: "pass".to_owned(),
-                desensitization: None,
-            },
-            diag: AigDiagnostics::default(),
+        .collect();
+    let mut start = 0;
+    for chunk in scanned {
+        let end = start + chunk.content.len();
+        let first = spans.partition_point(|(_, to)| *to <= start);
+        let rewritten: Vec<usize> = (first..texts.len())
+            .take_while(|&i| spans[i].0 < end)
+            .filter(|&i| texts[i] != masked[i])
+            .collect();
+        let from = start;
+        start = end;
+        if !chunk.is_masked() || rewritten.is_empty() {
+            continue;
+        }
+        let mut taken: std::collections::HashMap<(usize, &str), usize> = Default::default();
+        for (label, value) in &chunk.reply.values {
+            let own = value
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .and_then(|value| {
+                    rewritten.iter().copied().find(|&i| {
+                        let (s, e) = (spans[i].0.max(from), spans[i].1.min(end));
+                        let part = &chunk.content[s - from..e - from];
+                        let has = |t: &str| t.matches(value).count();
+                        if has(&masked[i]) >= has(&texts[i]) {
+                            return false;
+                        }
+                        let taken = taken.entry((i, value)).or_insert(0);
+                        let free = part.matches(value).count() > *taken;
+                        *taken += usize::from(free);
+                        free
+                    })
+                });
+            let slot = own.unwrap_or(rewritten[0]);
+            *counts[slot].entry(label.clone()).or_insert(0) += 1;
         }
     }
+    counts
 }
 
 /// What one `MultiModalGuard` call reported about itself, for operator
@@ -945,18 +900,6 @@ struct AigDiagnostics {
     /// Clean-scan labels are omitted so a pass isn't a wall of
     /// `none`-level category names.
     labels: Vec<String>,
-    /// One entry per entry of `labels`.
-    detections: Vec<Detection>,
-}
-
-/// One matched category of one dimension, without what matched.
-#[derive(Debug, Clone, PartialEq)]
-struct Detection {
-    label: String,
-    /// How many values it matched, one when the service does not list them.
-    values: usize,
-    /// Whether its dimension asked for a mask.
-    mask: bool,
 }
 
 impl AigDiagnostics {
@@ -989,22 +932,8 @@ impl AigDiagnostics {
                     d.level.clone().unwrap_or_default(),
                     d.suggestion.clone().unwrap_or_default(),
                 ));
-                for r in &d.result {
-                    let level = r.level.as_deref().unwrap_or("");
-                    if !matches!(level, "" | "none" | "S0") {
-                        if let Some(label) = r.label.clone() {
-                            self.detections.push(Detection {
-                                label: label.clone(),
-                                values: r.values(),
-                                mask: d
-                                    .suggestion
-                                    .as_deref()
-                                    .is_none_or(|s| s.eq_ignore_ascii_case("mask")),
-                            });
-                            self.labels.push(label);
-                        }
-                    }
-                }
+                self.labels
+                    .extend(d.detected().filter_map(|r| r.label.clone()));
             }
         }
     }
@@ -1079,6 +1008,24 @@ impl AigResponse {
     }
 }
 
+impl AigResponse {
+    /// What was matched in the dimensions that ask for a mask, or name no
+    /// suggestion: each label with one value, `None` for one the service
+    /// does not list. Values are caller content, for counting only.
+    fn mask_values(&self) -> Vec<(String, Option<String>)> {
+        let mut values = Vec::new();
+        let detail = self.data.iter().flat_map(|data| &data.detail);
+        for result in detail
+            .filter(|d| d.asks_to_mask())
+            .flat_map(AigDetail::detected)
+        {
+            let Some(label) = &result.label else { continue };
+            values.extend(result.values().into_iter().map(|v| (label.clone(), v)));
+        }
+        values
+    }
+}
+
 #[derive(Deserialize)]
 struct AigData {
     /// Overall verdict across all dimensions, computed by Aliyun from the
@@ -1113,6 +1060,21 @@ struct AigDetail {
     result: Vec<AigResult>,
 }
 
+impl AigDetail {
+    /// The results whose own `Level` reports a detection.
+    fn detected(&self) -> impl Iterator<Item = &AigResult> {
+        self.result
+            .iter()
+            .filter(|r| !matches!(r.level.as_deref().unwrap_or(""), "" | "none" | "S0"))
+    }
+
+    fn asks_to_mask(&self) -> bool {
+        self.suggestion
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case("mask"))
+    }
+}
+
 #[derive(Deserialize)]
 struct AigResult {
     #[serde(rename = "Label", default)]
@@ -1124,7 +1086,7 @@ struct AigResult {
     /// Extension blob. Kept as a raw `Value` because Aliyun types it
     /// inconsistently — a JSON object on sensitive-data detections, but
     /// the literal string `"{}"` elsewhere. Only the `Desensitization`
-    /// member and the length of `SensitiveData` are ever read out of it.
+    /// member and `SensitiveData` are ever read out of it.
     #[serde(rename = "Ext", default)]
     ext: Option<serde_json::Value>,
 }
@@ -1147,12 +1109,15 @@ impl AigResult {
         self.ext("Desensitization")?.as_str().map(str::to_owned)
     }
 
-    /// The length of `Ext.SensitiveData`, the matched values.
-    fn values(&self) -> usize {
-        let listed = self.ext("SensitiveData");
-        listed
-            .and_then(|v| v.as_array().map(Vec::len))
-            .map_or(1, |n| n.max(1))
+    /// The matched values (`Ext.SensitiveData`), one unnamed when the
+    /// service does not list them.
+    fn values(&self) -> Vec<Option<String>> {
+        match self.ext("SensitiveData") {
+            Some(serde_json::Value::Array(all)) if !all.is_empty() => {
+                all.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+            }
+            _ => vec![None],
+        }
     }
 }
 
@@ -1206,35 +1171,23 @@ impl Guardrail for AliyunAiGuardrail {
     }
 
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
-        if !matches!(
-            self.hook_point,
-            GuardrailHookPoint::Input | GuardrailHookPoint::Both
-        ) {
-            return GuardrailVerdict::Allow;
-        }
-        let text = collect_input_text(req);
-        if text.is_empty() {
-            return GuardrailVerdict::Allow;
-        }
-        self.moderate(
-            service_code(&self.service_level, false),
-            &text,
-            None,
-            self.fail_open,
-        )
-        .await
+        self.check_input_unmaskable(req).await.verdict
     }
 
     async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
-        if !matches!(
-            self.hook_point,
-            GuardrailHookPoint::Output | GuardrailHookPoint::Both
-        ) {
-            return GuardrailVerdict::Allow;
+        self.check_output_unmaskable(resp).await.verdict
+    }
+
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        if !self.runs_on_input() {
+            return SegmentsOutcome::allow();
         }
-        let text = resp.guardrail_output_text();
-        if text.is_empty() {
-            return GuardrailVerdict::Allow;
+        self.moderate(collect_input_text(req), false, None).await
+    }
+
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        if !self.runs_on_output() {
+            return SegmentsOutcome::allow();
         }
         // The upstream provider's request id is stable across all windows
         // of one streamed response, so it doubles as the per-stream Aliyun
@@ -1245,15 +1198,8 @@ impl Guardrail for AliyunAiGuardrail {
         } else {
             resp.id.clone()
         };
-        // Output uses its own fail policy (default fail-closed) so an
-        // Aliyun outage can't release unscanned model output.
-        self.moderate(
-            service_code(&self.service_level, true),
-            &text,
-            Some(&session),
-            self.output_fail_open,
-        )
-        .await
+        self.moderate(resp.guardrail_output_text(), true, Some(&session))
+            .await
     }
 
     // --- remote segment moderation: honors Aliyun's `mask` suggestion ---
@@ -1262,7 +1208,7 @@ impl Guardrail for AliyunAiGuardrail {
     // the body: non-streaming requests/responses, the windows of a
     // streamed response a relay releases with write-back, and the held
     // text at its end. The blob checks above serve the paths with no
-    // write-back channel and map `mask` to Block there.
+    // write-back channel, which release the text and report the mask.
 
     fn moderates_segments(&self) -> bool {
         true
@@ -1479,21 +1425,135 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mask_blocks_on_the_blob_path() {
-        // check_input / check_output have no write-back channel (they
-        // serve the mid-stream windows): releasing un-masked content
-        // there would defeat the operator's desensitization policy.
+    async fn mask_is_released_and_named_on_the_blob_path() {
+        // check_input / check_output have no write-back channel, so a
+        // missing rewrite makes no difference there.
+        for rewrite in [Some("my phone is 【手机号码】 thanks"), None] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(mask_body(rewrite)))
+                .mount(&server)
+                .await;
+            let g = build(&server.uri(), false);
+            let named = SegmentsOutcome::released([("1814".to_owned(), 1)].into());
+            assert_eq!(g.check_input_unmaskable(&req("x")).await, named);
+            assert_eq!(g.check_output_unmaskable(&resp("y")).await, named);
+        }
+    }
+
+    /// A mask in one chunk of a long text does not end the scan: a later
+    /// chunk still blocks.
+    #[tokio::test]
+    async fn a_chunk_after_a_released_mask_still_blocks() {
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(mask_body(Some("my phone is 【手机号码】 thanks"))),
-            )
+            .and(body_string_contains("KILL"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Code": 200, "Data": { "Suggestion": "block", "Detail": [] }
+            })))
             .mount(&server)
             .await;
-        let g = build(&server.uri(), true);
-        assert!(g.check_input(&req("x")).await.is_block());
-        assert!(g.check_output(&resp("y")).await.is_block());
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mask_body(None)))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let text = format!("{} KILL", "x".repeat(MAX_CONTENT_CHARS));
+        let out = g.check_input_unmaskable(&req(&text)).await;
+        assert!(out.verdict.is_block() && out.unplaced.is_none());
+    }
+
+    /// A rewrite that never lines up costs calls for the text the mask is
+    /// on, not for each of the texts.
+    #[tokio::test]
+    async fn finding_the_masked_text_is_bounded_by_the_hits() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("SECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mask_body(Some("[X]"))))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Code": 200, "Data": { "Suggestion": "pass", "Detail": [] }
+            })))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        // 8 chars and a line break: 2,048 of them fill 10 calls.
+        let mut texts: Vec<String> = (0..2048).map(|i| format!("txt {i:04}")).collect();
+        texts[700] = "a SECRET".to_owned();
+        let out = g.moderate_input_segments(&texts).await;
+        texts[700] = "[X]".to_owned();
+        assert_eq!(out.masked.as_ref(), Some(&texts));
+        assert_eq!(out.unplaced, None);
+        // All of it, then 8 groups of 256 (2 calls each), 32, 4 and 4 of one.
+        let calls = server.received_requests().await.unwrap().len();
+        assert_eq!(calls, 10 + 16 + 8 + 8 + 4);
+    }
+
+    /// A text rewritten for another value and still showing this one was not
+    /// masked for it.
+    #[test]
+    fn a_value_is_counted_for_the_text_that_lost_it() {
+        let own = |v: &[&str]| -> Vec<String> { v.iter().map(|t| (*t).to_owned()).collect() };
+        let chunk = ScannedChunk {
+            content: "7 of a@b.c\nroom 7".to_owned(),
+            reply: CallReply {
+                suggestion: "mask".to_owned(),
+                desensitization: Some("7 of [E]\nroom [N]".to_owned()),
+                values: vec![
+                    ("N".to_owned(), Some("7".to_owned())),
+                    ("E".to_owned(), Some("a@b.c".to_owned())),
+                ],
+            },
+            request_id: String::new(),
+        };
+        let counts = slot_values(
+            &own(&["7 of a@b.c", "room 7"]),
+            &own(&["7 of [E]", "room [N]"]),
+            &[chunk],
+        );
+        assert_eq!(
+            counts,
+            [
+                LabelCounts::from([("E".to_owned(), 1)]),
+                LabelCounts::from([("N".to_owned(), 1)])
+            ]
+        );
+    }
+
+    /// Counts are of the values masked, however many texts share the check.
+    #[tokio::test]
+    async fn every_masked_value_is_counted_once() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Code": 200,
+                "Data": { "Suggestion": "mask", "Detail": [
+                    { "Type": "sensitiveData", "Level": "S2", "Suggestion": "mask", "Result": [
+                        { "Label": "1786", "Level": "S1", "Ext": {
+                            "Desensitization": "mail [E]\nmail [E], call [P]",
+                            "SensitiveData": ["a@x.io", "b@x.io"] } },
+                        { "Label": "1814", "Level": "S2", "Ext": {
+                            "SensitiveData": ["13800000000"] } }
+                    ] }
+                ] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let texts = ["mail a@x.io", "mail b@x.io, call 13800000000"].map(str::to_owned);
+        let out = g.moderate_input_segments(&texts).await;
+        assert_eq!(
+            out.counts,
+            [("1786".to_owned(), 2), ("1814".to_owned(), 1)].into()
+        );
+        assert_eq!(out.slot_counts[0], [("1786".to_owned(), 1)].into());
+        assert_eq!(out.unplaced, None);
     }
 
     #[tokio::test]

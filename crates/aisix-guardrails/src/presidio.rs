@@ -12,10 +12,9 @@
 //! Decision rule (per-entity actions, same shape as `kind: "pii"`):
 //! - any detected entity whose effective action is `block` → Block;
 //! - otherwise detected entities (action `mask`) → anonymize the text
-//!   with the configured operator and continue — honored on the segment
-//!   path (`moderate_*_segments`); the blob path (`check_*`) has no mask
-//!   write-back channel, so a maskable outcome maps to Block there (same
-//!   contract as kind=bedrock ANONYMIZE);
+//!   with the configured operator and continue on the segment path
+//!   (`moderate_*_segments`); the blob path (`check_*`) has no mask
+//!   write-back channel, so the text is released there and the mask reported;
 //! - nothing detected → Allow.
 //!
 //! vs. the built-in `kind: "pii"`: Presidio adds NER/ML entities a regex
@@ -37,7 +36,7 @@
 //! |---------------------------------|-------------|------------------------------------|
 //! | no entities                     | n/a         | Allow                              |
 //! | entity with action=block        | n/a         | Block { reason }                   |
-//! | entities, all action=mask       | n/a         | mask write-back (segment path)     |
+//! | entities, all action=mask       | n/a         | mask write-back, or released       |
 //! | timeout                         | true        | Bypass { "presidio_timeout" }      |
 //! | 429 Throttling                  | true        | Bypass { "presidio_throttled" }    |
 //! | 5xx / IO error                  | true        | Bypass { "presidio_5xx" }          |
@@ -56,9 +55,11 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::call_error::{CallClock, CallFailure};
+use crate::joined::Joined;
 use crate::pii::PiiAction;
 use crate::{
-    Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy, MAX_CONCURRENT_CALLS,
+    Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+    MAX_CONCURRENT_CALLS,
 };
 
 /// One Presidio row, materialised into a request-time dispatcher. Built
@@ -296,25 +297,58 @@ impl PresidioGuardrail {
         Ok(TextDecision::Mask(results))
     }
 
-    /// Blob-mode check: verdict only. Serves `check_input`/`check_output`
-    /// — the families with no mask write-back channel — so a maskable
-    /// outcome maps to Block there.
-    async fn check_blob(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
+    /// Blob-mode check, where the content goes out as it is: what is to be
+    /// masked is released and named, with no call to rewrite it.
+    async fn check_blob(&self, text: &str, fail_open: bool) -> SegmentsOutcome {
         match self.decide(text).await {
-            Ok(TextDecision::Clean) => GuardrailVerdict::Allow,
-            Ok(TextDecision::Block(entities)) => self.block_verdict(&entities),
-            Ok(TextDecision::Mask(results)) => {
-                let mut names: Vec<&str> = results.iter().map(|r| r.entity_type.as_str()).collect();
-                names.sort_unstable();
-                names.dedup();
-                GuardrailVerdict::block(format!(
-                    "presidio detected PII ({}) (row: {})",
-                    names.join(", "),
-                    self.row_name
-                ))
+            Ok(TextDecision::Clean) => SegmentsOutcome::allow(),
+            Ok(TextDecision::Block(entities)) => {
+                SegmentsOutcome::from_verdict(self.block_verdict(&entities))
             }
-            Err(failure) => self.handle_failure(failure, fail_open),
+            Ok(TextDecision::Mask(results)) => SegmentsOutcome::released(entity_counts(&results)),
+            Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
         }
+    }
+
+    /// One analyzer call over all of `texts` joined, as the blob check makes,
+    /// then the anonymizer for each text an entity is in. An entity that runs
+    /// over from one text into the next is masked in both.
+    async fn moderate_joined(&self, texts: &[String], fail_open: bool) -> SegmentsOutcome {
+        let joined = Joined::of(texts);
+        let results = match self.decide(&joined.text).await {
+            Ok(TextDecision::Clean) => return SegmentsOutcome::allow(),
+            Ok(TextDecision::Block(entities)) => {
+                return SegmentsOutcome::from_verdict(self.block_verdict(&entities))
+            }
+            Ok(TextDecision::Mask(results)) => results,
+            Err(failure) => {
+                return SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open))
+            }
+        };
+        let mut hits: BTreeMap<usize, Vec<AnalyzerResult>> = BTreeMap::new();
+        let mut nowhere: Vec<AnalyzerResult> = Vec::new();
+        for result in results {
+            let mut parts = joined.parts(result.start, result.end).peekable();
+            if parts.peek().is_none() {
+                nowhere.push(result);
+                continue;
+            }
+            for (i, start, end) in parts {
+                hits.entry(i).or_default().push(AnalyzerResult {
+                    start,
+                    end,
+                    ..result.clone()
+                });
+            }
+        }
+        let mut outcome = self
+            .anonymize_texts(texts, hits.into_iter().collect(), fail_open)
+            .await;
+        if !nowhere.is_empty() && !outcome.verdict.is_block() {
+            let unplaced = outcome.unplaced.get_or_insert_default();
+            crate::Redaction::merge_counts(unplaced, &entity_counts(&nowhere));
+        }
+        outcome
     }
 
     /// Segment-mode moderation: analyze every slot, at most
@@ -343,36 +377,56 @@ impl PresidioGuardrail {
             return SegmentsOutcome::allow();
         }
 
-        let mut masked: Vec<String> = texts.to_vec();
-        let mut counts: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); texts.len()];
-        let hits: Vec<(usize, Vec<AnalyzerResult>)> = decisions
+        let hits = decisions
             .into_iter()
             .enumerate()
             .filter_map(|(i, results)| Some((i, results?)))
             .collect();
+        self.anonymize_texts(texts, hits, fail_open).await
+    }
+
+    /// `texts` with the entities of each hit, by text index, rewritten. An
+    /// entity the anonymizer leaves in place is `unplaced`.
+    async fn anonymize_texts(
+        &self,
+        texts: &[String],
+        hits: Vec<(usize, Vec<AnalyzerResult>)>,
+        fail_open: bool,
+    ) -> SegmentsOutcome {
+        let mut masked: Vec<String> = texts.to_vec();
+        let mut counts: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); texts.len()];
+        let mut unplaced: Option<BTreeMap<String, u32>> = None;
         let calls: Vec<_> = hits
             .iter()
-            .map(|(i, results)| async { (*i, self.anonymize(&texts[*i], results).await) })
+            .map(|(i, results)| self.anonymize(&texts[*i], results))
             .collect();
         let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
-        while let Some((i, answer)) = answers.next().await {
-            match answer {
-                Ok(resp) => {
-                    for item in &resp.items {
-                        *counts[i].entry(item.entity_type.clone()).or_insert(0) += 1;
-                    }
-                    masked[i] = resp.text;
+        for (i, results) in &hits {
+            match answers.next().await {
+                Some(Ok(resp)) if resp.text == texts[*i] => {
+                    let into = unplaced.get_or_insert_default();
+                    crate::Redaction::merge_counts(into, &entity_counts(results));
                 }
-                Err(failure) => {
+                Some(Ok(resp)) => {
+                    for item in &resp.items {
+                        *counts[*i].entry(item.entity_type.clone()).or_insert(0) += 1;
+                    }
+                    masked[*i] = resp.text;
+                }
+                Some(Err(failure)) => {
                     // The analyzer FOUND PII but the anonymizer can't
                     // rewrite it — releasing the original would defeat the
                     // policy, so the failure verdict (fail_open → Bypass)
                     // replaces the whole segment outcome.
                     return SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open));
                 }
+                None => break,
             }
         }
-        SegmentsOutcome::masked(masked, counts)
+        SegmentsOutcome {
+            unplaced,
+            ..SegmentsOutcome::masked(texts, masked, counts)
+        }
     }
 
     fn block_verdict(&self, entities: &[String]) -> GuardrailVerdict {
@@ -418,6 +472,15 @@ enum TextDecision {
     /// Entities detected, all maskable — the analyzer results feed
     /// `/anonymize`.
     Mask(Vec<AnalyzerResult>),
+}
+
+/// How many of each entity type `results` hold.
+fn entity_counts(results: &[AnalyzerResult]) -> BTreeMap<String, u32> {
+    let mut counts = BTreeMap::new();
+    for r in results {
+        *counts.entry(r.entity_type.clone()).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// Failure cause buckets. `bypass_tag()` maps to the strings stored in
@@ -528,25 +591,27 @@ impl Guardrail for PresidioGuardrail {
     }
 
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
-        if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return GuardrailVerdict::Allow;
-        }
-        let text = collect_input_text(req);
-        if text.is_empty() {
-            return GuardrailVerdict::Allow;
-        }
-        self.check_blob(&text, self.fail_open).await
+        self.check_input_unmaskable(req).await.verdict
     }
 
     async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
+        self.check_output_unmaskable(resp).await.verdict
+    }
+
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        if !self.hook_enabled(GuardrailHookPoint::Input) {
+            return SegmentsOutcome::allow();
+        }
+        self.check_blob(&collect_input_text(req), self.fail_open)
+            .await
+    }
+
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
         if !self.hook_enabled(GuardrailHookPoint::Output) {
-            return GuardrailVerdict::Allow;
+            return SegmentsOutcome::allow();
         }
-        let text = resp.guardrail_output_text();
-        if text.is_empty() {
-            return GuardrailVerdict::Allow;
-        }
-        self.check_blob(&text, self.output_fail_open).await
+        self.check_blob(&resp.guardrail_output_text(), self.output_fail_open)
+            .await
     }
 
     /// Presidio moderates via the segment pass on call sites that support
@@ -568,6 +633,26 @@ impl Guardrail for PresidioGuardrail {
             return SegmentsOutcome::allow();
         }
         self.moderate_segments(texts, self.output_fail_open).await
+    }
+
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        _model: Option<&str>,
+    ) -> SegmentsOutcome {
+        let (hook, fail_open) = if input {
+            (GuardrailHookPoint::Input, self.fail_open)
+        } else {
+            (GuardrailHookPoint::Output, self.output_fail_open)
+        };
+        if !self.hook_enabled(hook) {
+            return SegmentsOutcome::allow();
+        }
+        self.moderate_joined(texts, fail_open)
+            .await
+            .settle_unwritable(texts, marks)
     }
 }
 
@@ -683,24 +768,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maskable_blob_path_blocks() {
-        // The blob path has no write-back channel, so a maskable outcome
-        // maps to Block there (kind=bedrock ANONYMIZE contract).
+    async fn maskable_blob_path_releases_and_names_it() {
+        // No call to the anonymizer: there is nothing to write back to.
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/analyze"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 { "entity_type": "EMAIL_ADDRESS", "start": 0, "end": 5, "score": 0.9 }
             ])))
+            .expect(1)
             .mount(&server)
             .await;
         let g = build(&server.uri(), &server.uri(), false);
-        match g.check_input(&req("a@b.c hello")).await {
-            GuardrailVerdict::Block { reason, .. } => {
-                assert!(reason.contains("EMAIL_ADDRESS"), "reason: {reason}");
-            }
-            other => panic!("expected Block, got {other:?}"),
-        }
+        let out = g.check_input_unmaskable(&req("a@b.c hello")).await;
+        assert_eq!(
+            out,
+            SegmentsOutcome::released([("EMAIL_ADDRESS".to_owned(), 1)].into())
+        );
+    }
+
+    /// Many texts cost one analyzer call, and an anonymizer call for each
+    /// text that has a hit, with the offsets of that text.
+    #[tokio::test]
+    async fn joined_texts_are_analyzed_once_and_anonymized_where_hit() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/analyze"))
+            .and(body_partial_json(json!({ "text": "é\nmail a@b.c\nx" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "entity_type": "EMAIL_ADDRESS", "start": 7, "end": 12, "score": 0.9 }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/anonymize"))
+            .and(body_partial_json(json!({
+                "text": "mail a@b.c",
+                "analyzer_results": [{ "start": 5, "end": 10 }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "mail <EMAIL>",
+                "items": [{ "entity_type": "EMAIL_ADDRESS" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), &server.uri(), false);
+        let texts = ["é", "", "mail a@b.c", "x"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, false).await;
+        assert_eq!(out.masked.unwrap(), ["é", "", "mail <EMAIL>", "x"]);
+        assert_eq!(out.counts, [("EMAIL_ADDRESS".to_owned(), 1)].into());
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@
 //! |---------------------------------|-------------|--------------------------------|
 //! | `action=NONE`                   | n/a         | Allow                          |
 //! | intervened, hard block          | n/a         | Block { reason }               |
-//! | intervened, ANONYMIZED only     | n/a         | masked write-back on the segment path (`moderate_*_segments`); Block on the blob path (`check_*`, no write-back channel) |
+//! | intervened, ANONYMIZED only     | n/a         | masked write-back on the segment path (`moderate_*_segments`); released and reported on the blob path (`check_*`, no write-back channel) |
 //! | 5xx / IO error                  | true        | Bypass { "bedrock_5xx" }       |
 //! | 5xx / IO error                  | false       | Block { "bedrock unavailable" } |
 //! | timeout (`latency_mode=timed`)  | true        | Bypass { "bedrock_timeout" }   |
@@ -53,8 +53,10 @@ use aws_sdk_bedrockruntime::Client;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::Response;
 use futures::StreamExt;
+use tokio::sync::Semaphore;
 
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, MAX_CONCURRENT_CALLS};
+use crate::joined::{by_lines, groups, Joined};
+use crate::{Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, MAX_CONCURRENT_CALLS};
 
 /// Batch size, in characters, used to re-send content AWS has already
 /// refused as too large.
@@ -335,18 +337,25 @@ impl BedrockGuardrail {
     ///
     /// A real block on any piece returns immediately: callers must not
     /// lose that verdict by continuing with the rest.
+    ///
+    /// `open` holds the calls one check has open to [`MAX_CONCURRENT_CALLS`].
     async fn apply_split(
         &self,
         source: GuardrailContentSource,
         texts: &[String],
+        open: &Semaphore,
     ) -> Result<SplitOutcome, BedrockFailure> {
-        match self.send(source.clone(), texts).await {
+        let sent = {
+            let _permit = open.acquire().await;
+            self.send(source.clone(), texts).await
+        };
+        match sent {
             Ok(resp) => {
                 match SplitOutcome::from_response(&resp, texts, &self.guardrail_id, &self.row_name)
                 {
                     Some(outcome) => Ok(outcome),
                     None => {
-                        self.apply_each(source, texts, &anonymized_counts(&resp))
+                        self.apply_groups(source, texts, &anonymized_counts(&resp), open)
                             .await
                     }
                 }
@@ -369,7 +378,7 @@ impl BedrockGuardrail {
                         unplaced: None,
                     };
                     for batch in batches {
-                        let part = Box::pin(self.apply_split(source.clone(), &batch)).await?;
+                        let part = Box::pin(self.apply_split(source.clone(), &batch, open)).await?;
                         combined = match combined.merge(part) {
                             Some(c) => c,
                             None => return Ok(SplitOutcome::Block),
@@ -394,8 +403,8 @@ impl BedrockGuardrail {
                         "bedrock refused a payload already inside the batch budget; \
                          halving the content blocks",
                     );
-                    let a = Box::pin(self.apply_split(source.clone(), left)).await?;
-                    let b = Box::pin(self.apply_split(source.clone(), right)).await?;
+                    let a = Box::pin(self.apply_split(source.clone(), left, open)).await?;
+                    let b = Box::pin(self.apply_split(source.clone(), right, open)).await?;
                     return Ok(a.merge(b).unwrap_or(SplitOutcome::Block));
                 }
                 // One slot, still too large: divide its own text.
@@ -433,9 +442,9 @@ impl BedrockGuardrail {
                         rebuilt.push_str(piece);
                         continue;
                     }
+                    let piece_alone = std::slice::from_ref(piece);
                     let part =
-                        Box::pin(self.apply_split(source.clone(), std::slice::from_ref(piece)))
-                            .await?;
+                        Box::pin(self.apply_split(source.clone(), piece_alone, open)).await?;
                     match part {
                         SplitOutcome::Block => return Ok(SplitOutcome::Block),
                         SplitOutcome::Allow {
@@ -470,15 +479,15 @@ impl BedrockGuardrail {
         }
     }
 
-    /// Send each slot on its own, for a mask whose outputs cannot be told
-    /// apart by slot. At most [`MAX_CONCURRENT_CALLS`] calls are open at a
-    /// time; the first slot that blocks or fails decides. What AWS `found` in
-    /// the slots together and in none of them on its own is `unplaced`.
-    async fn apply_each(
+    /// Send the slots in [`groups`], for a mask whose outputs cannot be told
+    /// apart by slot. The first group that blocks or fails decides. What AWS
+    /// `found` in the slots together and in no group of them is `unplaced`.
+    async fn apply_groups(
         &self,
         source: GuardrailContentSource,
         texts: &[String],
         found: &std::collections::BTreeMap<String, u32>,
+        open: &Semaphore,
     ) -> Result<SplitOutcome, BedrockFailure> {
         let mut combined = SplitOutcome::Allow {
             masked: Vec::new(),
@@ -493,9 +502,8 @@ impl BedrockGuardrail {
                 unplaced: None,
             };
         } else {
-            let calls: Vec<_> = texts
-                .iter()
-                .map(|text| Box::pin(self.apply_split(source.clone(), std::slice::from_ref(text))))
+            let calls: Vec<_> = groups(texts.len())
+                .map(|group| Box::pin(self.apply_split(source.clone(), &texts[group], open)))
                 .collect();
             let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
             while let Some(part) = answers.next().await {
@@ -537,40 +545,79 @@ impl BedrockGuardrail {
         Ok(combined)
     }
 
-    /// Blob-mode `ApplyGuardrail`: one joined content block, verdict only.
-    /// Serves `check_input`/`check_output` — the families with no mask
-    /// write-back channel — so an ANONYMIZE disposition maps to Block
-    /// there (releasing the un-masked content would defeat the operator's
-    /// policy; the segment path is where masking is honored).
-    async fn apply(&self, source: GuardrailContentSource, text: String) -> GuardrailVerdict {
-        let fail_open = self.fail_open_for(&source);
-        let texts = std::slice::from_ref(&text);
-        match self.apply_split(source, texts).await {
-            Ok(SplitOutcome::Block) => GuardrailVerdict::block(format!(
-                "bedrock guardrail {} intervened",
-                self.guardrail_id
-            )),
-            Ok(outcome) => {
-                if outcome.rewrote(texts) {
-                    // No write-back channel on this path — fail toward
-                    // the policy, as before the split existed.
-                    GuardrailVerdict::block(format!(
-                        "bedrock guardrail {} anonymized content",
-                        self.guardrail_id
-                    ))
-                } else {
-                    GuardrailVerdict::Allow
+    /// Blob-mode `ApplyGuardrail`: one content block with all of `texts`, one
+    /// per line. The rewrite Bedrock returns of it is read back by its line
+    /// breaks; when it does not line up, the texts are sent as a block each
+    /// ([`Self::apply_segments`]).
+    async fn apply_joined(
+        &self,
+        source: GuardrailContentSource,
+        texts: &[String],
+    ) -> SegmentsOutcome {
+        let joined = Joined::of(texts).text;
+        if crate::chunk::is_blank(&joined) {
+            // Empty content is a no-op — Bedrock would 400 on it
+            // and we'd needlessly burn a call.
+            return SegmentsOutcome::allow();
+        }
+        // Empty texts are not in it.
+        let sent: Vec<String> = texts.iter().filter(|t| !t.is_empty()).cloned().collect();
+        let outcome = self
+            .apply_segments(source.clone(), std::slice::from_ref(&joined))
+            .await;
+        if outcome.verdict != GuardrailVerdict::Allow {
+            return outcome;
+        }
+        // Intervened for nothing it says it anonymized: a disposition that
+        // cannot be read, not a mask to place or to release.
+        let named = match (&outcome.masked, &outcome.unplaced) {
+            (None, Some(unplaced)) => unplaced,
+            _ => &outcome.counts,
+        };
+        if (outcome.masked.is_some() || outcome.unplaced.is_some()) && named.is_empty() {
+            return SegmentsOutcome::from_verdict(self.intervened());
+        }
+        let rewrites = match (&outcome.masked, &outcome.unplaced) {
+            (None, None) => return SegmentsOutcome::allow(),
+            // A single text has nothing to be told apart from.
+            (None, Some(_)) if sent.len() == 1 => return outcome,
+            (Some(rewritten), None) => by_lines(&sent, &rewritten[0]),
+            _ => None,
+        };
+        let Some(rewrites) = rewrites else {
+            let mut apart = self.apply_segments(source, texts).await;
+            if !apart.verdict.is_block() {
+                // What is found in the texts joined and in none of them.
+                let mut missing = named.clone();
+                missing.retain(|name, n| {
+                    for found in [Some(&apart.counts), apart.unplaced.as_ref()] {
+                        *n =
+                            n.saturating_sub(found.and_then(|f| f.get(name)).copied().unwrap_or(0));
+                    }
+                    *n > 0
+                });
+                if !missing.is_empty() {
+                    merge_unplaced(&mut apart.unplaced, Some(missing));
                 }
             }
-            Err(failure) => self.handle_failure(failure, fail_open),
-        }
+            return apart;
+        };
+        let mut rewrites = rewrites.into_iter();
+        let masked = texts
+            .iter()
+            .map(|t| match t.is_empty() {
+                true => String::new(),
+                false => rewrites.next().unwrap_or_else(|| t.clone()),
+            })
+            .collect();
+        mask_outcome(texts, masked, outcome.counts, None)
     }
 
     /// Segment-mode `ApplyGuardrail`: one content block per text slot,
     /// verdict + positional mask write-back. On an ANONYMIZE disposition
     /// Bedrock returns one `outputs[]` entry per input block; when that
     /// alignment holds the masked texts are returned for write-back.
-    /// When it doesn't, [`Self::apply_each`] sends each slot on its own:
+    /// When it doesn't, [`Self::apply_groups`] sends fewer at a time:
     /// masked content is never applied to the wrong slot, and what still
     /// cannot be placed is released as it was.
     async fn apply_segments(
@@ -585,10 +632,9 @@ impl BedrockGuardrail {
             .filter(|t| !crate::chunk::is_blank(t))
             .cloned()
             .collect();
-        match self.apply_split(source, &sent).await {
-            Ok(SplitOutcome::Block) => SegmentsOutcome::from_verdict(GuardrailVerdict::block(
-                format!("bedrock guardrail {} intervened", self.guardrail_id),
-            )),
+        let open = Semaphore::new(MAX_CONCURRENT_CALLS);
+        match self.apply_split(source, &sent, &open).await {
+            Ok(SplitOutcome::Block) => SegmentsOutcome::from_verdict(self.intervened()),
             Ok(mut outcome) => {
                 if !outcome.rewrote(&sent) {
                     return SegmentsOutcome {
@@ -615,21 +661,30 @@ impl BedrockGuardrail {
                         }
                     })
                     .collect();
-                SegmentsOutcome {
-                    verdict: GuardrailVerdict::Allow,
-                    slot_counts: texts
-                        .iter()
-                        .zip(&masked)
-                        .map(|(text, masked)| placeholder_counts(text, masked, counts.keys()))
-                        .collect(),
-                    masked: Some(masked),
-                    counts,
-                    unplaced,
-                    monitor_hits: Vec::new(),
-                }
+                mask_outcome(texts, masked, counts, unplaced)
             }
             Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
         }
+    }
+
+    fn intervened(&self) -> GuardrailVerdict {
+        GuardrailVerdict::block(format!(
+            "bedrock guardrail {} intervened",
+            self.guardrail_id
+        ))
+    }
+
+    /// [`Self::apply_joined`] on one hook.
+    async fn moderate_joined(&self, texts: &[String], input: bool) -> SegmentsOutcome {
+        let (runs, source) = if input {
+            (self.runs_on_input(), GuardrailContentSource::Input)
+        } else {
+            (self.runs_on_output(), GuardrailContentSource::Output)
+        };
+        if !runs {
+            return SegmentsOutcome::allow();
+        }
+        self.apply_joined(source, texts).await
     }
 
     fn handle_failure(&self, failure: BedrockFailure, fail_open: bool) -> GuardrailVerdict {
@@ -650,6 +705,27 @@ impl BedrockGuardrail {
         } else {
             GuardrailVerdict::block_unavailable(format!("bedrock unavailable ({reason})"), reason)
         }
+    }
+}
+
+/// Allow with `masked` in place of `texts`, `counts` being what AWS reported
+/// for all of them.
+fn mask_outcome(
+    texts: &[String],
+    masked: Vec<String>,
+    counts: std::collections::BTreeMap<String, u32>,
+    unplaced: Option<std::collections::BTreeMap<String, u32>>,
+) -> SegmentsOutcome {
+    SegmentsOutcome {
+        slot_counts: texts
+            .iter()
+            .zip(&masked)
+            .map(|(text, masked)| placeholder_counts(text, masked, counts.keys()))
+            .collect(),
+        masked: Some(masked),
+        counts,
+        unplaced,
+        ..SegmentsOutcome::allow()
     }
 }
 
@@ -1121,33 +1197,23 @@ impl Guardrail for BedrockGuardrail {
     }
 
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
-        if !matches!(
-            self.hook_point,
-            GuardrailHookPoint::Input | GuardrailHookPoint::Both
-        ) {
-            return GuardrailVerdict::Allow;
-        }
-        let text = collect_input_text(req);
-        if crate::chunk::is_blank(&text) {
-            // Empty content is a no-op — Bedrock would 400 on it
-            // and we'd needlessly burn a call.
-            return GuardrailVerdict::Allow;
-        }
-        self.apply(GuardrailContentSource::Input, text).await
+        self.check_input_unmaskable(req).await.verdict
     }
 
     async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
-        if !matches!(
-            self.hook_point,
-            GuardrailHookPoint::Output | GuardrailHookPoint::Both
-        ) {
-            return GuardrailVerdict::Allow;
-        }
-        let text = resp.guardrail_output_text();
-        if crate::chunk::is_blank(&text) {
-            return GuardrailVerdict::Allow;
-        }
-        self.apply(GuardrailContentSource::Output, text).await
+        self.check_output_unmaskable(resp).await.verdict
+    }
+
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        self.moderate_joined(&[collect_input_text(req)], true)
+            .await
+            .release_mask()
+    }
+
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        self.moderate_joined(&[resp.guardrail_output_text()], false)
+            .await
+            .release_mask()
     }
 
     /// Bedrock moderates via the segment pass on call sites that support
@@ -1185,6 +1251,18 @@ impl Guardrail for BedrockGuardrail {
         self.apply_segments(GuardrailContentSource::Output, texts)
             .await
     }
+
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        _model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate_joined(texts, input)
+            .await
+            .settle_unwritable(texts, marks)
+    }
 }
 
 /// Concatenate the request's user-visible message contents into one
@@ -1203,6 +1281,12 @@ fn collect_input_text(req: &ChatFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl BedrockGuardrail {
+        async fn apply(&self, source: GuardrailContentSource, text: String) -> GuardrailVerdict {
+            self.apply_joined(source, &[text]).await.verdict
+        }
+    }
     use aisix_core::models::{BedrockAWSCredentials, BedrockConfig, BedrockLatencyMode};
 
     // --- classify_response: block vs mask vs allow (#932 bedrock) ---------
@@ -2343,29 +2427,146 @@ mod tests {
     }
 
     /// Blob mode (`check_*`, the families with no write-back channel)
-    /// keeps mapping an ANONYMIZE disposition to Block — releasing the
-    /// un-masked content there would defeat the operator's policy.
+    /// releases what Bedrock anonymized and names it, whether or not the
+    /// rewrite it returned lines up with the text.
     #[tokio::test]
-    async fn blob_apply_still_blocks_on_anonymize() {
+    async fn blob_check_releases_and_names_an_anonymized_text() {
+        for outputs in [vec!["{EMAIL}"], vec!["{EMAIL}", "extra"]] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/guardrail/.+/apply$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(anonymized_body(outputs.clone())),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let g = build_with_endpoint(server.uri(), true);
+            let req = ChatFormat::new(
+                "m",
+                vec![aisix_gateway::ChatMessage::user("alice@example.com")],
+            );
+            let out = g.check_input_unmaskable(&req).await;
+            assert_eq!(out.verdict, GuardrailVerdict::Allow);
+            assert_eq!(out.masked, None);
+            assert_eq!(out.unplaced, Some([("EMAIL".to_owned(), 1)].into()));
+        }
+    }
+
+    /// The texts of an endpoint that is no conversation go as one block; a
+    /// rewrite whose lines are not theirs sends a block each instead.
+    #[tokio::test]
+    async fn joined_texts_are_masked_by_line_or_sent_apart() {
+        for (whole, calls) in [("clean\n{EMAIL}", 1), ("{EMAIL}", 2)] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(move |req: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let outputs = match body["content"].as_array().unwrap().len() {
+                        1 => vec![whole],
+                        _ => vec!["clean", "{EMAIL}"],
+                    };
+                    ResponseTemplate::new(200).set_body_json(anonymized_body(outputs))
+                })
+                .expect(calls)
+                .mount(&server)
+                .await;
+            let g = build_with_endpoint(server.uri(), true);
+            let texts = ["clean", "", "alice@example.com"].map(str::to_owned);
+            let out = g.moderate_joined(&texts, true).await;
+            assert_eq!(out.verdict, GuardrailVerdict::Allow);
+            assert_eq!(out.masked.unwrap(), ["clean", "", "{EMAIL}"]);
+            assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        }
+    }
+
+    /// What Bedrock finds in the texts joined and in none of them on its own
+    /// is released and named.
+    #[tokio::test]
+    async fn a_mask_of_the_joined_texts_alone_is_released_and_named() {
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
-            .and(path_regex(r"^/guardrail/.+/apply$"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(anonymized_body(vec!["{EMAIL}"])),
-            )
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let answer = match body["content"].as_array().unwrap().len() {
+                    1 => anonymized_body(vec!["one line"]),
+                    _ => json!({ "action": "NONE", "outputs": [], "assessments": [] }),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .expect(2)
             .mount(&server)
             .await;
-
         let g = build_with_endpoint(server.uri(), true);
-        let v = g
-            .apply(GuardrailContentSource::Input, "alice@example.com".into())
+        let texts = ["a", "b"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, true).await;
+        assert_eq!(
+            out,
+            SegmentsOutcome::released([("EMAIL".to_owned(), 1)].into())
+        );
+    }
+
+    /// Another value of the same name that is masked does not hide it.
+    #[tokio::test]
+    async fn a_mask_across_two_texts_is_named_beside_one_that_is_placed() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let answer = match body["content"].as_array().unwrap().len() {
+                    1 => {
+                        let mut both = anonymized_body(vec!["by {NAME}, cc {NAME}"]);
+                        let found = both["assessments"][0].clone();
+                        both["assessments"].as_array_mut().unwrap().push(found);
+                        both
+                    }
+                    _ => anonymized_body(vec!["by John", "Smith, cc {NAME}"]),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .expect(2)
+            .mount(&server)
             .await;
-        match v {
-            GuardrailVerdict::Block { reason, .. } => {
-                assert!(reason.contains("anonymized content"), "got {reason}");
-            }
-            other => panic!("expected Block, got {other:?}"),
-        }
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = ["by John", "Smith, cc Mary"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, true).await;
+        assert_eq!(
+            out.masked,
+            Some(vec!["by John".to_owned(), "Smith, cc {NAME}".to_owned()])
+        );
+        assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        assert_eq!(out.unplaced, Some([("EMAIL".to_owned(), 1)].into()));
+    }
+
+    /// Outputs that never line up cost calls for the text the mask is on, not
+    /// for each of the texts.
+    #[tokio::test]
+    async fn finding_the_masked_text_is_bounded_by_the_hits() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let blocks = body["content"].as_array().unwrap();
+                let hit = blocks
+                    .iter()
+                    .any(|b| b["text"]["text"].as_str().unwrap().contains('@'));
+                ResponseTemplate::new(200).set_body_json(if hit {
+                    anonymized_body(vec!["{EMAIL}"])
+                } else {
+                    json!({ "action": "NONE", "outputs": [], "assessments": [] })
+                })
+            })
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let mut texts: Vec<String> = (0..2048).map(|i| format!("text {i}")).collect();
+        texts[700] = "a@b.io".to_owned();
+        let out = g.moderate_joined(&texts, true).await;
+        texts[700] = "{EMAIL}".to_owned();
+        assert_eq!(out.masked.as_ref(), Some(&texts));
+        assert_eq!(out.unplaced, None);
+        // All joined, a block each, then 8 groups of 256, 32, 4 and 4 of one.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2 + 28);
     }
 
     /// Segment-path failures keep the fail-open/closed contract: a 5xx

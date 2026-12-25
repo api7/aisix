@@ -101,10 +101,111 @@ pub fn align_rewrite(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>
         .collect()
 }
 
+/// The spans `rewritten` changes in `original`, in order, compared by token
+/// and not by character, for a caller that places them on words: a mask that
+/// happens to share letters with the value it replaces stays whole. A span that
+/// only adds has an empty `from`. A difference in whitespace alone is none.
+/// `None` past [`MAX_DIFF_EDITS`].
+pub fn align_tokens(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>> {
+    let (a, b) = (tokens(original), tokens(rewritten));
+    let bytes = |t: &[Range<usize>], len: usize, tokens: Range<usize>| {
+        if tokens.is_empty() {
+            let at = t.get(tokens.start).map_or(len, |r| r.start);
+            at..at
+        } else {
+            t[tokens.start].start..t[tokens.end - 1].end
+        }
+    };
+    // The edits between the tokens `kept` from `start` to `end`.
+    let edits = |kept: &[Pair], start: Pair, end: Pair| {
+        let (mut ai, mut bi) = start;
+        let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for &(x, y) in kept.iter().chain([&end]) {
+            if x > ai || y > bi {
+                out.push((ai..x, bi..y));
+            }
+            (ai, bi) = (x + 1, y + 1);
+        }
+        out
+    };
+    let mut ta: Vec<&str> = a.iter().map(|r| &original[r.clone()]).collect();
+    let mut tb: Vec<&str> = b.iter().map(|r| &rewritten[r.clone()]).collect();
+    let early = pairs(equal_runs(&ta, &tb)?);
+    ta.reverse();
+    tb.reverse();
+    let mut runs = equal_runs(&ta, &tb)?;
+    runs.reverse();
+    for (x, y, len) in &mut runs {
+        *x = a.len() - *x - *len;
+        *y = b.len() - *y - *len;
+    }
+    let late = pairs(runs);
+    // A token said twice can be kept early or late. A mask replaces a value,
+    // so between two tokens both readings keep, the one that adds and removes
+    // the least is the right one.
+    let cost = |edits: &[(Range<usize>, Range<usize>)]| {
+        let added = edits.iter().filter(|(from, _)| from.is_empty()).count();
+        (added, edits.len())
+    };
+    let mut spans = Vec::new();
+    let (mut e, mut l, mut start) = (0, 0, (0, 0));
+    let whole = (a.len(), b.len());
+    loop {
+        let both = early[e..]
+            .iter()
+            .find(|p| late[l..].binary_search(p).is_ok());
+        let end = both.copied().unwrap_or(whole);
+        let e_end = e + early[e..].partition_point(|p| *p < end);
+        let l_end = l + late[l..].partition_point(|p| *p < end);
+        let by_early = edits(&early[e..e_end], start, end);
+        let by_late = edits(&late[l..l_end], start, end);
+        let best = if cost(&by_early) <= cost(&by_late) {
+            by_early
+        } else {
+            by_late
+        };
+        spans.extend(best.into_iter().map(|(from, to)| RewriteSpan {
+            from: bytes(&a, original.len(), from),
+            to: bytes(&b, rewritten.len(), to),
+        }));
+        if both.is_none() {
+            return Some(spans);
+        }
+        (e, l, start) = (e_end + 1, l_end + 1, (end.0 + 1, end.1 + 1));
+    }
+}
+
+/// The places in two texts of one token both have.
+type Pair = (usize, usize);
+
+fn pairs(runs: Vec<(usize, usize, usize)>) -> Vec<Pair> {
+    let pairs = |(x, y, len)| (0..len).map(move |i| (x + i, y + i));
+    runs.into_iter().flat_map(pairs).collect()
+}
+
+/// Runs of letters and digits, and every other character but whitespace on
+/// its own. A script written without spaces gives a token per character.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut in_run = false;
+    for (at, c) in text.char_indices() {
+        let spaced = matches!(c, '\0'..'\u{e00}' | '\u{1e00}'..'\u{2000}' | '\u{ac00}'..'\u{d7b0}');
+        let joins = spaced && c.is_alphanumeric();
+        let end = at + c.len_utf8();
+        match out.last_mut() {
+            Some(last) if joins && in_run => last.end = end,
+            _ if !c.is_whitespace() => out.push(at..end),
+            _ => {}
+        }
+        in_run = joins;
+    }
+    out
+}
+
 /// The runs `a` and `b` share, in order, as (start in `a`, start in `b`,
-/// length) in chars: a shortest edit script (Myers). `None` past
+/// length) in elements: a shortest edit script (Myers). `None` past
 /// [`MAX_DIFF_EDITS`].
-fn equal_runs(a: &[char], b: &[char]) -> Option<Vec<(usize, usize, usize)>> {
+fn equal_runs<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<(usize, usize, usize)>> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let max = (n + m) as usize;
     let off = max as isize + 1;
@@ -191,6 +292,37 @@ mod tests {
         }
         out.push_str(&original[at..]);
         out
+    }
+
+    #[test]
+    fn tokens_align_whole() {
+        let changed = |o: &str, r: &str| -> Vec<(String, String)> {
+            align_tokens(o, r)
+                .unwrap()
+                .into_iter()
+                .map(|s| (o[s.from].to_owned(), r[s.to].to_owned()))
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            changed("John Smith, or Al", "[someone], or  [person]"),
+            [pair("John Smith", "[someone]"), pair("Al", "[person]")]
+        );
+        assert_eq!(
+            changed("张三和李四。", "**和**。"),
+            [pair("张三", "**"), pair("李四", "**")]
+        );
+        assert_eq!(changed("ask Al", "ask [Al"), [pair("", "[")]);
+        assert_eq!(changed("a  b", "a b"), []);
+        // Of a name said twice, the one that was masked.
+        let masked = [pair("Al Lee", "[P]")];
+        assert_eq!(changed("Al Lee Al", "[P] Al"), masked);
+        assert_eq!(changed("Al Al Lee", "Al [P]"), masked);
+        let twice = [masked[0].clone(), masked[0].clone()];
+        assert_eq!(
+            changed("Al Al Lee and Al Lee Al", "Al [P] and [P] Al"),
+            twice
+        );
     }
 
     #[test]

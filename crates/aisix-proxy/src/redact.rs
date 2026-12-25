@@ -119,11 +119,11 @@ fn redact_str(
 //   3. apply: a second probe guardrail replaces slot i with masked[i].
 //
 // Call sites pair this with `check_*_non_segment` so a segment-moderating
-// member is consulted exactly once per hook. Families without a wire
-// walker (embeddings, rerank, images, audio, passthrough) keep the
-// plain `check_*` path, where an ANONYMIZE disposition still maps to
-// Block — there is no write-back channel, and releasing the un-masked
-// content would defeat the operator's policy.
+// member is consulted exactly once per hook. The endpoints whose texts are
+// no conversation (embeddings, rerank, images, audio) run the same passes
+// through [`screen_body`]. A call site with nothing to write a mask back to
+// (passthrough, jobs, realtime, videos) asks `check_*_unmaskable_observed`,
+// which releases the content and records the mask.
 
 /// Marker count key [`SegmentApplier`] attaches to each rewritten slot.
 /// Several walkers discard a rewrite whose counts are empty (their
@@ -467,6 +467,59 @@ enum LocalSegments {
     Walk(Vec<aisix_guardrails::ScanSegment>),
     /// These alone, for both passes.
     Given(Vec<aisix_guardrails::ScanSegment>),
+    /// The collect walk, for the remote pass alone and joined
+    /// ([`Guardrail::moderate_joined_segments`]): see [`screen_body`].
+    Joined,
+}
+
+/// The texts of a body whose endpoint is no conversation, as the members
+/// that do not rewrite through the remote pass read them.
+pub(crate) enum ScreenedText<'a> {
+    Request(&'a ChatFormat),
+    Response(&'a ChatResponse),
+}
+
+/// Run a chain over one body of an endpoint that is no conversation
+/// (embeddings, rerank, images, audio): every member's verdict, then, unless
+/// one blocks, every member's mask written into the body. `walk` rewrites the
+/// body's text fields with the guardrail it is given and returns the counts;
+/// it must offer the texts `text` carries.
+pub(crate) async fn screen_body(
+    chain: &aisix_guardrails::GuardrailChain,
+    text: ScreenedText<'_>,
+    redactions: &mut RedactionCounts,
+    monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
+    mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
+) -> aisix_guardrails::GuardrailVerdict {
+    let (dir, model, (verdict, hits)) = match text {
+        ScreenedText::Request(req) => (
+            Direction::Input,
+            Some(req.model.as_str()),
+            chain.check_input_beside_segments(req).await,
+        ),
+        ScreenedText::Response(resp) => (
+            Direction::Output,
+            None,
+            chain.check_output_beside_segments(resp).await,
+        ),
+    };
+    monitor_hits.extend(hits);
+    let verdict = moderate_body_inner(
+        chain,
+        dir,
+        model,
+        verdict,
+        redactions,
+        monitor_hits,
+        Vec::new(),
+        LocalSegments::Joined,
+        &mut walk,
+    )
+    .await;
+    if !verdict.is_block() {
+        merge_counts(redactions, walk(chain));
+    }
+    verdict
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,7 +536,8 @@ async fn moderate_body_inner(
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
-    let has_local = chain.checks_local_segments();
+    let joined = matches!(local, LocalSegments::Joined);
+    let has_local = !joined && chain.checks_local_segments();
     let remote = chain.moderates_segments();
     if non_segment_verdict.is_block() || !(has_local || remote) {
         return non_segment_verdict;
@@ -499,11 +553,8 @@ async fn moderate_body_inner(
     // consulting the chain here costs no provider round-trip.
     let (collected, local_extra) = match local {
         LocalSegments::Given(segments) => (segments, None),
-        LocalSegments::Walk(extra) => {
-            let collector = SegmentCollector::default();
-            walk(&collector);
-            (collector.take(), Some(extra))
-        }
+        LocalSegments::Walk(extra) => (collect_segments(|g| drop(walk(g))), Some(extra)),
+        LocalSegments::Joined => (collect_segments(|g| drop(walk(g))), Some(Vec::new())),
     };
     // Given segments describe a body already sent, which no mask reaches.
     let writes_back = local_extra.is_some();
@@ -578,9 +629,15 @@ async fn moderate_body_inner(
             marks.push(m);
         }
     }
-    let mut outcome = chain
-        .moderate_marked_segments(&texts, &marks, dir.is_input(), model)
-        .await;
+    let mut outcome = if joined {
+        chain
+            .moderate_joined_segments(&texts, &marks, dir.is_input(), model)
+            .await
+    } else {
+        chain
+            .moderate_marked_segments(&texts, &marks, dir.is_input(), model)
+            .await
+    };
     monitor_hits_out.append(&mut outcome.monitor_hits);
     if !outcome.verdict.is_block() {
         if let Some(mut masked) = outcome.masked {
@@ -1539,7 +1596,8 @@ pub fn redact_speech_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
 
 /// Mask an audio transcription/translation RESPONSE in place (#696). The
 /// wire body is either JSON (`json` / `verbose_json` response_format:
-/// top-level `text` + per-segment `segments[].text`) or raw text
+/// top-level `text` + per-segment `segments[].text`, and the word list and
+/// tokens, which follow them: [`crate::transcript_words`]) or raw text
 /// (`text` / `srt` / `vtt` formats). Returns the rewritten bytes + counts,
 /// or `None` when nothing matched (caller keeps the original body). A
 /// non-UTF-8 body is left untouched.
@@ -1552,6 +1610,7 @@ pub fn redact_transcription_response(
     }
     let mut counts = RedactionCounts::new();
     if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
+        let before = crate::transcript_words::Texts::of(&json);
         apply_to_text_beside_logprobs(
             chain,
             Direction::Output,
@@ -1570,9 +1629,18 @@ pub fn redact_transcription_response(
         if counts.is_empty() {
             return None;
         }
+        crate::transcript_words::follow(&mut json, &before);
         return Some((crate::json_splice::apply_edits(body, &json), counts));
     }
-    let text = std::str::from_utf8(body).ok()?;
+    let Ok(text) = std::str::from_utf8(body) else {
+        offer_unrewritable(
+            chain,
+            Direction::Output,
+            &String::from_utf8_lossy(body),
+            aisix_guardrails::SegmentRole::Unwritable,
+        );
+        return None;
+    };
     let r = chain.redact_output_text(text)?;
     Some((r.text.into_bytes(), r.counts))
 }

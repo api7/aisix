@@ -1232,12 +1232,10 @@ async fn guardrail_block_response(
     }
     let mut found = Findings::default();
     let screened = crate::a2a_output::screen_request(chain, value, agent, &mut found).await;
-    if !found.redactions.is_empty() {
-        // What is captured and counted is what is sent.
-        crate::usage_attr::note_failure_request(snapshot, || value.to_string());
-        if meters_content(call.operation) {
-            call.text.request = request_text(value, crate::token_estimate::push_capped);
-        }
+    // What is captured and counted is what is sent.
+    crate::usage_attr::note_failure_request(snapshot, || value.to_string());
+    if meters_content(call.operation) {
+        call.text.request = request_text(value, crate::token_estimate::push_capped);
     }
     call.record(found);
     let refusal = screened.err()?;

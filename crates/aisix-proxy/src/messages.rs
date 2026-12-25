@@ -5739,6 +5739,7 @@ where
                 // monitor-mode members and the local kinds (#1027).
                 let mut seg_counts = crate::redact::RedactionCounts::new();
                 let mut seg_hits = Vec::new();
+                let mut seg_rewrote = false;
                 let local_extra = unscanned
                     .iter()
                     .map(|t| aisix_guardrails::ScanSegment {
@@ -5760,6 +5761,7 @@ where
                             return match crate::redact::redact_anthropic_sse(g, &held) {
                                 Some((rewritten, counts)) => {
                                     held = rewritten;
+                                    seg_rewrote = true;
                                     counts
                                 }
                                 None => crate::redact::RedactionCounts::new(),
@@ -5775,7 +5777,9 @@ where
                 )
                 .await;
                 guard.usage().monitor_hits.extend(seg_hits);
-                if hold.is_some() && !seg_counts.is_empty() {
+                // Not read off the counts: a service may rewrite without
+                // naming anything.
+                if seg_rewrote {
                     // Bedrock masked the held bytes — rebuild the content-
                     // capture accumulator from the masked text channels
                     // (the sync redactor can't reproduce a provider-side

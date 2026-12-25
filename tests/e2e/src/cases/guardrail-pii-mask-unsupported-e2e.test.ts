@@ -2,22 +2,28 @@ import { createHash } from "node:crypto";
 import { WebSocket as WsClient, WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  BLOCK_WORD,
   EtcdClient,
+  MASK_KINDS,
+  MASKS,
   ProxyClient,
   SeedClient,
   signedJobId,
   spawnApp,
+  startMaskServices,
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
   waitForSlsLog,
+  type MaskServices,
   type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E: a `kind: pii` mask rule on a surface that has no channel to write a
-// mask back is reported, not silent.
+// E2E: a mask rule on a surface that has no channel to write a mask back is
+// reported, neither silent nor a refusal, whether the mask is the gateway's
+// own (`kind: pii`) or a guardrail service's.
 //
 // A passthrough route relays the caller's body and the provider's reply as
 // bytes, and so do a job's body, a realtime frame and a video prompt. A mask rule that matches there cannot rewrite
@@ -26,8 +32,9 @@ import {
 // PII in it — and the monitor row previewed `would_mask`, promising a
 // redaction that enforcing it would never perform.
 //
-// Two env-scoped rows with the same email rule govern every surface here, one
-// enforcing and one in monitor mode, so each request answers both halves:
+// Two env-scoped rows per kind with the same email rule govern every surface
+// here, one enforcing and one in monitor mode, so each request answers both
+// halves:
 //   - enforce: `guardrail_enforced_hits` carries `mask_unsupported` with the
 //     detector counts, `guardrail_blocked` stays false, and
 //     `redacted_entity_counts` stays empty — nothing was redacted;
@@ -107,9 +114,10 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
   };
 }
 
-describe("a pii mask rule where content cannot be rewritten is reported, not silent", () => {
+describe("a mask rule where content cannot be rewritten is reported, not silent", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
+  let services: MaskServices | undefined;
   let realtime: RealtimeUpstream | undefined;
   let chatUp: OpenAiUpstream | undefined;
   let streamUp: OpenAiUpstream | undefined;
@@ -138,7 +146,9 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     upstreams.push(chatUp, streamUp, videoUp);
     realtime = await startRealtimeUpstream();
 
+    services = await startMaskServices();
     app = await spawnApp({
+      extra: { bedrock_endpoint_url: services.url },
       extraEnv: {
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_SECRET`]: "mock-secret",
@@ -205,6 +215,16 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
         enforcement_mode: mode,
         detectors: [{ type: "email", action: "mask" }],
       });
+      for (const kind of MASK_KINDS) {
+        await seed.createGuardrail({
+          name: `${name}-${kind}`,
+          enabled: true,
+          hook_point: "both",
+          fail_open: false,
+          enforcement_mode: mode,
+          ...services.row(kind),
+        });
+      }
     }
 
     // Caller key LAST: it authenticating implies every row above is live.
@@ -221,6 +241,7 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     await app?.exit();
     await Promise.all(upstreams.map((u) => u.close()));
     await realtime?.close();
+    await services?.close();
     await sls?.close();
   });
 
@@ -247,38 +268,28 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
   ) => {
     expect(log.get("guardrail_blocked") ?? "false", `${what}: refused`).not.toBe("true");
     expect(log.get("redacted_entity_counts"), `${what}: reports a redaction nobody made`).toBeUndefined();
-    const enforced = hitsOf(log, "guardrail_enforced_hits").map(({ guardrail_name, hook, action, counts }) => ({
-      guardrail_name,
-      hook,
-      action,
-      counts,
-    }));
-    const monitor = hitsOf(log, "guardrail_monitor_hits").map(({ guardrail_name, hook, action, counts }) => ({
-      guardrail_name,
-      hook,
-      action,
-      counts,
-    }));
-    const sortByHook = <T extends { hook: string }>(xs: T[]) => [...xs].sort((a, b) => a.hook.localeCompare(b.hook));
-    expect(sortByHook(enforced), `${what}: enforced hits`).toEqual(
-      sortByHook(
-        hooks.map(({ hook, email }) => ({
-          guardrail_name: ENFORCE,
-          hook,
-          action: "mask_unsupported",
-          counts: { email },
-        })),
-      ),
+    const reported = (field: string) =>
+      hitsOf(log, field)
+        .map(({ guardrail_name, hook, action, counts }) => ({ guardrail_name, hook, action, counts }))
+        .sort((a, b) => `${a.hook} ${a.guardrail_name}`.localeCompare(`${b.hook} ${b.guardrail_name}`));
+    const expected = (row: string, action: string) =>
+      hooks.flatMap(({ hook, email }) =>
+        [
+          { guardrail_name: row, counts: { email } as Record<string, number> },
+          ...MASK_KINDS.map((kind) => ({
+            guardrail_name: `${row}-${kind}`,
+            // A script says that it changed the text, not how many values.
+            counts: { [MASKS[kind].label]: kind === "custom" ? 1 : email },
+          })),
+        ]
+          .map(({ guardrail_name, counts }) => ({ guardrail_name, hook, action, counts }))
+          .sort((a, b) => a.guardrail_name.localeCompare(b.guardrail_name)),
+      );
+    expect(reported("guardrail_enforced_hits"), `${what}: enforced hits`).toEqual(
+      expected(ENFORCE, "mask_unsupported"),
     );
-    expect(sortByHook(monitor), `${what}: monitor hits`).toEqual(
-      sortByHook(
-        hooks.map(({ hook, email }) => ({
-          guardrail_name: MONITOR,
-          hook,
-          action: "would_mask_unsupported",
-          counts: { email },
-        })),
-      ),
+    expect(reported("guardrail_monitor_hits"), `${what}: monitor hits`).toEqual(
+      expected(MONITOR, "would_mask_unsupported"),
     );
   };
 
@@ -385,5 +396,30 @@ describe("a pii mask rule where content cannot be rewritten is reported, not sil
     ws.close();
     const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === "pmu-realtime", "realtime");
     expectReported(log, "/v1/realtime", BOTH);
+  });
+
+  test("a block still refuses on every surface", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const text = `${PROMPT} ${BLOCK_WORD}`;
+    const messages = [{ role: "user", content: text }];
+    for (const [path, body] of [
+      ["/passthrough/pmu/chat/completions", { model: "gpt-4o", messages }],
+      ["/passthrough/pmu-stream/chat/completions", { model: "gpt-4o", stream: true, messages }],
+      [
+        "/v1/batches",
+        {
+          input_file_id: signedJobId("file-pmu-in", "pmu-batches", callerKeyId),
+          endpoint: "/v1/chat/completions",
+          completion_window: "24h",
+          metadata: { note: text },
+        },
+      ],
+      ["/v1/videos", { model: "pmu-video", prompt: text }],
+    ] as const) {
+      const before = upstreams.map((u) => u.receivedRequests.length);
+      const res = await postJson(path, body);
+      expect(res.status, path).toBe(422);
+      expect(upstreams.map((u) => u.receivedRequests.length), path).toEqual(before);
+    }
   });
 });
