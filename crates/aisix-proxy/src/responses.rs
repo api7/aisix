@@ -4078,7 +4078,7 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             FrameClass::summaries(slots)
         }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::of(
+            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::name(
                 call_key().map(|i| format!("{i}/name")),
                 name.clone(),
             )]),
@@ -8701,7 +8701,7 @@ data: [DONE]\n\n";
         let added = serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "fc_1", "type": "function_call", "name": "f"}});
         assert_eq!(
             super::responses_frame_class(&added),
-            FrameClass::Tool(vec![ToolPiece::of(
+            FrameClass::Tool(vec![ToolPiece::name(
                 Some("fc_1/name".to_owned()),
                 "f".to_owned()
             )])

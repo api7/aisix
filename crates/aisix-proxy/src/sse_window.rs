@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::ChatResponse;
-use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+use aisix_guardrails::{Guardrail, GuardrailVerdict, ScanSegment, SegmentRole, StreamOutputPolicy};
 
 use crate::held_content::HeldBuffer;
 use crate::json_splice::PathSeg;
@@ -339,6 +339,9 @@ pub(crate) struct ToolPiece {
     pub(crate) call: Option<String>,
     pub(crate) text: String,
     pub(crate) arguments: bool,
+    /// What enforcement can do with it; the values inside `arguments` have
+    /// their own.
+    pub(crate) role: SegmentRole,
 }
 
 impl ToolPiece {
@@ -347,6 +350,23 @@ impl ToolPiece {
             call: call.into(),
             text,
             arguments: false,
+            role: SegmentRole::Rewritable,
+        }
+    }
+
+    /// A tool's name.
+    pub(crate) fn name(call: impl Into<Option<String>>, text: String) -> Self {
+        Self {
+            role: SegmentRole::ScanOnly,
+            ..Self::of(call, text)
+        }
+    }
+
+    /// A parameter name or number carried apart from the arguments.
+    pub(crate) fn label(text: String) -> Self {
+        Self {
+            role: SegmentRole::Label,
+            ..Self::of(None, text)
         }
     }
 
@@ -355,6 +375,7 @@ impl ToolPiece {
             call: call.into(),
             text,
             arguments: true,
+            role: SegmentRole::Rewritable,
         }
     }
 
@@ -365,6 +386,32 @@ impl ToolPiece {
             text.push(self.call.as_deref(), &self.text);
         }
     }
+}
+
+/// The texts of `pieces` as the end-of-stream segment pass reads them: a
+/// call's pieces joined, each text in its role.
+fn call_segments<'a>(pieces: impl Iterator<Item = &'a ToolPiece>) -> Vec<ScanSegment> {
+    let mut whole: Vec<ToolPiece> = Vec::new();
+    for piece in pieces {
+        let same = |w: &&mut ToolPiece| w.call == piece.call && w.arguments == piece.arguments;
+        match whole.iter_mut().find(same).filter(|w| w.call.is_some()) {
+            Some(w) => w.text.push_str(&piece.text),
+            None => whole.push(piece.clone()),
+        }
+    }
+    let out = crate::redact::Direction::Output;
+    crate::redact::collect_segments(|g| {
+        for mut w in whole {
+            if w.arguments {
+                let mut counts = RedactionCounts::new();
+                crate::redact::redact_json_encoded(g, out, &mut w.text, &mut counts);
+            } else if w.role == SegmentRole::Rewritable {
+                let _ = g.redact_output_text(&w.text);
+            } else {
+                crate::redact::offer_unrewritable(g, out, &w.text, w.role);
+            }
+        }
+    })
 }
 
 /// One text a frame carries: on channel `key`, at the string `path` selects
@@ -860,6 +907,9 @@ pub(crate) struct FrameWindow {
     held_calls: BTreeMap<String, (usize, usize)>,
     /// The scan at the tool-call text's fail-open cut has run.
     cut_read: bool,
+    /// Held frames whose tool calls an observing member still reads once
+    /// `cut_read`: those of the cut. Later ones go out unread.
+    cut_pending: usize,
     seen: Seen,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
@@ -888,6 +938,7 @@ impl FrameWindow {
             tool_text_cap: policy.hold_cap(),
             held_calls: BTreeMap::new(),
             cut_read: false,
+            cut_pending: 0,
             seen: Seen::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
@@ -1080,6 +1131,7 @@ impl FrameWindow {
         let stopped = self.stopped();
         if stopped && !self.cut_read {
             self.cut_read = true;
+            self.cut_pending = self.pending.len();
             cut_now = true;
         }
         if !cut_now && !self.hold.due() {
@@ -1201,6 +1253,16 @@ impl FrameWindow {
         let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
         let (whole, _) = walk(&limits);
         let frames: Vec<Held> = self.pending.drain(..whole).collect();
+        if self.hold.observes_calls() {
+            let read = if self.cut_read {
+                self.cut_pending
+            } else {
+                whole
+            };
+            let sent = call_segments(frames.iter().take(read).flat_map(|h| h.class.tool()));
+            self.hold.note_sent_calls(&sent);
+        }
+        self.cut_pending = self.cut_pending.saturating_sub(whole);
         self.sync_gauge();
         self.sync_held();
         self.emit(frames, &released)

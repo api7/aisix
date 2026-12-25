@@ -1143,7 +1143,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 });
             }
             if let Some(call) = part.get("functionCall") {
-                tool.push(ToolPiece::of(
+                tool.push(ToolPiece::name(
                     None,
                     call["name"].as_str().unwrap_or_default().to_owned(),
                 ));
@@ -1193,7 +1193,7 @@ fn partial_args_pieces(candidate: &str, call: &Value, out: &mut Vec<crate::sse_w
             continue;
         }
         for label in partial_arg_labels(arg) {
-            out.push(ToolPiece::of(None, label));
+            out.push(ToolPiece::label(label));
         }
     }
 }
@@ -1695,7 +1695,7 @@ mod tests {
             FrameClass::Text {
                 slots: Vec::new(),
                 tool: vec![
-                    crate::sse_window::ToolPiece::of(None, "f".to_owned()),
+                    crate::sse_window::ToolPiece::name(None, "f".to_owned()),
                     crate::sse_window::ToolPiece::arguments(None, "{}".to_owned()),
                 ],
                 reasoning: 5,

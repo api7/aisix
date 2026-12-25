@@ -4845,7 +4845,7 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                     // The name, then the input, apart from each other and
                     // from the `input_json_delta`s keyed on the block.
                     FrameClass::Tool(vec![
-                        ToolPiece::of(format!("{key}/start"), str_at(block, "name")),
+                        ToolPiece::name(format!("{key}/start"), str_at(block, "name")),
                         ToolPiece::arguments(None, input),
                     ])
                 }

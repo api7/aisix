@@ -1590,7 +1590,7 @@ async fn fold_segments(
 /// Why a window's `masked` cannot be written back over `texts`, if it
 /// cannot: a slot count other than the texts', or a slot whose rewrite does
 /// not align with its text ([`crate::align_rewrite`]).
-fn unplaceable_mask(texts: &[String], masked: &[String]) -> Option<&'static str> {
+pub(crate) fn unplaceable_mask(texts: &[String], masked: &[String]) -> Option<&'static str> {
     if masked.len() != texts.len() {
         return Some("slot count");
     }

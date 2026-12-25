@@ -480,6 +480,9 @@ pub(crate) struct ChunkWindow {
     held_calls: HeldCalls,
     /// The scan at the tool-call text's fail-open cut has run.
     cut_read: bool,
+    /// Held chunks whose tool calls an observing member still reads once
+    /// `cut_read`: those of the cut. Later ones go out unread.
+    cut_pending: usize,
 }
 
 /// A relay's collection of tool-call text for the window scans: its own
@@ -535,6 +538,7 @@ impl ChunkWindow {
             held: HeldBuffer::default(),
             held_calls: HeldCalls::default(),
             cut_read: false,
+            cut_pending: 0,
         })
     }
 
@@ -627,6 +631,7 @@ impl ChunkWindow {
         // already whole are scanned once, at once.
         if *cut.stopped && !self.hold_tools && !self.cut_read {
             self.cut_read = true;
+            self.cut_pending = pending.len();
             cut_now = true;
         }
         if !cut_now && !self.hold.due() {
@@ -688,7 +693,19 @@ impl ChunkWindow {
             got
         });
         crate::redact::merge_counts(counts, c);
+        let held = pending.len();
         let out = take_window_release(pending, &released, hold_calls);
+        if self.hold.observes_calls() {
+            let read = if self.cut_read {
+                self.cut_pending.min(out.len())
+            } else {
+                out.len()
+            };
+            self.hold.note_sent_calls(&call_segments(&out[..read]));
+        }
+        self.cut_pending = self
+            .cut_pending
+            .saturating_sub(held.saturating_sub(pending.len()));
         self.held = HeldBuffer::default();
         self.held_calls = HeldCalls::default();
         for c in pending.iter() {
@@ -718,6 +735,23 @@ impl ChunkWindow {
     ) -> Option<(GuardrailVerdict, Vec<GuardrailMonitorHit>)> {
         self.hold.scan_rest(tool_text, synth).await
     }
+}
+
+/// The texts of the tool calls in `chunks`, as the end-of-stream segment
+/// pass reads them.
+fn call_segments(chunks: &[ChatChunk]) -> Vec<aisix_guardrails::ScanSegment> {
+    let mut calls: Vec<ChatChunk> = chunks
+        .iter()
+        .filter(|c| c.delta.tool_calls.is_some() || c.delta.extra.contains_key("function_call"))
+        .cloned()
+        .collect();
+    for c in &mut calls {
+        c.delta.content = None;
+        c.delta.extra.remove("refusal");
+    }
+    crate::redact::collect_segments(|g| {
+        crate::redact::redact_chat_chunks(g, &mut calls);
+    })
 }
 
 /// Whether a held chunk carries text, which the end-of-stream segment pass

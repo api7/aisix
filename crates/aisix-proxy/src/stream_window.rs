@@ -45,6 +45,12 @@
 //! not read the relay's whole-scanned text (tool-call arguments): having one
 //! holds tool calls until the response ends, where the relay's segment pass
 //! masks them.
+//!
+//! A monitored member of such a kind (`WindowHold::observes_segments`) reads
+//! the same way, so it reports a mask as a mask: each channel's text on its
+//! own and tool calls in their parts. The relay's segment pass has it read
+//! what is held when the response ends, so its windows, and a last look at
+//! the end, read only what has gone out.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,7 +58,8 @@ use std::sync::Arc;
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::ChatResponse;
 use aisix_guardrails::{
-    Guardrail, GuardrailVerdict, RewriteSpan, StreamOutputPolicy, StreamWindowMember, WindowVouch,
+    Guardrail, GuardrailVerdict, RewriteSpan, ScanSegment, StreamOutputPolicy, StreamWindowMember,
+    WindowVouch,
 };
 
 use crate::redact::RedactionCounts;
@@ -221,6 +228,9 @@ struct Member<K> {
     scans: usize,
     /// Bytes of the relay's whole-scanned text (`extra`) its last scan read.
     extra: usize,
+    /// Texts of tool calls that went out and it has yet to read
+    /// ([`WindowHold::note_sent_calls`]).
+    calls: Vec<ScanSegment>,
 }
 
 impl<K: Ord + Clone> Member<K> {
@@ -295,6 +305,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                     backoff: 0,
                     scans: 0,
                     extra: 0,
+                    calls: Vec::new(),
                 })
                 .collect(),
             hold_tail,
@@ -430,6 +441,20 @@ impl<K: Ord + Clone> WindowHold<K> {
 
     fn member_due(&self, i: usize) -> bool {
         let m = &self.members[i];
+        if self.observes_segments(i) {
+            let gone: usize = self
+                .channels
+                .iter()
+                .map(|(k, c)| {
+                    let from = m.scanned.get(k).copied().unwrap_or(0).max(c.base);
+                    c.text[from - c.base..c.released.max(from) - c.base]
+                        .chars()
+                        .count()
+                })
+                .sum();
+            return !m.calls.is_empty()
+                || gone > 0 && gone >= m.size.saturating_sub(m.kept.min(m.keep));
+        }
         m.due()
             && (m.vouch != WindowVouch::Rewrites
                 || self
@@ -451,6 +476,13 @@ impl<K: Ord + Clone> WindowHold<K> {
             .filter(|m| m.vouch == WindowVouch::Rewrites)
             .map(|m| m.vouched.get(k).copied().unwrap_or(0))
             .fold(end, usize::min)
+    }
+
+    /// Whether member `i` only observes and is of a kind that masks: over the
+    /// joined text, where no mask can be placed, it reports a block.
+    fn observes_segments(&self, i: usize) -> bool {
+        let m = &self.members[i];
+        !self.unmaskable && m.vouch == WindowVouch::Observes && m.guardrail.moderates_segments()
     }
 
     /// What member `i` scans next: each channel's text from where its next
@@ -540,6 +572,10 @@ impl<K: Ord + Clone> WindowHold<K> {
             let v = if self.unmaskable {
                 self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
                     .await
+            } else if self.observes_segments(i) {
+                let v = self.observe_sent(i, &stream_id, &mut hits).await;
+                verdict = verdict.merged_with(v);
+                continue;
             } else {
                 let resp = synth(self.member_text(i, extra));
                 let (v, h) = guardrail.check_output_observed(&resp).await;
@@ -559,6 +595,78 @@ impl<K: Ord + Clone> WindowHold<K> {
             self.members[i].extra = extra_len;
         }
         Some((verdict, hits))
+    }
+
+    /// Each channel's text that has gone out and member `i` has not scanned,
+    /// with the context it keeps.
+    fn unread(&self, i: usize) -> Vec<String> {
+        let m = &self.members[i];
+        let at = |ends: &BTreeMap<K, usize>, k| ends.get(k).copied().unwrap_or(0);
+        self.channels
+            .iter()
+            .filter(|(k, c)| c.released > at(&m.scanned, k))
+            .map(|(k, c)| c.text[at(&m.from, k) - c.base..c.released - c.base].to_owned())
+            .collect()
+    }
+
+    /// Whether something has gone out that member `i` has not read.
+    fn member_unread(&self, i: usize) -> bool {
+        !self.members[i].calls.is_empty() || !self.unread(i).is_empty()
+    }
+
+    /// Whether a member reads the tool calls that go out before the response
+    /// ends ([`Self::note_sent_calls`]).
+    pub(crate) fn observes_calls(&self) -> bool {
+        !self.hold_tail && (0..self.members.len()).any(|i| self.observes_segments(i))
+    }
+
+    /// The texts of the tool calls that just went out, each in its role.
+    pub(crate) fn note_sent_calls(&mut self, calls: &[ScanSegment]) {
+        for i in 0..self.members.len() {
+            if self.observes_segments(i) {
+                self.members[i].calls.extend_from_slice(calls);
+            }
+        }
+    }
+
+    /// Have member `i`, which [`Self::observes_segments`], read what has gone
+    /// out and it has not read.
+    async fn observe_sent(
+        &mut self,
+        i: usize,
+        stream_id: &str,
+        hits: &mut Vec<GuardrailMonitorHit>,
+    ) -> GuardrailVerdict {
+        let guardrail = Arc::clone(&self.members[i].guardrail);
+        let mut verdict = GuardrailVerdict::Allow;
+        let texts = self.unread(i);
+        if !texts.is_empty() {
+            let mut outcome = guardrail.moderate_output_window(&texts, stream_id).await;
+            hits.append(&mut outcome.monitor_hits);
+            verdict = outcome.verdict;
+            let ends = self
+                .channels
+                .iter()
+                .map(|(k, c)| (k.clone(), c.released))
+                .collect();
+            self.scanned(i, ends);
+        }
+        let calls = std::mem::take(&mut self.members[i].calls);
+        if !calls.is_empty() {
+            let v = crate::redact::moderate_body_local_given(
+                guardrail.as_ref(),
+                crate::redact::Direction::Output,
+                None,
+                GuardrailVerdict::Allow,
+                &mut RedactionCounts::new(),
+                hits,
+                Some(calls),
+                |_| RedactionCounts::new(),
+            )
+            .await;
+            verdict = verdict.merged_with(v);
+        }
+        verdict
     }
 
     /// Scan rewriting member `i` over each channel's text as rewritten, and
@@ -650,6 +758,12 @@ impl<K: Ord + Clone> WindowHold<K> {
         let mut verdict = GuardrailVerdict::Allow;
         let mut hits = Vec::new();
         for i in 0..self.members.len() {
+            if self.observes_segments(i) {
+                let id = stream_id.as_deref().unwrap_or_default();
+                consulted |= self.member_unread(i);
+                let v = self.observe_sent(i, id, &mut hits).await;
+                verdict = verdict.merged_with(v);
+            }
             let m = &self.members[i];
             if m.scans > 0 && m.fresh == 0 && extra.is_empty() {
                 continue;
