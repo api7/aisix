@@ -308,7 +308,7 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
     return matching();
   }
 
-  test.for(cases)("$label, first attempt $failure: both attempts are exported", { timeout: 60_000 }, async (c, ctx) => {
+  test.concurrent.for(cases)("$label, first attempt $failure: both attempts are exported", { timeout: 60_000 }, async (c, ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await c.call(c.model);
     const text = await res.text();

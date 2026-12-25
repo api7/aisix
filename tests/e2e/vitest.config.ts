@@ -57,6 +57,9 @@ export default defineConfig({
     maxWorkers: forkBudget(),
     testTimeout: 60_000,
     hookTimeout: 60_000,
+    // Tests marked concurrent mostly wait for an exporter's one-second flush,
+    // so how many share a flush decides how long their file takes.
+    maxConcurrency: 20,
     globals: false,
     // `--shard` splits by recorded duration when CI supplies timings.
     sequence: { sequencer: DurationSequencer },

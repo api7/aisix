@@ -479,7 +479,7 @@ describe("an upstream's failure reads the same on every route that sends its own
     ["videos", "/v1/videos", (model) => json({ model, prompt: "hi" }), "openai"],
   ];
 
-  describe.each([500, 400])("on an upstream %i", (upstream) => {
+  describe.concurrent.each([500, 400])("on an upstream %i", (upstream) => {
     test.each(ROUTES)("%s answers and records what chat does", async (_what, path, init, provider) => {
       if (!etcdReachable) return;
       const chat = await send(
@@ -723,7 +723,7 @@ describe("an upstream's failure reads the same on every route that sends its own
   });
 
   const messages = [{ role: "user", content: "hi" }];
-  describe.each(["top-level", "string", "detail", "detail-object", "blank-envelope"])("a body with a %s message", (shape) => {
+  describe.concurrent.each(["top-level", "string", "detail", "detail-object", "blank-envelope"])("a body with a %s message", (shape) => {
     test.each([
       ["chat", "/v1/chat/completions", "openai", { messages }],
       ["chat to anthropic", "/v1/chat/completions", "anthropic", { messages }],

@@ -60,6 +60,14 @@ barrier that provably follows the last line it is counting, not a wait for
 the first. The barrier is a later request's own access-log line: whatever
 that request's predecessors wrote is ahead of it in the queue.
 
+## A test that waits for an exported event belongs in `test.concurrent`
+
+The gateway's exporters flush on an interval, so a test that reads its usage
+event back waits most of a second for it, and a file with hundreds of them
+runs for minutes one at a time. Give each test its own model, key or request
+id to find its event by, and mark it concurrent; a test that asserts over
+everything a mock received has to stay sequential.
+
 ## etcd is per-fork, and on CI it must be there
 
 CI runs one etcd cluster per vitest fork and hands each fork its own
