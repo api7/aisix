@@ -482,6 +482,26 @@ pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
 
+/// The HTTP client a guardrail calls its service with. Same connection-layer
+/// settings as every provider call: a bound connect phase, TCP keepalive on,
+/// and pooled connections expired before a hop in front of the service reaps
+/// them.
+pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let client = aisix_gateway::client_builder().build()?;
+    #[cfg(test)]
+    if FAIL_HTTP_CLIENT.get() {
+        // Fails: not a URL.
+        client.get("").build()?;
+    }
+    Ok(client)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`http_client`] fail on this thread.
+    pub(crate) static FAIL_HTTP_CLIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What a guardrail decided about a request or response.
 ///
 /// `Bypass` exists for remote-API guardrails (kind=bedrock) whose
@@ -851,6 +871,14 @@ pub struct SegmentsOutcome {
     pub verdict: GuardrailVerdict,
     pub masked: Option<Vec<String>>,
     pub counts: std::collections::BTreeMap<String, u32>,
+    /// The share of `counts` each slot of `masked` has, so that a mask that
+    /// is not applied is not counted. Empty from a kind that cannot tell.
+    pub slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    /// What a mask was asked for and not applied, by the names `counts`
+    /// uses (empty when the service does not say): the text goes out as it
+    /// was there, since a mask applies wherever it can be placed and
+    /// nowhere else. Reported as `mask_unsupported`.
+    pub unplaced: Option<std::collections::BTreeMap<String, u32>>,
     /// Monitor-mode observations made during this pass (what an
     /// `enforcement_mode: monitor` member WOULD have done). Callers merge
     /// them into the request's `guardrail_monitor_hits` telemetry.
@@ -858,12 +886,34 @@ pub struct SegmentsOutcome {
 }
 
 impl SegmentsOutcome {
+    /// Allow with `masked` in place of the texts, `slot_counts[i]` saying
+    /// what was masked in slot `i`.
+    pub(crate) fn masked(
+        masked: Vec<String>,
+        slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    ) -> Self {
+        let mut counts = std::collections::BTreeMap::new();
+        for slot in &slot_counts {
+            Redaction::merge_counts(&mut counts, slot);
+        }
+        Self {
+            verdict: GuardrailVerdict::Allow,
+            masked: Some(masked),
+            counts,
+            slot_counts,
+            unplaced: None,
+            monitor_hits: Vec::new(),
+        }
+    }
+
     /// Plain Allow: nothing detected, nothing rewritten.
     pub fn allow() -> Self {
         Self {
             verdict: GuardrailVerdict::Allow,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
@@ -874,24 +924,124 @@ impl SegmentsOutcome {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
+
+    /// Settle what this outcome masks outside the writable slots, `marks[i]`
+    /// saying what can be done with `texts[i]`:
+    ///
+    /// a text that cannot be rewritten is forwarded as it was, and its mask
+    /// moves from `counts` to `unplaced`, or nowhere for a
+    /// [`SegmentRole::ScanOnly`] text. An outcome that masked nothing else
+    /// masked nothing.
+    ///
+    /// A mask misaligned with `texts` is left for the caller to refuse.
+    fn settle_unwritable(self, texts: &[String], marks: &[SegmentMark]) -> Self {
+        let mark = |i: usize| marks.get(i);
+        self.release_unless(
+            texts,
+            |i, _| {
+                mark(i).is_none_or(|mark| {
+                    !mark.signed && matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo)
+                })
+            },
+            |i| mark(i).is_none_or(|mark| mark.role != SegmentRole::ScanOnly),
+        )
+    }
+
+    /// The same for one window of a streamed response: a text whose rewrite
+    /// does not align with it ([`align_rewrite`]) goes out as it was, since
+    /// the relay cannot tell which bytes it still holds the rewrite is of.
+    /// A value in the part of the window that stays held is read again, so it
+    /// can be reported here and then be masked.
+    pub fn release_unaligned(self, texts: &[String]) -> Self {
+        self.release_unless(
+            texts,
+            |i, new| align_rewrite(&texts[i], new).is_some(),
+            |_| true,
+        )
+    }
+
+    /// Keep the rewrite of text `i` when `placed(i, rewrite)`; the text goes
+    /// out as it was otherwise and its mask is `unplaced` when `reported(i)`.
+    fn release_unless(
+        mut self,
+        texts: &[String],
+        placed: impl Fn(usize, &str) -> bool,
+        reported: impl Fn(usize) -> bool,
+    ) -> Self {
+        let Some(masked) = self
+            .masked
+            .as_mut()
+            .filter(|m| m.len() == texts.len() && !self.verdict.is_block())
+        else {
+            return self;
+        };
+        let mut reverted = Vec::new();
+        for (i, (new, text)) in masked.iter_mut().zip(texts).enumerate() {
+            if new != text && !placed(i, new) {
+                new.clone_from(text);
+                reverted.push(i);
+            }
+        }
+        if reverted.is_empty() {
+            return self;
+        }
+        let mut dropped = std::collections::BTreeMap::new();
+        for i in reverted {
+            let slot = self
+                .slot_counts
+                .get_mut(i)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            Redaction::merge_counts(&mut dropped, &slot);
+            if reported(i) {
+                Redaction::merge_counts(self.unplaced.get_or_insert_default(), &slot);
+            }
+        }
+        if masked == texts {
+            self.masked = None;
+            self.counts.clear();
+            return self;
+        }
+        // Counted from what is left rather than by subtraction: a service
+        // may report one entity for the same value in two slots.
+        for name in dropped.into_keys() {
+            let left: u32 = self.slot_counts.iter().filter_map(|s| s.get(&name)).sum();
+            match self.counts.get_mut(&name) {
+                Some(_) if left == 0 => {
+                    self.counts.remove(&name);
+                }
+                Some(count) => *count = left.min(*count),
+                None => {}
+            }
+        }
+        self
+    }
 }
 
+/// Calls one check has open at a provider at a time, for a kind that calls it
+/// once per text: a tool call can carry hundreds of texts, and a self-hosted
+/// service is typically one container.
+pub(crate) const MAX_CONCURRENT_CALLS: usize = 8;
+
 /// What enforcement can do with one [`ScanSegment`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentRole {
     /// A slot the mask pass rewrites in place.
     Rewritable,
-    /// Judged but forwarded byte-identical, and a mask hit is forwarded
-    /// with it: a signed reasoning block (#1104), a tool name, a frame the
-    /// gateway never releases, or a body with no maskable slot.
+    /// Judged only, and a mask hit is not reported: a frame the gateway
+    /// never releases, or a text that another slot carries for the mask.
     ScanOnly,
-    /// An object key of a structured payload (tool arguments, tool
-    /// results, `structuredContent`). A key cannot be rewritten without
-    /// changing the payload's contract, so a mask hit on one blocks.
-    Label,
+    /// Judged and forwarded as it is: an object key or a number of a
+    /// structured payload, which cannot be rewritten without changing the
+    /// payload's contract, a tool name, signed reasoning (#1104), or a tool
+    /// result's values outside its standard fields. A mask hit is released
+    /// and reported as `mask_unsupported`.
+    Unwritable,
     /// A rewritable slot restating text another slot already carries — a
     /// Responses stream's aggregate events repeat its deltas. Rewritten
     /// and judged like [`Self::Rewritable`], counted once, as the mask
@@ -899,11 +1049,22 @@ pub enum SegmentRole {
     Echo,
 }
 
+/// What [`Guardrail::moderate_marked_segments`] is told about one text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentMark {
+    pub role: SegmentRole,
+    /// See [`ScanSegment::in_latest_turn`].
+    pub in_latest_turn: bool,
+    /// Signed reasoning text, which follows the texts a mask can rewrite
+    /// wherever the conversation has it.
+    pub signed: bool,
+}
+
 /// One slot of a request or response, as the wire walker that enforces a
 /// mask enumerates it. The local kinds (`keyword`, `pii`) judge each
 /// segment on its own, so a block, a monitor-mode `would_mask` and an
 /// enforced mask all see the same text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScanSegment {
     pub text: String,
     pub role: SegmentRole,
@@ -993,9 +1154,9 @@ pub trait Guardrail: Send + Sync + 'static {
     /// in place of the original. `stream_id` is the same on every window of
     /// one response (empty when the upstream gave none). Every rewritten
     /// segment must align with the one given ([`align_rewrite`]):
-    /// [`GuardrailChain`] blocks one that does not, and refuses a mask with
-    /// a slot count other than the segments', rather than release the
-    /// original.
+    /// [`GuardrailChain`] releases the original of one that does not and
+    /// reports its mask as not applied. A mask with a slot count other than
+    /// the segments' is no answer to them, and blocks.
     async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
         let _ = stream_id;
         self.moderate_output_segments(texts).await
@@ -1198,22 +1359,30 @@ pub trait Guardrail: Send + Sync + 'static {
         SegmentsOutcome::allow()
     }
 
-    /// [`Self::moderate_input_segments`] with one window flag per text, in
-    /// the same order (see [`Self::redact_input_text_in_turn`]).
+    /// Moderate the texts of one hook (`input` selects the side) when not
+    /// all of them can be rewritten: `marks[i]` is what enforcement can do
+    /// with `texts[i]`. A kind moderates them all alike through the hooks
+    /// above; what it masks outside the writable slots is settled here, so
+    /// `masked` differs from `texts` on a writable slot only and the rest of
+    /// the mask is `unplaced`.
     ///
-    /// Only [`GuardrailChain`] overrides it: a `latest_turn` member is
-    /// offered the in-window subset and its masked replies are mapped back
-    /// onto the original positions, so the slots it never saw keep the
-    /// caller's text. The per-kind segment hooks are untouched by the
-    /// setting — a kind never learns its own window.
-    async fn moderate_input_segments_in_turn(
+    /// [`GuardrailChain`] overrides it to also apply each member's
+    /// latest-turn window: a `latest_turn` member is offered the in-window
+    /// subset and its masked replies are mapped back onto the original
+    /// positions, so the slots it never saw keep the caller's text.
+    async fn moderate_marked_segments(
         &self,
         texts: &[String],
-        in_latest_turn: &[bool],
+        marks: &[SegmentMark],
+        input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        let _ = in_latest_turn;
-        self.moderate_input_segments_for_model(texts, model).await
+        let outcome = if input {
+            self.moderate_input_segments_for_model(texts, model).await
+        } else {
+            self.moderate_output_segments(texts).await
+        };
+        outcome.settle_unwritable(texts, marks)
     }
 
     // --- local segment checks (#1027) ---------------------------------------
@@ -1250,21 +1419,6 @@ pub trait Guardrail: Send + Sync + 'static {
     /// apart.
     fn redact_output_echo(&self, text: &str) -> Option<Redaction> {
         self.redact_output_text(text)
-    }
-
-    /// [`Self::check_output_observed`] minus the local-segment members,
-    /// for a call site with no held body to walk: it builds the segments
-    /// itself and runs [`Self::check_local_segments`] alongside. Every
-    /// other member answers exactly as the plain fold would.
-    async fn check_output_non_local_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        if self.checks_local_segments() {
-            (GuardrailVerdict::Allow, Vec::new())
-        } else {
-            self.check_output_observed(resp).await
-        }
     }
 
     /// Whether this guardrail answers through a segment pass rather than
@@ -1405,6 +1559,24 @@ pub(crate) fn keep_callsites_enabled() {
         // rendered by each capture helper's own scoped subscriber.
         let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     });
+}
+
+/// Three texts a kind masks alike, of which it can rewrite the first only.
+#[cfg(test)]
+pub(crate) fn one_writable_of_three() -> ([String; 3], [SegmentMark; 3]) {
+    let mark = |role, signed| SegmentMark {
+        role,
+        in_latest_turn: true,
+        signed,
+    };
+    (
+        ["mail a@b.c", "tool a@b.c", "sign a@b.c"].map(str::to_owned),
+        [
+            mark(SegmentRole::Rewritable, false),
+            mark(SegmentRole::ScanOnly, false),
+            mark(SegmentRole::Rewritable, true),
+        ],
+    )
 }
 
 #[cfg(test)]

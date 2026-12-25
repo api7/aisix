@@ -102,18 +102,16 @@ impl AliyunTextModerationGuardrail {
         cfg: &AliyunTextModerationConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
+        let client = crate::http_client()?;
         let endpoint = cfg
             .endpoint
             .clone()
             .unwrap_or_else(|| format!("https://green-cip.{}.aliyuncs.com", cfg.region));
-        Self {
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             region: cfg.region.clone(),
@@ -130,7 +128,7 @@ impl AliyunTextModerationGuardrail {
             window_overlap_size: cfg.window_overlap_size,
             max_buffer_bytes: cfg.max_buffer_bytes,
             on_buffer_exceeded: cfg.on_buffer_exceeded.clone(),
-        }
+        })
     }
 
     /// Moderate one piece of text with the given service code. `session_id`
@@ -887,6 +885,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -1731,7 +1730,8 @@ mod tests {
         }))
         .unwrap();
         let g =
-            AliyunTextModerationGuardrail::new("live-smoke", &cfg, GuardrailHookPoint::Both, false);
+            AliyunTextModerationGuardrail::new("live-smoke", &cfg, GuardrailHookPoint::Both, false)
+                .unwrap();
 
         // Benign prompt — expect RiskLevel "none".
         let (benign, benign_diag) = g.call(SERVICE_INPUT, "今天北京的天气怎么样？", None).await;

@@ -26,6 +26,7 @@ type Json = Record<string, any>;
 // One caller key per stream mode: the guardrails attach to the key.
 const WINDOW = "sk-a2a-guard-window";
 const BUFFER = "sk-a2a-guard-buffer";
+const SCRIPTED = "sk-a2a-guard-scripted";
 
 const text = (value: string) => ({ kind: "text", text: value });
 const agentSays = (state: string, value: string) => ({
@@ -173,6 +174,17 @@ describe("a2a guardrails", () => {
         });
       }
     }
+    const scripted = await seed.createApiKey({ key_hash: sha256(SCRIPTED), allowed_models: ["*"], allowed_agents: ["*"] });
+    const byNumber = await seed.createGuardrail(
+      {
+        name: "a2a-custom-number", enabled: true, kind: "custom", hook_point: "input", timeout_ms: 5000,
+        script: `export function checkInput(ctx) { return ctx.text.split("\\n").some((t) => t === "4711" || t === "account_ref") ? { action: "block" } : { action: "none" }; }`,
+      },
+      { attach: false },
+    );
+    await seed.update("guardrail_attachments", randomUUID(), {
+      guardrail_id: byNumber.id, scope_type: "api_key", scope_id: scripted.id, priority: 0, enabled: true,
+    });
     const last = "sk-a2a-guard-gate";
     await seed.createApiKey({ key_hash: sha256(last), allowed_models: ["*"] });
     await waitConfigPropagation(async () => {
@@ -219,6 +231,19 @@ describe("a2a guardrails", () => {
     const log = await row(res.requestId);
     expect(JSON.parse(log.get("redacted_entity_counts")!)).toEqual({ email: 6 });
     expect(log.get("guardrail_enforced_hits") ?? "").not.toContain("mask_unsupported");
+  });
+
+  test("a script reads the numbers and field names of a data part", async (ctx) => {
+    if (!app) return ctx.skip();
+    const sentBefore = received.length;
+    for (const data of [{ n: 4711 }, { account_ref: "x" }]) {
+      const refused = await send(SCRIPTED, "message/send", [text("hi"), { kind: "data", data }]);
+      expect(refused.raw).toContain("a2a-custom-number");
+    }
+    expect(received).toHaveLength(sentBefore);
+    const passed = await send(SCRIPTED, "message/send", [text("hi"), { kind: "data", data: { n: 12 } }]);
+    expect(passed.raw).not.toContain("a2a-custom-number");
+    expect(received).toHaveLength(sentBefore + 1);
   });
 
   test("a message no guardrail changed is forwarded as sent", async (ctx) => {

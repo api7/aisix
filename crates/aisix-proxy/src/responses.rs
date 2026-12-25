@@ -2987,6 +2987,9 @@ async fn responses_cross_provider_to_target(
     let mut output_seg_counts = crate::redact::RedactionCounts::new();
     let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if aisix_guardrails::Guardrail::runs_on_output(chain.as_ref()) {
+        if let Some(calls) = resp.message.extra.get_mut("tool_calls") {
+            reply.mark_custom_calls(calls);
+        }
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_output_non_segment_observed(chain.as_ref(), &resp)
                 .await;
@@ -3836,15 +3839,9 @@ pub(crate) struct SseTextCapture {
     /// [`Self::scan_text`].
     scan_deltas: crate::sse_window::ScanText,
     terminal_scan: Option<String>,
-    /// The terminal `response` object, kept while its text fits the cap:
-    /// the end-of-stream scan rebuilds from it the slots the buffered
-    /// branch's mask walker would rewrite (#1027).
-    terminal_response: Option<Value>,
-    /// A standalone visible event occurred before (or without) a terminal
-    /// snapshot. Its text must join the monitor scan even when the terminal
-    /// response is present, because an upstream can send a mismatching
-    /// authoritative aggregate after clean deltas.
-    saw_non_terminal_visible: bool,
+    /// What the events that are not deltas carry, each text once in its
+    /// role, for [`Self::offer`]; `None` when no monitor will read it.
+    event_segments: Option<EventSegments>,
     /// Bumped each time a terminal snapshot replaces the text [`Self::text`]
     /// returns, which can leave its length unchanged.
     revision: u32,
@@ -3858,30 +3855,47 @@ impl SseTextCapture {
             terminal: None,
             scan_deltas: crate::sse_window::ScanText::default(),
             terminal_scan: None,
-            terminal_response: None,
-            saw_non_terminal_visible: false,
+            event_segments: None,
             revision: 0,
         }
     }
 
-    /// The local-kind segments of the terminal response, when it was kept.
-    fn terminal_segments(&self) -> Option<Vec<aisix_guardrails::ScanSegment>> {
-        if self.saw_non_terminal_visible {
-            return None;
+    /// Keep what [`Self::offer`] reads.
+    fn keep_segments(mut self) -> Self {
+        self.event_segments = Some(EventSegments::default());
+        self
+    }
+
+    /// Offer what [`Self::scan_text`] reads, each text in the role
+    /// [`crate::redact::redact_responses_sse`] gives it.
+    fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        use aisix_guardrails::SegmentRole;
+        let Some(events) = &self.event_segments else {
+            return;
+        };
+        events.deltas.offer(chain);
+        for s in &events.rest {
+            match s.role {
+                SegmentRole::Rewritable if events.deltas.is_empty() => {
+                    let _ = chain.redact_output_text(&s.text);
+                }
+                SegmentRole::Rewritable | SegmentRole::Echo => {
+                    let _ = chain.redact_output_echo(&s.text);
+                }
+                role => chain.observe_unrewritable(&s.text, role, true),
+            }
         }
-        let mut resp = self.terminal_response.clone()?;
-        Some(crate::redact::collect_segments(|g| {
-            let _ = crate::redact::redact_responses_response(g, &mut resp);
-        }))
     }
 
     /// Feed one parsed SSE event's JSON.
     pub(crate) fn observe(&mut self, json: &Value) {
+        if let Some(events) = &mut self.event_segments {
+            events.observe(json, self.cap);
+        }
         match json.get("type").and_then(|t| t.as_str()) {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(resp) = json.get("response") {
                     let full = responses_output_text(resp);
-                    self.terminal_response = (full.len() <= self.cap).then(|| resp.clone());
                     if !full.is_empty() {
                         self.terminal = Some(full);
                         self.terminal_scan = Some(responses_output_scan_text(resp));
@@ -3891,13 +3905,10 @@ impl SseTextCapture {
             }
             _ => {
                 let text = responses_stream_event_text(json);
-                if !text.is_empty() {
-                    self.saw_non_terminal_visible = true;
-                    if self.deltas.len() < self.cap {
-                        self.deltas
-                            .push(responses_delta_key(json).as_deref(), &text);
-                        push_responses_scan_text(&mut self.scan_deltas, json);
-                    }
+                if !text.is_empty() && self.deltas.len() < self.cap {
+                    self.deltas
+                        .push(responses_delta_key(json).as_deref(), &text);
+                    push_responses_scan_text(&mut self.scan_deltas, json);
                 }
             }
         }
@@ -3936,6 +3947,40 @@ impl SseTextCapture {
             text.push_str(terminal);
         }
         text
+    }
+}
+
+/// The texts of a Responses stream in the roles a segment guardrail reads
+/// them, kept for a stream whose frames outgrow the live copy.
+#[derive(Default)]
+struct EventSegments {
+    deltas: crate::sse_window::ScanText,
+    rest: Vec<aisix_guardrails::ScanSegment>,
+    /// What `rest` holds, to add each once.
+    known: std::collections::HashSet<aisix_guardrails::ScanSegment>,
+}
+
+impl EventSegments {
+    fn observe(&mut self, json: &Value, cap: usize) {
+        if json.get("delta").is_some() {
+            if self.deltas.len() < cap {
+                push_responses_scan_text(&mut self.deltas, json);
+            }
+            return;
+        }
+        let mut event = json.clone();
+        for s in crate::redact::collect_segments(|g| {
+            crate::redact::redact_responses_aggregate(
+                g,
+                crate::redact::Direction::Output,
+                &mut event,
+                &mut crate::redact::RedactionCounts::new(),
+            )
+        }) {
+            if self.known.insert(s.clone()) {
+                self.rest.push(s);
+            }
+        }
     }
 }
 
@@ -4167,7 +4212,7 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             FrameClass::summaries(slots)
         }
         "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::of(
+            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::name(
                 call_key().map(|i| format!("{i}/name")),
                 name.clone(),
             )]),
@@ -4620,7 +4665,13 @@ where
                     upstream_ttft_ms,
                     ..Default::default()
                 }),
-                capture_cap.map(SseTextCapture::new),
+                capture_cap.map(SseTextCapture::new).map(|c| {
+                    if eos_scan.is_some() {
+                        c.keep_segments()
+                    } else {
+                        c
+                    }
+                }),
             )),
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
             outcome: StreamOutputOutcome::default(),
@@ -4635,6 +4686,7 @@ where
         // The upstream failed after its finished answer: the response ends
         // here.
         let mut late_failure = false;
+        let mut live_copy: Option<Vec<u8>> = eos_scan.is_some().then(Vec::new);
         while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // Accumulate, then drain every COMPLETE frame — restamped with
@@ -4756,6 +4808,7 @@ where
                         forward = estimated_usage_into_sse(&forward, &filled);
                     }
                 }
+                crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));
                 continue;
             }
@@ -4915,6 +4968,9 @@ where
                 acc.downstream_latency_ms =
                     crate::attempt::measured_ms(started.elapsed());
             }
+            // The copy is walked frame by frame, so the final frame gets the
+            // terminator the upstream left off.
+            crate::messages::keep_live_copy(&mut live_copy, &[tail.as_slice(), b"\n\n"].concat());
             yield Ok(bytes::Bytes::from(tail));
         }
         // Upstream EOF — the response was delivered in full. Record that
@@ -4941,12 +4997,21 @@ where
                     .as_ref()
                     .map(|c| c.scan_text())
                     .unwrap_or_default();
-                let segments = capture.and_then(|c| c.terminal_segments());
+                // The slots the buffered branch's mask walker would rewrite,
+                // off the frames that went out; off the accumulated text once
+                // their copy outgrew its bound (#1027).
+                let segments = crate::redact::collect_segments(|g| {
+                    if let Some(frames) = &live_copy {
+                        let _ = crate::redact::redact_responses_sse(g, frames);
+                    } else if let Some(c) = &capture {
+                        c.offer(g);
+                    }
+                });
                 // A failed stream with no text is not a response to judge.
                 if text.is_empty() && failed {
                     Vec::new()
                 } else {
-                    scan.observe(&text, segments).await
+                    scan.observe(&text, Some(segments)).await
                 }
             }
             None => Vec::new(),
@@ -8770,7 +8835,7 @@ data: [DONE]\n\n";
         let added = serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "fc_1", "type": "function_call", "name": "f"}});
         assert_eq!(
             super::responses_frame_class(&added),
-            FrameClass::Tool(vec![ToolPiece::of(
+            FrameClass::Tool(vec![ToolPiece::name(
                 Some("fc_1/name".to_owned()),
                 "f".to_owned()
             )])

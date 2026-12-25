@@ -2193,7 +2193,7 @@ pub(crate) fn anthropic_estimation_output_text(body: &Value) -> String {
 
 /// Extend the live-forward frame copy with `frames`, dropping the copy once
 /// it would outgrow the end-of-stream scan bound.
-fn keep_live_copy(copy: &mut Option<Vec<u8>>, frames: &[u8]) {
+pub(crate) fn keep_live_copy(copy: &mut Option<Vec<u8>>, frames: &[u8]) {
     if let Some(c) = copy.as_mut() {
         if c.len() + frames.len() <= aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES {
             c.extend_from_slice(frames);
@@ -4381,7 +4381,7 @@ fn update_anthropic_usage(
                 }
                 if let Some(cb) = json.get("content_block") {
                     if let Some(name) = cb.get("name").and_then(Value::as_str) {
-                        scan.push(None, name);
+                        scan.push_name(name);
                     }
                     if let Some(input) = cb.get("input").filter(|i| !i.is_null()) {
                         scan.push_arguments(None, &input.to_string());
@@ -4958,7 +4958,7 @@ fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                     // The name, then the input, apart from each other and
                     // from the `input_json_delta`s keyed on the block.
                     FrameClass::Tool(vec![
-                        ToolPiece::of(format!("{key}/start"), str_at(block, "name")),
+                        ToolPiece::name(format!("{key}/start"), str_at(block, "name")),
                         ToolPiece::arguments(None, input),
                     ])
                 }
@@ -5691,17 +5691,17 @@ where
             // Clone (not take) when content capture is on, so the assembled
             // response survives for the on_complete content capture below;
             // otherwise take it (nothing downstream reads it).
-            let mut text = match guard.usage().scan_text.take() {
+            let scan = guard.usage().scan_text.take();
+            let mut text = match &scan {
                 Some(scan) => scan.text().into_owned(),
                 None if content_cap.is_some() => guard.usage().response_text.clone(),
                 None => std::mem::take(&mut guard.usage().response_text),
             };
             // Live-forward (no hold) has no held frames to walk, so the
             // segment passes read what went out: the forwarded frames (#1027),
-            // or the accumulated text once the copy outgrew its bound — the
-            // one slot there is. Read-only: those bytes are already gone.
+            // or the accumulated text and arguments once the copy outgrew its
+            // bound. Read-only: those bytes are already gone.
             let live_frames = if hold.is_some() { None } else { live_copy.take() };
-            let live_text = (hold.is_none() && live_frames.is_none()).then(|| text.clone());
             // #1100: an excised frame is not released, but a forbidden
             // literal inside it must still block the response — the block
             // pass reads raw text, so it can scan a payload nothing could
@@ -5767,8 +5767,8 @@ where
                         }
                         if let Some(frames) = live_frames.as_deref() {
                             let _ = crate::redact::redact_anthropic_sse(g, frames);
-                        } else if let Some(t) = live_text.as_deref() {
-                            let _ = g.redact_output_text(t);
+                        } else if let Some(scan) = &scan {
+                            scan.offer(g);
                         }
                         crate::redact::RedactionCounts::new()
                     },

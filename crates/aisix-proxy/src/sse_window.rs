@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::ChatResponse;
-use aisix_guardrails::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
+use aisix_guardrails::{Guardrail, GuardrailVerdict, ScanSegment, SegmentRole, StreamOutputPolicy};
 
 use crate::held_content::HeldBuffer;
 use crate::json_splice::PathSeg;
@@ -40,7 +40,11 @@ use crate::stream_window::{Released, WindowHold};
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScanText {
     text: String,
-    last: Option<String>,
+    /// Where each piece of `text` starts that does not continue the one
+    /// before it, with its key.
+    runs: Vec<(Option<String>, usize)>,
+    /// Tool names: judged, never rewritten.
+    names: Vec<String>,
     arguments: Vec<(Option<String>, StreamedArguments)>,
     /// Bytes pushed, as received.
     len: usize,
@@ -52,12 +56,21 @@ impl ScanText {
             return;
         }
         self.len += piece.len();
-        if !self.text.is_empty() && (key.is_none() || key != self.last.as_deref()) {
-            self.text.push('\n');
+        let last = self.runs.last().map(|(k, _)| k.as_deref());
+        if key.is_none() || last != Some(key) {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.runs.push((key.map(str::to_owned), self.text.len()));
         }
         self.text.push_str(piece);
-        if self.last.as_deref() != key {
-            self.last = key.map(str::to_owned);
+    }
+
+    /// A tool call's name, whole.
+    pub(crate) fn push_name(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.len += name.len();
+            self.names.push(name.to_owned());
         }
     }
 
@@ -93,10 +106,54 @@ impl ScanText {
     /// The text to scan once the response has ended: every call's
     /// arguments are complete.
     pub(crate) fn text(&self) -> Cow<'_, str> {
-        if self.arguments.is_empty() {
+        if self.arguments.is_empty() && self.names.is_empty() {
             return Cow::Borrowed(&self.text);
         }
         Cow::Owned(self.scan(false).0)
+    }
+
+    /// Offer the response's text, tool names and each call's arguments to
+    /// `chain`: for a check of a response already sent whose frames were not
+    /// kept.
+    pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        for text in self.channel_texts() {
+            let _ = chain.redact_output_text(&text);
+        }
+        for name in &self.names {
+            crate::redact::offer_unrewritable(
+                chain,
+                crate::redact::Direction::Output,
+                name,
+                aisix_guardrails::SegmentRole::Unwritable,
+            );
+        }
+        for (_, args) in &self.arguments {
+            crate::redact::redact_json_encoded(
+                chain,
+                crate::redact::Direction::Output,
+                &mut args.raw().to_owned(),
+                &mut crate::redact::RedactionCounts::new(),
+            );
+        }
+    }
+
+    /// Each key's text, joined; a text pushed with no key on its own.
+    fn channel_texts(&self) -> Vec<String> {
+        let mut texts: Vec<(Option<&str>, String)> = Vec::new();
+        for (i, (key, start)) in self.runs.iter().enumerate() {
+            // Less the line break before the next run.
+            let end = self
+                .runs
+                .get(i + 1)
+                .map_or(self.text.len(), |(_, next)| next - 1);
+            let run = &self.text[*start..end];
+            let key = key.as_deref();
+            match texts.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+                Some((_, text)) => text.push_str(run),
+                None => texts.push((key, run.to_owned())),
+            }
+        }
+        texts.into_iter().map(|(_, text)| text).collect()
     }
 
     /// The text a window scan reads while the response streams, and the
@@ -119,6 +176,12 @@ impl ScanText {
 
     fn scan(&self, window: bool) -> (String, usize) {
         let mut out = self.text.clone();
+        for name in &self.names {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(name);
+        }
         let mut covered = self.len;
         for (i, (key, args)) in self.arguments.iter().enumerate() {
             let raw = args.raw();
@@ -298,6 +361,9 @@ pub(crate) struct ToolPiece {
     pub(crate) call: Option<String>,
     pub(crate) text: String,
     pub(crate) arguments: bool,
+    /// What enforcement can do with it; the values inside `arguments` have
+    /// their own.
+    pub(crate) role: SegmentRole,
 }
 
 impl ToolPiece {
@@ -306,6 +372,23 @@ impl ToolPiece {
             call: call.into(),
             text,
             arguments: false,
+            role: SegmentRole::Rewritable,
+        }
+    }
+
+    /// A tool's name.
+    pub(crate) fn name(call: impl Into<Option<String>>, text: String) -> Self {
+        Self {
+            role: SegmentRole::Unwritable,
+            ..Self::of(call, text)
+        }
+    }
+
+    /// A parameter name or number carried apart from the arguments.
+    pub(crate) fn label(text: String) -> Self {
+        Self {
+            role: SegmentRole::Unwritable,
+            ..Self::of(None, text)
         }
     }
 
@@ -314,6 +397,7 @@ impl ToolPiece {
             call: call.into(),
             text,
             arguments: true,
+            role: SegmentRole::Rewritable,
         }
     }
 
@@ -324,6 +408,32 @@ impl ToolPiece {
             text.push(self.call.as_deref(), &self.text);
         }
     }
+}
+
+/// The texts of `pieces` as the end-of-stream segment pass reads them: a
+/// call's pieces joined, each text in its role.
+fn call_segments<'a>(pieces: impl Iterator<Item = &'a ToolPiece>) -> Vec<ScanSegment> {
+    let mut whole: Vec<ToolPiece> = Vec::new();
+    for piece in pieces {
+        let same = |w: &&mut ToolPiece| w.call == piece.call && w.arguments == piece.arguments;
+        match whole.iter_mut().find(same).filter(|w| w.call.is_some()) {
+            Some(w) => w.text.push_str(&piece.text),
+            None => whole.push(piece.clone()),
+        }
+    }
+    let out = crate::redact::Direction::Output;
+    crate::redact::collect_segments(|g| {
+        for mut w in whole {
+            if w.arguments {
+                let mut counts = RedactionCounts::new();
+                crate::redact::redact_json_encoded(g, out, &mut w.text, &mut counts);
+            } else if w.role == SegmentRole::Rewritable {
+                let _ = g.redact_output_text(&w.text);
+            } else {
+                crate::redact::offer_unrewritable(g, out, &w.text, w.role);
+            }
+        }
+    })
 }
 
 /// One text a frame carries: on channel `key`, at the string `path` selects
@@ -819,6 +929,9 @@ pub(crate) struct FrameWindow {
     held_calls: BTreeMap<String, (usize, usize)>,
     /// The scan at the tool-call text's fail-open cut has run.
     cut_read: bool,
+    /// Held frames whose tool calls an observing member still reads once
+    /// `cut_read`: those of the cut. Later ones go out unread.
+    cut_pending: usize,
     seen: Seen,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
@@ -847,6 +960,7 @@ impl FrameWindow {
             tool_text_cap: policy.hold_cap(),
             held_calls: BTreeMap::new(),
             cut_read: false,
+            cut_pending: 0,
             seen: Seen::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
@@ -1039,6 +1153,7 @@ impl FrameWindow {
         let stopped = self.stopped();
         if stopped && !self.cut_read {
             self.cut_read = true;
+            self.cut_pending = self.pending.len();
             cut_now = true;
         }
         if !cut_now && !self.hold.due() {
@@ -1160,6 +1275,16 @@ impl FrameWindow {
         let limits = released.iter().map(|(k, r)| (k.clone(), r.bytes)).collect();
         let (whole, _) = walk(&limits);
         let frames: Vec<Held> = self.pending.drain(..whole).collect();
+        if self.hold.observes_calls() {
+            let read = if self.cut_read {
+                self.cut_pending
+            } else {
+                whole
+            };
+            let sent = call_segments(frames.iter().take(read).flat_map(|h| h.class.tool()));
+            self.hold.note_sent_calls(&sent);
+        }
+        self.cut_pending = self.cut_pending.saturating_sub(whole);
         self.sync_gauge();
         self.sync_held();
         self.emit(frames, &released)
@@ -1828,6 +1953,22 @@ pub(crate) fn distribute(texts: &[&str], masked: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check of a response already sent reads each channel on its own, as
+    /// the pass over its frames does.
+    #[test]
+    fn channels_are_offered_apart() {
+        let mut text = ScanText::default();
+        text.push(Some("a"), "le");
+        text.push(Some("b"), "right");
+        text.push(Some("a"), "ft");
+        text.push(None, "x");
+        text.push(None, "y");
+        assert_eq!(text.plain(), "le\nright\nft\nx\ny");
+        let offered = crate::redact::collect_segments(|g| text.offer(g));
+        let offered: Vec<_> = offered.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(offered, ["left", "right", "x", "y"]);
+    }
 
     #[test]
     fn streamed_arguments_are_whole_exactly_when_they_parse() {

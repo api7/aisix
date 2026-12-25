@@ -6739,12 +6739,6 @@ where
         } else {
             None
         };
-        // The raw tool-call deltas, for the end-of-stream check to rebuild
-        // the channels the buffered branch's mask walker reads (#1027).
-        // Only the live-forward branch reads them; bounded by their own size,
-        // since a delta with no name or arguments adds nothing to the buffer
-        // above. Past that bound the check judges the tool-call text instead.
-        let mut eos_tool_calls = crate::held_content::BoundedValues::default();
         // P2 (#379) / #466: streamed-output policy folded over the output-hook
         // guardrails. EndOfStreamCheck (reached only when no output-hook
         // guardrail is present) leaves the live-forward path below byte-for-byte
@@ -6936,25 +6930,6 @@ where
                                     tool_calls_overflowed = true;
                                     break;
                                 }
-                            }
-                            if !hold_back {
-                                // Serialized deltas carry their envelope, so
-                                // they get the raw guard's headroom over the
-                                // default text cap. Re-indexed by channel so
-                                // the check below rebuilds each choice's calls
-                                // apart.
-                                let mut keyed = tc.clone();
-                                if let Some(obj) = keyed.as_object_mut() {
-                                    obj.insert(
-                                        "index".into(),
-                                        ((u64::from(chunk.choice_index) << 32) | (channel & 0xFFFF_FFFF)).into(),
-                                    );
-                                }
-                                eos_tool_calls.push(
-                                    &keyed,
-                                    aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES
-                                        .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
-                                );
                             }
                             buf.push_call(chunk.choice_index, channel, parts);
                         }
@@ -7388,15 +7363,8 @@ where
                 (content_buffer.as_ref(), output_guardrail.as_ref())
             {
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
-                let content = content.joined();
                 let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                let scan_text = if tc_part.is_empty() {
-                    content.clone()
-                } else if content.is_empty() {
-                    tc_part.to_string()
-                } else {
-                    format!("{content}\n{tc_part}")
-                };
+                let scan_text = join_lines(&content.joined(), &tc_part);
                 let synthesized = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
                     id: guard.comp().provider_request_id.clone(),
                     model: guard.comp().provider_model_version.clone(),
@@ -7408,44 +7376,21 @@ where
                     ),
                     service_tier: None,
                 };
-                let (verdict, hits) = ctx
-                    .chain
-                    .check_output_non_local_observed(&synthesized)
-                    .await;
-                guard.comp().monitor_hits.extend(hits);
-                // The local kinds judge the channels the buffered branch's
-                // mask walker would rewrite — the content, and each tool
-                // call's arguments — not the joined text above (#1027).
-                let verdict = if verdict.is_block() {
-                    verdict
-                } else {
-                    // Deltas past their bound: judge the tool-call text whole.
-                    let tool_calls_whole = eos_tool_calls.is_full();
-                    let mut chunks = vec![aisix_gateway::ChatChunk { choice_index: 0, logprobs: None,
-                        id: String::new(),
-                        model: String::new(),
-                        delta: aisix_gateway::ChatDelta {
-                            content: Some(content.clone()),
-                            tool_calls: eos_tool_calls.take().filter(|_| !tool_calls_whole),
-                            ..Default::default()
-                        },
-                        finish_reason: None,
-                        usage: None,
-                        service_tier: None, accounting_usage: None, }];
-                    let mut segments = crate::redact::collect_segments(|g| {
-                        let _ = crate::redact::redact_chat_chunks(g, &mut chunks);
-                    });
-                    if tool_calls_whole {
-                        segments.push(aisix_guardrails::ScanSegment {
-                            text: tc_part.to_string(),
-                            role: aisix_guardrails::SegmentRole::ScanOnly,
-                            in_latest_turn: true,
-                        });
-                    }
-                    let (local, hits) = ctx.chain.check_local_segments(&segments, false);
-                    guard.comp().monitor_hits.extend(hits);
-                    verdict.merged_with(local)
-                };
+                // Every kind that reads slots judges the ones the buffered
+                // branch's mask walker would rewrite, not the joined text
+                // above (#1027), so a monitor observes what `block` would do.
+                let segments = crate::redact::collect_segments(|g| {
+                    let none = ChoiceTexts::default();
+                    let calls = tool_calls_buf.as_ref().unwrap_or(&none);
+                    ChoiceTexts::offer(content, calls, g);
+                });
+                let verdict = check_sent_output(
+                    ctx.chain.as_ref(),
+                    &synthesized,
+                    segments,
+                    &mut guard.comp().monitor_hits,
+                )
+                .await;
                 match verdict {
                     aisix_guardrails::GuardrailVerdict::Block {
                         reason,
@@ -7625,8 +7570,7 @@ where
         let mut content = ChoiceTexts::default();
         let mut tool_calls = ChoiceTexts::default();
         // Arguments streamed as `partialArgs`, which the chunks do not carry.
-        let mut partial_args = crate::sse_window::ScanText::default();
-        let mut eos_tool_calls = crate::held_content::BoundedValues::default();
+        let mut partial_args = gemini::native::PartialArgsText::default();
         let mut stream_usage: Option<aisix_gateway::chat::UsageStats> = None;
         let mut first_chunk_seen = false;
         let mut errored = false;
@@ -7765,20 +7709,6 @@ where
                     for tc in chunk.delta.tool_calls.iter().flatten() {
                         let channel = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
                         let parts = crate::chunk_window::tool_call_parts(tc);
-                        if !hold_back {
-                            let mut keyed = tc.clone();
-                            if let Some(obj) = keyed.as_object_mut() {
-                                obj.insert(
-                                    "index".into(),
-                                    ((u64::from(chunk.choice_index) << 32) | (channel & 0xFFFF_FFFF)).into(),
-                                );
-                            }
-                            eos_tool_calls.push(
-                                &keyed,
-                                aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES
-                                    .saturating_mul(crate::held_content::RAW_HOLD_FACTOR),
-                            );
-                        }
                         tool_calls.push_call(chunk.choice_index, channel, parts);
                     }
                 }
@@ -8059,56 +7989,22 @@ where
                 }
             } else {
                 // A chain that does not hold: one check of what went out.
-                let text = content.joined();
-                let tc_part = tool_calls.joined();
-                let partial = partial_args.text().into_owned();
-                let scan_text = join_lines(&join_lines(&text, &tc_part), &partial);
+                let scan_text = join_lines(
+                    &join_lines(&content.joined(), &tool_calls.joined()),
+                    &partial_args.text(),
+                );
                 let synth = stream_scan_response(guard.comp());
-                let (verdict, hits) = ctx.chain.check_output_non_local_observed(&synth(scan_text)).await;
-                guard.comp().monitor_hits.extend(hits);
-                // The local kinds judge the content and each tool call's
-                // arguments, as the chat relay's end-of-stream check does.
-                let verdict = if verdict.is_block() {
-                    verdict
-                } else {
-                    let tool_calls_whole = eos_tool_calls.is_full();
-                    let mut chunks = vec![aisix_gateway::ChatChunk {
-                        choice_index: 0,
-                        logprobs: None,
-                        id: String::new(),
-                        model: String::new(),
-                        delta: aisix_gateway::ChatDelta {
-                            content: Some(text),
-                            tool_calls: eos_tool_calls.take().filter(|_| !tool_calls_whole),
-                            ..Default::default()
-                        },
-                        finish_reason: None,
-                        usage: None,
-                        service_tier: None,
-                        accounting_usage: None,
-                    }];
-                    let mut segments = crate::redact::collect_segments(|g| {
-                        let _ = crate::redact::redact_chat_chunks(g, &mut chunks);
-                    });
-                    if tool_calls_whole {
-                        segments.push(aisix_guardrails::ScanSegment {
-                            text: tc_part,
-                            role: aisix_guardrails::SegmentRole::ScanOnly,
-                            in_latest_turn: true,
-                        });
-                    }
-                    // Already sent: judged, never rewritten.
-                    if !partial.is_empty() {
-                        segments.push(aisix_guardrails::ScanSegment {
-                            text: partial,
-                            role: aisix_guardrails::SegmentRole::ScanOnly,
-                            in_latest_turn: true,
-                        });
-                    }
-                    let (local, hits) = ctx.chain.check_local_segments(&segments, false);
-                    guard.comp().monitor_hits.extend(hits);
-                    verdict.merged_with(local)
-                };
+                let segments = crate::redact::collect_segments(|g| {
+                    ChoiceTexts::offer(&content, &tool_calls, g);
+                    partial_args.offer(g);
+                });
+                let verdict = check_sent_output(
+                    ctx.chain.as_ref(),
+                    &synth(scan_text),
+                    segments,
+                    &mut guard.comp().monitor_hits,
+                )
+                .await;
                 match verdict {
                     GuardrailVerdict::Block { reason, guardrail_name, unavailable } => {
                         tracing::warn!(
@@ -8170,6 +8066,30 @@ impl<T> Stream for DeliveryCounter<T> {
             other => other,
         }
     }
+}
+
+/// The end-of-stream check of a response already sent live: `response` is
+/// what the kinds that read a joined text judge, `segments` what the others
+/// do.
+async fn check_sent_output(
+    chain: &dyn aisix_guardrails::Guardrail,
+    response: &aisix_gateway::ChatResponse,
+    segments: Vec<aisix_guardrails::ScanSegment>,
+    monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
+) -> GuardrailVerdict {
+    let (verdict, hits) = chain.check_output_non_segment_observed(response).await;
+    monitor_hits.extend(hits);
+    crate::redact::moderate_body_local_given(
+        chain,
+        crate::redact::Direction::Output,
+        None,
+        verdict,
+        &mut crate::redact::RedactionCounts::new(),
+        monitor_hits,
+        Some(segments),
+        |_| crate::redact::RedactionCounts::new(),
+    )
+    .await
 }
 
 /// `a` and `b` on lines of their own, either left out when empty.

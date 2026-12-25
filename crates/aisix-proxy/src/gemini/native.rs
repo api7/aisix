@@ -741,14 +741,26 @@ fn part_path(candidate: usize, part: usize, rest: &[&str]) -> Vec<PathSeg> {
     path
 }
 
-/// A rewritten tool argument as JSON text: the masked document, or the
-/// masked text as a string when it no longer parses.
-fn json_text(encoded: &str) -> String {
-    if serde_json::from_str::<serde::de::IgnoredAny>(encoded).is_ok() {
-        encoded.to_owned()
+/// The replacements that turn a tool argument `was`, at `path`, into `now`:
+/// each masked value alone, or the whole argument when a key repeats in the
+/// document (`repeats`), which the masking read one value of.
+fn argument_edits(
+    path: Vec<PathSeg>,
+    was: &Value,
+    now: &Value,
+    repeats: bool,
+) -> Vec<(Vec<PathSeg>, String)> {
+    if repeats {
+        vec![(path, now.to_string())]
     } else {
-        Value::from(encoded).to_string()
+        crate::json_splice::edits(path, was, now)
     }
+}
+
+/// A rewritten tool argument: the masked document, or the masked text as a
+/// string when it no longer parses.
+fn argument_value(encoded: &str) -> Value {
+    serde_json::from_str(encoded).unwrap_or_else(|_| Value::from(encoded))
 }
 
 /// The body a client receives for a non-streamed response: `raw` as
@@ -767,6 +779,11 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
         .map_or(&[][..], Vec::as_slice);
     let mut texts: Vec<(Vec<PathSeg>, String)> = Vec::new();
     let mut values: Vec<(Vec<PathSeg>, String)> = Vec::new();
+    let repeats = std::cell::OnceCell::new();
+    let mut masked_arg = |path, was: &Value, now: &str| {
+        let repeats = *repeats.get_or_init(|| crate::json_splice::repeats_a_key(&raw, &frame));
+        values.extend(argument_edits(path, was, &argument_value(now), repeats));
+    };
     let mut rewritten: Vec<usize> = Vec::new();
     for ((c, candidate), msg) in candidates.iter().enumerate().zip(resp.messages()) {
         let parts = parts(candidate);
@@ -797,17 +814,19 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
         for (j, part) in parts.iter().enumerate() {
             if let Some((key, child)) = super::request::execution_slot(part) {
                 if let Some(Some(now)) = calls.next() {
-                    let was = part[key][child].to_string();
-                    if now != was {
-                        values.push((part_path(c, j, &[key, child]), json_text(now)));
+                    let was = &part[key][child];
+                    // As JSON text: a `str` compares equal to no object.
+                    let sent = was.to_string();
+                    if now != sent {
+                        masked_arg(part_path(c, j, &[key, child]), was, now);
                     }
                 }
             }
             if let Some(call) = part.get("functionCall") {
                 if let (Some(args), Some(Some(now))) = (call.get("args"), calls.next()) {
-                    let was = args.to_string();
-                    if now != was {
-                        values.push((part_path(c, j, &["functionCall", "args"]), json_text(now)));
+                    let sent = args.to_string();
+                    if now != sent {
+                        masked_arg(part_path(c, j, &["functionCall", "args"]), args, now);
                     }
                 }
             }
@@ -1124,7 +1143,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
                 });
             }
             if let Some(call) = part.get("functionCall") {
-                tool.push(ToolPiece::of(
+                tool.push(ToolPiece::name(
                     None,
                     call["name"].as_str().unwrap_or_default().to_owned(),
                 ));
@@ -1174,7 +1193,7 @@ fn partial_args_pieces(candidate: &str, call: &Value, out: &mut Vec<crate::sse_w
             continue;
         }
         for label in partial_arg_labels(arg) {
-            out.push(ToolPiece::of(None, label));
+            out.push(ToolPiece::label(label));
         }
     }
 }
@@ -1242,10 +1261,44 @@ fn json_path_names(path: &str) -> Vec<String> {
     names
 }
 
-/// The `partialArgs` tool-call text of the native frames in `raw`, for a
-/// relay that reads a whole response by its chat chunks, which carry none
-/// of it.
-pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut crate::sse_window::ScanText) {
+/// The `partialArgs` tool-call text of a response a relay reads whole by its
+/// chat chunks, which carry none of it: each `stringValue` joined across the
+/// frames that streamed it (keyed), and each name or number on its own (no
+/// key).
+#[derive(Default)]
+pub(crate) struct PartialArgsText(Vec<(Option<String>, String)>);
+
+impl PartialArgsText {
+    /// The text to scan, one value per line.
+    pub(crate) fn text(&self) -> String {
+        let lines: Vec<&str> = self.0.iter().map(|(_, text)| text.as_str()).collect();
+        lines.join("\n")
+    }
+
+    /// Offer each value as [`redact_frames`] does.
+    pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        for (key, text) in &self.0 {
+            if key.is_some() {
+                let _ = chain.redact_output_text(text);
+            } else {
+                crate::redact::offer_label(chain, crate::redact::Direction::Output, text);
+            }
+        }
+    }
+
+    fn push(&mut self, piece: crate::sse_window::ToolPiece) {
+        if piece.text.is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some((key, text)) if key.is_some() && *key == piece.call => text.push_str(&piece.text),
+            _ => self.0.push((piece.call, piece.text)),
+        }
+    }
+}
+
+/// Add the `partialArgs` of the native frames in `raw` to `text`.
+pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut PartialArgsText) {
     if !raw
         .windows(b"partialArgs".len())
         .any(|w| w == b"partialArgs")
@@ -1266,8 +1319,8 @@ pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut crate::sse_window::S
             {
                 partial_args_pieces(&key, call, &mut pieces);
             }
-            for piece in &pieces {
-                piece.push_to(text);
+            for piece in pieces {
+                text.push(piece);
             }
         }
     }
@@ -1337,8 +1390,8 @@ pub(crate) fn redact_frames(
                         sites.push((part_path(c, j, &["functionCall", "args"]), args));
                     }
                 }
-                for (path, value) in sites {
-                    let mut value = value.clone();
+                for (path, was) in sites {
+                    let mut value = was.clone();
                     let mut local = crate::redact::RedactionCounts::new();
                     crate::redact::redact_value_strings(
                         chain,
@@ -1348,7 +1401,8 @@ pub(crate) fn redact_frames(
                     );
                     if !local.is_empty() {
                         crate::redact::merge_counts(&mut counts, local);
-                        masked.push((path, value.to_string()));
+                        let repeats = crate::json_splice::repeats_a_key(payload, &frame);
+                        masked.extend(argument_edits(path, was, &value, repeats));
                     }
                 }
             }
@@ -1579,7 +1633,7 @@ mod tests {
                 .replace(r#""example.com now""#, r#"" now""#)
                 .replace(
                     r#"{"to": "x@y.io", "n": 1.50}"#,
-                    r#"{"to":"[EMAIL]","n":1.5}"#
+                    r#"{"to": "[EMAIL]", "n": 1.50}"#
                 )
                 .replace(
                     r#", "avgLogprobs": -0.1, "logprobsResult": {"chosenCandidates": []}"#,
@@ -1641,7 +1695,7 @@ mod tests {
             FrameClass::Text {
                 slots: Vec::new(),
                 tool: vec![
-                    crate::sse_window::ToolPiece::of(None, "f".to_owned()),
+                    crate::sse_window::ToolPiece::name(None, "f".to_owned()),
                     crate::sse_window::ToolPiece::arguments(None, "{}".to_owned()),
                 ],
                 reasoning: 5,

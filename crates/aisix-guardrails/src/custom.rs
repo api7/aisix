@@ -16,6 +16,17 @@
 //! verdict is `{ action: "none" }` (or the synonym `{ action: "allow" }`),
 //! `{ action: "block", reason, reason_code }`, or `{ action: "mask",
 //! segments }` where `segments` is positionally aligned with `ctx.segments`.
+//!
+//! `ctx.segments` holds the texts a mask can rewrite first, then the ones
+//! it cannot: signed thinking text, and a tool call's name and its
+//! arguments' parameter names and numbers, each distinct one once. A script
+//! returns those as they came: a change to one is not applied, and the text
+//! goes out as it was, on the record. On a call site that offers one text,
+//! `ctx.text` is that text and the names and numbers are part of it.
+//! `ctx.messages` leaves the name, the parameter names and the numbers out
+//! and has the signed thinking text first, so its last entry is the latest
+//! message. When it would have no entry, it has `ctx.text` as the only one.
+//!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
 //!
@@ -66,11 +77,9 @@
 //! source. `aisix validate` reports the row through
 //! `unbuildable_guardrail_rows` and exits non-zero. A serving gateway logs
 //! it and publishes a runtime rejection to `/status/config`, metrics, and
-//! managed-mode heartbeats. For an etcd node this may happen on the first
-//! request after the snapshot version moves because `LiveGuardrailIndex`
-//! rebuilds lazily; its constructor also builds once over the snapshot it
-//! already holds. cp-api's own esbuild pass catches the common case at save
-//! time.
+//! managed-mode heartbeats, as part of applying the configuration that
+//! carries the row. cp-api's own esbuild pass catches the common case at
+//! save time.
 //!
 //! Each invocation gets a brand-new runtime and context (~215µs), so no
 //! state survives between requests and the memory ceiling applies per call.
@@ -90,6 +99,7 @@
 //! | returns `{action:"block"}`             | n/a         | Block { reason }                   |
 //! | returns `{action:"mask"}`              | n/a         | Allow with rewritten segments      |
 //! | `mask` where write-back is impossible  | n/a         | Block (never a silent Allow)       |
+//! | `mask` of a text that cannot change    | n/a         | Allow, with that text as it was    |
 //! | `mask` with a mismatched slot count    | true        | Bypass { "custom_bad_verdict" }    |
 //! | wall-clock budget elapsed              | true        | Bypass { "custom_timeout" }        |
 //! | script threw                           | true        | Bypass { "custom_script_error" }   |
@@ -108,7 +118,9 @@ use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use rquickjs::{CatchResultExt, Module};
 
-use crate::{EmbedError, Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    EmbedError, Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+};
 
 /// Module name the script is compiled under. Shows up in the JS stack trace
 /// a thrown error carries, so keep it recognisable to the operator.
@@ -242,14 +254,12 @@ impl CustomGuardrail {
         hook_point: GuardrailHookPoint,
         fail_open: bool,
         embedder: crate::GuardrailEmbedderSlot,
-    ) -> Result<Self, CompileError> {
-        validate(&cfg.script)?;
+    ) -> Result<Self, crate::build::BuildError> {
+        validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the script's destination reaps them.
-        let http = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
+        let http = crate::http_client()?;
         Ok(Self {
             row_name: row_name.into(),
             script: Arc::new(cfg.script.clone()),
@@ -308,28 +318,63 @@ impl CustomGuardrail {
     }
 
     /// Run a hook at a call site that CAN write rewritten text back.
-    async fn run_segment_hook(
+    ///
+    /// `marks[i]` says what `texts[i]` is, where the caller knows. The last
+    /// entry of `ctx.messages` has to be the latest message, so a tool call's
+    /// names and numbers, no message of their own, are left out, and signed
+    /// reasoning, whose place in the conversation is not known here, leads.
+    /// Where nothing else is left, the joined text is the one
+    /// message, so a script may count on a last entry.
+    async fn moderate(
         &self,
-        func: &str,
         texts: &[String],
-        hook: &'static str,
+        marks: Option<&[SegmentMark]>,
+        input: bool,
         model: Option<&str>,
-        fail_open: bool,
     ) -> SegmentsOutcome {
+        use crate::SegmentRole::{ScanOnly, Unwritable};
         // The response side is the assistant's, as `check_output` says.
-        let role = if hook == "output" {
-            aisix_gateway::Role::Assistant
+        let (func, hook, want, role, fail_open) = if input {
+            (
+                "checkInput",
+                "input",
+                GuardrailHookPoint::Input,
+                aisix_gateway::Role::User,
+                self.fail_open,
+            )
         } else {
-            aisix_gateway::Role::User
+            (
+                "checkOutput",
+                "output",
+                GuardrailHookPoint::Output,
+                aisix_gateway::Role::Assistant,
+                self.output_fail_open,
+            )
         };
-        let messages: Vec<ScriptMessage> = texts
+        if !self.hook_enabled(want) {
+            return SegmentsOutcome::allow();
+        }
+        let mark = |i: usize| marks.and_then(|marks| marks.get(i));
+        let (signed, rest): (Vec<_>, Vec<_>) = texts
             .iter()
-            .map(|t| ScriptMessage {
+            .enumerate()
+            .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Unwritable | ScanOnly)))
+            .partition(|(i, _)| mark(*i).is_some_and(|m| m.signed));
+        let mut messages: Vec<ScriptMessage> = signed
+            .into_iter()
+            .chain(rest)
+            .map(|(_, t)| ScriptMessage {
                 role,
                 text: t.clone(),
             })
             .collect();
         let joined = texts.join("\n");
+        if messages.is_empty() && !texts.is_empty() {
+            messages.push(ScriptMessage {
+                role,
+                text: joined.clone(),
+            });
+        }
         let ctx = ScriptContext {
             hook,
             text: &joined,
@@ -363,25 +408,19 @@ impl CustomGuardrail {
                         self.handle_failure(ScriptFailure::BadVerdict, fail_open),
                     );
                 }
-                // Custom code must not choose persistent telemetry keys or
-                // values from `ctx.text`/`ctx.secrets`. Report only the
-                // code-owned kind and the number of slots actually changed.
-                let changed = segments
+                let slot_counts = segments
                     .iter()
                     .zip(texts)
-                    .filter(|(masked, original)| masked != original)
-                    .count();
-                let mut counts = BTreeMap::new();
-                if changed != 0 {
-                    counts.insert(
-                        "custom".to_owned(),
-                        u32::try_from(changed).unwrap_or(u32::MAX),
-                    );
-                }
+                    .map(|(new, text)| {
+                        changed_counts(std::slice::from_ref(new), std::slice::from_ref(text))
+                    })
+                    .collect();
                 SegmentsOutcome {
                     verdict: GuardrailVerdict::Allow,
+                    counts: changed_counts(&segments, texts),
                     masked: Some(segments),
-                    counts,
+                    slot_counts,
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -738,19 +777,23 @@ impl Guardrail for CustomGuardrail {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return SegmentsOutcome::allow();
-        }
-        self.run_segment_hook("checkInput", texts, "input", model, self.fail_open)
+        self.moderate(texts, None, true, model).await
+    }
+
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate(texts, Some(marks), input, model)
             .await
+            .settle_unwritable(texts, marks)
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        if !self.hook_enabled(GuardrailHookPoint::Output) {
-            return SegmentsOutcome::allow();
-        }
-        self.run_segment_hook("checkOutput", texts, "output", None, self.output_fail_open)
-            .await
+        self.moderate(texts, None, false, None).await
     }
 
     fn rewrites_stream_window(&self) -> bool {
@@ -1251,6 +1294,26 @@ impl Default for FetchInit {
             body: None,
         }
     }
+}
+
+/// What a mask reports: custom code must not choose persistent telemetry keys
+/// or values from `ctx.text`/`ctx.secrets`, so only the code-owned kind and
+/// the number of slots it changed.
+fn changed_counts(masked: &[String], texts: &[String]) -> BTreeMap<String, u32> {
+    let changed = masked
+        .iter()
+        .zip(texts)
+        .filter(|(masked, original)| masked != original)
+        .count();
+    (changed != 0)
+        .then(|| {
+            (
+                "custom".to_owned(),
+                u32::try_from(changed).unwrap_or(u32::MAX),
+            )
+        })
+        .into_iter()
+        .collect()
 }
 
 fn default_method() -> String {
@@ -1885,6 +1948,61 @@ mod tests {
         );
         assert_eq!(outcome.counts.get("custom"), Some(&1));
         assert!(!outcome.counts.contains_key("US_SSN"));
+    }
+
+    #[tokio::test]
+    async fn the_last_message_is_the_latest_one() {
+        use crate::SegmentRole::{Rewritable, ScanOnly, Unwritable};
+        let cfg = config(
+            "const f = (ctx) => {
+               const want = ['thought,hi,the latest message', 'hi,the latest message,thought,4711,lookup'];
+               const got = [ctx.messages.map(m => m.text).join(), ctx.segments.join()];
+               return got.join('|') === want.join('|') && ctx.text === ctx.segments.join('\\n')
+                 ? { action: 'none' } : { action: 'block' };
+             };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["hi", "the latest message", "thought", "4711", "lookup"].map(str::to_owned);
+        let marks = [
+            (Rewritable, false),
+            (Rewritable, false),
+            (Rewritable, true),
+            (Unwritable, false),
+            (ScanOnly, false),
+        ]
+        .map(|(role, signed)| SegmentMark {
+            role,
+            in_latest_turn: true,
+            signed,
+        });
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
+    }
+
+    /// A tool call without string arguments is names and numbers only.
+    #[tokio::test]
+    async fn names_and_numbers_alone_are_one_message() {
+        let cfg = config(
+            "const f = (ctx) => ctx.messages.length === 1 && ctx.messages.at(-1).text === 'id\\n4711'
+               ? { action: 'none' } : { action: 'block' };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["id", "4711"].map(str::to_owned);
+        let mark = SegmentMark {
+            role: crate::SegmentRole::Unwritable,
+            in_latest_turn: true,
+            signed: false,
+        };
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &[mark; 2], input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
     }
 
     #[tokio::test]

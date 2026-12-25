@@ -277,7 +277,8 @@ jobs:
           tool: cargo-llvm-cov
       - name: Wait for the test servers
         run: |
-          for _ in $(seq 180); do
+          # Longer than registry-retry.sh can take over the Redis image.
+          for _ in $(seq 900); do
             [ -s /tmp/rust-unit-services.rc ] && break
             sleep 1
           done

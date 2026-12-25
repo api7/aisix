@@ -138,42 +138,6 @@ impl Drop for HeldBytes {
     }
 }
 
-/// The leading JSON values that fit in `cap` serialized bytes. Once one
-/// does not fit, nothing after it is kept, so the values stay a prefix of
-/// the stream.
-#[derive(Debug, Default)]
-pub(crate) struct BoundedValues {
-    values: Vec<Value>,
-    bytes: usize,
-    full: bool,
-}
-
-impl BoundedValues {
-    pub(crate) fn push(&mut self, v: &Value, cap: usize) {
-        if self.full {
-            return;
-        }
-        let len = json_len(v);
-        if self.bytes.saturating_add(len) > cap {
-            self.full = true;
-            return;
-        }
-        self.bytes += len;
-        self.values.push(v.clone());
-    }
-
-    /// Whether a value was refused for lack of room.
-    pub(crate) fn is_full(&self) -> bool {
-        self.full
-    }
-
-    /// The kept values, or `None` when there are none.
-    pub(crate) fn take(&mut self) -> Option<Vec<Value>> {
-        self.bytes = 0;
-        (!self.values.is_empty()).then(|| std::mem::take(&mut self.values))
-    }
-}
-
 fn json_len(v: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -1359,28 +1323,6 @@ mod tests {
         let mut b = HeldBuffer::default();
         b.hold(0, 10 * RAW_HOLD_FACTOR + 1);
         assert!(b.exceeds(10), "content-free bytes past the raw guard");
-    }
-
-    #[test]
-    fn bounded_values_stop_at_their_own_size() {
-        let empty_delta = json!({"index": 0});
-        let len = serde_json::to_string(&empty_delta).unwrap().len();
-        let mut kept = BoundedValues::default();
-        for _ in 0..1_000 {
-            kept.push(&empty_delta, 10 * len);
-        }
-        assert_eq!(kept.take().map(|v| v.len()), Some(10));
-        assert_eq!(kept.take(), None);
-    }
-
-    #[test]
-    fn bounded_values_stay_a_prefix() {
-        let mut kept = BoundedValues::default();
-        // 6 bytes fit, 10 more don't, and the 3 after them would.
-        kept.push(&json!("aaaa"), 10);
-        kept.push(&json!("bbbbbbbb"), 10);
-        kept.push(&json!("c"), 10);
-        assert_eq!(kept.take(), Some(vec![json!("aaaa")]));
     }
 
     #[test]

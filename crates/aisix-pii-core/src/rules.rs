@@ -1123,13 +1123,6 @@ impl PiiRules {
             .find(|r| r.action == PiiAction::Block && r.detects(text))
     }
 
-    /// First mask-action rule that detects in `text`.
-    pub fn first_mask_match(&self, text: &str) -> Option<&PiiRule> {
-        self.rules
-            .iter()
-            .find(|r| r.action == PiiAction::Mask && r.detects(text))
-    }
-
     /// The spans the rules `include` detect in `text`, sorted by position.
     ///
     /// Every rule reads the original text, so one rule's mask never changes

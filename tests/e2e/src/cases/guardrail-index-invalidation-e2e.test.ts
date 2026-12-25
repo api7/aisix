@@ -16,14 +16,12 @@ import {
 
 // E2E for what invalidates the runtime guardrail index (AISIX-Cloud#1542).
 //
-// The index is rebuilt lazily, on the first request that resolves a
-// guardrail after the configuration changed, on the worker thread serving
-// that request — and building it constructs one runtime instance per
-// enabled attachment, each with its own HTTP client. So "what counts as a
-// change" is a latency question, not a bookkeeping one: while the index
-// keyed on the single global snapshot version, one API-key edit made every
-// worker reconstruct every attachment before it could answer anything,
-// liveness probes included.
+// Building the index constructs runtime instances, some with their own HTTP
+// client, as part of applying the configuration that changed. So "what
+// counts as a change" is a question of how long a configuration takes to
+// apply, not a bookkeeping one: while the index keyed on the single global
+// snapshot version, one API-key edit made the gateway reconstruct every
+// attachment.
 //
 // The three things a spec has to hold apart here:
 //   - a write to a resource the index does not read must not rebuild it;
@@ -123,10 +121,10 @@ describe("guardrail index invalidation", () => {
   /**
    * A chat, and the barrier that makes `rebuilds()` exact right after it.
    *
-   * The rebuild line is written while the request resolves its
-   * guardrails, so it is queued before that request's own access-log
-   * line; the log queue and its writer thread are both FIFO, so once the
-   * access line is visible every rebuild the request caused is too. That
+   * The rebuild line is written before the configuration it belongs to is
+   * published, so it is queued before the access-log line of any request
+   * that configuration serves; the log queue and its writer thread are both FIFO, so once the
+   * access line is visible every rebuild up to that point is too. That
    * is what lets the counts below assert "exactly N" rather than "at
    * least N" — including the ones whose point is that NOTHING rebuilt.
    */
@@ -146,9 +144,7 @@ describe("guardrail index invalidation", () => {
   // Gate on a caller key seeded AFTER the write under test: etcd delivers
   // in revision order, so that key authenticating implies the write ahead
   // of it is in the snapshot. Gating on the enforcement itself would turn
-  // a broken invalidation into a 30s timeout instead of an assertion, and
-  // `listModels` resolves no guardrail, so the gate cannot consume the
-  // rebuild the next assertion counts.
+  // a broken invalidation into a 30s timeout instead of an assertion.
   async function propagated(tag: string): Promise<void> {
     const plaintext = `sk-guardrail-index-gate-${tag}`;
     await seed!.createApiKey({
@@ -231,9 +227,8 @@ describe("guardrail index invalidation", () => {
   test("an unrelated write does not rebuild the index; an attachment write does, once", async (ctx) => {
     if (!etcdReachable) ctx.skip();
 
-    // Warm: the first request that resolves a guardrail builds the index,
-    // and the guardrail must actually be in force before anything below
-    // means anything.
+    // The guardrail must actually be in force before anything below means
+    // anything.
     expect(await chat(SCREENED_MODEL, BLOCK_MARKER)).toBe(422);
     const callsAfterWarm = guard!.calls;
     expect(callsAfterWarm).toBeGreaterThan(0);

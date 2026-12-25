@@ -52,11 +52,14 @@ use std::time::Duration;
 use aisix_core::models::{GuardrailHookPoint, PresidioConfig};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::call_error::{CallClock, CallFailure};
 use crate::pii::PiiAction;
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy, MAX_CONCURRENT_CALLS,
+};
 
 /// One Presidio row, materialised into a request-time dispatcher. Built
 /// once per snapshot from [`PresidioConfig`] + the outer `Guardrail`
@@ -124,14 +127,12 @@ impl PresidioGuardrail {
         default_action: PiiAction,
         entity_actions: BTreeMap<String, PiiAction>,
         operator: serde_json::Value,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             analyzer_url: cfg.analyzer_url.trim_end_matches('/').to_owned(),
             anonymizer_url: cfg.anonymizer_url.trim_end_matches('/').to_owned(),
@@ -152,7 +153,7 @@ impl PresidioGuardrail {
             max_buffer_bytes: usize::try_from(cfg.max_buffer_bytes).unwrap_or(usize::MAX),
             on_buffer_exceeded_fail_open: cfg.on_buffer_exceeded == "fail_open",
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -316,15 +317,18 @@ impl PresidioGuardrail {
         }
     }
 
-    /// Segment-mode moderation: analyze every slot (sequentially — the
-    /// self-hosted analyzer is typically a single container; a burst of
-    /// concurrent calls per request would thundering-herd it), block if
-    /// any slot has a blocking entity, else anonymize the slots that had
-    /// hits and return the positionally-aligned masked vec.
+    /// Segment-mode moderation: analyze every slot, at most
+    /// [`MAX_CONCURRENT_CALLS`] at a time, block if any slot has a blocking
+    /// entity, else anonymize the slots that had hits and return the
+    /// positionally-aligned masked vec. Answers are read in slot order, so
+    /// the first slot that blocks or fails decides, whichever answers first;
+    /// calls still open then are dropped.
     async fn moderate_segments(&self, texts: &[String], fail_open: bool) -> SegmentsOutcome {
         let mut decisions: Vec<Option<Vec<AnalyzerResult>>> = Vec::with_capacity(texts.len());
-        for text in texts {
-            match self.decide(text).await {
+        let calls: Vec<_> = texts.iter().map(|text| self.decide(text)).collect();
+        let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
+        while let Some(answer) = answers.next().await {
+            match answer {
                 Ok(TextDecision::Clean) => decisions.push(None),
                 Ok(TextDecision::Block(entities)) => {
                     return SegmentsOutcome::from_verdict(self.block_verdict(&entities));
@@ -340,13 +344,22 @@ impl PresidioGuardrail {
         }
 
         let mut masked: Vec<String> = texts.to_vec();
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        for (i, results) in decisions.into_iter().enumerate() {
-            let Some(results) = results else { continue };
-            match self.anonymize(&texts[i], &results).await {
+        let mut counts: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); texts.len()];
+        let hits: Vec<(usize, Vec<AnalyzerResult>)> = decisions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, results)| Some((i, results?)))
+            .collect();
+        let calls: Vec<_> = hits
+            .iter()
+            .map(|(i, results)| async { (*i, self.anonymize(&texts[*i], results).await) })
+            .collect();
+        let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
+        while let Some((i, answer)) = answers.next().await {
+            match answer {
                 Ok(resp) => {
                     for item in &resp.items {
-                        *counts.entry(item.entity_type.clone()).or_insert(0) += 1;
+                        *counts[i].entry(item.entity_type.clone()).or_insert(0) += 1;
                     }
                     masked[i] = resp.text;
                 }
@@ -359,12 +372,7 @@ impl PresidioGuardrail {
                 }
             }
         }
-        SegmentsOutcome {
-            verdict: GuardrailVerdict::Allow,
-            masked: Some(masked),
-            counts,
-            monitor_hits: Vec::new(),
-        }
+        SegmentsOutcome::masked(masked, counts)
     }
 
     fn block_verdict(&self, entities: &[String]) -> GuardrailVerdict {
@@ -626,6 +634,7 @@ mod tests {
             entity_actions,
             operator_config("replace").unwrap(),
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -756,6 +765,105 @@ mod tests {
         assert!(out.masked.is_none());
     }
 
+    /// Slots are checked side by side, never more than the bound at a time,
+    /// and masks land on their own slot whichever answer comes first.
+    #[tokio::test]
+    async fn slots_are_checked_concurrently_within_the_bound() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // (open now, most open at once)
+        let open = Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+        let seen = open.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let open = open.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let (path, body) = loop {
+                        let mut buf = [0u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap();
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            if let Ok(body) = serde_json::from_str::<serde_json::Value>(body) {
+                                break (head.contains("/analyze"), body);
+                            }
+                        }
+                    };
+                    {
+                        let mut o = open.lock().unwrap();
+                        o.0 += 1;
+                        o.1 = o.1.max(o.0);
+                    }
+                    let text = body["text"].as_str().unwrap().to_owned();
+                    // Later slots answer sooner.
+                    let slot: u64 = text.parse().unwrap();
+                    tokio::time::sleep(Duration::from_millis(60 - slot)).await;
+                    let answer = if path {
+                        json!([{ "entity_type": "EMAIL_ADDRESS", "start": 0, "end": 1, "score": 0.9 }])
+                    } else {
+                        json!({ "text": format!("<{text}>"), "items": [{ "entity_type": "EMAIL_ADDRESS" }] })
+                    }
+                    .to_string();
+                    open.lock().unwrap().0 -= 1;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let g = build(&url, &url, false);
+        let texts: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let out = g.moderate_input_segments(&texts).await;
+        let want: Vec<String> = (0..30).map(|i| format!("<{i}>")).collect();
+        assert_eq!(out.masked, Some(want), "{:?}", out.verdict);
+        assert_eq!(out.counts.get("EMAIL_ADDRESS"), Some(&30));
+        assert_eq!(seen.lock().unwrap().1, MAX_CONCURRENT_CALLS);
+    }
+
+    /// The first slot decides even when a later one answers sooner.
+    #[tokio::test]
+    async fn the_first_slot_that_blocks_or_fails_decides() {
+        let server = MockServer::builder().start().await;
+        let analyze = |text: &str| {
+            Mock::given(method("POST"))
+                .and(path("/analyze"))
+                .and(body_partial_json(json!({ "text": text })))
+        };
+        let ssn = json!([{ "entity_type": "US_SSN", "start": 0, "end": 1, "score": 0.9 }]);
+        let slow = Duration::from_millis(100);
+        analyze("fails")
+            .respond_with(ResponseTemplate::new(500).set_delay(slow))
+            .mount(&server)
+            .await;
+        analyze("blocks")
+            .respond_with(ResponseTemplate::new(200).set_body_json(&ssn))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), &server.uri(), true);
+        let run = |texts: [&str; 2]| {
+            let texts = texts.map(str::to_owned);
+            let g = &g;
+            async move { g.moderate_input_segments(&texts).await.verdict }
+        };
+        assert_eq!(
+            run(["fails", "blocks"]).await,
+            GuardrailVerdict::Bypass {
+                reason: "presidio_5xx".into()
+            }
+        );
+        assert!(run(["blocks", "fails"]).await.is_block());
+    }
+
     #[tokio::test]
     async fn anonymizer_failure_does_not_release_unmasked_content() {
         let analyzer = MockServer::builder().start().await;
@@ -852,7 +960,8 @@ mod tests {
             PiiAction::Mask,
             BTreeMap::new(),
             operator_config("replace").unwrap(),
-        );
+        )
+        .unwrap();
         assert!(!g.runs_on_output());
         let out = g.moderate_output_segments(&["x".to_owned()]).await;
         assert_eq!(out, SegmentsOutcome::allow());
@@ -918,5 +1027,31 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "presidio call failed", 200);
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        let answer = |at: &str, body: serde_json::Value| {
+            Mock::given(method("POST"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        };
+        let found =
+            json!([{ "entity_type": "EMAIL_ADDRESS", "start": 5, "end": 10, "score": 0.9 }]);
+        answer("/analyze", found).mount(&server).await;
+        let anonymized = json!({ "text": "[X]", "items": [{ "entity_type": "EMAIL_ADDRESS" }] });
+        answer("/anonymize", anonymized).mount(&server).await;
+        let g = build(&server.uri(), &server.uri(), false);
+        let (texts, marks) = crate::one_writable_of_three();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["[X]", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("EMAIL_ADDRESS".to_owned(), 1)].into());
+        }
     }
 }

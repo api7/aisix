@@ -99,14 +99,12 @@ impl PromptShieldGuardrail {
         cfg: &AzureContentSafetyConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Per-call timeout is enforced via tokio::time::timeout in
         // call_api(); the connection layer is the shared one, so a pooled
         // connection expires before a hop in front of the service reaps it.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             // Strip trailing slash so we can always append SHIELD_PATH with
             // a leading slash without getting a double slash.
@@ -117,7 +115,7 @@ impl PromptShieldGuardrail {
             output_fail_open: cfg.output_fail_open,
             timeout: Duration::from_millis(cfg.timeout_ms as u64),
             client: Arc::new(client),
-        }
+        })
     }
 
     /// Check `text` against Prompt Shield, splitting it into ≤10 000-char
@@ -405,6 +403,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -595,7 +594,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.output_fail_open = true;
-        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false);
+        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false).unwrap();
         match g.check_output(&resp("model output")).await {
             GuardrailVerdict::Bypass { reason } => assert_eq!(reason, "azure_cs_5xx"),
             other => panic!("expected Bypass(azure_cs_5xx), got {other:?}"),

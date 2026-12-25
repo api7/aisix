@@ -20,7 +20,7 @@ use aisix_core::models::{
     GuardrailScopeType, KeywordPattern,
 };
 use aisix_core::snapshot::ResourceTable;
-use aisix_core::{ConfigStatus, IncomingRejection, SnapshotHandle};
+use aisix_core::{ConfigStatus, IncomingRejection, PrepareSnapshot, SnapshotHandle};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 
@@ -156,10 +156,10 @@ pub struct UnbuildableGuardrailRow {
 /// the row silently not existing is the defect, even though the file itself
 /// loaded successfully.
 ///
-/// [`BuildError::EmbedderUnavailable`] is deliberately excluded. The
-/// embedding dispatcher is a runtime capability, not part of the
-/// configuration, so a `kind: semantic` row fails to build here for a
-/// reason that says nothing about the file being checked.
+/// [`BuildError::is_runtime`] failures are deliberately excluded: the
+/// embedding dispatcher, the HTTP client and the script engine are runtime
+/// capabilities, not part of the configuration, so a row that fails to
+/// build for want of one says nothing about the file being checked.
 pub fn unbuildable_guardrail_rows(
     table: &ResourceTable<DomainGuardrail>,
     bedrock_endpoint_url: Option<&str>,
@@ -171,7 +171,7 @@ pub fn unbuildable_guardrail_rows(
         .filter_map(
             |entry| match build_one(&entry.value, bedrock_endpoint_url, &embedder) {
                 Ok(_) => None,
-                Err(BuildError::EmbedderUnavailable) => None,
+                Err(err) if err.is_runtime() => None,
                 Err(err) => Some(UnbuildableGuardrailRow {
                     name: entry.value.name.clone(),
                     reason: err.to_string(),
@@ -202,12 +202,11 @@ fn applied_for(row: &DomainGuardrail) -> AppliedGuardrail {
 /// system's CA store; doing that once per attachment on every rebuild is
 /// what a rebuild actually costs (AISIX-Cloud#1542).
 ///
-/// Row identity is the `Arc` the snapshot holds, not the etcd revision:
-/// the copy-on-write publish shares row `Arc`s with the previous
-/// snapshot, so an unchanged row is literally the same allocation, and
-/// that holds for the declarative resources file too, where revisions
-/// carry no meaning. The memo keeps its own `Arc` on each row it
-/// remembers, so an address can never be recycled underneath it.
+/// "Changed" is the row's content, not its etcd revision, which carries no
+/// meaning in the declarative resources file. A copy-on-write publish shares
+/// the unchanged rows' `Arc`s with the previous snapshot, so those need no
+/// comparison; a full reload parses every row anew, and publishing it waits
+/// for this build.
 #[derive(Default)]
 struct GuardrailInstances {
     by_id: std::collections::HashMap<String, MemoSlot>,
@@ -235,8 +234,9 @@ impl GuardrailInstances {
         embedder: &GuardrailEmbedderSlot,
         reuse: &mut BuildReuse,
     ) -> Result<Option<Arc<dyn Guardrail>>, GuardrailBuildRejection> {
-        if let Some(slot) = self.by_id.get(&entry.id) {
-            if Arc::ptr_eq(&slot.row, entry) {
+        if let Some(slot) = self.by_id.get_mut(&entry.id) {
+            if Arc::ptr_eq(&slot.row, entry) || slot.row.value == entry.value {
+                slot.row = Arc::clone(entry);
                 reuse.reused += 1;
                 return slot.outcome.clone();
             }
@@ -251,10 +251,17 @@ impl GuardrailInstances {
                     error = %err,
                     "skipping guardrail with invalid config",
                 );
-                Err(GuardrailBuildRejection {
+                let rejection = GuardrailBuildRejection {
                     id: entry.id.clone(),
                     reason: err.status_reason(),
-                })
+                };
+                if err.is_transient() {
+                    // Says nothing about the row, so the next build tries
+                    // again rather than remembering it.
+                    self.by_id.remove(&entry.id);
+                    return Err(rejection);
+                }
+                Err(rejection)
             }
         };
         self.by_id.insert(
@@ -272,6 +279,115 @@ impl GuardrailInstances {
     fn retain_present(&mut self, guardrails: &ResourceTable<DomainGuardrail>) {
         self.by_id
             .retain(|id, _| guardrails.get_by_id(id).is_some());
+    }
+}
+
+/// What a live adapter last built, for the snapshot being served and for the
+/// one about to be.
+///
+/// The configuration apply builds ahead of publishing, on a thread the
+/// kernel schedules last, so no request may wait for it: the build runs
+/// under `instances` only, and `slots` is held just long enough to read or
+/// install a result. Until the new snapshot is published, requests still
+/// find the build of the old one in `previous`.
+struct LiveBuild<K, T> {
+    slots: Mutex<BuildSlots<K, T>>,
+    /// Single-flights the builds. Taken before `slots`, never after.
+    instances: Mutex<GuardrailInstances>,
+}
+
+struct BuildSlots<K, T> {
+    latest: (K, Arc<T>),
+    previous: Option<(K, Arc<T>)>,
+}
+
+impl<K: PartialEq, T> LiveBuild<K, T> {
+    fn new(key: K, built: T, instances: GuardrailInstances) -> Self {
+        Self {
+            slots: Mutex::new(BuildSlots {
+                latest: (key, Arc::new(built)),
+                previous: None,
+            }),
+            instances: Mutex::new(instances),
+        }
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, BuildSlots<K, T>> {
+        self.slots.lock().expect("guardrail build mutex poisoned")
+    }
+
+    fn instances(&self) -> std::sync::MutexGuard<'_, GuardrailInstances> {
+        self.instances
+            .lock()
+            .expect("guardrail instances mutex poisoned")
+    }
+
+    /// The build of the published snapshot, if there is one. The snapshot is
+    /// loaded under the lock, so it cannot fall behind the slots.
+    fn published(
+        &self,
+        snapshot: &SnapshotHandle<AisixSnapshot>,
+        key_of: fn(&AisixSnapshot) -> K,
+    ) -> Option<Arc<T>> {
+        // Declared before the guard, so what it holds is freed after unlock.
+        let _retired;
+        let mut slots = self.slots();
+        let key = key_of(&snapshot.load());
+        if slots.latest.0 == key {
+            _retired = slots.previous.take();
+            return Some(Arc::clone(&slots.latest.1));
+        }
+        slots
+            .previous
+            .as_ref()
+            .filter(|(previous, _)| *previous == key)
+            .map(|(_, built)| Arc::clone(built))
+    }
+
+    /// The build of the published snapshot. Builds it only if it is not at
+    /// hand, which takes two publishers racing each other.
+    fn current(
+        &self,
+        snapshot: &SnapshotHandle<AisixSnapshot>,
+        key_of: fn(&AisixSnapshot) -> K,
+        build: impl FnOnce(&AisixSnapshot, &mut GuardrailInstances) -> T,
+    ) -> Arc<T> {
+        if let Some(built) = self.published(snapshot, key_of) {
+            return built;
+        }
+        let mut instances = self.instances();
+        if let Some(built) = self.published(snapshot, key_of) {
+            return built;
+        }
+        let snap = snapshot.load();
+        let built = build(&snap, &mut instances);
+        self.install(key_of(&snap), built)
+    }
+
+    /// Build for a snapshot that is about to be published, unless what it
+    /// reads did not change.
+    fn prepare(
+        &self,
+        next: &AisixSnapshot,
+        key_of: fn(&AisixSnapshot) -> K,
+        build: impl FnOnce(&AisixSnapshot, &mut GuardrailInstances) -> T,
+    ) {
+        let key = key_of(next);
+        let mut instances = self.instances();
+        if self.slots().latest.0 == key {
+            return;
+        }
+        let built = build(next, &mut instances);
+        self.install(key, built);
+    }
+
+    fn install(&self, key: K, built: T) -> Arc<T> {
+        let built = Arc::new(built);
+        let _retired;
+        let mut slots = self.slots();
+        let replaced = std::mem::replace(&mut slots.latest, (key, Arc::clone(&built)));
+        _retired = slots.previous.replace(replaced);
+        built
     }
 }
 
@@ -409,7 +525,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "azure-content-safety"))]
@@ -427,7 +543,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "azure-content-safety"))]
@@ -445,7 +561,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "aliyun-text-moderation"))]
@@ -463,7 +579,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "aliyun-text-moderation"))]
@@ -481,7 +597,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "lakera"))]
@@ -507,7 +623,7 @@ fn build_one_inner(
                 cfg,
                 row.hook_point,
                 row.fail_open,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "openai-moderation"))]
@@ -547,7 +663,7 @@ fn build_one_inner(
                 default_action,
                 entity_actions,
                 anonymizers,
-            );
+            )?;
             Ok(Some(Arc::new(g)))
         }
         #[cfg(not(feature = "presidio"))]
@@ -602,8 +718,7 @@ fn build_one_inner(
                 row.hook_point,
                 row.fail_open,
                 embedder.clone(),
-            )
-            .map_err(BuildError::ScriptCompile)?;
+            )?;
             Ok(Some(Arc::new(g)))
         }
     }
@@ -657,6 +772,9 @@ pub(crate) enum BuildError {
     /// the operator sees the same diagnostic their editor would show.
     #[error("custom guardrail script does not compile: {0}")]
     ScriptCompile(crate::custom::CompileError),
+    /// The HTTP client that calls the row's service could not be created.
+    #[error("guardrail http client: {}", aisix_gateway::error_with_causes(.0))]
+    HttpClient(#[from] reqwest::Error),
 }
 
 impl From<aisix_pii_core::BuildError> for BuildError {
@@ -679,6 +797,19 @@ impl From<aisix_pii_core::BuildError> for BuildError {
 }
 
 impl BuildError {
+    /// The process, not the row, is at fault, and may not be next time.
+    fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpClient(_) | Self::ScriptCompile(crate::custom::CompileError::Engine(_))
+        )
+    }
+
+    /// The row lacks something the running gateway provides.
+    fn is_runtime(&self) -> bool {
+        self.is_transient() || matches!(self, Self::EmbedderUnavailable)
+    }
+
     /// Bounded, value-free diagnostic for unauthenticated status surfaces.
     /// Detailed values remain in the local warning log and validation output.
     fn status_reason(&self) -> String {
@@ -690,7 +821,11 @@ impl BuildError {
             }
             Self::FeatureDisabled(_) => ("feature_disabled", "kind"),
             Self::EmbedderUnavailable => ("runtime_unavailable", "embedding_model"),
+            Self::ScriptCompile(crate::custom::CompileError::Engine(_)) => {
+                ("runtime_unavailable", "script")
+            }
             Self::ScriptCompile(_) => ("compile_failed", "script"),
+            Self::HttpClient(_) => ("runtime_unavailable", "kind"),
         };
         format!("guardrail runtime build failed: {category} at config.{field}")
     }
@@ -710,8 +845,9 @@ impl BuildError {
 /// the strictest member).
 /// Monitor-hit action for a suppressed mask a real run would have applied.
 const ACTION_WOULD_MASK: &str = "would_mask";
-/// Monitor-hit action for a mask rule that matched at a call site with no
-/// channel to write a mask back: enforcing the rule would not mask either.
+/// Monitor-hit action for a mask of a text that cannot be rewritten, or at a
+/// call site with no channel to write one back: enforcing would not mask
+/// either.
 const ACTION_WOULD_MASK_UNSUPPORTED: &str = "would_mask_unsupported";
 
 struct MonitorGuardrail {
@@ -823,11 +959,16 @@ impl MonitorGuardrail {
             );
             hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK, outcome.counts));
         }
+        if let Some(counts) = outcome.unplaced {
+            hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK_UNSUPPORTED, counts));
+        }
         let verdict = self.observe_hit(hook, outcome.verdict, &mut hits);
         SegmentsOutcome {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: hits,
         }
     }
@@ -1010,6 +1151,11 @@ impl Guardrail for MonitorGuardrail {
                 );
             }
         }
+        if let Some(counts) =
+            crate::chain::unwritable_mask_counts(self.inner.as_ref(), segments, input)
+        {
+            hits.push(self.would_mask_hit(hook, ACTION_WOULD_MASK_UNSUPPORTED, counts));
+        }
         (verdict, hits)
     }
 
@@ -1032,6 +1178,32 @@ impl Guardrail for MonitorGuardrail {
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
         self.observe_segments("output", self.inner.moderate_output_segments(texts).await)
+    }
+
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        let mut outcome = self.inner.moderate_output_window(texts, stream_id).await;
+        // As enforced on its own window.
+        if self.stream_observe_window().is_some() {
+            outcome = crate::chain::settle_window(outcome, texts);
+        }
+        self.observe_segments("output", outcome)
+    }
+
+    /// The inner outcome as it is enforced, so a mask on a name or number is
+    /// observed as one that would not be applied.
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[crate::SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.observe_segments(
+            if input { "input" } else { "output" },
+            self.inner
+                .moderate_marked_segments(texts, marks, input, model)
+                .await,
+        )
     }
 
     fn stream_output_policy(&self) -> StreamOutputPolicy {
@@ -1111,13 +1283,14 @@ impl Guardrail for MonitorGuardrail {
 }
 
 /// Adapter that wraps a snapshot handle and rebuilds the runtime chain
-/// whenever the `guardrails` table changes. The chat handler holds an
-/// `Arc<dyn Guardrail>` pointing at this; it never sees the rebuild.
+/// whenever the `guardrails` table changes, before the snapshot carrying the
+/// change is published. The chat handler holds an `Arc<dyn Guardrail>`
+/// pointing at this; it never sees the rebuild.
 ///
-/// Cheap path (cache hit): one snapshot load + one generation compare,
-/// then a clone of an `Arc<GuardrailChain>`. Rebuild path (cache miss):
-/// runs through the entries table, reusing the runtime instance of every
-/// row whose content did not change. Keyed on
+/// A request costs one snapshot load + one generation compare, then a clone
+/// of an `Arc<GuardrailChain>`. A rebuild runs through the entries table,
+/// reusing the runtime instance of every row whose content did not change.
+/// Keyed on
 /// [`ResourceTable::generation`] and NOT on the snapshot version, so a
 /// write to any other resource kind rebuilds nothing (AISIX-Cloud#1542).
 ///
@@ -1130,16 +1303,12 @@ pub struct LiveGuardrailChain {
     bedrock_endpoint_url: Option<String>,
     embedder: GuardrailEmbedderSlot,
     config_status: Option<ConfigStatus>,
-    cache: Mutex<Cache>,
+    live: LiveBuild<u64, GuardrailChain>,
 }
 
-struct Cache {
-    /// The `guardrails` table generation the cached chain was built
-    /// from — NOT the snapshot version, which moves on every published
-    /// write of any kind. See [`ResourceTable::generation`].
-    last_generation: u64,
-    chain: Arc<GuardrailChain>,
-    instances: GuardrailInstances,
+/// What a chain build reads: the `guardrails` table.
+fn chain_key(snap: &AisixSnapshot) -> u64 {
+    snap.guardrails.generation()
 }
 
 impl LiveGuardrailChain {
@@ -1160,11 +1329,7 @@ impl LiveGuardrailChain {
         embedder: GuardrailEmbedderSlot,
         config_status: Option<ConfigStatus>,
     ) -> Arc<Self> {
-        // The generation is read from the snapshot that is built from, so
-        // the two can never disagree — unlike a version read beside the
-        // load, which has to be ordered by hand.
         let snap = snapshot.load();
-        let last_generation = snap.guardrails.generation();
         let mut instances = GuardrailInstances::default();
         let (chain, rejected) = build_chain_from_snapshot_reported(
             &snap.guardrails,
@@ -1172,42 +1337,46 @@ impl LiveGuardrailChain {
             &embedder,
             &mut instances,
         );
-        publish_build_rejections(config_status.as_ref(), rejected);
-        Arc::new(Self {
+        stage_build_rejections(config_status.as_ref(), rejected);
+        let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
             embedder,
             config_status,
-            cache: Mutex::new(Cache {
-                last_generation,
-                chain: Arc::new(chain),
-                instances,
-            }),
-        })
+            live: LiveBuild::new(chain_key(&snap), chain, instances),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
+        this.snapshot.prepare_with(&preparer);
+        if let Some(status) = &this.config_status {
+            status.commit_build_rejections();
+        }
+        this
+    }
+
+    fn build(&self, snap: &AisixSnapshot, instances: &mut GuardrailInstances) -> GuardrailChain {
+        let (chain, rejected) = build_chain_from_snapshot_reported(
+            &snap.guardrails,
+            self.bedrock_endpoint_url.as_deref(),
+            &self.embedder,
+            instances,
+        );
+        stage_build_rejections(self.config_status.as_ref(), rejected);
+        chain
     }
 
     fn current(&self) -> Arc<GuardrailChain> {
-        let mut cache = self
-            .cache
-            .lock()
-            .expect("LiveGuardrailChain mutex poisoned");
-        // Loaded under the lock, so the chain installed is always the one
-        // built from the newest snapshot any caller has seen and an older
-        // build can never replace a newer one.
-        let snap = self.snapshot.load();
-        let generation = snap.guardrails.generation();
-        if cache.last_generation != generation {
-            let (chain, rejected) = build_chain_from_snapshot_reported(
-                &snap.guardrails,
-                self.bedrock_endpoint_url.as_deref(),
-                &self.embedder,
-                &mut cache.instances,
-            );
-            publish_build_rejections(self.config_status.as_ref(), rejected);
-            cache.chain = Arc::new(chain);
-            cache.last_generation = generation;
-        }
-        Arc::clone(&cache.chain)
+        self.live
+            .current(&self.snapshot, chain_key, |snap, instances| {
+                self.build(snap, instances)
+            })
+    }
+}
+
+impl PrepareSnapshot<AisixSnapshot> for LiveGuardrailChain {
+    fn prepare(&self, next: &AisixSnapshot) {
+        self.live.prepare(next, chain_key, |snap, instances| {
+            self.build(snap, instances)
+        });
     }
 }
 
@@ -1407,7 +1576,9 @@ fn build_index_from_snapshot_reported(
         };
 
         let row = &guardrail_arc.value;
-        if !row.enabled {
+        // A row rejected once in this build is not tried again for its next
+        // attachment: it is served on all of them or reported.
+        if !row.enabled || rejected.contains_key(gid) {
             continue;
         }
 
@@ -1474,7 +1645,7 @@ fn build_index_from_snapshot_reported(
     )
 }
 
-fn publish_build_rejections(
+fn stage_build_rejections(
     config_status: Option<&ConfigStatus>,
     rejected: Vec<GuardrailBuildRejection>,
 ) {
@@ -1482,7 +1653,7 @@ fn publish_build_rejections(
         return;
     };
     let seen_at = chrono::Utc::now();
-    config_status.record_build_rejections(
+    config_status.stage_build_rejections(
         rejected
             .into_iter()
             .map(|row| IncomingRejection {
@@ -1550,11 +1721,9 @@ pub fn unattached_guardrail_names(
 /// the notice is deduplicated per id for the process lifetime.
 ///
 /// The grace is measured in TIME, not in builds. A build is not a unit of
-/// duration: the index is rebuilt on every snapshot version change AND
-/// concurrently by every request that arrives during one rebuild, so two or
-/// more builds fit between the two writes — sometimes within a single
-/// version. Any "seen in the previous build" rule is therefore satisfied
-/// while the attachment is still in flight. Thirty seconds is far above the
+/// duration: every guardrail or attachment write is one, so several fit
+/// between the two writes, and any "seen in the previous build" rule is
+/// satisfied while the attachment is still in flight. Thirty seconds is far above the
 /// gap the control plane leaves — the two documents come from two separate
 /// API calls a client round trip apart, each with an outbox tick behind it,
 /// NOT from one batch — and short enough to name a genuinely inert rule
@@ -1711,13 +1880,7 @@ fn presence_timestamps(
 ///   - a gateway restarts onto standing configuration. Nothing has changed,
 ///     so nothing rebuilds, so nothing is said.
 ///
-/// Riding the build also put the emit on the request path, where
-/// `LiveGuardrailIndex::current()` built outside the lock and every request
-/// arriving during one rebuild ran its own — which is how the original
-/// "seen in two consecutive builds" rule managed to see two builds inside a
-/// single snapshot version. That build is single-flighted now
-/// (AISIX-Cloud#1542), but the timer is what makes the two cases above
-/// reportable at all, so it stays.
+/// The timer is what makes the two cases above reportable at all.
 pub fn sweep_unattached_guardrails(
     guardrails: &ResourceTable<DomainGuardrail>,
     attachments: &ResourceTable<GuardrailAttachment>,
@@ -1749,7 +1912,7 @@ pub fn sweep_unattached_guardrails(
 }
 
 // ---------------------------------------------------------------------------
-// LiveGuardrailIndex — lazy-rebuild adapter over a snapshot handle
+// LiveGuardrailIndex — rebuild adapter over a snapshot handle
 // ---------------------------------------------------------------------------
 
 /// Wraps a snapshot handle and rebuilds the runtime index when — and only
@@ -1757,12 +1920,16 @@ pub fn sweep_unattached_guardrails(
 /// endpoint handlers call `resolve(ctx)` on each request to get the
 /// applicable `GuardrailChain`.
 ///
+/// The rebuild belongs to the configuration apply: it finishes before the
+/// snapshot is published, so a row that cannot be built is reported with the
+/// configuration that carries it, on a gateway serving no traffic too, and
+/// no request pays for it. It walks the attachment rows and constructs a
+/// runtime instance only for guardrail rows whose content changed.
+///
 /// Hot path: one snapshot load, one generation-pair compare, one `Arc`
-/// clone. A rebuild walks the attachment rows and constructs a runtime
-/// instance only for guardrail rows whose content changed, single-flighted
-/// across every worker thread. Keying on the tables the build reads,
-/// rather than on the snapshot version, is what keeps an unrelated
-/// configuration write off the request path (AISIX-Cloud#1542).
+/// clone. Keying on the tables the build reads, rather than on the snapshot
+/// version, is what keeps an unrelated configuration write from rebuilding
+/// anything (AISIX-Cloud#1542).
 pub struct LiveGuardrailIndex {
     snapshot: SnapshotHandle<AisixSnapshot>,
     bedrock_endpoint_url: Option<String>,
@@ -1775,7 +1942,7 @@ pub struct LiveGuardrailIndex {
     /// passes the lenient loader but fails runtime construction is visible on
     /// `/status/config` and the managed heartbeat.
     config_status: Option<ConfigStatus>,
-    cache: Mutex<IndexCache>,
+    live: LiveBuild<(u64, u64), GuardrailIndex>,
     /// Index builds this instance has run. The observable behind the
     /// invalidation and single-flight contracts — "an unrelated
     /// configuration write did not rebuild anything" has no other
@@ -1783,25 +1950,21 @@ pub struct LiveGuardrailIndex {
     rebuilds: std::sync::atomic::AtomicU64,
 }
 
-struct IndexCache {
-    /// The `(guardrails, guardrail_attachments)` table generations the
-    /// cached index was built from. Keying on these instead of the
-    /// snapshot version is the whole point: the version moves on every
-    /// published write of ANY kind, so an API-key edit used to invalidate
-    /// the index and make the next request on each worker thread rebuild
-    /// every enabled attachment synchronously (AISIX-Cloud#1542).
-    last_key: (u64, u64),
-    index: Arc<GuardrailIndex>,
-    instances: GuardrailInstances,
-}
-
-/// The invalidation key for [`IndexCache`]: the generations of exactly
+/// The invalidation key for the index: the generations of exactly
 /// the two tables [`build_index_from_snapshot_reported`] reads.
 fn index_key(snap: &AisixSnapshot) -> (u64, u64) {
     (
         snap.guardrails.generation(),
         snap.guardrail_attachments.generation(),
     )
+}
+
+impl PrepareSnapshot<AisixSnapshot> for LiveGuardrailIndex {
+    fn prepare(&self, next: &AisixSnapshot) {
+        self.live.prepare(next, index_key, |snap, instances| {
+            self.build(snap, instances)
+        });
+    }
 }
 
 impl LiveGuardrailIndex {
@@ -1829,8 +1992,8 @@ impl LiveGuardrailIndex {
         Self::new_with_sink_and_status(snapshot, bedrock_endpoint_url, metrics_sink, embedder, None)
     }
 
-    /// Production constructor: additionally reports lazy index-build
-    /// failures through the shared configuration status.
+    /// Production constructor: additionally reports index-build failures
+    /// through the shared configuration status.
     pub fn new_with_sink_and_status(
         snapshot: SnapshotHandle<AisixSnapshot>,
         bedrock_endpoint_url: Option<String>,
@@ -1839,7 +2002,6 @@ impl LiveGuardrailIndex {
         config_status: Option<ConfigStatus>,
     ) -> Arc<Self> {
         let snap = snapshot.load();
-        let last_key = index_key(&snap);
         let mut instances = GuardrailInstances::default();
         let (index, rejected, _) = build_index_from_snapshot_reported(
             &snap.guardrails,
@@ -1848,20 +2010,22 @@ impl LiveGuardrailIndex {
             &embedder,
             &mut instances,
         );
-        publish_build_rejections(config_status.as_ref(), rejected);
-        Arc::new(Self {
+        stage_build_rejections(config_status.as_ref(), rejected);
+        let this = Arc::new(Self {
             snapshot,
             bedrock_endpoint_url,
             embedder,
             metrics_sink,
             config_status,
-            cache: Mutex::new(IndexCache {
-                last_key,
-                index: Arc::new(index),
-                instances,
-            }),
+            live: LiveBuild::new(index_key(&snap), index, instances),
             rebuilds: std::sync::atomic::AtomicU64::new(1),
-        })
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = this.clone();
+        this.snapshot.prepare_with(&preparer);
+        if let Some(status) = &this.config_status {
+            status.commit_build_rejections();
+        }
+        this
     }
 
     /// Index builds run so far, the first (in the constructor) included.
@@ -1870,72 +2034,42 @@ impl LiveGuardrailIndex {
         self.rebuilds.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The index for the current snapshot, rebuilding it only when the
-    /// guardrail or attachment tables actually changed.
-    ///
-    /// Bounded: one build per call at most, and no retry loop. The build
-    /// runs under the cache lock, which single-flights it — concurrent
-    /// callers on every worker thread used to each run their own — and
-    /// makes the install trivially monotonic, because the snapshot a
-    /// build reads is loaded while holding that same lock and `load`
-    /// never goes backwards. The previous shape read the version outside
-    /// the lock, discarded any build whose snapshot moved underneath it,
-    /// and started over with no bound on the number of attempts; a bulk
-    /// configuration edit kept that loop going while the worker's
-    /// current-thread runtime could not schedule anything else, `/livez`
-    /// included (AISIX-Cloud#1542).
-    fn current(&self) -> Arc<GuardrailIndex> {
-        let key = index_key(&self.snapshot.load());
-        {
-            let cache = self
-                .cache
-                .lock()
-                .expect("LiveGuardrailIndex mutex poisoned");
-            if cache.last_key == key {
-                return Arc::clone(&cache.index);
-            }
-        }
-
-        let mut cache = self
-            .cache
-            .lock()
-            .expect("LiveGuardrailIndex mutex poisoned");
-        let snap = self.snapshot.load();
-        let key = index_key(&snap);
-        if cache.last_key == key {
-            return Arc::clone(&cache.index);
-        }
-        let cache = &mut *cache;
-        let (new_index, rejected, reuse) = build_index_from_snapshot_reported(
+    /// Runs on the configuration-apply thread. Concurrent requests keep
+    /// resolving through the previous index meanwhile; see [`LiveBuild`].
+    fn build(&self, snap: &AisixSnapshot, instances: &mut GuardrailInstances) -> GuardrailIndex {
+        let (index, rejected, reuse) = build_index_from_snapshot_reported(
             &snap.guardrails,
             &snap.guardrail_attachments,
             self.bedrock_endpoint_url.as_deref(),
             &self.embedder,
-            &mut cache.instances,
+            instances,
         );
         tracing::info!(
             guardrails = snap.guardrails.len(),
             attachments = snap.guardrail_attachments.len(),
-            entries = new_index.len(),
+            entries = index.len(),
             constructed = reuse.constructed,
             reused = reuse.reused,
             "guardrail index rebuilt",
         );
-        cache.index = Arc::new(new_index);
-        cache.last_key = key;
         self.rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Published under the same lock so the cache and the reported
-        // rejection state advance together.
-        publish_build_rejections(self.config_status.as_ref(), rejected);
-        Arc::clone(&cache.index)
+        stage_build_rejections(self.config_status.as_ref(), rejected);
+        index
+    }
+
+    /// The index for the published snapshot.
+    fn current(&self) -> Arc<GuardrailIndex> {
+        self.live
+            .current(&self.snapshot, index_key, |snap, instances| {
+                self.build(snap, instances)
+            })
     }
 
     /// Resolve the guardrail chain applicable to `ctx`.
     ///
-    /// Cheap on the cache-hit path (one lock acquire + version compare +
-    /// arc clone + `O(n)` linear walk over attachment rows). Rebuilds only
-    /// on snapshot version change.
+    /// One lock acquire + generation compare + arc clone + `O(n)` linear
+    /// walk over attachment rows.
     ///
     /// An empty index (no guardrails configured — the default) resolves
     /// to the same empty chain for every request, so that case returns
@@ -2057,6 +2191,81 @@ mod tests {
 
     fn req(msg: &str) -> ChatFormat {
         ChatFormat::new("m", vec![ChatMessage::user(msg)])
+    }
+
+    /// A client that cannot be created costs the row, not the configuration:
+    /// the row is reported, the others build, and the next build tries it
+    /// again though the row did not change.
+    #[test]
+    fn a_guardrail_without_an_http_client_is_rejected_and_retried() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::FAIL_HTTP_CLIENT.set(false);
+            }
+        }
+        let _reset = Reset;
+        for config in [
+            r#""kind":"custom","script":"export function checkInput() { return { action: 'none' }; }""#,
+            #[cfg(feature = "azure-content-safety")]
+            r#""kind":"azure_content_safety","endpoint":"https://e","api_key":"k""#,
+            #[cfg(feature = "azure-content-safety")]
+            r#""kind":"azure_content_safety_text_moderation","endpoint":"https://e","api_key":"k""#,
+            #[cfg(feature = "aliyun-text-moderation")]
+            r#""kind":"aliyun_text_moderation","region":"cn-shanghai","access_key_id":"ak","access_key_secret":"sk""#,
+            #[cfg(feature = "aliyun-text-moderation")]
+            r#""kind":"aliyun_ai_guardrail","region":"cn-shanghai","access_key_id":"ak","access_key_secret":"sk""#,
+            #[cfg(feature = "lakera")]
+            r#""kind":"lakera","api_key":"k""#,
+            #[cfg(feature = "openai-moderation")]
+            r#""kind":"openai_moderation","api_key":"k""#,
+            #[cfg(feature = "presidio")]
+            r#""kind":"presidio","analyzer_url":"http://a","anonymizer_url":"http://b""#,
+        ] {
+            let table = ResourceTable::new();
+            table.insert(entry(
+                "remote",
+                "g-remote",
+                parse(&format!(r#"{{"name":"remote",{config}}}"#)),
+            ));
+            table.insert(entry(
+                "local",
+                "g-local",
+                parse(r#"{"name":"local","kind":"keyword","patterns":[{"kind":"literal","value":"X"}]}"#),
+            ));
+            let none = GuardrailEmbedderSlot::none();
+            let mut instances = GuardrailInstances::default();
+            crate::FAIL_HTTP_CLIENT.set(true);
+            let (chain, rejected) =
+                build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+            assert_eq!(chain.applied().len(), 1, "{config}");
+            assert_eq!(
+                rejected,
+                vec![GuardrailBuildRejection {
+                    id: "g-remote".into(),
+                    reason: "guardrail runtime build failed: runtime_unavailable at config.kind"
+                        .into(),
+                }],
+                "{config}"
+            );
+            assert_eq!(unbuildable_guardrail_rows(&table, None), vec![], "{config}");
+
+            crate::FAIL_HTTP_CLIENT.set(false);
+            let (chain, rejected) =
+                build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+            assert_eq!(chain.applied().len(), 2, "{config}");
+            assert_eq!(rejected, vec![], "{config}");
+        }
+
+        // The script engine is the gateway's too, a script's syntax is not.
+        let script = |e| BuildError::ScriptCompile(e);
+        let engine = script(crate::custom::CompileError::Engine("no memory".to_owned()));
+        assert!(engine.is_transient());
+        assert_eq!(
+            engine.status_reason(),
+            "guardrail runtime build failed: runtime_unavailable at config.script"
+        );
+        assert!(!script(crate::custom::CompileError::Syntax(String::new())).is_runtime());
     }
 
     #[tokio::test]
@@ -2230,6 +2439,86 @@ mod tests {
         assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
         assert_eq!(outcome.monitor_hits.len(), 1, "{:?}", outcome.monitor_hits);
         assert_eq!(outcome.monitor_hits[0].action, "would_block");
+    }
+
+    /// A mask lands on writable slots only. On a parameter name, a number or
+    /// a tool name it is not applied, not counted as masked, and reported.
+    #[tokio::test]
+    async fn a_mask_outside_the_writable_slots_is_settled() {
+        use crate::{SegmentMark, SegmentRole};
+        let texts = ["key 4711", "4711", "find_4711"].map(str::to_owned);
+        let marks = |roles: [SegmentRole; 3]| {
+            roles.map(|role| SegmentMark {
+                signed: false,
+                role,
+                in_latest_turn: true,
+            })
+        };
+        let some = marks([
+            SegmentRole::Rewritable,
+            SegmentRole::Unwritable,
+            SegmentRole::Unwritable,
+        ]);
+        let none = marks([SegmentRole::Unwritable; 3]);
+        let hits = |out: &crate::SegmentsOutcome| {
+            let hits = out.monitor_hits.iter();
+            hits.map(|h| (h.action.clone(), h.counts["custom"]))
+                .collect::<Vec<_>>()
+        };
+        for mode in ["block", "monitor"] {
+            let table: ResourceTable<DomainGuardrail> = ResourceTable::default();
+            table.insert(entry(
+                "g",
+                "g-1",
+                serde_json::from_value(serde_json::json!({
+                    "name": "g",
+                    "enforcement_mode": mode,
+                    "kind": "custom",
+                    "script": "const f = (ctx) => ({ action: 'mask', segments: ctx.segments.map((s) => s.replace('4711', '#')) }); export { f as checkInput, f as checkOutput };",
+                }))
+                .unwrap(),
+            ));
+            for input in [true, false] {
+                let log = Arc::new(crate::GuardrailAuditLog::new());
+                let chain = build_chain_from_snapshot(&table, None, &GuardrailEmbedderSlot::none())
+                    .with_audit_log(Some(log.clone()));
+                let some = chain
+                    .moderate_marked_segments(&texts, &some, input, None)
+                    .await;
+                let enforced = |log: &crate::GuardrailAuditLog| {
+                    log.snapshot()
+                        .into_iter()
+                        .map(|h| (h.action, h.counts["custom"]))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(some.verdict, GuardrailVerdict::Allow);
+                if mode == "monitor" {
+                    assert!(some.masked.is_none());
+                    let want = [("would_mask", 1), ("would_mask_unsupported", 2)];
+                    assert_eq!(hits(&some), want.map(|(a, n)| (a.to_owned(), n)));
+                    assert!(enforced(&log).is_empty());
+                } else {
+                    assert_eq!(
+                        some.masked.unwrap(),
+                        ["key #", "4711", "find_4711"].map(str::to_owned)
+                    );
+                    assert_eq!(some.counts["custom"], 1);
+                    let mut got = enforced(&log);
+                    got.sort();
+                    let want = [("mask_unsupported", 2), ("masked", 1)];
+                    assert_eq!(got, want.map(|(a, n)| (a.to_owned(), n)));
+                }
+                let none = chain
+                    .moderate_marked_segments(&texts, &none, input, None)
+                    .await;
+                assert_eq!(none.verdict, GuardrailVerdict::Allow);
+                assert!(none.masked.is_none() && none.counts.is_empty());
+                if mode == "monitor" {
+                    let want = vec![("would_mask_unsupported".to_owned(), 3)];
+                    assert_eq!(hits(&none), want);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -2568,52 +2857,51 @@ mod tests {
         assert_eq!(v, GuardrailVerdict::Allow);
     }
 
-    /// A mask rule that matches an object key has nowhere to write, so it
-    /// blocks; the same hit on a scan-only slot is forwarded (#1104).
+    /// A mask rule that matches an object key has nowhere to write: the key
+    /// is released, and the hit recorded.
     #[test]
-    fn a_mask_hit_on_a_key_blocks_but_not_on_a_scan_only_slot() {
-        use crate::SegmentRole::{Label, Rewritable, ScanOnly};
-        let chain = pii_chain("block", "mask");
-        assert!(chain
-            .check_local_segments(&[seg("1234", Label)], true)
-            .0
-            .is_block());
-        assert_eq!(
-            chain.check_local_segments(&[seg("1234", ScanOnly)], true).0,
-            GuardrailVerdict::Allow
-        );
-        assert_eq!(
-            chain
-                .check_local_segments(&[seg("1234", Rewritable)], true)
-                .0,
-            GuardrailVerdict::Allow,
-            "a rewritable slot is masked, not blocked"
-        );
+    fn a_mask_hit_on_a_key_is_released_and_recorded() {
+        use crate::SegmentRole::{Rewritable, ScanOnly, Unwritable};
+        let log = Arc::new(crate::GuardrailAuditLog::new());
+        let chain = pii_chain("block", "mask").with_audit_log(Some(log.clone()));
+        let segments = [
+            seg("1234", Unwritable),
+            seg("1234", Unwritable),
+            seg("5678", ScanOnly),
+            seg("9999", Rewritable),
+        ];
+        let (v, _) = chain.check_local_segments(&segments, true);
+        assert_eq!(v, GuardrailVerdict::Allow);
+        let hits = log.snapshot();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].action, "mask_unsupported");
+        assert_eq!(hits[0].counts, [("pin".to_owned(), 1)].into());
+        let (v, _) =
+            pii_chain("block", "block").check_local_segments(&[seg("1234", Unwritable)], true);
+        assert!(v.is_block(), "a block rule still reads a key: {v:?}");
     }
 
     /// A monitored mask rule previews the counts enforcement would mask
-    /// over the same rewritable slots: one per slot, none for a key.
+    /// over the same rewritable slots, and those of a key it would release.
     #[test]
     fn monitor_would_mask_counts_the_rewritable_slots() {
-        use crate::SegmentRole::{Label, Rewritable};
+        use crate::SegmentRole::{Rewritable, Unwritable};
         let chain = pii_chain("monitor", "mask");
         let (v, hits) = chain.check_local_segments(
             &[
                 seg("1234", Rewritable),
                 seg("5678", Rewritable),
                 seg("1234 5678", Rewritable),
-                seg("9999", Label),
+                seg("9999", Unwritable),
             ],
             false,
         );
         assert_eq!(v, GuardrailVerdict::Allow, "monitor never blocks");
-        let would_mask: Vec<_> = hits.iter().filter(|h| h.action == "would_mask").collect();
-        assert_eq!(would_mask.len(), 1);
-        assert_eq!(would_mask[0].counts.get("pin"), Some(&2));
-        assert!(
-            hits.iter().any(|h| h.action == "would_block"),
-            "the key would have blocked: {hits:?}"
-        );
+        let got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.action.as_str(), h.counts["pin"]))
+            .collect();
+        assert_eq!(got, [("would_mask", 2), ("would_mask_unsupported", 1)]);
     }
 
     /// A `replacement` on a pattern whose effective action is `block`
@@ -3050,8 +3338,10 @@ mod tests {
             ),
         ));
         handle.store(fixed);
-        assert!(live.check_input(&req("AKIA")).await.is_block());
+        status.commit_build_rejections();
+        // Before the first request, not because of it.
         assert!(status.view().rejected.is_empty());
+        assert!(live.check_input(&req("AKIA")).await.is_block());
     }
 
     #[test]
@@ -3270,6 +3560,43 @@ mod tests {
         };
         let chain = index.resolve(&ctx);
         assert!(chain.check_input(&req("here AKIA")).await.is_block());
+    }
+
+    /// A client that could not be created is not tried again within a build:
+    /// the row would be served on one attachment and reported as skipped.
+    #[test]
+    fn a_rejected_row_is_tried_once_for_all_its_attachments() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::FAIL_HTTP_CLIENT.set(false);
+            }
+        }
+        let _reset = Reset;
+        crate::FAIL_HTTP_CLIENT.set(true);
+        let guardrails: ResourceTable<DomainGuardrail> = ResourceTable::default();
+        guardrails.insert(entry(
+            "remote",
+            "g-1",
+            parse(
+                r#"{"name":"remote","kind":"custom","script":"export function checkInput() { return { action: 'none' }; }"}"#,
+            ),
+        ));
+        let attachments: ResourceTable<GuardrailAttachment> = ResourceTable::default();
+        for id in ["a-1", "a-2"] {
+            attachments.insert(attachment_entry(
+                id,
+                parse_attachment(r#"{"guardrail_id":"g-1","scope_type":"env","priority":50}"#),
+            ));
+        }
+        let (index, rejected, reuse) = build_index_from_snapshot_reported(
+            &guardrails,
+            &attachments,
+            None,
+            &GuardrailEmbedderSlot::none(),
+            &mut GuardrailInstances::default(),
+        );
+        assert_eq!((index.len(), rejected.len(), reuse.constructed), (0, 1, 1));
     }
 
     #[tokio::test]
@@ -3997,7 +4324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_index_reports_and_clears_lazy_build_rejections() {
+    async fn live_index_reports_and_clears_build_rejections_without_traffic() {
         let broken = AisixSnapshot::new();
         broken.guardrails.insert(entry(
             "broken",
@@ -4144,10 +4471,7 @@ mod tests {
             is_reload: false,
             wholly_rejected: false,
         });
-        // Rebuilds are deliberately lazy, so the previous signal remains
-        // until the first request observes the new snapshot.
-        assert_eq!(status.view().rejected.len(), 1);
-        let _ = live.resolve(&any_ctx());
+        // Nothing resolved a guardrail since the repair was published.
         assert!(status.view().rejected.is_empty());
         let repaired = status.view();
         assert_eq!(repaired.state, aisix_core::ConfigState::Synced);
@@ -4161,8 +4485,8 @@ mod tests {
         // request after any snapshot change, and a build whose snapshot
         // moved underneath it was thrown away and restarted with no
         // bound — which is also how an obsolete rejection could be
-        // republished over a newer one. The build now runs under the
-        // cache lock, from a snapshot loaded while holding it.
+        // republished over a newer one. Publishing builds now, once, and
+        // the callers find the result.
         let broken = AisixSnapshot::new();
         broken.guardrails.insert(entry(
             "broken",
@@ -4252,6 +4576,79 @@ mod tests {
             "obsolete result restored: {view:?}"
         );
         assert_eq!(view.applied.unwrap().config_hash, "new");
+    }
+
+    #[test]
+    fn a_request_never_waits_for_a_build_in_progress() {
+        use std::sync::mpsc;
+
+        /// Holds every build open until told to go on.
+        struct Slow {
+            live: LiveBuild<(u64, u64), &'static str>,
+            building: Mutex<mpsc::Sender<()>>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+        impl PrepareSnapshot<AisixSnapshot> for Slow {
+            fn prepare(&self, next: &AisixSnapshot) {
+                self.live.prepare(next, index_key, |_, _| {
+                    self.building.lock().unwrap().send(()).unwrap();
+                    self.finish.lock().unwrap().recv().unwrap();
+                    "prepared"
+                });
+            }
+        }
+
+        let handle = SnapshotHandle::new(AisixSnapshot::new());
+        let (building_tx, building) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel();
+        let slow = Arc::new(Slow {
+            live: LiveBuild::new(
+                index_key(&handle.load()),
+                "initial",
+                GuardrailInstances::default(),
+            ),
+            building: Mutex::new(building_tx),
+            finish: Mutex::new(finish_rx),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<AisixSnapshot>> = slow.clone();
+        handle.prepare_with(&preparer);
+
+        let publish = || {
+            let next = handle.load().as_ref().clone();
+            next.guardrails.insert(entry(
+                "kw",
+                "g-1",
+                parse(r#"{"name":"kw","kind":"keyword","patterns":[]}"#),
+            ));
+            handle.store(next);
+        };
+        // On its own thread, so a request that did wait fails the test
+        // instead of hanging it.
+        let request = || {
+            let (done, result) = mpsc::channel();
+            let (slow, handle) = (Arc::clone(&slow), handle.clone());
+            std::thread::spawn(move || {
+                let built = slow.live.current(&handle, index_key, |_, _| {
+                    panic!("a request built what the publish prepares")
+                });
+                let _ = done.send(*built);
+            });
+            result.recv_timeout(std::time::Duration::from_secs(5)).ok()
+        };
+
+        // Twice, with no request in between: the second build must keep the
+        // first one's result reachable, not the initial one's.
+        for serving in ["initial", "prepared"] {
+            let during = std::thread::scope(|scope| {
+                scope.spawn(publish);
+                building.recv().unwrap();
+                let during = request();
+                finish.send(()).unwrap();
+                during
+            });
+            assert_eq!(during, Some(serving), "a request during the build");
+        }
+        assert_eq!(request(), Some("prepared"));
     }
 
     #[test]
@@ -4372,6 +4769,34 @@ mod tests {
             changed_members.iter().any(|m| Arc::ptr_eq(m, &g1_before)),
             "an unchanged guardrail row was reconstructed",
         );
+
+        // A full reload parses every row anew. The rows that say the same
+        // keep their instances, the one that does not gets a new one.
+        let next = AisixSnapshot::new();
+        for e in handle.load().guardrails.entries() {
+            let mut value = e.value.clone();
+            if e.id == "g-3" {
+                value.enforcement_mode = "monitor".to_owned();
+            }
+            next.guardrails
+                .insert(aisix_core::resource::ResourceEntry::new(&e.id, value, 9));
+        }
+        for e in handle.load().guardrail_attachments.entries() {
+            next.guardrail_attachments.insert((*e).clone());
+        }
+        handle.store(next);
+        let reloaded = live.current();
+        assert_eq!(live.rebuilds(), 4);
+        for (id, kept) in [("g-1", true), ("g-2", true), ("g-3", false)] {
+            assert_eq!(
+                Arc::ptr_eq(
+                    reloaded.instance_for(id).unwrap(),
+                    changed.instance_for(id).unwrap()
+                ),
+                kept,
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
