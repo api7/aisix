@@ -1875,12 +1875,9 @@ mod tests {
 
     /// Seed an env-scope keyword guardrail into a live snapshot handle.
     ///
-    /// Uses `handle.rcu()` to atomically replace the snapshot and bump the
-    /// version counter. `LiveGuardrailIndex` compares versions on every
-    /// `resolve()` call; without the bump it would return a stale (empty)
-    /// index regardless of when this helper is called relative to
-    /// `build_state`. With the bump the index rebuilds on the next request,
-    /// making the call-order invariant.
+    /// Publishes through `handle.rcu()`, which rebuilds the guardrail index of
+    /// a state already built on this handle, so it may be called before or
+    /// after `build_state`.
     ///
     /// `guardrail_json` must be a valid inline `Guardrail` JSON payload
     /// (same wire shape as `/aisix/<env>/guardrails/<uuid>`).

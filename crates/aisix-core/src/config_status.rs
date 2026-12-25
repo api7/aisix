@@ -1628,8 +1628,9 @@ mod tests {
         assert_eq!(cs.view().state, ConfigState::Synced);
         assert_eq!(seq(&cs.view()), Some(2));
 
-        // Broken again while the loader's own rejections fill the budget, and
-        // still named once those are gone.
+        // Broken again while the loader's own rejections fill the budget, before
+        // and after, and still named once those are gone.
+        cs.record_load(load("full", MAX_CONFIG_REJECTIONS));
         cs.stage_build_rejections(broken());
         for models_rejected in [MAX_CONFIG_REJECTIONS, 0] {
             cs.record_load(load("three", models_rejected));
