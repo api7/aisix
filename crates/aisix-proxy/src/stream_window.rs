@@ -50,7 +50,9 @@
 //! the same way, so it reports a mask as a mask: each channel's text on its
 //! own and tool calls in their parts. The relay's segment pass has it read
 //! what is held when the response ends, so its windows, and a last look at
-//! the end, read only what has gone out.
+//! the end, read only what has gone out. A `keyword` or `pii` row costs no
+//! call and reads the text still held with its windows too, so it sees a match
+//! that is released in part when the response ends.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -441,6 +443,9 @@ impl<K: Ord + Clone> WindowHold<K> {
 
     fn member_due(&self, i: usize) -> bool {
         let m = &self.members[i];
+        if self.observes_segments(i) && !m.guardrail.moderates_segments() {
+            return !m.calls.is_empty() || m.due();
+        }
         if self.observes_segments(i) {
             let gone: usize = self
                 .channels
@@ -575,6 +580,10 @@ impl<K: Ord + Clone> WindowHold<K> {
                 self.scan_apart(i, &guardrail, extra, &synth, &mut hits)
                     .await
             } else if self.observes_segments(i) {
+                if !guardrail.moderates_segments() {
+                    let v = self.observe_window(i, &mut hits);
+                    verdict = verdict.merged_with(v);
+                }
                 let v = self.observe_sent(i, &stream_id, &mut hits).await;
                 verdict = verdict.merged_with(v);
                 continue;
@@ -631,6 +640,34 @@ impl<K: Ord + Clone> WindowHold<K> {
         }
     }
 
+    /// Have member `i`, a local kind that [`Self::observes_segments`], read
+    /// each channel's text to its end when its window is due.
+    fn observe_window(
+        &mut self,
+        i: usize,
+        hits: &mut Vec<GuardrailMonitorHit>,
+    ) -> GuardrailVerdict {
+        let m = &self.members[i];
+        if !m.due() {
+            return GuardrailVerdict::Allow;
+        }
+        let texts = self
+            .channels
+            .iter()
+            .map(|(k, c)| c.text[m.from.get(k).copied().unwrap_or(0) - c.base..].to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let (v, mut h) = check_local_texts(m.guardrail.as_ref(), texts);
+        hits.append(&mut h);
+        let ends = self
+            .channels
+            .iter()
+            .map(|(k, c)| (k.clone(), c.end()))
+            .collect();
+        self.scanned(i, ends);
+        v
+    }
+
     /// Have member `i`, which [`Self::observes_segments`], read what has gone
     /// out and it has not read.
     async fn observe_sent(
@@ -648,15 +685,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 hits.append(&mut outcome.monitor_hits);
                 verdict = outcome.verdict;
             } else {
-                let segments: Vec<ScanSegment> = texts
-                    .into_iter()
-                    .map(|text| ScanSegment {
-                        text,
-                        role: SegmentRole::Rewritable,
-                        in_latest_turn: true,
-                    })
-                    .collect();
-                let (v, mut h) = guardrail.check_local_segments(&segments, false);
+                let (v, mut h) = check_local_texts(guardrail.as_ref(), texts);
                 hits.append(&mut h);
                 verdict = v;
             }
@@ -960,6 +989,22 @@ impl<K: Ord + Clone> WindowHold<K> {
         }
         (out, counts)
     }
+}
+
+/// What a local kind says of response `texts`, each on its own.
+fn check_local_texts(
+    guardrail: &dyn Guardrail,
+    texts: Vec<String>,
+) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+    let segments: Vec<ScanSegment> = texts
+        .into_iter()
+        .map(|text| ScanSegment {
+            text,
+            role: SegmentRole::Rewritable,
+            in_latest_turn: true,
+        })
+        .collect();
+    guardrail.check_local_segments(&segments, false)
 }
 
 /// Byte offset of the last `chars` chars of `text` (0 when shorter).
@@ -1398,6 +1443,53 @@ mod tests {
             counts.is_empty(),
             "reported with the release after the scan"
         );
+    }
+
+    /// Wherever the last release falls: inside the phrase too, of which the
+    /// response's end then holds the rest only.
+    #[tokio::test]
+    async fn a_monitored_local_match_released_in_part_is_reported() {
+        let table = aisix_core::ResourceTable::new();
+        let phrase = "project falcon";
+        for (i, row) in [
+            serde_json::json!({"name": "enforcing", "kind": "pii", "hook_point": "output",
+                "detectors": [{"type": "email", "action": "mask"}],
+                "stream_processing_mode": "window", "window_size": 40, "window_overlap_size": 16}),
+            serde_json::json!({"name": "monitored", "kind": "keyword", "hook_point": "output",
+                "enforcement_mode": "monitor",
+                "patterns": [{"kind": "literal", "value": phrase}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
+            table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
+        }
+        let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+            &table,
+            None,
+            &aisix_guardrails::GuardrailEmbedderSlot::none(),
+        ));
+        for (at, tail) in (0..30).flat_map(|at| (0..12).map(move |tail| (at, tail))) {
+            let text = format!("{}{phrase} {}", "a ".repeat(at), "b ".repeat(tail));
+            let mut w = hold(Arc::clone(&chain));
+            let (mut hits, mut sent) = (Vec::new(), 0);
+            for c in text.chars() {
+                w.push(0, &c.to_string());
+                if w.due() {
+                    if let Some((_, h)) = w.scan_due("", 0, synth).await {
+                        hits.extend(h);
+                    }
+                    sent += w.release(|l| l.clone()).0[&0].bytes;
+                }
+            }
+            if let Some((_, h)) = w.scan_rest("", synth).await {
+                hits.extend(h);
+            }
+            // What the relay's segment pass reads: the text still held.
+            hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+            assert!(!hits.is_empty(), "missed at {at}/{tail}, {sent} bytes sent");
+        }
     }
 
     #[test]
