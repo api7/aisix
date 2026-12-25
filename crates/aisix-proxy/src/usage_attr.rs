@@ -180,16 +180,25 @@ pub(crate) fn terminal_monitor_hits(
 /// while `audit` holds each finding from the moment it was made. When every
 /// check returned, the two name the same findings. Called by every emitter on
 /// the event it built, whatever its status: a caller that leaves while a
-/// finished answer is being checked ends on a `200`.
+/// finished answer is being checked ends on a `200`. The mask counts of a
+/// request that succeeded are the handler's.
 pub(crate) fn report_findings(event: &mut UsageEvent, terminal: bool, audit: &GuardrailAudit) {
     if audit.is_none() || !terminal {
         return;
     }
     event.guardrail_monitor_hits = monitor_hits(audit);
-    // The handler's own count stands where it has one: a stream that restates
-    // its text masks it again, which the log sums and the handler does not.
+    if !is_failure_row(event) && !event.guardrail_blocked {
+        return;
+    }
+    // The handler dropped the counts of the pass that refused, whose masks the
+    // log has. On any other failure its own count stands where it has one: a
+    // stream that restates its text masks it again, which only the log sums.
+    let refused = event.guardrail_blocked;
     for (detector, n) in redaction_counts(&event.guardrail_enforced_hits) {
-        event.redacted_entity_counts.entry(detector).or_insert(n);
+        let count = event.redacted_entity_counts.entry(detector).or_insert(n);
+        if refused {
+            *count = (*count).max(n);
+        }
     }
 }
 
@@ -2501,6 +2510,48 @@ mod tests {
              An unset field reads as an unguarded request, so an emitter that skips it makes \
              the field unusable as a negative answer.",
         );
+    }
+
+    /// The counts of a refused request include the pass that refused it, for a
+    /// detector the handler had counted on the input too; a stream that broke
+    /// off keeps the handler's count, and a served one is left alone.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn mask_counts_come_off_the_log_only_where_the_handler_lost_them() {
+        let counted = |pairs: &[(&str, u32)]| -> crate::redact::RedactionCounts {
+            pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+        };
+        let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+        for (hook, detector, n) in [
+            ("input", "email", 1),
+            ("output", "email", 2),
+            ("output", "ip", 1),
+        ] {
+            let counts = counted(&[(detector, n)]);
+            log.record(
+                "g",
+                hook,
+                "masked",
+                None,
+                std::time::Duration::ZERO,
+                &counts,
+            );
+        }
+        let audit = Some(log);
+        for (status_code, guardrail_blocked, want) in [
+            // An MCP refusal answers 200.
+            (200, true, counted(&[("email", 3), ("ip", 1)])),
+            (499, false, counted(&[("email", 1), ("ip", 1)])),
+            (200, false, counted(&[("email", 1)])),
+        ] {
+            let mut event = UsageEvent::default();
+            event.status_code = status_code;
+            event.guardrail_blocked = guardrail_blocked;
+            event.redacted_entity_counts = counted(&[("email", 1)]);
+            event.guardrail_enforced_hits = enforced_hits(&audit);
+            report_findings(&mut event, true, &audit);
+            assert_eq!(event.redacted_entity_counts, want, "{status_code}");
+        }
     }
 
     /// Every emitter that threads its findings from the handler hands the
