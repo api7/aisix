@@ -1480,16 +1480,18 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         let admin_router = aisix_admin::build_router(admin_state);
 
         let admin_addr: std::net::SocketAddr = cfg.admin.addr.parse()?;
-        let admin_tls = cfg.admin.tls.clone();
+        // Bound here, not in the task, for the reason given at the metrics
+        // listener below.
+        let admin_listener = bind_listener(admin_addr)
+            .map_err(|e| anyhow::anyhow!("admin listener bind {admin_addr} failed: {e}"))?;
         Some(tokio::spawn(serve_http(
+            admin_listener,
             admin_addr,
             admin_router,
-            admin_tls,
+            cfg.admin.tls.clone(),
             downstream_idle_timeout,
             shutdown.clone(),
             "admin",
-            None,
-            None,
         )))
     } else {
         // Drop unused shared components so the compiler can see they
@@ -1513,14 +1515,12 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         if prom.enabled {
             let metrics_addr: std::net::SocketAddr = prom.addr.parse()?;
             // Fail boot loudly if the metrics port is unavailable, rather
-            // than silently serving no metrics until shutdown — the
-            // listener is spawned and only joined post-shutdown, so a
-            // swallowed bind error would leave the gateway looking healthy
-            // while every scrape gets connection-refused (the exact
-            // observability gap this listener exists to close). `serve_http`
-            // re-binds; the brief gap before re-bind is benign for a boot
-            // probe.
-            std::net::TcpListener::bind(metrics_addr)
+            // than leaving the gateway looking healthy while every scrape
+            // gets connection-refused: the task is only joined after
+            // shutdown. The task serves this very socket — released and
+            // bound again in the task, the address could go to another
+            // listener of this process in between.
+            let metrics_listener = bind_listener(metrics_addr)
                 .map_err(|e| anyhow::anyhow!("metrics listener bind {metrics_addr} failed: {e}"))?;
             let metrics_router = aisix_admin::metrics_router(
                 metrics.clone(),
@@ -1529,69 +1529,18 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 status_models_state,
             );
             Some(tokio::spawn(serve_http(
+                metrics_listener,
                 metrics_addr,
                 metrics_router,
                 None,
                 downstream_idle_timeout,
                 shutdown.clone(),
                 "metrics",
-                None,
-                None,
             )))
         } else {
             None
         }
     };
-
-    // Diagnostics listener (`GET /debug/pprof/heap`), loopback by default.
-    // Unlike the metrics listener a bind failure is not fatal: a second
-    // gateway on the same host network would otherwise refuse to start
-    // over a port it may never use.
-    let debug = &cfg.observability.debug;
-    if debug.enabled {
-        let debug_addr: std::net::SocketAddr = debug.addr.parse()?;
-        if !debug_addr.ip().is_loopback() {
-            tracing::warn!(
-                addr = %debug_addr,
-                "observability.debug.addr is not a loopback address; GET /debug/pprof/heap \
-                 is unauthenticated and costs seconds of CPU per request — restrict access \
-                 at the network layer"
-            );
-        }
-        match std::net::TcpListener::bind(debug_addr) {
-            Ok(probe) => {
-                drop(probe);
-                let router = aisix_admin::debug_router(
-                    metrics.clone(),
-                    aisix_obs::heap_profile::scratch_dir(
-                        &cfg.observability.heap_profiling.auto_dump,
-                    ),
-                );
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = serve_http(
-                        debug_addr,
-                        router,
-                        None,
-                        downstream_idle_timeout,
-                        shutdown,
-                        "debug",
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::error!(%error, "debug listener stopped");
-                    }
-                });
-            }
-            Err(error) => tracing::error!(
-                %error,
-                addr = %debug_addr,
-                "debug listener bind failed; heap profiles are unavailable over HTTP"
-            ),
-        }
-    }
 
     // Step 9: bind + serve the proxy, once a configuration has been
     // applied. Admin is handled above.
@@ -1630,15 +1579,79 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // address that is unusable, and certificate material that cannot be
     // loaded. Without this a typo'd cert path or an occupied port stops being
     // a boot failure and becomes an exit at an arbitrary later moment — or
-    // never, on a gateway still waiting for its first configuration. Same
-    // pattern, and the same benign re-bind gap, as the metrics listener's
-    // probe above.
-    for bind in &proxy_binds {
-        let addr = &bind.addr;
-        std::net::TcpListener::bind(addr)
+    // never, on a gateway still waiting for its first configuration.
+    //
+    // Unlike the listeners above, the probes are released again: a client
+    // must get connection refused until the gate opens, not a place in a
+    // backlog nobody accepts from. The admin and metrics listeners already
+    // hold their addresses, so sharing one with them always fails here.
+    //
+    // Overlapping proxy listeners (`0.0.0.0:P` and `127.0.0.1:P`) can share a
+    // port only through thread-per-core's `SO_REUSEPORT`. Without it their
+    // probes are held together, so the overlap fails here too.
+    let mut probes = Vec::new();
+    for ListenerBind { addr, .. } in &proxy_binds {
+        let probe = bind_listener(*addr)
             .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?;
+        if proxy_workers.is_none() {
+            probes.push(probe);
+        }
+    }
+    drop(probes);
+    for bind in &proxy_binds {
         if let Some(tls) = bind.tls.as_ref() {
             downstream_tls_acceptor(tls, &bind.tls_field).await?;
+        }
+    }
+
+    // Diagnostics listener (`GET /debug/pprof/heap`), loopback by default.
+    // Unlike the metrics listener a bind failure is not fatal: a second
+    // gateway on the same host network would otherwise refuse to start
+    // over a port it may never use.
+    let debug = &cfg.observability.debug;
+    if debug.enabled {
+        let debug_addr: std::net::SocketAddr = debug.addr.parse()?;
+        if !debug_addr.ip().is_loopback() {
+            tracing::warn!(
+                addr = %debug_addr,
+                "observability.debug.addr is not a loopback address; GET /debug/pprof/heap \
+                 is unauthenticated and costs seconds of CPU per request — restrict access \
+                 at the network layer"
+            );
+        }
+        // The proxy listeners bind only once the gate opens, so probe them
+        // again with this socket in place: on a shared address it is this
+        // listener that gives way. One at a time, because proxy listeners
+        // may overlap each other under thread-per-core.
+        let bound = bind_listener(debug_addr).and_then(|listener| {
+            for bind in &proxy_binds {
+                bind_listener(bind.addr)?;
+            }
+            Ok(listener)
+        });
+        match bound {
+            Ok(debug_listener) => {
+                let router = aisix_admin::debug_router(
+                    metrics.clone(),
+                    aisix_obs::heap_profile::scratch_dir(
+                        &cfg.observability.heap_profiling.auto_dump,
+                    ),
+                );
+                tokio::spawn(serve_http(
+                    debug_listener,
+                    debug_addr,
+                    router,
+                    None,
+                    downstream_idle_timeout,
+                    shutdown.clone(),
+                    "debug",
+                ));
+            }
+            Err(error) => tracing::error!(
+                %error,
+                addr = %debug_addr,
+                "debug listener bind failed; heap profiles are unavailable over HTTP"
+            ),
         }
     }
     let proxy_addrs = proxy_binds
@@ -2762,32 +2775,50 @@ async fn await_first_config(
 /// expose; and retiring a connection WITHOUT closing the listener needs
 /// the connection future (AISIX-Cloud#1395), which `axum_server` owns
 /// internally and only retires together with the listener.
-#[allow(clippy::too_many_arguments)]
+///
+/// This is the single-listener form behind the admin, metrics and debug
+/// surfaces. It takes a socket the boot path has already bound, and logs its
+/// own failure: the task it runs in is not joined before shutdown.
 async fn serve_http(
+    listener: std::net::TcpListener,
     addr: std::net::SocketAddr,
     router: axum::Router,
     tls: Option<aisix_core::TlsConfig>,
     idle_timeout: Option<Duration>,
     shutdown: ShutdownWatch,
     label: &'static str,
-    workers: Option<usize>,
-    drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
 ) -> anyhow::Result<()> {
-    serve_listeners(
-        vec![ListenerBind {
-            addr,
+    let served = async {
+        let tls = match tls {
+            Some(tls) => Some(downstream_tls_acceptor(&tls, &format!("{label}.tls")).await?),
+            None => None,
+        };
+        log_listening(addr, label, tls.is_some());
+        accept_loop(
+            listener,
+            router,
             tls,
-            tls_field: format!("{label}.tls"),
-        }],
-        router,
-        idle_timeout,
-        shutdown,
-        label,
-        workers,
-        drain,
-        None,
-    )
-    .await
+            idle_timeout,
+            shutdown,
+            label,
+            None,
+            None,
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = &served {
+        tracing::error!(%error, %addr, label, "listener stopped");
+    }
+    served
+}
+
+fn log_listening(addr: std::net::SocketAddr, label: &'static str, tls: bool) {
+    if tls {
+        tracing::info!(%addr, label, "aisix listening (https)");
+    } else {
+        tracing::info!(%addr, label, "aisix listening (http)");
+    }
 }
 
 /// One listener to bind: its address, its optional TLS material, and the
@@ -2804,8 +2835,8 @@ struct ListenerBind {
 /// One router and one application state across the set, so which port a
 /// request arrived on changes nothing but the scheme — that is what lets
 /// a deployment answer HTTPS and plaintext HTTP at the same time
-/// (`proxy.listeners`, AISIX-Cloud#1662). The admin and metrics surfaces
-/// pass a single element through [`serve_http`].
+/// (`proxy.listeners`, AISIX-Cloud#1662). The admin, metrics and debug
+/// surfaces go through [`serve_http`] instead.
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -2851,10 +2882,7 @@ async fn serve_listeners(
     for (addr, tls) in resolved {
         let listener = bind_listener(addr)
             .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-        match tls {
-            None => tracing::info!(%addr, label, "aisix listening (http)"),
-            Some(_) => tracing::info!(%addr, label, "aisix listening (https)"),
-        }
+        log_listening(addr, label, tls.is_some());
         listeners.push((listener, tls));
     }
 

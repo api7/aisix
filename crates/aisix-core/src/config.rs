@@ -2789,11 +2789,7 @@ impl Config {
             // on one address co-bind happily and the kernel then hands
             // each connection to whichever entry's accept loop it picks —
             // a port that answers TLS or plaintext at random when the two
-            // entries differ in `tls`. On the shared runtime it is an
-            // `EADDRINUSE` raised after the first-configuration gate,
-            // which is exactly the arbitrarily-late failure the boot probe
-            // exists to prevent (and the probe cannot see it either: it
-            // drops each socket before binding the next).
+            // entries differ in `tls`.
             if let Some(first) = bound.iter().position(|seen| *seen == addr) {
                 return Err(BootstrapError::Config(format!(
                     "proxy.listeners[{i}].addr {addr} is already bound by \
