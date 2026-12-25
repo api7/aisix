@@ -423,9 +423,9 @@ pub async fn messages(
                     },
                     guardrail_blocked,
                     applied_guardrails.clone(),
-                    // The checks may have found something before the failure.
-                    crate::usage_attr::redaction_counts(&crate::usage_attr::enforced_hits(&audit)),
-                    crate::usage_attr::monitor_hits(&audit),
+                    // Input masking may have fired before the failure.
+                    redaction_counts.clone(),
+                    monitor_hits.clone(),
                     None,
                     /* terminal */ true,
                     // Pre-dispatch failure: no upstream was contacted.
@@ -478,7 +478,6 @@ fn emit_failed_attempts_anthropic(
         .enumerate()
         .filter(|(_, a)| !a.success)
     {
-        let terminal = terminal_last && Some(i) == last_failed;
         let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
             .for_attempt(&rec.target_model_id);
         emit_anthropic_usage_event(
@@ -505,13 +504,12 @@ fn emit_failed_attempts_anthropic(
             AttemptInfo::from_record(rec),
             guardrail_blocked,
             applied_guardrails.to_vec(),
-            // Request-scoped, so on the terminal event only.
-            crate::usage_attr::redaction_counts(&crate::usage_attr::terminal_enforced_hits(
-                terminal, audit,
-            )),
-            crate::usage_attr::terminal_monitor_hits(terminal, audit),
+            // Failed attempts carry no per-request redaction detail; the
+            // terminal (winner / pre-dispatch) event does.
+            crate::redact::RedactionCounts::new(),
+            Vec::new(),
             None,
-            terminal,
+            /* terminal */ terminal_last && Some(i) == last_failed,
             // The record's own network-boundary fact: a rate-limit-refused
             // attempt never reached an upstream.
             /* dispatched */
@@ -4043,6 +4041,7 @@ fn emit_anthropic_usage_event(
     // Handler label "messages" — Anthropic /v1/messages inbound
     // path. Bucketed prometheus counter (#408).
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     // The metric code below still reads `event`, so the chokepoint gets
     // its own copy (it stamps `trace_id` on the emitted one).

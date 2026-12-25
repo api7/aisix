@@ -8407,6 +8407,7 @@ impl RouteTelemetry {
         };
         crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
         crate::usage_attr::apply_caller_identity(&mut event, self.jwt.as_ref(), &self.caller);
+        crate::usage_attr::report_findings(&mut event, true, &self.audit);
         if self.anonymous {
             event.auth_type = "anonymous".to_string();
         }

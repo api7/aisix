@@ -555,9 +555,9 @@ pub async fn responses(
                         ..Default::default()
                     },
                     guardrail_blocked,
-                    // The checks may have found something before the failure.
-                    crate::usage_attr::redaction_counts(&crate::usage_attr::enforced_hits(&audit)),
-                    crate::usage_attr::monitor_hits(&audit),
+                    // Input masking may have fired before the failure.
+                    redaction_counts.clone(),
+                    monitor_hits.clone(),
                     None,
                     /* terminal */ true,
                     // Pre-dispatch failure: no upstream contacted.
@@ -5452,6 +5452,7 @@ fn emit_usage_event(
         .completion_tokens
         .saturating_sub(event.completion_tokens);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     crate::usage_attr::emit_usage(
         state,
@@ -5611,6 +5612,7 @@ fn emit_zero_token_event(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     crate::usage_attr::emit_usage(
         state,
@@ -5654,7 +5656,6 @@ fn emit_failed_attempts(
         .enumerate()
         .filter(|(_, a)| !a.success)
     {
-        let terminal = terminal_last && Some(i) == last_failed;
         emit_zero_token_event(
             state,
             snap,
@@ -5670,13 +5671,12 @@ fn emit_failed_attempts(
             client,
             AttemptInfo::from_record(rec),
             guardrail_blocked,
-            // Request-scoped, so on the terminal event only.
-            crate::usage_attr::redaction_counts(&crate::usage_attr::terminal_enforced_hits(
-                terminal, audit,
-            )),
-            crate::usage_attr::terminal_monitor_hits(terminal, audit),
+            // Failed attempts carry no per-request redaction detail; the
+            // terminal event does.
+            crate::redact::RedactionCounts::new(),
+            Vec::new(),
             None,
-            terminal,
+            /* terminal */ terminal_last && Some(i) == last_failed,
             // The record's own network-boundary fact: a rate-limit-refused
             // attempt never reached an upstream.
             /* dispatched */

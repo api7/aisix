@@ -1493,6 +1493,7 @@ fn emit_a2a_usage_counted(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    crate::usage_attr::report_findings(&mut event, true, &call.guardrail_audit);
     if let Some(agent) = call.metric_agent.as_deref() {
         state.metrics.record_a2a_call(
             aisix_obs::A2aLabels {

@@ -1763,6 +1763,7 @@ async fn run_session(
     }
     crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    crate::usage_attr::report_findings(&mut event, true, &audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(&snap, &event.requested_model).into_owned();
     let content = refusal_frame

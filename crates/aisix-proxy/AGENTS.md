@@ -178,7 +178,8 @@ What the checks FOUND — enforced hits, monitor hits,
 checks ran once, so the request's terminal event carries it and a superseded
 attempt or a non-terminal ensemble row never does. A failed or cancelled
 request reads all of it off the log, because the values a check returned are
-gone with the dispatch frame; that works only for a chain resolved through
+gone with the dispatch frame: an emitter calls
+`usage_attr::report_findings` on the event it built. That works only for a chain resolved through
 `ProxyState::resolve_guardrails` (or `resolve_output_guardrails`), never
 `guardrail_index` directly.
 

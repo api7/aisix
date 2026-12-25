@@ -726,6 +726,7 @@ impl Task {
         };
         usage::apply_pk_telemetry(&mut event, &pk);
         usage::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+        crate::usage_attr::report_findings(&mut event, true, &self.audit);
         usage::emit_usage(
             state,
             &snap,

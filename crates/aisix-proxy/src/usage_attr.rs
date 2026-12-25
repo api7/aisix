@@ -172,6 +172,27 @@ pub(crate) fn terminal_monitor_hits(
     }
 }
 
+/// Make a request's terminal event report every finding its checks recorded.
+///
+/// A handler fills `guardrail_monitor_hits` and `redacted_entity_counts` from
+/// what the checks returned to it. A refusal, an upstream failure or a caller
+/// that leaves mid-check ends the request before some of that is returned,
+/// while `audit` holds each finding from the moment it was made. When every
+/// check returned, the two name the same findings. Called by every emitter on the event
+/// it built, whatever its status: a caller that leaves while a finished
+/// answer is being checked ends on a `200`.
+pub(crate) fn report_findings(event: &mut UsageEvent, terminal: bool, audit: &GuardrailAudit) {
+    if audit.is_none() || !terminal {
+        return;
+    }
+    event.guardrail_monitor_hits = monitor_hits(audit);
+    // The handler's own count stands where it has one: a stream that restates
+    // its text masks it again, which the log sums and the handler does not.
+    for (detector, n) in redaction_counts(&event.guardrail_enforced_hits) {
+        event.redacted_entity_counts.entry(detector).or_insert(n);
+    }
+}
+
 /// Stamp how the caller established its principal onto a usage event.
 ///
 /// The ordinary credential path leaves the field empty (the shape on the
@@ -2479,6 +2500,33 @@ mod tests {
              `{EXEMPT} <why>` comment saying they have no guardrail chain: {missing:?}\n\
              An unset field reads as an unguarded request, so an emitter that skips it makes \
              the field unusable as a negative answer.",
+        );
+    }
+
+    /// Every emitter that threads its findings from the handler hands the
+    /// event to [`report_findings`]: one that forgot it loses what a
+    /// check found before a refusal or a disconnect.
+    #[test]
+    fn every_emitter_reports_what_the_audit_log_holds() {
+        // These read the findings off the audit logs they were handed.
+        const READS_THE_LOG: [&str; 3] = ["cancel.rs:", "jobs.rs:", "usage_attr.rs:"];
+        let literals = usage_event_literals_in_context();
+        let checked: Vec<_> = literals
+            .iter()
+            .filter(|(site, block, _)| {
+                !READS_THE_LOG.iter().any(|f| site.starts_with(f))
+                    && !block.contains("NO-GUARDRAIL-CHAIN:")
+            })
+            .collect();
+        assert!(checked.len() >= 15, "the scan found only {}", checked.len());
+        let missing: Vec<&str> = checked
+            .iter()
+            .filter(|(_, _, rest)| !rest.contains("report_findings("))
+            .map(|(site, _, _)| site.as_str())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these UsageEvent literals are never handed to report_findings: {missing:?}"
         );
     }
 

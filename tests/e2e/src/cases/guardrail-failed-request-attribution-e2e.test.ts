@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -65,7 +65,11 @@ describe("guardrail attribution on failed requests", () => {
   let notFound: OpenAiUpstream | undefined;
   let failing: OpenAiUpstream | undefined;
   let refused: OpenAiUpstream | undefined;
+  let refusedText: OpenAiUpstream | undefined;
+  let refusedResponse: OpenAiUpstream | undefined;
   let slow: OpenAiUpstream | undefined;
+  let answering: OpenAiUpstream | undefined;
+  let silent: OpenAiUpstream | undefined;
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -77,7 +81,44 @@ describe("guardrail attribution on failed requests", () => {
     notFound = await startOpenAiUpstream({ status: 404, errorBody });
     failing = await startOpenAiUpstream({ status: 500, errorBody });
     refused = await startOpenAiUpstream({ nonStreamBody: completion(REFUSED_ANSWER) });
+    refusedText = await startOpenAiUpstream({
+      nonStreamBody: {
+        ...completion(""),
+        object: "text_completion",
+        choices: [{ index: 0, text: REFUSED_ANSWER, finish_reason: "stop" }],
+      },
+    });
+    refusedResponse = await startOpenAiUpstream({
+      nonStreamBody: {
+        id: "resp_fa",
+        object: "response",
+        status: "completed",
+        model: "gpt-4o-mini",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: REFUSED_ANSWER }],
+          },
+        ],
+        usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+      },
+    });
     slow = await startOpenAiUpstream({ responseDelayMs: 30_000, streamEvents: ["[DONE]"] });
+
+    silent = await startOpenAiUpstream({ responseDelayMs: 30_000 });
+    answering = await startOpenAiUpstream({
+      streamEvents: [
+        JSON.stringify({
+          ...completion(""),
+          object: "chat.completion.chunk",
+          choices: [
+            { index: 0, delta: { role: "assistant", content: "ask sam@example.com" }, finish_reason: "stop" },
+          ],
+        }),
+        "[DONE]",
+      ],
+    });
 
     app = await spawnApp({
       extraEnv: { SLS_CRED_MOCK_AK_ID: "mock-akid", SLS_CRED_MOCK_AK_SECRET: "mock-secret" },
@@ -116,7 +157,20 @@ describe("guardrail attribution on failed requests", () => {
     );
     await direct(["fa-target-a", "fa-target-b"], failing);
     await direct(["fa-out-chat", "fa-out-messages", "fa-panel", "fa-judge"], refused);
+    await direct(["fa-out-completions"], refusedText);
+    await direct(["fa-out-responses"], refusedResponse);
     const slowKey = await direct(["fa-cancel"], slow);
+    const answeringKey = await seed.createProviderKey({
+      display_name: "fa-held-pk",
+      api_key: "sk-mock",
+      api_base: `${answering.baseUrl}/v1`,
+    });
+    const held = await seed.createModel({
+      display_name: "fa-held",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: answeringKey.id,
+    });
     await seed.createModel({
       display_name: "fa-group",
       routing: {
@@ -152,6 +206,34 @@ describe("guardrail attribution on failed requests", () => {
       detectors: [],
       custom_patterns: [{ name: "account", regex: "acct-\\d+", action: "mask" }],
     });
+    // On one model's answers: a local check in monitor mode, then a service
+    // that does not reply before the caller is gone.
+    for (const row of [
+      {
+        name: "fa-monitor-out",
+        enforcement_mode: "monitor",
+        kind: "pii",
+        detectors: [{ type: "email", action: "mask" }],
+      },
+      {
+        name: "fa-slow-service",
+        kind: "lakera",
+        endpoint: silent.baseUrl,
+        api_key: "sk-mock",
+        timeout_ms: 30_000,
+      },
+    ]) {
+      const guardrail = await seed.createGuardrail(
+        { enabled: true, hook_point: "output", ...row },
+        { attach: false },
+      );
+      await seed.update("guardrail_attachments", randomUUID(), {
+        guardrail_id: guardrail.id,
+        scope_type: "model",
+        scope_id: held.id,
+        priority: row.name === "fa-monitor-out" ? 100 : 200,
+      });
+    }
     await seed.createGuardrail({
       name: "fa-refuse",
       enabled: true,
@@ -183,7 +265,11 @@ describe("guardrail attribution on failed requests", () => {
     await notFound?.close();
     await failing?.close();
     await refused?.close();
+    await refusedText?.close();
+    await refusedResponse?.close();
     await slow?.close();
+    await answering?.close();
+    await silent?.close();
     await sls?.close();
   });
 
@@ -289,6 +375,8 @@ describe("guardrail attribution on failed requests", () => {
     for (const [model, path, body] of [
       ["fa-out-chat", "/v1/chat/completions", { messages }],
       ["fa-out-messages", "/v1/messages", { messages, max_tokens: 16 }],
+      ["fa-out-completions", "/v1/completions", { prompt: TEXT }],
+      ["fa-out-responses", "/v1/responses", { input: TEXT }],
     ] as const) {
       const res = await post(path, { model, ...body });
       expect(res.status, await res.text()).toBe(422);
@@ -326,5 +414,31 @@ describe("guardrail attribution on failed requests", () => {
       { guardrail_name: "fa-mask", action: "masked", counts: { account: 1 } },
     ]);
     expect(row.get("applied_guardrails")).toContain("pii");
+  });
+
+  test.concurrent("the caller leaves while the streamed answer is checked", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const controller = new AbortController();
+    const res = await post(
+      "/v1/chat/completions",
+      { model: "fa-held", messages, stream: true },
+      { signal: controller.signal },
+    );
+    expect(res.status).toBe(200);
+    const reading = res.text();
+    for (let i = 0; i < 400 && silent!.receivedRequests.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(silent!.receivedRequests.length, "the service was never asked").toBeGreaterThan(0);
+    controller.abort();
+    await expect(reading).rejects.toThrow();
+
+    const [row] = await rowsOf(byModel("fa-held"), 1);
+    // What the first output check had found is kept, beside the input hit.
+    expect(parsed(row, "guardrail_monitor_hits")).toMatchObject([
+      { guardrail_name: "fa-monitor", hook: "input", action: "would_mask" },
+      { guardrail_name: "fa-monitor-out", hook: "output", action: "would_mask" },
+    ]);
+    expect(parsed(row, "redacted_entity_counts")).toEqual({ account: 1 });
   });
 });

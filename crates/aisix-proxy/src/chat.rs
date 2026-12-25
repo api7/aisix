@@ -761,12 +761,10 @@ pub(crate) async fn serve(
                             // The chain governed the request even though it
                             // ultimately blocked on the output filter.
                             applied_guardrails: applied_guardrails.clone(),
-                            // Both hooks ran; the output one's findings left
-                            // `dispatch` with the block, so read the audit.
-                            redacted_entity_counts: crate::usage_attr::redaction_counts(
-                                &crate::usage_attr::enforced_hits(&audit),
-                            ),
-                            guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
+                            // Input-side masking happened before the output
+                            // block — the audit trail keeps it.
+                            redacted_entity_counts: redaction_counts.clone(),
+                            guardrail_monitor_hits: monitor_hits.clone(),
                         },
                         guardrail_blocked,
                         &client,
@@ -809,13 +807,9 @@ pub(crate) async fn serve(
                             // the resolved guardrail chain (empty if it failed
                             // before resolution).
                             applied_guardrails: applied_guardrails.clone(),
-                            // The checks may have found something before the
-                            // failure — on a refused cached or ensemble
-                            // answer, the output ones too.
-                            redacted_entity_counts: crate::usage_attr::redaction_counts(
-                                &crate::usage_attr::enforced_hits(&audit),
-                            ),
-                            guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
+                            // Input masking may have fired before the failure.
+                            redacted_entity_counts: redaction_counts.clone(),
+                            guardrail_monitor_hits: monitor_hits.clone(),
                             // Read off the audit handle rather than
                             // `dispatch`'s local: a failure unwinds through
                             // `DispatchFailure`, which never carried the
@@ -5274,6 +5268,7 @@ fn emit_usage_event(
     event.reasoning_unfolded_from_completion =
         completion_tokens.saturating_sub(event.completion_tokens);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     // Handler label "chat" matches the documented enumeration for
     // `aisix_usage_events_emitted_total` (#408). Keep `&'static str`
     // so prometheus cardinality stays bounded. Both emit legs (CP sink +
@@ -5497,7 +5492,6 @@ fn emit_failed_attempts(
 ) {
     let last_failed = attempts.iter().rposition(|a| !a.success);
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
-        let terminal = terminal_last && Some(i) == last_failed;
         // Each failed attempt hit its own target, hence its own key.
         let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
             .for_attempt(&rec.target_model_id)
@@ -5527,16 +5521,12 @@ fn emit_failed_attempts(
                 // bypass is a request-scoped fact and every attempt of a
                 // request that failed open went upstream unscreened.
                 bypass_reason: crate::usage_attr::bypass_reason(audit),
-                redacted_entity_counts: crate::usage_attr::redaction_counts(
-                    &crate::usage_attr::terminal_enforced_hits(terminal, audit),
-                ),
-                guardrail_monitor_hits: crate::usage_attr::terminal_monitor_hits(terminal, audit),
                 ..UsageExtras::default()
             },
             /* guardrail_blocked */ false,
             client,
             None,
-            terminal,
+            /* terminal */ terminal_last && Some(i) == last_failed,
             // The record's own network-boundary fact: a rate-limit-refused
             // attempt never reached an upstream.
             /* dispatched */
