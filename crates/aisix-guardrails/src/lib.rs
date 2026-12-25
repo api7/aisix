@@ -43,6 +43,8 @@ mod pii;
 mod presidio;
 #[cfg(feature = "azure-content-safety")]
 mod prompt_shield;
+#[cfg(feature = "aliyun-text-moderation")]
+mod replaced;
 mod rewrite;
 mod semantic;
 #[cfg(feature = "azure-content-safety")]

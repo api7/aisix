@@ -512,12 +512,12 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
 
   test("each masked value is counted, not each text or call", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    const messages = ["a", "b"].map((who) => ({ role: "user", content: `${who}: ${EMAIL}` }));
+    const messages = [`a: ${EMAIL}`, `b: ${EMAIL} or ${EMAIL}`].map((content) => ({ role: "user", content }));
     const res = await post("/v1/chat/completions", JSON.stringify({ model: "chat-counted", messages }));
     expect(res.status, res.text).toBe(200);
     expect(res.sent[0]).not.toContain(EMAIL);
     const log = await event(res.requestId);
-    expect(JSON.parse(log.get("redacted_entity_counts")!)).toEqual({ "1786": 2 });
+    expect(JSON.parse(log.get("redacted_entity_counts")!)).toEqual({ "1786": 3 });
   });
 
   test("a mask that changes nothing is recorded nowhere", async (ctx) => {

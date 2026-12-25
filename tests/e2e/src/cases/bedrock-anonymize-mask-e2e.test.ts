@@ -106,7 +106,10 @@ async function startMockBedrock(): Promise<MockBedrock> {
 
       const anonymizedAssessment = {
         sensitiveInformationPolicy: {
-          piiEntities: [{ match: EMAIL, type: "EMAIL", action: "ANONYMIZED" }],
+          // One entry per occurrence, over all blocks.
+          piiEntities: (texts.join("\n").match(EMAIL_RE) ?? ["TOGETHER"]).map((match) => ({
+            match, type: "EMAIL", action: "ANONYMIZED",
+          })),
           regexes: [],
         },
       };
