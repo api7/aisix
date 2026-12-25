@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { planShards } from "./shard-plan.js";
+import { longestFirst, planShards } from "./shard-plan.js";
 
 const files = Array.from({ length: 41 }, (_, i) => `src/cases/f${i}.test.ts`);
 const timings = Object.fromEntries(files.map((f, i) => [f, ((i * 7919) % 13) * 1000 + 500]));
@@ -30,5 +30,13 @@ describe("e2e shard plan", () => {
     expect(Math.max(...loads) - Math.min(...loads)).toBeLessThanOrEqual(
       Math.max(...Object.values(timings)),
     );
+  });
+
+  test("starts files with no timing first, spread over the shards", () => {
+    const added = ["src/cases/new-a.test.ts", "src/cases/new-b.test.ts"];
+    const all = [...files, ...added];
+    expect(longestFirst(all, timings).slice(0, 2)).toEqual(added);
+    const holding = planShards(all, timings, 4).filter((shard) => shard.some((f) => added.includes(f)));
+    expect(holding).toHaveLength(2);
   });
 });
