@@ -6,7 +6,6 @@
 set -euo pipefail
 
 retry="$(dirname "$0")/registry-retry.sh"
-ETCD_IMAGE=ghcr.io/api7/etcd:v3.5.18
 REDIS_IMAGE=redis:7-alpine
 
 # Up to 30 s for "$@" to succeed.
@@ -29,8 +28,9 @@ wait_for() {
 # The second issues JWT tokens with a lifetime short enough for a test to sit
 # out a real expiry. It is a cluster of its own so that neither that lifetime,
 # nor the auth-store changes those tests make, can reach the first.
+# Their image is the one the job's `etcd` service container runs, so it is
+# already on the runner and needs no pull.
 start_auth_etcds() {
-  "$retry" docker pull "$ETCD_IMAGE"
   # Signing key for the JWT cluster below. Generated per run and thrown away
   # with the runner: it authenticates nothing outside this job.
   mkdir -p /tmp/etcd-jwt
@@ -40,7 +40,7 @@ start_auth_etcds() {
     local name=$1 client=$2 peer=$3
     shift 3
     docker run -d --name "$name" -p "$client:$client" -v /tmp/etcd-jwt:/keys \
-      "$ETCD_IMAGE" \
+      ghcr.io/api7/etcd:v3.5.18 \
       /usr/local/bin/etcd --name "$name" "$@" \
       --listen-client-urls "http://0.0.0.0:$client" \
       --advertise-client-urls "http://127.0.0.1:$client" \

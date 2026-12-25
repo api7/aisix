@@ -25,7 +25,8 @@ const execFile = promisify(execFileCb);
 
 const REPO_ROOT = join(process.cwd(), "..", "..");
 const BINARY = process.env.AISIX_BIN ?? join(REPO_ROOT, "target", "debug", "aisix");
-const IMAGE_BUILD_TIMEOUT_MS = 300_000;
+// Up to 14 minutes of registry-retry.sh, then the build.
+const IMAGE_SETUP_TIMEOUT_MS = 1_140_000;
 
 const PR_GET_AUXV = 0x41555856;
 const EINVAL = 22;
@@ -149,7 +150,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     gatewayPid = await inContainer(
       'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = aisix ] && echo "${p#/proc/}"; done; true',
     );
-  }, IMAGE_BUILD_TIMEOUT_MS);
+  }, IMAGE_SETUP_TIMEOUT_MS);
 
   afterAll(async () => {
     if (dir === undefined) return;
