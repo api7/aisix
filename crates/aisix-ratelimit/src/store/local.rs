@@ -259,12 +259,21 @@ impl<C: Clock> LocalStore<C> {
             .clone()
     }
 
-    fn maybe_sweep(&self, now: u64) {
-        let tick = self.sweep_ops.fetch_add(1, Ordering::Relaxed) + 1;
+    fn maybe_sweep_with(&self, now: impl FnOnce() -> u64) {
+        let tick = self
+            .sweep_ops
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         if tick.is_multiple_of(SWEEP_OP_INTERVAL) {
             let idx = self.sweep_cursor.fetch_add(1, Ordering::Relaxed) % NUM_SWEEP_PARTITIONS;
-            self.sweep_partition(idx, now);
+            if !self.partitions[idx].is_empty() {
+                self.sweep_partition(idx, now());
+            }
         }
+    }
+
+    fn maybe_sweep(&self, now: u64) {
+        self.maybe_sweep_with(|| now);
     }
 
     fn sweep_partition(&self, idx: usize, now: u64) {
@@ -400,13 +409,7 @@ impl<C: Clock> RateStore for LocalStore<C> {
             let mut s = state.lock();
             s.in_flight = s.in_flight.saturating_sub(1);
         }
-        let tick = self.sweep_ops.fetch_add(1, Ordering::Relaxed) + 1;
-        if tick.is_multiple_of(SWEEP_OP_INTERVAL) {
-            let idx = self.sweep_cursor.fetch_add(1, Ordering::Relaxed) % NUM_SWEEP_PARTITIONS;
-            if !self.partitions[idx].is_empty() {
-                self.sweep_partition(idx, self.clock.unix_secs());
-            }
-        }
+        self.maybe_sweep_with(|| self.clock.unix_secs());
     }
 
     fn add_tokens(&self, key: &str, tokens: u64, window_type: RateLimitWindowType) {
@@ -429,7 +432,26 @@ impl<C: Clock> RateStore for LocalStore<C> {
 
     async fn peek(&self, key: &str, limits: &RateLimit) -> Option<RateLimitStatus> {
         let now = self.clock.unix_secs();
-        let state = self.get_existing(key)?;
+        let Some(state) = self.get_existing(key) else {
+            if limits.is_unrestricted() {
+                return None;
+            }
+            let reset_secs = if limits.window_type.is_sliding() {
+                0
+            } else {
+                MINUTE_SECS - (now % MINUTE_SECS)
+            };
+            return Some(RateLimitStatus {
+                rpm_limit: limits.rpm,
+                rpm_used: 0,
+                rpm_reset_secs: reset_secs,
+                tpm_limit: limits.tpm,
+                tpm_used: 0,
+                tpm_reset_secs: reset_secs,
+                concurrency_limit: limits.concurrency,
+                in_flight: 0,
+            });
+        };
         let mut s = state.lock();
 
         let in_flight = s.in_flight;
@@ -562,7 +584,8 @@ mod tests {
         assert_eq!(store.local_key_count(), Some(3));
         assert!(store.get_existing("fixed-rps").is_none());
 
-        // Exact 24h boundary (T0 + 86_400): fixed-rpd rolled to next day and is
+        // Exact 24h boundary (T0 + 86_400) AND last second of the 25th hourly
+        // sub-bucket (T0 + 89_999): fixed-rpd rolled to next day and is
         // reclaimed, while sliding-rpd's oldest hourly sub-bucket [T0, T0+3600)
         // STILL participates in the 25-bucket rolling sum until T0 + 90_000!
         clock.set(T0 + DAY_SECS);
@@ -572,9 +595,17 @@ mod tests {
             store.get_existing("sliding-rpd").is_some(),
             "25-bucket daily sliding window must not reclaim at exact 24h boundary"
         );
+        clock.set(T0 + DAY_SECS + HOUR_SECS - 1);
+        store.sweep_expired();
+        assert!(
+            store.get_existing("sliding-rpd").is_some(),
+            "25-bucket daily sliding window must survive through the end of the 25th sub-bucket"
+        );
         assert!(store.get_existing("in-flight-stream").is_some());
 
-        // Clock rollback before window_start keeps non-zero windows conservative.
+        // Clock rollback before window_start / slot_start keeps non-zero fixed
+        // and sliding windows conservative.
+        clock.set(T0 + DAY_SECS);
         store
             .acquire(
                 "rollback-guard",
@@ -590,10 +621,12 @@ mod tests {
         clock.set(T0);
         store.sweep_expired();
         assert!(store.get_existing("rollback-guard").is_some());
+        assert!(store.get_existing("sliding-rpd").is_some());
 
-        // Past 25h (T0 + DAY_SECS + HOUR_SECS = T0 + 90_000): sliding-rpd and
-        // rollback-guard expire, while in-flight-stream (26h!) stays protected.
-        clock.set(T0 + DAY_SECS + 2 * HOUR_SECS);
+        // Exact 25h boundary (T0 + DAY_SECS + HOUR_SECS = T0 + 90_000): both
+        // sliding-rpd ([T0, T0+3600)) and rollback-guard ([T0+86400, T0+90000))
+        // expire and reclaim, while in-flight-stream stays protected.
+        clock.set(T0 + DAY_SECS + HOUR_SECS);
         store.sweep_expired();
         assert!(store.get_existing("sliding-rpd").is_none());
         assert!(store.get_existing("rollback-guard").is_none());
@@ -636,8 +669,20 @@ mod tests {
             "same-day TPD consumption must survive after TPM window rolls"
         );
 
-        // Read-only check_tokens on an unknown key enforces zero limits without
-        // inserting an empty entry into the map.
+        // Read-only check_tokens and peek on an absent/reclaimed key enforce
+        // limits and report headroom without inserting an empty entry.
+        let positive_tpm = RateLimit {
+            tpm: Some(100),
+            ..RateLimit::default()
+        };
+        assert!(store
+            .check_tokens("never-seen", &positive_tpm)
+            .await
+            .is_ok());
+        let peeked = store.peek("never-seen", &positive_tpm).await.unwrap();
+        assert_eq!(peeked.tpm_remaining(), Some(100));
+        assert!(store.get_existing("never-seen").is_none());
+
         let zero_tpm = RateLimit {
             tpm: Some(0),
             ..RateLimit::default()
