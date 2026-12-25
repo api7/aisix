@@ -108,7 +108,8 @@ export async function startMaskServices(): Promise<MaskServices> {
     }
     const { content } = JSON.parse(new URLSearchParams(raw).get("ServiceParameters") ?? "{}") as { content: string };
     calls.push({ kind: "aliyun_ai_guardrail", path, texts: [content] });
-    const found = emails(content).map((m) => m[0]);
+    // The service lists a value once, however often the text has it.
+    const found = [...new Set(emails(content).map((m) => m[0]))];
     const suggestion = content.includes(BLOCK_WORD) ? "block" : found.length > 0 ? "mask" : "pass";
     const detail = {
       Type: "sensitiveData", Level: "S2", Suggestion: suggestion,

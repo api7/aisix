@@ -97,7 +97,8 @@ export async function startAigMock(opts: AigMockOptions = {}): Promise<AigMock> 
                         Desensitization: content
                           .replaceAll(MASK_MARKER, "[MASKED]")
                           .replaceAll(SESSION_MASK_MARKER, "[MASKED]"),
-                        SensitiveData: [MASK_MARKER],
+                        // Each distinct value once, however often it occurs.
+                        SensitiveData: [MASK_MARKER, SESSION_MASK_MARKER].filter((m) => content.includes(m)),
                       },
                 },
               ],
