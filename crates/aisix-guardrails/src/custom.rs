@@ -23,7 +23,8 @@
 //! those as they came. Changing a parameter name or a number refuses the
 //! request or response; a changed tool name is forwarded as it was. On a
 //! call site that offers one text, `ctx.text` is that text and the names and
-//! numbers are part of it.
+//! numbers are part of it. `ctx.messages` leaves the name, the parameter
+//! names and the numbers out, so its last entry is the latest message.
 //!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
@@ -318,23 +319,49 @@ impl CustomGuardrail {
     }
 
     /// Run a hook at a call site that CAN write rewritten text back.
-    async fn run_segment_hook(
+    ///
+    /// `marks[i]` says what `texts[i]` is, where the caller knows: a tool
+    /// call's names and numbers are no message of their own, so
+    /// `ctx.messages` leaves them out.
+    async fn moderate(
         &self,
-        func: &str,
         texts: &[String],
-        hook: &'static str,
+        marks: Option<&[SegmentMark]>,
+        input: bool,
         model: Option<&str>,
-        fail_open: bool,
     ) -> SegmentsOutcome {
+        use crate::SegmentRole::{Label, ScanOnly};
         // The response side is the assistant's, as `check_output` says.
-        let role = if hook == "output" {
-            aisix_gateway::Role::Assistant
+        let (func, hook, want, role, fail_open) = if input {
+            (
+                "checkInput",
+                "input",
+                GuardrailHookPoint::Input,
+                aisix_gateway::Role::User,
+                self.fail_open,
+            )
         } else {
-            aisix_gateway::Role::User
+            (
+                "checkOutput",
+                "output",
+                GuardrailHookPoint::Output,
+                aisix_gateway::Role::Assistant,
+                self.output_fail_open,
+            )
+        };
+        if !self.hook_enabled(want) {
+            return SegmentsOutcome::allow();
+        }
+        let is_message = |i: usize| {
+            marks
+                .and_then(|marks| marks.get(i))
+                .is_none_or(|mark| !matches!(mark.role, Label | ScanOnly))
         };
         let messages: Vec<ScriptMessage> = texts
             .iter()
-            .map(|t| ScriptMessage {
+            .enumerate()
+            .filter(|(i, _)| is_message(*i))
+            .map(|(_, t)| ScriptMessage {
                 role,
                 text: t.clone(),
             })
@@ -733,11 +760,7 @@ impl Guardrail for CustomGuardrail {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return SegmentsOutcome::allow();
-        }
-        self.run_segment_hook("checkInput", texts, "input", model, self.fail_open)
-            .await
+        self.moderate(texts, None, true, model).await
     }
 
     /// The default, with the slots recounted once the unwritable ones are
@@ -749,12 +772,10 @@ impl Guardrail for CustomGuardrail {
         input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        let outcome = if input {
-            self.moderate_input_segments_for_model(texts, model).await
-        } else {
-            self.moderate_output_segments(texts).await
-        };
-        let mut outcome = outcome.settle_unwritable(texts, marks, input, self.name());
+        let mut outcome = self
+            .moderate(texts, Some(marks), input, model)
+            .await
+            .settle_unwritable(texts, marks, input, self.name());
         if let Some(masked) = &outcome.masked {
             outcome.counts = changed_counts(masked, texts);
         }
@@ -762,11 +783,7 @@ impl Guardrail for CustomGuardrail {
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        if !self.hook_enabled(GuardrailHookPoint::Output) {
-            return SegmentsOutcome::allow();
-        }
-        self.run_segment_hook("checkOutput", texts, "output", None, self.output_fail_open)
-            .await
+        self.moderate(texts, None, false, None).await
     }
 
     fn rewrites_stream_window(&self) -> bool {
@@ -1921,6 +1938,31 @@ mod tests {
         );
         assert_eq!(outcome.counts.get("custom"), Some(&1));
         assert!(!outcome.counts.contains_key("US_SSN"));
+    }
+
+    #[tokio::test]
+    async fn messages_leave_out_what_a_mask_cannot_rewrite() {
+        use crate::SegmentRole::{Label, Rewritable, ScanOnly};
+        let cfg = config(
+            "const f = (ctx) => {
+               const want = ['the latest message', 'the latest message,4711,lookup'];
+               const got = [ctx.messages.map(m => m.text).join(), ctx.segments.join()];
+               return got.join('|') === want.join('|') && ctx.text === ctx.segments.join('\\n')
+                 ? { action: 'none' } : { action: 'block' };
+             };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["the latest message", "4711", "lookup"].map(str::to_owned);
+        let marks = [Rewritable, Label, ScanOnly].map(|role| SegmentMark {
+            role,
+            in_latest_turn: true,
+        });
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
     }
 
     #[tokio::test]

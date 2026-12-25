@@ -95,6 +95,17 @@ const rows = (presidioUrl: string): Row[] =>
     ] satisfies Row[];
   });
 
+// The conversation ends with the tool's answer, "ok".
+const lastMessageRow: Row = {
+  id: "custom-last-message-input",
+  rule: "name",
+  hook: "input",
+  config: {
+    kind: "custom",
+    timeout_ms: 5000,
+    script: script(`return ctx.messages[ctx.messages.length - 1].text === "ok" ? { action: "none" } : { action: "block" };`),
+  },
+};
 const wrapperRows: Row[] = ["window", "buffer_full", "monitor"].map((mode) => ({
   id: `custom-wrapper-${mode}`,
   rule: "name",
@@ -400,7 +411,7 @@ describe("text-by-text guardrails read tool-call arguments", () => {
       anthropic: await seed.createProviderKey({ display_name: "sk-anthropic", provider: "anthropic", adapter: "anthropic", api_key: "sk-ant-mock", api_base: base }),
       gemini: await seed.createProviderKey({ display_name: "sk-gemini", api_key: "sk-mock", api_base: `${base}/v1beta`, apis: { gemini: {} } }),
     };
-    for (const row of [...rows(base), ...wrapperRows]) {
+    for (const row of [...rows(base), ...wrapperRows, lastMessageRow]) {
       const guardrail = await seed.createGuardrail(
         { name: row.id, enabled: true, hook_point: row.hook, ...(row.monitor ? { enforcement_mode: "monitor" } : {}), ...row.config },
         { attach: false },
@@ -555,6 +566,15 @@ describe("text-by-text guardrails read tool-call arguments", () => {
         expect(upstreamBody.includes("[X]")).toBe(row.rule === "mask-string");
       });
     }
+  }
+
+  for (const surface of SURFACES.filter((s) => s.output.includes("buffered"))) {
+    test(`${surface.name} input: the last entry of ctx.messages is the latest message`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const model = `${surface.name}.${lastMessageRow.id}`;
+      const res = await post(surface.path(model, false), surface.body(model, false, true));
+      expect(res.status, res.body).toBe(200);
+    });
   }
 
   const callTool = async (server: string, name: string, args: Record<string, unknown>) => {
