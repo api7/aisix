@@ -202,12 +202,11 @@ fn applied_for(row: &DomainGuardrail) -> AppliedGuardrail {
 /// system's CA store; doing that once per attachment on every rebuild is
 /// what a rebuild actually costs (AISIX-Cloud#1542).
 ///
-/// Row identity is the `Arc` the snapshot holds, not the etcd revision:
-/// the copy-on-write publish shares row `Arc`s with the previous
-/// snapshot, so an unchanged row is literally the same allocation, and
-/// that holds for the declarative resources file too, where revisions
-/// carry no meaning. The memo keeps its own `Arc` on each row it
-/// remembers, so an address can never be recycled underneath it.
+/// "Changed" is the row's content, not its etcd revision, which carries no
+/// meaning in the declarative resources file. A copy-on-write publish shares
+/// the unchanged rows' `Arc`s with the previous snapshot, so those need no
+/// comparison; a full reload parses every row anew, and publishing it waits
+/// for this build.
 #[derive(Default)]
 struct GuardrailInstances {
     by_id: std::collections::HashMap<String, MemoSlot>,
@@ -235,8 +234,9 @@ impl GuardrailInstances {
         embedder: &GuardrailEmbedderSlot,
         reuse: &mut BuildReuse,
     ) -> Result<Option<Arc<dyn Guardrail>>, GuardrailBuildRejection> {
-        if let Some(slot) = self.by_id.get(&entry.id) {
-            if Arc::ptr_eq(&slot.row, entry) {
+        if let Some(slot) = self.by_id.get_mut(&entry.id) {
+            if Arc::ptr_eq(&slot.row, entry) || slot.row.value == entry.value {
+                slot.row = Arc::clone(entry);
                 reuse.reused += 1;
                 return slot.outcome.clone();
             }
@@ -4707,6 +4707,34 @@ mod tests {
             changed_members.iter().any(|m| Arc::ptr_eq(m, &g1_before)),
             "an unchanged guardrail row was reconstructed",
         );
+
+        // A full reload parses every row anew. The rows that say the same
+        // keep their instances, the one that does not gets a new one.
+        let next = AisixSnapshot::new();
+        for e in handle.load().guardrails.entries() {
+            let mut value = e.value.clone();
+            if e.id == "g-3" {
+                value.enforcement_mode = "monitor".to_owned();
+            }
+            next.guardrails
+                .insert(aisix_core::resource::ResourceEntry::new(&e.id, value, 9));
+        }
+        for e in handle.load().guardrail_attachments.entries() {
+            next.guardrail_attachments.insert((*e).clone());
+        }
+        handle.store(next);
+        let reloaded = live.current();
+        assert_eq!(live.rebuilds(), 4);
+        for (id, kept) in [("g-1", true), ("g-2", true), ("g-3", false)] {
+            assert_eq!(
+                Arc::ptr_eq(
+                    reloaded.instance_for(id).unwrap(),
+                    changed.instance_for(id).unwrap()
+                ),
+                kept,
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
