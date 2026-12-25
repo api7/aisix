@@ -1414,8 +1414,8 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
 }
 
 /// Mask a `/v1/rerank` request body in place: `query` plus `documents[]`
-/// (each a plain string or a `{"text": ...}` object), and every string but
-/// inline images in an entry sent whole — the same surface `check_input`
+/// (each a plain string or an object, every string of which is masked but
+/// its inline images) — the same surface `check_input`
 /// scans via `rerank_input_to_chat` (#696).
 pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
@@ -1423,27 +1423,19 @@ pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
         return counts;
     }
     if let Some(query) = body.get_mut("query") {
-        redact_rerank_entry(chain, query, true, &mut counts);
+        redact_rerank_entry(chain, query, &mut counts);
     }
     if let Some(Value::Array(docs)) = body.get_mut("documents") {
         for doc in docs {
-            if !crate::rerank::has_image_alone(doc) {
-                let whole = crate::rerank::content_string(doc).is_none();
-                redact_rerank_entry(chain, doc, whole, &mut counts);
-            }
+            redact_rerank_entry(chain, doc, &mut counts);
         }
     }
     counts
 }
 
 /// A string entry, or an object's string `text`, is the content itself and
-/// always masked; `whole` walks the entry's other fields too.
-fn redact_rerank_entry(
-    chain: &dyn Guardrail,
-    entry: &mut Value,
-    whole: bool,
-    counts: &mut RedactionCounts,
-) {
+/// always masked, whatever it looks like.
+fn redact_rerank_entry(chain: &dyn Guardrail, entry: &mut Value, counts: &mut RedactionCounts) {
     let skip = crate::rerank::is_inline_image;
     match entry {
         Value::String(_) => apply_to_value_string(chain, Direction::Input, entry, counts),
@@ -1451,7 +1443,7 @@ fn redact_rerank_entry(
             for (key, value) in fields {
                 if key == "text" && value.is_string() {
                     apply_to_value_string(chain, Direction::Input, value, counts);
-                } else if whole {
+                } else {
                     offer_unrewritable(
                         chain,
                         Direction::Input,
@@ -4889,12 +4881,12 @@ mod tests {
     /// What a rerank conversion sends as text is masked in every shape the
     /// caller may write it in.
     #[test]
-    fn rerank_request_masks_a_query_object_and_an_untyped_document() {
+    fn rerank_request_masks_every_field_of_a_query_or_document_object() {
         const MEDIA: &str = "data:image/png;base64,iVBORw0KGgo13800138000";
         let chain = both();
         let mut body = json!({
             "query": {"text": "who is a@x.com", "note": "data:d@w.net;base64,"},
-            "documents": [{"title": "b@y.org", "tags": ["c@z.io"], "img": MEDIA}, {"image": "data:image/png;base64,AA=="}]
+            "documents": [{"title": "b@y.org", "tags": ["c@z.io"], "img": MEDIA}, {"text": "e@x.com", "title": "f@x.com"}, {"image": MEDIA, "title": "g@x.com"}]
         });
         let counts = redact_rerank_request(chain.as_ref(), &mut body);
         assert_eq!(body["query"]["text"], "who is [EMAIL_REDACTED]");
@@ -4902,7 +4894,15 @@ mod tests {
         assert_eq!(body["documents"][0]["title"], "[EMAIL_REDACTED]");
         assert_eq!(body["documents"][0]["tags"][0], "[EMAIL_REDACTED]");
         assert_eq!(body["documents"][0]["img"], MEDIA);
-        assert_eq!(counts.get("email"), Some(&4));
+        assert_eq!(
+            body["documents"][1],
+            json!({"text": "[EMAIL_REDACTED]", "title": "[EMAIL_REDACTED]"})
+        );
+        assert_eq!(
+            body["documents"][2],
+            json!({"image": MEDIA, "title": "[EMAIL_REDACTED]"})
+        );
+        assert_eq!(counts.get("email"), Some(&7));
     }
 
     /// #696: images request masking covers `prompt`.

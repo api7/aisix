@@ -297,22 +297,17 @@ pub async fn rerank(
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
 /// the rerank `query` + `documents` so the input guardrail chain can scan
-/// them (#545), as [`screened_query`] and [`screened_document`] read them.
-/// Never sent upstream.
+/// them (#545), as [`screened_entry`] reads them. Never sent upstream.
 fn rerank_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
-    let mut messages = Vec::new();
-    if let Some(q) = body.get("query").map(screened_query) {
-        if !q.is_empty() {
-            messages.push(aisix_gateway::ChatMessage::user(q.to_string()));
-        }
-    }
-    if let Some(docs) = body.get("documents").and_then(|v| v.as_array()) {
-        for d in docs {
-            if let Some(text) = screened_document(d).filter(|t| !t.is_empty()) {
-                messages.push(aisix_gateway::ChatMessage::user(text.into_owned()));
-            }
-        }
-    }
+    let documents = body.get("documents").and_then(Value::as_array);
+    let messages = body
+        .get("query")
+        .into_iter()
+        .chain(documents.into_iter().flatten())
+        .map(screened_entry)
+        .filter(|text| !text.is_empty())
+        .map(|text| aisix_gateway::ChatMessage::user(text.into_owned()))
+        .collect();
     aisix_gateway::ChatFormat::new(model, messages)
 }
 
@@ -347,24 +342,15 @@ fn check_unmaskable(
     chain.check_local_segments(&segments, true).0
 }
 
-/// What the guardrails read of the `query`: a string itself, and otherwise
-/// the whole value, which is sent as it is.
-fn screened_query(query: &Value) -> std::borrow::Cow<'_, str> {
-    let only_text = query.as_object().is_none_or(|fields| fields.len() == 1);
-    match content_string(query).filter(|_| only_text) {
+/// What the guardrails read of the `query` or a `documents` entry: a string
+/// itself, an object's `text` when it is the only field, and otherwise the
+/// whole entry, because most providers are sent it as it is.
+fn screened_entry(entry: &Value) -> std::borrow::Cow<'_, str> {
+    let only_text = entry.as_object().is_none_or(|fields| fields.len() == 1);
+    match content_string(entry).filter(|_| only_text) {
         Some(text) => text.into(),
-        None => entry_text(query).into(),
+        None => entry_text(entry).into(),
     }
-}
-
-/// What the guardrails read of a `documents` entry: a string itself, an
-/// object's string `text`, and otherwise the whole entry, all of which some
-/// upstream reads. `None` for an `image` without a `text`.
-fn screened_document(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
-    if let Some(text) = content_string(document) {
-        return Some(text.into());
-    }
-    (!has_image_alone(document)).then(|| entry_text(document).into())
 }
 
 /// Every key, number and string of an entry sent whole, a line each and
@@ -400,10 +386,6 @@ fn entry_text(entry: &Value) -> String {
 /// The one string an entry's content is, when it is one.
 pub(crate) fn content_string(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry.get("text")?.as_str())
-}
-
-pub(crate) fn has_image_alone(entry: &Value) -> bool {
-    entry.get("text").is_none() && entry.get("image").is_some()
 }
 
 /// A base64 `data:` URL of an image: bytes no text guardrail can read, and
@@ -1228,7 +1210,7 @@ mod tests {
     /// Everything a conversion sends upstream as text is offered to the
     /// input guardrails.
     #[test]
-    fn a_query_object_and_an_untyped_document_are_screened() {
+    fn every_field_of_a_query_or_document_object_is_screened() {
         let chat = super::rerank_input_to_chat(
             "m",
             &serde_json::json!({
@@ -1249,8 +1231,9 @@ mod tests {
             [
                 "Q",
                 "A",
-                "B",
+                "id\n1\ntext\nB",
                 "img\nn\n7\ntitle\nC\n\"D\"",
+                "image\ndata:x",
                 "text\nE",
                 "data:image/png;base64,iVBORw0KGgoAAAA",
             ]

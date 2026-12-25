@@ -42,6 +42,7 @@ const MALFORMED = "nim-malformed";
 const GROUP = "rerank-group";
 const LIMITED = "nim-limited";
 const GUARDED = "nim-guarded";
+const GUARDED_RELAY = "jina-guarded";
 
 describe("rerank e2e: NVIDIA ranking upstreams", () => {
   let app: SpawnedApp | undefined;
@@ -106,6 +107,7 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
     await model(LIMITED, "nvidia", nim.baseUrl, { rate_limit: { tpm: 100 } });
     await model("jina-failing", "jina", failing.baseUrl);
     const guarded = await model(GUARDED, "nvidia", nim.baseUrl);
+    const relayed = await model(GUARDED_RELAY, "jina", nim.baseUrl);
     for (const guardrail of [
       {
         name: "rerank-mask",
@@ -121,6 +123,7 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
         { attach: false },
       );
       await seed.attachGuardrailToModel(id, guarded.id);
+      await seed.attachGuardrailToModel(id, relayed.id);
     }
     await seed.createModel({
       display_name: GROUP,
@@ -281,6 +284,34 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
       query: { text: "who is ***" },
       passages: [{ text: '{"title":"***"}' }, { image: IMAGE }, { text: "clean" }],
     });
+  });
+
+  test("guardrails read the fields beside a document's text or image, which other providers are sent", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = nim.receivedRequests.length;
+    for (const document of [
+      { text: "clean", title: "forbidden" },
+      { image: IMAGE, title: "forbidden" },
+      { text: "clean", meta: { tags: ["forbidden"] } },
+    ]) {
+      const res = await rerank({ model: GUARDED_RELAY, query: "q", documents: [document] });
+      expect(res.status, JSON.stringify(document)).toBe(422);
+    }
+    expect(nim.receivedRequests.length).toBe(before);
+
+    const res = await rerank({
+      model: GUARDED_RELAY,
+      query: "q",
+      documents: [
+        { text: "badge-1", title: "badge-2" },
+        { image: IMAGE, title: "badge-3" },
+      ],
+    });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(nim.receivedRequests[before]!.body).documents).toEqual([
+      { text: "***", title: "***" },
+      { image: IMAGE, title: "***" },
+    ]);
   });
 
   test("a 200 without rankings is one failed call, not an empty answer", async (ctx) => {
