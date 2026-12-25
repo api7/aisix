@@ -33,6 +33,11 @@
 //! is built in the handler's outer frame, which holds this handle and
 //! nothing else from the chain.
 //!
+//! And it carries the request's monitor-mode hits, which
+//! `usage_events.guardrail_monitor_hits` is built from on every event that
+//! reports a FAILED request: the vector the folds return belongs to the
+//! dispatch frame, and a failure leaves that frame without it.
+//!
 //! Names, counts, indices and bounded failure tags only: the matched value,
 //! the block reason, the screened text and the example text never enter
 //! this log (#153 / #932 no-leak criterion).
@@ -41,7 +46,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use aisix_core::models::{AppliedGuardrail, GuardrailEnforcedHit, GuardrailScore};
+use aisix_core::models::{
+    AppliedGuardrail, GuardrailEnforcedHit, GuardrailMonitorHit, GuardrailScore,
+};
 
 /// Coalescing key: one entry per guardrail row, per hook, per action —
 /// and, for the one action that carries a cause, per cause. The cause is
@@ -75,6 +82,10 @@ pub struct GuardrailAuditLog {
     /// array would silently widen a field whose whole meaning is "a policy
     /// acted here".
     scores: Mutex<BTreeMap<ScoreKey, GuardrailScore>>,
+    /// The monitor-mode hits, one per finding and in the order the folds
+    /// return them, so an event built from here equals one built from the
+    /// returned vectors.
+    monitor_hits: Mutex<Vec<GuardrailMonitorHit>>,
     /// The request's first fail-open bypass tag, for
     /// `usage_events.guardrail_bypassed_reason`. Not a map: a bypass is
     /// one fact per request, and the field it feeds is a single string.
@@ -144,6 +155,27 @@ impl GuardrailAuditLog {
         entry.duration_us = entry
             .duration_us
             .saturating_add(elapsed.as_micros().min(u32::MAX as u128) as u32);
+    }
+
+    /// Record what a monitor-mode member would have done.
+    ///
+    /// A poisoned lock is swallowed for the same reason as [`Self::record`].
+    pub fn record_monitor_hits(&self, hits: &[GuardrailMonitorHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        if let Ok(mut recorded) = self.monitor_hits.lock() {
+            recorded.extend_from_slice(hits);
+        }
+    }
+
+    /// The monitor-mode hits recorded so far. Non-destructive, for the same
+    /// reason as [`Self::snapshot`].
+    pub fn monitor_hit_snapshot(&self) -> Vec<GuardrailMonitorHit> {
+        self.monitor_hits
+            .lock()
+            .map(|hits| hits.clone())
+            .unwrap_or_default()
     }
 
     /// Record one similarity-screening summary. Repeat calls for the same

@@ -1736,8 +1736,6 @@ pub async fn create_video(
                 superseded,
                 false,
                 false,
-                success.monitor_hits.clone(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // One zero-token UsageEvent per accepted submit — visible in
@@ -1795,8 +1793,6 @@ pub async fn create_video(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -1816,6 +1812,7 @@ pub async fn create_video(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -1899,7 +1896,7 @@ async fn dispatch_create(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
@@ -2401,6 +2398,7 @@ fn emit_submit_usage_event(
         event.error_message = message.to_string();
     }
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     // Only the submission meters: the two GET routes poll and download a job

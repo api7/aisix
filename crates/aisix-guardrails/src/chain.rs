@@ -670,8 +670,9 @@ struct Recorders<'a> {
 /// [`GuardrailAuditLog::record`] takes only the two ENFORCED outcomes the
 /// hit array exists to record: `masked` and `blocked`. `allowed` is not an
 /// event, and the two `would_*` results belong to
-/// `guardrail_monitor_hits` — routing them here would make an enforcing
-/// hit indistinguishable from a staged one.
+/// `guardrail_monitor_hits` — routing them into that array would make an
+/// enforcing hit indistinguishable from a staged one. They go to the log's
+/// separate monitor-hit list, from this one point every fold passes.
 ///
 /// `bypassed` is recorded too, but onto the log's separate `bypass` slot
 /// rather than as a hit: it is what `guardrail_bypassed_reason` is built
@@ -722,6 +723,9 @@ fn record_execution(
     // routes: they read the log, not a hand-threaded out-param.
     if let (Some(audit), Some(tag)) = (to.audit, verdict.bypass_reason()) {
         audit.record_bypass(tag);
+    }
+    if let Some(audit) = to.audit {
+        audit.record_monitor_hits(hits);
     }
     if let (Some(audit), "blocked" | "masked") = (to.audit, result) {
         // A `blocked` member reports no counts: the block short-circuits

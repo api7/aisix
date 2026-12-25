@@ -413,6 +413,7 @@ pub async fn entry(
                 &client,
                 crate::usage_attr::applied_guardrails(&audit),
                 crate::usage_attr::enforced_hits(&audit),
+                crate::usage_attr::monitor_hits(&audit),
                 crate::usage_attr::guardrail_scores(&audit),
                 crate::usage_attr::bypass_reason(&audit),
             );
@@ -7529,6 +7530,10 @@ fn stream_response(
                 }
                 }
             }
+            // The upstream is done: with nothing held back, the caller has all
+            // of it, and one that leaves during the checks below abandoned
+            // nothing.
+            telemetry.reached_end |= pending.is_empty();
             if let (Some(w), true, false) = (
                 window.as_mut(),
                 matches!(policy, StreamOutputPolicy::Window { .. }),
@@ -7608,7 +7613,7 @@ fn stream_response(
             }
             let mut released = pending.drain(..);
             while let Some((f, captured)) = released.next() {
-                telemetry.note_last_frame(released.len());
+                telemetry.reached_end |= released.len() == 0;
                 telemetry.capture_sent(&captured);
                 telemetry.mark_first_delivery();
                 yield Ok(f);
@@ -8406,6 +8411,7 @@ impl RouteTelemetry {
         };
         crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
         crate::usage_attr::apply_caller_identity(&mut event, self.jwt.as_ref(), &self.caller);
+        crate::usage_attr::report_findings(&mut event, true, &self.audit);
         if self.anonymous {
             event.auth_type = "anonymous".to_string();
         }

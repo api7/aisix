@@ -171,8 +171,6 @@ pub async fn image_edits(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             crate::images::emit_usage_event(
@@ -257,8 +255,6 @@ pub async fn image_edits(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -278,6 +274,7 @@ pub async fn image_edits(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -419,7 +416,7 @@ async fn dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut redactions = crate::redact::RedactionCounts::new();

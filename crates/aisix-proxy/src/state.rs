@@ -412,13 +412,25 @@ impl ProxyState {
         snapshot
     }
 
+    /// Resolve the guardrail chain that governs this request. The one way in,
+    /// so that the row of a request its caller abandons reports what the
+    /// chain had found (see [`crate::cancel`]).
+    pub(crate) fn resolve_guardrails(
+        &self,
+        context: &aisix_guardrails::RequestContext<'_>,
+    ) -> aisix_guardrails::GuardrailChain {
+        let chain = self.guardrail_index.resolve(context);
+        crate::attribution::note_guardrail_audit(chain.audit_log());
+        chain
+    }
+
     /// Resolve a chain this endpoint runs on responses before reading upstream output.
     pub(crate) fn resolve_output_guardrails(
         &self,
         context: &aisix_guardrails::RequestContext<'_>,
     ) -> aisix_guardrails::GuardrailChain {
         use aisix_guardrails::Guardrail;
-        let chain = self.guardrail_index.resolve(context);
+        let chain = self.resolve_guardrails(context);
         if (aisix_gateway::wants_upstream_error_body()
             || aisix_gateway::response_tap::observes_sse())
             && (chain.redacts_output() || chain.stream_output_policy().holds_back())

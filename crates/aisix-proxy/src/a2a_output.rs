@@ -455,6 +455,15 @@ impl OutputRelay {
         }
     }
 
+    /// Whether some event still waits for its check.
+    pub(crate) fn holds_back(&self) -> bool {
+        match &self.mode {
+            Mode::Window(window) => window.holds_frames(),
+            Mode::Buffer { raw, .. } => !raw.is_empty(),
+            Mode::Observe(_) | Mode::Live => false,
+        }
+    }
+
     /// Whether the output hook has judged anything of this answer.
     pub(crate) fn ran(&self) -> bool {
         self.ran || matches!(&self.mode, Mode::Window(w) if w.scanned())
@@ -1093,6 +1102,23 @@ mod tests {
             .offer(json!({"result": {"final": true}}), true, false)
             .await;
         assert_eq!(done.events.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_held_back_only_while_an_event_waits() {
+        let bare = json!({"result": {"id": "t", "status": {"state": "submitted"}}});
+        for chain in [windowed(), chain(pii(262_144, false))] {
+            let mut relay = OutputRelay::new(&chain, "a").unwrap();
+            run(&mut relay, std::slice::from_ref(&bare)).await;
+            assert!(!relay.holds_back(), "the caller has everything so far");
+            let held = chunk("r", "held", false, false);
+            run(&mut relay, std::slice::from_ref(&held)).await;
+            assert!(relay.holds_back());
+            let step = relay.finish(false).await;
+            assert!(step.refusal.is_none());
+            assert_eq!(step.events, [held]);
+            assert!(!relay.holds_back());
+        }
     }
 
     #[tokio::test]

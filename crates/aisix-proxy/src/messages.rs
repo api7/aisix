@@ -3361,10 +3361,11 @@ fn build_anthropic_sse_stream(
             yield Ok(bytes::Bytes::from(guardrail_block_frame(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED))));
             return;
         }
-        // Upstream stream over — the response was received in full. Record
-        // it before the scan below, which awaits a remote provider and is a
-        // routine drop point for clients that close on the terminal event.
-        guard.comp().reached_end = true;
+        // Upstream stream over: the answer is delivered unless chunks are
+        // still held back. Record it before the scan below, which awaits a
+        // remote provider and is a routine drop point for clients that close
+        // on the terminal event.
+        guard.comp().reached_end = encoder.is_finished() || held_chunks.is_empty();
         // End-of-stream output guardrail (#448): scan the accumulated
         // assistant text and, on a block, emit a terminal Anthropic
         // `error` event instead of completing the stream cleanly.
@@ -3487,6 +3488,7 @@ fn build_anthropic_sse_stream(
                 let mut events = encoder.next_events(&chunk);
                 if encoder.is_finished() {
                     guard.estimate_into_closing(&mut encoder, &mut events).await;
+                    guard.comp().reached_end = true;
                 }
                 for ev in events {
                     yield Ok::<_, std::io::Error>(downstream_bytes!(guard, ev));
@@ -3496,6 +3498,7 @@ fn build_anthropic_sse_stream(
                 }
             }
             held_chunk_bytes.clear();
+            guard.comp().reached_end = true;
         }
         // Token-estimation fallback (AISIX-Cloud#1074), run HERE rather than
         // only from the Drop guard below: the closing `message_delta` this
@@ -3592,8 +3595,8 @@ fn anthropic_stream_attempt(
 
 #[derive(Default)]
 struct AnthropicStreamCompletion {
-    /// `true` once the upstream stream reached its end, i.e. the response
-    /// was received in full. Stays `false` when the consumer went away
+    /// `true` once the upstream stream reached its end and nothing of it is
+    /// held back any more. Stays `false` when the consumer went away
     /// first — the generator is dropped at a suspension point and the tail
     /// never runs — which the telemetry closure reports as `499`.
     reached_end: bool,
@@ -4041,6 +4044,7 @@ fn emit_anthropic_usage_event(
     // Handler label "messages" — Anthropic /v1/messages inbound
     // path. Bucketed prometheus counter (#408).
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, terminal, audit);
     let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
     // The metric code below still reads `event`, so the chokepoint gets
     // its own copy (it stamps `trace_id` on the emitted one).
@@ -4152,12 +4156,12 @@ pub(crate) const MAX_SSE_FRAME_BUF_BYTES: usize = 1 << 20; // 1 MiB
 /// corresponding frame.
 #[derive(Default)]
 struct AnthropicStreamUsage {
-    /// `true` once the UPSTREAM stream reached its end. Not the same as
-    /// "the response was forwarded in full": under a hold-back policy the
-    /// relay may have withheld an unterminated frame it could not scan.
-    /// Stays `false` when the consumer went away
-    /// first — the generator is dropped at a suspension point and the tail
-    /// never runs — which the telemetry closure reports as `499`.
+    /// `true` once the upstream stream reached its end and nothing of it is
+    /// held back any more. Not the same as "the response was forwarded in
+    /// full": the relay may have dropped an unterminated frame it could not
+    /// scan. Stays `false` when the consumer went away first — the generator
+    /// is dropped at a suspension point and the tail never runs — which the
+    /// telemetry closure reports as `499`.
     reached_end: bool,
     /// The upstream failure that ended the stream after its `200` went out:
     /// a transport error, a read timeout, or an in-band `error` event. The
@@ -5341,7 +5345,7 @@ where
             if !message_stop_seen {
                 buf.extend_from_slice(MESSAGE_STOP_FRAME);
             }
-            guard.usage().reached_end = true;
+            guard.usage().reached_end = hold.is_none();
         }
         if let (Some(mut w), true) = (window.take(), hold.is_some()) {
             // A final frame the upstream never terminated is sealed and
@@ -5378,7 +5382,8 @@ where
             let tail_text = w.take_wire_text();
             capture_text(guard.usage(), content_cap, &tail_text);
             guard.usage().monitor_hits.extend(hits);
-            guard.usage().reached_end = true;
+            // Delivered unless something still has to go out.
+            guard.usage().reached_end = out.is_empty() && !w.holds_frames();
             let mut refusal: Option<(Option<String>, Option<String>)> = match end {
                 None => None,
                 Some(crate::sse_window::FrameEnd::Blocked { reason, guardrail_name, unavailable }) => {
@@ -5500,6 +5505,7 @@ where
                         crate::attempt::measured_ms(started.elapsed());
                 }
                 guard.count_ahead(true).await;
+                guard.usage().reached_end = refusal.is_none();
                 yield Ok(Bytes::from(out));
             }
             if let Some((guardrail_name, unavailable)) = refusal {
@@ -5674,11 +5680,11 @@ where
             }
             unscanned = seal.excised;
         }
-        // Upstream stream over. Record it before the scan below, which awaits
-        // a remote provider and is a routine drop point for clients that close
-        // on the terminal event. NOT the same as "all of it was forwarded":
-        // under a hold-back policy an unscannable frame may have been withheld.
-        guard.usage().reached_end = true;
+        // Upstream stream over: the answer is delivered unless it is still
+        // held back. Record it before the scan below, which awaits a remote
+        // provider and is a routine drop point for clients that close on the
+        // terminal event.
+        guard.usage().reached_end = hold.is_none() || held.is_empty();
         // End-of-stream output guardrail (#448): scan the accumulated
         // assistant text. On a block, emit a terminal Anthropic `error`
         // event. On the hold-back path (Window / BufferFull) nothing has
@@ -5845,6 +5851,7 @@ where
                         guard.usage().downstream_latency_ms =
                             crate::attempt::measured_ms(started.elapsed());
                     }
+                    guard.usage().reached_end = true;
                     yield Ok(Bytes::from(rewritten));
                 }
                 None => {
@@ -5852,6 +5859,7 @@ where
                         guard.usage().downstream_latency_ms =
                             crate::attempt::measured_ms(started.elapsed());
                     }
+                    guard.usage().reached_end = true;
                     yield Ok(Bytes::from(std::mem::take(&mut held)));
                     held_len.clear();
                 }

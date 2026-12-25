@@ -177,7 +177,8 @@ struct A2aStreamProgress {
     downstream_ttfb: Option<Duration>,
     /// Events relayed downstream.
     event_count: u32,
-    /// Set when the upstream stream ends — exhausted or faulted. Still false
+    /// Set when the upstream stream ends — exhausted with nothing held back,
+    /// or faulted. Still false
     /// when the guard drops means the generator was cancelled underneath us,
     /// which is a caller that hung up mid-task.
     reached_end: bool,
@@ -464,7 +465,7 @@ async fn dispatch(
     let guardrail_chain = std::sync::Arc::new(if answers_with_content(operation) {
         state.resolve_output_guardrails(&context)
     } else {
-        state.guardrail_index.resolve(&context)
+        state.resolve_guardrails(&context)
     });
     // An output row joins once the answer has been screened.
     call.applied_guardrails = guardrail_chain
@@ -910,7 +911,13 @@ async fn dispatch_stream(
                     broken = Some(a2a_error_envelope(rpc_id.clone(), &err.client_message()));
                     false
                 }
-                None => false,
+                None => {
+                    // Everything relayed live is with the caller already: one
+                    // that leaves during the check below abandoned nothing.
+                    guard.call.stream.reached_end |=
+                        guard.output.as_ref().is_none_or(|relay| !relay.holds_back());
+                    false
+                }
             };
             let failed = guard.failure.is_some();
             let mut step = match (guard.output.as_mut(), arrived) {
@@ -1493,6 +1500,7 @@ fn emit_a2a_usage_counted(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    crate::usage_attr::report_findings(&mut event, true, &call.guardrail_audit);
     if let Some(agent) = call.metric_agent.as_deref() {
         state.metrics.record_a2a_call(
             aisix_obs::A2aLabels {

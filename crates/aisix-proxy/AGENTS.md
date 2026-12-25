@@ -158,11 +158,12 @@ the two agree by construction.
 Two rules follow, and both are enforced mechanically rather than by review:
 
 - A new `UsageEvent` literal in this crate sets the field — and
-  `applied_guardrails`, which rides the same log
-  (`usage_attr::applied_guardrails(audit)`) — or carries a
+  `applied_guardrails` and `guardrail_monitor_hits`, which ride the same log
+  (`usage_attr::applied_guardrails(audit)`,
+  `usage_attr::terminal_monitor_hits(terminal, audit)`) — or carries a
   `NO-GUARDRAIL-CHAIN: <why>` comment saying no chain was ever resolved
   (`usage_attr`'s `every_usage_event_this_crate_builds_answers_the_guardrail_questions`
-  parses the crate's own source for both).
+  parses the crate's own source for them).
 - A pass-through the proxy performs on a body it could not scan is recorded
   with `GuardrailChain::record_unevaluable_{input,output}_bypass`, never
   `record_bypass` directly. That pass has two causes and only one is a
@@ -171,6 +172,17 @@ Two rules follow, and both are enforced mechanically rather than by review:
   never offered to screen it. Tagging the second would fire the field on
   requests that were never going to be screened, which breaks the negative
   answer just as thoroughly as dropping the first.
+
+What the checks FOUND — enforced hits, monitor hits,
+`redacted_entity_counts`, scores — is request-scoped the other way round: the
+checks ran once, so the request's terminal event carries it and a superseded
+attempt or a non-terminal ensemble row never does. A failed or cancelled
+request reads all of it off the log, because the values a check returned are
+gone with the dispatch frame: an emitter calls
+`usage_attr::report_findings` on the event it built. A cancelled request has no
+emitter of its own, so resolve every chain through
+`ProxyState::resolve_guardrails` (or `resolve_output_guardrails`), which notes
+the log for its row, never through `guardrail_index` directly.
 
 Deliberately not recorded, so the next person does not read the gated
 unscannable sites as the full set: the places that scan a mangled copy
@@ -521,7 +533,7 @@ With any exporter at `content_mode: full`, every usage event with a status of 40
 - **Note the request body before its first possible failure** with `usage_attr::note_failure_request`, and again after a guardrail masks it, in the representation the route's success path captures. A guardrail block returns before the mask runs: mask there too, so a blocked row never exports what the success path would have hidden. `usage_attr::note_client_error` holds the error body the terminal row reports when no upstream answered; a route that does not answer with the OpenAI envelope uses `note_client_error_body`.
 - **Read registered responses with `upstream_body`, `upstream_json`, `upstream_body_stream`, or `read_body_capped`.** They keep the bytes the route consumed, including a prefix before a failed read. A streaming body keeps the capture of its own attempt even after the response head is committed. Register model and agent responses only. Credential exchanges and other internal HTTP traffic use their own readers without registration. Under `metadata_only` there is no body copy or extra read.
 - **Use `upstream_sse_stream` before settling the attempt when the route has selected its SSE parser.** It can recognize a stream with a missing or incorrect content type while preserving the attempt's capture. Failed stream export keeps complete frames and can skip oversize ones.
-- **Call `ProxyState::resolve_output_guardrails` before reading a response the chain screens.** Input-only paths use the guardrail index directly. A surface that also screens non-2xx bodies captures them once the scan allows them. The route supplies the content it normally exports after screening or the gateway's actual rejection.
+- **Call `ProxyState::resolve_output_guardrails` before reading a response the chain screens.** Input-only paths call `ProxyState::resolve_guardrails`. A surface that also screens non-2xx bodies captures them once the scan allows them. The route supplies the content it normally exports after screening or the gateway's actual rejection.
 
 Every failure row also names the failure in `error_message`, at any `content_mode`, whoever wrote the text. A typed error goes through `attempt::gateway_error_message`. A non-2xx relayed as sent has no typed error: keep at most `MAX_RELAYED_ERROR_DETAIL_BYTES` of a body the route holds or relays anyway, without holding the relay for it, and build the row's fields with `attempt::relayed_failure`. A guardrail refusal stays `guardrail_block_message`: the message and the guardrail's name, never what it matched.
 

@@ -241,8 +241,6 @@ pub async fn completions(
                 superseded,
                 false,
                 success.guardrail_blocked,
-                success.monitor_hits.clone(),
-                success.redactions.clone(),
                 &audit,
             );
             {
@@ -322,8 +320,6 @@ pub async fn completions(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -343,6 +339,7 @@ pub async fn completions(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -1201,6 +1198,7 @@ fn emit_usage_event(
         event.error_message = guardrail_block_message.to_string();
     }
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     crate::usage_attr::emit_usage(

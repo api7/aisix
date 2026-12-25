@@ -1078,3 +1078,166 @@ async fn a_bypassed_surface_reports_the_bypass() {
         wrong.join("\n  "),
     );
 }
+
+/// Text a `pii` row masks, put into a fixture by [`fixture_with_text`].
+const MASKED_TEXT: &str = "write to jane@example.com";
+
+/// [`fixture`] with [`MASKED_TEXT`] where the surface takes caller text it
+/// can rewrite; `None` where it has no such place. One place only, so the
+/// expected count is the same everywhere.
+async fn fixture_with_text(surface: &str) -> Option<Request<Body>> {
+    // None of these bodies is ever rewritten, so no mask is ever applied.
+    if matches!(
+        surface,
+        "/v1/batches" | "/v1/fine_tuning/jobs" | "/v1/videos"
+    ) {
+        return None;
+    }
+    let (parts, body) = fixture(surface)?.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.expect("fixture");
+    let body = String::from_utf8(bytes.to_vec()).expect("fixtures are text");
+    let body = match surface {
+        "/v1/images/edits" | "/v1/audio/transcriptions" | "/v1/audio/translations" => body.replace(
+            &format!("--{MULTIPART_BOUNDARY}--"),
+            &format!(
+                "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; \
+                 name=\"prompt\"\r\n\r\n{MASKED_TEXT}\r\n--{MULTIPART_BOUNDARY}--"
+            ),
+        ),
+        "/mcp" | "/mcp/" | "/mcp/:server" => body.replace(
+            r#""arguments":{}"#,
+            &format!(r#""arguments":{{"q":"{MASKED_TEXT}"}}"#),
+        ),
+        "/a2a/:agent" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "message/send",
+            "params": { "message": {
+                "role": "user",
+                "messageId": "m-1",
+                "parts": [{ "kind": "text", "text": MASKED_TEXT }],
+            }},
+        })
+        .to_string(),
+        _ => body.replacen(r#""""#, &format!(r#""{MASKED_TEXT}""#), 1),
+    };
+    assert!(body.contains(MASKED_TEXT), "{surface}: no text placed");
+    Some(Request::from_parts(parts, Body::from(body)))
+}
+
+/// Drive `request` against `row` and return the response status and the
+/// usage events it filed.
+async fn events_of(
+    row: serde_json::Value,
+    request: Request<Body>,
+) -> (axum::http::StatusCode, Vec<UsageEvent>) {
+    let (router, mut rx) = census_router_with(row);
+    let response = router.oneshot(request).await.expect("router must answer");
+    let status = response.status();
+    axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body must read");
+    let mut events = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+    {
+        events.push(event);
+    }
+    (status, events)
+}
+
+/// A request the upstream failed reports what the input checks had found, on
+/// one of its events and on that one only: a monitor-mode hit is the whole
+/// result of a staged row, and a caller cannot see it is missing.
+///
+/// Every census upstream points nowhere, so every surface here fails after
+/// its checks ran.
+#[tokio::test]
+async fn a_failed_surface_reports_its_monitor_hits_once() {
+    let mut wrong = Vec::new();
+    for (surface, posture) in POSTURE {
+        if !matches!(posture, Posture::Enforced) {
+            continue;
+        }
+        for request in fixtures(surface) {
+            let row = serde_json::json!({
+                "name": GUARDRAIL_ROW,
+                "enabled": true,
+                "kind": "custom",
+                "hook_point": "input",
+                "enforcement_mode": "monitor",
+                "script": BLOCK_EVERYTHING,
+                "timeout_ms": 5000,
+            });
+            let (status, events) = events_of(row, request).await;
+            let hits: Vec<Vec<&str>> = events
+                .iter()
+                .map(|e| {
+                    e.guardrail_monitor_hits
+                        .iter()
+                        .map(|h| h.action.as_str())
+                        .collect()
+                })
+                .collect();
+            let carrying: Vec<_> = hits.iter().filter(|h| !h.is_empty()).collect();
+            if carrying != [&vec!["would_block"]] {
+                wrong.push(format!("{surface} ({status}): {hits:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "want one event with one would_block hit:\n  {}",
+        wrong.join("\n  "),
+    );
+}
+
+/// The mask half: `redacted_entity_counts` and the `masked` enforced hit are
+/// two readings of one fact, so a failed request reports both or neither.
+#[tokio::test]
+async fn a_failed_surface_reports_its_mask_counts_once() {
+    let mut wrong = Vec::new();
+    let mut driven = 0;
+    for (surface, posture) in POSTURE {
+        if !matches!(posture, Posture::Enforced) {
+            continue;
+        }
+        let Some(request) = fixture_with_text(surface).await else {
+            continue;
+        };
+        driven += 1;
+        let row = serde_json::json!({
+            "name": GUARDRAIL_ROW,
+            "enabled": true,
+            "kind": "pii",
+            "hook_point": "input",
+            "detectors": [{ "type": "email", "action": "mask" }],
+        });
+        let (status, events) = events_of(row, request).await;
+        let carrying: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                !e.redacted_entity_counts.is_empty() || !e.guardrail_enforced_hits.is_empty()
+            })
+            .collect();
+        let want = std::collections::BTreeMap::from([("email".to_string(), 1u32)]);
+        let agrees = matches!(carrying.as_slice(), [e]
+            if e.redacted_entity_counts == want
+                && e.guardrail_enforced_hits.len() == 1
+                && e.guardrail_enforced_hits[0].action == "masked"
+                && e.guardrail_enforced_hits[0].counts == want);
+        if !agrees {
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| (&e.redacted_entity_counts, &e.guardrail_enforced_hits))
+                .collect();
+            wrong.push(format!("{surface} ({status}): {got:?}"));
+        }
+    }
+    assert!(driven > 10, "only {driven} surfaces were driven");
+    assert!(
+        wrong.is_empty(),
+        "want one event with email: 1 in both readings:\n  {}",
+        wrong.join("\n  "),
+    );
+}

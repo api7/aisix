@@ -580,7 +580,7 @@ async fn dispatch(
                 api_key_id: &auth.entry.id,
                 team_id: auth.key().team_id.as_deref(),
             };
-            state.guardrail_index.resolve(&ctx)
+            state.resolve_guardrails(&ctx)
         })
         .filter(|chain| !chain.is_empty());
 
@@ -1999,6 +1999,11 @@ fn emit_tool_call_usage(
         ..Default::default()
     };
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    crate::usage_attr::report_findings(
+        &mut event,
+        true,
+        &guardrail_chain.and_then(|c| c.audit_log()),
+    );
     crate::usage_attr::apply_auth_type(&mut event, auth);
     // A tool call resolves neither a model nor a ProviderKey, so the
     // attribution labels are the placeholder — present so this family has

@@ -345,16 +345,14 @@ impl Task {
         let mut forwarded = aisix_gateway::ForwardedClientHeaders::resolve(&header_ctx);
         forwarded.drop_non_ascii_values();
         forwarded.apply(request.headers_mut());
-        let chain = state
-            .guardrail_index
-            .resolve(&aisix_guardrails::RequestContext {
-                passthrough_route_id: "",
-                model_id: &entry.id,
-                model_tags: Some(&entry.value.tags),
-                mcp_server_id: "",
-                api_key_id: &auth.entry.id,
-                team_id: auth.key().team_id.as_deref(),
-            });
+        let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
+            passthrough_route_id: "",
+            model_id: &entry.id,
+            model_tags: Some(&entry.value.tags),
+            mcp_server_id: "",
+            api_key_id: &auth.entry.id,
+            team_id: auth.key().team_id.as_deref(),
+        });
         self.audit = chain.audit_log();
         run["payload"]["model"] = json!(upstream_model);
         let start = run.to_string();
@@ -728,6 +726,7 @@ impl Task {
         };
         usage::apply_pk_telemetry(&mut event, &pk);
         usage::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+        crate::usage_attr::report_findings(&mut event, true, &self.audit);
         usage::emit_usage(
             state,
             &snap,
