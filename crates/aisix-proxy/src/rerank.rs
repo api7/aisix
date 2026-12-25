@@ -5,7 +5,8 @@
 //! chat completions. The body is forwarded verbatim after rewriting the
 //! `model` field to the upstream model name, and the response is relayed
 //! verbatim except for that same field, restamped back to the name the
-//! caller addressed (`model_echo`).
+//! caller addressed (`model_echo`). NVIDIA's ranking API takes and answers
+//! another shape, converted both ways in [`crate::nvidia_rerank`].
 //!
 //! The upstream path and credential depend on the target provider.
 
@@ -296,27 +297,44 @@ pub async fn rerank(
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
 /// the rerank `query` + `documents` so the input guardrail chain can scan
-/// them (#545). Documents may be plain strings or `{ "text": ... }`
-/// objects; both are collected. Never sent upstream.
+/// them (#545): the query's text, plain or as `{ "text": ... }`, and each
+/// document's ([`document_text`]). Never sent upstream.
 fn rerank_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
     let mut messages = Vec::new();
-    if let Some(q) = body.get("query").and_then(|v| v.as_str()) {
+    if let Some(q) = body
+        .get("query")
+        .and_then(|v| v.as_str().or_else(|| v.get("text")?.as_str()))
+    {
         if !q.is_empty() {
             messages.push(aisix_gateway::ChatMessage::user(q.to_string()));
         }
     }
     if let Some(docs) = body.get("documents").and_then(|v| v.as_array()) {
         for d in docs {
-            let text = d
-                .as_str()
-                .or_else(|| d.get("text").and_then(|t| t.as_str()))
-                .unwrap_or("");
-            if !text.is_empty() {
-                messages.push(aisix_gateway::ChatMessage::user(text.to_string()));
+            if let Some(text) = document_text(d).filter(|t| !t.is_empty()) {
+                messages.push(aisix_gateway::ChatMessage::user(text.into_owned()));
             }
         }
     }
     aisix_gateway::ChatFormat::new(model, messages)
+}
+
+/// The text a model reads from one `documents` entry: a string itself, an
+/// object's `text`, and the JSON text of an entry with neither a `text` nor
+/// an `image` field. `None` for an entry whose content is not text.
+pub(crate) fn document_text(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(text) = document.as_str() {
+        return Some(text.into());
+    }
+    if has_document_fields(document) {
+        return Some(document.get("text")?.as_str()?.into());
+    }
+    Some(document.to_string().into())
+}
+
+/// Whether a `documents` entry is an object naming its own content.
+pub(crate) fn has_document_fields(document: &Value) -> bool {
+    document.get("text").is_some() || document.get("image").is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +506,7 @@ async fn dispatch(
                 }
 
                 let azure_cohere = pk_entry.value.uses_azure_cohere();
+                let nvidia = !azure_cohere && provider_label == "nvidia";
                 let api_base = pk_entry.value.api_base.as_deref().unwrap_or_default();
                 let attempt_started = Instant::now();
                 let tracker = &state.runtime_status;
@@ -519,21 +538,36 @@ async fn dispatch(
                     })?;
                     (url, cohere_auth_header(&credential)?)
                 } else {
-                    let url = aisix_gateway::url_cache::cached_endpoint_url(
-                        &pk_entry.id,
-                        "proxy/rerank",
-                        &[api_base, &provider_label],
-                        || {
-                            rerank_url(&provider_label, api_base).ok_or_else(|| {
-                                ProxyError::InvalidRequest(format!(
-                                    "/v1/rerank does not support {}. Supported upstreams are \
-                                     OpenAI, Cohere, Jina, OpenRouter, Vercel, Azure with Cohere \
-                                     enabled, and Cohere Rerank on Amazon Bedrock",
-                                    crate::routing::refused_model_label(model_name, model),
+                    let url = if nvidia {
+                        aisix_gateway::url_cache::cached_model_endpoint_url(
+                            &pk_entry.id,
+                            "proxy/rerank/nvidia",
+                            &upstream_model,
+                            &[api_base],
+                            || {
+                                Ok::<_, ProxyError>(crate::nvidia_rerank::endpoint_url(
+                                    api_base,
+                                    &upstream_model,
                                 ))
-                            })
-                        },
-                    )?;
+                            },
+                        )?
+                    } else {
+                        aisix_gateway::url_cache::cached_endpoint_url(
+                            &pk_entry.id,
+                            "proxy/rerank",
+                            &[api_base, &provider_label],
+                            || {
+                                rerank_url(&provider_label, api_base).ok_or_else(|| {
+                                    ProxyError::InvalidRequest(format!(
+                                        "/v1/rerank does not support {}. Supported upstreams are \
+                                         OpenAI, Cohere, Jina, NVIDIA, OpenRouter, Vercel, Azure \
+                                         with Cohere enabled, and Cohere Rerank on Amazon Bedrock",
+                                        crate::routing::refused_model_label(model_name, model),
+                                    ))
+                                })
+                            },
+                        )?
+                    };
                     let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
                     let auth =
                         HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
@@ -543,9 +577,23 @@ async fn dispatch(
                         })?;
                     (url, auth)
                 };
+                let nvidia_options = nvidia
+                    .then(|| {
+                        crate::nvidia_rerank::Options::new(
+                            base_body,
+                            pk_entry.value.request.as_ref(),
+                        )
+                    })
+                    .transpose()?;
                 // This attempt's body exists only as its wire bytes past this
                 // block (see `crate::util::outbound_json`).
-                let body = if azure_cohere {
+                let body = if let Some(options) = &nvidia_options {
+                    crate::util::outbound_json(&crate::nvidia_rerank::request(
+                        base_body,
+                        &upstream_model,
+                        options,
+                    )?)?
+                } else if azure_cohere {
                     let mut body = aisix_provider_openai::cohere::native_rerank_body(
                         base_body,
                         pk_entry.value.request.as_ref(),
@@ -671,6 +719,23 @@ async fn dispatch(
                 {
                     Ok(v) => v,
                     Err(err) => return Err(ProxyError::Bridge(err)),
+                };
+                // Converted inside the attempt, so a 2xx that answers no
+                // rankings fails this target instead of marking it healthy.
+                let body_bytes = match &nvidia_options {
+                    Some(options) => {
+                        crate::nvidia_rerank::response(&body_bytes, base_body, options).map_err(
+                            |err| {
+                                ProxyError::Bridge(crate::cooldown::note_failure(
+                                    tracker,
+                                    model_id,
+                                    cooldown_cfg,
+                                    err,
+                                ))
+                            },
+                        )?
+                    }
+                    None => body_bytes,
                 };
                 Ok((
                     upstream_headers,
@@ -958,6 +1023,7 @@ fn emit_usage_event(
     );
 }
 /// Only vendors with a compatible HTTP rerank route have a built-in base.
+/// NVIDIA's is [`crate::nvidia_rerank::endpoint_url`].
 fn rerank_url(provider: &str, api_base: &str) -> Option<String> {
     let default_base = match provider {
         "openai" => "https://api.openai.com",
@@ -1057,6 +1123,21 @@ mod tests {
             Some("https://ai-gateway.vercel.sh/v1/rerank")
         );
         assert_eq!(super::rerank_url("custom", "https://example.com/v1"), None);
+    }
+
+    /// Everything a conversion sends upstream as text is offered to the
+    /// input guardrails.
+    #[test]
+    fn a_query_object_and_an_untyped_document_are_screened() {
+        let chat = super::rerank_input_to_chat(
+            "m",
+            &serde_json::json!({
+                "query": {"text": "Q"},
+                "documents": ["A", {"text": "B", "id": 1}, {"title": "C"}, {"image": "data:x"}]
+            }),
+        );
+        let texts: Vec<_> = chat.messages.iter().map(|m| m.content_str()).collect();
+        assert_eq!(texts, ["Q", "A", "B", r#"{"title":"C"}"#]);
     }
 
     fn cfg() -> ProxyConfig {
@@ -1396,6 +1477,7 @@ mod tests {
         assert!(message.contains("OpenAI"), "got {message:?}");
         assert!(message.contains("Cohere"), "got {message:?}");
         assert!(message.contains("Jina"), "got {message:?}");
+        assert!(message.contains("NVIDIA"), "got {message:?}");
     }
 
     /// Issue #213 Phase 2: a Model with `provider: "jina"` MUST

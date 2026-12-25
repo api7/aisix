@@ -29,10 +29,10 @@
 //!
 //! Two further request shapes are recognised among bodies that carry no
 //! LLM envelope ([`detect_raw_usage_shape`]): a Cohere-style rerank
-//! (`query` + a `documents` array) and the DashScope native service
-//! envelope (`model` + an `input` object). They stay opaque for guardrails,
-//! capture and streams; only their `model` and a unary JSON response's
-//! token counts are read.
+//! (`query` + a `documents` array, or the `passages` array of NVIDIA's
+//! ranking API) and the DashScope native service envelope (`model` + an
+//! `input` object). They stay opaque for guardrails, capture and streams;
+//! only a unary JSON response's token counts are read.
 //!
 //! ## What a detected envelope observes
 //!
@@ -887,7 +887,7 @@ async fn dispatch(
     let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(&body_bytes).into_owned());
 
     // The alias the caller addressed, for the usage event's attribution.
-    let requested_model = body_model_name(protocol, raw_shape, &body_bytes);
+    let requested_model = body_model_name(&body_bytes);
 
     // Rate limits AFTER the input guardrail so a content block doesn't burn
     // an RPM slot (matching the typed endpoints). The body's `model` field
@@ -1902,16 +1902,17 @@ fn probe_json(body: &[u8]) -> JsonProbe {
     }
 }
 
-/// A `Raw` request whose `model` and unary JSON response usage the gateway
-/// can still read. Consulted for model attribution and the BUFFERED
-/// response's usage only — guardrail text, capture and every stream frame
-/// keep the `Raw` treatment, so a streamed response reports tokens only
-/// from a server-labelled usage frame, exactly as any opaque stream does.
+/// A `Raw` request whose unary JSON response reports usage in a shape of its
+/// own. Consulted for the BUFFERED response's usage only — guardrail text,
+/// capture and every stream frame keep the `Raw` treatment, so a streamed
+/// response reports tokens only from a server-labelled usage frame, exactly
+/// as any opaque stream does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawUsageShape {
-    /// Cohere-style rerank: top-level `query` beside a `documents` array
-    /// (Cohere, Jina, DashScope's compatible rerank). Usage is read exactly
-    /// as `/v1/rerank` reads it ([`crate::rerank::rerank_usage`]).
+    /// A rerank `/v1/rerank` serves: top-level `query` beside a `documents`
+    /// array (Cohere, Jina, DashScope's compatible rerank) or a `passages`
+    /// one (NVIDIA's ranking API). Usage is read exactly as `/v1/rerank`
+    /// reads it ([`crate::rerank::rerank_usage`]).
     Rerank,
     /// DashScope native service envelope: `{model, input: {…}, parameters}`
     /// (native rerank, multimodal embedding, …). Usage per
@@ -1926,7 +1927,8 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
         return None;
     }
     let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    if v.get("documents").is_some_and(serde_json::Value::is_array) && v.get("query").is_some() {
+    let is_array = |field: &str| v.get(field).is_some_and(serde_json::Value::is_array);
+    if v.get("query").is_some() && (is_array("documents") || is_array("passages")) {
         Some(RawUsageShape::Rerank)
     } else if v.get("model").is_some_and(serde_json::Value::is_string)
         && v.get("input").is_some_and(serde_json::Value::is_object)
@@ -2005,24 +2007,13 @@ fn metering_protocol(
 /// so the alias is bounded before it reaches telemetry.
 const REQUESTED_MODEL_CAP: usize = 128;
 
-/// The model alias the caller addressed, from a DETECTED envelope's own
-/// `model` field — what the typed endpoint serving that envelope records
-/// as `UsageEvent::requested_model`.
-///
-/// Read only for a recognised envelope or [`RawUsageShape`]: an opaque
-/// body's `model`-shaped key belongs to some other API and means nothing
-/// the gateway can attribute.
+/// The model alias the caller addressed: the body's top-level string `model`,
+/// whatever the envelope — what a typed endpoint records as
+/// `UsageEvent::requested_model`. Empty when the body names none.
 /// The Prometheus side is already collapse-guarded (an unregistered name
 /// folds to the `unresolved` sentinel), so an arbitrary alias here cannot
 /// mint label cardinality.
-fn body_model_name(
-    protocol: PassthroughProtocol,
-    raw_shape: Option<RawUsageShape>,
-    body: &[u8],
-) -> String {
-    if matches!(protocol, PassthroughProtocol::Raw) && raw_shape.is_none() {
-        return String::new();
-    }
+fn body_model_name(body: &[u8]) -> String {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
         return String::new();
     };
@@ -7766,10 +7757,7 @@ struct RouteTelemetry {
     /// The tier the upstream reported serving on, by the metered protocol's
     /// rule; the last one reported on a stream.
     service_tier: Option<String>,
-    /// The model alias the caller addressed, read from a DETECTED
-    /// envelope's own `model` field — the same value the typed endpoint
-    /// serving that envelope records. Empty for an opaque body, whose
-    /// `model`-shaped key means nothing the gateway can trust.
+    /// The model alias the caller addressed ([`body_model_name`]).
     requested_model: String,
     /// The protocol the exchange is metered as. One a typed endpoint serves
     /// ([`Metering::llm_tier`]) records the LLM request and token families
@@ -9709,26 +9697,26 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
     }
 
     #[test]
-    fn requested_model_comes_only_from_a_detected_envelope() {
+    fn requested_model_is_the_body_s_top_level_string() {
         let chat = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        assert_eq!(
-            body_model_name(PassthroughProtocol::OpenaiChat, None, chat),
-            "gpt-4o"
-        );
-        // An opaque body's `model`-shaped key belongs to some other API.
-        let opaque = br#"{"model":"whatever","config_name":"x"}"#;
-        assert_eq!(body_model_name(PassthroughProtocol::Raw, None, opaque), "");
+        assert_eq!(body_model_name(chat), "gpt-4o");
+        let ranking = br#"{"model":"nvidia/rr","query":{"text":"q"},"passages":[{"text":"a"}]}"#;
+        assert_eq!(body_model_name(ranking), "nvidia/rr");
+        for unnamed in [
+            &br#"{"model":{"id":"x"}}"#[..],
+            br#"{"params":{"model":"x"}}"#,
+            br#"[{"model":"x"}]"#,
+            b"model=x",
+        ] {
+            assert_eq!(body_model_name(unnamed), "");
+        }
         // Caller-supplied, so bounded and control-char free before it
         // reaches telemetry.
         let hostile = format!(
             r#"{{"input":"x","model":"a\u0000b{}"}}"#,
             "z".repeat(REQUESTED_MODEL_CAP * 2)
         );
-        let name = body_model_name(
-            PassthroughProtocol::OpenaiResponses,
-            None,
-            hostile.as_bytes(),
-        );
+        let name = body_model_name(hostile.as_bytes());
         assert_eq!(name.chars().count(), REQUESTED_MODEL_CAP);
         assert!(!name.contains('\0'));
     }
@@ -11661,10 +11649,13 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         // Newly recognised among Raw bodies.
         let rerank = br#"{"model":"m","query":"q","documents":["a"]}"#;
         assert_eq!(shape(rerank), Some(RawUsageShape::Rerank));
+        let nvidia = br#"{"model":"m","query":{"text":"q"},"passages":[{"text":"a"}]}"#;
+        assert_eq!(shape(nvidia), Some(RawUsageShape::Rerank));
         let native = br#"{"model":"m","input":{"contents":[{"text":"hi"}]}}"#;
         assert_eq!(shape(native), Some(RawUsageShape::DashscopeNative));
         // Still opaque.
         assert_eq!(shape(br#"{"model":"m","config_name":"x"}"#), None);
+        assert_eq!(shape(br#"{"model":"m","passages":[{"text":"a"}]}"#), None);
         assert_eq!(
             shape(br#"{"jsonrpc":"2.0","method":"m","params":{"input":{}}}"#),
             None

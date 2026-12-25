@@ -319,7 +319,8 @@ of the request — that narrows what the guardrail sees.
 
 Two rules bound the extraction:
 
-- An opaque (`Raw`) body is never mined for meaning. Opaque responses
+- An opaque (`Raw`) body is never mined for meaning beyond the request's
+  top-level `model`, which is recorded as `requested_model`. Opaque responses
   are not probed for usage at all, buffered or streamed, except a flat token
   report on a frame the server itself labelled one (`event: token_usage`) —
   a caller-shaped body must not be able to mint tokens.

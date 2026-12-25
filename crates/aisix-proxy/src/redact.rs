@@ -1402,7 +1402,8 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
 }
 
 /// Mask a `/v1/rerank` request body in place: `query` plus `documents[]`
-/// (plain strings or `{"text": ...}` objects) — the same surface
+/// (each a plain string or a `{"text": ...}` object), and every string of a
+/// document naming neither `text` nor `image` — the same surface
 /// `check_input` scans via `rerank_input_to_chat` (#696).
 pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
@@ -1410,20 +1411,21 @@ pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
         return counts;
     }
     if let Some(q) = body.get_mut("query") {
-        apply_to_value_string(chain, Direction::Input, q, &mut counts);
+        let text = if q.is_object() {
+            q.get_mut("text")
+        } else {
+            Some(q)
+        };
+        if let Some(text) = text {
+            apply_to_value_string(chain, Direction::Input, text, &mut counts);
+        }
     }
     if let Some(Value::Array(docs)) = body.get_mut("documents") {
         for doc in docs {
-            match doc {
-                Value::String(_) => {
-                    apply_to_value_string(chain, Direction::Input, doc, &mut counts)
-                }
-                Value::Object(_) => {
-                    if let Some(text) = doc.get_mut("text") {
-                        apply_to_value_string(chain, Direction::Input, text, &mut counts);
-                    }
-                }
-                _ => {}
+            if !crate::rerank::has_document_fields(doc) {
+                redact_value_strings(chain, Direction::Input, doc, &mut counts);
+            } else if let Some(text) = doc.get_mut("text") {
+                apply_to_value_string(chain, Direction::Input, text, &mut counts);
             }
         }
     }
@@ -4847,6 +4849,22 @@ mod tests {
         assert_eq!(body["query"], "who is [EMAIL_REDACTED]");
         assert_eq!(body["documents"][0], "contact [EMAIL_REDACTED]");
         assert_eq!(body["documents"][1]["text"], "reach [EMAIL_REDACTED]");
+        assert_eq!(counts.get("email"), Some(&3));
+    }
+
+    /// What a rerank conversion sends as text is masked in every shape the
+    /// caller may write it in.
+    #[test]
+    fn rerank_request_masks_a_query_object_and_an_untyped_document() {
+        let chain = both();
+        let mut body = json!({
+            "query": {"text": "who is a@x.com"},
+            "documents": [{"title": "b@y.org", "tags": ["c@z.io"]}, {"image": "data:image/png;base64,AA=="}]
+        });
+        let counts = redact_rerank_request(chain.as_ref(), &mut body);
+        assert_eq!(body["query"]["text"], "who is [EMAIL_REDACTED]");
+        assert_eq!(body["documents"][0]["title"], "[EMAIL_REDACTED]");
+        assert_eq!(body["documents"][0]["tags"][0], "[EMAIL_REDACTED]");
         assert_eq!(counts.get("email"), Some(&3));
     }
 

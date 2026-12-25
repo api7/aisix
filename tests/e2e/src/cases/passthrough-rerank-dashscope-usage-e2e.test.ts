@@ -26,6 +26,7 @@ import { metricDelta, scrapeMetrics } from "../harness/metrics.js";
 //
 //   - Jina rerank: `usage.total_tokens`
 //   - Cohere rerank: `meta.billed_units.input_tokens`
+//   - NVIDIA ranking: `usage.prompt_tokens`, behind a `passages` request
 //   - DashScope native text rerank: only `usage.total_tokens`
 //   - DashScope native multimodal embedding: a flat `image_tokens` counted
 //     beside `input_tokens` (44 + 64 = 108 = total_tokens)
@@ -36,6 +37,9 @@ import { metricDelta, scrapeMetrics } from "../harness/metrics.js";
 //     reasoning counts carried through
 //   - DashScope embedding with no `total_tokens`: images beside the text
 //     (5 + 128 = 133)
+//
+// A body of no recognised API still names the model the caller asked for, and
+// a `usage` object that counts something else mints no tokens.
 //
 // A streamed response to a newly recognised body is metered exactly as any
 // opaque stream: DashScope native frames carry cumulative usage, and the
@@ -75,6 +79,28 @@ const CASES: Case[] = [
           results: [{ index: 0, relevance_score: 0.8 }],
           meta: { api_version: { version: "2" }, billed_units: { search_units: 1, input_tokens: 51 } },
         },
+      }),
+  },
+  {
+    route: "ptr-nvidia-ranking",
+    prefix: "/nvidia",
+    upstream: () =>
+      startOpenAiUpstream({
+        nonStreamBody: {
+          rankings: [
+            { index: 0, logit: 4.25 },
+            { index: 1, logit: -2.5 },
+          ],
+          usage: { prompt_tokens: 161, total_tokens: 161 },
+        },
+      }),
+  },
+  {
+    route: "ptr-unrecognised",
+    prefix: "/unrecognised",
+    upstream: () =>
+      startOpenAiUpstream({
+        nonStreamBody: { segments: [], usage: { audio_seconds: 12, credits: 3 } },
       }),
   },
   {
@@ -308,6 +334,38 @@ describe("passthrough route meters rerank and DashScope native bodies", () => {
       model: "rerank-v3.5",
       operation: "passthrough",
     });
+
+    const beforeRanking = await scrapeMetrics(app.metricsUrl);
+    const nvidia = await call("/nvidia/v1/ranking", {
+      model: "nvidia/nemotron-3.5-rerank-8b",
+      query: { text: "what is a gateway" },
+      passages: [{ text: "an API gateway" }, { text: "a garden gate" }],
+      truncate: "END",
+    });
+    expect(tokens(nvidia)).toEqual({
+      prompt: 161,
+      completion: 0,
+      model: "nvidia/nemotron-3.5-rerank-8b",
+      operation: "passthrough",
+    });
+    const afterRanking = await scrapeMetrics(app.metricsUrl);
+    expect(llmRequests(beforeRanking, afterRanking)).toBe(1);
+
+    const unrecognised = await call("/unrecognised/v1/segment", {
+      model: "segmenter-large",
+      clip: "https://example.com/a.wav",
+    });
+    expect(tokens(unrecognised)).toEqual({
+      prompt: 0,
+      completion: 0,
+      model: "segmenter-large",
+      operation: "passthrough",
+    });
+    // The body's model name is the caller's text, so no series carries it.
+    const scraped = await (await fetch(app.metricsUrl)).text();
+    expect(scraped).toContain("aisix_");
+    expect(scraped).not.toContain("segmenter-large");
+    expect(scraped).not.toContain("nemotron-3.5-rerank-8b");
 
     const dsRerank = await call("/ds-rerank/api/v1/services/rerank/text-rerank/text-rerank", {
       model: "gte-rerank-v2",

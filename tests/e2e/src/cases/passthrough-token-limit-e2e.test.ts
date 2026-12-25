@@ -36,7 +36,7 @@ const chunk = (json: Record<string, unknown>) =>
 const delta = (content: string) => chunk({ choices: [{ index: 0, delta: { content }, finish_reason: null }] });
 const LONG_ANSWER = "The regional sales team grew revenue in every month of the quarter, led by new accounts.";
 
-type Endpoint = "buffered" | "sse" | "silent" | "silent-sse" | "paused-sse" | "cached";
+type Endpoint = "buffered" | "sse" | "silent" | "silent-sse" | "paused-sse" | "cached" | "ranking";
 
 describe("passthrough e2e: answers count towards the caller's token limits", () => {
   let app: SpawnedApp | undefined;
@@ -71,6 +71,9 @@ describe("passthrough e2e: answers count towards the caller's token limits", () 
         stop_reason: "end_turn",
         usage: { input_tokens: 2, output_tokens: 2, cache_read_input_tokens: 8 },
       },
+    });
+    upstreams.ranking = await startOpenAiUpstream({
+      nonStreamBody: { rankings: [{ index: 0, logit: 1.5 }], usage: { prompt_tokens: 12, total_tokens: 12 } },
     });
 
     app = await spawnApp();
@@ -135,16 +138,21 @@ describe("passthrough e2e: answers count towards the caller's token limits", () 
     return plaintext;
   };
 
+  const paths: Partial<Record<Endpoint, string>> = { cached: "messages", ranking: "ranking" };
   const send = (key: string, endpoint: Endpoint, model = "unregistered", signal?: AbortSignal) =>
-    fetch(`${app!.proxyUrl}/relay/${endpoint}/v1/${endpoint === "cached" ? "messages" : "chat/completions"}`, {
+    fetch(`${app!.proxyUrl}/relay/${endpoint}/v1/${paths[endpoint] ?? "chat/completions"}`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        max_tokens: 64,
-        stream: endpoint.endsWith("sse"),
-        messages: [{ role: "user", content: "hi" }],
-      }),
+      body: JSON.stringify(
+        endpoint === "ranking"
+          ? { model, query: { text: "hi" }, passages: [{ text: "hello" }] }
+          : {
+              model,
+              max_tokens: 64,
+              stream: endpoint.endsWith("sse"),
+              messages: [{ role: "user", content: "hi" }],
+            },
+      ),
       signal,
     });
 
@@ -155,7 +163,7 @@ describe("passthrough e2e: answers count towards the caller's token limits", () 
     return { status: res.status, headers: res.headers, body };
   };
 
-  for (const endpoint of ["buffered", "sse", "cached"] as const) {
+  for (const endpoint of ["buffered", "sse", "cached", "ranking"] as const) {
     test(`a ${endpoint} answer spends the key's token limit`, async (ctx) => {
       if (!app) return ctx.skip();
       const key = await caller({ rate_limit: { tpm: LIMIT } });
