@@ -338,6 +338,7 @@ export async function checkOutput(ctx) {
       // A relay may hold the response head back with the answer, so the
       // response is read on the side.
       let received = "";
+      let failure: unknown;
       const reading = (async () => {
         const res = await fetch(`${app!.proxyUrl}${path(name)}`, {
           method: "POST",
@@ -348,14 +349,25 @@ export async function checkOutput(ctx) {
           body: payload instanceof FormData ? payload : JSON.stringify(payload),
           signal: controller.signal,
         });
+        if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
         const decoder = new TextDecoder();
         for await (const bytes of res.body!) received += decoder.decode(bytes, { stream: true });
-      })().catch(() => undefined);
-      await waitConfigPropagation(async () => asked.some((text) => text.includes(textOf(name))));
-      if (status === "200") await waitConfigPropagation(async () => received.includes(textOf(name)));
-      expect(received.includes(textOf(name))).toBe(status === "200");
-      controller.abort();
-      await reading;
+      })().catch((e: unknown) => {
+        if (!controller.signal.aborted) failure = e;
+      });
+      const until = (condition: () => boolean) =>
+        waitConfigPropagation(async () => {
+          if (failure) throw failure;
+          return condition();
+        });
+      try {
+        await until(() => asked.some((text) => text.includes(textOf(name))));
+        if (status === "200") await until(() => received.includes(textOf(name)));
+        expect(received.includes(textOf(name))).toBe(status === "200");
+      } finally {
+        controller.abort();
+        await reading;
+      }
 
       const rows = () =>
         slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("api_key_id") === keyIds[name]);

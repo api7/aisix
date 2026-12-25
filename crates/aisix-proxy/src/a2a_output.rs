@@ -1111,9 +1111,12 @@ mod tests {
             let mut relay = OutputRelay::new(&chain, "a").unwrap();
             run(&mut relay, std::slice::from_ref(&bare)).await;
             assert!(!relay.holds_back(), "the caller has everything so far");
-            run(&mut relay, &[chunk("r", "held", false, false)]).await;
+            let held = chunk("r", "held", false, false);
+            run(&mut relay, std::slice::from_ref(&held)).await;
             assert!(relay.holds_back());
-            relay.finish(false).await;
+            let step = relay.finish(false).await;
+            assert!(step.refusal.is_none());
+            assert_eq!(step.events, [held]);
             assert!(!relay.holds_back());
         }
     }
