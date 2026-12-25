@@ -11,9 +11,9 @@
 
 use aisix_core::{RateLimit, RateLimitScope, RateLimitWindowType};
 use async_trait::async_trait;
-use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -27,15 +27,16 @@ use crate::error::{LimitDetail, RateLimitError};
 use crate::limiter::RateLimitStatus;
 use crate::window::{FixedWindowCounter, SlidingWindowCounter, WindowCheck};
 
-/// Number of outer sweep partitions (32 partitions * 2 inner DashMap shards =
-/// 64 total `RwLock` shards), letting opportunistic reclamation visit 1/32nd
-/// of the keyspace per sweep tick without scanning the whole store.
-const NUM_SWEEP_PARTITIONS: usize = 32;
-/// Number of inner `DashMap` shards per sweep partition (`DashMap` requires a
-/// power of two strictly greater than 1).
-const INNER_SHARDS_PER_PARTITION: usize = 2;
+/// Number of sharded sweep partitions (`64` `parking_lot::RwLock` shards,
+/// matching `DashMap`'s default shard count while giving each shard a dense
+/// entry table and resumable sweep cursor).
+const NUM_SWEEP_PARTITIONS: usize = 64;
 /// Opportunistically sweep one partition every N mutating operations.
-const SWEEP_OP_INTERVAL: usize = 64;
+const SWEEP_OP_INTERVAL: usize = 32;
+/// Maximum entries probed in a single opportunistic sweep tick so request-path
+/// work and shard read-lock hold time stay strictly O(1) regardless of active
+/// daily key cardinality.
+const MAX_SWEEP_PROBES_PER_TICK: usize = 64;
 
 /// Per-key state guarded by a single mutex. Hot path locks once per
 /// request; each operation inside is O(1) for a fixed window and
@@ -205,9 +206,49 @@ impl KeyState {
     }
 }
 
+#[derive(Default)]
+struct LocalPartition {
+    index: HashMap<String, usize>,
+    entries: Vec<(String, Arc<Mutex<KeyState>>)>,
+}
+
+impl LocalPartition {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<Mutex<KeyState>>> {
+        self.index
+            .get(key)
+            .map(|&idx| Arc::clone(&self.entries[idx].1))
+    }
+
+    fn get_or_insert(&mut self, key: &str) -> Arc<Mutex<KeyState>> {
+        if let Some(&idx) = self.index.get(key) {
+            return Arc::clone(&self.entries[idx].1);
+        }
+        let idx = self.entries.len();
+        let state = Arc::new(Mutex::new(KeyState::new()));
+        let owned = key.to_string();
+        self.entries.push((owned.clone(), Arc::clone(&state)));
+        self.index.insert(owned, idx);
+        state
+    }
+}
+
+#[derive(Default)]
+struct PartitionSlot {
+    lock: RwLock<LocalPartition>,
+    cursor: AtomicUsize,
+}
+
 /// Per-process window store.
 pub struct LocalStore<C: Clock = SystemClock> {
-    partitions: Box<[DashMap<String, Arc<Mutex<KeyState>>>; NUM_SWEEP_PARTITIONS]>,
+    partitions: Box<[PartitionSlot; NUM_SWEEP_PARTITIONS]>,
     partition_hasher: RandomState,
     sweep_ops: AtomicUsize,
     sweep_cursor: AtomicUsize,
@@ -228,9 +269,7 @@ impl Default for LocalStore<SystemClock> {
 
 impl<C: Clock> LocalStore<C> {
     pub fn with_clock(clock: C) -> Self {
-        let partitions = Box::new(std::array::from_fn(|_| {
-            DashMap::with_shard_amount(INNER_SHARDS_PER_PARTITION)
-        }));
+        let partitions = Box::new(std::array::from_fn(|_| PartitionSlot::default()));
         Self {
             partitions,
             partition_hasher: RandomState::new(),
@@ -240,23 +279,24 @@ impl<C: Clock> LocalStore<C> {
         }
     }
 
-    fn partition_for(&self, key: &str) -> &DashMap<String, Arc<Mutex<KeyState>>> {
-        let idx = (self.partition_hasher.hash_one(key) as usize) % NUM_SWEEP_PARTITIONS;
-        &self.partitions[idx]
+    fn partition_index(&self, key: &str) -> usize {
+        (self.partition_hasher.hash_one(key) as usize) % NUM_SWEEP_PARTITIONS
+    }
+
+    fn partition_for(&self, key: &str) -> &PartitionSlot {
+        &self.partitions[self.partition_index(key)]
     }
 
     fn get_existing(&self, key: &str) -> Option<Arc<Mutex<KeyState>>> {
-        self.partition_for(key).get(key).map(|entry| entry.clone())
+        self.partition_for(key).lock.read().get(key)
     }
 
     fn state_for(&self, key: &str) -> Arc<Mutex<KeyState>> {
-        let map = self.partition_for(key);
-        if let Some(entry) = map.get(key) {
-            return entry.clone();
+        let slot = self.partition_for(key);
+        if let Some(entry) = slot.lock.read().get(key) {
+            return entry;
         }
-        map.entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(KeyState::new())))
-            .clone()
+        slot.lock.write().get_or_insert(key)
     }
 
     fn maybe_sweep_with(&self, now: impl FnOnce() -> u64) {
@@ -266,8 +306,8 @@ impl<C: Clock> LocalStore<C> {
             .wrapping_add(1);
         if tick.is_multiple_of(SWEEP_OP_INTERVAL) {
             let idx = self.sweep_cursor.fetch_add(1, Ordering::Relaxed) % NUM_SWEEP_PARTITIONS;
-            if !self.partitions[idx].is_empty() {
-                self.sweep_partition(idx, now());
+            if !self.partitions[idx].lock.read().is_empty() {
+                self.sweep_partition_step(idx, now(), MAX_SWEEP_PROBES_PER_TICK, || {});
             }
         }
     }
@@ -276,27 +316,91 @@ impl<C: Clock> LocalStore<C> {
         self.maybe_sweep_with(|| now);
     }
 
-    fn sweep_partition(&self, idx: usize, now: u64) {
-        let map = &self.partitions[idx];
-        if map.is_empty() {
+    fn sweep_partition_step(
+        &self,
+        idx: usize,
+        probe_now: u64,
+        max_probes: usize,
+        after_probe: impl FnOnce(),
+    ) {
+        let slot = &self.partitions[idx];
+        let (expired, end, probed_len) = {
+            let p = slot.lock.read();
+            let len = p.len();
+            if len == 0 || max_probes == 0 {
+                return;
+            }
+            let start = slot.cursor.load(Ordering::Relaxed) % len;
+            let end = start.saturating_add(max_probes).min(len);
+            let mut expired = Vec::new();
+            for (key, arc) in &p.entries[start..end] {
+                if Arc::strong_count(arc) == 1
+                    && arc.try_lock().is_some_and(|s| s.is_reclaimable(probe_now))
+                {
+                    expired.push(key.clone());
+                }
+            }
+            (expired, end, len)
+        };
+
+        after_probe();
+
+        if expired.is_empty() {
+            slot.cursor
+                .store(if end >= probed_len { 0 } else { end }, Ordering::Relaxed);
             return;
         }
-        let mut expired = Vec::new();
-        for entry in map.iter() {
-            let arc = entry.value();
-            if Arc::strong_count(arc) == 1 && arc.try_lock().is_some_and(|s| s.is_reclaimable(now))
-            {
-                expired.push(entry.key().clone());
-            }
-        }
+
+        let mut p = slot.lock.write();
+        // Re-read the clock inside the exclusive removal check so a clock
+        // rollback between candidate probing and removal cannot delete usage
+        // that remains live at the current clock reading.
+        let fresh_now = self.clock.unix_secs();
+        let mut earliest_removed: Option<usize> = None;
         for k in expired {
             // Re-verify under the shard's exclusive write lock: if a concurrent
             // caller cloned `Arc` after the probe above, `strong_count > 1`
             // keeps the entry in the map so its subsequent update is never lost.
-            map.remove_if(&k, |_, arc| {
-                Arc::strong_count(arc) == 1 && arc.try_lock().is_some_and(|s| s.is_reclaimable(now))
-            });
+            if let Some(&entry_idx) = p.index.get(&k) {
+                let can_remove = {
+                    let arc = &p.entries[entry_idx].1;
+                    Arc::strong_count(arc) == 1
+                        && arc.try_lock().is_some_and(|s| s.is_reclaimable(fresh_now))
+                };
+                if can_remove {
+                    earliest_removed =
+                        Some(earliest_removed.map_or(entry_idx, |min_i| min_i.min(entry_idx)));
+                    p.index.remove(&k);
+                    p.entries.swap_remove(entry_idx);
+                    if entry_idx < p.entries.len() {
+                        let moved_key = p.entries[entry_idx].0.clone();
+                        if let Some(slot_idx) = p.index.get_mut(&moved_key) {
+                            *slot_idx = entry_idx;
+                        }
+                    }
+                }
+            }
         }
+        if p.entries.capacity() > 64 && p.entries.len().saturating_mul(4) < p.entries.capacity() {
+            let target = p.entries.len().saturating_mul(2);
+            p.entries.shrink_to(target);
+            p.index.shrink_to(target);
+        }
+        let new_len = p.len();
+        let next_cursor = if new_len == 0 {
+            0
+        } else if let Some(first_idx) = earliest_removed {
+            if first_idx >= new_len {
+                0
+            } else {
+                first_idx
+            }
+        } else if end >= new_len {
+            0
+        } else {
+            end
+        };
+        slot.cursor.store(next_cursor, Ordering::Relaxed);
     }
 
     /// Reclaim all currently idle, fully-expired key entries across every
@@ -304,7 +408,8 @@ impl<C: Clock> LocalStore<C> {
     pub fn sweep_expired(&self) {
         let now = self.clock.unix_secs();
         for idx in 0..NUM_SWEEP_PARTITIONS {
-            self.sweep_partition(idx, now);
+            self.partitions[idx].cursor.store(0, Ordering::Relaxed);
+            self.sweep_partition_step(idx, now, usize::MAX, || {});
         }
     }
 }
@@ -394,7 +499,9 @@ impl<C: Clock> RateStore for LocalStore<C> {
         let state = self.state_for(key);
         {
             let mut s = state.lock();
-            s.add_tokens(now, tokens, window_type);
+            if tokens > 0 {
+                s.add_tokens(now, tokens, window_type);
+            }
             s.in_flight = s.in_flight.saturating_sub(1);
         }
         drop(state);
@@ -427,7 +534,12 @@ impl<C: Clock> RateStore for LocalStore<C> {
     }
 
     fn local_key_count(&self) -> Option<u64> {
-        Some(self.partitions.iter().map(|p| p.len() as u64).sum())
+        Some(
+            self.partitions
+                .iter()
+                .map(|p| p.lock.read().len() as u64)
+                .sum(),
+        )
     }
 
     async fn peek(&self, key: &str, limits: &RateLimit) -> Option<RateLimitStatus> {
@@ -735,5 +847,147 @@ mod tests {
             store.get_existing("dyn-key").is_none(),
             "opportunistic per-partition sweeping must reclaim expired dyn-key"
         );
+    }
+
+    #[tokio::test]
+    async fn removal_recheck_preserves_entry_cloned_between_probe_and_remove() {
+        let clock = ManualClock::new(T0 + 10);
+        let store = LocalStore::with_clock(clock.clone());
+        let rps_limit = RateLimit {
+            rps: Some(5),
+            ..RateLimit::default()
+        };
+
+        store.acquire("race-arc", &rps_limit, "m1").await.unwrap();
+        store.release("race-arc", "m1");
+        let idx = store.partition_index("race-arc");
+
+        // Advance clock so the initial read-lock probe selects `race-arc` as an
+        // expired candidate, then clone its `Arc` and record usage in the hook
+        // BEFORE the write-lock removal predicate runs.
+        clock.set(T0 + 11);
+        let mut mid_sweep_arc: Option<Arc<Mutex<KeyState>>> = None;
+        store.sweep_partition_step(idx, T0 + 11, MAX_SWEEP_PROBES_PER_TICK, || {
+            let cloned = store
+                .get_existing("race-arc")
+                .expect("candidate still present before write-lock removal");
+            cloned
+                .lock()
+                .add_tokens(T0 + 11, 150, RateLimitWindowType::Fixed);
+            mid_sweep_arc = Some(cloned);
+        });
+        drop(mid_sweep_arc);
+
+        assert!(
+            store.get_existing("race-arc").is_some(),
+            "write-lock removal recheck must preserve entry when a caller cloned its Arc after probing"
+        );
+        let tight_tpm = RateLimit {
+            tpm: Some(150),
+            ..RateLimit::default()
+        };
+        assert!(
+            store.check_tokens("race-arc", &tight_tpm).await.is_err(),
+            "usage recorded through the mid-sweep Arc must remain visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_recheck_preserves_entry_when_clock_rolls_back_before_remove() {
+        let clock = ManualClock::new(T0 + 10);
+        let store = LocalStore::with_clock(clock.clone());
+        let rps_one = RateLimit {
+            rps: Some(1),
+            ..RateLimit::default()
+        };
+
+        store.acquire("race-clock", &rps_one, "m1").await.unwrap();
+        store.release("race-clock", "m1");
+        let idx = store.partition_index("race-clock");
+
+        // Probe at T0 + 11 (where `race-clock` looks expired), then roll the
+        // clock back to T0 + 10 before the write-lock removal phase runs.
+        clock.set(T0 + 11);
+        store.sweep_partition_step(idx, T0 + 11, MAX_SWEEP_PROBES_PER_TICK, || {
+            clock.set(T0 + 10);
+        });
+
+        assert!(
+            store.get_existing("race-clock").is_some(),
+            "removal predicate must re-read current clock and preserve live quota on rollback"
+        );
+        assert!(
+            store.acquire("race-clock", &rps_one, "m2").await.is_err(),
+            "preserved RPS=1 usage at T0 + 10 must still enforce its quota"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_sweep_resumes_past_live_daily_keys_without_full_partition_scan() {
+        let clock = ManualClock::new(T0 + 10);
+        let store = LocalStore::with_clock(clock.clone());
+        let target_idx = 0usize;
+
+        // Deterministically generate keys mapping to partition 0:
+        // first 200 live daily-token keys, followed by 40 short-lived RPS keys.
+        let mut live_keys = Vec::with_capacity(200);
+        let mut expired_keys = Vec::with_capacity(40);
+        let mut seq = 0usize;
+        while live_keys.len() < 200 {
+            let candidate = format!("p0-live-{seq}");
+            seq += 1;
+            if store.partition_index(&candidate) == target_idx {
+                store.add_tokens(&candidate, 10, RateLimitWindowType::Fixed);
+                live_keys.push(candidate);
+            }
+        }
+        while expired_keys.len() < 40 {
+            let candidate = format!("p0-exp-{seq}");
+            seq += 1;
+            if store.partition_index(&candidate) == target_idx {
+                store
+                    .acquire(
+                        &candidate,
+                        &RateLimit {
+                            rps: Some(5),
+                            ..RateLimit::default()
+                        },
+                        "m",
+                    )
+                    .await
+                    .unwrap();
+                store.release(&candidate, "m");
+                expired_keys.push(candidate);
+            }
+        }
+
+        // Advance by 2 seconds: all 40 RPS keys at indices 200..240 are now
+        // expired, while all 200 TPD keys at indices 0..200 remain live.
+        clock.set(T0 + 12);
+
+        // One bounded sweep tick probes at most MAX_SWEEP_PROBES_PER_TICK (64)
+        // entries (indices 0..64), so none of the tail keys at 200..240 are
+        // visited in a single request-path tick.
+        store.sweep_partition_step(target_idx, T0 + 12, MAX_SWEEP_PROBES_PER_TICK, || {});
+        assert_eq!(store.partitions[target_idx].lock.read().len(), 240);
+
+        // Continuing bounded ticks resumes from the saved cursor past the 200
+        // live keys and reclaims every expired tail key within O(N / 64) ticks.
+        for _ in 0..6 {
+            store.sweep_partition_step(target_idx, T0 + 12, MAX_SWEEP_PROBES_PER_TICK, || {});
+        }
+        assert_eq!(store.partitions[target_idx].lock.read().len(), 200);
+        for k in &expired_keys {
+            assert!(
+                store.get_existing(k).is_none(),
+                "expired key {k} not reclaimed"
+            );
+        }
+        for k in &live_keys {
+            assert!(
+                store.get_existing(k).is_some(),
+                "live key {k} wrongly reclaimed"
+            );
+        }
     }
 }

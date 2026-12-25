@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import OpenAI, { APIError } from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
   ProxyClient,
+  scrapeMetrics,
   spawnApp,
   startOpenAiUpstream,
   awaitWindowHeadroom,
   waitConfigPropagation,
+  type MetricSample,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -288,5 +292,309 @@ describe("rate limit policy schedules e2e (AISIX-Cloud#1104)", () => {
       policyDoc(neverOn),
     );
     await waitConfigPropagation(async () => (await callStatus()) === 429);
+  });
+});
+
+describe("rate limit e2e: expired local keys are reclaimed under traffic while live quotas and held streams survive", () => {
+  const MODEL_NAME = "rl-reclaim-m";
+  const DRIVER_KEY = "sk-rl-rec-driver";
+  const QUOTA_KEY = "sk-rl-rec-quota";
+  const STREAM_KEY = "sk-rl-rec-stream";
+  const FRESH_KEY = "sk-rl-rec-fresh";
+  const EPHEMERAL_KEYS = Array.from(
+    { length: 32 },
+    (_, i) => `sk-rl-rec-ephem-${i}`,
+  );
+  const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+  let app: SpawnedApp | undefined;
+  let upstreamServer: Server | undefined;
+  let etcdReachable = false;
+  let releaseHeldStream: (() => void) | undefined;
+  let markStreamOpened: (() => void) | undefined;
+
+  function localKeysOf(samples: MetricSample[]): number {
+    const found = samples.find(
+      (s) =>
+        s.name === "aisix_component_entries" &&
+        s.labels.component === "ratelimit_local_keys",
+    );
+    return found ? found.value : NaN;
+  }
+
+  async function pollLocalKeys(
+    target: SpawnedApp,
+    pred: (count: number) => boolean,
+    what: string,
+    timeoutMs = 10_000,
+  ): Promise<number> {
+    const until = Date.now() + timeoutMs;
+    let last = NaN;
+    while (Date.now() < until) {
+      last = localKeysOf(await scrapeMetrics(target.metricsUrl));
+      if (Number.isFinite(last) && pred(last)) return last;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`timed out waiting for ${what} (last=${last})`);
+  }
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+
+    upstreamServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+          stream?: boolean;
+          messages?: Array<{ content?: string }>;
+        };
+        if (parsed.stream) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+          });
+          res.write(
+            `data: ${JSON.stringify({
+              id: "cmpl-stream",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gpt-4o-mini",
+              choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null }],
+            })}\n\n`,
+          );
+          markStreamOpened?.();
+          releaseHeldStream = () => {
+            res.write(
+              `data: ${JSON.stringify({
+                id: "cmpl-stream",
+                object: "chat.completion.chunk",
+                created: 0,
+                model: "gpt-4o-mini",
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+              })}\n\ndata: [DONE]\n\n`,
+            );
+            res.end();
+          };
+          return;
+        }
+
+        const burnTokens = parsed.messages?.[0]?.content === "burn-tokens";
+        const usage = burnTokens
+          ? { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+          : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cmpl-rec",
+            object: "chat.completion",
+            created: 0,
+            model: "gpt-4o-mini",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "ok" },
+                finish_reason: "stop",
+              },
+            ],
+            usage,
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) =>
+      upstreamServer!.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (upstreamServer.address() as AddressInfo).port;
+
+    app = await spawnApp({ threadPerCore: false });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+
+    const pk = await seed.createProviderKey({
+      display_name: "rl-reclaim-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${port}/v1`,
+    });
+    await seed.createModel({
+      display_name: MODEL_NAME,
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    });
+
+    await seed.createApiKey({
+      key_hash: sha256(DRIVER_KEY),
+      allowed_models: [MODEL_NAME],
+      rate_limit: { rps: 50_000 },
+    });
+    await seed.createApiKey({
+      key_hash: sha256(QUOTA_KEY),
+      allowed_models: [MODEL_NAME],
+      rate_limit: { rpm: 2, tpm: 100 },
+    });
+    await seed.createApiKey({
+      key_hash: sha256(STREAM_KEY),
+      allowed_models: [MODEL_NAME],
+      rate_limit: { concurrency: 1 },
+    });
+    await seed.createApiKey({
+      key_hash: sha256(FRESH_KEY),
+      allowed_models: [MODEL_NAME],
+      rate_limit: { rpm: 5, tpm: 200 },
+    });
+    await Promise.all(
+      EPHEMERAL_KEYS.map((k) =>
+        seed.createApiKey({
+          key_hash: sha256(k),
+          allowed_models: [MODEL_NAME],
+          rate_limit: { rps: 2, tpm: 500 },
+        }),
+      ),
+    );
+  });
+
+  afterAll(async () => {
+    releaseHeldStream?.();
+    await app?.exit();
+    if (upstreamServer) {
+      await new Promise<void>((resolve) => upstreamServer!.close(() => resolve()));
+    }
+  });
+
+  test("opportunistic sweeps drop ratelimit_local_keys while preserving active quotas, held streams, and x-ratelimit-* headers", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const proxyUrl = app.proxyUrl;
+
+    const probe = new ProxyClient(proxyUrl, FRESH_KEY);
+    await waitConfigPropagation(async () => {
+      const res = await probe.listModels();
+      if (res.status !== 200) return false;
+      const data = (res.body as { data?: Array<{ id?: string }> }).data ?? [];
+      return data.some((m) => m.id === MODEL_NAME);
+    });
+
+    const postChat = async (
+      apiKey: string,
+      content = "ping",
+      stream = false,
+    ): Promise<Response> =>
+      fetch(`${proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: MODEL_NAME,
+          stream,
+          messages: [{ role: "user", content }],
+        }),
+      });
+
+    await awaitWindowHeadroom(20);
+
+    // 1. Hold an in-flight stream (`in_flight == 1`) across the entire sweep.
+    const streamOpened = new Promise<void>((resolve) => {
+      markStreamOpened = resolve;
+    });
+    const heldStreamPromise = postChat(STREAM_KEY, "hold", true).then(async (r) => ({
+      status: r.status,
+      text: await r.text(),
+    }));
+    await streamOpened;
+
+    // 2. Burn 1 request + 8 tokens on the live minute/day quota key.
+    const quotaFirst = await postChat(QUOTA_KEY, "burn-tokens");
+    expect(quotaFirst.status).toBe(200);
+    expect(quotaFirst.headers.get("x-ratelimit-limit-requests")).toBe("2");
+    expect(quotaFirst.headers.get("x-ratelimit-remaining-requests")).toBe("1");
+    expect(quotaFirst.headers.get("x-ratelimit-remaining-tokens")).toBe("92");
+    await quotaFirst.text();
+
+    // 3. Populate 32 short-lived (1s RPS, 0 tokens) keys in parallel.
+    const ephemResponses = await Promise.all(
+      EPHEMERAL_KEYS.map((k) => postChat(k, "zero-tokens")),
+    );
+    for (const r of ephemResponses) {
+      expect(r.status).toBe(200);
+      expect(r.headers.get("x-ratelimit-limit-tokens")).toBe("500");
+      expect(r.headers.get("x-ratelimit-remaining-tokens")).toBe("500");
+      await r.text();
+    }
+
+    const keysBefore = await pollLocalKeys(
+      app,
+      (n) => n >= 34,
+      "ratelimit_local_keys >= 34",
+    );
+    expect(keysBefore).toBeGreaterThanOrEqual(34);
+
+    // 4. Wait past the 1-second RPS window so all 32 ephemeral keys expire,
+    //    then send parallel traffic past the 64-partition sweep cadence.
+    await new Promise((r) => setTimeout(r, 1_500));
+    for (let batch = 0; batch < 24; batch++) {
+      const batchRes = await Promise.all(
+        Array.from({ length: 50 }, () => postChat(DRIVER_KEY, "sweep-tick")),
+      );
+      for (const r of batchRes) {
+        expect(r.status).toBe(200);
+        await r.text();
+      }
+    }
+
+    const keysAfter = await pollLocalKeys(
+      app,
+      (n) => n <= 3,
+      "ratelimit_local_keys <= 3 after opportunistic reclamation",
+    );
+    // Only QUOTA_KEY (live RPM/TPM/TPD), STREAM_KEY (in_flight == 1), and
+    // DRIVER_KEY (current-second RPS) can remain.
+    expect(keysAfter).toBeLessThanOrEqual(3);
+
+    // 5. In-flight stream reservation must still enforce concurrency=1 (429).
+    const streamCollision = await postChat(STREAM_KEY, "collide");
+    expect(streamCollision.status).toBe(429);
+    expect(streamCollision.headers.get("x-ratelimit-scope")).toBe("concurrency");
+    expect(streamCollision.headers.get("x-ratelimit-remaining")).toBe("0");
+    await streamCollision.text();
+
+    releaseHeldStream?.();
+    const heldDone = await heldStreamPromise;
+    expect(heldDone.status).toBe(200);
+
+    // 6. Live RPM=2 / TPM=100 quota must still enforce its burned count.
+    const quotaSecond = await postChat(QUOTA_KEY, "zero-tokens");
+    expect(quotaSecond.status).toBe(200);
+    expect(quotaSecond.headers.get("x-ratelimit-remaining-requests")).toBe("0");
+    expect(quotaSecond.headers.get("x-ratelimit-remaining-tokens")).toBe("92");
+    await quotaSecond.text();
+
+    const quotaThird = await postChat(QUOTA_KEY, "zero-tokens");
+    expect(quotaThird.status).toBe(429);
+    expect(quotaThird.headers.get("x-ratelimit-limit")).toBe("2");
+    expect(quotaThird.headers.get("x-ratelimit-remaining")).toBe("0");
+    await quotaThird.text();
+
+    // 7. A reclaimed key re-entering traffic reports full fresh headroom, and
+    //    a never-seen restricted key reports accurate initial headers.
+    const reclaimedAgain = await postChat(EPHEMERAL_KEYS[0], "burn-tokens");
+    expect(reclaimedAgain.status).toBe(200);
+    expect(reclaimedAgain.headers.get("x-ratelimit-limit-tokens")).toBe("500");
+    expect(reclaimedAgain.headers.get("x-ratelimit-remaining-tokens")).toBe("492");
+    await reclaimedAgain.text();
+
+    const freshRes = await postChat(FRESH_KEY, "zero-tokens");
+    expect(freshRes.status).toBe(200);
+    expect(freshRes.headers.get("x-ratelimit-limit-requests")).toBe("5");
+    expect(freshRes.headers.get("x-ratelimit-remaining-requests")).toBe("4");
+    expect(freshRes.headers.get("x-ratelimit-remaining-tokens")).toBe("200");
+    await freshRes.text();
   });
 });
