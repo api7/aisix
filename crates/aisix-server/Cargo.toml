@@ -7,10 +7,22 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "aisix — the single binary"
+# Or Cargo would take src/main.rs for a second binary.
+autobins = false
+
+# The program is a library, so that another binary can start it with
+# `aisix::main()`. The library has the binary's name because the name is part of
+# every log target.
+[lib]
+name = "aisix"
+path = "src/main.rs"
 
 [[bin]]
 name = "aisix"
-path = "src/main.rs"
+path = "src/bin/aisix.rs"
+# The tests are the library's. Without this, `cargo test` links the gateway once
+# more to run none.
+test = false
 
 [dependencies]
 aisix-core = { path = "../aisix-core" }

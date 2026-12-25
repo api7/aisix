@@ -37,6 +37,7 @@ aisix-obs = { path = "../aisix-obs" }
 aisix-ratelimit = { path = "../aisix-ratelimit" }
 aisix-cache = { path = "../aisix-cache" }
 aisix-guardrails = { path = "../aisix-guardrails" }
+aisix-hooks = { path = "../aisix-hooks" }
 tokio.workspace = true
 axum.workspace = true
 reqwest.workspace = true

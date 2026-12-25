@@ -1143,7 +1143,7 @@ fn write_line(line: ReadyLine, sizes: (Option<u64>, Option<u64>), span: Option<t
     }
 }
 
-tokio::task_local! {
+aisix_hooks::request_local! {
     static CURRENT: Arc<RequestAttribution>;
 }
 
