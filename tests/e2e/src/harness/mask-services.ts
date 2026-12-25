@@ -7,6 +7,8 @@ export type MaskKind = (typeof MASK_KINDS)[number];
 
 /** A text with this in it is blocked by every kind; an email is masked. */
 export const BLOCK_WORD = "KILLME";
+/** Presidio masks a text with this in it without naming what it masked. */
+export const UNNAMED_WORD = "UNNAMED";
 const EMAIL = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}";
 
 /** What each kind writes in place of an email, and the name it counts it by. */
@@ -68,6 +70,7 @@ export async function startMaskServices(): Promise<MaskServices> {
       for (const r of [...analyzer_results].sort((a, b) => b.start - a.start)) {
         chars.splice(r.start, r.end - r.start, `<${r.entity_type}>`);
       }
+      if (text.includes(UNNAMED_WORD)) return { text: chars.join("") };
       return { text: chars.join(""), items: analyzer_results.map((r) => ({ entity_type: r.entity_type })) };
     }
     if (path === "/v2/guard") {

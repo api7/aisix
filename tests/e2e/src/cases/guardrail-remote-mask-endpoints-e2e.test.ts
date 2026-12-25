@@ -8,6 +8,7 @@ import {
   MASKS,
   ProxyClient,
   SeedClient,
+  UNNAMED_WORD,
   pickFreePort,
   spawnApp,
   startMaskServices,
@@ -34,6 +35,9 @@ import {
 const KEY = "sk-remote-mask-endpoints-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const SLS = { project: "aisix-e2e-obs", logstore: "remote-mask-endpoints", credential_ref: "mock" };
+const FULL = "remote-mask-endpoints-full";
+/** The upstream refuses a request with this in it. */
+const FAIL_WORD = "FAILNOW";
 const EMAIL = "zoe.probe@example.com";
 const TEXT = `naïve: write to ${EMAIL} today`;
 
@@ -59,7 +63,10 @@ async function startUpstream() {
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify(value));
       };
-      if (path.endsWith("/audio/transcriptions") && body.includes('name="stream"')) {
+      if (body.includes(FAIL_WORD)) {
+        res.statusCode = 400;
+        json({ error: { message: "refused", type: "invalid_request_error" } });
+      } else if (path.endsWith("/audio/transcriptions") && body.includes('name="stream"')) {
         res.setHeader("content-type", "text/event-stream");
         res.write(frame({ type: "transcript.text.delta", delta: `write to ${EMAIL.slice(0, 9)}` }));
         res.write(frame({ type: "transcript.text.delta", delta: `${EMAIL.slice(9)} today` }));
@@ -173,6 +180,9 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     await seed.createObservabilityExporter({
       name: "rme-sls", enabled: true, kind: "aliyun_sls", endpoint: sls.url, content_mode: "metadata_only", ...SLS,
     });
+    await seed.createObservabilityExporter({
+      name: "rme-full", enabled: true, kind: "aliyun_sls", endpoint: sls.url, content_mode: "full", ...SLS, logstore: FULL,
+    });
     const pk = await seed.createProviderKey({ display_name: "rme-pk", api_key: "sk-mock", api_base: upstream.url });
     const models: Record<string, string> = {};
     const model = async (display_name: string, model_name = "m") => {
@@ -285,6 +295,18 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     expect(watched.sent[0]).toContain(EMAIL);
     const preview = await event(watched.requestId);
     expect(hits(preview, "guardrail_monitor_hits")).toEqual([{ hook: "input", action: "would_mask", counts }]);
+  });
+
+  test.for(Object.keys(INPUTS))("%s: a failed request is exported as masked, named or not", async (name, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { path, body } = INPUTS[name]!;
+    const res = await post(path, body(`${name}-enforce`, `${TEXT} ${UNNAMED_WORD} ${FAIL_WORD}`));
+    expect(res.status, res.text).toBe(400);
+    expect(res.sent[0]).not.toContain(EMAIL);
+    const row = await waitForSlsLog(sls!, FULL, (l) => l.get("request_id") === res.requestId, res.requestId);
+    const exported = [...row.values()].join("\n");
+    expect(exported).toContain("<EMAIL_ADDRESS>");
+    expect(exported).not.toContain(EMAIL);
   });
 
   test.for(MASK_KINDS)("embeddings under %s: each text keeps its own mask", async (kind, ctx) => {

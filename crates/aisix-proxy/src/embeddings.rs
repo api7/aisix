@@ -553,11 +553,11 @@ async fn dispatch(
         }
     }
 
-    if !redactions.is_empty() {
-        crate::usage_attr::note_failure_request(snapshot, || {
-            serde_json::to_string(&body).unwrap_or_default()
-        });
-    }
+    // Also when nothing was counted: a service may rewrite a text without
+    // naming what it found.
+    crate::usage_attr::note_failure_request(snapshot, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
 
     // Content capture (#700): the client-facing request body
     // (post-#932-redaction) is the prompt; the full response JSON — vectors
