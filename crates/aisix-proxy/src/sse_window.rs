@@ -99,6 +99,23 @@ impl ScanText {
         Cow::Owned(self.scan(false).0)
     }
 
+    /// Offer the response's text, and each call's arguments by value, to
+    /// `chain`: for a check of a response already sent whose frames were not
+    /// kept.
+    pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        if !self.text.is_empty() {
+            let _ = chain.redact_output_text(&self.text);
+        }
+        for (_, args) in &self.arguments {
+            crate::redact::redact_json_encoded(
+                chain,
+                crate::redact::Direction::Output,
+                &mut args.raw().to_owned(),
+                &mut crate::redact::RedactionCounts::new(),
+            );
+        }
+    }
+
     /// The text a window scan reads while the response streams, and the
     /// bytes received ([`Self::len`]) it covers. A call whose arguments are
     /// still streaming (they do not parse yet) adds nothing, and its bytes

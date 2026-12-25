@@ -773,15 +773,26 @@ async fn dispatch(
         _ => bytes,
     };
     // Async segment-moderation pass over the same `params.arguments`
-    // string leaves the sync write-back covers (#1363): every
+    // string leaves the sync write-back covers (#1363), plus the keys and
+    // numbers it judges but never rewrites: every
     // segment-moderating member decides — and masks — through here. The
     // pass reuses the byte-splice walker, so the scan slots and the
     // write-back slots are the same set by construction (no fourth text
     // shape; the aisix#1027 scan/rewrite divergence is not widened).
     let bytes = match &guardrail_chain {
         Some(chain) if aisix_guardrails::Guardrail::moderates_segments(chain) => {
-            match moderate_tool_arguments(chain, &bytes, &mut monitor_hits, &mut redaction_counts)
-                .await
+            let args = peek
+                .as_ref()
+                .and_then(|p| p.params.as_ref())
+                .and_then(|p| p.arguments.as_ref());
+            match moderate_tool_arguments(
+                chain,
+                &bytes,
+                args,
+                &mut monitor_hits,
+                &mut redaction_counts,
+            )
+            .await
             {
                 SegmentPassOutcome::Keep => bytes,
                 SegmentPassOutcome::Rewritten(rewritten) => {
@@ -1291,10 +1302,11 @@ enum SegmentPassOutcome {
     },
 }
 
-/// Segment pass over the request's `params.arguments` string leaves.
+/// Segment pass over the request's `params.arguments` (`args`).
 async fn moderate_tool_arguments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
+    args: Option<&serde_json::Value>,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
 ) -> SegmentPassOutcome {
@@ -1302,6 +1314,7 @@ async fn moderate_tool_arguments(
         chain,
         body,
         tool_argument_path,
+        args,
         true,
         monitor_hits,
         counts_out,
@@ -1310,15 +1323,17 @@ async fn moderate_tool_arguments(
 }
 
 /// Run the chain's segment-moderating members (custom scripts, Bedrock
-/// ANONYMIZE) over the string leaves `pred` selects (#1363): collect
-/// the decoded slots with the same byte-splice walker the write-back
-/// uses, moderate them in ONE chain pass, and splice the positionally
-/// aligned masked texts back. Every byte outside a masked span reaches
-/// the peer verbatim.
+/// ANONYMIZE) over the string leaves `pred` selects (#1363), and after
+/// them the object keys and numbers under `structured`, which a mask
+/// cannot rewrite and so blocks on: collect the decoded slots with the
+/// same byte-splice walker the write-back uses, moderate them in ONE
+/// chain pass, and splice the positionally aligned masked texts back.
+/// Every byte outside a masked span reaches the peer verbatim.
 async fn moderate_selected_segments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
+    structured: Option<&serde_json::Value>,
     input: bool,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
@@ -1341,11 +1356,21 @@ async fn moderate_selected_segments(
     // A `tools/call` with `"arguments": {}` has no string leaves, and
     // returning `Keep` here meant a guardrail scoped to the MCP server was
     // never consulted: the tool executed under an unconditional block rule.
-    let mut outcome = if input {
-        aisix_guardrails::Guardrail::moderate_input_segments(chain, &texts).await
-    } else {
-        aisix_guardrails::Guardrail::moderate_output_segments(chain, &texts).await
+    let mark = |role| aisix_guardrails::SegmentMark {
+        role,
+        in_latest_turn: true,
     };
+    let mut marks = vec![mark(aisix_guardrails::SegmentRole::Rewritable); texts.len()];
+    let mut seen = std::collections::HashSet::new();
+    for label in structured.map(json_labels).unwrap_or_default() {
+        if seen.insert(label.clone()) {
+            texts.push(label);
+            marks.push(mark(aisix_guardrails::SegmentRole::Label));
+        }
+    }
+    let mut outcome =
+        aisix_guardrails::Guardrail::moderate_marked_segments(chain, &texts, &marks, input, None)
+            .await;
     monitor_hits.append(&mut outcome.monitor_hits);
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
@@ -1406,6 +1431,28 @@ async fn moderate_selected_segments(
     }
 }
 
+/// Every object key and number of `v`: judged, never rewritten.
+fn json_labels(v: &serde_json::Value) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
+            serde_json::Value::Object(map) => {
+                for (key, val) in map {
+                    if !key.is_empty() {
+                        labels.push(key.clone());
+                    }
+                    stack.push(val);
+                }
+            }
+            serde_json::Value::Number(n) => labels.push(n.to_string()),
+            _ => {}
+        }
+    }
+    labels
+}
+
 /// Run the chain's local kinds (keyword, pii) over one direction of a
 /// tool call (#1027): every string leaf `pred` selects — collected by the
 /// byte-splice walker the mask write-back uses, so the judged slots and
@@ -1450,24 +1497,11 @@ fn check_local_json(
         );
     }
     if let Some(v) = structured {
-        let mut stack = vec![v];
-        while let Some(node) = stack.pop() {
-            match node {
-                serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
-                serde_json::Value::Object(map) => {
-                    for (key, val) in map {
-                        if !key.is_empty() {
-                            segments.push(segment(key.clone(), SegmentRole::Label));
-                        }
-                        stack.push(val);
-                    }
-                }
-                serde_json::Value::Number(n) => {
-                    segments.push(segment(n.to_string(), SegmentRole::Label));
-                }
-                _ => {}
-            }
-        }
+        segments.extend(
+            json_labels(v)
+                .into_iter()
+                .map(|text| segment(text, SegmentRole::Label)),
+        );
     }
     if segments.is_empty() {
         segments.extend(
@@ -1736,6 +1770,7 @@ async fn apply_output_guardrails(
             chain,
             body_now,
             tool_result_path,
+            result.get("structuredContent"),
             false,
             monitor_hits,
             &mut counts,

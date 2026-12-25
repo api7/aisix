@@ -877,6 +877,60 @@ impl SegmentsOutcome {
             monitor_hits: Vec::new(),
         }
     }
+
+    /// Settle what this outcome masks outside the writable slots, `marks[i]`
+    /// saying what can be done with `texts[i]`:
+    ///
+    /// - a changed [`SegmentRole::Label`] turns the whole outcome into a
+    ///   block, as [`SegmentRole::Label`] says a mask hit does. Nothing was
+    ///   masked then, so no count survives;
+    /// - a changed [`SegmentRole::ScanOnly`] text is forwarded as it was, and
+    ///   an outcome that masked nothing else masked nothing.
+    ///
+    /// A mask misaligned with `texts` is left for the caller to refuse. The
+    /// block reason names the kind and never the text (#153).
+    fn settle_unwritable(
+        mut self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        kind: &str,
+    ) -> Self {
+        let Some(masked) = self
+            .masked
+            .as_mut()
+            .filter(|m| m.len() == texts.len() && !self.verdict.is_block())
+        else {
+            return self;
+        };
+        let mut reverted = false;
+        for ((new, text), mark) in masked.iter_mut().zip(texts).zip(marks) {
+            if new == text {
+                continue;
+            }
+            match mark.role {
+                SegmentRole::Rewritable | SegmentRole::Echo => {}
+                SegmentRole::Label => {
+                    let side = if input { "input" } else { "output" };
+                    return Self {
+                        monitor_hits: self.monitor_hits,
+                        ..Self::from_verdict(GuardrailVerdict::block(format!(
+                            "{side} blocked by {kind} guardrail: it masks a field that cannot be masked"
+                        )))
+                    };
+                }
+                SegmentRole::ScanOnly => {
+                    new.clone_from(text);
+                    reverted = true;
+                }
+            }
+        }
+        if reverted && masked == texts {
+            self.masked = None;
+            self.counts.clear();
+        }
+        self
+    }
 }
 
 /// What enforcement can do with one [`ScanSegment`].
@@ -888,8 +942,8 @@ pub enum SegmentRole {
     /// with it: a signed reasoning block (#1104), a tool name, a frame the
     /// gateway never releases, or a body with no maskable slot.
     ScanOnly,
-    /// An object key of a structured payload (tool arguments, tool
-    /// results, `structuredContent`). A key cannot be rewritten without
+    /// An object key or a number of a structured payload (tool arguments,
+    /// tool results, `structuredContent`). Neither can be rewritten without
     /// changing the payload's contract, so a mask hit on one blocks.
     Label,
     /// A rewritable slot restating text another slot already carries — a
@@ -897,6 +951,14 @@ pub enum SegmentRole {
     /// and judged like [`Self::Rewritable`], counted once, as the mask
     /// pass counts it.
     Echo,
+}
+
+/// What [`Guardrail::moderate_marked_segments`] is told about one text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentMark {
+    pub role: SegmentRole,
+    /// See [`ScanSegment::in_latest_turn`].
+    pub in_latest_turn: bool,
 }
 
 /// One slot of a request or response, as the wire walker that enforces a
@@ -1198,22 +1260,30 @@ pub trait Guardrail: Send + Sync + 'static {
         SegmentsOutcome::allow()
     }
 
-    /// [`Self::moderate_input_segments`] with one window flag per text, in
-    /// the same order (see [`Self::redact_input_text_in_turn`]).
+    /// Moderate the texts of one hook (`input` selects the side) when not
+    /// all of them can be rewritten: `marks[i]` is what enforcement can do
+    /// with `texts[i]`. A kind moderates them all alike through the hooks
+    /// above; what it masks outside the writable slots is settled here, so
+    /// `masked` differs from `texts` on a writable slot only and a parameter
+    /// name or number a mask would change is a block.
     ///
-    /// Only [`GuardrailChain`] overrides it: a `latest_turn` member is
-    /// offered the in-window subset and its masked replies are mapped back
-    /// onto the original positions, so the slots it never saw keep the
-    /// caller's text. The per-kind segment hooks are untouched by the
-    /// setting — a kind never learns its own window.
-    async fn moderate_input_segments_in_turn(
+    /// [`GuardrailChain`] overrides it to also apply each member's
+    /// latest-turn window: a `latest_turn` member is offered the in-window
+    /// subset and its masked replies are mapped back onto the original
+    /// positions, so the slots it never saw keep the caller's text.
+    async fn moderate_marked_segments(
         &self,
         texts: &[String],
-        in_latest_turn: &[bool],
+        marks: &[SegmentMark],
+        input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        let _ = in_latest_turn;
-        self.moderate_input_segments_for_model(texts, model).await
+        let outcome = if input {
+            self.moderate_input_segments_for_model(texts, model).await
+        } else {
+            self.moderate_output_segments(texts).await
+        };
+        outcome.settle_unwritable(texts, marks, input, self.name())
     }
 
     // --- local segment checks (#1027) ---------------------------------------
@@ -1250,21 +1320,6 @@ pub trait Guardrail: Send + Sync + 'static {
     /// apart.
     fn redact_output_echo(&self, text: &str) -> Option<Redaction> {
         self.redact_output_text(text)
-    }
-
-    /// [`Self::check_output_observed`] minus the local-segment members,
-    /// for a call site with no held body to walk: it builds the segments
-    /// itself and runs [`Self::check_local_segments`] alongside. Every
-    /// other member answers exactly as the plain fold would.
-    async fn check_output_non_local_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        if self.checks_local_segments() {
-            (GuardrailVerdict::Allow, Vec::new())
-        } else {
-            self.check_output_observed(resp).await
-        }
     }
 
     /// Whether this guardrail answers through a segment pass rather than

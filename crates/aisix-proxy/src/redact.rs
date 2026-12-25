@@ -219,7 +219,7 @@ pub fn collect_segments(walk: impl FnOnce(&dyn Guardrail)) -> Vec<aisix_guardrai
 
 /// Offer a slot the walker judges but never rewrites. Empty text is
 /// skipped, like an empty rewritable slot.
-fn offer_unrewritable(
+pub(crate) fn offer_unrewritable(
     chain: &dyn Guardrail,
     dir: Direction,
     text: &str,
@@ -320,9 +320,12 @@ impl Guardrail for SegmentApplier {
 ///   its own — the same slots the sync mask pass rewrites, so a block, a
 ///   monitor `would_mask` and an enforced mask cannot disagree;
 /// - the remote segment pass (Bedrock, Presidio, Lakera, Aliyun AI,
-///   custom) moderates the rewritable slots in one provider call and its
-///   masked replacements are written back through `walk`; the provider's
-///   entity counts merge into `counts_out` (names only — #932 no-leak).
+///   custom) moderates the same slots and its masked replacements are
+///   written back through `walk`; the provider's entity counts merge into
+///   `counts_out` (names only — #932 no-leak). The rewritable slots come
+///   first, then what is judged but never rewritten: signed thinking text,
+///   and the parameter names, numbers and tool names of tool calls
+///   ([`Guardrail::moderate_marked_segments`] settles a mask on those).
 ///
 /// Nothing runs when the check already blocked (the request is dead —
 /// don't burn a provider call), and each pass is skipped when the chain
@@ -428,11 +431,11 @@ pub async fn moderate_body_local_extra(
     .await
 }
 
-/// [`moderate_body`] with the local pass judging `segments`, when given,
-/// INSTEAD of what `walk` offers — for a live-forwarded stream, where the
-/// walk can only offer the flattened text the remote pass has always
-/// read, while the call site can rebuild the slots the buffered branch's
-/// mask walker would rewrite.
+/// [`moderate_body`] judging `segments`, when given, INSTEAD of what
+/// `walk` offers — for a live-forwarded stream, where the walk can only
+/// offer the flattened text, while the call site can rebuild the slots the
+/// buffered branch's mask walker would rewrite. Nothing is written back
+/// then: the body is already sent.
 #[allow(clippy::too_many_arguments)]
 pub async fn moderate_body_local_given(
     chain: &dyn Guardrail,
@@ -458,11 +461,11 @@ pub async fn moderate_body_local_given(
     .await
 }
 
-/// Where the local pass takes its segments from.
+/// Where the passes take their segments from.
 enum LocalSegments {
-    /// The collect walk, plus these.
+    /// The collect walk, plus these for the local pass.
     Walk(Vec<aisix_guardrails::ScanSegment>),
-    /// These alone.
+    /// These alone, for both passes.
     Given(Vec<aisix_guardrails::ScanSegment>),
 }
 
@@ -478,16 +481,13 @@ async fn moderate_body_inner(
     local: LocalSegments,
     mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
 ) -> aisix_guardrails::GuardrailVerdict {
-    use aisix_guardrails::{ScanSegment, SegmentRole};
+    use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
     let has_local = chain.checks_local_segments();
     let remote = chain.moderates_segments();
     if non_segment_verdict.is_block() || !(has_local || remote) {
         return non_segment_verdict;
     }
-    let collector = SegmentCollector::default();
-    walk(&collector);
-    let collected = collector.take();
     let mut verdict = non_segment_verdict;
     // Both passes run even with zero collected slots. "Nothing to scan" is
     // not "nothing to decide": a segment-moderating member may hold a
@@ -497,10 +497,20 @@ async fn moderate_body_inner(
     // Every member that needs a remote call short-circuits empty input
     // itself (bedrock/lakera/presidio/aliyun all refuse empty content), so
     // consulting the chain here costs no provider round-trip.
+    let (collected, local_extra) = match local {
+        LocalSegments::Given(segments) => (segments, None),
+        LocalSegments::Walk(extra) => {
+            let collector = SegmentCollector::default();
+            walk(&collector);
+            (collector.take(), Some(extra))
+        }
+    };
+    // Given segments describe a body already sent, which no mask reaches.
+    let writes_back = local_extra.is_some();
     if has_local {
-        let segments = match local {
-            LocalSegments::Given(segments) => segments,
-            LocalSegments::Walk(extra) => {
+        let segments = match local_extra {
+            None => collected.clone(),
+            Some(extra) => {
                 let mut segments = collected.clone();
                 segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
                     text: text.clone(),
@@ -521,26 +531,47 @@ async fn moderate_body_inner(
     if !remote {
         return verdict;
     }
-    let (mut texts, mut in_latest_turn): (Vec<String>, Vec<bool>) = collected
-        .into_iter()
-        .filter(|s| matches!(s.role, SegmentRole::Rewritable | SegmentRole::Echo))
-        .map(|s| (s.text, s.in_latest_turn))
-        .unzip();
-    // Everything past here is judged but unwritable; the apply walk only
-    // ever offers the first `writable` slots back.
+    let mark = |role, in_latest_turn| SegmentMark {
+        role,
+        in_latest_turn,
+    };
+    let mut texts: Vec<String> = Vec::with_capacity(collected.len());
+    let mut marks: Vec<SegmentMark> = Vec::with_capacity(collected.len());
+    let mut unwritable = Vec::new();
+    for s in collected {
+        match s.role {
+            SegmentRole::Rewritable | SegmentRole::Echo => {
+                texts.push(s.text);
+                marks.push(mark(s.role, s.in_latest_turn));
+            }
+            SegmentRole::Label | SegmentRole::ScanOnly => unwritable.push(s),
+        }
+    }
+    // Everything past here is judged but unwritable, and follows the
+    // writable slots so none of them moves; the apply walk only ever offers
+    // the first `writable` slots back.
     let writable = texts.len();
     for (text, in_turn) in scan_only {
         texts.push(text);
-        in_latest_turn.push(in_turn);
+        marks.push(mark(SegmentRole::Rewritable, in_turn));
     }
-    let mut outcome = match dir {
-        Direction::Input | Direction::InputHistory => {
-            chain
-                .moderate_input_segments_in_turn(&texts, &in_latest_turn, model)
-                .await
+    // Arguments repeat their parameter names call after call, and a kind may
+    // pay a provider call per text: each distinct one is read once.
+    let mut seen = std::collections::HashSet::new();
+    for s in unwritable {
+        let m = mark(s.role, s.in_latest_turn);
+        if seen.insert((
+            s.text.clone(),
+            s.role == SegmentRole::Label,
+            s.in_latest_turn,
+        )) {
+            texts.push(s.text);
+            marks.push(m);
         }
-        Direction::Output | Direction::OutputEcho => chain.moderate_output_segments(&texts).await,
-    };
+    }
+    let mut outcome = chain
+        .moderate_marked_segments(&texts, &marks, dir.is_input(), model)
+        .await;
     monitor_hits_out.append(&mut outcome.monitor_hits);
     if !outcome.verdict.is_block() {
         if let Some(mut masked) = outcome.masked {
@@ -552,11 +583,13 @@ async fn moderate_body_inner(
             // that carries a thinking block, reporting a drift that did not
             // happen and training operators to ignore a real one.
             masked.truncate(writable);
-            let applier = SegmentApplier::new(masked);
-            // Marker counts are plumbing (see SEGMENT_APPLY_MARKER) —
-            // discard them; the provider counts below are the real ones.
-            let _ = walk(&applier);
-            applier.warn_if_misaligned();
+            if writes_back {
+                let applier = SegmentApplier::new(masked);
+                // Marker counts are plumbing (see SEGMENT_APPLY_MARKER) —
+                // discard them; the provider counts below are the real ones.
+                let _ = walk(&applier);
+                applier.warn_if_misaligned();
+            }
             merge_counts(counts_out, outcome.counts);
         }
     }
@@ -4954,7 +4987,12 @@ mod tests {
                     texts
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| format!("<M{i}:{}>", t.to_uppercase()))
+                        .map(|(i, t)| match t.as_str() {
+                            // The fixtures' tool and parameter names, which a
+                            // mask cannot rewrite.
+                            "send" | "to" => t.clone(),
+                            _ => format!("<M{i}:{}>", t.to_uppercase()),
+                        })
                         .collect()
                 }),
                 counts,

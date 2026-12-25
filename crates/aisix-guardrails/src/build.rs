@@ -1034,6 +1034,23 @@ impl Guardrail for MonitorGuardrail {
         self.observe_segments("output", self.inner.moderate_output_segments(texts).await)
     }
 
+    /// The inner outcome as it is enforced, so a mask on a name or number is
+    /// observed as the block it would be.
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[crate::SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.observe_segments(
+            if input { "input" } else { "output" },
+            self.inner
+                .moderate_marked_segments(texts, marks, input, model)
+                .await,
+        )
+    }
+
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         StreamOutputPolicy::EndOfStreamCheck
     }
@@ -2230,6 +2247,80 @@ mod tests {
         assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
         assert_eq!(outcome.monitor_hits.len(), 1, "{:?}", outcome.monitor_hits);
         assert_eq!(outcome.monitor_hits[0].action, "would_block");
+    }
+
+    /// A mask lands on writable slots only: on a parameter name or number it
+    /// is a block (`would_block` under monitor), on a tool name it is dropped
+    /// and not counted.
+    #[tokio::test]
+    async fn a_mask_outside_the_writable_slots_is_settled() {
+        use crate::{SegmentMark, SegmentRole};
+        let texts = ["key 4711", "4711", "find_4711"].map(str::to_owned);
+        let marks = |roles: [SegmentRole; 3]| {
+            roles.map(|role| SegmentMark {
+                role,
+                in_latest_turn: true,
+            })
+        };
+        let with_label = marks([
+            SegmentRole::Rewritable,
+            SegmentRole::Label,
+            SegmentRole::ScanOnly,
+        ]);
+        let with_names = marks([
+            SegmentRole::Rewritable,
+            SegmentRole::ScanOnly,
+            SegmentRole::ScanOnly,
+        ]);
+        let names_only = [SegmentRole::ScanOnly; 3];
+        for mode in ["block", "monitor"] {
+            let table: ResourceTable<DomainGuardrail> = ResourceTable::default();
+            table.insert(entry(
+                "g",
+                "g-1",
+                serde_json::from_value(serde_json::json!({
+                    "name": "g",
+                    "enforcement_mode": mode,
+                    "kind": "custom",
+                    "script": "const f = (ctx) => ({ action: 'mask', segments: ctx.segments.map((s) => s.replace('4711', '#')) }); export { f as checkInput, f as checkOutput };",
+                }))
+                .unwrap(),
+            ));
+            let chain = build_chain_from_snapshot(&table, None, &GuardrailEmbedderSlot::none());
+            for input in [true, false] {
+                let label = chain
+                    .moderate_marked_segments(&texts, &with_label, input, None)
+                    .await;
+                let names = chain
+                    .moderate_marked_segments(&texts, &with_names, input, None)
+                    .await;
+                let nothing = chain
+                    .moderate_marked_segments(&texts, &marks(names_only), input, None)
+                    .await;
+                assert!(label.masked.is_none() && label.counts.is_empty());
+                if mode == "monitor" {
+                    assert_eq!(label.verdict, GuardrailVerdict::Allow);
+                    assert_eq!(label.monitor_hits[0].action, "would_block");
+                    assert_eq!(names.monitor_hits[0].action, "would_mask");
+                    assert_eq!(names.monitor_hits[0].counts["custom"], 1);
+                    assert!(names.masked.is_none());
+                    assert!(nothing.monitor_hits.is_empty());
+                    continue;
+                }
+                let GuardrailVerdict::Block { reason, .. } = &label.verdict else {
+                    panic!("{:?}", label.verdict);
+                };
+                assert!(!reason.contains("4711"), "{reason}");
+                assert_eq!(names.verdict, GuardrailVerdict::Allow);
+                assert_eq!(
+                    names.masked.unwrap(),
+                    ["key #", "4711", "find_4711"].map(str::to_owned)
+                );
+                assert_eq!(names.counts["custom"], 1);
+                assert_eq!(nothing.verdict, GuardrailVerdict::Allow);
+                assert!(nothing.masked.is_none() && nothing.counts.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

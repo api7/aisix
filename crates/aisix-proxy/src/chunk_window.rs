@@ -124,6 +124,31 @@ impl ChoiceTexts {
         (lines.join("\n"), covered)
     }
 
+    /// Offer a whole response's `content` and tool `calls`, each text in the
+    /// role [`crate::redact::redact_chat_chunks`] gives it.
+    pub(crate) fn offer(content: &Self, calls: &Self, chain: &dyn Guardrail) {
+        let dir = crate::redact::Direction::Output;
+        for text in content.texts.values().chain(calls.inputs.values()) {
+            let _ = chain.redact_output_text(text);
+        }
+        for name in calls.texts.values().flat_map(|names| names.lines()) {
+            crate::redact::offer_unrewritable(
+                chain,
+                dir,
+                name,
+                aisix_guardrails::SegmentRole::ScanOnly,
+            );
+        }
+        for args in calls.arguments.values() {
+            crate::redact::redact_json_encoded(
+                chain,
+                dir,
+                &mut args.raw().to_owned(),
+                &mut RedactionCounts::new(),
+            );
+        }
+    }
+
     /// Bytes pushed, as received.
     pub(crate) fn len(&self) -> usize {
         self.texts.values().map(String::len).sum::<usize>()

@@ -21,8 +21,8 @@ use aisix_core::models::{
 
 use crate::audit::GuardrailAuditLog;
 use crate::{
-    Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentsOutcome, StreamOutputPolicy,
-    StreamWindowMember, WindowVouch,
+    Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentMark, SegmentsOutcome,
+    StreamOutputPolicy, StreamWindowMember, WindowVouch,
 };
 
 /// One chain member: the runtime guardrail plus the operator-facing name
@@ -1028,56 +1028,6 @@ impl Guardrail for GuardrailChain {
         self.fold_output_observed(resp, true).await
     }
 
-    async fn check_output_non_local_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        let mut bypass: Option<String> = None;
-        let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
-        for m in self.members.iter().filter(|m| m.applies(false)) {
-            let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_output_non_local_observed(resp).await;
-            // A local member answers through `check_local_segments`; this
-            // call is an instant Allow, not an execution.
-            if !m.guardrail.checks_local_segments() {
-                record_execution(
-                    self.recorders(),
-                    m,
-                    "output",
-                    started,
-                    &verdict,
-                    false,
-                    &member_hits,
-                    None,
-                );
-            }
-            hits.extend(member_hits);
-            match verdict {
-                GuardrailVerdict::Allow => continue,
-                GuardrailVerdict::Block {
-                    reason,
-                    guardrail_name,
-                    unavailable,
-                } => {
-                    return (
-                        attribute_block(&m.name, reason, guardrail_name, unavailable),
-                        hits,
-                    )
-                }
-                GuardrailVerdict::Bypass { reason } => {
-                    if bypass.is_none() {
-                        bypass = Some(reason);
-                    }
-                }
-            }
-        }
-        let verdict = match bypass {
-            Some(reason) => GuardrailVerdict::Bypass { reason },
-            None => GuardrailVerdict::Allow,
-        };
-        (verdict, hits)
-    }
-
     async fn check_input_non_segment_observed(
         &self,
         req: &ChatFormat,
@@ -1296,18 +1246,19 @@ impl Guardrail for GuardrailChain {
         .await
     }
 
-    async fn moderate_input_segments_in_turn(
+    async fn moderate_marked_segments(
         &self,
         texts: &[String],
-        in_latest_turn: &[bool],
+        marks: &[SegmentMark],
+        input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
         fold_segments(
             &self.members,
             self.recorders(),
             texts,
-            true,
-            Some(in_latest_turn),
+            input,
+            Some(marks),
             model,
             None,
         )
@@ -1471,18 +1422,19 @@ impl Guardrail for GuardrailChain {
 /// reason sticks) plus mask composition: each member moderates the
 /// previous member's masked output. Counts merge across members.
 ///
-/// `in_latest_turn` (input side only) flags which of `texts` sit inside the
-/// latest-turn window; a member configured `input_messages: latest_turn` is
-/// offered only those slots and its masked reply is spliced back onto the
-/// positions it was given, so the slots it never saw keep the caller's text
-/// verbatim. `None` — the output side, and any input chain with no such
-/// member — offers every slot to everyone, allocation-free.
+/// `marks` says what can be done with each of `texts`
+/// ([`Guardrail::moderate_marked_segments`]), and on the input side which of
+/// them sit inside the latest-turn window; a member configured
+/// `input_messages: latest_turn` is offered only those slots and its masked
+/// reply is spliced back onto the positions it was given, so the slots it
+/// never saw keep the caller's text verbatim. With `None` every slot is
+/// writable and offered to everyone.
 async fn fold_segments(
     members: &[ChainMember],
     to: Recorders<'_>,
     texts: &[String],
     input: bool,
-    in_latest_turn: Option<&[bool]>,
+    marks: Option<&[SegmentMark]>,
     model: Option<&str>,
     // Set for a window of a streamed response
     // ([`Guardrail::moderate_output_window`]).
@@ -1499,14 +1451,14 @@ async fn fold_segments(
         }
         let full: &[String] = masked.as_deref().unwrap_or(texts);
         // Slots this member may read, as indices into `full`. `None` = all
-        // of them. A flag missing for a slot counts as in-window: the
+        // of them. A mark missing for a slot counts as in-window: the
         // walker and the collector enumerate the same body, so a short
-        // flag vector is a bug, and erring toward scanning MORE keeps a
+        // mark vector is a bug, and erring toward scanning MORE keeps a
         // block rule firing rather than silently going quiet.
-        let window: Option<Vec<usize>> = match (m.input_messages, in_latest_turn) {
-            (GuardrailInputMessages::LatestTurn, Some(flags)) => {
+        let window: Option<Vec<usize>> = match (m.input_messages, marks) {
+            (GuardrailInputMessages::LatestTurn, Some(marks)) if input => {
                 let idx: Vec<usize> = (0..full.len())
-                    .filter(|i| flags.get(*i).copied().unwrap_or(true))
+                    .filter(|i| marks.get(*i).is_none_or(|m| m.in_latest_turn))
                     .collect();
                 (idx.len() != full.len()).then_some(idx)
             }
@@ -1517,7 +1469,14 @@ async fn fold_segments(
             .map(|idx| idx.iter().map(|&i| full[i].clone()).collect());
         let src: &[String] = narrowed.as_deref().unwrap_or(full);
         let started = Instant::now();
-        let mut outcome = if input {
+        let mut outcome = if let Some(marks) = marks {
+            let narrowed: Option<Vec<SegmentMark>> = window
+                .as_ref()
+                .map(|idx| idx.iter().filter_map(|&i| marks.get(i).copied()).collect());
+            m.guardrail
+                .moderate_marked_segments(src, narrowed.as_deref().unwrap_or(marks), input, model)
+                .await
+        } else if input {
             m.guardrail
                 .moderate_input_segments_for_model(src, model)
                 .await
@@ -2542,6 +2501,16 @@ mod tests {
         (name.to_owned(), g, scope)
     }
 
+    fn windowed(in_latest_turn: &[bool]) -> Vec<SegmentMark> {
+        in_latest_turn
+            .iter()
+            .map(|&in_latest_turn| SegmentMark {
+                role: crate::SegmentRole::Rewritable,
+                in_latest_turn,
+            })
+            .collect()
+    }
+
     fn applied(n: usize) -> Vec<AppliedGuardrail> {
         (0..n)
             .map(|_| AppliedGuardrail {
@@ -2756,7 +2725,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -2809,7 +2778,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -2834,7 +2803,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -3359,8 +3328,6 @@ mod tests {
         chain.check_output_non_segment(&o).await;
         assert_eq!(seen("output"), ["out", "both"]);
         chain.check_output_non_segment_observed(&o).await;
-        assert_eq!(seen("output"), ["out", "both"]);
-        chain.check_output_non_local_observed(&o).await;
         assert_eq!(seen("output"), ["out", "both"]);
         chain.moderate_output_segments(&texts).await;
         assert!(seen("output").is_empty());

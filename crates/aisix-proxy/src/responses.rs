@@ -3702,15 +3702,6 @@ pub(crate) struct SseTextCapture {
     /// [`Self::scan_text`].
     scan_deltas: crate::sse_window::ScanText,
     terminal_scan: Option<String>,
-    /// The terminal `response` object, kept while its text fits the cap:
-    /// the end-of-stream scan rebuilds from it the slots the buffered
-    /// branch's mask walker would rewrite (#1027).
-    terminal_response: Option<Value>,
-    /// A standalone visible event occurred before (or without) a terminal
-    /// snapshot. Its text must join the monitor scan even when the terminal
-    /// response is present, because an upstream can send a mismatching
-    /// authoritative aggregate after clean deltas.
-    saw_non_terminal_visible: bool,
     /// Bumped each time a terminal snapshot replaces the text [`Self::text`]
     /// returns, which can leave its length unchanged.
     revision: u32,
@@ -3724,21 +3715,16 @@ impl SseTextCapture {
             terminal: None,
             scan_deltas: crate::sse_window::ScanText::default(),
             terminal_scan: None,
-            terminal_response: None,
-            saw_non_terminal_visible: false,
             revision: 0,
         }
     }
 
-    /// The local-kind segments of the terminal response, when it was kept.
-    fn terminal_segments(&self) -> Option<Vec<aisix_guardrails::ScanSegment>> {
-        if self.saw_non_terminal_visible {
-            return None;
+    /// Offer what [`Self::scan_text`] reads, streamed arguments by value.
+    fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        self.scan_deltas.offer(chain);
+        if let Some(terminal) = &self.terminal_scan {
+            let _ = chain.redact_output_text(terminal);
         }
-        let mut resp = self.terminal_response.clone()?;
-        Some(crate::redact::collect_segments(|g| {
-            let _ = crate::redact::redact_responses_response(g, &mut resp);
-        }))
     }
 
     /// Feed one parsed SSE event's JSON.
@@ -3747,7 +3733,6 @@ impl SseTextCapture {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(resp) = json.get("response") {
                     let full = responses_output_text(resp);
-                    self.terminal_response = (full.len() <= self.cap).then(|| resp.clone());
                     if !full.is_empty() {
                         self.terminal = Some(full);
                         self.terminal_scan = Some(responses_output_scan_text(resp));
@@ -3757,13 +3742,10 @@ impl SseTextCapture {
             }
             _ => {
                 let text = responses_stream_event_text(json);
-                if !text.is_empty() {
-                    self.saw_non_terminal_visible = true;
-                    if self.deltas.len() < self.cap {
-                        self.deltas
-                            .push(responses_delta_key(json).as_deref(), &text);
-                        push_responses_scan_text(&mut self.scan_deltas, json);
-                    }
+                if !text.is_empty() && self.deltas.len() < self.cap {
+                    self.deltas
+                        .push(responses_delta_key(json).as_deref(), &text);
+                    push_responses_scan_text(&mut self.scan_deltas, json);
                 }
             }
         }
@@ -4501,6 +4483,7 @@ where
         // The upstream failed after its finished answer: the response ends
         // here.
         let mut late_failure = false;
+        let mut live_copy: Option<Vec<u8>> = eos_scan.is_some().then(Vec::new);
         while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // Accumulate, then drain every COMPLETE frame — restamped with
@@ -4622,6 +4605,7 @@ where
                         forward = estimated_usage_into_sse(&forward, &filled);
                     }
                 }
+                crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));
                 continue;
             }
@@ -4781,6 +4765,9 @@ where
                 acc.downstream_latency_ms =
                     crate::attempt::measured_ms(started.elapsed());
             }
+            // The copy is walked frame by frame, so the final frame gets the
+            // terminator the upstream left off.
+            crate::messages::keep_live_copy(&mut live_copy, &[tail.as_slice(), b"\n\n"].concat());
             yield Ok(bytes::Bytes::from(tail));
         }
         // Upstream EOF — the response was delivered in full. Record that
@@ -4807,12 +4794,21 @@ where
                     .as_ref()
                     .map(|c| c.scan_text())
                     .unwrap_or_default();
-                let segments = capture.and_then(|c| c.terminal_segments());
+                // The slots the buffered branch's mask walker would rewrite,
+                // off the frames that went out; off the accumulated text once
+                // their copy outgrew its bound (#1027).
+                let segments = crate::redact::collect_segments(|g| {
+                    if let Some(frames) = &live_copy {
+                        let _ = crate::redact::redact_responses_sse(g, frames);
+                    } else if let Some(c) = &capture {
+                        c.offer(g);
+                    }
+                });
                 // A failed stream with no text is not a response to judge.
                 if text.is_empty() && failed {
                     Vec::new()
                 } else {
-                    scan.observe(&text, segments).await
+                    scan.observe(&text, Some(segments)).await
                 }
             }
             None => Vec::new(),

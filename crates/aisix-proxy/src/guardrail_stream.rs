@@ -58,13 +58,13 @@ impl EosOutputScan {
         }
     }
 
-    /// `local_segments` are the slots the buffered branch's mask walker
-    /// would rewrite, when the caller can rebuild them; the local kinds
-    /// judge those instead of the flattened text (#1027).
+    /// `segments` are the slots the buffered branch's mask walker would
+    /// rewrite, when the caller can rebuild them; the segment passes judge
+    /// those instead of the flattened text (#1027).
     pub(crate) async fn observe(
         self,
         text: &str,
-        local_segments: Option<Vec<aisix_guardrails::ScanSegment>>,
+        segments: Option<Vec<aisix_guardrails::ScanSegment>>,
     ) -> Vec<aisix_core::GuardrailMonitorHit> {
         // The whole generated text, as chat and `/v1/messages` scan it: a
         // monitor-only chain holds nothing back, so no hold cap applies.
@@ -74,9 +74,9 @@ impl EosOutputScan {
             &synth,
         )
         .await;
-        // Segment pass (bedrock/lakera/presidio members): offer the flattened
-        // text as one segment so monitor-mode segment moderators record their
-        // observations too. Masks are suppressed in monitor mode, and nothing
+        // Segment pass, so monitor-mode segment members record their
+        // observations too: the flattened text is one segment when the caller
+        // gave none. Masks are suppressed in monitor mode, and nothing
         // could be rewritten anyway — the counts are discarded.
         let mut seg_counts = crate::redact::RedactionCounts::new();
         let verdict = crate::redact::moderate_body_local_given(
@@ -86,7 +86,7 @@ impl EosOutputScan {
             verdict,
             &mut seg_counts,
             &mut hits,
-            local_segments,
+            segments,
             |g| {
                 let _ = g.redact_output_text(text);
                 crate::redact::RedactionCounts::new()

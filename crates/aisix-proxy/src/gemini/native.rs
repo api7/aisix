@@ -1242,10 +1242,44 @@ fn json_path_names(path: &str) -> Vec<String> {
     names
 }
 
-/// The `partialArgs` tool-call text of the native frames in `raw`, for a
-/// relay that reads a whole response by its chat chunks, which carry none
-/// of it.
-pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut crate::sse_window::ScanText) {
+/// The `partialArgs` tool-call text of a response a relay reads whole by its
+/// chat chunks, which carry none of it: each `stringValue` joined across the
+/// frames that streamed it (keyed), and each name or number on its own (no
+/// key).
+#[derive(Default)]
+pub(crate) struct PartialArgsText(Vec<(Option<String>, String)>);
+
+impl PartialArgsText {
+    /// The text to scan, one value per line.
+    pub(crate) fn text(&self) -> String {
+        let lines: Vec<&str> = self.0.iter().map(|(_, text)| text.as_str()).collect();
+        lines.join("\n")
+    }
+
+    /// Offer each value as [`redact_frames`] does.
+    pub(crate) fn offer(&self, chain: &dyn aisix_guardrails::Guardrail) {
+        for (key, text) in &self.0 {
+            if key.is_some() {
+                let _ = chain.redact_output_text(text);
+            } else {
+                crate::redact::offer_label(chain, crate::redact::Direction::Output, text);
+            }
+        }
+    }
+
+    fn push(&mut self, piece: crate::sse_window::ToolPiece) {
+        if piece.text.is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some((key, text)) if key.is_some() && *key == piece.call => text.push_str(&piece.text),
+            _ => self.0.push((piece.call, piece.text)),
+        }
+    }
+}
+
+/// Add the `partialArgs` of the native frames in `raw` to `text`.
+pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut PartialArgsText) {
     if !raw
         .windows(b"partialArgs".len())
         .any(|w| w == b"partialArgs")
@@ -1266,8 +1300,8 @@ pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut crate::sse_window::S
             {
                 partial_args_pieces(&key, call, &mut pieces);
             }
-            for piece in &pieces {
-                piece.push_to(text);
+            for piece in pieces {
+                text.push(piece);
             }
         }
     }

@@ -16,6 +16,15 @@
 //! verdict is `{ action: "none" }` (or the synonym `{ action: "allow" }`),
 //! `{ action: "block", reason, reason_code }`, or `{ action: "mask",
 //! segments }` where `segments` is positionally aligned with `ctx.segments`.
+//!
+//! `ctx.segments` holds the texts a mask can rewrite first, then the ones it
+//! cannot: signed thinking text, and a tool call's name and its arguments'
+//! parameter names and numbers, each distinct one once. A script returns
+//! those as they came. Changing a parameter name or a number refuses the
+//! request or response; a changed tool name is forwarded as it was. On a
+//! call site that offers one text, `ctx.text` is that text and the names and
+//! numbers are part of it.
+//!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
 //!
@@ -90,6 +99,7 @@
 //! | returns `{action:"block"}`             | n/a         | Block { reason }                   |
 //! | returns `{action:"mask"}`              | n/a         | Allow with rewritten segments      |
 //! | `mask` where write-back is impossible  | n/a         | Block (never a silent Allow)       |
+//! | `mask` of a parameter name or number   | n/a         | Block                              |
 //! | `mask` with a mismatched slot count    | true        | Bypass { "custom_bad_verdict" }    |
 //! | wall-clock budget elapsed              | true        | Bypass { "custom_timeout" }        |
 //! | script threw                           | true        | Bypass { "custom_script_error" }   |
@@ -108,7 +118,9 @@ use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use rquickjs::{CatchResultExt, Module};
 
-use crate::{EmbedError, Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    EmbedError, Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+};
 
 /// Module name the script is compiled under. Shows up in the JS stack trace
 /// a thrown error carries, so keep it recognisable to the operator.
@@ -363,25 +375,10 @@ impl CustomGuardrail {
                         self.handle_failure(ScriptFailure::BadVerdict, fail_open),
                     );
                 }
-                // Custom code must not choose persistent telemetry keys or
-                // values from `ctx.text`/`ctx.secrets`. Report only the
-                // code-owned kind and the number of slots actually changed.
-                let changed = segments
-                    .iter()
-                    .zip(texts)
-                    .filter(|(masked, original)| masked != original)
-                    .count();
-                let mut counts = BTreeMap::new();
-                if changed != 0 {
-                    counts.insert(
-                        "custom".to_owned(),
-                        u32::try_from(changed).unwrap_or(u32::MAX),
-                    );
-                }
                 SegmentsOutcome {
                     verdict: GuardrailVerdict::Allow,
+                    counts: changed_counts(&segments, texts),
                     masked: Some(segments),
-                    counts,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -743,6 +740,27 @@ impl Guardrail for CustomGuardrail {
         }
         self.run_segment_hook("checkInput", texts, "input", model, self.fail_open)
             .await
+    }
+
+    /// The default, with the slots recounted once the unwritable ones are
+    /// settled: only a rewrite that goes out counts.
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        let outcome = if input {
+            self.moderate_input_segments_for_model(texts, model).await
+        } else {
+            self.moderate_output_segments(texts).await
+        };
+        let mut outcome = outcome.settle_unwritable(texts, marks, input, self.name());
+        if let Some(masked) = &outcome.masked {
+            outcome.counts = changed_counts(masked, texts);
+        }
+        outcome
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
@@ -1251,6 +1269,26 @@ impl Default for FetchInit {
             body: None,
         }
     }
+}
+
+/// What a mask reports: custom code must not choose persistent telemetry keys
+/// or values from `ctx.text`/`ctx.secrets`, so only the code-owned kind and
+/// the number of slots it changed.
+fn changed_counts(masked: &[String], texts: &[String]) -> BTreeMap<String, u32> {
+    let changed = masked
+        .iter()
+        .zip(texts)
+        .filter(|(masked, original)| masked != original)
+        .count();
+    (changed != 0)
+        .then(|| {
+            (
+                "custom".to_owned(),
+                u32::try_from(changed).unwrap_or(u32::MAX),
+            )
+        })
+        .into_iter()
+        .collect()
 }
 
 fn default_method() -> String {

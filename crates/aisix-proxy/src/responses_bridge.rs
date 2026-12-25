@@ -3652,10 +3652,6 @@ pub fn build_responses_bridge_stream(
         // EndOfStreamCheck behavior.
         let (text, tool_calls) = encoder.assembled_assistant_message();
         // Consulted with no text as well: a `custom` row decides for itself.
-        // Live mode has no held frames for the segment pass to walk —
-        // offer the flattened text as one segment so monitor-mode
-        // segment moderators still record their observations.
-        let live_seg_text = (!buffering).then(|| text.clone());
         let mut message = aisix_gateway::ChatMessage::assistant(text);
         if !tool_calls.is_empty() {
             message.extra.insert("tool_calls".to_string(), Value::Array(tool_calls));
@@ -3685,10 +3681,10 @@ pub fn build_responses_bridge_stream(
             joined.extend_from_slice(b);
         }
         let mut seg_rewrote = false;
-        // Live-forward: the local kinds judge the assembled message the
-        // way the buffered walk would split it — the text, and each
-        // tool call's arguments — not the flattened text (#1027).
-        let live_local = live_seg_text.as_ref().map(|_| {
+        // Live-forward has no held frames to walk: the assembled message is
+        // judged the way the buffered walk would split it — the text, and
+        // each tool call's arguments — not the flattened text (#1027).
+        let live_segments = (!buffering).then(|| {
             let mut probe = synth.clone();
             crate::redact::collect_segments(|g| {
                 let _ = crate::redact::redact_chat_response(g, &mut probe);
@@ -3701,21 +3697,14 @@ pub fn build_responses_bridge_stream(
             verdict,
             &mut seg_counts,
             &mut seg_hits,
-            live_local,
-            |g| match live_seg_text.as_deref() {
-                // Live-forward: observation only — nothing to rewrite.
-                Some(t) => {
-                    let _ = g.redact_output_text(t);
-                    crate::redact::RedactionCounts::new()
+            live_segments,
+            |g| match crate::redact::redact_responses_sse(g, &joined) {
+                Some((rewritten, counts)) => {
+                    joined = rewritten;
+                    seg_rewrote = true;
+                    counts
                 }
-                None => match crate::redact::redact_responses_sse(g, &joined) {
-                    Some((rewritten, counts)) => {
-                        joined = rewritten;
-                        seg_rewrote = true;
-                        counts
-                    }
-                    None => crate::redact::RedactionCounts::new(),
-                },
+                None => crate::redact::RedactionCounts::new(),
             },
         )
         .await;

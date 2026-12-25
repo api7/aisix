@@ -1128,7 +1128,10 @@ fn default_semantic_text_source() -> String {
 /// A script can allow, block, or rewrite content. Rewriting returns a
 /// replacement for each slot in `ctx.segments`; where the call site cannot
 /// substitute text back, a rewrite request blocks instead of releasing the
-/// original. Scripts also get signing primitives (`crypto`) and access to
+/// original. The slots of a tool call are its arguments' string values and,
+/// after every text that can be rewritten, its name and its arguments'
+/// parameter names and numbers: return those unchanged, since rewriting a
+/// parameter name or number blocks and a rewritten tool name is ignored. Scripts also get signing primitives (`crypto`) and access to
 /// the environment's embedding model (`aisix.embed`), so a script can
 /// express what the built-in kinds express. Applies on input, output, or
 /// both, including streamed output.
