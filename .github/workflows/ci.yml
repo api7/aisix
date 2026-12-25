@@ -748,27 +748,38 @@ jobs:
   rust-cache-prune:
     # A commit that changes a Cargo.toml or the lockfile saves a full new set
     # of rust caches. Two sets do not fit in the repository's 10 GB, and
-    # GitHub then evicts by last use, whatever is still needed. Once this run
-    # has saved its set, nothing restores the older ones.
+    # GitHub then evicts by last use, whatever is still needed. The set this
+    # run restored or saved is the live one; older ones have no reader left.
     name: prune superseded rust caches
     needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
     steps:
-      - name: delete all but the newest cache of each job
+      - name: delete the caches this run did not use
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
         run: |
-          # rust-cache keys end in -<environment hash>-<lockfile hash>.
-          gh cache list --ref refs/heads/main --key v0-rust- --limit 1000 --json id,key,createdAt --jq '
-              group_by(.key | split("-")[:-2])[]
-              | sort_by(.createdAt)[:-1][]
+          # An older commit's run, or a re-run of one, does not know the live set.
+          if [ "$(gh api "repos/$REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; its own run prunes"
+            exit 0
+          fi
+          export SINCE
+          SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # Keys end in -<environment hash>-<lockfile hash>. The newest of each
+          # job stays too: the image workflow may not have restored it yet.
+          gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
+              .actions_caches
+              | group_by(.key | split("-")[:-2])[]
+              | sort_by(.created_at)[:-1][]
+              | select(.last_accessed_at < env.SINCE)
               | "\(.id) \(.key)"' |
             while read -r id key; do
               echo "deleting $key"
-              # Another run may have deleted it, or GitHub evicted it.
-              gh cache delete "$id" || echo "::warning::could not delete $key"
+              # GitHub may have evicted it meanwhile.
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" || echo "::warning::could not delete $key"
             done

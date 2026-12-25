@@ -30,8 +30,9 @@ const CREDENTIAL_REF = "mock";
 const LOGSTORE = "retried-attempt-store";
 
 // Long enough past the model's timeout that the gateway gives up first.
-const TIMEOUT_MS = 400;
-const SLOW_MS = 2_500;
+// Also bounds the retry that must succeed, while other cases run beside it.
+const TIMEOUT_MS = 2_000;
+const SLOW_MS = 6_000;
 
 const CHAT_BODY = {
   id: "chatcmpl-1136",
