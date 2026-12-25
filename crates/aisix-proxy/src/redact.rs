@@ -3538,6 +3538,7 @@ mod tests {
                     },
                     masked: None,
                     counts: Default::default(),
+                    slot_counts: Vec::new(),
                     monitor_hits: Vec::new(),
                 }
             }
@@ -3608,6 +3609,7 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(texts.iter().map(|_| "MASKED".to_owned()).collect()),
                     counts: std::collections::BTreeMap::from([("X".to_owned(), 1)]),
+                    slot_counts: Vec::new(),
                     monitor_hits: Vec::new(),
                 }
             }
@@ -5105,6 +5107,7 @@ mod tests {
                         .collect()
                 }),
                 counts,
+                slot_counts: Vec::new(),
                 monitor_hits: Vec::new(),
             }
         }

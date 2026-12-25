@@ -963,6 +963,7 @@ impl MonitorGuardrail {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
             monitor_hits: hits,
         }
     }

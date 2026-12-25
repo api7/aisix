@@ -344,7 +344,7 @@ impl PresidioGuardrail {
         }
 
         let mut masked: Vec<String> = texts.to_vec();
-        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut counts: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); texts.len()];
         let hits: Vec<(usize, Vec<AnalyzerResult>)> = decisions
             .into_iter()
             .enumerate()
@@ -359,7 +359,7 @@ impl PresidioGuardrail {
             match answer {
                 Ok(resp) => {
                     for item in &resp.items {
-                        *counts.entry(item.entity_type.clone()).or_insert(0) += 1;
+                        *counts[i].entry(item.entity_type.clone()).or_insert(0) += 1;
                     }
                     masked[i] = resp.text;
                 }
@@ -372,12 +372,7 @@ impl PresidioGuardrail {
                 }
             }
         }
-        SegmentsOutcome {
-            verdict: GuardrailVerdict::Allow,
-            masked: Some(masked),
-            counts,
-            monitor_hits: Vec::new(),
-        }
+        SegmentsOutcome::masked(masked, counts)
     }
 
     fn block_verdict(&self, entities: &[String]) -> GuardrailVerdict {
@@ -1032,5 +1027,31 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "presidio call failed", 200);
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        let answer = |at: &str, body: serde_json::Value| {
+            Mock::given(method("POST"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        };
+        let found =
+            json!([{ "entity_type": "EMAIL_ADDRESS", "start": 5, "end": 10, "score": 0.9 }]);
+        answer("/analyze", found).mount(&server).await;
+        let anonymized = json!({ "text": "[X]", "items": [{ "entity_type": "EMAIL_ADDRESS" }] });
+        answer("/anonymize", anonymized).mount(&server).await;
+        let g = build(&server.uri(), &server.uri(), false);
+        let (texts, marks) = crate::one_writable_of_three();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["[X]", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("EMAIL_ADDRESS".to_owned(), 1)].into());
+        }
     }
 }

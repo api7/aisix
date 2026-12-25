@@ -945,6 +945,7 @@ mod tests {
                 verdict: GuardrailVerdict::Allow,
                 masked: Some(masked),
                 counts: [(self.name().to_owned(), 1)].into(),
+                slot_counts: Vec::new(),
                 monitor_hits: Vec::new(),
             }
         }

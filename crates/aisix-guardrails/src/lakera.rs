@@ -51,6 +51,7 @@
 //! | 4xx (non-429, e.g. 401/400)     | true        | Bypass { "lakera_config_error" } |
 //! | any failure                     | false       | Block { "lakera unavailable …" } |
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -271,12 +272,7 @@ impl LakeraGuardrail {
                             self.row_name
                         )));
                     };
-                    SegmentsOutcome {
-                        verdict: GuardrailVerdict::Allow,
-                        masked: Some(masked),
-                        counts,
-                        monitor_hits: Vec::new(),
-                    }
+                    SegmentsOutcome::masked(masked, counts)
                 }
             },
             Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
@@ -393,21 +389,24 @@ fn mask_token(detector_type: &str) -> String {
     format!("[MASKED {typ}]")
 }
 
+/// Detections per detector name in one slot.
+type SlotCounts = BTreeMap<String, u32>;
+
 /// Apply the payload's span masks to the slots. `slot_of_message` maps the
 /// request's message positions (what `message_id` indexes) back to slot
 /// indices. Offsets are CHAR offsets into the message content (LiteLLM
 /// masks with Python string slicing). Spans that overlap are replaced as
 /// one, by the token of the first. Returns the full positionally-aligned
-/// masked vec plus per-detector counts (detector NAMES only — the matched
-/// values are gone by construction), or `None` when there is no span or one
+/// masked vec plus each slot's per-detector counts (detector NAMES only —
+/// the matched values are gone by construction), or `None` when there is no span or one
 /// that names no text sent: what it stands for would go out unmasked.
 fn mask_slots(
     texts: &[String],
     slot_of_message: &[usize],
     payload: &[PayloadItem],
-) -> Option<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
+) -> Option<(Vec<String>, Vec<SlotCounts>)> {
     let mut chars: Vec<Vec<char>> = texts.iter().map(|t| t.chars().collect()).collect();
-    let mut counts = std::collections::BTreeMap::new();
+    let mut counts = vec![SlotCounts::new(); texts.len()];
     let mut spans: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(payload.len());
     for item in payload {
         let slot = *slot_of_message.get(item.message_id?)?;
@@ -429,7 +428,7 @@ fn mask_slots(
             .trim_start_matches("[MASKED ")
             .trim_end_matches(']')
             .to_owned();
-        *counts.entry(typ).or_insert(0) += 1;
+        *counts[slot].entry(typ).or_insert(0) += 1;
         match merged.last_mut() {
             Some((s, _, e, _)) if *s == slot && start < *e => *e = end.max(*e),
             _ => merged.push((slot, start, end, token)),
@@ -759,7 +758,7 @@ mod tests {
         let nested = [item(19, 24, "pii/email"), item(6, 32, "pii/url")];
         let (masked, counts) = mask_slots(&texts, &[0], &nested).unwrap();
         assert_eq!(masked, ["go to [MASKED URL] now"]);
-        assert_eq!((counts["URL"], counts["EMAIL"]), (1, 1));
+        assert_eq!((counts[0]["URL"], counts[0]["EMAIL"]), (1, 1));
         let good = || item(6, 32, "pii/url");
         assert!(mask_slots(&texts, &[0], &[good(), item(30, 400, "pii/email")]).is_none());
         let mut stray = item(0, 2, "pii/email");
@@ -909,7 +908,7 @@ mod tests {
         }];
         let (masked, counts) = mask_slots(&texts, &[0], &payload).unwrap();
         assert_eq!(masked[0], "héllo [MASKED EMAIL]");
-        assert_eq!(counts.get("EMAIL"), Some(&1));
+        assert_eq!(counts[0].get("EMAIL"), Some(&1));
     }
 
     /// A refused connection is logged with its cause, not just `IoError`
@@ -990,5 +989,31 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "lakera guard call failed", 403);
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        let found =
+            |i| json!({ "message_id": i, "start": 5, "end": 10, "detector_type": "pii/email" });
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "flagged": true,
+                "payload": [found(0), found(1), found(2)],
+                "breakdown": [{ "detector_type": "pii/email", "detected": true }]
+            })))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let (texts, marks) = crate::one_writable_of_three();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["mail [MASKED EMAIL]", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        }
     }
 }

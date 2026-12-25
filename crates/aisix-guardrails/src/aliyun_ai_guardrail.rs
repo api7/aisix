@@ -366,6 +366,7 @@ impl AliyunAiGuardrail {
             }
             return SegmentsOutcome {
                 verdict: GuardrailVerdict::Allow,
+                slot_counts: slot_labels(texts, &masked, &scanned),
                 masked: Some(masked),
                 counts,
                 monitor_hits: Vec::new(),
@@ -424,7 +425,8 @@ impl AliyunAiGuardrail {
             .collect();
         let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
         let mut masked = vec![String::new(); texts.len()];
-        let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut counts: Vec<std::collections::BTreeMap<String, u32>> =
+            vec![Default::default(); texts.len()];
         for (i, piece) in &pieces {
             let Some(Some((outcome, diag))) = answers.next().await else {
                 masked[*i].push_str(piece);
@@ -448,7 +450,7 @@ impl AliyunAiGuardrail {
                 }
                 "mask" => match reply.rewrite_of(piece) {
                     Some(rewrite) => {
-                        count_labels(&mut counts, &diag);
+                        count_labels(&mut counts[*i], &diag);
                         masked[*i].push_str(rewrite);
                     }
                     None => {
@@ -467,12 +469,7 @@ impl AliyunAiGuardrail {
                 "it asked to mask the texts together, and nothing in any one of them",
             );
         }
-        SegmentsOutcome {
-            verdict: GuardrailVerdict::Allow,
-            masked: Some(masked),
-            counts,
-            monitor_hits: Vec::new(),
-        }
+        SegmentsOutcome::masked(masked, counts)
     }
 
     /// `mask` was suggested and there is nothing to rewrite with: releasing
@@ -800,6 +797,35 @@ fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String
             })
             .collect(),
     )
+}
+
+/// The labels each rewritten segment may have been masked for: those of the
+/// chunks of the joined text it is in. A chunk does not say which of its
+/// segments a label was found in.
+fn slot_labels(
+    texts: &[String],
+    masked: &[String],
+    scanned: &[ScannedChunk],
+) -> Vec<std::collections::BTreeMap<String, u32>> {
+    let mut from = 0;
+    texts
+        .iter()
+        .zip(masked)
+        .map(|(text, masked)| {
+            let to = from + text.len();
+            let mut labels = Default::default();
+            let mut at = 0;
+            for chunk in scanned {
+                let end = at + chunk.content.len();
+                if text != masked && chunk.reply.suggestion == "mask" && at < to && from < end {
+                    count_labels(&mut labels, &chunk.diag);
+                }
+                at = end;
+            }
+            from = to + 1;
+            labels
+        })
+        .collect()
 }
 
 fn count_labels(counts: &mut std::collections::BTreeMap<String, u32>, diag: &AigDiagnostics) {
@@ -2510,5 +2536,67 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "aliyun AI guardrail call failed", 403);
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mask_body(Some("[X]"))))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), true);
+        let (texts, marks) = crate::one_writable_of_three();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["[X]", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("1814".to_owned(), 1)].into());
+        }
+    }
+
+    /// Read off the joined text, a label goes with the texts of its chunk.
+    #[tokio::test]
+    async fn a_label_of_a_chunk_that_masks_nothing_else_is_not_counted() {
+        struct ByWord;
+        impl wiremock::Respond for ByWord {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let params = body
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("ServiceParameters="))
+                    .map(percent_decode)
+                    .unwrap();
+                let sent: serde_json::Value = serde_json::from_str(&params).unwrap();
+                let content = sent["content"].as_str().unwrap();
+                let (word, label) = if content.contains("jane") {
+                    ("jane", "1814")
+                } else {
+                    ("tool", "1826")
+                };
+                let mut body = mask_body(Some(&content.replace(word, "[X]")));
+                body["Data"]["Detail"][0]["Result"][0]["Label"] = json!(label);
+                ResponseTemplate::new(200).set_body_json(body)
+            }
+        }
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ByWord)
+            .expect(2)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), true);
+        let (mut texts, marks) = crate::one_writable_of_three();
+        texts[0] = format!("jane{}", "x".repeat(MAX_CONTENT_CHARS - 4));
+        let out = g
+            .moderate_marked_segments(&texts[..2], &marks[..2], false, None)
+            .await;
+        let masked = out.masked.expect("masked");
+        assert!(masked[0].starts_with("[X]x"));
+        assert_eq!(masked[1], texts[1]);
+        assert_eq!(out.counts, [("1814".to_owned(), 1)].into());
     }
 }

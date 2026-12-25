@@ -404,6 +404,7 @@ impl CustomGuardrail {
                     verdict: GuardrailVerdict::Allow,
                     counts: changed_counts(&segments, texts),
                     masked: Some(segments),
+                    slot_counts: Vec::new(),
                     monitor_hits: Vec::new(),
                 }
             }

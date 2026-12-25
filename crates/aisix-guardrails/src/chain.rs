@@ -1534,6 +1534,7 @@ async fn fold_segments(
                     verdict: attribute_block(&m.name, reason, guardrail_name, unavailable),
                     masked: None,
                     counts: std::collections::BTreeMap::new(),
+                    slot_counts: Vec::new(),
                     monitor_hits,
                 }
             }
@@ -1581,6 +1582,7 @@ async fn fold_segments(
         },
         masked,
         counts,
+        slot_counts: Vec::new(),
         monitor_hits,
     }
 }
@@ -2473,6 +2475,7 @@ mod tests {
                     .mask
                     .then(|| texts.iter().map(|t| t.to_uppercase()).collect()),
                 counts,
+                slot_counts: Vec::new(),
                 monitor_hits: Vec::new(),
             }
         }
@@ -2757,6 +2760,7 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(texts.iter().map(|t| format!("{t}{}", self.0)).collect()),
                     counts: std::collections::BTreeMap::new(),
+                    slot_counts: Vec::new(),
                     monitor_hits: Vec::new(),
                 }
             }
@@ -2947,6 +2951,7 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(vec!["only-one".to_owned()]),
                     counts,
+                    slot_counts: Vec::new(),
                     monitor_hits: Vec::new(),
                 }
             }

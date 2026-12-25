@@ -872,6 +872,9 @@ pub struct SegmentsOutcome {
     pub verdict: GuardrailVerdict,
     pub masked: Option<Vec<String>>,
     pub counts: std::collections::BTreeMap<String, u32>,
+    /// The share of `counts` each slot of `masked` has, so that a mask that
+    /// is not applied is not counted. Empty from a kind that cannot tell.
+    pub slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
     /// Monitor-mode observations made during this pass (what an
     /// `enforcement_mode: monitor` member WOULD have done). Callers merge
     /// them into the request's `guardrail_monitor_hits` telemetry.
@@ -879,12 +882,32 @@ pub struct SegmentsOutcome {
 }
 
 impl SegmentsOutcome {
+    /// Allow with `masked` in place of the texts, `slot_counts[i]` saying
+    /// what was masked in slot `i`.
+    pub(crate) fn masked(
+        masked: Vec<String>,
+        slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    ) -> Self {
+        let mut counts = std::collections::BTreeMap::new();
+        for slot in &slot_counts {
+            Redaction::merge_counts(&mut counts, slot);
+        }
+        Self {
+            verdict: GuardrailVerdict::Allow,
+            masked: Some(masked),
+            counts,
+            slot_counts,
+            monitor_hits: Vec::new(),
+        }
+    }
+
     /// Plain Allow: nothing detected, nothing rewritten.
     pub fn allow() -> Self {
         Self {
             verdict: GuardrailVerdict::Allow,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
             monitor_hits: Vec::new(),
         }
     }
@@ -895,6 +918,7 @@ impl SegmentsOutcome {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
             monitor_hits: Vec::new(),
         }
     }
@@ -905,8 +929,9 @@ impl SegmentsOutcome {
     /// - a changed [`SegmentRole::Label`] turns the whole outcome into a
     ///   block, as [`SegmentRole::Label`] says a mask hit does. Nothing was
     ///   masked then, so no count survives;
-    /// - a changed [`SegmentRole::ScanOnly`] text is forwarded as it was, and
-    ///   an outcome that masked nothing else masked nothing.
+    /// - a changed [`SegmentRole::ScanOnly`] or [`SegmentMark::signed`] text
+    ///   is forwarded as it was and its mask not counted, and an outcome that
+    ///   masked nothing else masked nothing.
     ///
     /// A mask misaligned with `texts` is left for the caller to refuse. The
     /// block reason names the kind and never the text (#153).
@@ -924,13 +949,13 @@ impl SegmentsOutcome {
         else {
             return self;
         };
-        let mut reverted = false;
-        for ((new, text), mark) in masked.iter_mut().zip(texts).zip(marks) {
+        let mut reverted = Vec::new();
+        for (i, ((new, text), mark)) in masked.iter_mut().zip(texts).zip(marks).enumerate() {
             if new == text {
                 continue;
             }
             match mark.role {
-                SegmentRole::Rewritable | SegmentRole::Echo => {}
+                SegmentRole::Rewritable | SegmentRole::Echo if !mark.signed => {}
                 SegmentRole::Label => {
                     let side = if input { "input" } else { "output" };
                     return Self {
@@ -940,15 +965,37 @@ impl SegmentsOutcome {
                         )))
                     };
                 }
-                SegmentRole::ScanOnly => {
+                _ => {
                     new.clone_from(text);
-                    reverted = true;
+                    reverted.push(i);
                 }
             }
         }
-        if reverted && masked == texts {
+        if reverted.is_empty() {
+            return self;
+        }
+        if masked == texts {
             self.masked = None;
             self.counts.clear();
+            return self;
+        }
+        let mut dropped = std::collections::BTreeMap::new();
+        for i in reverted {
+            if let Some(slot) = self.slot_counts.get_mut(i) {
+                Redaction::merge_counts(&mut dropped, &std::mem::take(slot));
+            }
+        }
+        // Counted from what is left rather than by subtraction: a service
+        // may report one entity for the same value in two slots.
+        for name in dropped.into_keys() {
+            let left: u32 = self.slot_counts.iter().filter_map(|s| s.get(&name)).sum();
+            match self.counts.get_mut(&name) {
+                Some(_) if left == 0 => {
+                    self.counts.remove(&name);
+                }
+                Some(count) => *count = left.min(*count),
+                None => {}
+            }
         }
         self
     }
@@ -1489,6 +1536,24 @@ pub(crate) fn keep_callsites_enabled() {
         // rendered by each capture helper's own scoped subscriber.
         let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     });
+}
+
+/// Three texts a kind masks alike, of which it can rewrite the first only.
+#[cfg(test)]
+pub(crate) fn one_writable_of_three() -> ([String; 3], [SegmentMark; 3]) {
+    let mark = |role, signed| SegmentMark {
+        role,
+        in_latest_turn: true,
+        signed,
+    };
+    (
+        ["mail a@b.c", "tool a@b.c", "sign a@b.c"].map(str::to_owned),
+        [
+            mark(SegmentRole::Rewritable, false),
+            mark(SegmentRole::ScanOnly, false),
+            mark(SegmentRole::Rewritable, true),
+        ],
+    )
 }
 
 #[cfg(test)]

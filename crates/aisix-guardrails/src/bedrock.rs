@@ -560,7 +560,7 @@ impl BedrockGuardrail {
                     unreachable!("Block handled above")
                 };
                 let mut masked = masked.into_iter();
-                let masked = texts
+                let masked: Vec<String> = texts
                     .iter()
                     .map(|t| {
                         if crate::chunk::is_blank(t) {
@@ -572,6 +572,11 @@ impl BedrockGuardrail {
                     .collect();
                 SegmentsOutcome {
                     verdict: GuardrailVerdict::Allow,
+                    slot_counts: texts
+                        .iter()
+                        .zip(&masked)
+                        .map(|(text, masked)| placeholder_counts(text, masked, counts.keys()))
+                        .collect(),
                     masked: Some(masked),
                     counts,
                     monitor_hits: Vec::new(),
@@ -809,6 +814,27 @@ fn anonymized_counts(resp: &ApplyGuardrailOutput) -> std::collections::BTreeMap<
         }
     }
     counts
+}
+
+/// How many placeholders of each of `names` Bedrock put into `masked`, the
+/// rewrite of `text`. The assessment counts a whole call without saying
+/// which content block an entity was in, and each masked value reads
+/// `{NAME}` in the output: the entity type, or the regex's name.
+fn placeholder_counts<'a>(
+    text: &str,
+    masked: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> std::collections::BTreeMap<String, u32> {
+    names
+        .filter_map(|name| {
+            let tag = format!("{{{name}}}");
+            let new = masked
+                .matches(&tag)
+                .count()
+                .saturating_sub(text.matches(&tag).count());
+            (new > 0).then(|| (name.clone(), u32::try_from(new).unwrap_or(u32::MAX)))
+        })
+        .collect()
 }
 
 /// True if the assessment carries any BLOCKING disposition — a
@@ -2262,5 +2288,30 @@ mod tests {
         g.hook_point = GuardrailHookPoint::Output;
         let outcome = g.moderate_input_segments(&["hello".to_owned()]).await;
         assert_eq!(outcome, SegmentsOutcome::allow());
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        let mut body = anonymized_body(vec!["mail {EMAIL}", "{EMAIL} {EMAIL}", "sign {EMAIL}"]);
+        let entities = &mut body["assessments"][0]["sensitiveInformationPolicy"]["piiEntities"];
+        *entities = vec![entities[0].clone(); 3].into();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let (texts, marks) = crate::one_writable_of_three();
+        let mut texts = texts;
+        texts[1] = "{EMAIL} a@b.c".to_owned();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["mail {EMAIL}", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        }
     }
 }
