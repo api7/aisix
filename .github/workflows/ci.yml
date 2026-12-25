@@ -759,6 +759,7 @@ jobs:
       contents: read
     steps:
       - name: delete the caches this run did not use
+        shell: bash # with pipefail, so a failed listing fails the step
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
