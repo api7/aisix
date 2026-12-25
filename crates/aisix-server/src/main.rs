@@ -1585,10 +1585,20 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // must get connection refused until the gate opens, not a place in a
     // backlog nobody accepts from. The admin and metrics listeners already
     // hold their addresses, so sharing one with them always fails here.
-    for bind in &proxy_binds {
-        let addr = &bind.addr;
-        bind_listener(*addr)
+    //
+    // Overlapping proxy listeners (`0.0.0.0:P` and `127.0.0.1:P`) can share a
+    // port only through thread-per-core's `SO_REUSEPORT`. Without it their
+    // probes are held together, so the overlap fails here too.
+    let mut probes = Vec::new();
+    for ListenerBind { addr, .. } in &proxy_binds {
+        let probe = bind_listener(*addr)
             .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?;
+        if proxy_workers.is_none() {
+            probes.push(probe);
+        }
+    }
+    drop(probes);
+    for bind in &proxy_binds {
         if let Some(tls) = bind.tls.as_ref() {
             downstream_tls_acceptor(tls, &bind.tls_field).await?;
         }

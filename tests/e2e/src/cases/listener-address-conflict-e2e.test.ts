@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
-import { pickFreePorts, spawnApp, type SpawnedApp } from "../harness/index.js";
+import { pickFreePorts, spawnApp, suiteThreadPerCore, type SpawnedApp } from "../harness/index.js";
 import { waitForReady } from "../harness/app.js";
 
 // A listener whose address is taken stops the gateway at start, with an
@@ -43,7 +43,11 @@ describe("listener address conflicts at startup", () => {
       admin: addrs.admin !== undefined,
       extraEnv: { ...(addrs.admin ? { AISIX_ADMIN__ADDR: addrs.admin } : {}), ...extraEnv },
       extra: {
-        proxy: { addr: addrs.proxy },
+        // `extra` replaces the whole block, the suite's serving mode included.
+        proxy: {
+          addr: addrs.proxy,
+          ...(suiteThreadPerCore !== undefined ? { thread_per_core: suiteThreadPerCore } : {}),
+        },
         observability: {
           log_level: "info",
           metrics: { prometheus: { enabled: true, addr: addrs.metrics } },
@@ -68,8 +72,10 @@ describe("listener address conflicts at startup", () => {
   async function expectRefusedStart(app: SpawnedApp, message: string): Promise<void> {
     await app.waitForExit();
     expect(app.exitCode()).toBe(1);
-    // The exit can be seen before the last of the output is read.
-    await expect.poll(() => app.output()).toContain(message);
+    // The exit can be seen before the last of the output is read. The prefix
+    // tells a refusal at start from a listener task's later failure, which
+    // reads "Error: proxy serve error: ...".
+    await expect.poll(() => app.output()).toContain(`Error: ${message}`);
   }
 
   /** Runs `attempt` STARTS times, a few at once. */
@@ -127,7 +133,7 @@ describe("listener address conflicts at startup", () => {
     );
   }
 
-  test("overlapping thread-per-core proxy listeners still start", async () => {
+  async function startOverlapping(threadPerCore: boolean): Promise<[SpawnedApp, number]> {
     const [port, metrics] = await pickFreePorts(2);
     const app = await spawnApp({
       resourcesFile: RESOURCES,
@@ -135,8 +141,8 @@ describe("listener address conflicts at startup", () => {
       extra: {
         proxy: {
           addr: `127.0.0.1:${port}`, // required, and ignored beside `listeners`
-          thread_per_core: true,
-          workers: 2,
+          thread_per_core: threadPerCore,
+          ...(threadPerCore ? { workers: 2 } : {}),
           listeners: [{ addr: `0.0.0.0:${port}` }, { addr: `127.0.0.1:${port}` }],
         },
         observability: {
@@ -147,7 +153,17 @@ describe("listener address conflicts at startup", () => {
       },
     });
     apps.push(app);
+    return [app, port];
+  }
+
+  test("overlapping proxy listeners start under thread-per-core", async () => {
+    const [, port] = await startOverlapping(true);
     await waitForReady(`http://127.0.0.1:${port}/livez`, 10_000);
+  });
+
+  test("overlapping proxy listeners are refused before any of them binds otherwise", async () => {
+    const [app, port] = await startOverlapping(false);
+    await expectRefusedStart(app, `proxy listener bind 127.0.0.1:${port} failed`);
   });
 
   // Nothing joins this task before shutdown, so the log is the only sign.
