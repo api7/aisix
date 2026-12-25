@@ -10,7 +10,8 @@ import { EtcdClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedAp
 //
 // - a deny keyword that names a parameter still refuses the call;
 // - a deny keyword matching a value the upstream sent `\u`-escaped refuses it;
-// - a masked value goes out masked, in arguments that still parse.
+// - a masked value goes out masked, in arguments that still parse, and an
+//   integer wider than 64 bits beside it goes out as the upstream sent it.
 //
 // The native Gemini relay reads arguments streamed as `partialArgs` the same
 // way: string pieces joined per `jsonPath`, the parameter names it selects.
@@ -20,12 +21,13 @@ const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
 const TOOL = "get_weather";
 const EMAIL = "jane.doe@example.com";
 const MASKED = "[EMAIL_REDACTED]";
+const WIDE = "12345678901234567890123";
 
 // Arguments as the upstream sends them, by scenario. `cjk` escapes 北京.
 const ARGS: Record<string, string> = {
   param: '{"location":"Paris"}',
   cjk: '{"city":"\\u5317\\u4eac"}',
-  mask: `{"to":"${EMAIL}","note":"\\u4f60\\u597d"}`,
+  mask: `{"to":"${EMAIL}","note":"\\u4f60\\u597d","order":${WIDE}}`,
 };
 // Each split in two inside a value (and inside an escape), as a stream
 // carries it.
@@ -361,8 +363,11 @@ describe("output guardrails read tool-call arguments by value", () => {
         expect(res.status, res.body).toBe(200);
         expect(blocked(res.status, res.body, "mask"), res.body).toBe(false);
         expect(res.body).not.toContain(EMAIL);
-        const args = JSON.parse(surface.args(res.body, stream) ?? "null");
-        expect(args).toEqual({ to: MASKED, note: "你好" });
+        const args = surface.args(res.body, stream) ?? "null";
+        expect(JSON.parse(args)).toEqual({ to: MASKED, note: "你好", order: Number(WIDE) });
+        // A buffered Messages `input` is an object, which this test's own
+        // JSON.parse rounds.
+        if (stream || surface.path("") !== "/v1/messages") expect(args).toContain(`"order":${WIDE}`);
         if (stream) {
           expect(surface.ended(res.body), res.body).toBe(true);
           expect(events(res.body).some((e) => e.error || e.type === "error"), res.body).toBe(false);

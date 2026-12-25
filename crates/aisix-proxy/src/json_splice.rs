@@ -20,7 +20,10 @@
 //! depth excess returns an error rather than a partially rewritten document.
 //! Callers decide the failure policy (the MCP output hook fails closed).
 
+use std::collections::HashMap;
 use std::ops::Range;
+
+use serde_json::Value;
 
 /// One step of the path from the document root to a value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -183,6 +186,76 @@ pub(crate) fn remove_members(
     remove: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
     splice_values(input, |_| false, |_| None, |_| None, remove)
+}
+
+/// `input` with `new` — `input` parsed, then edited in place — written into
+/// it: only the values that differ are replaced, so everything else keeps
+/// its bytes (an integer wider than 64 bits too, which `Value` holds as a
+/// float). A document that repeats a key is written out from `new` instead:
+/// the edit saw one of the values only.
+pub(crate) fn apply_edits(input: &[u8], new: &Value) -> Vec<u8> {
+    serde_json::from_slice::<Value>(input)
+        .ok()
+        .filter(|old| !repeats_a_key(input, old))
+        .and_then(|old| {
+            let edits: HashMap<Vec<PathSeg>, String> =
+                edits(Vec::new(), &old, new).into_iter().collect();
+            replace_values(input, |p| edits.get(p).cloned()).ok()?
+        })
+        .unwrap_or_else(|| new.to_string().into_bytes())
+}
+
+/// The replacements that turn `old`, the value at `path`, into `new`: the
+/// path and JSON text of each value that differs, the smallest ones that do.
+pub(crate) fn edits(path: Vec<PathSeg>, old: &Value, new: &Value) -> Vec<(Vec<PathSeg>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(path, old, new)];
+    while let Some((path, old, new)) = stack.pop() {
+        let child = |seg: PathSeg| {
+            let mut path = path.clone();
+            path.push(seg);
+            path
+        };
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) if a.keys().eq(b.keys()) => stack.extend(
+                a.iter()
+                    .zip(b.values())
+                    .filter(|((_, a), b)| a != b)
+                    .map(|((k, a), b)| (child(PathSeg::Key(k.clone())), a, b)),
+            ),
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => stack.extend(
+                a.iter()
+                    .zip(b)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, (a, b))| (child(PathSeg::Index(i)), a, b)),
+            ),
+            _ if old != new => out.push((path, new.to_string())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether an object of the document `input` has a key twice; `parsed` is
+/// `input` as a `Value`, which keeps one of the two.
+pub(crate) fn repeats_a_key(input: &[u8], parsed: &Value) -> bool {
+    let mut written = 0usize;
+    let walked = replace_values(input, |_| {
+        written += 1;
+        None
+    });
+    let mut kept = 0usize;
+    let mut stack = vec![parsed];
+    while let Some(v) = stack.pop() {
+        kept += 1;
+        match v {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    walked.is_err() || written != kept
 }
 
 fn splice_values(

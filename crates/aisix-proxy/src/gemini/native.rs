@@ -741,14 +741,26 @@ fn part_path(candidate: usize, part: usize, rest: &[&str]) -> Vec<PathSeg> {
     path
 }
 
-/// A rewritten tool argument as JSON text: the masked document, or the
-/// masked text as a string when it no longer parses.
-fn json_text(encoded: &str) -> String {
-    if serde_json::from_str::<serde::de::IgnoredAny>(encoded).is_ok() {
-        encoded.to_owned()
+/// The replacements that turn a tool argument `was`, at `path`, into `now`:
+/// each masked value alone, or the whole argument when a key repeats in the
+/// document (`repeats`), which the masking read one value of.
+fn argument_edits(
+    path: Vec<PathSeg>,
+    was: &Value,
+    now: &Value,
+    repeats: bool,
+) -> Vec<(Vec<PathSeg>, String)> {
+    if repeats {
+        vec![(path, now.to_string())]
     } else {
-        Value::from(encoded).to_string()
+        crate::json_splice::edits(path, was, now)
     }
+}
+
+/// A rewritten tool argument: the masked document, or the masked text as a
+/// string when it no longer parses.
+fn argument_value(encoded: &str) -> Value {
+    serde_json::from_str(encoded).unwrap_or_else(|_| Value::from(encoded))
 }
 
 /// The body a client receives for a non-streamed response: `raw` as
@@ -767,6 +779,11 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
         .map_or(&[][..], Vec::as_slice);
     let mut texts: Vec<(Vec<PathSeg>, String)> = Vec::new();
     let mut values: Vec<(Vec<PathSeg>, String)> = Vec::new();
+    let repeats = std::cell::OnceCell::new();
+    let mut masked_arg = |path, was: &Value, now: &str| {
+        let repeats = *repeats.get_or_init(|| crate::json_splice::repeats_a_key(&raw, &frame));
+        values.extend(argument_edits(path, was, &argument_value(now), repeats));
+    };
     let mut rewritten: Vec<usize> = Vec::new();
     for ((c, candidate), msg) in candidates.iter().enumerate().zip(resp.messages()) {
         let parts = parts(candidate);
@@ -797,17 +814,19 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
         for (j, part) in parts.iter().enumerate() {
             if let Some((key, child)) = super::request::execution_slot(part) {
                 if let Some(Some(now)) = calls.next() {
-                    let was = part[key][child].to_string();
-                    if now != was {
-                        values.push((part_path(c, j, &[key, child]), json_text(now)));
+                    let was = &part[key][child];
+                    // As JSON text: a `str` compares equal to no object.
+                    let sent = was.to_string();
+                    if now != sent {
+                        masked_arg(part_path(c, j, &[key, child]), was, now);
                     }
                 }
             }
             if let Some(call) = part.get("functionCall") {
                 if let (Some(args), Some(Some(now))) = (call.get("args"), calls.next()) {
-                    let was = args.to_string();
-                    if now != was {
-                        values.push((part_path(c, j, &["functionCall", "args"]), json_text(now)));
+                    let sent = args.to_string();
+                    if now != sent {
+                        masked_arg(part_path(c, j, &["functionCall", "args"]), args, now);
                     }
                 }
             }
@@ -1371,8 +1390,8 @@ pub(crate) fn redact_frames(
                         sites.push((part_path(c, j, &["functionCall", "args"]), args));
                     }
                 }
-                for (path, value) in sites {
-                    let mut value = value.clone();
+                for (path, was) in sites {
+                    let mut value = was.clone();
                     let mut local = crate::redact::RedactionCounts::new();
                     crate::redact::redact_value_strings(
                         chain,
@@ -1382,7 +1401,8 @@ pub(crate) fn redact_frames(
                     );
                     if !local.is_empty() {
                         crate::redact::merge_counts(&mut counts, local);
-                        masked.push((path, value.to_string()));
+                        let repeats = crate::json_splice::repeats_a_key(payload, &frame);
+                        masked.extend(argument_edits(path, was, &value, repeats));
                     }
                 }
             }
@@ -1613,7 +1633,7 @@ mod tests {
                 .replace(r#""example.com now""#, r#"" now""#)
                 .replace(
                     r#"{"to": "x@y.io", "n": 1.50}"#,
-                    r#"{"to":"[EMAIL]","n":1.5}"#
+                    r#"{"to": "[EMAIL]", "n": 1.50}"#
                 )
                 .replace(
                     r#", "avgLogprobs": -0.1, "logprobsResult": {"chosenCandidates": []}"#,

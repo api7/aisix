@@ -725,7 +725,7 @@ pub fn redact_captured_output(chain: &dyn Guardrail, text: &mut String) {
 }
 
 /// Rewrite a JSON-*encoded* string (OpenAI `function.arguments`): parse,
-/// walk the string values, re-serialise — so a mask token can't corrupt
+/// walk the string values, splice the masked ones back — so a mask token can't corrupt
 /// the embedded document (e.g. a phone number as a JSON number value
 /// stays untouched rather than becoming invalid JSON). Falls back to a
 /// raw text rewrite when the payload doesn't parse (a provider emitted
@@ -744,10 +744,9 @@ pub fn redact_json_encoded(
             let mut local = RedactionCounts::new();
             redact_value_strings(chain, dir, &mut v, &mut local);
             if !local.is_empty() {
-                if let Ok(s) = serde_json::to_string(&v) {
-                    *encoded = s;
-                    merge_counts(counts, local);
-                }
+                let masked = crate::json_splice::apply_edits(encoded.as_bytes(), &v);
+                *encoded = String::from_utf8(masked).unwrap_or_else(|_| v.to_string());
+                merge_counts(counts, local);
             }
         }
         Err(_) => apply_to_string(chain, dir, encoded, counts),
@@ -1567,7 +1566,7 @@ pub fn redact_transcription_response(
         if counts.is_empty() {
             return None;
         }
-        return serde_json::to_vec(&json).ok().map(|b| (b, counts));
+        return Some((crate::json_splice::apply_edits(body, &json), counts));
     }
     let text = std::str::from_utf8(body).ok()?;
     let r = chain.redact_output_text(text)?;
@@ -1928,48 +1927,18 @@ struct SseFrame {
 }
 
 impl SseFrame {
-    /// Re-render the frame: the first `data:` line carries the whole
-    /// re-serialised payload and the frame's other `data:` lines go with
-    /// it; every other line passes through untouched. Collapsing them is
-    /// not a loss — the payload is the lines joined with `\n`, and a
-    /// compact JSON document holds none, so one line says the same thing.
+    /// Re-render the frame: the values the redactor changed are written into
+    /// its payload, every other byte passes through untouched.
     fn render(&self) -> Vec<u8> {
-        if !self.dirty {
-            return self.raw.clone();
-        }
-        let Some(data) = self.data.as_ref() else {
-            return self.raw.clone();
-        };
-        let raw = &self.raw;
-        let mut out = Vec::with_capacity(raw.len());
-        // `raw[cursor..]` has not been copied yet.
-        let mut cursor = 0usize;
-        let mut data_written = false;
-        // Where the previous line's content ended — its terminator follows.
-        let mut prev_end = 0usize;
-        for line in aisix_gateway::sse::lines(raw) {
-            let is_data = aisix_gateway::sse::parse_field(&raw[line.start..line.end])
-                .is_some_and(|(name, _)| name == b"data");
-            if is_data && !data_written {
-                // Keep the line's own terminator: the rest of the frame
-                // passes through verbatim, so a CRLF (or CR) frame stays one.
-                out.extend_from_slice(&raw[cursor..line.start]);
-                out.extend_from_slice(b"data: ");
-                out.extend_from_slice(serde_json::to_string(data).unwrap_or_default().as_bytes());
-                cursor = line.end;
-                data_written = true;
-            } else if is_data {
-                // Drop the line together with the terminator BEFORE it, so
-                // its own terminator ends whatever preceded it — and a
-                // dropped last line leaves no stray line ending ahead of the
-                // separator the caller re-adds.
-                out.extend_from_slice(&raw[cursor..prev_end]);
-                cursor = line.end;
-            }
-            prev_end = line.end;
-        }
-        out.extend_from_slice(&raw[cursor..]);
-        out
+        self.data
+            .as_ref()
+            .filter(|_| self.dirty)
+            .and_then(|data| {
+                crate::model_echo::splice_sse_frame(&self.raw, |payload| {
+                    Some(crate::json_splice::apply_edits(payload, data))
+                })
+            })
+            .unwrap_or_else(|| self.raw.clone())
     }
 }
 
@@ -4855,12 +4824,13 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_cr_frame_spanning_several_data_lines_keeps_one_line_and_its_framing() {
+    fn a_masked_cr_frame_spanning_several_data_lines_keeps_its_framing() {
         let chain = both();
         let raw = concat!(
             "event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"index\":0,\r",
             "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"mail a@x.com\"}}\r\r",
         );
+        let raw_payload = sse_frame_payloads(raw.as_bytes()).remove(0);
         let (out, _) = redact_anthropic_sse(chain.as_ref(), raw.as_bytes())
             .expect("the whole payload must reach the redactor");
         let out = String::from_utf8(out).unwrap();
@@ -4869,8 +4839,68 @@ mod tests {
             out.starts_with("event: content_block_delta\rdata: {"),
             "out: {out:?}"
         );
-        assert_eq!(out.matches("data:").count(), 1, "out: {out:?}");
+        assert_eq!(
+            sse_frame_payloads(out.as_bytes()),
+            [raw_payload.replace("a@x.com", "[EMAIL_REDACTED]")]
+        );
         assert!(out.ends_with("}\r\r"), "out: {out:?}");
+    }
+
+    /// A mask changes the masked value only: a number wider than 64 bits, the
+    /// spelling of the others, the key order and the spacing stay as sent.
+    #[test]
+    fn a_mask_leaves_the_rest_of_the_document_as_sent() {
+        const DOC: &str =
+            r#"{"to": "a@x.com", "id":12345678901234567890123, "at":1.50e3, "a":["é", null]}"#;
+        let chain = both();
+        let masked = DOC.replace("a@x.com", "[EMAIL_REDACTED]");
+        let encode = |s: &str| serde_json::to_string(s).unwrap();
+
+        let mut encoded = DOC.to_owned();
+        redact_json_encoded(
+            chain.as_ref(),
+            Direction::Output,
+            &mut encoded,
+            &mut RedactionCounts::new(),
+        );
+        assert_eq!(encoded, masked);
+
+        let frame = |doc: &str| {
+            format!(
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"mcp_tool_use\",\"id\":\"t\",\"name\":\"n\",\"input\":{doc}}}}}\n\n"
+            )
+        };
+        let (out, _) = redact_anthropic_sse(chain.as_ref(), frame(DOC).as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), frame(&masked));
+
+        let frame = |doc: &str| {
+            format!(
+                "data: {{\"type\":\"response.function_call_arguments.done\", \"n\":{WIDE},\"arguments\":{}}}\n\n",
+                encode(doc)
+            )
+        };
+        let (out, _) = redact_responses_sse(chain.as_ref(), frame(DOC).as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), frame(&masked));
+
+        let body = |text: &str| format!(r#"{{"text": "{text}", "n":{WIDE}, "duration": 2.0}}"#);
+        let (out, _) =
+            redact_transcription_response(chain.as_ref(), body("a@x.com").as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), body("[EMAIL_REDACTED]"));
+    }
+    const WIDE: &str = "12345678901234567890123";
+
+    /// The masking reads one value of a repeated key, so the document is
+    /// written out from what it read: the other value never goes out.
+    #[test]
+    fn a_repeated_key_is_dropped_when_its_document_is_masked() {
+        let mut encoded = r#"{"a":"b@x.com","a":"ok","to":"a@x.com"}"#.to_owned();
+        redact_json_encoded(
+            both().as_ref(),
+            Direction::Output,
+            &mut encoded,
+            &mut RedactionCounts::new(),
+        );
+        assert_eq!(encoded, r#"{"a":"ok","to":"[EMAIL_REDACTED]"}"#);
     }
 
     #[test]
