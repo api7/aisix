@@ -4195,9 +4195,11 @@ struct AnthropicStreamUsage {
     /// Count of upstream byte-chunks actually delivered to the client
     /// (read by the Drop guard for the #419 cost-leak gate).
     chunks_delivered: u32,
-    /// Assistant text accumulated from `content_block_delta` frames, for
-    /// the end-of-stream output guardrail (#448).
+    /// Assistant text accumulated from `content_block_start` /
+    /// `content_block_delta` frames when an output guardrail or content
+    /// capture consumes it; skipped (zero heap capacity) otherwise.
     response_text: String,
+    skip_response_text: bool,
     /// The content block `response_text` last appended to. A delta of the
     /// same block continues its text with no separator, so a value split
     /// across deltas is scanned whole; a new block starts on a new line.
@@ -4391,31 +4393,33 @@ fn update_anthropic_usage(
                     }
                 }
             }
-            if let Some(delta) = json.get("delta") {
-                for key in ["text", "partial_json"] {
-                    if let Some(t) = delta.get(key).and_then(Value::as_str) {
-                        if !acc.response_text.is_empty()
-                            && (index.is_none() || acc.response_text_block != index)
-                        {
-                            acc.response_text.push('\n');
+            if !acc.skip_response_text {
+                if let Some(delta) = json.get("delta") {
+                    for key in ["text", "partial_json"] {
+                        if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                            if !acc.response_text.is_empty()
+                                && (index.is_none() || acc.response_text_block != index)
+                            {
+                                acc.response_text.push('\n');
+                            }
+                            acc.response_text.push_str(t);
+                            acc.response_text_block = index;
                         }
-                        acc.response_text.push_str(t);
-                        acc.response_text_block = index;
                     }
                 }
-            }
-            if let Some(cb) = json.get("content_block") {
-                acc.response_text_block = None;
-                if let Some(name) = cb.get("name").and_then(Value::as_str) {
-                    acc.response_text.push('\n');
-                    acc.response_text.push_str(name);
-                    acc.response_text_block = index;
-                }
-                if let Some(input) = cb.get("input") {
-                    if !input.is_null() {
+                if let Some(cb) = json.get("content_block") {
+                    acc.response_text_block = None;
+                    if let Some(name) = cb.get("name").and_then(Value::as_str) {
                         acc.response_text.push('\n');
-                        acc.response_text.push_str(&input.to_string());
+                        acc.response_text.push_str(name);
                         acc.response_text_block = index;
+                    }
+                    if let Some(input) = cb.get("input") {
+                        if !input.is_null() {
+                            acc.response_text.push('\n');
+                            acc.response_text.push_str(&input.to_string());
+                            acc.response_text_block = index;
+                        }
                     }
                 }
             }
@@ -4685,9 +4689,9 @@ fn drain_anthropic_sse_frames_sealed(
 struct AnthropicStreamGuard<F: FnOnce(AnthropicStreamUsage)> {
     slot: Option<(F, AnthropicStreamUsage)>,
     delivered: Arc<AtomicU32>,
-    /// Token-estimation fallback (AISIX-Cloud#1074): fills counters the
-    /// upstream never reported. Prompt from the captured request body,
-    /// completion from the accumulated `response_text`.
+    /// Fills token counters the upstream never reported: prompt from the
+    /// captured request body, completion from the bounded `est_output_text`
+    /// accumulator.
     estimate: crate::token_estimate::StreamEstimate,
 }
 
@@ -4773,7 +4777,10 @@ impl MessagesStreamReader {
     pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
         let prompt = crate::token_estimate::PromptInput::AnthropicWire(request);
         Self {
-            usage: AnthropicStreamUsage::default(),
+            usage: AnthropicStreamUsage {
+                skip_response_text: true,
+                ..AnthropicStreamUsage::default()
+            },
             estimate: crate::token_estimate::StreamEstimate::new(Some(
                 crate::token_estimate::Estimator::new(model, prompt),
             )),
@@ -5048,9 +5055,16 @@ where
             service_tier: None,
         }
     };
+    let skip_response_text = output_guardrail.is_none() && content_cap.is_none();
     let inner = async_stream::stream! {
         let mut guard = AnthropicStreamGuard {
-            slot: Some((on_complete, AnthropicStreamUsage::default())),
+            slot: Some((
+                on_complete,
+                AnthropicStreamUsage {
+                    skip_response_text,
+                    ..AnthropicStreamUsage::default()
+                },
+            )),
             delivered: delivered_for_drop,
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
         };
@@ -9234,5 +9248,136 @@ data: [DONE]\n\n";
             "{body}"
         );
         assert!(event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn passthrough_stream_skips_response_text_when_unneeded_and_preserves_json_capture() {
+        use futures::StreamExt;
+
+        let chunk_text = "你好🚀alpha-beta-gamma-delta-".repeat(64);
+        let mut sse = Vec::new();
+        sse.extend_from_slice(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-3-5-sonnet\"}}\n\n",
+        );
+        for _ in 0..80 {
+            let line = format!(
+                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{chunk_text:?}}}}}\n\n"
+            );
+            sse.extend_from_slice(line.as_bytes());
+        }
+        sse.extend_from_slice(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}\n\n",
+        );
+        sse.extend_from_slice(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"ok\\\"}\"}}\n\n",
+        );
+        sse.extend_from_slice(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+
+        let req_bytes = bytes::Bytes::from_static(
+            br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"hello"}]}"#,
+        );
+        let estimator = crate::token_estimate::Estimator::new(
+            "claude-3-5-sonnet",
+            crate::token_estimate::PromptInput::AnthropicWire(req_bytes.clone()),
+        );
+        let captured_none = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_none_out = std::sync::Arc::clone(&captured_none);
+        let now = std::time::Instant::now();
+        let mut relay = super::build_anthropic_passthrough_stream(
+            futures::stream::iter(vec![Ok(bytes::Bytes::from(sse))]),
+            crate::stream_timeout::ReadTimeoutSignal::default(),
+            None,
+            now,
+            now,
+            None,
+            "claude-alias".to_string(),
+            None,
+            Some(estimator),
+            None,
+            move |u| {
+                *captured_none_out.lock().unwrap() = Some(u);
+            },
+        );
+        while let Some(item) = relay.next().await {
+            item.expect("stream chunk");
+        }
+        drop(relay);
+        let usage = captured_none
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_complete fired");
+        assert_eq!(
+            usage.response_text.capacity(),
+            0,
+            "response_text must not allocate when neither output_guardrail nor content_cap is active"
+        );
+        assert!(
+            usage.usage_estimated && usage.completion_tokens > 0,
+            "token estimation must continue to read est_output_text independently"
+        );
+
+        // Passthrough route reader skips response_text allocation as well.
+        use crate::token_estimate::StreamReader;
+        let mut reader = super::MessagesStreamReader::new("claude-3-5-sonnet", req_bytes);
+        reader.observe(&serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "passthrough text"}
+        }));
+        assert_eq!(reader.usage.response_text.capacity(), 0);
+
+        // When content_cap is enabled, full assembled JSON reaches CapturedContent::new
+        // so structured JSON compaction is preserved rather than broken by mid-stream byte slicing.
+        let large_json = serde_json::json!({
+            "summary": "x".repeat(240),
+            "ok": true
+        })
+        .to_string();
+        let first_half = &large_json[..120];
+        let second_half = &large_json[120..];
+        let json_sse = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_2\",\"model\":\"claude-3-5-sonnet\",\"usage\":{{\"input_tokens\":5}}}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{first_half:?}}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{second_half:?}}}}}\n\n\
+             event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":40}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let captured_cap = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_cap_out = std::sync::Arc::clone(&captured_cap);
+        let mut cap_relay = super::build_anthropic_passthrough_stream(
+            futures::stream::iter(vec![Ok(bytes::Bytes::from(json_sse))]),
+            crate::stream_timeout::ReadTimeoutSignal::default(),
+            None,
+            now,
+            now,
+            None,
+            "claude-alias".to_string(),
+            Some(96),
+            None,
+            None,
+            move |u| {
+                *captured_cap_out.lock().unwrap() = Some(u);
+            },
+        );
+        while let Some(item) = cap_relay.next().await {
+            item.expect("cap stream chunk");
+        }
+        drop(cap_relay);
+        let cap_usage = captured_cap
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_complete fired with content_cap");
+        assert_eq!(cap_usage.response_text, large_json);
+        let actual = aisix_obs::CapturedContent::new("prompt", &cap_usage.response_text, 96);
+        let expected = aisix_obs::CapturedContent::new("prompt", &large_json, 96);
+        assert_eq!(actual.response, expected.response);
+        assert_eq!(actual.response_truncated, expected.response_truncated);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&actual.response).is_ok(),
+            "compacted JSON capture must stay valid JSON: {}",
+            actual.response
+        );
     }
 }
