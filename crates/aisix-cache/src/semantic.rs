@@ -121,6 +121,14 @@ fn semantic_entry_bytes(
         + response.heap_bytes()
 }
 
+fn compact_deque(entries: &mut VecDeque<SemanticEntry>) {
+    if entries.is_empty() {
+        *entries = VecDeque::new();
+    } else if entries.capacity() > 64 && entries.len() <= entries.capacity() / 4 {
+        entries.shrink_to(entries.len().max(16));
+    }
+}
+
 /// One policy's entries. `generation` is the `purge_generation` the
 /// entries were stored under; a store or lookup with a different
 /// generation treats the whole list as stale (lookups miss, the next
@@ -197,7 +205,6 @@ impl MemorySemanticCache {
             if current <= self.max_total_bytes {
                 break;
             }
-            let excess = current - self.max_total_bytes;
             let victim = self
                 .policies
                 .iter()
@@ -226,6 +233,7 @@ impl MemorySemanticCache {
             let mut reclaimed = 0usize;
             let mut popped_any = false;
             let mut remove_empty = false;
+            let mut budget_satisfied = false;
             if let Some(mut p) = self.policies.get_mut(&victim_id) {
                 while p.entries.front().is_some_and(|e| e.expires_at <= now) {
                     if let Some(removed) = p.entries.pop_front() {
@@ -234,23 +242,35 @@ impl MemorySemanticCache {
                         reclaimed += removed.bytes;
                     }
                 }
-                while reclaimed < excess {
+                let live_excess = self
+                    .total_bytes
+                    .load(Ordering::Acquire)
+                    .saturating_sub(reclaimed)
+                    .saturating_sub(self.max_total_bytes);
+                budget_satisfied = live_excess == 0;
+                let mut live_reclaimed = 0usize;
+                while live_reclaimed < live_excess {
                     let Some(removed) = p.entries.pop_front() else {
                         break;
                     };
                     popped_any = true;
                     p.bytes = p.bytes.saturating_sub(removed.bytes);
                     reclaimed += removed.bytes;
+                    live_reclaimed += removed.bytes;
                 }
                 if p.entries.is_empty() {
                     reclaimed += std::mem::replace(&mut p.bytes, 0);
                     remove_empty = p.generation == 0;
                 }
+                compact_deque(&mut p.entries);
+                self.sub_total_bytes(reclaimed);
             }
-            self.sub_total_bytes(reclaimed);
             if remove_empty {
                 self.policies
                     .remove_if(&victim_id, |_, p| p.entries.is_empty() && p.generation == 0);
+            }
+            if budget_satisfied {
+                break;
             }
             if !popped_any {
                 // Selected victim was concurrently drained between scan and
@@ -357,6 +377,7 @@ impl SemanticCacheStore for MemorySemanticCache {
                 cross_reclaimed += std::mem::replace(&mut p.bytes, 0);
                 false
             } else {
+                compact_deque(&mut p.entries);
                 true
             }
         });
@@ -379,7 +400,7 @@ impl SemanticCacheStore for MemorySemanticCache {
                 if generation > policy.generation {
                     policy.generation = generation;
                     local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
-                    policy.entries.clear();
+                    policy.entries = VecDeque::new();
                 }
                 while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
                     if let Some(removed) = policy.entries.pop_front() {
@@ -396,6 +417,7 @@ impl SemanticCacheStore for MemorySemanticCache {
                         true
                     }
                 });
+                compact_deque(&mut policy.entries);
                 self.sub_total_bytes(local_reclaimed);
             }
             return Ok(());
@@ -422,7 +444,7 @@ impl SemanticCacheStore for MemorySemanticCache {
             if generation > policy.generation {
                 policy.generation = generation;
                 local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
-                policy.entries.clear();
+                policy.entries = VecDeque::new();
             }
             // Drop expired entries from the front (insertion order ≈ expiry
             // order for a fixed TTL; mixed TTLs just expire lazily later).
@@ -461,6 +483,7 @@ impl SemanticCacheStore for MemorySemanticCache {
                 expires_at: now + ttl,
                 bytes: entry_bytes,
             });
+            compact_deque(&mut policy.entries);
             self.total_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
         }
 
@@ -1000,5 +1023,81 @@ mod tests {
             .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
             .sum();
         assert_eq!(shared.local_byte_count(), concurrent_exact_sum);
+
+        // 7. Barrier-synchronized concurrent overflow does NOT K-fold over-evict
+        //    warm policies below MAX_TOTAL - MAX_ENTRY, and generation purge
+        //    releases retained VecDeque capacity.
+        let warm = std::sync::Arc::new(MemorySemanticCache::with_budgets(
+            MAX_ENTRY, MAX_POLICY, MAX_TOTAL,
+        ));
+        for p in ["wp1", "wp2"] {
+            for i in 0..9 {
+                warm.store(
+                    p,
+                    1,
+                    "fp",
+                    &format!("warm-{i}"),
+                    vec![1.0; 128],
+                    big(96 * 1024),
+                    TTL,
+                    1000,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut burst = Vec::new();
+        for w in 0..8usize {
+            let s = std::sync::Arc::clone(&warm);
+            let b = std::sync::Arc::clone(&barrier);
+            burst.push(tokio::spawn(async move {
+                b.wait().await;
+                s.store(
+                    "wp3",
+                    1,
+                    "fp",
+                    &format!("burst-{w}"),
+                    vec![1.0; 128],
+                    ChatResponse {
+                        logprobs: None,
+                        more_choices: Vec::new(),
+                        id: "cmpl".into(),
+                        model: "gpt-4.1".into(),
+                        message: ChatMessage::assistant("z".repeat(64 * 1024)),
+                        finish_reason: FinishReason::Stop,
+                        usage: UsageStats::new(10, 10),
+                        service_tier: None,
+                    },
+                    TTL,
+                    1000,
+                )
+                .await
+                .unwrap();
+            }));
+        }
+        for t in burst {
+            t.await.unwrap();
+        }
+        assert!(warm.local_byte_count() <= MAX_TOTAL);
+        assert!(
+            warm.local_byte_count() >= MAX_TOTAL - MAX_ENTRY,
+            "concurrent eviction over-evicted warm store down to {} bytes (< {})",
+            warm.local_byte_count(),
+            MAX_TOTAL - MAX_ENTRY
+        );
+        warm.store(
+            "wp1",
+            2,
+            "fp",
+            "post-purge",
+            vec![1.0, 0.0],
+            resp("tiny"),
+            TTL,
+            1000,
+        )
+        .await
+        .unwrap();
+        assert!(warm.policies.get("wp1").unwrap().entries.capacity() <= 16);
     }
 }

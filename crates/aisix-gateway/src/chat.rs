@@ -1685,6 +1685,26 @@ impl ChatResponse {
     }
 }
 
+fn json_map_heap_bytes(map: &serde_json::Map<String, Value>) -> usize {
+    if map.is_empty() {
+        return 0;
+    }
+    // Without `preserve_order`, `serde_json::Map` is backed by
+    // `std::collections::BTreeMap` (`B = 6`, 11 `(String, Value)` slots per
+    // leaf node, ~8 occupied entries per node across split leaves).
+    const BTREE_LEAF_CAPACITY: usize = 11;
+    const BTREE_AVG_OCCUPANCY: usize = 8;
+    const BTREE_NODE_HEADER_BYTES: usize = 32;
+    let nodes = map.len().div_ceil(BTREE_AVG_OCCUPANCY);
+    let node_bytes = nodes
+        * (BTREE_NODE_HEADER_BYTES + BTREE_LEAF_CAPACITY * std::mem::size_of::<(String, Value)>());
+    node_bytes
+        + map
+            .iter()
+            .map(|(k, val)| k.capacity() + json_value_heap_bytes(val))
+            .sum::<usize>()
+}
+
 pub(crate) fn json_value_heap_bytes(v: &Value) -> usize {
     match v {
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
@@ -1693,12 +1713,7 @@ pub(crate) fn json_value_heap_bytes(v: &Value) -> usize {
             arr.capacity() * std::mem::size_of::<Value>()
                 + arr.iter().map(json_value_heap_bytes).sum::<usize>()
         }
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, val)| {
-                std::mem::size_of::<(String, Value)>() + k.capacity() + json_value_heap_bytes(val)
-            })
-            .sum(),
+        Value::Object(map) => json_map_heap_bytes(map),
     }
 }
 
@@ -1757,12 +1772,7 @@ impl ChatMessage {
             })
             + name.as_ref().map_or(0, String::capacity)
             + tool_call_id.as_ref().map_or(0, String::capacity)
-            + extra
-                .iter()
-                .map(|(k, v)| {
-                    std::mem::size_of::<(String, Value)>() + k.capacity() + json_value_heap_bytes(v)
-                })
-                .sum::<usize>()
+            + json_map_heap_bytes(extra)
             + reasoning_blocks.capacity() * std::mem::size_of::<ReasoningItem>()
             + reasoning_blocks
                 .iter()
@@ -3208,6 +3218,41 @@ mod tests {
                 message: ChatMessage::assistant("c".repeat(4096)),
                 finish_reason: FinishReason::Stop,
                 logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        });
+        assert_counted(|r| r.more_choices = Vec::with_capacity(64));
+        assert_counted(|r| r.message.content_blocks = Some(Vec::with_capacity(256)));
+        assert_counted(|r| r.message.reasoning_blocks = Vec::with_capacity(128));
+        assert_counted(|r| {
+            r.logprobs = Some(serde_json::Value::Array(Vec::with_capacity(256)));
+        });
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("k".repeat(4096), serde_json::Value::Null);
+        });
+        assert_counted(|r| {
+            let mut map = serde_json::Map::new();
+            map.insert("k".repeat(4096), serde_json::Value::Null);
+            r.logprobs = Some(serde_json::Value::Object(map));
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Other(String::with_capacity(4096)),
+                logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Stop,
+                logprobs: Some(serde_json::json!({"tokens": ["x".repeat(4096)]})),
             });
         });
     }

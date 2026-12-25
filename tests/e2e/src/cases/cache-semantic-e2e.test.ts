@@ -774,4 +774,113 @@ describe("semantic cache e2e", () => {
     expect(rewarm.cache).toBe("hit");
     expect(rewarm.layer).toBe("exact");
   });
+
+  test("oversized (> 4 MiB) response bypasses memory admission and invalidates stale exact and semantic entries", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const oversizeBody = "x".repeat(4 * 1024 * 1024 + 64 * 1024);
+    const replies = ["small-v1", oversizeBody, "small-v2"];
+    let idx = 0;
+    const server: Server = createServer((req, res) => {
+      res.on("error", () => {});
+      req.on("data", () => {});
+      req.on("end", () => {
+        const content = replies[Math.min(idx++, replies.length - 1)];
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: `cmpl-oversize-${idx}`,
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: "gpt-4o-mini",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 7, completion_tokens: 5, total_tokens: 12 },
+          }),
+        );
+      });
+    });
+    const port = await pickFreePort();
+    await new Promise<void>((resolve) =>
+      server.listen(port, "127.0.0.1", resolve),
+    );
+    countingUpstreams.push({
+      baseUrl: `http://127.0.0.1:${port}`,
+      callCount: () => idx,
+      async close() {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      },
+    });
+
+    const pk = await seed.createProviderKey({
+      display_name: "chat-oversize-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${port}/v1`,
+    });
+    await seed.createModel({
+      display_name: "chat-oversize",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    });
+    await seed.createCachePolicy({
+      name: "sem-oversize",
+      backend: "memory",
+      applies_to: "model:chat-oversize",
+      ttl_seconds: 600,
+      semantic: { embedding_model: "embed-cache", threshold: 0.85 },
+    });
+    await sealSeedBatch();
+
+    // 1. Seed a normal response on the topic-c axis into both L1 and L2.
+    const first = await chat("chat-oversize", "tell me about topic-c");
+    expect(first.status).toBe(200);
+    expect(first.cache).toBe("miss");
+    expect(first.content).toBe("small-v1");
+
+    const exactWarm = await chat("chat-oversize", "tell me about topic-c");
+    expect(exactWarm.cache).toBe("hit");
+    expect(exactWarm.layer).toBe("exact");
+    expect(exactWarm.content).toBe("small-v1");
+
+    // 2. Refresh the same wording with a > 4 MiB completion: full payload is
+    //    delivered to the caller, not cached, and invalidates stale L1 + L2 entries.
+    const bypassed = await chat("chat-oversize", "tell me about topic-c", {
+      cacheControl: "no-cache",
+    });
+    expect(bypassed.status).toBe(200);
+    expect(bypassed.cache).toBe("bypass");
+    expect(bypassed.content?.length).toBe(oversizeBody.length);
+
+    // 3. A cold paraphrase on topic-c-near (cos 0.9 >= 0.85) must MISS L2
+    //    rather than serving stale "small-v1", warming "small-v2" from upstream.
+    const paraphraseAfterOversize = await chat(
+      "chat-oversize",
+      "please explain topic-c-near to me",
+    );
+    expect(paraphraseAfterOversize.status).toBe(200);
+    expect(paraphraseAfterOversize.cache).toBe("miss");
+    expect(paraphraseAfterOversize.content).toBe("small-v2");
+
+    // 4. And the original wording is no longer an exact hit for "small-v1":
+    //    L1 was invalidated on the oversized refresh, so it hits L2 ("small-v2").
+    const originalAfterOversize = await chat(
+      "chat-oversize",
+      "tell me about topic-c",
+    );
+    expect(originalAfterOversize.status).toBe(200);
+    expect(originalAfterOversize.cache).toBe("hit");
+    expect(originalAfterOversize.layer).toBe("semantic");
+    expect(originalAfterOversize.content).toBe("small-v2");
+  });
 });
