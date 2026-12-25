@@ -423,9 +423,9 @@ pub async fn messages(
                     },
                     guardrail_blocked,
                     applied_guardrails.clone(),
-                    // Input masking may have fired before the failure.
-                    redaction_counts.clone(),
-                    monitor_hits.clone(),
+                    // The checks may have found something before the failure.
+                    crate::usage_attr::redaction_counts(&crate::usage_attr::enforced_hits(&audit)),
+                    crate::usage_attr::monitor_hits(&audit),
                     None,
                     /* terminal */ true,
                     // Pre-dispatch failure: no upstream was contacted.
@@ -478,6 +478,7 @@ fn emit_failed_attempts_anthropic(
         .enumerate()
         .filter(|(_, a)| !a.success)
     {
+        let terminal = terminal_last && Some(i) == last_failed;
         let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
             .for_attempt(&rec.target_model_id);
         emit_anthropic_usage_event(
@@ -504,12 +505,13 @@ fn emit_failed_attempts_anthropic(
             AttemptInfo::from_record(rec),
             guardrail_blocked,
             applied_guardrails.to_vec(),
-            // Failed attempts carry no per-request redaction detail; the
-            // terminal (winner / pre-dispatch) event does.
-            crate::redact::RedactionCounts::new(),
-            Vec::new(),
+            // Request-scoped, so on the terminal event only.
+            crate::usage_attr::redaction_counts(&crate::usage_attr::terminal_enforced_hits(
+                terminal, audit,
+            )),
+            crate::usage_attr::terminal_monitor_hits(terminal, audit),
             None,
-            /* terminal */ terminal_last && Some(i) == last_failed,
+            terminal,
             // The record's own network-boundary fact: a rate-limit-refused
             // attempt never reached an upstream.
             /* dispatched */

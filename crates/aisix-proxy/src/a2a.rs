@@ -464,7 +464,7 @@ async fn dispatch(
     let guardrail_chain = std::sync::Arc::new(if answers_with_content(operation) {
         state.resolve_output_guardrails(&context)
     } else {
-        state.guardrail_index.resolve(&context)
+        state.resolve_guardrails(&context)
     });
     // An output row joins once the answer has been screened.
     call.applied_guardrails = guardrail_chain

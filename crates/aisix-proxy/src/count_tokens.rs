@@ -340,8 +340,6 @@ async fn serve(
                 &routing.attempts,
                 false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &screening.audit,
             );
             emit_usage_event(
@@ -436,8 +434,6 @@ async fn serve(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                screening.monitor_hits.clone(),
-                screening.redactions.clone(),
                 &screening.audit,
             );
             // A failed count_tokens is a request the operator has to be
@@ -460,6 +456,7 @@ async fn serve(
                     &client,
                     crate::usage_attr::applied_guardrails(&screening.audit),
                     crate::usage_attr::enforced_hits(&screening.audit),
+                    crate::usage_attr::monitor_hits(&screening.audit),
                     crate::usage_attr::guardrail_scores(&screening.audit),
                     crate::usage_attr::bypass_reason(&screening.audit),
                 );
@@ -507,16 +504,14 @@ async fn screen_input(
 ) -> Result<(), ProxyError> {
     use aisix_guardrails::Guardrail;
     let endpoint = request.endpoint();
-    let chain = state
-        .guardrail_index
-        .resolve(&aisix_guardrails::RequestContext {
-            passthrough_route_id: "",
-            model_id: &model_entry.id,
-            model_tags: Some(&model_entry.value.tags),
-            mcp_server_id: "",
-            api_key_id: &auth.entry.id,
-            team_id: auth.key().team_id.as_deref(),
-        });
+    let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
+        passthrough_route_id: "",
+        model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
+        mcp_server_id: "",
+        api_key_id: &auth.entry.id,
+        team_id: auth.key().team_id.as_deref(),
+    });
     screening.applied = chain.applied().to_vec();
     screening.audit = chain.audit_log();
     if chain.is_empty() {

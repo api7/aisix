@@ -761,10 +761,12 @@ pub(crate) async fn serve(
                             // The chain governed the request even though it
                             // ultimately blocked on the output filter.
                             applied_guardrails: applied_guardrails.clone(),
-                            // Input-side masking happened before the output
-                            // block — the audit trail keeps it.
-                            redacted_entity_counts: redaction_counts.clone(),
-                            guardrail_monitor_hits: monitor_hits.clone(),
+                            // Both hooks ran; the output one's findings left
+                            // `dispatch` with the block, so read the audit.
+                            redacted_entity_counts: crate::usage_attr::redaction_counts(
+                                &crate::usage_attr::enforced_hits(&audit),
+                            ),
+                            guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
                         },
                         guardrail_blocked,
                         &client,
@@ -807,9 +809,13 @@ pub(crate) async fn serve(
                             // the resolved guardrail chain (empty if it failed
                             // before resolution).
                             applied_guardrails: applied_guardrails.clone(),
-                            // Input masking may have fired before the failure.
-                            redacted_entity_counts: redaction_counts.clone(),
-                            guardrail_monitor_hits: monitor_hits.clone(),
+                            // The checks may have found something before the
+                            // failure — on a refused cached or ensemble
+                            // answer, the output ones too.
+                            redacted_entity_counts: crate::usage_attr::redaction_counts(
+                                &crate::usage_attr::enforced_hits(&audit),
+                            ),
+                            guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
                             // Read off the audit handle rather than
                             // `dispatch`'s local: a failure unwinds through
                             // `DispatchFailure`, which never carried the
@@ -4180,8 +4186,6 @@ async fn dispatch_ensemble(
         stream: req.is_streaming(),
         progress: Arc::clone(&progress),
         bypass: bypass_reason.clone().unwrap_or_default(),
-        input_redactions: input_redactions.clone(),
-        input_monitor_hits: input_monitor_hits.clone(),
         tokens_owed: true,
     });
 
@@ -4941,8 +4945,9 @@ async fn dispatch_ensemble(
                 &outcome,
                 true,
                 &bypass_reason.clone().unwrap_or_default(),
-                &input_redactions,
-                &ensemble_monitor_hits,
+                // The outer error arm's terminal event carries both.
+                &crate::redact::RedactionCounts::new(),
+                &[],
                 /* terminal_judge */ false,
             );
             return Err(DispatchFailure::new(
@@ -5492,6 +5497,7 @@ fn emit_failed_attempts(
 ) {
     let last_failed = attempts.iter().rposition(|a| !a.success);
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
+        let terminal = terminal_last && Some(i) == last_failed;
         // Each failed attempt hit its own target, hence its own key.
         let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
             .for_attempt(&rec.target_model_id)
@@ -5521,12 +5527,16 @@ fn emit_failed_attempts(
                 // bypass is a request-scoped fact and every attempt of a
                 // request that failed open went upstream unscreened.
                 bypass_reason: crate::usage_attr::bypass_reason(audit),
+                redacted_entity_counts: crate::usage_attr::redaction_counts(
+                    &crate::usage_attr::terminal_enforced_hits(terminal, audit),
+                ),
+                guardrail_monitor_hits: crate::usage_attr::terminal_monitor_hits(terminal, audit),
                 ..UsageExtras::default()
             },
             /* guardrail_blocked */ false,
             client,
             None,
-            /* terminal */ terminal_last && Some(i) == last_failed,
+            terminal,
             // The record's own network-boundary fact: a rate-limit-refused
             // attempt never reached an upstream.
             /* dispatched */
@@ -6290,9 +6300,6 @@ pub(crate) struct PendingEnsemble {
     /// The input guardrail's fail-open reason, which every sub-call row of
     /// the request carries.
     bypass: String,
-    /// Input-side mask counts and monitor hits, which ride the judge row.
-    input_redactions: crate::redact::RedactionCounts,
-    input_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
     /// Cleared (`attribution::note_ensemble_tokens_charged`) once the run has
     /// charged its tokens to the entry layers.
     pub(crate) tokens_owed: bool,
@@ -6309,7 +6316,7 @@ pub(crate) struct PendingEnsemble {
 pub(crate) fn emit_abandoned_ensemble(
     state: &ProxyState,
     snap: &AisixSnapshot,
-    mut pending: PendingEnsemble,
+    pending: PendingEnsemble,
     first_index: u32,
 ) -> u32 {
     let (panel, judge) = pending.progress.take();
@@ -6351,8 +6358,6 @@ pub(crate) fn emit_abandoned_ensemble(
             ),
             provider_model_version: judge.response_model,
             finish_reason: finish_reason_label(&judge.finish_reason),
-            redacted_entity_counts: std::mem::take(&mut pending.input_redactions),
-            guardrail_monitor_hits: std::mem::take(&mut pending.input_monitor_hits),
             ..sub.extras(&pending.ctx, "judge", index, &pending.bypass)
         };
         sub.emit_extras(state, snap, &pending.ctx, extras, /* blocked */ false);

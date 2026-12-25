@@ -241,8 +241,6 @@ pub async fn completions(
                 superseded,
                 false,
                 success.guardrail_blocked,
-                success.monitor_hits.clone(),
-                success.redactions.clone(),
                 &audit,
             );
             {
@@ -322,8 +320,6 @@ pub async fn completions(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -343,6 +339,7 @@ pub async fn completions(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );

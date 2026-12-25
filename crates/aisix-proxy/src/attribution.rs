@@ -255,6 +255,9 @@ pub(crate) struct CancelContext {
     /// the terminal row bills what the handler would have. See
     /// [`crate::token_estimate::run_recorded_on_cancel`].
     pub cancelled_usage: Option<crate::token_estimate::CancelledUsageFn>,
+    /// The audit log of each guardrail chain the request resolved. One, but
+    /// for the jobs surface, which resolves a second to scan the answer.
+    pub guardrail_audits: Vec<Arc<aisix_guardrails::GuardrailAuditLog>>,
     /// The request body as every failure row of this request reports it; only
     /// ever set under a full-content export. See
     /// [`crate::usage_attr::note_failure_request`].
@@ -1501,6 +1504,14 @@ pub(crate) fn publish_cancelled_usage(usage: crate::token_estimate::CancelledUsa
 /// The pending estimate came back; the handler records the usage itself.
 pub(crate) fn settle_cancelled_usage() {
     with_cancel(|c| c.cancelled_usage = None);
+}
+
+/// Note the audit log of a guardrail chain this request resolved, for the
+/// row a cancelled request files. `None` (an empty chain) notes nothing.
+pub(crate) fn note_guardrail_audit(audit: crate::usage_attr::GuardrailAudit) {
+    if let Some(audit) = audit {
+        with_cancel(|c| c.guardrail_audits.push(audit));
+    }
 }
 
 /// Publish an ensemble's pending sub-calls for the cancel guard to report.

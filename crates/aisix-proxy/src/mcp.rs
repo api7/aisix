@@ -580,7 +580,7 @@ async fn dispatch(
                 api_key_id: &auth.entry.id,
                 team_id: auth.key().team_id.as_deref(),
             };
-            state.guardrail_index.resolve(&ctx)
+            state.resolve_guardrails(&ctx)
         })
         .filter(|chain| !chain.is_empty());
 

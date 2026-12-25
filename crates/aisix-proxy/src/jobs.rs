@@ -611,9 +611,7 @@ async fn scan_input_blob(
     // non-empty chain's set is the request's.
     applied: &mut Vec<aisix_core::AppliedGuardrail>,
 ) -> Result<(), ProxyError> {
-    let chain = state
-        .guardrail_index
-        .resolve(&job_guardrail_context(auth, target));
+    let chain = state.resolve_guardrails(&job_guardrail_context(auth, target));
     if chain.is_empty() {
         return Ok(());
     }
@@ -1174,6 +1172,7 @@ fn finish(
                 client,
                 applied,
                 enforced_hits,
+                monitor_hits,
                 scores,
                 bypass,
             );

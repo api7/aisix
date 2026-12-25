@@ -224,8 +224,6 @@ pub async fn transcriptions(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // #998: the streamed relay's Drop guard emits the event once
@@ -308,8 +306,6 @@ pub async fn transcriptions(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -329,6 +325,7 @@ pub async fn transcriptions(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -456,8 +453,6 @@ pub async fn translations(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // #998: the streamed relay's Drop guard emits the event once
@@ -539,8 +534,6 @@ pub async fn translations(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -560,6 +553,7 @@ pub async fn translations(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -674,8 +668,6 @@ pub async fn speech(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // Issue #406: /v1/audio/speech (TTS) returns binary audio
@@ -812,8 +804,6 @@ pub async fn speech(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -833,6 +823,7 @@ pub async fn speech(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -3108,7 +3099,7 @@ async fn speech_dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     // Record which guardrails govern this request (#379 parity) for the emitted
     // UsageEvent. Empty when none attached.
     let applied_guardrails = resolved_chain.applied().to_vec();

@@ -711,6 +711,7 @@ pub(crate) async fn realtime(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 String::new(),
             );
             err.into_response()
@@ -1161,7 +1162,7 @@ async fn run_session(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let chain = state.resolve_guardrails(&guardrail_ctx);
     // Read back on every terminal emit below — the session's own event and
     // the upstream-connect failure (AISIX-Cloud#1330 / #1024).
     let audit = chain.audit_log();
@@ -1300,6 +1301,7 @@ async fn run_session(
                 &client,
                 crate::usage_attr::applied_guardrails(&audit),
                 crate::usage_attr::enforced_hits(&audit),
+                crate::usage_attr::monitor_hits(&audit),
                 crate::usage_attr::guardrail_scores(&audit),
                 crate::usage_attr::bypass_reason(&audit),
             );

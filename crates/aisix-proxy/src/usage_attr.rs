@@ -56,6 +56,31 @@ pub(crate) fn enforced_hits(audit: &GuardrailAudit) -> Vec<aisix_core::Guardrail
     audit.as_ref().map(|a| a.snapshot()).unwrap_or_default()
 }
 
+/// Snapshot `audit` into the `guardrail_monitor_hits` of a terminal event
+/// that reports a failure. Same handle and same terminal-only rule as
+/// [`enforced_hits`].
+///
+/// A failure event reads the hits here because the checks returned them to a
+/// dispatch frame the `Err` has already left.
+pub(crate) fn monitor_hits(audit: &GuardrailAudit) -> Vec<aisix_core::GuardrailMonitorHit> {
+    audit
+        .as_ref()
+        .map(|a| a.monitor_hit_snapshot())
+        .unwrap_or_default()
+}
+
+/// The `redacted_entity_counts` that agree with `enforced`, for a terminal
+/// event that reports a failure: what the applied masks counted, by detector.
+pub(crate) fn redaction_counts(
+    enforced: &[aisix_core::GuardrailEnforcedHit],
+) -> crate::redact::RedactionCounts {
+    let mut counts = crate::redact::RedactionCounts::new();
+    for hit in enforced.iter().filter(|hit| hit.action == "masked") {
+        crate::redact::merge_counts(&mut counts, hit.counts.clone());
+    }
+    counts
+}
+
 /// Snapshot `audit` into a `UsageEvent`'s `applied_guardrails`: the
 /// `{kind, hook}` set of the chain the request resolved.
 ///
@@ -129,6 +154,19 @@ pub(crate) fn terminal_enforced_hits(
 ) -> Vec<aisix_core::GuardrailEnforcedHit> {
     if terminal {
         enforced_hits(audit)
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`monitor_hits`] for the retrying families — see
+/// [`terminal_enforced_hits`].
+pub(crate) fn terminal_monitor_hits(
+    terminal: bool,
+    audit: &GuardrailAudit,
+) -> Vec<aisix_core::GuardrailMonitorHit> {
+    if terminal {
+        monitor_hits(audit)
     } else {
         Vec::new()
     }
@@ -815,8 +853,12 @@ pub(crate) fn emit_error_usage_event(
     // `blocked` hit lands — a guardrail refusal IS the error — so the
     // error event is the one that must not drop it. Drained by the caller
     // (`enforced_hits(&audit)`) rather than taken as a handle: the jobs
-    // surface accumulates across two separately resolved chains.
+    // surface accumulates across two separately resolved chains. The event's
+    // `redacted_entity_counts` are these hits' own mask counts.
     enforced: Vec<aisix_core::GuardrailEnforcedHit>,
+    // The request's monitor-mode hits, drained the same way: the checks ran
+    // before the failure, whatever failed after them.
+    monitor: Vec<aisix_core::GuardrailMonitorHit>,
     // The request's similarity scores (AISIX-Cloud#1467), drained the same
     // way. A refusal by a `kind: semantic` row lands HERE, so an error
     // event without them would leave the block — the one outcome an
@@ -840,6 +882,7 @@ pub(crate) fn emit_error_usage_event(
         client,
         applied,
         enforced,
+        monitor,
         scores,
         bypass,
     );
@@ -901,8 +944,8 @@ impl EventError {
 /// event. When there is none, pass `terminal_last` and the LAST failed
 /// attempt in `attempts` becomes the request's terminal event — the one carrying the
 /// request-scoped guardrail attribution (`guardrail_blocked`, the enforced
-/// hits, scores, `monitor_hits`, `redactions`), which the superseded
-/// attempts never repeat. No-op when nothing failed.
+/// and monitor hits, mask counts, scores), read off `audit`, which the
+/// superseded attempts never repeat. No-op when nothing failed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed_attempts(
     state: &ProxyState,
@@ -916,8 +959,6 @@ pub(crate) fn emit_failed_attempts(
     attempts: &[crate::attempt::AttemptRecord],
     terminal_last: bool,
     guardrail_blocked: bool,
-    monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    redactions: crate::redact::RedactionCounts,
     audit: &GuardrailAudit,
 ) {
     emit_failed_attempts_as(
@@ -933,8 +974,6 @@ pub(crate) fn emit_failed_attempts(
         attempts,
         terminal_last,
         guardrail_blocked,
-        monitor_hits,
-        redactions,
         audit,
     );
 }
@@ -955,14 +994,13 @@ pub(crate) fn emit_failed_attempts_as(
     attempts: &[crate::attempt::AttemptRecord],
     terminal_last: bool,
     guardrail_blocked: bool,
-    mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    mut redactions: crate::redact::RedactionCounts,
     audit: &GuardrailAudit,
 ) {
     let last_failed = attempts.iter().rposition(|a| !a.success);
     let usage_model = usage_event_model_label(snap, requested_model).into_owned();
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
         let terminal = terminal_last && Some(i) == last_failed;
+        let enforced = terminal_enforced_hits(terminal, audit);
         let mut event = UsageEvent {
             request_id: request_id.to_string(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
@@ -977,17 +1015,9 @@ pub(crate) fn emit_failed_attempts_as(
             client_user_agent: client.user_agent.value.clone(),
             request_headers: client.request_headers.clone(),
             guardrail_blocked: terminal && guardrail_blocked,
-            guardrail_monitor_hits: if terminal {
-                std::mem::take(&mut monitor_hits)
-            } else {
-                Vec::new()
-            },
-            redacted_entity_counts: if terminal {
-                std::mem::take(&mut redactions)
-            } else {
-                crate::redact::RedactionCounts::new()
-            },
-            guardrail_enforced_hits: terminal_enforced_hits(terminal, audit),
+            guardrail_monitor_hits: terminal_monitor_hits(terminal, audit),
+            redacted_entity_counts: redaction_counts(&enforced),
+            guardrail_enforced_hits: enforced,
             guardrail_scores: terminal_guardrail_scores(terminal, audit),
             // Request-scoped, and every attempt of a request that failed
             // open went upstream unscreened — the same rule chat applies.
@@ -1079,6 +1109,7 @@ pub(crate) fn build_error_usage_event(
     client: &ClientContext,
     applied: Vec<aisix_core::AppliedGuardrail>,
     enforced: Vec<aisix_core::GuardrailEnforcedHit>,
+    monitor: Vec<aisix_core::GuardrailMonitorHit>,
     scores: Vec<aisix_core::GuardrailScore>,
     // See [`emit_error_usage_event`].
     bypass: String,
@@ -1102,7 +1133,9 @@ pub(crate) fn build_error_usage_event(
         request_headers: client.request_headers.clone(),
         guardrail_blocked,
         applied_guardrails: applied,
+        redacted_entity_counts: redaction_counts(&enforced),
         guardrail_enforced_hits: enforced,
+        guardrail_monitor_hits: monitor,
         guardrail_scores: scores,
         guardrail_bypassed_reason: bypass,
         ..Default::default()
@@ -2383,11 +2416,12 @@ mod tests {
     }
 
     /// Every `UsageEvent` this crate builds must set
-    /// `guardrail_bypassed_reason` and `applied_guardrails`, and an emitter
+    /// `guardrail_bypassed_reason`, `applied_guardrails` and
+    /// `guardrail_monitor_hits`, and an emitter
     /// that genuinely has no chain behind it must say so where it is
     /// written.
     ///
-    /// Both fields default to empty, so an emitter that forgets one reports
+    /// All three default to empty, so an emitter that forgets one reports
     /// "nothing was bypassed" for a request that went upstream unscreened,
     /// or "no guardrail governed this" for one a guardrail refused — and no
     /// behavioural test can see the omission, because an unset field and an
@@ -2414,8 +2448,16 @@ mod tests {
             if block.contains(EXEMPT) {
                 continue;
             }
-            for field in ["guardrail_bypassed_reason", "applied_guardrails"] {
-                if !sets_field(block, field) {
+            for field in [
+                "guardrail_bypassed_reason",
+                "applied_guardrails",
+                "guardrail_monitor_hits",
+            ] {
+                // The cancel emitter's literals spread `base_event`, which is
+                // itself a literal this scan reads.
+                let inherited =
+                    block.contains("..base_event(") && field != "guardrail_monitor_hits";
+                if !inherited && !sets_field(block, field) {
                     missing.push(format!("{site} ({field})"));
                 }
             }
