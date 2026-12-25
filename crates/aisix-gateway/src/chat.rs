@@ -1658,6 +1658,120 @@ impl ChatResponse {
         self
     }
 
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            id,
+            model,
+            message,
+            finish_reason,
+            logprobs,
+            more_choices,
+            usage: _,
+            service_tier,
+        } = self;
+        id.capacity()
+            + model.capacity()
+            + message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, json_value_heap_bytes)
+            + more_choices.capacity() * std::mem::size_of::<ChatChoice>()
+            + more_choices
+                .iter()
+                .map(ChatChoice::heap_bytes)
+                .sum::<usize>()
+            + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
+    }
+}
+
+pub(crate) fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(arr) => {
+            arr.capacity() * std::mem::size_of::<Value>()
+                + arr.iter().map(json_value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, val)| {
+                std::mem::size_of::<(String, Value)>() + k.capacity() + json_value_heap_bytes(val)
+            })
+            .sum(),
+    }
+}
+
+impl FinishReason {
+    /// Approximate heap-allocated byte footprint owned by this finish reason.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Stop | Self::Length | Self::ContentFilter | Self::ToolCalls => 0,
+            Self::Other(s) => s.capacity(),
+        }
+    }
+}
+
+impl ServiceTier {
+    /// Approximate heap-allocated byte footprint owned by this service tier.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::OpenAi(s) | Self::Native(s) => s.capacity(),
+        }
+    }
+}
+
+impl ChatChoice {
+    /// Approximate heap-allocated byte footprint owned by this choice
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            index: _,
+            message,
+            finish_reason,
+            logprobs,
+        } = self;
+        message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, json_value_heap_bytes)
+    }
+}
+
+impl ChatMessage {
+    /// Approximate heap-allocated byte footprint owned by this message
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            role: _,
+            content,
+            content_blocks,
+            name,
+            tool_call_id,
+            extra,
+            reasoning_blocks,
+        } = self;
+        content.as_ref().map_or(0, String::capacity)
+            + content_blocks.as_ref().map_or(0, |blocks| {
+                blocks.capacity() * std::mem::size_of::<Value>()
+                    + blocks.iter().map(json_value_heap_bytes).sum::<usize>()
+            })
+            + name.as_ref().map_or(0, String::capacity)
+            + tool_call_id.as_ref().map_or(0, String::capacity)
+            + extra
+                .iter()
+                .map(|(k, v)| {
+                    std::mem::size_of::<(String, Value)>() + k.capacity() + json_value_heap_bytes(v)
+                })
+                .sum::<usize>()
+            + reasoning_blocks.capacity() * std::mem::size_of::<ReasoningItem>()
+            + reasoning_blocks
+                .iter()
+                .map(ReasoningItem::heap_bytes)
+                .sum::<usize>()
+    }
+}
+
+impl ChatResponse {
     /// The client-visible output text that content/DLP output guardrails
     /// must inspect: the assistant `content` plus any `tool_calls`
     /// material (function names + arguments, and Anthropic `tool_use`

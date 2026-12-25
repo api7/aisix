@@ -18,14 +18,23 @@ use crate::cache::{Cache, CacheError};
 
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_CAPACITY: u64 = 10_000;
+/// Default byte budget for an [`MemoryCache`] instance (256 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Single responses larger than 4 MiB bypass the in-memory cache so one outlier
+/// cannot evict thousands of normal entries.
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
-/// What we actually store inside moka — the response plus the TTL the
-/// caller asked for. The Expiry impl below reads the second field on
-/// `expire_after_create` to set the per-entry deadline.
+fn exact_entry_bytes(key: &str, response: &ChatResponse) -> usize {
+    std::mem::size_of::<String>() + key.len() + std::mem::size_of::<Entry>() + response.heap_bytes()
+}
+
+/// What we actually store inside moka — the response, the per-entry TTL,
+/// and the precomputed moka entry weight.
 #[derive(Debug, Clone)]
 struct Entry {
     response: ChatResponse,
     ttl: Duration,
+    weight: u32,
 }
 
 #[derive(Debug)]
@@ -34,6 +43,13 @@ pub struct MemoryCache {
     /// Fallback TTL used by the no-override `put` path. Kept for the
     /// `ttl()` accessor + tests; not consulted by the Expiry impl.
     ttl: Duration,
+    /// Single-entry byte ceiling (`None` on the entry-count constructor).
+    max_entry_bytes: Option<usize>,
+    /// Minimum moka weight per entry. On `with_defaults()`, set to
+    /// `DEFAULT_MAX_BYTES.div_ceil(DEFAULT_CAPACITY)` so small responses
+    /// remain bounded by `<= DEFAULT_CAPACITY` entries as well as
+    /// `DEFAULT_MAX_BYTES`.
+    min_entry_weight: usize,
 }
 
 /// Per-entry expiry that defers to the value's stashed `ttl`.
@@ -59,15 +75,55 @@ impl MemoryCache {
             .max_capacity(capacity)
             .expire_after(PerEntryExpiry)
             .build();
-        Self { inner, ttl }
+        Self {
+            inner,
+            ttl,
+            max_entry_bytes: None,
+            min_entry_weight: 1,
+        }
+    }
+
+    /// Construct an in-memory exact cache bounded by total byte weight
+    /// (`max_bytes`) and a per-entry size ceiling (`max_entry_bytes`).
+    pub fn with_byte_budget(ttl: Duration, max_bytes: u64, max_entry_bytes: usize) -> Self {
+        Self::with_byte_and_entry_floor(ttl, max_bytes, max_entry_bytes, 1)
+    }
+
+    fn with_byte_and_entry_floor(
+        ttl: Duration,
+        max_bytes: u64,
+        max_entry_bytes: usize,
+        min_entry_weight: usize,
+    ) -> Self {
+        let inner = MokaCache::builder()
+            .weigher(|_key: &String, value: &Entry| -> u32 { value.weight })
+            .max_capacity(max_bytes)
+            .expire_after(PerEntryExpiry)
+            .build();
+        Self {
+            inner,
+            ttl,
+            max_entry_bytes: Some(max_entry_bytes),
+            min_entry_weight: min_entry_weight.max(1),
+        }
     }
 
     pub fn with_defaults() -> Self {
-        Self::new(DEFAULT_TTL, DEFAULT_CAPACITY)
+        let floor = DEFAULT_MAX_BYTES.div_ceil(DEFAULT_CAPACITY) as usize;
+        Self::with_byte_and_entry_floor(
+            DEFAULT_TTL,
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_ENTRY_BYTES,
+            floor,
+        )
     }
 
     pub fn ttl(&self) -> Duration {
         self.ttl
+    }
+
+    pub fn weighted_size(&self) -> u64 {
+        self.inner.weighted_size()
     }
 }
 
@@ -101,12 +157,29 @@ impl Cache for MemoryCache {
     ) -> Result<(), CacheError> {
         // Same as a serialized entry: a hit was served by no upstream.
         value.service_tier = None;
+        let entry_bytes = exact_entry_bytes(key, &value);
+        if let Some(max_entry) = self.max_entry_bytes {
+            if entry_bytes > max_entry {
+                // Invalidate any pre-existing value under the same key so an
+                // oversized refresh cannot leave a stale cached response behind.
+                self.inner.invalidate(key).await;
+                return Ok(());
+            }
+        }
+        let weight = if self.max_entry_bytes.is_some() {
+            entry_bytes
+                .max(self.min_entry_weight)
+                .clamp(1, u32::MAX as usize) as u32
+        } else {
+            1
+        };
         self.inner
             .insert(
                 key.to_string(),
                 Entry {
                     response: value,
                     ttl,
+                    weight,
                 },
             )
             .await;
@@ -117,7 +190,10 @@ impl Cache for MemoryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_gateway::chat::ChatChoice;
+    use aisix_gateway::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
     use aisix_gateway::{ChatMessage, FinishReason, UsageStats};
+    use serde_json::json;
 
     fn sample_response() -> ChatResponse {
         ChatResponse {
@@ -217,5 +293,119 @@ mod tests {
             cache.get("long").await.unwrap().is_some(),
             "long-TTL entry must survive past the short TTL",
         );
+    }
+
+    #[tokio::test]
+    async fn byte_budget_caps_total_weight_and_invalidates_stale_key_on_oversize_refresh() {
+        const BUDGET: u64 = 4 * 1024 * 1024;
+        const MAX_ENTRY: usize = 256 * 1024;
+        let cache = MemoryCache::with_byte_budget(Duration::from_secs(300), BUDGET, MAX_ENTRY);
+
+        let make_resp = |i: usize, size: usize| ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: format!("cmpl-{i}"),
+            model: "gpt-4.1".into(),
+            message: ChatMessage::assistant("x".repeat(size)),
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats::new(10, 20),
+            service_tier: None,
+        };
+
+        // 1. Small value cached under "refresh-key", then refreshed with an
+        //    oversized response: the old cached value must be invalidated.
+        cache.put("refresh-key", make_resp(0, 1024)).await.unwrap();
+        assert!(cache.get("refresh-key").await.unwrap().is_some());
+        cache
+            .put("refresh-key", make_resp(1, 300 * 1024))
+            .await
+            .unwrap();
+        cache.inner.run_pending_tasks().await;
+        assert!(
+            cache.get("refresh-key").await.unwrap().is_none(),
+            "oversized refresh must invalidate previously cached entry"
+        );
+        assert_eq!(cache.weighted_size(), 0);
+
+        // 2. Empty assistant text with oversized reasoning blocks, raw blocks,
+        //    multi-choice reasoning, or FinishReason::Other is counted and rejected.
+        let origin = ReasoningOrigin::new(Publisher::Claude, &"p".repeat(8 * 1024));
+        let mut reasoning_only = sample_response();
+        reasoning_only.message.content = None;
+        reasoning_only.message.reasoning_blocks = vec![
+            ReasoningItem::thinking(
+                origin.clone(),
+                "t".repeat(150 * 1024),
+                Some("s".repeat(150 * 1024)),
+            ),
+            ReasoningItem::redacted(origin.clone(), "r".repeat(16 * 1024)),
+            ReasoningItem::raw(
+                origin.clone(),
+                RawWire::Responses,
+                json!({"enc": "e".repeat(16 * 1024)}),
+            ),
+        ];
+        cache
+            .put("reasoning-oversize", reasoning_only)
+            .await
+            .unwrap();
+        cache.inner.run_pending_tasks().await;
+        assert!(
+            cache.get("reasoning-oversize").await.unwrap().is_none(),
+            "response exceeding max_entry_bytes via reasoning_blocks must bypass cache"
+        );
+
+        let mut choice_oversize = sample_response();
+        choice_oversize.more_choices.push(ChatChoice {
+            index: 1,
+            message: {
+                let mut m = ChatMessage::assistant("");
+                m.reasoning_blocks = vec![ReasoningItem::redacted(origin, "d".repeat(200 * 1024))];
+                m
+            },
+            finish_reason: FinishReason::Other("f".repeat(80 * 1024)),
+            logprobs: None,
+        });
+        cache.put("choice-oversize", choice_oversize).await.unwrap();
+        cache.inner.run_pending_tasks().await;
+        assert!(
+            cache.get("choice-oversize").await.unwrap().is_none(),
+            "response exceeding max_entry_bytes via more_choices + FinishReason::Other must bypass cache"
+        );
+
+        // 3. Insert > 12 MiB (3x the 4 MiB budget) of distinct 128 KiB responses.
+        for i in 0..100 {
+            cache
+                .put(&format!("k-{i:04}"), make_resp(i + 2, 128 * 1024))
+                .await
+                .unwrap();
+        }
+        cache.inner.run_pending_tasks().await;
+        assert!(
+            cache.weighted_size() <= BUDGET,
+            "weighted_size {} exceeded budget {}",
+            cache.weighted_size(),
+            BUDGET
+        );
+        assert!(cache.inner.entry_count() > 0 && cache.inner.entry_count() <= 32);
+    }
+
+    #[tokio::test]
+    async fn defaults_preserve_ten_thousand_entry_ceiling_on_tiny_responses() {
+        let cache = MemoryCache::with_defaults();
+        for i in 0..12_000 {
+            cache
+                .put(&format!("tiny-{i}"), sample_response())
+                .await
+                .unwrap();
+        }
+        cache.inner.run_pending_tasks().await;
+        assert!(
+            cache.inner.entry_count() <= DEFAULT_CAPACITY,
+            "entry_count {} exceeded DEFAULT_CAPACITY {}",
+            cache.inner.entry_count(),
+            DEFAULT_CAPACITY
+        );
+        assert!(cache.weighted_size() <= DEFAULT_MAX_BYTES);
     }
 }

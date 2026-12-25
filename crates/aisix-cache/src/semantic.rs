@@ -15,21 +15,29 @@
 //!
 //! [`MemorySemanticCache`] is the in-process implementation (`backend:
 //! memory`): per-policy entry lists scanned with brute-force cosine
-//! under a map-shard read guard. The `max_entries` schema cap (10 000)
-//! bounds the scan at ~15M f32 ops ≈ low-ms worst case and ~60 MB of
-//! vectors per policy at 1536 dims; the 1000 default is microseconds.
-//! Workloads beyond that belong on the shared (redis vector) backend.
-//! Like the exact memory backend, it is per-instance — replicas do not
-//! share entries.
+//! under a map-shard read guard. In addition to each policy's
+//! `max_entries` schema cap (10 000), memory residency is bounded by
+//! single-entry (4 MiB), per-policy (64 MiB), and store-wide (256 MiB)
+//! byte budgets. Workloads beyond that belong on the shared (redis
+//! vector) backend. Like the exact memory backend, it is per-instance —
+//! replicas do not share entries.
 
 use aisix_core::best_similarity_by;
 use aisix_gateway::ChatResponse;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cache::CacheError;
+
+/// Default single-entry size limit for in-process semantic cache (4 MiB).
+pub const DEFAULT_SEMANTIC_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+/// Default per-policy byte budget for in-process semantic cache (64 MiB).
+pub const DEFAULT_SEMANTIC_MAX_POLICY_BYTES: usize = 64 * 1024 * 1024;
+/// Default store-wide total byte budget across all semantic cache policies (256 MiB).
+pub const DEFAULT_SEMANTIC_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 /// A semantic lookup match: the stored response plus how similar the
 /// stored request was to the incoming one (cosine, `[0, 1]`-ish).
@@ -97,6 +105,20 @@ struct SemanticEntry {
     embedding: Vec<f32>,
     response: ChatResponse,
     expires_at: Instant,
+    bytes: usize,
+}
+
+fn semantic_entry_bytes(
+    scope_fp: &str,
+    exact_key: &str,
+    embedding_capacity: usize,
+    response: &ChatResponse,
+) -> usize {
+    std::mem::size_of::<SemanticEntry>()
+        + scope_fp.len()
+        + exact_key.len()
+        + embedding_capacity * std::mem::size_of::<f32>()
+        + response.heap_bytes()
 }
 
 /// One policy's entries. `generation` is the `purge_generation` the
@@ -107,17 +129,115 @@ struct SemanticEntry {
 struct PolicyEntries {
     generation: u32,
     entries: VecDeque<SemanticEntry>,
+    bytes: usize,
 }
 
 /// In-process semantic store for `backend: memory` policies.
-#[derive(Default)]
 pub struct MemorySemanticCache {
     policies: DashMap<String, PolicyEntries>,
+    total_bytes: AtomicUsize,
+    max_entry_bytes: usize,
+    max_policy_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl Default for MemorySemanticCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemorySemanticCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_budgets(
+            DEFAULT_SEMANTIC_MAX_ENTRY_BYTES,
+            DEFAULT_SEMANTIC_MAX_POLICY_BYTES,
+            DEFAULT_SEMANTIC_MAX_TOTAL_BYTES,
+        )
+    }
+
+    pub fn with_budgets(
+        max_entry_bytes: usize,
+        max_policy_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        Self {
+            policies: DashMap::new(),
+            total_bytes: AtomicUsize::new(0),
+            max_entry_bytes,
+            max_policy_bytes,
+            max_total_bytes,
+        }
+    }
+
+    pub fn local_byte_count(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    fn sub_total_bytes(&self, reclaimed: usize) {
+        if reclaimed == 0 {
+            return;
+        }
+        let _ = self
+            .total_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(reclaimed))
+            });
+    }
+
+    /// Evict expired and oldest entries one policy write lock at a time until
+    /// `total_bytes <= max_total_bytes`. Batch-evicts up to the needed byte
+    /// excess from the chosen largest policy before rescanning policies, and
+    /// never holds two DashMap shard locks simultaneously.
+    fn evict_to_global_budget(&self, now: Instant) {
+        loop {
+            let current = self.total_bytes.load(Ordering::Acquire);
+            if current <= self.max_total_bytes {
+                break;
+            }
+            let excess = current - self.max_total_bytes;
+            let victim = self
+                .policies
+                .iter()
+                .filter(|p| !p.entries.is_empty())
+                .max_by_key(|p| {
+                    let has_expired = p.entries.front().is_some_and(|e| e.expires_at <= now);
+                    (has_expired, p.bytes)
+                })
+                .map(|p| p.key().clone());
+            let Some(victim_id) = victim else {
+                break;
+            };
+            let mut reclaimed = 0usize;
+            let mut remove_empty = false;
+            if let Some(mut p) = self.policies.get_mut(&victim_id) {
+                while p.entries.front().is_some_and(|e| e.expires_at <= now) {
+                    if let Some(removed) = p.entries.pop_front() {
+                        p.bytes = p.bytes.saturating_sub(removed.bytes);
+                        reclaimed += removed.bytes;
+                    }
+                }
+                while reclaimed < excess {
+                    let Some(removed) = p.entries.pop_front() else {
+                        break;
+                    };
+                    p.bytes = p.bytes.saturating_sub(removed.bytes);
+                    reclaimed += removed.bytes;
+                }
+                if p.entries.is_empty() {
+                    reclaimed += std::mem::replace(&mut p.bytes, 0);
+                    remove_empty = p.generation == 0;
+                }
+            }
+            self.sub_total_bytes(reclaimed);
+            if remove_empty {
+                self.policies
+                    .remove_if(&victim_id, |_, p| p.entries.is_empty() && p.generation == 0);
+            }
+            if reclaimed == 0 {
+                break;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -194,51 +314,130 @@ impl SemanticCacheStore for MemorySemanticCache {
         // (≤ 7 days) past the last write instead of process lifetime.
         // O(#policies) per store — policies are operator-configured and
         // few, and stores only happen on upstream misses.
+        let mut cross_reclaimed = 0usize;
         self.policies.retain(|id, p| {
             if id == policy_id {
                 return true;
             }
             while p.entries.front().is_some_and(|e| e.expires_at <= now) {
-                p.entries.pop_front();
+                if let Some(removed) = p.entries.pop_front() {
+                    p.bytes = p.bytes.saturating_sub(removed.bytes);
+                    cross_reclaimed += removed.bytes;
+                }
             }
-            !p.entries.is_empty()
+            if p.entries.is_empty() {
+                cross_reclaimed += std::mem::replace(&mut p.bytes, 0);
+                false
+            } else {
+                true
+            }
         });
-        let mut policy = self
-            .policies
-            .entry(policy_id.to_string())
-            .or_insert_with(|| PolicyEntries {
-                generation,
-                entries: VecDeque::new(),
-            });
-        // A store from a request that read the policy BEFORE a purge
-        // must not roll the bucket back and wipe post-purge entries:
-        // drop the stale write instead. (Generations only ever move
-        // forward — cp-api increments on purge.)
-        if generation < policy.generation {
+        self.sub_total_bytes(cross_reclaimed);
+
+        let entry_bytes =
+            semantic_entry_bytes(scope_fp, exact_key, embedding.capacity(), &response);
+        let fits_budgets = max_entries > 0
+            && entry_bytes <= self.max_entry_bytes
+            && entry_bytes <= self.max_policy_bytes
+            && entry_bytes <= self.max_total_bytes;
+
+        if !fits_budgets {
+            if let Some(mut policy_ref) = self.policies.get_mut(policy_id) {
+                let policy = &mut *policy_ref;
+                if generation < policy.generation {
+                    return Ok(());
+                }
+                let mut local_reclaimed = 0usize;
+                if generation > policy.generation {
+                    policy.generation = generation;
+                    local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
+                    policy.entries.clear();
+                }
+                while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
+                    if let Some(removed) = policy.entries.pop_front() {
+                        policy.bytes = policy.bytes.saturating_sub(removed.bytes);
+                        local_reclaimed += removed.bytes;
+                    }
+                }
+                policy.entries.retain(|e| {
+                    if e.exact_key == exact_key && e.scope_fp == scope_fp {
+                        policy.bytes = policy.bytes.saturating_sub(e.bytes);
+                        local_reclaimed += e.bytes;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.sub_total_bytes(local_reclaimed);
+            }
             return Ok(());
         }
-        if generation > policy.generation {
-            policy.generation = generation;
-            policy.entries.clear();
+
+        {
+            let mut policy_ref = self
+                .policies
+                .entry(policy_id.to_string())
+                .or_insert_with(|| PolicyEntries {
+                    generation,
+                    entries: VecDeque::new(),
+                    bytes: 0,
+                });
+            let policy = &mut *policy_ref;
+            // A store from a request that read the policy BEFORE a purge
+            // must not roll the bucket back and wipe post-purge entries:
+            // drop the stale write instead. (Generations only ever move
+            // forward — cp-api increments on purge.)
+            if generation < policy.generation {
+                return Ok(());
+            }
+            let mut local_reclaimed = 0usize;
+            if generation > policy.generation {
+                policy.generation = generation;
+                local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
+                policy.entries.clear();
+            }
+            // Drop expired entries from the front (insertion order ≈ expiry
+            // order for a fixed TTL; mixed TTLs just expire lazily later).
+            while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
+                if let Some(removed) = policy.entries.pop_front() {
+                    policy.bytes = policy.bytes.saturating_sub(removed.bytes);
+                    local_reclaimed += removed.bytes;
+                }
+            }
+            // Upsert by exact wording: a refresh replaces, never duplicates.
+            policy.entries.retain(|e| {
+                if e.exact_key == exact_key && e.scope_fp == scope_fp {
+                    policy.bytes = policy.bytes.saturating_sub(e.bytes);
+                    local_reclaimed += e.bytes;
+                    false
+                } else {
+                    true
+                }
+            });
+            while policy.entries.len() >= max_entries as usize
+                || policy.bytes.saturating_add(entry_bytes) > self.max_policy_bytes
+            {
+                let Some(removed) = policy.entries.pop_front() else {
+                    break;
+                };
+                policy.bytes = policy.bytes.saturating_sub(removed.bytes);
+                local_reclaimed += removed.bytes;
+            }
+            self.sub_total_bytes(local_reclaimed);
+            policy.bytes += entry_bytes;
+            policy.entries.push_back(SemanticEntry {
+                scope_fp: scope_fp.to_string(),
+                exact_key: exact_key.to_string(),
+                embedding,
+                response,
+                expires_at: now + ttl,
+                bytes: entry_bytes,
+            });
+            self.total_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
         }
-        // Drop expired entries from the front (insertion order ≈ expiry
-        // order for a fixed TTL; mixed TTLs just expire lazily later).
-        while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
-            policy.entries.pop_front();
-        }
-        // Upsert by exact wording: a refresh replaces, never duplicates.
-        policy
-            .entries
-            .retain(|e| e.exact_key != exact_key || e.scope_fp != scope_fp);
-        policy.entries.push_back(SemanticEntry {
-            scope_fp: scope_fp.to_string(),
-            exact_key: exact_key.to_string(),
-            embedding,
-            response,
-            expires_at: now + ttl,
-        });
-        while policy.entries.len() > max_entries as usize {
-            policy.entries.pop_front();
+
+        if self.total_bytes.load(Ordering::Acquire) > self.max_total_bytes {
+            self.evict_to_global_budget(now);
         }
         Ok(())
     }
@@ -247,6 +446,7 @@ impl SemanticCacheStore for MemorySemanticCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_gateway::reasoning_state::{Publisher, ReasoningItem, ReasoningOrigin};
     use aisix_gateway::{ChatMessage, FinishReason, UsageStats};
 
     fn resp(text: &str) -> ChatResponse {
@@ -548,5 +748,168 @@ mod tests {
             .unwrap();
         let got = store.lookup("p", 0, "fp", &[1.0, 0.0], 0.0).await.unwrap();
         assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn three_tier_byte_budgets_reasoning_and_oversize_refresh_reconcile_cleanly() {
+        const MAX_ENTRY: usize = 256 * 1024;
+        const MAX_POLICY: usize = 1024 * 1024; // 1 MiB per policy
+        const MAX_TOTAL: usize = 2 * 1024 * 1024; // 2 MiB global
+        let store = MemorySemanticCache::with_budgets(MAX_ENTRY, MAX_POLICY, MAX_TOTAL);
+
+        let big = |n: usize| ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: "cmpl".into(),
+            model: "gpt-4.1".into(),
+            message: ChatMessage::assistant("z".repeat(n)),
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats::new(10, 10),
+            service_tier: None,
+        };
+
+        // 1. Oversize reasoning-only or over-reserved embedding capacity bypasses
+        //    cache without allocating an orphan policy entry.
+        let mut reasoning_big = resp("");
+        reasoning_big.message.content = None;
+        reasoning_big.message.reasoning_blocks = vec![ReasoningItem::thinking(
+            ReasoningOrigin::new(Publisher::Claude, "prov"),
+            "t".repeat(180 * 1024),
+            Some("s".repeat(100 * 1024)),
+        )];
+        store
+            .store(
+                "p1",
+                1,
+                "fp",
+                "reasoning-oversize",
+                vec![1.0, 0.0],
+                reasoning_big,
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        let mut reserved_emb = Vec::with_capacity(80_000);
+        reserved_emb.extend_from_slice(&[1.0, 0.0]);
+        store
+            .store(
+                "p1",
+                1,
+                "fp",
+                "emb-cap-oversize",
+                reserved_emb,
+                resp("ok"),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.local_entry_count(), Some(0));
+        assert_eq!(store.local_byte_count(), 0);
+        assert!(store.policies.is_empty());
+
+        // 2. Oversize refresh of an existing wording removes the stale entry and reconciles bytes.
+        store
+            .store(
+                "p1",
+                1,
+                "fp",
+                "refresh-me",
+                vec![1.0, 0.0],
+                resp("v1"),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.entry_count("p1"), 1);
+        assert!(store.local_byte_count() > 0);
+        store
+            .store(
+                "p1",
+                1,
+                "fp",
+                "refresh-me",
+                vec![1.0, 0.0],
+                big(300 * 1024),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.entry_count("p1"), 0);
+        assert_eq!(store.local_byte_count(), 0);
+
+        // 3. Per-policy cap: write ~3 MiB into p1 -> bounded <= 1 MiB.
+        for i in 0..30 {
+            store
+                .store(
+                    "p1",
+                    1,
+                    "fp",
+                    &format!("k-{i}"),
+                    vec![1.0; 1536],
+                    big(100 * 1024),
+                    TTL,
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(store.local_byte_count() > 0 && store.local_byte_count() <= MAX_POLICY);
+
+        // 4. Global cap across multiple policies: batch eviction keeps total <= 2 MiB
+        //    and exact byte accounting matches live entries.
+        for p in ["p2", "p3", "p4"] {
+            for i in 0..12 {
+                store
+                    .store(
+                        p,
+                        1,
+                        "fp",
+                        &format!("k-{i}"),
+                        vec![1.0; 1536],
+                        big(100 * 1024),
+                        TTL,
+                        1000,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            store.local_byte_count() <= MAX_TOTAL,
+            "global bytes {} > {}",
+            store.local_byte_count(),
+            MAX_TOTAL
+        );
+        let exact_sum: usize = store
+            .policies
+            .iter()
+            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
+            .sum();
+        assert_eq!(store.local_byte_count(), exact_sum);
+
+        // 5. Generation bump on p4 reconciles its bytes cleanly.
+        store
+            .store(
+                "p4",
+                2,
+                "fp",
+                "fresh",
+                vec![1.0, 0.0],
+                resp("tiny"),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        let exact_sum_after_purge: usize = store
+            .policies
+            .iter()
+            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
+            .sum();
+        assert_eq!(store.local_byte_count(), exact_sum_after_purge);
     }
 }
