@@ -1207,7 +1207,7 @@ fn has_prefix_ignore_case(s: &str, prefix: &str) -> bool {
 
 /// The base64 payload of a `data:<mime>;base64,<payload>` URI (scheme and
 /// parameter names are case-insensitive).
-pub(crate) fn data_uri_base64(s: &str) -> Option<&str> {
+fn data_uri_base64(s: &str) -> Option<&str> {
     if !has_prefix_ignore_case(s, "data:") {
         return None;
     }

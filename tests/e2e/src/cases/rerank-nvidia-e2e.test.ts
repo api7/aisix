@@ -114,7 +114,7 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
           { name: "badge", regex: "badge-\\d+", action: "mask", replacement: "***" },
         ],
       },
-      { name: "rerank-block", kind: "keyword", patterns: [{ kind: "literal", value: "forbidden" }] },
+      { name: "rerank-block", kind: "keyword", patterns: ["forbidden", 'say "no"'].map((value) => ({ kind: "literal", value })) },
     ]) {
       const { id } = await seed.createGuardrail(
         { enabled: true, hook_point: "input", ...guardrail },
@@ -260,6 +260,9 @@ describe("rerank e2e: NVIDIA ranking upstreams", () => {
       { query: { text: "forbidden" }, documents: ["a"] },
       { query: { text: "q", note: "forbidden" }, documents: ["a"] },
       { query: "q", documents: [{ title: "forbidden" }] },
+      // Neither a data URL prefix nor a JSON escape hides text.
+      { query: "q", documents: [{ title: "data:;base64,forbidden" }] },
+      { query: { text: 'say "no"', note: "" }, documents: ["a"] },
       // A key cannot be masked, so a mask rule refuses it.
       { query: "q", documents: [{ "badge-7": "clean" }] },
     ]) {

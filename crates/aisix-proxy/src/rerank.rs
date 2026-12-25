@@ -347,31 +347,48 @@ fn check_unmaskable(
     chain.check_local_segments(&segments, true).0
 }
 
-/// What the guardrails read of the `query`: a string itself, a
-/// `{ "text": ... }` object's text, and otherwise the whole value, which is
-/// sent as it is.
+/// What the guardrails read of the `query`: a string itself, and otherwise
+/// the whole value, which is sent as it is.
 fn screened_query(query: &Value) -> std::borrow::Cow<'_, str> {
     let only_text = query.as_object().is_none_or(|fields| fields.len() == 1);
     match content_string(query).filter(|_| only_text) {
         Some(text) => text.into(),
-        None => text_without_inline_media(query).into(),
+        None => entry_text(query).into(),
     }
 }
 
 /// What the guardrails read of a `documents` entry: a string itself, an
 /// object's string `text`, and otherwise the whole entry, all of which some
-/// upstream reads. `None` for an entry that is only an image.
+/// upstream reads. `None` for an `image` without a `text`.
 fn screened_document(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
     if let Some(text) = content_string(document) {
         return Some(text.into());
     }
-    (!is_image_only(document)).then(|| text_without_inline_media(document).into())
+    (!has_image_alone(document)).then(|| entry_text(document).into())
 }
 
-fn text_without_inline_media(value: &Value) -> String {
-    let mut value = value.clone();
-    drop_inline_media(&mut value);
-    value.to_string()
+/// Every key, number and string of an entry sent whole, a line each and
+/// decoded: a rule matches the text itself, not its JSON escapes. Inline
+/// images are left out.
+fn entry_text(entry: &Value) -> String {
+    fn collect(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(s) if is_inline_image(s) => {}
+            Value::String(s) => out.push(s.clone()),
+            Value::Number(n) => out.push(n.to_string()),
+            Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    out.push(key.clone());
+                    collect(value, out);
+                }
+            }
+            Value::Bool(_) | Value::Null => {}
+        }
+    }
+    let mut lines = Vec::new();
+    collect(entry, &mut lines);
+    lines.join("\n")
 }
 
 /// The one string an entry's content is, when it is one.
@@ -379,27 +396,28 @@ pub(crate) fn content_string(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry.get("text")?.as_str())
 }
 
-pub(crate) fn is_image_only(entry: &Value) -> bool {
+pub(crate) fn has_image_alone(entry: &Value) -> bool {
     entry.get("text").is_none() && entry.get("image").is_some()
 }
 
-fn drop_inline_media(value: &mut Value) {
-    match value {
-        Value::String(s) if is_inline_media(s) => s.clear(),
-        Value::Array(items) => items.iter_mut().for_each(drop_inline_media),
-        Value::Object(fields) => fields.values_mut().for_each(drop_inline_media),
-        _ => {}
-    }
-}
-
-/// A base64 `data:` URL: bytes no text guardrail can read, and that a mask
-/// would corrupt.
-pub(crate) fn is_inline_media(value: &str) -> bool {
-    crate::token_estimate::data_uri_base64(value).is_some_and(|payload| {
-        payload
+/// A base64 `data:` URL of an image: bytes no text guardrail can read, and
+/// that a mask would corrupt. Decided on the image's own signature, never on
+/// the caller's label, which could be put in front of any text.
+pub(crate) fn is_inline_image(value: &str) -> bool {
+    // PNG, JPEG, GIF, WebP (RIFF).
+    const SIGNATURES: [&str; 4] = ["iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR"];
+    const TYPES: [&str; 5] = ["png", "jpeg", "jpg", "gif", "webp"];
+    let Some((subtype, payload)) = value
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(";base64,"))
+    else {
+        return false;
+    };
+    TYPES.contains(&subtype)
+        && SIGNATURES.iter().any(|s| payload.starts_with(s))
+        && payload
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-    })
 }
 
 /// Whether a `documents` entry is an object naming its own content.
@@ -1211,33 +1229,46 @@ mod tests {
                 "documents": [
                     "A",
                     {"text": "B", "id": 1},
-                    {"title": "C", "img": "data:image/png;base64,AA=="},
+                    {"title": "C\n\"D\"", "n": 7, "img": "data:image/png;base64,iVBORw0KGgoAAAA"},
                     {"image": "data:x"},
-                    {"text": ["D"]},
-                    {"note": "data:text/plain;base64,not base64"},
+                    {"text": ["E"]},
+                    "data:image/png;base64,iVBORw0KGgoAAAA",
                 ]
             }),
         );
         let texts: Vec<_> = chat.messages.iter().map(|m| m.content_str()).collect();
-        let extended = super::rerank_input_to_chat(
-            "m",
-            &serde_json::json!({"query": {"text": "Q", "note": "N"}}),
-        );
-        assert_eq!(
-            extended.messages[0].content_str(),
-            r#"{"note":"N","text":"Q"}"#
-        );
         assert_eq!(
             texts,
             [
                 "Q",
                 "A",
                 "B",
-                r#"{"img":"","title":"C"}"#,
-                r#"{"text":["D"]}"#,
-                r#"{"note":"data:text/plain;base64,not base64"}"#
+                "img\nn\n7\ntitle\nC\n\"D\"",
+                "text\nE",
+                "data:image/png;base64,iVBORw0KGgoAAAA",
             ]
         );
+
+        let extended = super::rerank_input_to_chat(
+            "m",
+            &serde_json::json!({"query": {"text": "a\nb", "note": "N"}}),
+        );
+        assert_eq!(extended.messages[0].content_str(), "note\nN\ntext\na\nb");
+    }
+
+    #[test]
+    fn only_a_real_inline_image_is_left_out_of_screening() {
+        assert!(super::is_inline_image("data:image/jpeg;base64,/9j/4AAQ"));
+        for text in [
+            "data:forbidden text;base64,",
+            "data:;base64,forbidden",
+            "data:image/png;base64,forbidden",
+            "data:image/forbidden;base64,iVBORw0KGgoAAAA",
+            "data:image/png;base64,iVBORw0KGgo a@x.com",
+            "https://example.com/a.png",
+        ] {
+            assert!(!super::is_inline_image(text), "{text}");
+        }
     }
 
     fn cfg() -> ProxyConfig {
