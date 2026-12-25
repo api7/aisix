@@ -185,7 +185,7 @@ const CONTROL_RUNTIME_THREADS: usize = 2;
 /// every time.
 const LOG_FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
-fn main() -> anyhow::Result<()> {
+pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     // Every path installs the process-level rustls CryptoProvider before

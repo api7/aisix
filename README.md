@@ -298,6 +298,7 @@ crates/
 ├── aisix-cache          memory + redis backends
 ├── aisix-redis          shared Redis connection for cache + rate limits
 ├── aisix-guardrails     pre/post content-policy hooks
+├── aisix-hooks          macros a program that embeds the gateway can replace
 ├── aisix-obs            tracing, metrics, access log, exporters
 └── aisix-server         the `aisix` binary — bootstrap + CLI
 ```

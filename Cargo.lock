@@ -243,6 +243,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aisix-hooks"
+version = "0.0.0"
+
+[[package]]
 name = "aisix-mcp"
 version = "0.0.0"
 dependencies = [
@@ -470,6 +474,7 @@ dependencies = [
  "aisix-core",
  "aisix-gateway",
  "aisix-guardrails",
+ "aisix-hooks",
  "aisix-mcp",
  "aisix-obs",
  "aisix-provider-anthropic",
