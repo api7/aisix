@@ -32,7 +32,14 @@
 //! (`query` + a `documents` array, or the `passages` array of NVIDIA's
 //! ranking API) and the DashScope native service envelope (`model` + an
 //! `input` object). They stay opaque for guardrails, capture and streams;
-//! only a unary JSON response's token counts are read.
+//! only a unary JSON response's token counts are read. Behind any other JSON
+//! request, a unary JSON response is read only for a top-level `usage` in
+//! OpenAI's spelling ([`unidentified_usage`]).
+//!
+//! An exchange whose usage can be read is negotiated uncompressed: the
+//! upstream is sent `Accept-Encoding: identity` in place of the caller's
+//! value, because the relay never decodes what comes back. An upstream that
+//! compresses anyway is relayed as is, and not metered.
 //!
 //! ## What a detected envelope observes
 //!
@@ -978,6 +985,7 @@ async fn dispatch(
             sse.note_provider_key(&key.value);
         }
     }
+    let needs_plain_response = output_guardrail_active || metering != Metering::Opaque;
     let mut builder = http_client.request(method.clone(), &url);
     for (name, value) in &incoming_headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -992,9 +1000,10 @@ async fn dispatch(
         }
         // The raw relay disables reqwest decompression to preserve an
         // upstream's non-success SSE bytes. When output guardrails need to
-        // inspect successful replies, negotiate an inspectable response
-        // rather than forwarding a client request for a compressed one.
-        if output_guardrail_active && lower == "accept-encoding" {
+        // inspect successful replies, or their usage can be read, negotiate
+        // an inspectable response rather than forwarding a client request
+        // for a compressed one.
+        if needs_plain_response && lower == "accept-encoding" {
             continue;
         }
         if strip.contains(&lower) && !forwards(&lower) {
@@ -1003,7 +1012,7 @@ async fn dispatch(
         builder = builder.header(name, value);
     }
 
-    if output_guardrail_active {
+    if needs_plain_response {
         builder = builder.header(header::ACCEPT_ENCODING, "identity");
     }
 
@@ -1902,8 +1911,8 @@ fn probe_json(body: &[u8]) -> JsonProbe {
     }
 }
 
-/// A `Raw` request whose unary JSON response reports usage in a shape of its
-/// own. Consulted for the BUFFERED response's usage only — guardrail text,
+/// What a `Raw` request says about the usage its unary JSON response reports.
+/// Consulted for the BUFFERED response's usage only — guardrail text,
 /// capture and every stream frame keep the `Raw` treatment, so a streamed
 /// response reports tokens only from a server-labelled usage frame, exactly
 /// as any opaque stream does.
@@ -1918,10 +1927,14 @@ enum RawUsageShape {
     /// (native rerank, multimodal embedding, …). Usage per
     /// [`dashscope_native_usage`].
     DashscopeNative,
+    /// Any other JSON object or array. Usage per [`unidentified_usage`].
+    Json,
 }
 
 /// Classify a body [`detect_protocol`] left `Raw`; `None` for any other
-/// protocol, so the three LLM envelopes are never re-read.
+/// protocol, so the three LLM envelopes are never re-read, and for a body
+/// that is not JSON — a bodiless poll included, whose every answer would
+/// repeat the tokens of the one job it asks about.
 fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<RawUsageShape> {
     if !matches!(protocol, PassthroughProtocol::Raw) {
         return None;
@@ -1935,7 +1948,7 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
     {
         Some(RawUsageShape::DashscopeNative)
     } else {
-        None
+        (v.is_object() || v.is_array()).then_some(RawUsageShape::Json)
     }
 }
 
@@ -1952,6 +1965,9 @@ enum Metering {
     /// Nothing identified: no usage is read, except an agent backend's
     /// server-labelled token frame ([`agent_token_usage`]).
     Opaque,
+    /// Nothing identified, behind a JSON request: as [`Metering::Opaque`],
+    /// and a buffered response's [`unidentified_usage`].
+    OpaqueJson,
     Chat,
     Anthropic,
     Responses,
@@ -1968,7 +1984,10 @@ impl Metering {
     /// Whether the exchange is model inference of a kind a typed endpoint
     /// serves, and so belongs to the LLM request and token families.
     fn llm_tier(self) -> bool {
-        !matches!(self, Metering::Opaque | Metering::DashscopeNative)
+        !matches!(
+            self,
+            Metering::Opaque | Metering::OpaqueJson | Metering::DashscopeNative
+        )
     }
 }
 
@@ -1992,6 +2011,7 @@ fn metering_protocol(
     match raw_shape {
         Some(RawUsageShape::Rerank) => return Metering::Rerank,
         Some(RawUsageShape::DashscopeNative) => return Metering::DashscopeNative,
+        Some(RawUsageShape::Json) => return Metering::OpaqueJson,
         None => {}
     }
     match protocol {
@@ -3829,6 +3849,7 @@ impl PassthroughUsage {
             Metering::Chat
             | Metering::Embeddings
             | Metering::DashscopeNative
+            | Metering::OpaqueJson
             | Metering::Opaque => self.upstream_total_tokens.unwrap_or(0),
             Metering::Anthropic
             | Metering::Responses
@@ -4066,6 +4087,27 @@ fn openai_chat_usage(usage: &serde_json::Value) -> Option<PassthroughUsage> {
     ))
 }
 
+/// `usage` of an answer no protocol was identified for: OpenAI's spelling
+/// only, read as [`openai_chat_usage`] reads it. Those counters have one
+/// accounting, the whole input and the whole output. The other spellings do
+/// not (`input_tokens` counts the cached input for one protocol and leaves it
+/// out for another), so they record nothing. A total reported alone is all
+/// input, as on rerank and embeddings.
+fn unidentified_usage(usage: &serde_json::Value) -> Option<PassthroughUsage> {
+    let count = |k: &str| usage.get(k).is_some_and(serde_json::Value::is_u64);
+    if count("prompt_tokens") || count("completion_tokens") {
+        return openai_chat_usage(usage);
+    }
+    if usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some() {
+        return None;
+    }
+    let total = openai_chat_usage(usage).filter(|_| count("total_tokens"))?;
+    Some(PassthroughUsage {
+        prompt_tokens: total.upstream_total_tokens?,
+        ..total
+    })
+}
+
 /// `usage` from a buffered response, read by the typed endpoint's parser for
 /// the protocol the exchange was identified as — the envelope the RESPONSE
 /// carries when it names one (so an Anthropic reply is metered as one
@@ -4092,6 +4134,15 @@ fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedRespons
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
         return BufferedResponseObservation::default();
     };
+    if metering == Metering::OpaqueJson {
+        let usage = v.get("usage").and_then(unidentified_usage);
+        return BufferedResponseObservation {
+            usage,
+            charge: usage
+                .map(|u| aisix_ratelimit::TokenCharge::reported(u.charged_tokens(metering))),
+            ..Default::default()
+        };
+    }
     let wire = response_metering(body, &v).unwrap_or(metering);
     let service_tier = match wire {
         Metering::Chat | Metering::Responses => v
@@ -4142,7 +4193,9 @@ fn buffered_usage(
         Metering::Responses => crate::responses::response_usage_stats(v),
         Metering::Embeddings => crate::embeddings::embedding_usage_stats(v),
         Metering::Images => crate::images::image_usage_stats(v),
-        Metering::Opaque | Metering::Rerank | Metering::DashscopeNative => None,
+        Metering::Opaque | Metering::OpaqueJson | Metering::Rerank | Metering::DashscopeNative => {
+            None
+        }
     };
     stats.as_ref().map(PassthroughUsage::from_stats)
 }
@@ -6302,6 +6355,7 @@ fn frame_parts_and_tier(
             | Metering::Images
             | Metering::Rerank
             | Metering::DashscopeNative
+            | Metering::OpaqueJson
             | Metering::Opaque => None,
         };
         if let Some(u) = report {
@@ -9525,11 +9579,54 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
     }
 
     #[test]
-    fn buffered_opaque_responses_are_never_probed_for_usage() {
-        // The no-phantom-tokens guarantee: a REST body that happens to carry
-        // a usage-shaped object is not a usage report.
+    fn buffered_opaque_responses_report_only_a_top_level_openai_usage() {
+        let usage = |usage: serde_json::Value| {
+            let body = serde_json::json!({ "usage": usage }).to_string();
+            usage_for(
+                PassthroughProtocol::Raw,
+                Some(RawUsageShape::Json),
+                body.as_bytes(),
+            )
+        };
+        assert_eq!(
+            usage(serde_json::json!({
+                "prompt_tokens": 99, "completion_tokens": 9, "total_tokens": 108,
+                "prompt_tokens_details": {"cached_tokens": 64},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            })),
+            Some(PassthroughUsage {
+                cached_prompt_tokens: 64,
+                reasoning_tokens: 5,
+                upstream_total_tokens: Some(108),
+                ..usage_dims(99, 9)
+            })
+        );
+        assert_eq!(
+            usage(serde_json::json!({"total_tokens": 7})),
+            Some(PassthroughUsage {
+                upstream_total_tokens: Some(7),
+                ..usage_dims(7, 0)
+            })
+        );
+        for ambiguous in [
+            serde_json::json!({"input_tokens": 99, "output_tokens": 9}),
+            serde_json::json!({"input_tokens": 99, "output_tokens": 9, "total_tokens": 108}),
+            serde_json::json!({"prompt_cache_hit_tokens": 4}),
+            serde_json::json!({"total_tokens": "7"}),
+            serde_json::json!({"audio_seconds": 12}),
+            serde_json::json!(12),
+        ] {
+            assert_eq!(usage(ambiguous.clone()), None, "{ambiguous}");
+        }
+
+        // The no-phantom-tokens guarantee: a usage-shaped object somewhere in
+        // a REST body is not a usage report, and an exchange that sent no
+        // JSON is not probed.
         let rpc = br#"{"jsonrpc":"2.0","id":1,"result":{"usage":{"prompt_tokens":99}}}"#;
-        assert_eq!(usage_for(PassthroughProtocol::Raw, None, rpc), None);
+        assert_eq!(
+            usage_for(PassthroughProtocol::Raw, Some(RawUsageShape::Json), rpc),
+            None
+        );
         let top_level = br#"{"usage":{"prompt_tokens":99,"completion_tokens":9}}"#;
         assert_eq!(usage_for(PassthroughProtocol::Raw, None, top_level), None);
     }
@@ -11581,6 +11678,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             Metering::Opaque
         );
         assert!(!Metering::Opaque.llm_tier());
+        assert!(!Metering::OpaqueJson.llm_tier());
         assert!(!Metering::DashscopeNative.llm_tier());
         assert!(Metering::Rerank.llm_tier() && Metering::Images.llm_tier());
     }
@@ -11654,12 +11752,17 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let native = br#"{"model":"m","input":{"contents":[{"text":"hi"}]}}"#;
         assert_eq!(shape(native), Some(RawUsageShape::DashscopeNative));
         // Still opaque.
-        assert_eq!(shape(br#"{"model":"m","config_name":"x"}"#), None);
-        assert_eq!(shape(br#"{"model":"m","passages":[{"text":"a"}]}"#), None);
-        assert_eq!(
-            shape(br#"{"jsonrpc":"2.0","method":"m","params":{"input":{}}}"#),
-            None
-        );
+        for unidentified in [
+            &br#"{"model":"m","config_name":"x"}"#[..],
+            br#"{"model":"m","passages":[{"text":"a"}]}"#,
+            br#"{"jsonrpc":"2.0","method":"m","params":{"input":{}}}"#,
+            b"[1]",
+        ] {
+            assert_eq!(shape(unidentified), Some(RawUsageShape::Json));
+        }
+        for not_json in [&b""[..], b"model=m", b"12"] {
+            assert_eq!(shape(not_json), None);
+        }
     }
 
     #[test]

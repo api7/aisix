@@ -39,7 +39,11 @@ import { metricDelta, scrapeMetrics } from "../harness/metrics.js";
 //     (5 + 128 = 133)
 //
 // A body of no recognised API still names the model the caller asked for, and
-// a `usage` object that counts something else mints no tokens.
+// a top-level `usage` in OpenAI's spelling is read; one that counts something
+// else mints no tokens.
+//
+// A caller that accepts a compressed answer is metered like any other: the
+// upstream is asked for an uncompressed one.
 //
 // A streamed response to a newly recognised body is metered exactly as any
 // opaque stream: DashScope native frames carry cumulative usage, and the
@@ -92,6 +96,17 @@ const CASES: Case[] = [
             { index: 1, logit: -2.5 },
           ],
           usage: { prompt_tokens: 161, total_tokens: 161 },
+        },
+      }),
+  },
+  {
+    route: "ptr-unrecognised-openai-usage",
+    prefix: "/unrecognised-usage",
+    upstream: () =>
+      startOpenAiUpstream({
+        nonStreamBody: {
+          verdict: "ok",
+          usage: { prompt_tokens: 70, completion_tokens: 6, total_tokens: 76 },
         },
       }),
   },
@@ -350,6 +365,17 @@ describe("passthrough route meters rerank and DashScope native bodies", () => {
     });
     const afterRanking = await scrapeMetrics(app.metricsUrl);
     expect(llmRequests(beforeRanking, afterRanking)).toBe(1);
+
+    const openAiUsage = await call("/unrecognised-usage/v1/judge", {
+      model: "judge-large",
+      statement: "a gateway is a gate",
+    });
+    expect(tokens(openAiUsage)).toEqual({
+      prompt: 70,
+      completion: 6,
+      model: "judge-large",
+      operation: "passthrough",
+    });
 
     const unrecognised = await call("/unrecognised/v1/segment", {
       model: "segmenter-large",

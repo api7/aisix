@@ -321,9 +321,14 @@ Two rules bound the extraction:
 
 - An opaque (`Raw`) body is never mined for meaning beyond the request's
   top-level `model`, which is recorded as `requested_model`. Opaque responses
-  are not probed for usage at all, buffered or streamed, except a flat token
-  report on a frame the server itself labelled one (`event: token_usage`) —
-  a caller-shaped body must not be able to mint tokens.
+  are not probed for usage, buffered or streamed — a caller-shaped body must
+  not be able to mint tokens — with two exceptions: a flat token report on a
+  frame the server itself labelled one (`event: token_usage`), and, behind a
+  JSON request, a buffered JSON answer's top-level `usage` in OpenAI's
+  spelling (`prompt_tokens`, `completion_tokens`, `total_tokens`), read by the
+  chat parser. Only that spelling, because its counters have one accounting;
+  `input_tokens` / `output_tokens` mean different things in different
+  protocols, so they record nothing.
 - Usage accumulates field-wise max across frames, never last-wins: one
   stream reports it in pieces (Anthropic's `message_start` carries the input
   and cache counters, its `message_delta` only the output ones), so an
