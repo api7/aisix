@@ -1483,10 +1483,11 @@ pub struct GuardrailEnforcedHit {
     ///   was forwarded unmodified: on a surface that cannot rewrite content
     ///   (a passthrough route, a job body, a realtime frame, …), on a text
     ///   that cannot be rewritten (a parameter name or number of a tool
-    ///   call, a tool name, signed reasoning, …), or one the service did
-    ///   not attribute to a text. `redacted_entity_counts` does not count
-    ///   these spans. What the same check could mask is an entry of its
-    ///   own (`masked`).
+    ///   call, a tool name, signed reasoning, …), or one that cannot be
+    ///   attributed to a text (the service does not say where, or the
+    ///   rewrite of a streamed window does not line up with its text).
+    ///   `redacted_entity_counts` does not count these spans. What the same
+    ///   check could mask is an entry of its own (`masked`).
     pub action: String,
     /// Why the check was unavailable, on `blocked_unavailable` only: a
     /// short, bounded cause such as `lakera_timeout` or

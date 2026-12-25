@@ -949,6 +949,8 @@ impl SegmentsOutcome {
     /// The same for one window of a streamed response: a text whose rewrite
     /// does not align with it ([`align_rewrite`]) goes out as it was, since
     /// the relay cannot tell which bytes it still holds the rewrite is of.
+    /// A value in the part of the window that stays held is read again, so it
+    /// can be reported here and then be masked.
     pub fn release_unaligned(self, texts: &[String]) -> Self {
         self.release_unless(texts, |i, new| align_rewrite(&texts[i], new).is_some())
     }

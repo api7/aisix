@@ -1646,8 +1646,8 @@ async fn fold_segments(
 /// `outcome` of one window of a streamed response, `texts`, as the relay can
 /// apply it ([`SegmentsOutcome::release_unaligned`]). A mask with a slot count
 /// other than the texts' says nothing about them: the check did not work, and
-/// the window is refused. Every kind turns such an answer of its service or
-/// script into a failure of its own first, under its fail policy.
+/// the window is refused. No kind hands one on: `custom` turns it into a failure
+/// of its own, under its fail policy, and the others answer text by text.
 pub(crate) fn settle_window(outcome: SegmentsOutcome, texts: &[String]) -> SegmentsOutcome {
     let drifted = outcome
         .masked
@@ -1719,8 +1719,6 @@ mod tests {
     use crate::{KeywordBlocklist, KeywordRule};
     use aisix_gateway::{ChatMessage, FinishReason, Role, UsageStats};
 
-    /// Each output member of a window chain keeps its own window; one that
-    /// holds nothing observes on the folded window and vouches for nothing.
     /// A window's text with a rewrite that does not align goes out as it was
     /// beside one that does; another number of texts is no answer at all.
     #[test]
@@ -1739,6 +1737,8 @@ mod tests {
         assert!(out.verdict.is_block() && out.masked.is_none());
     }
 
+    /// Each output member of a window chain keeps its own window; one that
+    /// holds nothing observes on the folded window and vouches for nothing.
     #[test]
     fn window_members_keep_their_own_windows() {
         struct Policy(StreamOutputPolicy);
