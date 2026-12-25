@@ -221,6 +221,8 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
       await guard(`rme-in-${kind}`, "input", services.row(kind), [`embeddings-${kind}`]);
       await guard(`rme-out-${kind}`, "output", services.row(kind), [`transcript-${kind}`]);
     }
+    await model("unnamed-in");
+    await guard("rme-unnamed-in", "input", services.row("presidio"), ["unnamed-in"]);
     await model("transcript-pii");
     await guard(
       "rme-out-pii", "output", { kind: "pii", detectors: [{ type: "email", action: "mask" }] }, ["transcript-pii"],
@@ -445,6 +447,16 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     const found = hits(log, "guardrail_enforced_hits");
     expect(found.map(({ hook, action }) => ({ hook, action }))).toEqual([{ hook: "output", action: "mask_unsupported" }]);
     expect(found[0]!.counts!.custom).toBeGreaterThan(0);
+  });
+
+  test("a native request is sent as masked when the service names nothing", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const text = `${TEXT} ${UNNAMED_WORD}`;
+    const contents = [{ role: "user", parts: [{ text }] }];
+    const res = await post("/v1beta/models/unnamed-in:generateContent", JSON.stringify({ contents }));
+    expect(res.status, res.text).toBe(200);
+    expect(res.sent[0]).toContain("<EMAIL_ADDRESS>");
+    expect(res.sent[0]).not.toContain(EMAIL);
   });
 
   test("each masked value is counted, not each text or call", async (ctx) => {

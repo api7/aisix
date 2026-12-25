@@ -1849,6 +1849,8 @@ async fn dispatch(
     // model the check pass just read from `req.model` is taken first.
     let addressed_model = req.model.clone();
     let signed_reasoning = crate::redact::chat_signed_reasoning_texts(req);
+    // Not read off the counts: a service may rewrite without naming anything.
+    let mut native_rewritten = false;
     let input_verdict = crate::redact::moderate_body_scanning(
         resolved_chain.as_ref(),
         crate::redact::Direction::Input,
@@ -1858,7 +1860,11 @@ async fn dispatch(
         monitor_hits_out,
         signed_reasoning,
         |g| match &mut native_body {
-            Some(raw) => gemini::redact(g, raw),
+            Some(raw) => {
+                let counts = gemini::redact(g, raw);
+                native_rewritten |= !counts.is_empty();
+                counts
+            }
             None => crate::redact::redact_chat_format(g, req),
         },
     )
@@ -1912,8 +1918,10 @@ async fn dispatch(
     // dispatch all see the masked text, so the matched values never leave
     // the gateway.
     if let Some(raw) = native_body.as_mut() {
-        crate::redact::merge_counts(redactions_out, gemini::redact(resolved_chain.as_ref(), raw));
-        if !redactions_out.is_empty() {
+        let counts = gemini::redact(resolved_chain.as_ref(), raw);
+        native_rewritten |= !counts.is_empty();
+        crate::redact::merge_counts(redactions_out, counts);
+        if native_rewritten {
             *req = gemini::translate(&req.model, req.is_streaming(), raw).map_err(&with_model)?;
         }
     } else {

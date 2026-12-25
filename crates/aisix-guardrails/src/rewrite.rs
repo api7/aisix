@@ -116,23 +116,21 @@ pub fn align_tokens(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>>
             t[tokens.start].start..t[tokens.end - 1].end
         }
     };
-    let spans = |runs: Vec<(usize, usize, usize)>| {
-        let (mut ai, mut bi) = (0, 0);
-        let mut spans = Vec::new();
-        for (x, y, len) in runs.into_iter().chain([(a.len(), b.len(), 0)]) {
+    // The edits between the tokens `kept` from `start` to `end`.
+    let edits = |kept: &[Pair], start: Pair, end: Pair| {
+        let (mut ai, mut bi) = start;
+        let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for &(x, y) in kept.iter().chain([&end]) {
             if x > ai || y > bi {
-                spans.push(RewriteSpan {
-                    from: bytes(&a, original.len(), ai..x),
-                    to: bytes(&b, rewritten.len(), bi..y),
-                });
+                out.push((ai..x, bi..y));
             }
-            (ai, bi) = (x + len, y + len);
+            (ai, bi) = (x + 1, y + 1);
         }
-        spans
+        out
     };
     let mut ta: Vec<&str> = a.iter().map(|r| &original[r.clone()]).collect();
     let mut tb: Vec<&str> = b.iter().map(|r| &rewritten[r.clone()]).collect();
-    let early = spans(equal_runs(&ta, &tb)?);
+    let early = pairs(equal_runs(&ta, &tb)?);
     ta.reverse();
     tb.reverse();
     let mut runs = equal_runs(&ta, &tb)?;
@@ -141,18 +139,48 @@ pub fn align_tokens(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>>
         *x = a.len() - *x - *len;
         *y = b.len() - *y - *len;
     }
-    let late = spans(runs);
+    let late = pairs(runs);
     // A token said twice can be kept early or late. A mask replaces a value,
-    // so the reading that adds and removes the least is the right one.
-    let cost = |spans: &[RewriteSpan]| {
-        let added = spans.iter().filter(|s| s.from.is_empty()).count();
-        (added, spans.len())
+    // so between two tokens both readings keep, the one that adds and removes
+    // the least is the right one.
+    let cost = |edits: &[(Range<usize>, Range<usize>)]| {
+        let added = edits.iter().filter(|(from, _)| from.is_empty()).count();
+        (added, edits.len())
     };
-    Some(if cost(&early) <= cost(&late) {
-        early
-    } else {
-        late
-    })
+    let mut spans = Vec::new();
+    let (mut e, mut l, mut start) = (0, 0, (0, 0));
+    let whole = (a.len(), b.len());
+    loop {
+        let both = early[e..]
+            .iter()
+            .find(|p| late[l..].binary_search(p).is_ok());
+        let end = both.copied().unwrap_or(whole);
+        let e_end = e + early[e..].partition_point(|p| *p < end);
+        let l_end = l + late[l..].partition_point(|p| *p < end);
+        let by_early = edits(&early[e..e_end], start, end);
+        let by_late = edits(&late[l..l_end], start, end);
+        let best = if cost(&by_early) <= cost(&by_late) {
+            by_early
+        } else {
+            by_late
+        };
+        spans.extend(best.into_iter().map(|(from, to)| RewriteSpan {
+            from: bytes(&a, original.len(), from),
+            to: bytes(&b, rewritten.len(), to),
+        }));
+        if both.is_none() {
+            return Some(spans);
+        }
+        (e, l, start) = (e_end + 1, l_end + 1, (end.0 + 1, end.1 + 1));
+    }
+}
+
+/// The places in two texts of one token both have.
+type Pair = (usize, usize);
+
+fn pairs(runs: Vec<(usize, usize, usize)>) -> Vec<Pair> {
+    let pairs = |(x, y, len)| (0..len).map(move |i| (x + i, y + i));
+    runs.into_iter().flat_map(pairs).collect()
 }
 
 /// Runs of letters and digits, and every other character but whitespace on
@@ -290,6 +318,11 @@ mod tests {
         let masked = [pair("Al Lee", "[P]")];
         assert_eq!(changed("Al Lee Al", "[P] Al"), masked);
         assert_eq!(changed("Al Al Lee", "Al [P]"), masked);
+        let twice = [masked[0].clone(), masked[0].clone()];
+        assert_eq!(
+            changed("Al Al Lee and Al Lee Al", "Al [P] and [P] Al"),
+            twice
+        );
     }
 
     #[test]

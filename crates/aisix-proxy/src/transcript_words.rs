@@ -45,16 +45,20 @@ pub(crate) fn follow(json: &mut Value, before: &Texts) {
     // whole text shows it.
     if let (Some(old), Some(new)) = (&before.text, &after.text) {
         if old != new {
-            if let Some(carried) = carry(old, new, &before.segments) {
-                if let Some(Value::Array(segments)) = json.get_mut("segments") {
-                    for ((segment, carried), old) in
-                        segments.iter_mut().zip(carried).zip(&before.segments)
-                    {
-                        if carried != *old {
-                            segment["text"] = Value::String(carried);
+            match carry(old, new, &before.segments) {
+                Some(carried) => {
+                    if let Some(Value::Array(segments)) = json.get_mut("segments") {
+                        for (i, (segment, carried)) in segments.iter_mut().zip(carried).enumerate()
+                        {
+                            let (old, own) = (&before.segments[i], &after.segments[i]);
+                            if carried != *old && carried != *own {
+                                segment["text"] = Value::String(both(old, own, &carried));
+                            }
                         }
                     }
                 }
+                None if follows(old, new, &before.segments, &after.segments) => {}
+                None => empty(json, "segments"),
             }
         }
     }
@@ -82,6 +86,57 @@ pub(crate) fn follow(json: &mut Value, before: &Texts) {
     if sources.iter().any(|(old, new)| old != new) {
         follow_words(json, &sources);
     }
+}
+
+/// Whether segments that cannot be compared with the text word by word were
+/// masked as it was: they say it now, or lost the same values.
+fn follows(old: &str, new: &str, before: &[String], after: &[String]) -> bool {
+    let lost = |old: &str, new: &str| -> Option<String> {
+        let spans = align_tokens(old, new)?;
+        let lost = spans.into_iter().flat_map(|s| old[s.from].chars());
+        Some(lost.filter(|c| c.is_alphanumeric()).collect())
+    };
+    locate(new, after).is_some()
+        || lost(old, new).is_some_and(|text| {
+            lost(&before.join("\n"), &after.join("\n")).is_some_and(|segments| segments == text)
+        })
+}
+
+/// `old`, a segment's text, with what its own check masked (`own`) and what
+/// the check of the whole text did (`carried`). Empty when they cannot be put
+/// together.
+fn both(old: &str, own: &str, carried: &str) -> String {
+    if own == old {
+        return carried.to_owned();
+    }
+    (|| {
+        let theirs = align_tokens(old, carried)?;
+        let mut all: Vec<(RewriteSpan, &str)> = Vec::new();
+        for span in align_tokens(old, own)? {
+            let inside =
+                |t: &RewriteSpan| t.from.start <= span.from.start && span.from.end <= t.from.end;
+            let apart =
+                |t: &RewriteSpan| t.from.end <= span.from.start || span.from.end <= t.from.start;
+            if theirs.iter().any(inside) {
+                continue;
+            }
+            if !theirs.iter().all(apart) {
+                return None;
+            }
+            all.push((span, own));
+        }
+        all.extend(theirs.into_iter().map(|s| (s, carried)));
+        all.sort_by_key(|(s, _)| (s.from.start, s.from.end));
+        let (mut out, mut at) = (String::new(), 0);
+        for (span, source) in all {
+            out.push_str(&old[at..span.from.start]);
+            out.push_str(&source[span.to]);
+            at = span.from.end;
+        }
+        out.push_str(&old[at..]);
+        Some(out)
+    })()
+    .unwrap_or_default()
 }
 
 fn empty(at: &mut Value, key: &str) {
@@ -452,6 +507,56 @@ mod tests {
         );
         assert_eq!(masked("[P] is in Rome", json!({"0": "Al"})), json!([]));
         assert_eq!(masked("[P] is in Rome", Value::Null), Value::Null);
+    }
+
+    /// The segments of `texts`, after a check that rewrote the text and the
+    /// segments to `text` and `own`.
+    fn segments_of(old: &str, texts: &[&str], text: &str, own: &[&str]) -> Value {
+        let list = |texts: &[&str]| -> Value {
+            texts
+                .iter()
+                .map(|t| json!({"text": t, "tokens": [1]}))
+                .collect()
+        };
+        let mut body = json!({"text": old, "segments": list(texts)});
+        let before = Texts::of(&body);
+        body["text"] = json!(text);
+        body["segments"] = list(own);
+        follow(&mut body, &before);
+        let segments = body["segments"].as_array().unwrap();
+        segments.iter().map(|s| s["text"].clone()).collect()
+    }
+
+    /// A value across two segments is not left in them because they do not say
+    /// the text the same way; those that were masked as the text was stay.
+    #[test]
+    fn segments_that_cannot_follow_are_emptied() {
+        let old = "card 4111 1111 1111 1111 ok bye";
+        let texts = ["card 4111 1111", "1111 1111 okay", "bye"];
+        let segments = |text: &str, own: &[&str]| segments_of(old, &texts, text, own);
+        assert_eq!(segments("card [CARD] ok bye", &texts), json!([]));
+        assert_eq!(
+            segments(
+                "card 4111 1111 1111 1111 ok [X]",
+                &[texts[0], texts[1], "[X]"]
+            ),
+            json!(["card 4111 1111", "1111 1111 okay", "[X]"])
+        );
+    }
+
+    #[test]
+    fn a_segment_keeps_what_its_own_check_masked() {
+        let old = "Ask Ann or Bob Lee now";
+        let one = |text: &str, own: &str| segments_of(old, &[old], text, &[own]);
+        assert_eq!(
+            one("Ask Ann or [P] now", "Ask [P] or Bob Lee now"),
+            json!(["Ask [P] or [P] now"])
+        );
+        assert_eq!(
+            one("Ask Ann or [P] now", "Ask Ann or Bob [L] now"),
+            json!(["Ask Ann or [P] now"])
+        );
+        assert_eq!(one("Ask Ann or [P] now", "Ask Ann or Bob [L]"), json!([""]));
     }
 
     /// Without a whole text, the segments are what the words repeat.

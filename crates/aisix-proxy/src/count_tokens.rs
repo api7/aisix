@@ -576,6 +576,8 @@ async fn screen_input(
         Payload::Responses(_) => Vec::new(),
         Payload::Gemini(chat) => crate::redact::chat_signed_reasoning_texts(chat),
     };
+    // Not read off the counts: a service may rewrite without naming anything.
+    let mut rewritten = false;
     let verdict = crate::redact::moderate_body_scanning(
         &chain,
         crate::redact::Direction::Input,
@@ -584,7 +586,11 @@ async fn screen_input(
         &mut screening.redactions,
         &mut screening.monitor_hits,
         signed_reasoning,
-        |g| request.redact(g),
+        |g| {
+            let counts = request.redact(g);
+            rewritten |= !counts.is_empty();
+            counts
+        },
     )
     .await;
     if let aisix_guardrails::GuardrailVerdict::Block {
@@ -616,8 +622,10 @@ async fn screen_input(
     }
     // Merged, not discarded: the generation endpoints merge the same pass
     // into the counts their events report (#932).
-    crate::redact::merge_counts(&mut screening.redactions, request.redact(&chain));
-    if !screening.redactions.is_empty() {
+    let counts = request.redact(&chain);
+    rewritten |= !counts.is_empty();
+    crate::redact::merge_counts(&mut screening.redactions, counts);
+    if rewritten {
         request.retranslate()?;
     }
     Ok(())
