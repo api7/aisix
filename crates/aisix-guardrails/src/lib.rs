@@ -934,7 +934,7 @@ impl SegmentsOutcome {
 }
 
 /// What enforcement can do with one [`ScanSegment`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentRole {
     /// A slot the mask pass rewrites in place.
     Rewritable,
@@ -965,7 +965,7 @@ pub struct SegmentMark {
 /// mask enumerates it. The local kinds (`keyword`, `pii`) judge each
 /// segment on its own, so a block, a monitor-mode `would_mask` and an
 /// enforced mask all see the same text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScanSegment {
     pub text: String,
     pub role: SegmentRole,

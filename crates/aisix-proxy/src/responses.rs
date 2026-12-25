@@ -3822,6 +3822,8 @@ impl SseTextCapture {
 struct EventSegments {
     deltas: crate::sse_window::ScanText,
     rest: Vec<aisix_guardrails::ScanSegment>,
+    /// What `rest` holds, to add each once.
+    known: std::collections::HashSet<aisix_guardrails::ScanSegment>,
 }
 
 impl EventSegments {
@@ -3841,7 +3843,7 @@ impl EventSegments {
                 &mut crate::redact::RedactionCounts::new(),
             )
         }) {
-            if !self.rest.contains(&s) {
+            if self.known.insert(s.clone()) {
                 self.rest.push(s);
             }
         }
