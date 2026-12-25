@@ -362,8 +362,8 @@ describe("passthrough route meters rerank and DashScope native bodies", () => {
       operation: "passthrough",
     });
     // The body's model name is the caller's text, so no series carries it.
-    const scraped = await (await fetch(app.metricsUrl)).text();
-    expect(scraped).toContain("aisix_");
+    const scraped = JSON.stringify(await scrapeMetrics(app.metricsUrl));
+    expect(scraped).toContain("unresolved");
     expect(scraped).not.toContain("segmenter-large");
     expect(scraped).not.toContain("nemotron-3.5-rerank-8b");
 
