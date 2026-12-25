@@ -128,6 +128,10 @@ pub enum PromptInput {
     AnthropicWire(bytes::Bytes),
     /// Outbound Chat Completions bytes with the same deferred parsing.
     ChatWire(bytes::Bytes),
+    /// The `prompt` of a `/v1/completions` request.
+    Completions(Option<Value>),
+    /// Outbound `/v1/completions` bytes with the same deferred parsing.
+    CompletionsWire(bytes::Bytes),
 }
 
 /// Prompt shape + the model name that selects the tokenizer encoding.
@@ -175,6 +179,13 @@ impl Estimator {
             PromptInput::ChatWire(wire) => serde_json::from_slice(wire)
                 .map(|req| count_chat_prompt(bpe, &req))
                 .unwrap_or(0),
+            PromptInput::Completions(prompt) => {
+                crate::completions::count_completion_prompt(&self.model, prompt.as_ref())
+            }
+            PromptInput::CompletionsWire(wire) => crate::completions::count_completion_prompt(
+                &self.model,
+                crate::util::outbound_value(wire).get("prompt"),
+            ),
         }
     }
 
@@ -200,9 +211,11 @@ impl Estimator {
             PromptInput::Anthropic(body) | PromptInput::Responses(body) => {
                 serialized_bytes_bound(body)
             }
+            PromptInput::Completions(prompt) => serialized_bytes_bound(prompt),
             PromptInput::ResponsesWire(wire)
             | PromptInput::AnthropicWire(wire)
-            | PromptInput::ChatWire(wire) => wire.len(),
+            | PromptInput::ChatWire(wire)
+            | PromptInput::CompletionsWire(wire) => wire.len(),
         }
     }
 }
@@ -546,6 +559,83 @@ pub(crate) async fn fill_missing_recorded(
     .await
 }
 
+/// What a typed endpoint records off an upstream answer, for a passthrough
+/// route that relays the same protocol: the route hands the answer to the
+/// endpoint's own code and records what comes back.
+#[derive(Debug, Default)]
+pub(crate) struct AnswerRecord {
+    pub usage: aisix_gateway::chat::UsageStats,
+    /// The tokens the endpoint charges its token limits for this answer.
+    pub charged_tokens: u64,
+    pub usage_estimated: bool,
+    pub estimated_counts: aisix_obs::EstimatedCounts,
+    pub provider_request_id: String,
+    pub provider_model_version: String,
+    pub finish_reason: String,
+    pub service_tier: Option<String>,
+}
+
+impl AnswerRecord {
+    /// `usage` with what the estimate filled in place.
+    pub(crate) fn filled(
+        usage: aisix_gateway::chat::UsageStats,
+        filled: &Filled,
+        charged_tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Self {
+        let usage = aisix_gateway::chat::UsageStats {
+            prompt_tokens: filled.prompt_tokens,
+            completion_tokens: filled.completion_tokens,
+            ..usage
+        };
+        Self {
+            charged_tokens: charged_tokens(&usage),
+            usage,
+            usage_estimated: filled.estimated,
+            estimated_counts: filled.counts,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a relayed buffered answer's missing counts are estimated from, and
+/// the reservation they are charged to if the caller leaves during the count.
+#[derive(Clone, Copy)]
+pub(crate) struct RelayedCall<'a> {
+    pub model: &'a str,
+    pub request: &'a bytes::Bytes,
+    pub limiter: &'a std::sync::Arc<aisix_ratelimit::Limiter>,
+    pub reservation: &'a aisix_ratelimit::MultiReservation,
+    pub attempt_started: std::time::Instant,
+}
+
+impl RelayedCall<'_> {
+    pub(crate) fn rate(
+        &self,
+        tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Option<RateCommit> {
+        RateCommit::new(self.limiter, [Some(self.reservation)], tokens)
+    }
+}
+
+/// A typed streaming endpoint's own reading of its upstream's events, for a
+/// passthrough route that relays the same protocol.
+#[async_trait::async_trait]
+pub(crate) trait StreamReader: Send {
+    /// Fold one event in; `false` when it is not one of the protocol's.
+    fn observe(&mut self, event: &Value) -> bool;
+
+    /// Whether the events so far reported a token count.
+    fn reported(&self) -> bool;
+
+    /// Count the estimate ahead (see [`CountedAhead`]). `delivered` as in
+    /// [`Self::settle`].
+    async fn count_ahead(&mut self, delivered: bool);
+
+    /// The stream's record. `delivered` is whether the client was sent
+    /// anything; `estimate` whether missing counts may be estimated.
+    fn settle(self: Box<Self>, delivered: bool, estimate: bool) -> AnswerRecord;
+}
+
 /// A count made ahead of the moment it is needed, keyed by the inputs it
 /// was made from. A stream counts before it releases its terminal frame: a
 /// client that closes as soon as it reads that frame drops the stream there,
@@ -627,6 +717,11 @@ pub struct StreamEstimate {
 }
 
 impl StreamEstimate {
+    /// Leave every missing count missing.
+    pub fn disable(&mut self) {
+        self.estimator = None;
+    }
+
     pub fn new(estimator: Option<Estimator>) -> Self {
         Self {
             estimator,

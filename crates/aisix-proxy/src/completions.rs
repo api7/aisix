@@ -623,83 +623,21 @@ async fn dispatch(
             let provider_request_id = crate::usage_attr::provider_response_id(&resp_json);
             let usage = {
                 let mut u = extract_completion_usage(&resp_json).unwrap_or_default();
-                let prompt_missing = u.usage_reported.prompt_tokens(u.prompt_tokens).is_none();
-                let completion_missing = u
-                    .usage_reported
-                    .completion_tokens(u.completion_tokens)
-                    .is_none();
-                if prompt_missing || completion_missing {
-                    // Counted off the request worker unless the text is small.
-                    let est_model = model.upstream_model().unwrap_or("unknown").to_owned();
-                    let prompt = prompt_missing.then(|| body.get("prompt").cloned());
-                    let output = completion_missing.then(|| completion_output_text(&resp_json));
-                    let text_bytes = prompt
-                        .as_ref()
-                        .map_or(0, crate::estimate_pool::serialized_bytes_bound)
-                        .saturating_add(output.as_ref().map_or(0, String::len));
-                    let upstream = UsageStats {
-                        cached_prompt_tokens: u.cached_prompt_tokens,
-                        cache_write_tokens: u.cache_write_tokens,
-                        cache_creation_ttl: u.cache_write_ttl,
-                        modality: u.modality,
-                        reasoning_tokens: u.reasoning_tokens,
-                        upstream_total_tokens: u.upstream_total_tokens,
-                        ..UsageStats::new(u.prompt_tokens, u.completion_tokens)
-                    };
-                    let (prompt_n, completion_n) = crate::token_estimate::run_recorded_on_cancel(
-                        text_bytes,
-                        move || {
-                            (
-                                prompt
-                                    .as_ref()
-                                    .map(|p| count_completion_prompt(&est_model, p.as_ref())),
-                                output
-                                    .as_deref()
-                                    .map(|o| crate::token_estimate::count_text(&est_model, o)),
-                            )
-                        },
-                        move |(prompt_n, completion_n): (Option<u32>, Option<u32>)| {
-                            let mut usage = upstream;
-                            let mut estimated_counts = aisix_obs::EstimatedCounts::default();
-                            if let Some(n) = prompt_n.filter(|n| *n > 0) {
-                                usage.prompt_tokens = n;
-                                estimated_counts.prompt = true;
-                            }
-                            if let Some(n) = completion_n.filter(|n| *n > 0) {
-                                usage.completion_tokens = n;
-                                estimated_counts.completion = true;
-                            }
-                            crate::token_estimate::CancelledUsage {
-                                usage,
-                                usage_estimated: estimated_counts.prompt
-                                    || estimated_counts.completion,
-                                estimated_counts,
-                                answered_after_ms: None,
-                            }
-                        },
-                        || {
-                            crate::token_estimate::RateCommit::new(
-                                &state.limiter,
-                                [Some(&reservation)],
-                                |usage| {
-                                    u64::from(usage.prompt_tokens)
-                                        + u64::from(usage.completion_tokens)
-                                },
-                            )
-                        },
-                    )
-                    .await;
-                    if let Some(n) = prompt_n.filter(|n| *n > 0) {
-                        u.prompt_tokens = n;
-                        u.usage_estimated = true;
-                        u.estimated_counts.prompt = true;
-                    }
-                    if let Some(n) = completion_n.filter(|n| *n > 0) {
-                        u.completion_tokens = n;
-                        u.usage_estimated = true;
-                        u.estimated_counts.completion = true;
-                    }
-                }
+                fill_missing_completion_usage(
+                    &mut u,
+                    model.upstream_model().unwrap_or("unknown"),
+                    || crate::token_estimate::PromptInput::Completions(body.get("prompt").cloned()),
+                    &resp_json,
+                    || {
+                        crate::token_estimate::RateCommit::new(
+                            &state.limiter,
+                            [Some(&reservation)],
+                            completion_committed_tokens,
+                        )
+                    },
+                    None,
+                )
+                .await;
                 Some(u)
             };
             // #911 [21]: commit the actual token cost so TPM/TPD is enforced
@@ -711,7 +649,7 @@ async fn dispatch(
                 .as_ref()
                 .map_or(aisix_ratelimit::TokenCharge::NONE, |u| {
                     aisix_ratelimit::TokenCharge::new(
-                        u64::from(u.prompt_tokens) + u64::from(u.completion_tokens),
+                        completion_committed_tokens(&u.usage_stats()),
                         u.usage_estimated,
                     )
                 });
@@ -947,27 +885,196 @@ fn extract_completion_usage(body: &Value) -> Option<CompletionUsage> {
     })
 }
 
-/// [`extract_completion_usage`] as `UsageStats`: this endpoint's own reading
-/// of a completions body, shared with passthrough routes relaying the same
-/// envelope so the two cannot record one upstream reply differently.
-pub(crate) fn completion_usage_stats(body: &Value) -> Option<UsageStats> {
-    let u = extract_completion_usage(body).filter(|u| u.usage_reported.prompt)?;
-    Some(UsageStats {
-        cached_prompt_tokens: u.cached_prompt_tokens,
-        cache_write_tokens: u.cache_write_tokens,
-        cache_creation_ttl: u.cache_write_ttl,
-        modality: u.modality,
-        reasoning_tokens: u.reasoning_tokens,
-        upstream_total_tokens: u.upstream_total_tokens,
-        ..UsageStats::new(u.prompt_tokens, u.completion_tokens)
-    })
+impl CompletionUsage {
+    fn usage_stats(&self) -> UsageStats {
+        UsageStats {
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            cache_creation_ttl: self.cache_write_ttl,
+            modality: self.modality,
+            reasoning_tokens: self.reasoning_tokens,
+            upstream_total_tokens: self.upstream_total_tokens,
+            reported: self.usage_reported,
+            ..UsageStats::new(self.prompt_tokens, self.completion_tokens)
+        }
+    }
+}
+
+/// The token cost a `/v1/completions` call commits to its rate-limit layers.
+fn completion_committed_tokens(usage: &UsageStats) -> u64 {
+    u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens)
+}
+
+/// Token-estimation fallback (AISIX-Cloud#1074): fill the counts the
+/// upstream left out of `answer`'s usage. Counted off the request worker
+/// unless the text is small.
+async fn fill_missing_completion_usage(
+    u: &mut CompletionUsage,
+    upstream_model: &str,
+    prompt: impl FnOnce() -> crate::token_estimate::PromptInput,
+    answer: &Value,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
+) {
+    let stats = u.usage_stats();
+    if stats.reported_prompt_tokens().is_some() && stats.reported_completion_tokens().is_some() {
+        return;
+    }
+    let filled = crate::token_estimate::fill_missing_recorded(
+        crate::token_estimate::Estimator::new(upstream_model, prompt()),
+        stats,
+        Some(completion_output_text(answer)),
+        rate,
+        attempt_started,
+    )
+    .await;
+    if filled.estimated {
+        u.prompt_tokens = filled.prompt_tokens;
+        u.completion_tokens = filled.completion_tokens;
+        u.usage_estimated = true;
+        u.estimated_counts = filled.counts;
+    }
+}
+
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    let mut u = extract_completion_usage(answer).unwrap_or_default();
+    if let Some(call) = call {
+        fill_missing_completion_usage(
+            &mut u,
+            call.model,
+            || crate::token_estimate::PromptInput::CompletionsWire(call.request.clone()),
+            answer,
+            || call.rate(completion_committed_tokens),
+            Some(call.attempt_started),
+        )
+        .await;
+    }
+    let usage = u.usage_stats();
+    crate::token_estimate::AnswerRecord {
+        charged_tokens: completion_committed_tokens(&usage),
+        usage,
+        usage_estimated: u.usage_estimated,
+        estimated_counts: u.estimated_counts,
+        provider_request_id: crate::usage_attr::provider_response_id(answer),
+        ..Default::default()
+    }
+}
+
+/// This endpoint's reading of a streamed answer a passthrough route relays.
+/// `/v1/completions` serves no stream itself: each chunk is read as the
+/// buffered answer it is a part of.
+pub(crate) struct CompletionStreamReader {
+    usage: Option<UsageStats>,
+    output: String,
+    provider_request_id: String,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl CompletionStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::CompletionsWire(request);
+        Self {
+            usage: None,
+            output: String::new(),
+            provider_request_id: String::new(),
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+
+    fn estimate_inputs<'a>(
+        usage: Option<&UsageStats>,
+        output: &'a str,
+        delivered: bool,
+    ) -> crate::token_estimate::EstimateInputs<'a> {
+        crate::token_estimate::EstimateInputs {
+            upstream_prompt: usage.and_then(UsageStats::reported_prompt_tokens),
+            upstream_completion: usage.and_then(UsageStats::reported_completion_tokens),
+            output: delivered.then_some(output),
+            // The output buffer only grows: its length identifies it.
+            output_revision: 0,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for CompletionStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        if let Some(u) = extract_completion_usage(event).map(|u| u.usage_stats()) {
+            self.usage = Some(match &self.usage {
+                Some(seen) => seen.max_fieldwise(&u),
+                None => u,
+            });
+        }
+        if event.get("choices").and_then(Value::as_array).is_none() {
+            return false;
+        }
+        let id = crate::usage_attr::provider_response_id(event);
+        if !id.is_empty() {
+            self.provider_request_id = id;
+        }
+        crate::token_estimate::push_capped(&mut self.output, &completion_output_text(event));
+        true
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.as_ref().is_some_and(|u| {
+            u.reported_prompt_tokens().is_some() || u.reported_completion_tokens().is_some()
+        })
+    }
+
+    async fn count_ahead(&mut self, delivered: bool) {
+        let inputs = Self::estimate_inputs(self.usage.as_ref(), &self.output, delivered);
+        self.estimate.count_ahead(inputs).await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        // A client that received nothing is billed the prompt alone, as on
+        // the other streams.
+        if let Some(usage) = self.usage.as_mut().filter(|_| !delivered) {
+            usage.completion_tokens = 0;
+            usage.reasoning_tokens = 0;
+            usage.upstream_total_tokens = 0;
+            usage.total_tokens = usage.prompt_tokens;
+        }
+        let inputs = Self::estimate_inputs(self.usage.as_ref(), &self.output, delivered);
+        let filled = self.estimate.fill(inputs);
+        let usage = self.usage.unwrap_or_default();
+        let filled = filled.unwrap_or_else(|| {
+            crate::token_estimate::Filled::reported(
+                Some(usage.prompt_tokens),
+                Some(usage.completion_tokens),
+            )
+        });
+        crate::token_estimate::AnswerRecord {
+            provider_request_id: self.provider_request_id,
+            ..crate::token_estimate::AnswerRecord::filled(
+                usage,
+                &filled,
+                completion_committed_tokens,
+            )
+        }
+    }
 }
 
 /// Count the legacy /v1/completions `prompt` for the token-estimation
 /// fallback (AISIX-Cloud#1074): a plain string, an array of strings, an
 /// array of token ids (exact count), or an array of token-id arrays.
 /// Plain-text counting — the legacy surface has no message overhead.
-fn count_completion_prompt(model: &str, prompt: Option<&Value>) -> u32 {
+pub(crate) fn count_completion_prompt(model: &str, prompt: Option<&Value>) -> u32 {
     match prompt {
         Some(Value::String(s)) => crate::token_estimate::count_text(model, s),
         Some(Value::Array(items)) => items.iter().fold(0u32, |acc, item| {

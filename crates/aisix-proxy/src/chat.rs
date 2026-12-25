@@ -1322,8 +1322,9 @@ pub(crate) fn estimation_output_text(resp: &aisix_gateway::ChatResponse) -> Stri
 async fn estimate_missing_chat_usage(
     resp: &aisix_gateway::ChatResponse,
     upstream_model: &str,
-    req: &ChatFormat,
+    prompt: impl FnOnce() -> crate::token_estimate::PromptInput,
     rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
 ) -> crate::token_estimate::Filled {
     let (p, c) = (
         resp.usage.reported_prompt_tokens(),
@@ -1334,19 +1335,83 @@ async fn estimate_missing_chat_usage(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::headroom::final_prompt(|| {
-            crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
-        }),
+        crate::headroom::final_prompt(prompt),
     );
     crate::token_estimate::fill_missing_recorded(
         est,
         resp.usage.clone(),
         Some(estimation_output_text(resp)),
         rate,
-        // The winning attempt is already settled.
-        None,
+        attempt_started,
     )
     .await
+}
+
+/// `answer` with an empty string for an `id` or `model` that is missing or
+/// null, which a passthrough route relays all the same. `None` when both are
+/// there.
+fn with_unnamed_fields(answer: &serde_json::Value) -> Option<serde_json::Value> {
+    let fields = answer.as_object()?;
+    let unnamed = ["id", "model"].map(|k| (k, fields.get(k).is_none_or(|v| v.is_null())));
+    if !unnamed.iter().any(|(_, unnamed)| *unnamed) {
+        return None;
+    }
+    let mut answer = answer.clone();
+    for (key, _) in unnamed.iter().filter(|(_, unnamed)| *unnamed) {
+        answer[*key] = "".into();
+    }
+    Some(answer)
+}
+
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing. A body the
+/// endpoint could not decode records the usage it reports alone.
+pub(crate) async fn read_relayed_answer(
+    answer: &serde_json::Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    use aisix_provider_openai::wire;
+    use serde::Deserialize as _;
+    let decoded = wire::OpenAiResponse::deserialize(answer);
+    let decoded = decoded.or_else(|e| match with_unnamed_fields(answer) {
+        Some(answer) => wire::OpenAiResponse::deserialize(&answer),
+        None => Err(e),
+    });
+    let Ok(resp) = decoded.map(wire::response_into_chat_response) else {
+        let usage = answer
+            .get("usage")
+            .and_then(|u| wire::OpenAiUsage::deserialize(u).ok())
+            .map(wire::into_usage)
+            .unwrap_or_default();
+        return crate::token_estimate::AnswerRecord {
+            charged_tokens: chat_committed_tokens(&usage),
+            usage,
+            ..Default::default()
+        };
+    };
+    let filled = match call {
+        Some(call) => {
+            estimate_missing_chat_usage(
+                &resp,
+                call.model,
+                || crate::token_estimate::PromptInput::ChatWire(call.request.clone()),
+                || call.rate(chat_committed_tokens),
+                Some(call.attempt_started),
+            )
+            .await
+        }
+        None => crate::token_estimate::Filled::reported(
+            Some(resp.usage.prompt_tokens),
+            Some(resp.usage.completion_tokens),
+        ),
+    };
+    crate::token_estimate::AnswerRecord {
+        provider_request_id: crate::usage_attr::sanitize_provider_response_id(&resp.id),
+        provider_model_version: resp.model,
+        finish_reason: finish_reason_label(&resp.finish_reason),
+        service_tier: resp.service_tier.map(|t| t.as_str().to_owned()),
+        ..crate::token_estimate::AnswerRecord::filled(resp.usage, &filled, chat_committed_tokens)
+    }
 }
 
 /// Carry the locally-estimated counters onto the response body the client
@@ -3601,13 +3666,20 @@ async fn dispatch(
         completion_tokens: completion_tokens_u32,
         estimated: usage_estimated,
         counts: estimated_counts,
-    } = estimate_missing_chat_usage(&upstream, &upstream_model, req, || {
-        crate::token_estimate::RateCommit::new(
-            &state.limiter,
-            [Some(&reservation), won_member_reservation.as_ref()],
-            chat_committed_tokens,
-        )
-    })
+    } = estimate_missing_chat_usage(
+        &upstream,
+        &upstream_model,
+        || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        || {
+            crate::token_estimate::RateCommit::new(
+                &state.limiter,
+                [Some(&reservation), won_member_reservation.as_ref()],
+                chat_committed_tokens,
+            )
+        },
+        // The winning attempt is already settled.
+        None,
+    )
     .await;
     let prompt = prompt_tokens_u32 as u64;
     let completion = completion_tokens_u32 as u64;
@@ -5666,6 +5738,81 @@ struct StreamCompletion {
 }
 
 impl StreamCompletion {
+    /// Record what `chunk` says of the answer, and what it generated.
+    fn observe_answer(&mut self, chunk: &aisix_gateway::ChatChunk, wire: Wire) {
+        if !chunk.id.is_empty() {
+            self.provider_request_id = crate::usage_attr::sanitize_provider_response_id(&chunk.id);
+        }
+        if !chunk.model.is_empty() {
+            self.provider_model_version = chunk.model.clone();
+        }
+        if let Some(tier) = &chunk.service_tier {
+            self.service_tier = Some(tier.as_str().to_owned());
+        }
+        // A Gemini output message describes candidate zero, including its finish reason.
+        if let Some(fr) = chunk
+            .finish_reason
+            .as_ref()
+            .filter(|_| wire == Wire::OpenAi || chunk.choice_index == 0)
+        {
+            self.finish_reason = finish_reason_label(fr);
+        }
+        // Token-estimation accumulator (AISIX-Cloud#1074): all
+        // generated output — content, reasoning, tool-call text —
+        // bounded to its own cap. Always on: whether the fallback
+        // is needed is only known at end-of-stream.
+        {
+            use crate::token_estimate::push_capped;
+            if let Some(text) = chunk.delta.content.as_deref() {
+                push_capped(&mut self.est_output_text, text);
+            }
+            if let Some(text) = chunk.delta.reasoning_content.as_deref() {
+                push_capped(&mut self.est_output_text, text);
+            }
+            for tc in chunk.delta.tool_calls.iter().flatten() {
+                for text in crate::token_estimate::tool_call_texts(tc) {
+                    push_capped(&mut self.est_output_text, text);
+                }
+            }
+            if let Some(f) = chunk.delta.extra.get("function_call") {
+                for key in ["name", "arguments"] {
+                    if let Some(t) = f.get(key).and_then(|v| v.as_str()) {
+                        push_capped(&mut self.est_output_text, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fold one usage report into `stream_usage` and the record.
+    fn observe_usage(
+        &mut self,
+        u: &aisix_gateway::chat::UsageStats,
+        stream_usage: &mut Option<aisix_gateway::chat::UsageStats>,
+    ) {
+        let acc = match stream_usage.as_ref() {
+            Some(prev) => prev.max_fieldwise(u),
+            None => u.clone(),
+        };
+        self.prompt_tokens = acc.prompt_tokens;
+        self.completion_tokens = acc.completion_tokens;
+        self.usage_reported = acc.reported;
+        self.total_tokens = acc.total_tokens as u64;
+        self.cache_write_tokens = acc.cache_write_tokens;
+        self.modality = acc.modality;
+        self.cache_creation_ttl = acc.cache_creation_ttl;
+        self.cached_prompt_tokens = acc.cached_prompt_tokens;
+        self.reasoning_tokens = acc.reasoning_tokens;
+        self.cache_creation_tokens = acc.cache_creation_tokens;
+        self.cache_read_tokens = acc.cache_read_tokens;
+        aisix_gateway::chat::merge_stream_upstream_total(
+            &mut self.upstream_total_tokens,
+            u.upstream_total_tokens,
+        );
+        self.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
+        *stream_usage = Some(acc);
+    }
+
     /// What the stream charges to its TPM/TPD layers.
     fn token_charge(&self) -> aisix_ratelimit::TokenCharge {
         aisix_ratelimit::TokenCharge::new(self.total_tokens, self.usage_estimated)
@@ -6281,6 +6428,170 @@ fn chat_estimate_inputs(
     }
 }
 
+/// A finished stream's record: the #419 gate, then the estimate of what the
+/// upstream never reported.
+fn settle_completion(
+    c: &mut StreamCompletion,
+    estimate: &mut crate::token_estimate::StreamEstimate,
+    delivered: u32,
+) {
+    c.chunks_delivered = delivered;
+    // Issue #419 — cost-leak gate. If the consumer disconnected
+    // before any chunk was delivered (e.g. AbortController.abort()
+    // mid-`upstream.next().await`, or axum dropped the response
+    // future before the first chunk was pulled), the upstream's
+    // `usage` block is meaningless for billing — no completion
+    // tokens crossed the wire to the client. Zero out the
+    // completion-side counters but keep `prompt_tokens` (the
+    // prompt was processed by upstream regardless, and the
+    // industry contract is "prompts always billed").
+    if delivered == 0 {
+        c.completion_tokens = 0;
+        c.reasoning_tokens = 0;
+        // The upstream's total describes counters no longer being
+        // recorded.
+        c.upstream_total_tokens = None;
+        c.cache_creation_tokens = 0;
+        c.cache_creation_ttl = c.cache_creation_ttl.without_cache_creation();
+        c.cache_read_tokens = 0;
+        c.total_tokens = c.prompt_tokens as u64;
+    }
+    // Token-estimation fallback (AISIX-Cloud#1074), after the #419
+    // gate so a zero-delivered disconnect never bills estimated
+    // completion tokens (the prompt still fills — upstream processed
+    // it regardless, same "prompts always billed" contract). Runs
+    // only for counters the upstream left at zero; a stream with a
+    // real usage chunk is untouched.
+    let filled = estimate.fill(chat_estimate_inputs(c, delivered));
+    if let Some(filled) = filled.filter(|filled| filled.estimated) {
+        c.prompt_tokens = filled.prompt_tokens;
+        c.completion_tokens = filled.completion_tokens;
+        c.usage_estimated = true;
+        c.estimated_counts = filled.counts;
+        // Estimation only fills counters the upstream never
+        // reported, so the cache adders are zero or upstream-
+        // authoritative — the recompute stays consistent with
+        // `total_tokens_with_cache`.
+        c.total_tokens = crate::usage_attr::total_tokens_with_cache(
+            c.prompt_tokens,
+            c.completion_tokens,
+            c.cache_creation_tokens,
+            c.cache_read_tokens,
+        );
+    }
+    c.total_tokens = cache_inclusive_total(
+        c.total_tokens,
+        c.prompt_tokens,
+        c.completion_tokens,
+        c.cache_creation_tokens,
+        c.cache_read_tokens,
+    );
+}
+
+/// This endpoint's reading of a stream a passthrough route relays.
+pub(crate) struct ChatStreamReader {
+    comp: StreamCompletion,
+    usage: Option<aisix_gateway::chat::UsageStats>,
+    indexer: aisix_provider_openai::wire::ToolCallIndexer,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl ChatStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::ChatWire(request);
+        Self {
+            comp: StreamCompletion::default(),
+            usage: None,
+            indexer: Default::default(),
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for ChatStreamReader {
+    fn observe(&mut self, event: &serde_json::Value) -> bool {
+        use aisix_provider_openai::wire;
+        use serde::Deserialize as _;
+        let decoded = wire::OpenAiStreamChunk::deserialize(event);
+        let decoded = decoded.or_else(|e| match with_unnamed_fields(event) {
+            Some(event) => wire::OpenAiStreamChunk::deserialize(&event),
+            None => Err(e),
+        });
+        match decoded {
+            Ok(chunk) => {
+                for chunk in wire::stream_chunk_into_chat_chunks(chunk, &mut self.indexer) {
+                    self.comp.observe_answer(&chunk, Wire::OpenAi);
+                    if let Some(u) = &chunk.usage {
+                        self.comp.observe_usage(u, &mut self.usage);
+                    }
+                }
+            }
+            // A frame the endpoint could not decode still reports its usage.
+            Err(_) => {
+                if let Some(u) = event
+                    .get("usage")
+                    .and_then(|u| wire::OpenAiUsage::deserialize(u).ok())
+                {
+                    self.comp
+                        .observe_usage(&wire::into_usage(u), &mut self.usage);
+                }
+            }
+        }
+        event
+            .get("choices")
+            .is_some_and(serde_json::Value::is_array)
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.as_ref().is_some_and(|u| {
+            u.reported_prompt_tokens().is_some()
+                || u.reported_completion_tokens().is_some()
+                || u.upstream_total_tokens > 0
+        })
+    }
+
+    async fn count_ahead(&mut self, delivered: bool) {
+        self.estimate
+            .count_ahead(chat_estimate_inputs(&self.comp, u32::from(delivered)))
+            .await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        let mut c = self.comp;
+        settle_completion(&mut c, &mut self.estimate, u32::from(delivered));
+        crate::token_estimate::AnswerRecord {
+            charged_tokens: c.total_tokens,
+            usage: aisix_gateway::chat::UsageStats {
+                cached_prompt_tokens: c.cached_prompt_tokens,
+                cache_write_tokens: c.cache_write_tokens,
+                modality: c.modality,
+                cache_creation_ttl: c.cache_creation_ttl,
+                reasoning_tokens: c.reasoning_tokens,
+                cache_creation_tokens: c.cache_creation_tokens,
+                cache_read_tokens: c.cache_read_tokens,
+                upstream_total_tokens: c.upstream_total_tokens.unwrap_or(0),
+                ..aisix_gateway::chat::UsageStats::new(c.prompt_tokens, c.completion_tokens)
+            },
+            usage_estimated: c.usage_estimated,
+            estimated_counts: c.estimated_counts,
+            provider_request_id: c.provider_request_id,
+            provider_model_version: c.provider_model_version,
+            finish_reason: c.finish_reason,
+            service_tier: c.service_tier,
+        }
+    }
+}
+
 impl<F: FnOnce(StreamCompletion)> CompleteOnDrop<F> {
     fn comp(&mut self) -> &mut StreamCompletion {
         &mut self
@@ -6332,57 +6643,7 @@ impl<F: FnOnce(StreamCompletion)> CompleteOnDrop<F> {
         // Snapshot the wire-delivered count for telemetry visibility
         // AND for the cost-leak gate below.
         let delivered = self.delivered.load(Ordering::Relaxed);
-        c.chunks_delivered = delivered;
-        // Issue #419 — cost-leak gate. If the consumer disconnected
-        // before any chunk was delivered (e.g. AbortController.abort()
-        // mid-`upstream.next().await`, or axum dropped the response
-        // future before the first chunk was pulled), the upstream's
-        // `usage` block is meaningless for billing — no completion
-        // tokens crossed the wire to the client. Zero out the
-        // completion-side counters but keep `prompt_tokens` (the
-        // prompt was processed by upstream regardless, and the
-        // industry contract is "prompts always billed").
-        if delivered == 0 {
-            c.completion_tokens = 0;
-            c.reasoning_tokens = 0;
-            // The upstream's total describes counters no longer being
-            // recorded.
-            c.upstream_total_tokens = None;
-            c.cache_creation_tokens = 0;
-            c.cache_creation_ttl = c.cache_creation_ttl.without_cache_creation();
-            c.cache_read_tokens = 0;
-            c.total_tokens = c.prompt_tokens as u64;
-        }
-        // Token-estimation fallback (AISIX-Cloud#1074), after the #419
-        // gate so a zero-delivered disconnect never bills estimated
-        // completion tokens (the prompt still fills — upstream processed
-        // it regardless, same "prompts always billed" contract). Runs
-        // only for counters the upstream left at zero; a stream with a
-        // real usage chunk is untouched.
-        let filled = self.estimate.fill(chat_estimate_inputs(&c, delivered));
-        if let Some(filled) = filled.filter(|filled| filled.estimated) {
-            c.prompt_tokens = filled.prompt_tokens;
-            c.completion_tokens = filled.completion_tokens;
-            c.usage_estimated = true;
-            c.estimated_counts = filled.counts;
-            // Estimation only fills counters the upstream never
-            // reported, so the cache adders are zero or upstream-
-            // authoritative — the recompute stays consistent with
-            // `total_tokens_with_cache`.
-            c.total_tokens = crate::usage_attr::total_tokens_with_cache(
-                c.prompt_tokens,
-                c.completion_tokens,
-                c.cache_creation_tokens,
-                c.cache_read_tokens,
-            );
-        }
-        c.total_tokens = cache_inclusive_total(
-            c.total_tokens,
-            c.prompt_tokens,
-            c.completion_tokens,
-            c.cache_creation_tokens,
-            c.cache_read_tokens,
-        );
+        settle_completion(&mut c, &mut self.estimate, delivered);
         f(c);
     }
 }
@@ -6619,22 +6880,7 @@ where
                         last_chunk_tier.clone_from(&chunk.service_tier);
                     }
                     let comp = guard.comp();
-                    if !chunk.id.is_empty() {
-                        comp.provider_request_id =
-                            crate::usage_attr::sanitize_provider_response_id(&chunk.id);
-                    }
-                    if !chunk.model.is_empty() {
-                        comp.provider_model_version = chunk.model.clone();
-                    }
-                    if let Some(tier) = &chunk.service_tier {
-                        comp.service_tier = Some(tier.as_str().to_owned());
-                    }
-                    // A Gemini output message describes candidate zero, including its finish reason.
-                    if let Some(fr) = chunk.finish_reason.as_ref()
-                        .filter(|_| wire == Wire::OpenAi || chunk.choice_index == 0)
-                    {
-                        comp.finish_reason = finish_reason_label(fr);
-                    }
+                    comp.observe_answer(&chunk, wire);
                     // Accumulate the assistant's content for the output
                     // guardrail. Window mode keeps only the current window
                     // (bounded memory); other modes accumulate the whole
@@ -6654,31 +6900,6 @@ where
                         for (channel, text) in channels {
                             if let Some(text) = text {
                                 buf.push(chunk.choice_index, channel, text);
-                            }
-                        }
-                    }
-                    // Token-estimation accumulator (AISIX-Cloud#1074): all
-                    // generated output — content, reasoning, tool-call text —
-                    // bounded to its own cap. Always on: whether the fallback
-                    // is needed is only known at end-of-stream.
-                    {
-                        use crate::token_estimate::push_capped;
-                        if let Some(text) = chunk.delta.content.as_deref() {
-                            push_capped(&mut comp.est_output_text, text);
-                        }
-                        if let Some(text) = chunk.delta.reasoning_content.as_deref() {
-                            push_capped(&mut comp.est_output_text, text);
-                        }
-                        for tc in chunk.delta.tool_calls.iter().flatten() {
-                            for text in crate::token_estimate::tool_call_texts(tc) {
-                                push_capped(&mut comp.est_output_text, text);
-                            }
-                        }
-                        if let Some(f) = chunk.delta.extra.get("function_call") {
-                            for key in ["name", "arguments"] {
-                                if let Some(t) = f.get(key).and_then(|v| v.as_str()) {
-                                    push_capped(&mut comp.est_output_text, t);
-                                }
                             }
                         }
                     }
@@ -6739,27 +6960,7 @@ where
                         }
                     }
                     if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
-                        let acc = match stream_usage.as_ref() {
-                            Some(prev) => prev.max_fieldwise(u),
-                            None => u.clone(),
-                        };
-                        comp.prompt_tokens = acc.prompt_tokens;
-                        comp.completion_tokens = acc.completion_tokens;
-                        comp.usage_reported = acc.reported;
-                        comp.total_tokens = acc.total_tokens as u64;
-                        comp.cache_write_tokens = acc.cache_write_tokens;
-                        comp.modality = acc.modality;
-                        comp.cache_creation_ttl = acc.cache_creation_ttl;
-                        comp.cached_prompt_tokens = acc.cached_prompt_tokens;
-                        comp.reasoning_tokens = acc.reasoning_tokens;
-                        comp.cache_creation_tokens = acc.cache_creation_tokens;
-                        comp.cache_read_tokens = acc.cache_read_tokens;
-                        aisix_gateway::chat::merge_stream_upstream_total(
-                            &mut comp.upstream_total_tokens,
-                            u.upstream_total_tokens,
-                        );
-                        comp.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
-                        stream_usage = Some(acc);
+                        guard.comp().observe_usage(u, &mut stream_usage);
                     }
                     // What a caller sees of usage on a chat stream is the
                     // same whichever bridge served it: with `include_usage`,
@@ -8480,7 +8681,14 @@ mod complete_on_drop_tests {
             completion_tokens: completion,
             estimated,
             ..
-        } = estimate_missing_chat_usage(&resp, "relay-model", &req, || None).await;
+        } = estimate_missing_chat_usage(
+            &resp,
+            "relay-model",
+            || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            || None,
+            None,
+        )
+        .await;
         assert!(estimated);
         assert_eq!(prompt, 17, "a reported counter stands");
         assert_eq!(completion, 2, "the zero is filled");
@@ -8508,7 +8716,14 @@ mod complete_on_drop_tests {
             completion_tokens: completion,
             estimated,
             ..
-        } = estimate_missing_chat_usage(&resp, "relay-model", &req, || None).await;
+        } = estimate_missing_chat_usage(
+            &resp,
+            "relay-model",
+            || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            || None,
+            None,
+        )
+        .await;
         assert!(!estimated);
         assert_eq!((prompt, completion), (17, 23));
 
@@ -8590,7 +8805,14 @@ mod complete_on_drop_tests {
         );
         resp.usage.total_tokens = 2;
 
-        let filled = estimate_missing_chat_usage(&resp, "relay-model", &req, || None).await;
+        let filled = estimate_missing_chat_usage(
+            &resp,
+            "relay-model",
+            || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            || None,
+            None,
+        )
+        .await;
         assert!(!filled.estimated);
         assert_eq!((filled.prompt_tokens, filled.completion_tokens), (0, 2));
     }
@@ -8615,7 +8837,14 @@ mod complete_on_drop_tests {
             completion_tokens: completion,
             estimated,
             ..
-        } = estimate_missing_chat_usage(&resp, "relay-model", &req, || None).await;
+        } = estimate_missing_chat_usage(
+            &resp,
+            "relay-model",
+            || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            || None,
+            None,
+        )
+        .await;
         assert!(estimated);
         assert_eq!(
             (

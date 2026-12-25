@@ -1825,7 +1825,11 @@ async fn anthropic_passthrough_dispatch(
         fill_missing_anthropic_metrics(
             &mut metrics,
             &upstream_model,
-            || crate::util::outbound_value(&body_bytes),
+            || {
+                crate::token_estimate::PromptInput::Anthropic(crate::util::outbound_value(
+                    &body_bytes,
+                ))
+            },
             || anthropic_estimation_output_text(&json_body),
             || {
                 crate::token_estimate::RateCommit::new(
@@ -2092,7 +2096,7 @@ impl Upstream {
 async fn fill_missing_anthropic_metrics(
     metrics: &mut AnthropicUsageMetrics,
     upstream_model: &str,
-    prompt: impl FnOnce() -> Value,
+    prompt: impl FnOnce() -> crate::token_estimate::PromptInput,
     output_text: impl FnOnce() -> String,
     rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
     attempt_started: Option<Instant>,
@@ -2107,7 +2111,7 @@ async fn fill_missing_anthropic_metrics(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::Anthropic(prompt())),
+        crate::headroom::final_prompt(prompt),
     );
     let filled = crate::token_estimate::fill_missing_recorded(
         est,
@@ -2284,6 +2288,37 @@ fn anthropic_metrics_from_response_json(body: &Value) -> AnthropicUsageMetrics {
         upstream_ttft_ms: 0,
         // Non-streaming: stamped by the handler, which holds the request clock.
         downstream_latency_ms: 0,
+    }
+}
+
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    let mut metrics = anthropic_metrics_from_response_json(answer);
+    if let Some(call) = call {
+        fill_missing_anthropic_metrics(
+            &mut metrics,
+            call.model,
+            || crate::token_estimate::PromptInput::AnthropicWire(call.request.clone()),
+            || anthropic_estimation_output_text(answer),
+            || call.rate(messages_committed_tokens),
+            Some(call.attempt_started),
+        )
+        .await;
+    }
+    let usage = metrics.usage_stats();
+    crate::token_estimate::AnswerRecord {
+        charged_tokens: messages_committed_tokens(&usage),
+        usage,
+        usage_estimated: metrics.usage_estimated,
+        estimated_counts: metrics.estimated_counts,
+        provider_request_id: metrics.provider_request_id,
+        provider_model_version: metrics.provider_model_version,
+        finish_reason: metrics.finish_reason,
+        service_tier: metrics.service_tier,
     }
 }
 
@@ -2790,7 +2825,7 @@ async fn cross_provider_dispatch(
     fill_missing_anthropic_metrics(
         &mut metrics,
         &upstream_model,
-        || body.clone(),
+        || crate::token_estimate::PromptInput::Anthropic(body.clone()),
         || crate::chat::estimation_output_text(&resp),
         || {
             crate::token_estimate::RateCommit::new(
@@ -4293,19 +4328,24 @@ fn update_anthropic_usage(
                     acc.service_tier = Some(tier);
                 }
                 if let Some(t) = usage.get("input_tokens").and_then(Value::as_u64) {
-                    acc.prompt_tokens = t as u32;
+                    acc.prompt_tokens = acc.prompt_tokens.max(t as u32);
                     acc.input_tokens_reported = true;
                 }
-                if let Some(t) = usage
+                // The split belongs to the count it came with.
+                let created = usage
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
-                {
-                    acc.cache_creation_tokens = t as u32;
-                }
-                acc.cache_creation_ttl =
+                    .unwrap_or(0) as u32;
+                let ttl =
                     aisix_gateway::CacheCreationTtl::from_anthropic(usage.get("cache_creation"));
+                if created > acc.cache_creation_tokens
+                    || (created == acc.cache_creation_tokens && !ttl.is_empty())
+                {
+                    acc.cache_creation_tokens = created;
+                    acc.cache_creation_ttl = ttl;
+                }
                 if let Some(t) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                    acc.cache_read_tokens = t as u32;
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(t as u32);
                 }
                 // message_start carries an initial output_tokens (often
                 // 1); take it as a floor — message_delta supersedes with
@@ -4465,7 +4505,7 @@ pub(crate) fn anthropic_usage_stats(body: &Value) -> Option<aisix_gateway::Usage
 
 /// Append what one `content_block_*` event generated to the text a missing
 /// completion count is estimated from.
-pub(crate) fn push_anthropic_estimate_text(out: &mut String, event: &Value) {
+fn push_anthropic_estimate_text(out: &mut String, event: &Value) {
     use crate::token_estimate::push_capped;
     if let Some(delta) = event.get("delta") {
         for key in ["text", "thinking", "partial_json"] {
@@ -4481,30 +4521,6 @@ pub(crate) fn push_anthropic_estimate_text(out: &mut String, event: &Value) {
     {
         push_capped(out, name);
     }
-}
-
-/// The usage one streamed Anthropic event reports, read by this endpoint's
-/// own accumulator ([`update_anthropic_usage`]). Only `message_start` and
-/// `message_delta` carry usage; every other event is `None`. A caller that
-/// folds several events takes the field-wise max, as the accumulator does.
-pub(crate) fn anthropic_stream_usage_stats(event: &Value) -> Option<aisix_gateway::UsageStats> {
-    let usage = match event.get("type").and_then(Value::as_str) {
-        Some("message_start") => event.get("message").and_then(|m| m.get("usage")),
-        Some("message_delta") => event.get("usage"),
-        _ => None,
-    };
-    usage.filter(|u| u.is_object())?;
-    let mut acc = AnthropicStreamUsage::default();
-    update_anthropic_usage(&mut acc, event, Instant::now(), &mut true);
-    Some(aisix_gateway::UsageStats {
-        cache_creation_ttl: acc.cache_creation_ttl,
-        ..aisix_gateway::UsageStats::with_cache(
-            acc.prompt_tokens,
-            acc.completion_tokens,
-            acc.cache_creation_tokens,
-            acc.cache_read_tokens,
-        )
-    })
 }
 
 /// Drain every complete SSE frame from `buf`, updating `acc` and
@@ -4708,33 +4724,130 @@ impl<F: FnOnce(AnthropicStreamUsage)> AnthropicStreamGuard<F> {
     fn complete(&mut self) {
         if let Some((f, mut usage)) = self.slot.take() {
             let delivered = self.delivered.load(Ordering::Relaxed);
-            usage.chunks_delivered = delivered;
-            if delivered == 0 {
-                // No bytes crossed the wire (client aborted before the
-                // first chunk). Don't bill the completion side; keep
-                // prompt_tokens per the "prompts always billed"
-                // industry contract (#419 parity).
-                usage.completion_tokens = 0;
-                usage.cache_creation_tokens = 0;
-                usage.cache_creation_ttl = aisix_gateway::CacheCreationTtl::NONE;
-                usage.cache_read_tokens = 0;
-            }
-            // Token-estimation fallback (AISIX-Cloud#1074), after the #419
-            // gate. A floor-only completion count (message_start placeholder,
-            // no message_delta) is treated as missing so an aborted stream
-            // estimates from the delivered text; max() keeps the floor when
-            // the estimate has nothing to add.
-            if let Some(filled) = self.estimate.fill(estimate_inputs(&usage, delivered)) {
-                if filled.estimated {
-                    usage.prompt_tokens = filled.prompt_tokens;
-                    usage.completion_tokens = filled.completion_tokens.max(usage.completion_tokens);
-                    usage.usage_estimated = true;
-                    usage.estimated_counts = filled.counts;
-                }
-            }
+            settle_anthropic_usage(&mut usage, &mut self.estimate, delivered);
             f(usage);
         }
     }
+}
+
+/// A finished stream's record: the #419 gate, then the estimate of what the
+/// upstream never reported.
+fn settle_anthropic_usage(
+    usage: &mut AnthropicStreamUsage,
+    estimate: &mut crate::token_estimate::StreamEstimate,
+    delivered: u32,
+) {
+    usage.chunks_delivered = delivered;
+    if delivered == 0 {
+        // No bytes crossed the wire (client aborted before the
+        // first chunk). Don't bill the completion side; keep
+        // prompt_tokens per the "prompts always billed"
+        // industry contract (#419 parity).
+        usage.completion_tokens = 0;
+        usage.cache_creation_tokens = 0;
+        usage.cache_creation_ttl = aisix_gateway::CacheCreationTtl::NONE;
+        usage.cache_read_tokens = 0;
+    }
+    // Token-estimation fallback (AISIX-Cloud#1074), after the #419
+    // gate. A floor-only completion count (message_start placeholder,
+    // no message_delta) is treated as missing so an aborted stream
+    // estimates from the delivered text; max() keeps the floor when
+    // the estimate has nothing to add.
+    if let Some(filled) = estimate.fill(estimate_inputs(usage, delivered)) {
+        if filled.estimated {
+            usage.prompt_tokens = filled.prompt_tokens;
+            usage.completion_tokens = filled.completion_tokens.max(usage.completion_tokens);
+            usage.usage_estimated = true;
+            usage.estimated_counts = filled.counts;
+        }
+    }
+}
+
+/// This endpoint's reading of a stream a passthrough route relays.
+pub(crate) struct MessagesStreamReader {
+    usage: AnthropicStreamUsage,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl MessagesStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::AnthropicWire(request);
+        Self {
+            usage: AnthropicStreamUsage::default(),
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for MessagesStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        // The route stamps the first frame itself.
+        update_anthropic_usage(&mut self.usage, event, Instant::now(), &mut true);
+        // Only this endpoint's own scan and capture read it.
+        self.usage.response_text.clear();
+        is_anthropic_stream_event(event)
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.input_tokens_reported
+            || self.usage.output_tokens_from_delta
+            || self.usage.prompt_tokens > 0
+            || self.usage.completion_tokens > 0
+    }
+
+    async fn count_ahead(&mut self, delivered: bool) {
+        self.estimate
+            .count_ahead(estimate_inputs(&self.usage, u32::from(delivered)))
+            .await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        settle_anthropic_usage(&mut self.usage, &mut self.estimate, u32::from(delivered));
+        let u = self.usage;
+        let usage = aisix_gateway::UsageStats {
+            cache_creation_ttl: u.cache_creation_ttl,
+            cache_creation_tokens: u.cache_creation_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            ..aisix_gateway::UsageStats::new(u.prompt_tokens, u.completion_tokens)
+        };
+        crate::token_estimate::AnswerRecord {
+            charged_tokens: messages_committed_tokens(&usage),
+            usage,
+            usage_estimated: u.usage_estimated,
+            estimated_counts: u.estimated_counts,
+            provider_request_id: u.provider_request_id,
+            provider_model_version: u.provider_model_version,
+            finish_reason: u.finish_reason,
+            service_tier: u.service_tier,
+        }
+    }
+}
+
+/// Whether `event` is one of a Messages stream's own, an in-band `error`
+/// aside: that one names no answer.
+pub(crate) fn is_anthropic_stream_event(event: &Value) -> bool {
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some(
+            "message_start"
+                | "message_delta"
+                | "message_stop"
+                | "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "ping"
+        )
+    )
 }
 
 /// What the passthrough stream's estimate counts, after the #419 gate.
@@ -5816,6 +5929,33 @@ fn emit_access_log(
 #[cfg(test)]
 mod stream_failure_tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_message_start_never_lowers_a_count() {
+        let mut usage = AnthropicStreamUsage::default();
+        for (input, created, read) in [(100, 20, 30), (1, 2, 3)] {
+            let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+                "input_tokens": input,
+                "cache_creation_input_tokens": created,
+                "cache_creation": {"ephemeral_1h_input_tokens": created},
+                "cache_read_input_tokens": read,
+            }}});
+            update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
+        }
+        // The same count without its split keeps the split already read.
+        let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+            "cache_creation_input_tokens": 20,
+        }}});
+        update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_creation_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 30);
+        let first = serde_json::json!({"ephemeral_1h_input_tokens": 20});
+        assert_eq!(
+            usage.cache_creation_ttl,
+            aisix_gateway::CacheCreationTtl::from_anthropic(Some(&first))
+        );
+    }
 
     /// Anthropic's in-band `error` event is the stream's failure, at the
     /// status its error type documents; one whose body does not parse is
@@ -7898,7 +8038,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
         fill_missing_anthropic_metrics(
             &mut m,
             "relay-claude",
-            || body.clone(),
+            || crate::token_estimate::PromptInput::Anthropic(body.clone()),
             || anthropic_estimation_output_text(&resp),
             || None,
             None,
@@ -7917,7 +8057,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
         fill_missing_anthropic_metrics(
             &mut m,
             "relay-claude",
-            || body.clone(),
+            || crate::token_estimate::PromptInput::Anthropic(body.clone()),
             || panic!("output extractor must not run when usage is complete"),
             || None,
             None,

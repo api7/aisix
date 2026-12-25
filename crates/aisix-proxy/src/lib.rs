@@ -81,6 +81,7 @@ mod messages;
 mod model_echo;
 mod model_resolve;
 mod models;
+mod nvidia_rerank;
 mod operation;
 mod passthrough_route;
 mod policy_index;
