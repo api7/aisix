@@ -9,6 +9,26 @@ use std::time::{Duration, Instant};
 
 use aisix_etcd::{EtcdConfigProvider, Supervisor, BASE_MS, GRACEFUL_MAX_MS, GRACEFUL_MIN_MS};
 
+#[derive(Clone)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = Self;
+    fn make_writer(&self) -> Self {
+        self.clone()
+    }
+}
+
 fn varint(buf: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         buf.push((v as u8) | 0x80);
@@ -51,8 +71,6 @@ struct ReconnectTimings {
     /// `(watch_closed_at, next_range_received_at)` for each completed reconnect.
     gaps: Vec<(Instant, Instant)>,
     pending_close_at: Option<Instant>,
-    /// Set once Watch #3 fails so the test knows the supervisor entered backoff sleep.
-    entered_third_backoff: Option<Instant>,
 }
 
 /// Spawns a scripted HTTP/2 gRPC etcd server exercising three reconnect modes:
@@ -106,7 +124,6 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
                                 .body(())
                                 .unwrap();
                             let _ = respond.send_response(unavailable, true);
-                            timings.lock().unwrap().entered_third_backoff = Some(Instant::now());
                             continue;
                         }
                         let rev = match n {
@@ -173,6 +190,18 @@ async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervisor_applies_jittered_graceful_and_failure_reconnects_over_grpc() {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(SharedBuf(logs.clone()))
+        .try_init();
+    let backoff_warns = || -> usize {
+        String::from_utf8_lossy(&logs.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("etcd watch failed; backing off before reconnect"))
+            .count()
+    };
+
     let (endpoint, timings) = spawn_scripted_reconnect_etcd().await;
     let provider = Arc::new(
         EtcdConfigProvider::connect(&[endpoint], "/aisix", None, None, None)
@@ -184,24 +213,21 @@ async fn supervisor_applies_jittered_graceful_and_failure_reconnects_over_grpc()
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let run = tokio::spawn(supervisor.run(cancel_rx));
 
-    // Wait for initial load (rev 1), graceful reconnect (rev 2), failure reconnect
-    // (rev 3), and entry into escalated backoff after Range #4 fails.
+    // Wait until the supervisor itself logs its 3rd failure backoff entry
+    // (1: Watch #2 failure -> [500ms, 1000ms]; 2: Watch #3 failure -> [1000ms, 2000ms];
+    // 3: Range #7 failure -> [2000ms, 4000ms]), emitted immediately before entering
+    // the `tokio::select!` backoff sleep.
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let ready = {
-                let t = timings.lock().unwrap();
-                t.gaps.len() >= 2
-                    && t.entered_third_backoff
-                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(25))
-            };
-            if ready && status.snapshot().revision == 3 {
+            let gaps_ready = timings.lock().unwrap().gaps.len() >= 2;
+            if gaps_ready && status.snapshot().revision == 3 && backoff_warns() >= 3 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("supervisor did not complete graceful + failure reconnect sequence in time");
+    .expect("supervisor did not reach step-3 backoff sleep after graceful + failure reconnects");
 
     // Cancel while the supervisor is sleeping inside step-2 backoff ([1000ms, 2000ms]);
     // cancellation must wake `tokio::select!` immediately rather than waiting out the sleep.
