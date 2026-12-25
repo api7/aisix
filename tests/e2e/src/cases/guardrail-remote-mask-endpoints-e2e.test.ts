@@ -41,6 +41,15 @@ const FAIL_WORD = "FAILNOW";
 const EMAIL = "zoe.probe@example.com";
 const TEXT = `naïve: write to ${EMAIL} today`;
 
+/** The transcript's words, as a provider with word timestamps lists them. */
+const SPOKEN = ["Dear", "Ann", "Lee", "write", "to", EMAIL, "today"];
+const verboseJson = ({ words, tokens }: { words: string[]; tokens: number[][] }, extra = "") =>
+  `{ "duration": 3.50, "text": "${words[0]} ${words[1]} ${words[2]}, write to ${words[5]} today.", "words": [${
+    [...words, ...(extra ? [extra] : [])]
+      .map((word, i) => `{"word": ${JSON.stringify(word)}, "start": ${i}.10, "end": ${i}.90}`).join(", ")
+  }], "segments": [{"id": 0, "text": " ${words[0]} ${words[1]} ${words[2]},", "tokens": ${JSON.stringify(tokens[0])}}, ` +
+  `{"id": 1, "text": " write to ${words[5]} today.", "tokens": ${JSON.stringify(tokens[1])}}] }`;
+
 interface Hit {
   guardrail_name: string;
   hook: string;
@@ -78,6 +87,9 @@ async function startUpstream() {
       } else if (path.endsWith("/audio/transcriptions")) {
         const quiet = body.includes("quiet-transcriber");
         json({ text: quiet ? "nothing here" : TEXT, segments: [{ id: 0, text: quiet ? "nothing here" : TEXT }] });
+      } else if (path.endsWith("/audio/translations")) {
+        res.setHeader("content-type", "application/json");
+        res.end(verboseJson({ words: [...SPOKEN], tokens: [[7, 8], [9]] }, body.includes('name="loose"') ? "so" : ""));
       } else if (path.endsWith("/chat/completions") && body.includes('"stream":true')) {
         res.setHeader("content-type", "text/event-stream");
         for (const content of [...`${"words ".repeat(20)}${TEXT} ${"words ".repeat(20)}`.match(/.{1,7}/gu)!]) {
@@ -209,6 +221,10 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
       await guard(`rme-in-${kind}`, "input", services.row(kind), [`embeddings-${kind}`]);
       await guard(`rme-out-${kind}`, "output", services.row(kind), [`transcript-${kind}`]);
     }
+    await model("transcript-pii");
+    await guard(
+      "rme-out-pii", "output", { kind: "pii", detectors: [{ type: "email", action: "mask" }] }, ["transcript-pii"],
+    );
     await model("transcript-monitor");
     await model("chat-counted");
     await guard("rme-counted", "input", services.row("aliyun_ai_guardrail"), ["chat-counted"]);
@@ -366,6 +382,31 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
   });
 
   // `bedrock` reads a stream once it has ended.
+  test.for([...MASK_KINDS, "pii"] as const)("word timestamps under %s follow the masked text", async (kind, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const mask = kind === "pii" ? "[EMAIL_REDACTED]" : MASKS[kind].mask;
+    const ask = (fields: Record<string, string>) =>
+      post("/v1/audio/translations", form({ model: `transcript-${kind}`, response_format: "verbose_json", ...fields }, "file"));
+    const words = SPOKEN.map((w) => w.replace(EMAIL, mask));
+
+    const res = await ask({});
+    expect(res.status, res.text).toBe(200);
+    // Every other byte is the upstream's.
+    expect(res.text).toBe(verboseJson({ words, tokens: [[7, 8], []] }));
+    const log = await event(res.requestId);
+    const label = kind === "pii" ? "email" : MASKS[kind].label;
+    expect(JSON.parse(log.get("redacted_entity_counts")!)).toEqual({ [label]: 2 });
+    expect(hits(log, "guardrail_enforced_hits").map((h) => h.action)).toEqual(["masked"]);
+
+    // Words that do not say the text cannot be told to say the mask.
+    const loose = await ask({ loose: "1" });
+    expect(loose.status, loose.text).toBe(200);
+    expect(loose.text).not.toContain(EMAIL);
+    const body = JSON.parse(loose.text) as { text: string; words: unknown[] };
+    expect(body.text).toContain(mask);
+    expect(body.words).toEqual([]);
+  });
+
   test.for(MASK_KINDS.filter((k) => k !== "bedrock"))("a streamed transcript under %s", async (kind, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { mask, label } = MASKS[kind];

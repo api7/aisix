@@ -1596,7 +1596,8 @@ pub fn redact_speech_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
 
 /// Mask an audio transcription/translation RESPONSE in place (#696). The
 /// wire body is either JSON (`json` / `verbose_json` response_format:
-/// top-level `text` + per-segment `segments[].text`) or raw text
+/// top-level `text` + per-segment `segments[].text`, and the word list and
+/// tokens, which follow them: [`crate::transcript_words`]) or raw text
 /// (`text` / `srt` / `vtt` formats). Returns the rewritten bytes + counts,
 /// or `None` when nothing matched (caller keeps the original body). A
 /// non-UTF-8 body is left untouched.
@@ -1609,6 +1610,7 @@ pub fn redact_transcription_response(
     }
     let mut counts = RedactionCounts::new();
     if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
+        let before = crate::transcript_words::Texts::of(&json);
         apply_to_text_beside_logprobs(
             chain,
             Direction::Output,
@@ -1627,6 +1629,7 @@ pub fn redact_transcription_response(
         if counts.is_empty() {
             return None;
         }
+        crate::transcript_words::follow(&mut json, &before);
         return Some((crate::json_splice::apply_edits(body, &json), counts));
     }
     let Ok(text) = std::str::from_utf8(body) else {

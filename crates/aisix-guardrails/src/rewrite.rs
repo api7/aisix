@@ -101,10 +101,83 @@ pub fn align_rewrite(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>
         .collect()
 }
 
+/// The spans `rewritten` changes in `original`, in order, compared by token
+/// and not by character, for a caller that places them on words: a mask that
+/// happens to share letters with the value it replaces stays whole. A span that
+/// only adds has an empty `from`. A difference in whitespace alone is none.
+/// `None` past [`MAX_DIFF_EDITS`].
+pub fn align_tokens(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>> {
+    let (a, b) = (tokens(original), tokens(rewritten));
+    let bytes = |t: &[Range<usize>], len: usize, tokens: Range<usize>| {
+        if tokens.is_empty() {
+            let at = t.get(tokens.start).map_or(len, |r| r.start);
+            at..at
+        } else {
+            t[tokens.start].start..t[tokens.end - 1].end
+        }
+    };
+    let spans = |runs: Vec<(usize, usize, usize)>| {
+        let (mut ai, mut bi) = (0, 0);
+        let mut spans = Vec::new();
+        for (x, y, len) in runs.into_iter().chain([(a.len(), b.len(), 0)]) {
+            if x > ai || y > bi {
+                spans.push(RewriteSpan {
+                    from: bytes(&a, original.len(), ai..x),
+                    to: bytes(&b, rewritten.len(), bi..y),
+                });
+            }
+            (ai, bi) = (x + len, y + len);
+        }
+        spans
+    };
+    let mut ta: Vec<&str> = a.iter().map(|r| &original[r.clone()]).collect();
+    let mut tb: Vec<&str> = b.iter().map(|r| &rewritten[r.clone()]).collect();
+    let early = spans(equal_runs(&ta, &tb)?);
+    ta.reverse();
+    tb.reverse();
+    let mut runs = equal_runs(&ta, &tb)?;
+    runs.reverse();
+    for (x, y, len) in &mut runs {
+        *x = a.len() - *x - *len;
+        *y = b.len() - *y - *len;
+    }
+    let late = spans(runs);
+    // A token said twice can be kept early or late. A mask replaces a value,
+    // so the reading that adds and removes the least is the right one.
+    let cost = |spans: &[RewriteSpan]| {
+        let added = spans.iter().filter(|s| s.from.is_empty()).count();
+        (added, spans.len())
+    };
+    Some(if cost(&early) <= cost(&late) {
+        early
+    } else {
+        late
+    })
+}
+
+/// Runs of letters and digits, and every other character but whitespace on
+/// its own. A script written without spaces gives a token per character.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut in_run = false;
+    for (at, c) in text.char_indices() {
+        let spaced = matches!(c, '\0'..'\u{e00}' | '\u{1e00}'..'\u{2000}' | '\u{ac00}'..'\u{d7b0}');
+        let joins = spaced && c.is_alphanumeric();
+        let end = at + c.len_utf8();
+        match out.last_mut() {
+            Some(last) if joins && in_run => last.end = end,
+            _ if !c.is_whitespace() => out.push(at..end),
+            _ => {}
+        }
+        in_run = joins;
+    }
+    out
+}
+
 /// The runs `a` and `b` share, in order, as (start in `a`, start in `b`,
-/// length) in chars: a shortest edit script (Myers). `None` past
+/// length) in elements: a shortest edit script (Myers). `None` past
 /// [`MAX_DIFF_EDITS`].
-fn equal_runs(a: &[char], b: &[char]) -> Option<Vec<(usize, usize, usize)>> {
+fn equal_runs<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<(usize, usize, usize)>> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let max = (n + m) as usize;
     let off = max as isize + 1;
@@ -191,6 +264,32 @@ mod tests {
         }
         out.push_str(&original[at..]);
         out
+    }
+
+    #[test]
+    fn tokens_align_whole() {
+        let changed = |o: &str, r: &str| -> Vec<(String, String)> {
+            align_tokens(o, r)
+                .unwrap()
+                .into_iter()
+                .map(|s| (o[s.from].to_owned(), r[s.to].to_owned()))
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            changed("John Smith, or Al", "[someone], or  [person]"),
+            [pair("John Smith", "[someone]"), pair("Al", "[person]")]
+        );
+        assert_eq!(
+            changed("张三和李四。", "**和**。"),
+            [pair("张三", "**"), pair("李四", "**")]
+        );
+        assert_eq!(changed("ask Al", "ask [Al"), [pair("", "[")]);
+        assert_eq!(changed("a  b", "a b"), []);
+        // Of a name said twice, the one that was masked.
+        let masked = [pair("Al Lee", "[P]")];
+        assert_eq!(changed("Al Lee Al", "[P] Al"), masked);
+        assert_eq!(changed("Al Al Lee", "Al [P]"), masked);
     }
 
     #[test]

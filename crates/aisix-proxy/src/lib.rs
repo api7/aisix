@@ -114,6 +114,7 @@ mod stream_window;
 #[cfg(test)]
 mod test_log;
 mod token_estimate;
+mod transcript_words;
 mod unsized_audio;
 mod usage_attr;
 /// The `model` metric label for a request that resolved no model. Exported
