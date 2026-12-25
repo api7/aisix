@@ -50,8 +50,6 @@ jobs:
         working-directory: tests/e2e
         run: pnpm exec tsc --noEmit
       - uses: ./.github/actions/setup-rust
-        with:
-          components: rustfmt clippy
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -265,8 +263,6 @@ jobs:
           nohup bash -c 'scripts/rust-unit-services.sh > /tmp/rust-unit-services.log 2>&1; echo $? > /tmp/rust-unit-services.rc' \
             > /dev/null 2>&1 &
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -340,8 +336,6 @@ jobs:
           retention-days: 1
           overwrite: true
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -750,3 +744,31 @@ jobs:
           name: coverage-combined
           path: cov/combined.info
           retention-days: 7
+
+  rust-cache-prune:
+    # A commit that changes a Cargo.toml or the lockfile saves a full new set
+    # of rust caches. Two sets do not fit in the repository's 10 GB, and
+    # GitHub then evicts by last use, whatever is still needed. Once this run
+    # has saved its set, nothing restores the older ones.
+    name: prune superseded rust caches
+    needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: delete all but the newest cache of each job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # rust-cache keys end in -<environment hash>-<lockfile hash>.
+          gh cache list --ref refs/heads/main --key v0-rust- --limit 1000 --json id,key,createdAt --jq '
+              group_by(.key | split("-")[:-2])[]
+              | sort_by(.createdAt)[:-1][]
+              | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "deleting $key"
+              # Another run may have deleted it, or GitHub evicted it.
+              gh cache delete "$id" || echo "::warning::could not delete $key"
+            done
