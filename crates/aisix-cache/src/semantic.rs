@@ -105,20 +105,27 @@ struct SemanticEntry {
     embedding: Vec<f32>,
     response: ChatResponse,
     expires_at: Instant,
-    bytes: usize,
+    /// Heap bytes owned by this entry (excluding its inline `VecDeque` slot,
+    /// which is accounted at the deque's full reserved capacity).
+    heap_bytes: usize,
 }
 
-fn semantic_entry_bytes(
+fn semantic_entry_heap_bytes(
     scope_fp: &str,
     exact_key: &str,
     embedding_capacity: usize,
     response: &ChatResponse,
 ) -> usize {
-    std::mem::size_of::<SemanticEntry>()
-        + scope_fp.len()
+    scope_fp.len()
         + exact_key.len()
         + embedding_capacity * std::mem::size_of::<f32>()
         + response.heap_bytes()
+}
+
+fn deque_slot_bytes(entries: &VecDeque<SemanticEntry>) -> usize {
+    entries
+        .capacity()
+        .saturating_mul(std::mem::size_of::<SemanticEntry>())
 }
 
 fn compact_deque(entries: &mut VecDeque<SemanticEntry>) {
@@ -137,16 +144,39 @@ fn compact_deque(entries: &mut VecDeque<SemanticEntry>) {
 struct PolicyEntries {
     generation: u32,
     entries: VecDeque<SemanticEntry>,
+    /// Sum of `SemanticEntry::heap_bytes` across live entries in `entries`.
+    heap_bytes: usize,
+    /// Last published resident byte charge (`heap_bytes + deque_slot_bytes(&entries)`).
     bytes: usize,
+}
+
+impl PolicyEntries {
+    fn resident_bytes(&self) -> usize {
+        self.heap_bytes
+            .saturating_add(deque_slot_bytes(&self.entries))
+    }
+
+    fn sync_bytes(&mut self) -> (usize, usize) {
+        let prev = self.bytes;
+        let next = self.resident_bytes();
+        self.bytes = next;
+        (prev, next)
+    }
 }
 
 /// In-process semantic store for `backend: memory` policies.
 pub struct MemorySemanticCache {
     policies: DashMap<String, PolicyEntries>,
     total_bytes: AtomicUsize,
+    /// Serializes slow-path global overflow eviction across different victim
+    /// policies so concurrent inserters never redundantly evict the same excess.
+    /// Always acquired OUTSIDE per-policy `DashMap` shard locks.
+    global_evict_lock: std::sync::Mutex<()>,
     max_entry_bytes: usize,
     max_policy_bytes: usize,
     max_total_bytes: usize,
+    #[cfg(test)]
+    evict_pause: Option<(Duration, std::sync::atomic::AtomicBool)>,
 }
 
 impl Default for MemorySemanticCache {
@@ -172,9 +202,12 @@ impl MemorySemanticCache {
         Self {
             policies: DashMap::new(),
             total_bytes: AtomicUsize::new(0),
+            global_evict_lock: std::sync::Mutex::new(()),
             max_entry_bytes,
             max_policy_bytes,
             max_total_bytes,
+            #[cfg(test)]
+            evict_pause: None,
         }
     }
 
@@ -193,12 +226,24 @@ impl MemorySemanticCache {
             });
     }
 
+    fn apply_policy_delta(&self, prev_bytes: usize, next_bytes: usize) {
+        if next_bytes > prev_bytes {
+            self.total_bytes
+                .fetch_add(next_bytes - prev_bytes, Ordering::AcqRel);
+        } else if prev_bytes > next_bytes {
+            self.sub_total_bytes(prev_bytes - next_bytes);
+        }
+    }
+
     /// Evict expired and oldest entries one policy write lock at a time until
-    /// `total_bytes <= max_total_bytes`. Batch-evicts up to the needed byte
-    /// excess from the chosen largest policy before rescanning policies,
-    /// dropping each `DashMap` item read guard before advancing and never
-    /// holding two policy write locks simultaneously.
+    /// `total_bytes <= max_total_bytes`. Serialized by `global_evict_lock` so
+    /// concurrent overflow writers targeting different victim policies never
+    /// redundantly evict the same byte excess.
     fn evict_to_global_budget(&self, now: Instant) {
+        let _evict_guard = self
+            .global_evict_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut empty_races = 0usize;
         loop {
             let current = self.total_bytes.load(Ordering::Acquire);
@@ -209,7 +254,7 @@ impl MemorySemanticCache {
                 .policies
                 .iter()
                 .fold(None::<((bool, usize), String)>, |best, p| {
-                    if p.entries.is_empty() {
+                    if p.entries.is_empty() && p.bytes == 0 {
                         return best;
                     }
                     let score = (
@@ -230,40 +275,77 @@ impl MemorySemanticCache {
             let Some(victim_id) = victim else {
                 break;
             };
-            let mut reclaimed = 0usize;
-            let mut popped_any = false;
+            #[cfg(test)]
+            if let Some((pause, ref first_only)) = self.evict_pause {
+                if first_only.swap(false, Ordering::SeqCst) {
+                    std::thread::sleep(pause);
+                }
+            }
+            let mut progressed = false;
             let mut remove_empty = false;
             let mut budget_satisfied = false;
             if let Some(mut p) = self.policies.get_mut(&victim_id) {
+                let prev_policy_bytes = p.bytes;
                 while p.entries.front().is_some_and(|e| e.expires_at <= now) {
                     if let Some(removed) = p.entries.pop_front() {
-                        popped_any = true;
-                        p.bytes = p.bytes.saturating_sub(removed.bytes);
-                        reclaimed += removed.bytes;
+                        progressed = true;
+                        p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
                     }
                 }
-                let live_excess = self
+                compact_deque(&mut p.entries);
+
+                let after_expired_bytes = p.resident_bytes();
+                let expired_reclaimed = prev_policy_bytes.saturating_sub(after_expired_bytes);
+                let mut target_total = self
                     .total_bytes
                     .load(Ordering::Acquire)
-                    .saturating_sub(reclaimed)
-                    .saturating_sub(self.max_total_bytes);
-                budget_satisfied = live_excess == 0;
-                let mut live_reclaimed = 0usize;
-                while live_reclaimed < live_excess {
+                    .saturating_sub(expired_reclaimed);
+                if target_total > self.max_total_bytes && p.entries.capacity() > p.entries.len() {
+                    let before_cap = p.entries.capacity();
+                    p.entries.shrink_to_fit();
+                    if p.entries.capacity() < before_cap {
+                        progressed = true;
+                    }
+                    target_total = self
+                        .total_bytes
+                        .load(Ordering::Acquire)
+                        .saturating_sub(prev_policy_bytes.saturating_sub(p.resident_bytes()));
+                }
+                while target_total > self.max_total_bytes {
                     let Some(removed) = p.entries.pop_front() else {
                         break;
                     };
-                    popped_any = true;
-                    p.bytes = p.bytes.saturating_sub(removed.bytes);
-                    reclaimed += removed.bytes;
-                    live_reclaimed += removed.bytes;
+                    progressed = true;
+                    p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
+                    compact_deque(&mut p.entries);
+                    if p.resident_bytes()
+                        > p.heap_bytes.saturating_add(
+                            p.entries
+                                .len()
+                                .saturating_mul(2)
+                                .saturating_mul(std::mem::size_of::<SemanticEntry>()),
+                        )
+                    {
+                        p.entries.shrink_to_fit();
+                    }
+                    let total_reclaimed = prev_policy_bytes.saturating_sub(p.resident_bytes());
+                    target_total = self
+                        .total_bytes
+                        .load(Ordering::Acquire)
+                        .saturating_sub(total_reclaimed);
                 }
                 if p.entries.is_empty() {
-                    reclaimed += std::mem::replace(&mut p.bytes, 0);
+                    p.entries = VecDeque::new();
+                    p.heap_bytes = 0;
                     remove_empty = p.generation == 0;
                 }
-                compact_deque(&mut p.entries);
-                self.sub_total_bytes(reclaimed);
+                #[cfg(test)]
+                if let Some((pause, _)) = self.evict_pause {
+                    std::thread::sleep(pause);
+                }
+                let (prev, next) = p.sync_bytes();
+                self.apply_policy_delta(prev, next);
+                budget_satisfied = self.total_bytes.load(Ordering::Acquire) <= self.max_total_bytes;
             }
             if remove_empty {
                 self.policies
@@ -272,7 +354,7 @@ impl MemorySemanticCache {
             if budget_satisfied {
                 break;
             }
-            if !popped_any {
+            if !progressed {
                 // Selected victim was concurrently drained between scan and
                 // get_mut; rescan remaining policies (bounded against churn).
                 empty_races += 1;
@@ -282,9 +364,6 @@ impl MemorySemanticCache {
                 continue;
             }
             empty_races = 0;
-            if reclaimed == 0 {
-                break;
-            }
         }
     }
 
@@ -362,33 +441,36 @@ impl SemanticCacheStore for MemorySemanticCache {
         // (≤ 7 days) past the last write instead of process lifetime.
         // O(#policies) per store — policies are operator-configured and
         // few, and stores only happen on upstream misses.
-        let mut cross_reclaimed = 0usize;
         self.policies.retain(|id, p| {
             if id == policy_id {
                 return true;
             }
             while p.entries.front().is_some_and(|e| e.expires_at <= now) {
                 if let Some(removed) = p.entries.pop_front() {
-                    p.bytes = p.bytes.saturating_sub(removed.bytes);
-                    cross_reclaimed += removed.bytes;
+                    p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
                 }
             }
             if p.entries.is_empty() {
-                cross_reclaimed += std::mem::replace(&mut p.bytes, 0);
+                p.entries = VecDeque::new();
+                p.heap_bytes = 0;
+                let (prev, next) = p.sync_bytes();
+                self.apply_policy_delta(prev, next);
                 false
             } else {
                 compact_deque(&mut p.entries);
+                let (prev, next) = p.sync_bytes();
+                self.apply_policy_delta(prev, next);
                 true
             }
         });
-        self.sub_total_bytes(cross_reclaimed);
 
-        let entry_bytes =
-            semantic_entry_bytes(scope_fp, exact_key, embedding.capacity(), &response);
+        let entry_heap_bytes =
+            semantic_entry_heap_bytes(scope_fp, exact_key, embedding.capacity(), &response);
+        let min_entry_bytes = std::mem::size_of::<SemanticEntry>().saturating_add(entry_heap_bytes);
         let fits_budgets = max_entries > 0
-            && entry_bytes <= self.max_entry_bytes
-            && entry_bytes <= self.max_policy_bytes
-            && entry_bytes <= self.max_total_bytes;
+            && min_entry_bytes <= self.max_entry_bytes
+            && min_entry_bytes <= self.max_policy_bytes
+            && min_entry_bytes <= self.max_total_bytes;
 
         if !fits_budgets {
             if let Some(mut policy_ref) = self.policies.get_mut(policy_id) {
@@ -396,29 +478,27 @@ impl SemanticCacheStore for MemorySemanticCache {
                 if generation < policy.generation {
                     return Ok(());
                 }
-                let mut local_reclaimed = 0usize;
                 if generation > policy.generation {
                     policy.generation = generation;
-                    local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
+                    policy.heap_bytes = 0;
                     policy.entries = VecDeque::new();
                 }
                 while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
                     if let Some(removed) = policy.entries.pop_front() {
-                        policy.bytes = policy.bytes.saturating_sub(removed.bytes);
-                        local_reclaimed += removed.bytes;
+                        policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
                     }
                 }
                 policy.entries.retain(|e| {
                     if e.exact_key == exact_key && e.scope_fp == scope_fp {
-                        policy.bytes = policy.bytes.saturating_sub(e.bytes);
-                        local_reclaimed += e.bytes;
+                        policy.heap_bytes = policy.heap_bytes.saturating_sub(e.heap_bytes);
                         false
                     } else {
                         true
                     }
                 });
                 compact_deque(&mut policy.entries);
-                self.sub_total_bytes(local_reclaimed);
+                let (prev, next) = policy.sync_bytes();
+                self.apply_policy_delta(prev, next);
             }
             return Ok(());
         }
@@ -430,6 +510,7 @@ impl SemanticCacheStore for MemorySemanticCache {
                 .or_insert_with(|| PolicyEntries {
                     generation,
                     entries: VecDeque::new(),
+                    heap_bytes: 0,
                     bytes: 0,
                 });
             let policy = &mut *policy_ref;
@@ -440,51 +521,62 @@ impl SemanticCacheStore for MemorySemanticCache {
             if generation < policy.generation {
                 return Ok(());
             }
-            let mut local_reclaimed = 0usize;
             if generation > policy.generation {
                 policy.generation = generation;
-                local_reclaimed += std::mem::replace(&mut policy.bytes, 0);
+                policy.heap_bytes = 0;
                 policy.entries = VecDeque::new();
             }
             // Drop expired entries from the front (insertion order ≈ expiry
             // order for a fixed TTL; mixed TTLs just expire lazily later).
             while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
                 if let Some(removed) = policy.entries.pop_front() {
-                    policy.bytes = policy.bytes.saturating_sub(removed.bytes);
-                    local_reclaimed += removed.bytes;
+                    policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
                 }
             }
             // Upsert by exact wording: a refresh replaces, never duplicates.
             policy.entries.retain(|e| {
                 if e.exact_key == exact_key && e.scope_fp == scope_fp {
-                    policy.bytes = policy.bytes.saturating_sub(e.bytes);
-                    local_reclaimed += e.bytes;
+                    policy.heap_bytes = policy.heap_bytes.saturating_sub(e.heap_bytes);
                     false
                 } else {
                     true
                 }
             });
-            while policy.entries.len() >= max_entries as usize
-                || policy.bytes.saturating_add(entry_bytes) > self.max_policy_bytes
-            {
+            while policy.entries.len() >= max_entries as usize {
                 let Some(removed) = policy.entries.pop_front() else {
                     break;
                 };
-                policy.bytes = policy.bytes.saturating_sub(removed.bytes);
-                local_reclaimed += removed.bytes;
+                policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
             }
-            self.sub_total_bytes(local_reclaimed);
-            policy.bytes += entry_bytes;
+            policy.heap_bytes = policy.heap_bytes.saturating_add(entry_heap_bytes);
             policy.entries.push_back(SemanticEntry {
                 scope_fp: scope_fp.to_string(),
                 exact_key: exact_key.to_string(),
                 embedding,
                 response,
                 expires_at: now + ttl,
-                bytes: entry_bytes,
+                heap_bytes: entry_heap_bytes,
             });
             compact_deque(&mut policy.entries);
-            self.total_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
+            if policy.resident_bytes() > self.max_policy_bytes
+                && policy.entries.capacity() > policy.entries.len()
+            {
+                policy.entries.shrink_to_fit();
+            }
+            while policy.resident_bytes() > self.max_policy_bytes {
+                let Some(removed) = policy.entries.pop_front() else {
+                    break;
+                };
+                policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
+                compact_deque(&mut policy.entries);
+                if policy.resident_bytes() > self.max_policy_bytes
+                    && policy.entries.capacity() > policy.entries.len()
+                {
+                    policy.entries.shrink_to_fit();
+                }
+            }
+            let (prev, next) = policy.sync_bytes();
+            self.apply_policy_delta(prev, next);
         }
 
         if self.total_bytes.load(Ordering::Acquire) > self.max_total_bytes {
@@ -935,14 +1027,22 @@ mod tests {
             store.local_byte_count(),
             MAX_TOTAL
         );
-        let exact_sum: usize = store
-            .policies
-            .iter()
-            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
-            .sum();
-        assert_eq!(store.local_byte_count(), exact_sum);
+        let exact_sum_of = |c: &MemorySemanticCache| -> usize {
+            c.policies
+                .iter()
+                .map(|p| {
+                    let computed = p.entries.iter().map(|e| e.heap_bytes).sum::<usize>()
+                        + deque_slot_bytes(&p.entries);
+                    assert_eq!(p.bytes, computed);
+                    assert!(p.bytes <= MAX_POLICY);
+                    computed
+                })
+                .sum()
+        };
+        assert_eq!(store.local_byte_count(), exact_sum_of(&store));
 
-        // 5. Generation bump on p4 reconciles its bytes cleanly.
+        // 5. Generation bump on p4 reconciles its bytes (including reserved
+        //    VecDeque slots) cleanly.
         store
             .store(
                 "p4",
@@ -956,12 +1056,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let exact_sum_after_purge: usize = store
-            .policies
-            .iter()
-            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
-            .sum();
-        assert_eq!(store.local_byte_count(), exact_sum_after_purge);
+        assert_eq!(store.local_byte_count(), exact_sum_of(&store));
 
         // 6. Concurrent multi-policy stores racing with short-TTL expired
         //    victims and oversized early-return sweeps preserve global budget
@@ -1017,87 +1112,237 @@ mod tests {
             shared.local_byte_count(),
             MAX_TOTAL
         );
-        let concurrent_exact_sum: usize = shared
-            .policies
-            .iter()
-            .map(|p| p.entries.iter().map(|e| e.bytes).sum::<usize>())
-            .sum();
-        assert_eq!(shared.local_byte_count(), concurrent_exact_sum);
+        assert_eq!(shared.local_byte_count(), exact_sum_of(&shared));
+    }
 
-        // 7. Barrier-synchronized concurrent overflow does NOT K-fold over-evict
-        //    warm policies below MAX_TOTAL - MAX_ENTRY, and generation purge
-        //    releases retained VecDeque capacity.
-        let warm = std::sync::Arc::new(MemorySemanticCache::with_budgets(
-            MAX_ENTRY, MAX_POLICY, MAX_TOTAL,
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cross_policy_eviction_does_not_over_evict_and_reserved_deque_slots_are_budgeted(
+    ) {
+        const MAX_ENTRY: usize = 256 * 1024;
+        const MAX_POLICY: usize = 1024 * 1024; // 1 MiB per policy
+        const MAX_TOTAL: usize = 2 * 1024 * 1024; // 2 MiB global
+
+        let big = |n: usize| ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: "cmpl".into(),
+            model: "gpt-4.1".into(),
+            message: ChatMessage::assistant("z".repeat(n)),
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats::new(10, 10),
+            service_tier: None,
+        };
+
+        // 1. Grow a policy's VecDeque, expire half so > 25% occupancy remains,
+        //    and verify reserved empty VecDeque slots are charged in both
+        //    policy.bytes and total_bytes.
+        let deque_store = MemorySemanticCache::with_budgets(MAX_ENTRY, MAX_POLICY, MAX_TOTAL);
+        for i in 0..40 {
+            deque_store
+                .store(
+                    "dq",
+                    1,
+                    "fp",
+                    &format!("short-{i}"),
+                    vec![1.0, 0.0],
+                    resp("s"),
+                    Duration::from_millis(80),
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..45 {
+            deque_store
+                .store(
+                    "dq",
+                    1,
+                    "fp",
+                    &format!("long-{i}"),
+                    vec![1.0, 0.0],
+                    resp("l"),
+                    TTL,
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        deque_store
+            .store(
+                "dq",
+                1,
+                "fp",
+                "trigger",
+                vec![1.0, 0.0],
+                resp("t"),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        {
+            let p = deque_store.policies.get("dq").unwrap();
+            assert!(
+                p.entries.capacity() > p.entries.len(),
+                "expected spare reserved VecDeque slots ({} cap vs {} len)",
+                p.entries.capacity(),
+                p.entries.len()
+            );
+            let live_heap: usize = p.entries.iter().map(|e| e.heap_bytes).sum();
+            let full_deque_bytes = deque_slot_bytes(&p.entries);
+            assert_eq!(p.bytes, live_heap + full_deque_bytes);
+            assert_eq!(deque_store.local_byte_count(), p.bytes);
+        }
+
+        // 2. Multi-threaded cross-policy eviction race across GUARANTEED distinct
+        //    DashMap shards: Policy X (~960 KiB in 64 KiB entries) and Policy Y
+        //    (~896 KiB in 64 KiB entries) sit in different shards near the 2 MiB
+        //    cap (~1,984 KiB with Policy Z ~128 KiB). Thread A inserts 220 KiB
+        //    into Policy A (selecting Policy X and pausing 35ms before publishing
+        //    its reclaimed delta), while Thread B inserts 110 KiB into Policy Y
+        //    5ms later (making Policy Y ~1,006 KiB > Policy X so an uncoordinated
+        //    evictor selects Policy Y in a distinct shard and re-evicts the same excess).
+        let mut raw_warm = MemorySemanticCache::with_budgets(MAX_ENTRY, MAX_POLICY, MAX_TOTAL);
+        raw_warm.evict_pause = Some((
+            Duration::from_millis(25),
+            std::sync::atomic::AtomicBool::new(true),
         ));
-        for p in ["wp1", "wp2"] {
-            for i in 0..9 {
-                warm.store(
-                    p,
-                    1,
-                    "fp",
-                    &format!("warm-{i}"),
-                    vec![1.0; 128],
-                    big(96 * 1024),
-                    TTL,
-                    1000,
-                )
-                .await
-                .unwrap();
-            }
-        }
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
-        let mut burst = Vec::new();
-        for w in 0..8usize {
-            let s = std::sync::Arc::clone(&warm);
-            let b = std::sync::Arc::clone(&barrier);
-            burst.push(tokio::spawn(async move {
-                b.wait().await;
-                s.store(
-                    "wp3",
-                    1,
-                    "fp",
-                    &format!("burst-{w}"),
-                    vec![1.0; 128],
-                    ChatResponse {
-                        logprobs: None,
-                        more_choices: Vec::new(),
-                        id: "cmpl".into(),
-                        model: "gpt-4.1".into(),
-                        message: ChatMessage::assistant("z".repeat(64 * 1024)),
-                        finish_reason: FinishReason::Stop,
-                        usage: UsageStats::new(10, 10),
-                        service_tier: None,
-                    },
-                    TTL,
-                    1000,
-                )
-                .await
-                .unwrap();
-            }));
-        }
-        for t in burst {
-            t.await.unwrap();
-        }
-        assert!(warm.local_byte_count() <= MAX_TOTAL);
-        assert!(
-            warm.local_byte_count() >= MAX_TOTAL - MAX_ENTRY,
-            "concurrent eviction over-evicted warm store down to {} bytes (< {})",
-            warm.local_byte_count(),
-            MAX_TOTAL - MAX_ENTRY
-        );
+        let warm = std::sync::Arc::new(raw_warm);
+
+        let vx_id = "victim-x".to_string();
         warm.store(
-            "wp1",
-            2,
+            &vx_id,
+            1,
             "fp",
-            "post-purge",
-            vec![1.0, 0.0],
-            resp("tiny"),
+            "vx-0",
+            vec![1.0; 32],
+            big(63 * 1024),
             TTL,
             1000,
         )
         .await
         .unwrap();
-        assert!(warm.policies.get("wp1").unwrap().entries.capacity() <= 16);
+        let (vy_id, pa_id) = {
+            let _vx_lock = warm.policies.get_mut(&vx_id).unwrap();
+            let vy = (0..1024)
+                .map(|n| format!("victim-y-{n}"))
+                .find(|cand| warm.policies.try_entry(cand.clone()).is_some())
+                .expect("distinct DashMap shard for victim-y");
+            warm.policies.insert(
+                vy.clone(),
+                PolicyEntries {
+                    generation: 1,
+                    entries: VecDeque::new(),
+                    heap_bytes: 0,
+                    bytes: 0,
+                },
+            );
+            let _vy_lock = warm.policies.get_mut(&vy).unwrap();
+            let pa = (0..1024)
+                .map(|n| format!("policy-a-{n}"))
+                .find(|cand| warm.policies.try_entry(cand.clone()).is_some())
+                .unwrap_or_else(|| "policy-a".to_string());
+            (vy, pa)
+        };
+        warm.policies.remove(&vy_id);
+
+        for i in 1..15 {
+            warm.store(
+                &vx_id,
+                1,
+                "fp",
+                &format!("vx-{i}"),
+                vec![1.0; 32],
+                big(63 * 1024),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..14 {
+            warm.store(
+                &vy_id,
+                1,
+                "fp",
+                &format!("vy-{i}"),
+                vec![1.0; 32],
+                big(63 * 1024),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..2 {
+            warm.store(
+                "policy-z",
+                1,
+                "fp",
+                &format!("pz-{i}"),
+                vec![1.0; 32],
+                big(63 * 1024),
+                TTL,
+                1000,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(warm.local_byte_count() <= MAX_TOTAL);
+
+        let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let plans = [
+            (pa_id, 220 * 1024, Duration::ZERO),
+            (vy_id.clone(), 110 * 1024, Duration::from_millis(5)),
+        ];
+        let mut handles = Vec::new();
+        for (idx, (pol, sz, delay)) in plans.into_iter().enumerate() {
+            let s = std::sync::Arc::clone(&warm);
+            let b = std::sync::Arc::clone(&start_barrier);
+            let rt = tokio::runtime::Handle::current();
+            let payload = ChatResponse {
+                logprobs: None,
+                more_choices: Vec::new(),
+                id: "cmpl".into(),
+                model: "gpt-4.1".into(),
+                message: ChatMessage::assistant("z".repeat(sz)),
+                finish_reason: FinishReason::Stop,
+                usage: UsageStats::new(10, 10),
+                service_tier: None,
+            };
+            handles.push(tokio::task::spawn_blocking(move || {
+                b.wait();
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                rt.block_on(s.store(
+                    &pol,
+                    1,
+                    "fp",
+                    &format!("race-{idx}"),
+                    vec![1.0; 32],
+                    payload,
+                    TTL,
+                    1000,
+                ))
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        assert!(warm.local_byte_count() <= MAX_TOTAL);
+        // Victim entries are ~64 KiB each, so coordinated eviction overshoots
+        // MAX_TOTAL by less than one ~64 KiB entry (staying >= MAX_TOTAL - 96 KiB).
+        // Uncoordinated dual-victim eviction across distinct shards removes ~192 KiB
+        // from X AND ~256 KiB from Y, dropping residency well below MAX_TOTAL - 96 KiB.
+        assert!(
+            warm.local_byte_count() >= MAX_TOTAL - 96 * 1024,
+            "cross-policy concurrent eviction over-evicted warm store down to {} bytes (< {})",
+            warm.local_byte_count(),
+            MAX_TOTAL - 96 * 1024
+        );
     }
 }
