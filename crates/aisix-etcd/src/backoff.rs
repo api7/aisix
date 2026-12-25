@@ -68,6 +68,12 @@ impl ExpBackoff {
         }
     }
 
+    /// The pre-jitter ceiling for the next step (used as the steady-state
+    /// health duration required before resetting escalated backoff).
+    pub const fn current_ceiling(&self) -> Duration {
+        Duration::from_millis(self.current_ms)
+    }
+
     /// Return a jittered delay in `[ceil(current_ms / 2), current_ms]` and
     /// advance the ceiling for the next call, saturating at `max_ms`.
     pub fn next_delay(&mut self) -> Duration {
@@ -170,12 +176,13 @@ mod tests {
             .iter()
             .all(|d| (GRACEFUL_MIN_MS..=GRACEFUL_MAX_MS).contains(d)));
         assert!(
-            graceful_samples
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                >= 4,
+            graceful_samples.iter().any(|&d| d < GRACEFUL_MAX_MS)
+                && graceful_samples
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 4,
             "graceful_delay() did not vary across 32 samples: {graceful_samples:?}"
         );
 

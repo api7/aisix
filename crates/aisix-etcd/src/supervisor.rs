@@ -1818,7 +1818,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                     // ([100ms, 1500ms]) so gateways do not reconnect in lockstep.
                     backoff.reset();
                     let delay = crate::backoff::graceful_delay_with(pick_ms);
-                    preceding_delay = delay;
+                    preceding_delay = Duration::from_millis(crate::backoff::GRACEFUL_MIN_MS);
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = cancel.changed() => {
@@ -1845,8 +1845,9 @@ impl<P: ConfigProvider> Supervisor<P> {
                     }) {
                         backoff.reset();
                     }
+                    let step_ceiling = backoff.current_ceiling();
                     let delay = backoff.next_delay_with(pick_ms);
-                    preceding_delay = delay;
+                    preceding_delay = step_ceiling;
                     // A refusal is not a transport hiccup: etcd answered
                     // and said no, and no amount of backing off changes
                     // that. The boot path exits on one, but by here the
@@ -6493,9 +6494,13 @@ mod tests {
         let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let run = tokio::spawn(sup.run(cancel_rx));
-        while provider.failures.lock().unwrap().len() < total_events {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(S(600), async {
+            while provider.failures.lock().unwrap().len() < total_events {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("scripted cycles did not all record a failure");
         let cancel_at = tokio::time::Instant::now();
         cancel_tx.send(true).unwrap();
         run.await.unwrap();
@@ -6560,14 +6565,15 @@ mod tests {
                 vec![
                     // Midpoint of [100ms, 1500ms] = 800ms.
                     Flake::GracefulEnd(Duration::ZERO),
-                    // Midpoint of [500ms, 1000ms] = 750ms.
+                    // Midpoint of [500ms, 1000ms] = 750ms (ceiling = 1000ms).
                     Flake::ReadFails(Duration::ZERO),
-                    // Midpoint of [1000ms, 2000ms] = 1500ms.
+                    // Midpoint of [1000ms, 2000ms] = 1500ms (ceiling = 2000ms).
                     Flake::ReadFails(Duration::ZERO),
-                    // Healthy for 1400ms (> 1000ms floor, < 1500ms preceding_delay) -> escalates to 3000ms.
-                    Flake::Cancelled(Duration::from_millis(1_400)),
-                    // Healthy for 3100ms (>= 3000ms preceding_delay, < 4000ms ceiling) -> resets to 750ms.
-                    Flake::Cancelled(Duration::from_millis(3_100)),
+                    // Healthy for 1800ms (>= 1500ms sampled wait, < 2000ms step ceiling)
+                    // -> must NOT reset backoff; escalates to [2000ms, 4000ms] midpoint = 3000ms (ceiling = 4000ms).
+                    Flake::Cancelled(Duration::from_millis(1_800)),
+                    // Healthy for 4000ms (>= 4000ms step ceiling) -> resets to [500ms, 1000ms] midpoint = 750ms.
+                    Flake::Cancelled(Duration::from_millis(4_000)),
                     // Compaction triggers Ok(()) -> resets backoff and pauses 800ms.
                     Flake::Compacted(Duration::ZERO),
                 ]
@@ -6585,9 +6591,13 @@ mod tests {
                 .await;
             sup_task.drain_pending_cache_writes().await;
         });
-        while provider.reads.lock().unwrap().len() <= 6 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scripted watch_loop_with cycles did not complete");
         cancel_tx.send(true).unwrap();
         run.await.unwrap();
 
