@@ -263,16 +263,16 @@ impl LakeraGuardrail {
                     SegmentsOutcome::from_verdict(self.block_verdict(&detectors))
                 }
                 LakeraOutcome::MaskPiiOnly(_) => {
-                    let (masked, counts) = mask_slots(texts, &slot_of_message, &resp.payload);
-                    if counts.is_empty() {
-                        // flagged with PII-only breakdown but no usable
-                        // payload spans — nothing to rewrite, so releasing
-                        // the content would defeat the policy. Block.
+                    let Some((masked, counts)) = mask_slots(texts, &slot_of_message, &resp.payload)
+                    else {
+                        // Flagged with a PII-only breakdown but a detection
+                        // names no usable span — it cannot be rewritten, and
+                        // releasing it would defeat the policy. Block.
                         return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
                             "lakera guard flagged PII but returned no maskable spans (row: {})",
                             self.row_name
                         )));
-                    }
+                    };
                     SegmentsOutcome {
                         verdict: GuardrailVerdict::Allow,
                         masked: Some(masked),
@@ -398,54 +398,51 @@ fn mask_token(detector_type: &str) -> String {
 /// Apply the payload's span masks to the slots. `slot_of_message` maps the
 /// request's message positions (what `message_id` indexes) back to slot
 /// indices. Offsets are CHAR offsets into the message content (LiteLLM
-/// masks with Python string slicing); spans out of range or with
-/// `start >= end` are skipped. Returns the full positionally-aligned
+/// masks with Python string slicing). Spans that overlap are replaced as
+/// one, by the token of the first. Returns the full positionally-aligned
 /// masked vec plus per-detector counts (detector NAMES only — the matched
-/// values are gone by construction).
+/// values are gone by construction), or `None` when there is no span or one
+/// that names no text sent: what it stands for would go out unmasked.
 fn mask_slots(
     texts: &[String],
     slot_of_message: &[usize],
     payload: &[PayloadItem],
-) -> (Vec<String>, std::collections::BTreeMap<String, u32>) {
-    let mut masked: Vec<String> = texts.to_vec();
+) -> Option<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
+    let mut chars: Vec<Vec<char>> = texts.iter().map(|t| t.chars().collect()).collect();
     let mut counts = std::collections::BTreeMap::new();
-
-    // Group detections per message, then apply end→start so earlier
-    // offsets stay valid after each replacement.
-    for (msg_pos, &slot) in slot_of_message.iter().enumerate() {
-        let mut spans: Vec<(usize, usize, &str)> = payload
-            .iter()
-            .filter(|p| p.message_id == Some(msg_pos))
-            .filter_map(|p| {
-                let (start, end) = (p.start?, p.end?);
-                let dt = p.detector_type.as_deref()?;
-                (start < end).then_some((start, end, dt))
-            })
-            .collect();
-        if spans.is_empty() {
-            continue;
+    let mut spans: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(payload.len());
+    for item in payload {
+        let slot = *slot_of_message.get(item.message_id?)?;
+        let (start, end) = (item.start?, item.end?);
+        if start >= end || end > chars[slot].len() {
+            return None;
         }
-        spans.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-
-        let chars: Vec<char> = masked[slot].chars().collect();
-        let mut out = chars.clone();
-        for (start, end, dt) in spans {
-            if end > chars.len() {
-                continue;
-            }
-            let token: Vec<char> = mask_token(dt).chars().collect();
-            out.splice(start..end.min(out.len()), token);
-            let typ = mask_token(dt);
-            // count key: the TYPE inside the token, e.g. CREDIT_CARD
-            let typ = typ
-                .trim_start_matches("[MASKED ")
-                .trim_end_matches(']')
-                .to_owned();
-            *counts.entry(typ).or_insert(0) += 1;
-        }
-        masked[slot] = out.into_iter().collect();
+        spans.push((slot, start, end, item.detector_type.as_deref()?));
     }
-    (masked, counts)
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (slot, start, end, detector) in spans {
+        let token = mask_token(detector);
+        // count key: the TYPE inside the token, e.g. CREDIT_CARD
+        let typ = token
+            .trim_start_matches("[MASKED ")
+            .trim_end_matches(']')
+            .to_owned();
+        *counts.entry(typ).or_insert(0) += 1;
+        match merged.last_mut() {
+            Some((s, _, e, _)) if *s == slot && start < *e => *e = end.max(*e),
+            _ => merged.push((slot, start, end, token)),
+        }
+    }
+    // Back to front, so earlier offsets stay valid.
+    for (slot, start, end, token) in merged.into_iter().rev() {
+        chars[slot].splice(start..end, token.chars());
+    }
+    let masked = chars.into_iter().map(|c| c.into_iter().collect()).collect();
+    Some((masked, counts))
 }
 
 // --- serde shapes for the wire protocol ------------------------------------
@@ -749,6 +746,29 @@ mod tests {
         assert_eq!(out.counts.get("CREDIT_CARD"), Some(&1));
     }
 
+    /// A detection is masked whole or the content is refused; none of it goes
+    /// out because its span is unusable or lies inside another.
+    #[test]
+    fn a_detection_never_leaves_part_of_its_text() {
+        let texts = ["go to https://x.io/a@b.c/profile now".to_owned()];
+        let item = |start, end, detector: &str| PayloadItem {
+            message_id: Some(0),
+            start: Some(start),
+            end: Some(end),
+            detector_type: Some(detector.to_owned()),
+        };
+        let nested = [item(19, 24, "pii/email"), item(6, 32, "pii/url")];
+        let (masked, counts) = mask_slots(&texts, &[0], &nested).unwrap();
+        assert_eq!(masked, ["go to [MASKED URL] now"]);
+        assert_eq!((counts["URL"], counts["EMAIL"]), (1, 1));
+        let good = || item(6, 32, "pii/url");
+        assert!(mask_slots(&texts, &[0], &[good(), item(30, 400, "pii/email")]).is_none());
+        let mut stray = item(0, 2, "pii/email");
+        stray.message_id = Some(7);
+        assert!(mask_slots(&texts, &[0], &[good(), stray]).is_none());
+        assert!(mask_slots(&texts, &[0], &[]).is_none());
+    }
+
     #[tokio::test]
     async fn mixed_pii_and_injection_blocks_on_segment_path() {
         let server = MockServer::builder().start().await;
@@ -879,24 +899,15 @@ mod tests {
     }
 
     #[test]
-    fn mask_slots_handles_unicode_and_out_of_range() {
+    fn mask_slots_counts_offsets_in_characters() {
         let texts = vec!["héllo a@b.c".to_owned()];
-        let payload = vec![
-            PayloadItem {
-                message_id: Some(0),
-                start: Some(6),
-                end: Some(11),
-                detector_type: Some("pii/email".into()),
-            },
-            // out-of-range span: skipped, not a panic
-            PayloadItem {
-                message_id: Some(0),
-                start: Some(90),
-                end: Some(99),
-                detector_type: Some("pii/email".into()),
-            },
-        ];
-        let (masked, counts) = mask_slots(&texts, &[0], &payload);
+        let payload = vec![PayloadItem {
+            message_id: Some(0),
+            start: Some(6),
+            end: Some(11),
+            detector_type: Some("pii/email".into()),
+        }];
+        let (masked, counts) = mask_slots(&texts, &[0], &payload).unwrap();
         assert_eq!(masked[0], "héllo [MASKED EMAIL]");
         assert_eq!(counts.get("EMAIL"), Some(&1));
     }

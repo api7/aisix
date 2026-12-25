@@ -933,6 +933,11 @@ impl SegmentsOutcome {
     }
 }
 
+/// Calls one check has open at a provider at a time, for a kind that calls it
+/// once per text: a tool call can carry hundreds of texts, and a self-hosted
+/// service is typically one container.
+pub(crate) const MAX_CONCURRENT_CALLS: usize = 8;
+
 /// What enforcement can do with one [`ScanSegment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentRole {

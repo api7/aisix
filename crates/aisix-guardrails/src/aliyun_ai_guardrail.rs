@@ -67,6 +67,7 @@ use std::time::Duration;
 use aisix_core::models::{AliyunAiGuardrailConfig, GuardrailHookPoint};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::Deserialize;
 
 use crate::aliyun::{
@@ -75,7 +76,9 @@ use crate::aliyun::{
 };
 use crate::call_error::{CallClock, CallFailure};
 use crate::chunk::{chunk_text, is_blank};
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy, MAX_CONCURRENT_CALLS,
+};
 
 const ACTION: &str = "MultiModalGuard";
 const API_VERSION: &str = "2022-03-02";
@@ -268,19 +271,13 @@ impl AliyunAiGuardrail {
     /// blob path). `session_id` is set for a window of a streamed response
     /// and sent on every call as `sessionId`/`chatId`, as the blob path
     /// does; a non-streaming body (and the end-of-stream pass) is a single
-    /// call and sends neither. Only when Aliyun answers `mask` does more
-    /// work happen:
-    /// - a single segment (the common case — an assistant reply, a lone
-    ///   user message) takes the joined call's `Ext.Desensitization`
-    ///   directly;
-    /// - multiple segments are re-checked one call per segment, because
-    ///   MultiModalGuard takes ONE `content` string and returns ONE
-    ///   desensitized text — there is no per-block alignment in a single
-    ///   call the way Bedrock's content array gives (the re-calls keep
-    ///   `masked[i]` aligned with `texts[i]` by construction).
-    /// - `mask` with no usable `Desensitization` fails closed: the policy
-    ///   said this content must not go out as-is, and there is nothing to
-    ///   rewrite it with.
+    /// call and sends neither. When Aliyun answers `mask`, its
+    /// `Ext.Desensitization` is the whole joined text with every line break
+    /// kept, so [`map_rewrites`] reads each segment's rewrite off its own
+    /// lines and no further call is made. A rewrite that does not line up,
+    /// or none at all, sends each segment on its own
+    /// ([`Self::mask_each_segment`]). A `mask` that ends up rewriting nothing
+    /// blocks: the policy said this content must not go out as it is.
     async fn moderate_segments(
         &self,
         texts: &[String],
@@ -340,7 +337,7 @@ impl AliyunAiGuardrail {
                         aliyun_request_id = %diag.request_id,
                         aliyun_dimensions = %diag.dimensions_field(),
                         aliyun_labels = %diag.labels_field(),
-                        "aliyun AI guardrail masking content",
+                        "aliyun AI guardrail asked to mask content",
                     );
                     needs_mask = true;
                 }
@@ -364,96 +361,113 @@ impl AliyunAiGuardrail {
         if !needs_mask {
             return SegmentsOutcome::allow();
         }
-        self.masked_segments(texts, service, fail_open, session_id, scanned)
+        if let Some(masked) = map_rewrites(texts, &scanned) {
+            let mut counts = std::collections::BTreeMap::new();
+            for chunk in scanned.iter().filter(|c| c.reply.suggestion == "mask") {
+                count_labels(&mut counts, &chunk.diag);
+            }
+            return SegmentsOutcome {
+                verdict: GuardrailVerdict::Allow,
+                masked: Some(masked),
+                counts,
+                monitor_hits: Vec::new(),
+            };
+        }
+        let request_id = scanned
+            .iter()
+            .rfind(|c| c.reply.suggestion == "mask")
+            .map_or("", |c| c.diag.request_id.as_str());
+        if texts.len() == 1 {
+            return self.mask_not_applicable(
+                request_id,
+                "it asked to mask a text and returned no rewrite of it",
+            );
+        }
+        tracing::warn!(
+            guardrail_name = %self.row_name,
+            aliyun_request_id = %request_id,
+            "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
+             checking each on its own",
+        );
+        self.mask_each_segment(texts, service, fail_open, session_id)
             .await
     }
 
-    /// Build the positionally-aligned masked replacements after the
-    /// joined scan reported `mask`. See [`Self::moderate_segments`] for
-    /// the single- vs multi-segment strategy.
-    async fn masked_segments(
+    /// Check each segment on its own, for a `mask` whose rewrite of the
+    /// joined text cannot be told apart by segment. At most
+    /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are
+    /// read in order: the first piece that blocks or fails decides.
+    async fn mask_each_segment(
         &self,
         texts: &[String],
         service: &str,
         fail_open: bool,
         session_id: Option<&str>,
-        scanned: Vec<ScannedChunk>,
     ) -> SegmentsOutcome {
+        // A segment over the cap is several pieces; none loses its tail.
+        let pieces: Vec<(usize, String)> = texts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, text)| {
+                chunk_text(text, MAX_CONTENT_CHARS)
+                    .into_iter()
+                    .map(move |piece| (i, piece))
+            })
+            .collect();
+        let calls: Vec<_> = pieces
+            .iter()
+            .map(|(_, piece)| async {
+                if is_blank(piece) {
+                    None
+                } else {
+                    Some(self.call(service, piece, session_id).await)
+                }
+            })
+            .collect();
+        let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
+        let mut masked = vec![String::new(); texts.len()];
         let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-        if let [only] = texts {
-            // The joined text IS this one segment, and the split is
-            // lossless, so the per-chunk replacements concatenate back
-            // into the whole segment — no second round of calls.
-            let mut masked = String::with_capacity(only.len());
-            for chunk in &scanned {
-                if chunk.reply.suggestion != "mask" {
-                    masked.push_str(&chunk.content);
-                    continue;
-                }
-                match chunk.reply.desensitization.as_deref() {
-                    Some(d) if !d.is_empty() => {
-                        for label in &chunk.diag.labels {
-                            *counts.entry(label.clone()).or_insert(0) += 1;
-                        }
-                        masked.push_str(d);
-                    }
-                    _ => return self.mask_without_replacement(&chunk.diag),
-                }
-            }
-            return SegmentsOutcome {
-                verdict: GuardrailVerdict::Allow,
-                masked: Some(vec![masked]),
-                counts,
-                monitor_hits: Vec::new(),
-            };
-        }
-        // Multi-segment: chunks of the joined text straddle segment
-        // boundaries, so re-scan each segment on its own for replacements
-        // that line up with `texts[i]`. Each segment is itself chunked —
-        // a segment over the cap must not lose its tail either.
-        let mut masked: Vec<String> = Vec::with_capacity(texts.len());
-        for text in texts {
-            if text.is_empty() {
-                masked.push(String::new());
+        for (i, piece) in &pieces {
+            let Some(Some((outcome, diag))) = answers.next().await else {
+                masked[*i].push_str(piece);
                 continue;
-            }
-            let mut segment = String::with_capacity(text.len());
-            for content in chunk_text(text, MAX_CONTENT_CHARS) {
-                if is_blank(&content) {
-                    segment.push_str(&content);
-                    continue;
+            };
+            let reply = match outcome {
+                Ok(reply) => reply,
+                Err(failure) => {
+                    return SegmentsOutcome::from_verdict(
+                        self.handle_failure(failure, &diag, fail_open),
+                    )
                 }
-                let (outcome, diag) = self.call(service, &content, session_id).await;
-                let reply = match outcome {
-                    Ok(r) => r,
-                    Err(failure) => {
-                        return SegmentsOutcome::from_verdict(
-                            self.handle_failure(failure, &diag, fail_open),
+            };
+            match reply.suggestion.as_str() {
+                // Strictest wins: a piece that blocks on its own refuses.
+                "block" => {
+                    return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
+                        "aliyun AI guardrail: suggestion block (row: {})",
+                        self.row_name
+                    )))
+                }
+                "mask" => match reply.rewrite_of(piece) {
+                    Some(rewrite) => {
+                        count_labels(&mut counts, &diag);
+                        masked[*i].push_str(rewrite);
+                    }
+                    None => {
+                        return self.mask_not_applicable(
+                            &diag.request_id,
+                            "it asked to mask a text and returned no rewrite of it",
                         )
                     }
-                };
-                match reply.suggestion.as_str() {
-                    // A chunk that blocks on its own kills the request —
-                    // strictest wins across the per-segment verdicts.
-                    "block" => {
-                        return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
-                            "aliyun AI guardrail: suggestion block (row: {})",
-                            self.row_name
-                        )))
-                    }
-                    "mask" => match reply.desensitization {
-                        Some(m) if !m.is_empty() => {
-                            for label in &diag.labels {
-                                *counts.entry(label.clone()).or_insert(0) += 1;
-                            }
-                            segment.push_str(&m);
-                        }
-                        _ => return self.mask_without_replacement(&diag),
-                    },
-                    _ => segment.push_str(&content),
-                }
+                },
+                _ => masked[*i].push_str(piece),
             }
-            masked.push(segment);
+        }
+        if masked == texts {
+            return self.mask_not_applicable(
+                "",
+                "it asked to mask the texts together, and nothing in any one of them",
+            );
         }
         SegmentsOutcome {
             verdict: GuardrailVerdict::Allow,
@@ -463,16 +477,14 @@ impl AliyunAiGuardrail {
         }
     }
 
-    /// `mask` suggested but no `Ext.Desensitization` came back: there is
-    /// nothing to rewrite with, and releasing the original would defeat
-    /// the policy — fail closed.
-    fn mask_without_replacement(&self, diag: &AigDiagnostics) -> SegmentsOutcome {
+    /// `mask` was suggested and there is nothing to rewrite with: releasing
+    /// the original would defeat the policy, so fail closed.
+    fn mask_not_applicable(&self, request_id: &str, why: &str) -> SegmentsOutcome {
         tracing::warn!(
             guardrail_name = %self.row_name,
-            aliyun_request_id = %diag.request_id,
-            aliyun_labels = %diag.labels_field(),
-            "aliyun AI guardrail suggested mask but returned no desensitized text; \
-             blocking instead of releasing unmasked content",
+            aliyun_request_id = %request_id,
+            why,
+            "aliyun AI guardrail asked for a mask that cannot be applied; blocking",
         );
         SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
             "aliyun AI guardrail: content requires masking (row: {})",
@@ -751,10 +763,56 @@ struct CallReply {
     desensitization: Option<String>,
 }
 
+impl CallReply {
+    /// The rewrite of `content`, when there is one and it changes something.
+    fn rewrite_of(&self, content: &str) -> Option<&str> {
+        self.desensitization
+            .as_deref()
+            .filter(|d| !d.is_empty() && *d != content)
+    }
+}
+
+/// Each segment's rewrite, read off the rewrite of the text they were joined
+/// into with line breaks. `None` when a chunk that asked for a mask came back
+/// without a rewrite, or with other line breaks than it was sent with.
+fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String>> {
+    let line_breaks = |text: &str| text.matches('\n').count();
+    let mut rewritten = String::new();
+    for chunk in scanned {
+        if chunk.reply.suggestion != "mask" {
+            rewritten.push_str(&chunk.content);
+            continue;
+        }
+        let rewrite = chunk.reply.rewrite_of(&chunk.content)?;
+        if texts.len() > 1 && line_breaks(rewrite) != line_breaks(&chunk.content) {
+            return None;
+        }
+        rewritten.push_str(rewrite);
+    }
+    if texts.len() == 1 {
+        return Some(vec![rewritten]);
+    }
+    let mut lines = rewritten.split('\n');
+    Some(
+        texts
+            .iter()
+            .map(|text| {
+                let own: Vec<&str> = lines.by_ref().take(line_breaks(text) + 1).collect();
+                own.join("\n")
+            })
+            .collect(),
+    )
+}
+
+fn count_labels(counts: &mut std::collections::BTreeMap<String, u32>, diag: &AigDiagnostics) {
+    for label in &diag.labels {
+        *counts.entry(label.clone()).or_insert(0) += 1;
+    }
+}
+
 /// One cap-sized chunk of a joined scan: what was submitted, what came
-/// back, and the diagnostics that go with it. Kept so a single-segment
-/// mask can be rebuilt from the chunks already scanned instead of
-/// re-calling the provider.
+/// back, and the diagnostics that go with it. Kept so a mask can be rebuilt
+/// from the chunks already scanned instead of re-calling the provider.
 struct ScannedChunk {
     content: String,
     reply: CallReply,
@@ -1509,6 +1567,156 @@ mod tests {
             ]),
             "only the masking segment is rewritten; slots stay aligned"
         );
+    }
+
+    /// The service as it answers: `【…】` for each phone number and email, in
+    /// the text as sent, every line break kept. `joined` overrides what a
+    /// call that carries several texts is given to rewrite with.
+    async fn masking_service(joined: Option<&'static str>) -> MockServer {
+        struct R(Option<&'static str>);
+        impl wiremock::Respond for R {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let content = body
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("ServiceParameters="))
+                    .map(percent_decode)
+                    .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+                    .and_then(|p| Some(p["content"].as_str()?.to_owned()))
+                    .expect("content");
+                let rewrite = content
+                    .replace("13812345678", "【手机号（中国内地）】")
+                    .replace("zhangwei@163.com", "【邮箱】");
+                let answer = match self.0.filter(|_| content.contains('\n')) {
+                    Some(joined) => mask_body(Some(joined)),
+                    None if rewrite != content => mask_body(Some(&rewrite)),
+                    None => suggestion_body("pass"),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            }
+        }
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(R(joined))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn percent_decode(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    /// `texts` judged with the last one a number of a tool call's arguments.
+    async fn judged(server: &MockServer, texts: &[&str], input: bool) -> SegmentsOutcome {
+        use crate::{SegmentMark, SegmentRole};
+        let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+        let marks: Vec<SegmentMark> = (0..texts.len())
+            .map(|i| SegmentMark {
+                role: if i + 1 == texts.len() {
+                    SegmentRole::Label
+                } else {
+                    SegmentRole::Rewritable
+                },
+                in_latest_turn: true,
+                signed: false,
+            })
+            .collect();
+        build(&server.uri(), true)
+            .moderate_marked_segments(&texts, &marks, input, None)
+            .await
+    }
+
+    async fn calls(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_mask_of_the_joined_text_is_mapped_back_by_line() {
+        let texts = [
+            "请联系 zhangwei@163.com\n\n第二行 13812345678\n末行",
+            "",
+            "再见",
+            "42",
+        ];
+        for input in [true, false] {
+            let server = masking_service(None).await;
+            let out = judged(&server, &texts, input).await;
+            assert_eq!(out.verdict, GuardrailVerdict::Allow);
+            assert_eq!(
+                out.masked.unwrap(),
+                [
+                    "请联系 【邮箱】\n\n第二行 【手机号（中国内地）】\n末行",
+                    "",
+                    "再见",
+                    "42"
+                ],
+            );
+            assert_eq!(out.counts.get("1814"), Some(&1));
+            assert_eq!(calls(&server).await, 1, "no call per segment");
+        }
+    }
+
+    /// Chunks end where the cap falls, not where a segment does.
+    #[tokio::test]
+    async fn a_mask_is_mapped_back_across_chunks() {
+        let server = masking_service(None).await;
+        let long = format!("{}\n13812345678 end", "word ".repeat(MAX_CONTENT_CHARS / 4));
+        let out = judged(&server, &[&long, "tel 13812345678", "42"], true).await;
+        let masked = out.masked.unwrap();
+        assert_eq!(
+            masked[0],
+            long.replace("13812345678", "【手机号（中国内地）】")
+        );
+        assert_eq!(masked[1..], ["tel 【手机号（中国内地）】", "42"]);
+        assert_eq!(calls(&server).await, 2, "the joined text's two chunks");
+    }
+
+    #[tokio::test]
+    async fn a_mapped_mask_of_a_number_blocks() {
+        let server = masking_service(None).await;
+        let out = judged(&server, &["hello", "13812345678"], true).await;
+        assert!(out.verdict.is_block());
+        assert!(out.masked.is_none() && out.counts.is_empty());
+        assert_eq!(calls(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_with_other_lines_checks_each_text() {
+        let server = masking_service(Some("tel 【手机号（中国内地）】 hello 42")).await;
+        let out = judged(&server, &["tel 13812345678", "hello", "42"], true).await;
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert_eq!(
+            out.masked.unwrap(),
+            ["tel 【手机号（中国内地）】", "hello", "42"]
+        );
+        assert_eq!(calls(&server).await, 4);
+    }
+
+    /// Recognised from the texts together only, and the rewrite is unusable.
+    #[tokio::test]
+    async fn a_mask_nothing_can_apply_blocks() {
+        let server = masking_service(Some("姓名【姓名】42")).await;
+        let out = judged(&server, &["姓名", "张伟", "42"], true).await;
+        assert!(out.verdict.is_block(), "{out:?}");
+        assert!(out.masked.is_none());
+        assert_eq!(calls(&server).await, 4);
+        // The same rewrite with its lines kept applies.
+        let server = masking_service(Some("姓名\n【姓名】\n42")).await;
+        let out = judged(&server, &["姓名", "张伟", "42"], true).await;
+        assert_eq!(out.masked.unwrap(), ["姓名", "【姓名】", "42"]);
     }
 
     #[tokio::test]

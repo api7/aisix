@@ -52,8 +52,9 @@ use aws_sdk_bedrockruntime::types::{
 use aws_sdk_bedrockruntime::Client;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::Response;
+use futures::StreamExt;
 
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome};
+use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, MAX_CONCURRENT_CALLS};
 
 /// Batch size, in characters, used to re-send content AWS has already
 /// refused as too large.
@@ -340,12 +341,13 @@ impl BedrockGuardrail {
         texts: &[String],
     ) -> Result<SplitOutcome, BedrockFailure> {
         match self.send(source.clone(), texts).await {
-            Ok(resp) => Ok(SplitOutcome::from_response(
-                &resp,
-                texts,
-                &self.guardrail_id,
-                &self.row_name,
-            )),
+            Ok(resp) => {
+                match SplitOutcome::from_response(&resp, texts, &self.guardrail_id, &self.row_name)
+                {
+                    Some(outcome) => Ok(outcome),
+                    None => self.apply_each(source, texts).await,
+                }
+            }
             Err(BedrockFailure::TooLarge { detail }) => {
                 let batches = batch_by_chars(texts, BEDROCK_REFUSAL_BATCH_CHARS);
                 if batches.len() > 1 {
@@ -458,6 +460,47 @@ impl BedrockGuardrail {
         }
     }
 
+    /// Send each slot on its own, for a mask whose outputs cannot be told
+    /// apart by slot. At most [`MAX_CONCURRENT_CALLS`] calls are open at a
+    /// time; the first slot that blocks or fails decides. When no slot can be
+    /// rewritten either, this blocks: AWS said the content must not go out as
+    /// it is.
+    async fn apply_each(
+        &self,
+        source: GuardrailContentSource,
+        texts: &[String],
+    ) -> Result<SplitOutcome, BedrockFailure> {
+        let mut combined = SplitOutcome::Allow {
+            masked: Vec::new(),
+            counts: Default::default(),
+        };
+        // A single slot has nothing to be told apart from.
+        if texts.len() > 1 {
+            let calls: Vec<_> = texts
+                .iter()
+                .map(|text| Box::pin(self.apply_split(source.clone(), std::slice::from_ref(text))))
+                .collect();
+            let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
+            while let Some(part) = answers.next().await {
+                combined = match combined.merge(part?) {
+                    Some(c) => c,
+                    None => return Ok(SplitOutcome::Block),
+                };
+            }
+            if combined.rewrote(texts) {
+                return Ok(combined);
+            }
+        }
+        tracing::warn!(
+            guardrail_name = %self.row_name,
+            bedrock_guardrail_id = %self.guardrail_id,
+            slots = texts.len(),
+            "bedrock anonymized the content but returned no replacement that can be \
+             applied; blocking",
+        );
+        Ok(SplitOutcome::Block)
+    }
+
     /// Blob-mode `ApplyGuardrail`: one joined content block, verdict only.
     /// Serves `check_input`/`check_output` — the families with no mask
     /// write-back channel — so an ANONYMIZE disposition maps to Block
@@ -491,9 +534,8 @@ impl BedrockGuardrail {
     /// verdict + positional mask write-back. On an ANONYMIZE disposition
     /// Bedrock returns one `outputs[]` entry per input block; when that
     /// alignment holds the masked texts are returned for write-back.
-    /// When it doesn't (a provider quirk we can't attribute to slots),
-    /// keep the originals and continue — LiteLLM's `_merge_masked_texts`
-    /// fallback: never misapply masked content to the wrong slot.
+    /// When it doesn't, [`Self::apply_each`] sends each slot on its own:
+    /// masked content is never applied to the wrong slot, and never dropped.
     async fn apply_segments(
         &self,
         source: GuardrailContentSource,
@@ -581,43 +623,38 @@ enum SplitOutcome {
 }
 
 impl SplitOutcome {
+    /// `None` when AWS anonymized the content and its outputs do not say how:
+    /// not one per slot, or none that differs from what was sent.
     fn from_response(
         resp: &ApplyGuardrailOutput,
         texts: &[String],
         guardrail_id: &str,
         row_name: &str,
-    ) -> Self {
-        match classify_response(resp, guardrail_id, row_name) {
+    ) -> Option<Self> {
+        Some(match classify_response(resp, guardrail_id, row_name) {
             BedrockOutcome::Allow => Self::Allow {
                 masked: texts.to_vec(),
                 counts: Default::default(),
             },
             BedrockOutcome::Block => Self::Block,
             BedrockOutcome::Mask(outputs) => {
-                if outputs.len() == texts.len() {
+                if outputs.len() == texts.len() && outputs != texts {
                     Self::Allow {
                         masked: outputs,
                         counts: anonymized_counts(resp),
                     }
                 } else {
-                    // Same fallback the un-split path takes: an
-                    // unattributable rewrite is dropped rather than
-                    // applied to the wrong slot.
                     tracing::warn!(
                         guardrail_name = %row_name,
                         bedrock_guardrail_id = %guardrail_id,
                         expected = texts.len(),
                         got = outputs.len(),
-                        "bedrock masked outputs don't align with input \
-                         blocks; skipping mask write-back",
+                        "bedrock masked outputs don't align with input blocks",
                     );
-                    Self::Allow {
-                        masked: texts.to_vec(),
-                        counts: Default::default(),
-                    }
+                    return None;
                 }
             }
-        }
+        })
     }
 
     /// Append `other`'s slots after this one's. `None` means the merge
@@ -2075,28 +2112,54 @@ mod tests {
         );
     }
 
-    /// The defensive fallback (LiteLLM `_merge_masked_texts` semantics):
-    /// masked outputs that can't be aligned positionally are NOT applied
-    /// — originals stand, the request continues.
+    /// Outputs that cannot be told apart by slot are neither applied to the
+    /// wrong one nor dropped: each slot is sent on its own.
     #[tokio::test]
-    async fn apply_segments_misaligned_outputs_keep_originals_and_allow() {
-        let server = MockServer::builder().start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/guardrail/.+/apply$"))
-            .respond_with(
-                // 2 input slots, only 1 output — cannot attribute.
-                ResponseTemplate::new(200).set_body_json(anonymized_body(vec!["one blob"])),
-            )
-            .mount(&server)
-            .await;
-
-        let g = build_with_endpoint(server.uri(), true);
-        let texts = vec!["a".to_owned(), "b".to_owned()];
-        let outcome = g
-            .apply_segments(GuardrailContentSource::Input, &texts)
-            .await;
+    async fn misaligned_outputs_send_each_slot_on_its_own() {
+        // One merged output per call; `alone` answers a call of one slot.
+        struct R(fn(&str) -> serde_json::Value);
+        impl wiremock::Respond for R {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let content = body["content"].as_array().unwrap();
+                ResponseTemplate::new(200).set_body_json(match content.as_slice() {
+                    [one] => (self.0)(one["text"]["text"].as_str().unwrap()),
+                    _ => anonymized_body(vec!["one blob"]),
+                })
+            }
+        }
+        async fn run(alone: fn(&str) -> serde_json::Value) -> (SegmentsOutcome, usize) {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/guardrail/.+/apply$"))
+                .respond_with(R(alone))
+                .mount(&server)
+                .await;
+            let g = build_with_endpoint(server.uri(), true);
+            let texts = ["a".to_owned(), "mail a@b.c".to_owned()];
+            let outcome = g
+                .apply_segments(GuardrailContentSource::Input, &texts)
+                .await;
+            (outcome, server.received_requests().await.unwrap().len())
+        }
+        let (outcome, calls) = run(|text| {
+            if text.contains('@') {
+                anonymized_body(vec!["mail {EMAIL}"])
+            } else {
+                json!({"action": "NONE", "outputs": [], "assessments": []})
+            }
+        })
+        .await;
         assert_eq!(outcome.verdict, GuardrailVerdict::Allow);
-        assert_eq!(outcome.masked, None, "misaligned mask must not be applied");
+        assert_eq!(outcome.masked.unwrap(), ["a", "mail {EMAIL}"]);
+        assert_eq!(calls, 3);
+
+        // Nothing to mask in any one slot, or no usable output for one.
+        let (outcome, _) =
+            run(|_| json!({"action": "NONE", "outputs": [], "assessments": []})).await;
+        assert!(outcome.verdict.is_block(), "{outcome:?}");
+        let (outcome, _) = run(|_| anonymized_body(vec!["x", "y"])).await;
+        assert!(outcome.verdict.is_block(), "{outcome:?}");
     }
 
     /// A hard block (BLOCKED PII entity) on the segment path still

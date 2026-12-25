@@ -57,11 +57,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::call_error::{CallClock, CallFailure};
 use crate::pii::PiiAction;
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
-
-/// Calls one check has open at the service at a time: a tool call can carry
-/// hundreds of texts, and a self-hosted analyzer is typically one container.
-const MAX_CONCURRENT_CALLS: usize = 8;
+use crate::{
+    Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy, MAX_CONCURRENT_CALLS,
+};
 
 /// One Presidio row, materialised into a request-time dispatcher. Built
 /// once per snapshot from [`PresidioConfig`] + the outer `Guardrail`

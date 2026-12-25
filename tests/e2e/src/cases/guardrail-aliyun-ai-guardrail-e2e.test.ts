@@ -348,6 +348,47 @@ describe("aliyun AI guardrail e2e: MultiModalGuard suggestion drives the verdict
     expect(content).not.toContain(MASK_MARKER);
   });
 
+  test("suggestion=mask on a request of many texts → each masked in place, with one call", async (ctx) => {
+    if (!etcdReachable || !app || !benignUpstream) {
+      ctx.skip();
+      return;
+    }
+    const callsBefore = aig!.requests.length;
+    const sentBefore = benignUpstream.receivedRequests.length;
+    const call = (args: unknown) => ({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: JSON.stringify(args) } }],
+    });
+    const send = async (args: unknown) => {
+      const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "aig-e2e",
+          messages: [
+            { role: "user", content: `line one\n\n${MASK_MARKER}` },
+            call(args),
+            { role: "tool", tool_call_id: "c1", content: "ok" },
+          ],
+        }),
+      });
+      return { status: res.status, body: await res.text() };
+    };
+    const numbers = Array.from({ length: 30 }, (_, i) => 1000 + i);
+    const res = await send({ note: `call ${MASK_MARKER}`, numbers });
+    expect(res.status, res.body).toBe(200);
+    const { messages } = JSON.parse(benignUpstream.receivedRequests.at(-1)!.body);
+    expect(messages[0].content).toBe("line one\n\n[MASKED]");
+    expect(JSON.parse(messages[1].tool_calls[0].function.arguments)).toEqual({ note: "call [MASKED]", numbers });
+    expect(aig!.requests.slice(callsBefore).filter((r) => r.service === "query_security_check_pro")).toHaveLength(1);
+
+    // A parameter name cannot be rewritten.
+    const refused = await send({ [MASK_MARKER]: 1 });
+    expect(refused.status).toBe(422);
+    expect(benignUpstream.receivedRequests).toHaveLength(sentBefore + 1);
+  });
+
   test("streaming risky output → SSE error event, stable session/chat ids across windows", async (ctx) => {
     if (!etcdReachable || !app || !streamUpstream) {
       ctx.skip();
