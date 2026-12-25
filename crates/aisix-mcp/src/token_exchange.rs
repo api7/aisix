@@ -455,17 +455,11 @@ mod tests {
     use super::test_logs::capture_logs;
     use super::*;
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     #[tokio::test]
     async fn a_failed_exchange_logs_its_cause_and_no_credential() {
         let cfg = TokenExchangeConfig {
             profile: Some(McpTokenExchangeProfile::EntraObo),
-            token_url: refused_url("/token"),
+            token_url: "http://127.0.0.1:1/token".to_string(),
             client_id: "cid".into(),
             client_secret: "obo-secret-LEAK".into(),
             scopes: vec!["api://x/.default".into()],

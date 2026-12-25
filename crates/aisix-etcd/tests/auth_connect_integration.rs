@@ -43,13 +43,11 @@ fn host_port(url: &str) -> String {
         .to_string()
 }
 
-/// Accept on `listen` and pipe both directions to `target`, from the
+/// Listen on `socket` and pipe both directions to `target`, from the
 /// moment this is called — so a test can leave the endpoint dead first
 /// and bring it up afterwards.
-async fn start_forwarder(listen: std::net::SocketAddr, target: String) {
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .expect("relay bind");
+fn start_forwarder(socket: tokio::net::TcpSocket, target: String) {
+    let listener = socket.listen(1024).expect("relay listen");
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let target = target.clone();
@@ -63,14 +61,15 @@ async fn start_forwarder(listen: std::net::SocketAddr, target: String) {
     });
 }
 
-/// A dead endpoint: bound to learn a free port, then released.
-async fn dead_endpoint() -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("probe bind");
-    let addr = listener.local_addr().expect("probe addr");
-    drop(listener);
-    addr
+/// A dead endpoint: bound but not listening, so every dial is refused and
+/// the port cannot go to anyone else before the test brings it up.
+fn dead_endpoint() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("reserve socket");
+    socket
+        .bind(([127, 0, 0, 1], 0).into())
+        .expect("reserve bind");
+    let addr = socket.local_addr().expect("reserved addr");
+    (socket, addr)
 }
 
 #[tokio::test]
@@ -131,7 +130,7 @@ async fn an_etcd_that_comes_back_is_authenticated_and_applied() {
     // The gateway starts against an endpoint nothing is listening on.
     // With credentials configured this used to fail the connect and end
     // the process; it now leaves the connection pending.
-    let addr = dead_endpoint().await;
+    let (socket, addr) = dead_endpoint();
     let provider = Arc::new(
         EtcdConfigProvider::connect(
             &[format!("http://{addr}")],
@@ -160,7 +159,7 @@ async fn an_etcd_that_comes_back_is_authenticated_and_applied() {
 
     // The source comes back. Nothing is restarted or rebuilt: the
     // supervisor's own retry loop dials again, authenticates, and applies.
-    start_forwarder(addr, host_port(&url)).await;
+    start_forwarder(socket, host_port(&url));
 
     let deadline = Instant::now() + Duration::from_secs(60);
     while !status.is_ready() && Instant::now() < deadline {

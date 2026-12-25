@@ -3673,21 +3673,15 @@ mod tests {
             "authorization".to_string(),
             "Bearer otlp-header-token".to_string(),
         )]);
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
         let unreachable = first_last_error(OtlpSink::new(
             "e",
-            format!("http://otlp-user:otlp-pass@127.0.0.1:{closed}/v1/traces"),
+            "http://otlp-user:otlp-pass@127.0.0.1:1/v1/traces".to_string(),
             headers.clone(),
             otlp_test_client(),
         ))
         .await;
         assert!(
-            unreachable.contains(&format!(
-                "POST http://otlp-user:otlp-pass@127.0.0.1:{closed}/v1/traces"
-            )),
+            unreachable.contains("POST http://otlp-user:otlp-pass@127.0.0.1:1/v1/traces"),
             "the endpoint is reported as configured: {unreachable}"
         );
 

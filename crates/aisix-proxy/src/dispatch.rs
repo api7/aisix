@@ -1219,15 +1219,11 @@ mod tests {
     /// two stay distinguishable by variant as well as by message.
     #[tokio::test]
     async fn non_timeout_transport_error_stays_transport() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
         let err = reqwest::Client::new()
-            .post(format!("http://{addr}/"))
+            .post("http://127.0.0.1:1/")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
         assert!(!err.is_timeout());
 
         match reqwest_error_to_bridge(&err, Instant::now()) {

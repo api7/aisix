@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  pickFreePort,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -27,15 +27,6 @@ const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
 const USERINFO_USER = "otlp-e2e-user";
 const USERINFO_PASS = "otlp-e2e-pass";
 const HEADER_TOKEN = "otlp-e2e-header-token";
-
-/** A port with nothing listening on it. */
-async function closedPort(): Promise<number> {
-  const srv = createNetServer();
-  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-  const port = (srv.address() as { port: number }).port;
-  await new Promise<void>((resolve) => srv.close(() => resolve()));
-  return port;
-}
 
 describe("exporter delivery errors carry no configured credential", () => {
   let app: SpawnedApp | undefined;
@@ -65,7 +56,7 @@ describe("exporter delivery errors carry no configured credential", () => {
     echoing.headersTimeout = 125_000;
     await new Promise<void>((resolve) => echoing!.listen(0, "127.0.0.1", resolve));
     const echoPort = (echoing.address() as { port: number }).port;
-    unreachablePort = await closedPort();
+    unreachablePort = await pickFreePort();
 
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);

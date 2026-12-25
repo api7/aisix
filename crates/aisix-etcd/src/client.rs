@@ -784,17 +784,14 @@ mod tests {
         // from it alone stops at its own `Display` and the reason the
         // dial failed — which lives under the tonic `Status` — never
         // reaches the log line the supervisor prints.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
         let err = match Client::connect(
-            [format!("http://{addr}")],
+            ["http://127.0.0.1:1"],
             Some(ConnectOptions::new().with_user("u", "p")),
         )
         .await
         {
             Err(err) => err,
-            Ok(_) => panic!("nothing is listening on {addr}"),
+            Ok(_) => panic!("nothing listens on port 1"),
         };
 
         let shallow = format_error_chain(&err);

@@ -1710,10 +1710,7 @@ mod tests {
     /// has to reach the gateway's warn line with what actually went wrong.
     #[tokio::test]
     async fn a_failed_connect_names_its_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let upstream = McpUpstream::new(format!("http://{addr}/mcp"));
+        let upstream = McpUpstream::new("http://127.0.0.1:1/mcp");
         let err = RmcpBridge::connect(&upstream)
             .await
             .err()
@@ -1726,11 +1723,8 @@ mod tests {
     /// failing, and the response's event stream failing mid-body.
     #[tokio::test]
     async fn a_failed_request_names_its_cause() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
         let send = || async {
-            rmcp_reqwest::get(format!("http://{addr}/mcp"))
+            rmcp_reqwest::get("http://127.0.0.1:1/mcp")
                 .await
                 .expect_err("nothing listens")
         };

@@ -962,17 +962,11 @@ mod tests {
         (out, logged)
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
-        let minter =
-            TokenMinter::new(Client::new()).with_token_endpoint_override(refused_url("/token"));
+        let minter = TokenMinter::new(Client::new())
+            .with_token_endpoint_override("http://127.0.0.1:1/token".to_string());
         let (result, logged) = capture_logs(minter.get_token(&sample_creds())).await;
         let Err(BridgeError::Transport(text)) = result else {
             panic!("expected a transport failure, got {result:?}");

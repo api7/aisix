@@ -671,15 +671,9 @@ mod tests {
         }
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     #[tokio::test]
     async fn a_failed_token_request_names_its_cause() {
-        let err = get_or_fetch(&config(refused_url("/oauth/token")))
+        let err = get_or_fetch(&config("http://127.0.0.1:1/oauth/token".to_string()))
             .await
             .expect_err("nothing listens");
         let text = err.to_string();

@@ -211,13 +211,9 @@ pub(crate) mod testing {
     /// Text a test sends for moderation; it must never reach a failure log.
     pub(crate) const PROMPT_MARKER: &str = "promptmarkerneverlogged";
 
-    /// An address nothing listens on: bound, then released, so a connect
-    /// gets an immediate refusal.
+    /// An address nothing listens on, so a connect gets an immediate refusal.
     pub(crate) fn refused_endpoint() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        format!("http://127.0.0.1:{port}")
+        "http://127.0.0.1:1".to_string()
     }
 
     #[derive(Clone)]

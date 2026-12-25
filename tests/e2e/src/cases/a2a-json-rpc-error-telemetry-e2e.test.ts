@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  pickFreePort,
   scrapeMetrics,
   SeedClient,
   spawnApp,
@@ -46,10 +46,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       rpcError: { code: -32004, message: SENTINEL },
       holdStreamAfterRpcError: true,
     });
-    const unused = createTcpServer();
-    await new Promise<void>((resolve) => unused.listen(0, "127.0.0.1", resolve));
-    const closedPort = (unused.address() as { port: number }).port;
-    await new Promise<void>((resolve) => unused.close(() => resolve()));
+    const closedPort = await pickFreePort();
     brokenAgent = createHttpServer((req, res) => {
       req.resume();
       res.writeHead(200, { "content-type": "text/event-stream" });
