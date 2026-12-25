@@ -224,7 +224,7 @@ OpenAI-shaped.
 | `azure-openai` | Azure OpenAI | Azure deployments · api-key / Entra ID |
 
 Plus specialized handling for vendor quirks (e.g. DeepSeek reasoning content) and dedicated
-**rerank / embeddings** vendors (Cohere, Jina). Details in
+**rerank / embeddings** vendors (Cohere, Jina, NVIDIA). Details in
 [adapter protocol families](https://docs.api7.ai/ai-gateway/providers/adapters).
 
 ## ☁️ Choose an AISIX Product

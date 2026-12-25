@@ -2295,45 +2295,23 @@ async fn responses_to_target(
         // the client reads. A body with no `usage` object at all becomes a
         // wholly-estimated record instead of None.
         let usage = {
-            let mut u = extract_response_usage(&json_body).unwrap_or_default();
-            u.failure = failed_response_in_band_error(&json_body)
-                .as_ref()
-                .map(crate::attempt::StreamFailure::from_bridge);
-            // `extract_response_usage` returns None on a body with no `usage`
-            // object, and the estimation fallback below then works off a
-            // default — which would drop a perfectly good top-level `id`
-            // (AISIX-Cloud#1289).
-            if u.provider_request_id.is_empty() {
-                u.provider_request_id = crate::usage_attr::provider_response_id(&json_body);
-            }
-            if u.service_tier.is_none() {
-                u.service_tier = response_service_tier(&json_body);
-            }
-            if u.has_missing_count() {
-                let est = crate::token_estimate::Estimator::new(
-                    &upstream_model,
-                    crate::headroom::final_prompt(|| {
-                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
-                    }),
-                );
-                let filled = crate::token_estimate::fill_missing_recorded(
-                    est,
-                    u.usage_stats(),
-                    Some(responses_output_text(&json_body)),
-                    || {
-                        crate::token_estimate::RateCommit::new(
-                            &state.limiter,
-                            [reservation.as_ref(), member_reservation.as_ref()],
-                            responses_committed_tokens,
-                        )
-                    },
-                    Some(attempt_started),
-                )
-                .await;
-                if filled.estimated {
-                    u.apply_estimate(&filled);
-                    estimated_usage_into_response(&mut json_body, &filled);
-                }
+            let u = read_response_answer(
+                &json_body,
+                &upstream_model,
+                body_bytes.clone(),
+                || {
+                    crate::token_estimate::RateCommit::new(
+                        &state.limiter,
+                        [reservation.as_ref(), member_reservation.as_ref()],
+                        responses_committed_tokens,
+                    )
+                },
+                Some(attempt_started),
+                /* estimate */ true,
+            )
+            .await;
+            if u.usage_estimated {
+                estimated_usage_into_response(&mut json_body, &u.filled());
             }
             Some(u)
         };
@@ -3264,7 +3242,7 @@ fn response_service_tier(response: &Value) -> Option<String> {
 /// not it carries usage. Only a terminal snapshot is read: the earlier ones
 /// (`response.created`, `response.in_progress`) can still name the tier the
 /// request asked for, such as `auto`.
-pub(crate) fn terminal_response_service_tier(event: &Value) -> Option<String> {
+fn terminal_response_service_tier(event: &Value) -> Option<String> {
     matches!(
         event.get("type").and_then(Value::as_str),
         Some("response.completed" | "response.incomplete" | "response.failed")
@@ -3305,6 +3283,16 @@ impl ResponseUsage {
                 .usage_reported
                 .completion_tokens(self.completion_tokens)
                 .is_none()
+    }
+
+    /// The estimate applied, as [`Self::apply_estimate`] took it.
+    fn filled(&self) -> crate::token_estimate::Filled {
+        crate::token_estimate::Filled {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            estimated: self.usage_estimated,
+            counts: self.estimated_counts,
+        }
     }
 
     fn apply_estimate(&mut self, filled: &crate::token_estimate::Filled) {
@@ -3355,25 +3343,166 @@ fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge 
     )
 }
 
-/// This endpoint's reading of a buffered Responses body's usage
-/// ([`extract_response_usage`]), shared with passthrough routes relaying the
-/// same envelope.
-pub(crate) fn response_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    response_usage_with_partial_counts(body).filter(|u| u.reported.prompt)
+/// A buffered Response object's usage record. A count its `usage` leaves out
+/// is estimated from `request`, the body the upstream was sent.
+async fn read_response_answer(
+    answer: &Value,
+    upstream_model: &str,
+    request: bytes::Bytes,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
+    estimate: bool,
+) -> ResponseUsage {
+    let mut u = extract_response_usage(answer).unwrap_or_default();
+    u.failure = failed_response_in_band_error(answer)
+        .as_ref()
+        .map(crate::attempt::StreamFailure::from_bridge);
+    // `extract_response_usage` returns None on a body with no `usage`
+    // object, which would drop a perfectly good top-level `id`
+    // (AISIX-Cloud#1289).
+    if u.provider_request_id.is_empty() {
+        u.provider_request_id = crate::usage_attr::provider_response_id(answer);
+    }
+    if u.service_tier.is_none() {
+        u.service_tier = response_service_tier(answer);
+    }
+    if estimate && u.has_missing_count() {
+        let est = crate::token_estimate::Estimator::new(
+            upstream_model,
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(request)
+            }),
+        );
+        let filled = crate::token_estimate::fill_missing_recorded(
+            est,
+            u.usage_stats(),
+            Some(responses_output_text(answer)),
+            rate,
+            attempt_started,
+        )
+        .await;
+        if filled.estimated {
+            u.apply_estimate(&filled);
+        }
+    }
+    u
+}
+
+impl ResponseUsage {
+    fn into_record(self, finish: Option<&'static str>) -> crate::token_estimate::AnswerRecord {
+        let usage = self.usage_stats();
+        crate::token_estimate::AnswerRecord {
+            charged_tokens: responses_committed_tokens(&usage),
+            usage,
+            usage_estimated: self.usage_estimated,
+            estimated_counts: self.estimated_counts,
+            provider_request_id: self.provider_request_id,
+            finish_reason: finish.unwrap_or_default().to_owned(),
+            service_tier: self.service_tier,
+            ..Default::default()
+        }
+    }
+}
+
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    read_response_answer(
+        answer,
+        call.map_or("", |call| call.model),
+        call.map(|call| call.request.clone()).unwrap_or_default(),
+        || call.and_then(|call| call.rate(responses_committed_tokens)),
+        call.map(|call| call.attempt_started),
+        call.is_some(),
+    )
+    .await
+    .into_record(aisix_obs::responses_finish_reason(answer))
+}
+
+/// This endpoint's reading of a stream a passthrough route relays.
+pub(crate) struct ResponsesStreamReader {
+    usage: Option<ResponseUsage>,
+    capture: SseTextCapture,
+    finish: Option<&'static str>,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl ResponsesStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::ResponsesWire(request);
+        Self {
+            usage: None,
+            capture: SseTextCapture::new(crate::token_estimate::OUTPUT_ACCUMULATION_CAP),
+            finish: None,
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for ResponsesStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        fold_responses_event(&mut self.usage, event);
+        self.capture.observe(event);
+        if is_terminal_response_event(event) {
+            self.finish = event
+                .get("response")
+                .and_then(aisix_obs::responses_finish_reason);
+        }
+        event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("response."))
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.as_ref().is_some_and(|u| {
+            let reported = u.usage_reported;
+            reported.prompt_tokens(u.prompt_tokens).is_some()
+                || reported.completion_tokens(u.completion_tokens).is_some()
+        })
+    }
+
+    async fn count_ahead(&mut self, _delivered: bool) {
+        self.estimate
+            .count_ahead(responses_estimate_inputs(
+                self.usage.as_ref(),
+                self.capture.text(),
+                self.capture.revision,
+            ))
+            .await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        _delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        let mut usage = self.usage.unwrap_or_default();
+        let filled = self.estimate.fill(responses_estimate_inputs(
+            Some(&usage),
+            self.capture.text(),
+            self.capture.revision,
+        ));
+        if let Some(filled) = filled.filter(|filled| filled.estimated) {
+            usage.apply_estimate(&filled);
+        }
+        usage.into_record(self.finish)
+    }
 }
 
 pub(crate) fn response_usage_with_partial_counts(
     body: &Value,
 ) -> Option<aisix_gateway::UsageStats> {
     extract_response_usage(body).map(|u| u.usage_stats())
-}
-
-/// This endpoint's reading of one streamed Responses event's usage
-/// ([`parse_responses_terminal_usage`]): only a terminal event reports it.
-pub(crate) fn responses_terminal_usage_stats(event: &Value) -> Option<aisix_gateway::UsageStats> {
-    parse_responses_terminal_usage(event)
-        .filter(|u| u.usage_reported.prompt)
-        .map(|u| u.usage_stats())
 }
 
 /// Whether the buffered prefix contains at least one complete, parseable
@@ -3461,6 +3590,61 @@ fn responses_sse_provider_request_id(bytes: &[u8]) -> String {
     String::new()
 }
 
+/// Fold one event of a Responses stream into its usage record.
+fn fold_responses_event(acc: &mut Option<ResponseUsage>, json: &Value) {
+    // `resp_…` off any frame that carries the response object —
+    // `response.created` is the first, so a stream that dies
+    // before its terminal frame still records which upstream call
+    // it was (AISIX-Cloud#1289).
+    if let Some(id) = json
+        .get("response")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        acc.get_or_insert_with(Default::default).provider_request_id =
+            crate::usage_attr::sanitize_provider_response_id(id);
+    }
+    if let Some(u) = parse_responses_terminal_usage(json) {
+        // The terminal frame replaces the token counters; carry
+        // the latency figures and the id observed before it
+        // across — an upstream that stamps the id only on
+        // `response.created` would otherwise lose it here.
+        let (ttft, down, prev_id, prev_failure) = acc
+            .as_ref()
+            .map(|a| {
+                (
+                    a.upstream_ttft_ms,
+                    a.downstream_latency_ms,
+                    a.provider_request_id.clone(),
+                    a.failure.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let provider_request_id = if u.provider_request_id.is_empty() {
+            prev_id
+        } else {
+            u.provider_request_id.clone()
+        };
+        *acc = Some(ResponseUsage {
+            upstream_ttft_ms: ttft,
+            downstream_latency_ms: down,
+            provider_request_id,
+            failure: prev_failure,
+            ..u
+        });
+    }
+    if let Some(tier) = terminal_response_service_tier(json) {
+        acc.get_or_insert_with(Default::default).service_tier = Some(tier);
+    }
+    if let Some(err) = responses_in_band_error(json) {
+        crate::attempt::StreamFailure::record(
+            &mut acc.get_or_insert_with(Default::default).failure,
+            &err,
+        );
+    }
+}
+
 /// Drain every complete SSE frame from `buf`, updating `acc` with the latest
 /// terminal-event usage (#808) and feeding each parsed event to the optional
 /// content capture (AISIX-Cloud#947). A frame ends at the first blank line;
@@ -3542,57 +3726,7 @@ fn drain_responses_sse_frames(
                         crate::attempt::measured_ms(attempt_started.elapsed());
                     crate::attribution::note_upstream_first_frame();
                 }
-                // `resp_…` off any frame that carries the response object —
-                // `response.created` is the first, so a stream that dies
-                // before its terminal frame still records which upstream call
-                // it was (AISIX-Cloud#1289).
-                if let Some(id) = json
-                    .get("response")
-                    .and_then(|r| r.get("id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    acc.get_or_insert_with(Default::default).provider_request_id =
-                        crate::usage_attr::sanitize_provider_response_id(id);
-                }
-                if let Some(u) = parse_responses_terminal_usage(&json) {
-                    // The terminal frame replaces the token counters; carry
-                    // the latency figures and the id observed before it
-                    // across — an upstream that stamps the id only on
-                    // `response.created` would otherwise lose it here.
-                    let (ttft, down, prev_id, prev_failure) = acc
-                        .as_ref()
-                        .map(|a| {
-                            (
-                                a.upstream_ttft_ms,
-                                a.downstream_latency_ms,
-                                a.provider_request_id.clone(),
-                                a.failure.clone(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let provider_request_id = if u.provider_request_id.is_empty() {
-                        prev_id
-                    } else {
-                        u.provider_request_id.clone()
-                    };
-                    *acc = Some(ResponseUsage {
-                        upstream_ttft_ms: ttft,
-                        downstream_latency_ms: down,
-                        provider_request_id,
-                        failure: prev_failure,
-                        ..u
-                    });
-                }
-                if let Some(tier) = terminal_response_service_tier(&json) {
-                    acc.get_or_insert_with(Default::default).service_tier = Some(tier);
-                }
-                if let Some(err) = responses_in_band_error(&json) {
-                    crate::attempt::StreamFailure::record(
-                        &mut acc.get_or_insert_with(Default::default).failure,
-                        &err,
-                    );
-                }
+                fold_responses_event(acc, &json);
                 if let Some(c) = capture.as_deref_mut() {
                     c.observe(&json);
                 }

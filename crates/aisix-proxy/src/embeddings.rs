@@ -708,56 +708,26 @@ async fn dispatch(
             // included; only when the upstream reports neither does the
             // local estimator count the request `input`, and the client is
             // told that estimate, as the usage record carries it.
-            let (prompt_tokens, usage_estimated) = if let Some(reported) =
-                reported_prompt_tokens(&embed_resp.usage)
-            {
-                (reported, false)
-            } else {
-                let estimated = match &req.token_input {
-                    Some(tokens) => token_id_count(tokens),
-                    None => {
-                        // Counted off the request worker unless the input is small.
-                        let upstream_model = model.upstream_model().unwrap_or("unknown").to_owned();
-                        let input = req.input.clone();
-                        // The JSON-length rule of the prompt probe: each
-                        // input with its quotes and a separator, so the
-                        // number of inputs is inside the bound too.
-                        let input_bytes = input
-                            .iter()
-                            .fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(3));
-                        crate::token_estimate::run_recorded_on_cancel(
-                            input_bytes,
-                            move || {
-                                crate::token_estimate::count_texts(
-                                    &upstream_model,
-                                    input.iter().map(String::as_str),
-                                )
-                            },
-                            |prompt_tokens| crate::token_estimate::CancelledUsage {
-                                usage: aisix_gateway::UsageStats::new(prompt_tokens, 0),
-                                usage_estimated: prompt_tokens > 0,
-                                estimated_counts: aisix_obs::EstimatedCounts {
-                                    prompt: prompt_tokens > 0,
-                                    completion: false,
-                                },
-                                answered_after_ms: None,
-                            },
-                            || {
-                                crate::token_estimate::RateCommit::new(
-                                    &state.limiter,
-                                    [Some(&reservation)],
-                                    // The estimate stands in for a usage the
-                                    // upstream reported none of, so the commit
-                                    // below is the prompt alone.
-                                    |usage| u64::from(usage.prompt_tokens),
-                                )
-                            },
-                        )
-                        .await
-                    }
+            let (prompt_tokens, usage_estimated) =
+                if let Some(reported) = reported_prompt_tokens(&embed_resp.usage) {
+                    (reported, false)
+                } else {
+                    let estimated = estimate_prompt_tokens(
+                        req.token_input.as_ref(),
+                        &req.input,
+                        model.upstream_model().unwrap_or("unknown"),
+                        || {
+                            crate::token_estimate::RateCommit::new(
+                                &state.limiter,
+                                [Some(&reservation)],
+                                estimated_committed_tokens,
+                            )
+                        },
+                        None,
+                    )
+                    .await;
+                    (estimated, estimated > 0)
                 };
-                (estimated, estimated > 0)
-            };
             if usage_estimated {
                 embed_resp.usage.prompt_tokens = prompt_tokens;
                 embed_resp.usage.total_tokens = prompt_tokens;
@@ -906,18 +876,104 @@ pub(crate) fn reported_prompt_tokens(usage: &aisix_gateway::EmbeddingUsage) -> O
     }
 }
 
-/// This endpoint's reading of an embeddings body's usage, shared with
-/// passthrough routes relaying the same envelope. `None` when the upstream
-/// reported no count (this endpoint estimates one; a relay records none).
-pub(crate) fn embedding_usage_stats(body: &serde_json::Value) -> Option<aisix_gateway::UsageStats> {
+/// What a call whose prompt was estimated commits: the estimate stands in
+/// for a usage the upstream reported none of, so it is the prompt alone.
+fn estimated_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
+    u64::from(usage.prompt_tokens)
+}
+
+/// Token-estimation fallback (AISIX-Cloud#1074): count the request `input`
+/// of a call whose upstream reported neither count.
+async fn estimate_prompt_tokens(
+    token_input: Option<&serde_json::Value>,
+    input: &[String],
+    upstream_model: &str,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
+) -> u32 {
+    if let Some(tokens) = token_input {
+        return token_id_count(tokens);
+    }
+    // Counted off the request worker unless the input is small.
+    let upstream_model = upstream_model.to_owned();
+    let input = input.to_vec();
+    // The JSON-length rule of the prompt probe: each input with its quotes
+    // and a separator, so the number of inputs is inside the bound too.
+    let input_bytes = input
+        .iter()
+        .fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(3));
+    let answered_after_ms = attempt_started.map(|t| crate::attempt::measured_ms(t.elapsed()));
+    crate::token_estimate::run_recorded_on_cancel(
+        input_bytes,
+        move || {
+            crate::token_estimate::count_texts(&upstream_model, input.iter().map(String::as_str))
+        },
+        move |prompt_tokens| crate::token_estimate::CancelledUsage {
+            usage: aisix_gateway::UsageStats::new(prompt_tokens, 0),
+            usage_estimated: prompt_tokens > 0,
+            estimated_counts: aisix_obs::EstimatedCounts {
+                prompt: prompt_tokens > 0,
+                completion: false,
+            },
+            answered_after_ms,
+        },
+        rate,
+    )
+    .await
+}
+
+/// This endpoint's record of an answer a passthrough route relays. `call` is
+/// `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &serde_json::Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
     use serde::Deserialize as _;
-    let wire =
-        aisix_provider_openai::wire::OpenAiEmbedUsage::deserialize(body.get("usage")?).ok()?;
-    let usage = aisix_provider_openai::wire::embed_usage_into(Some(wire));
-    reported_prompt_tokens(&usage).map(|prompt| aisix_gateway::UsageStats {
-        upstream_total_tokens: usage.upstream_total_tokens,
-        ..aisix_gateway::UsageStats::new(prompt, 0)
-    })
+    let wire = answer
+        .get("usage")
+        .and_then(|u| aisix_provider_openai::wire::OpenAiEmbedUsage::deserialize(u).ok());
+    let usage = aisix_provider_openai::wire::embed_usage_into(wire);
+    if let Some(prompt) = reported_prompt_tokens(&usage) {
+        return crate::token_estimate::AnswerRecord {
+            charged_tokens: u64::from(usage.total_tokens.max(prompt)),
+            usage: aisix_gateway::UsageStats {
+                upstream_total_tokens: usage.upstream_total_tokens,
+                reported: aisix_gateway::ReportedCounts {
+                    prompt: true,
+                    completion: false,
+                },
+                ..aisix_gateway::UsageStats::new(prompt, 0)
+            },
+            ..Default::default()
+        };
+    }
+    let input = call.and_then(|call| {
+        let body = crate::util::outbound_value(call.request);
+        Some((call, InputField::deserialize(body.get("input")?).ok()?))
+    });
+    let Some((call, input)) = input else {
+        return Default::default();
+    };
+    let token_input = input.token_input();
+    let prompt = estimate_prompt_tokens(
+        token_input.as_ref(),
+        &input.into_vec(),
+        call.model,
+        || call.rate(estimated_committed_tokens),
+        Some(call.attempt_started),
+    )
+    .await;
+    let usage = aisix_gateway::UsageStats::new(prompt, 0);
+    crate::token_estimate::AnswerRecord {
+        charged_tokens: estimated_committed_tokens(&usage),
+        usage,
+        usage_estimated: prompt > 0,
+        estimated_counts: aisix_obs::EstimatedCounts {
+            prompt: prompt > 0,
+            completion: false,
+        },
+        ..Default::default()
+    }
 }
 
 /// Push one `UsageEvent` onto cp-api's telemetry sink **and** fan it

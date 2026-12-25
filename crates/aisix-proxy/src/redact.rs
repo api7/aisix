@@ -1474,16 +1474,23 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
     counts
 }
 
-/// Mask a `/v1/rerank` request body in place: `query` plus `documents[]`
-/// (plain strings or `{"text": ...}` objects) — the same surface
+/// Mask a `/v1/rerank` request body in place: the same strings
 /// `check_input` scans via `rerank_input_to_chat` (#696).
 pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    if let Some(q) = body.get_mut("query") {
-        apply_to_value_string(chain, Direction::Input, q, &mut counts);
+    for key in ["query", "instruction"] {
+        if let Some(text) = body.get_mut(key) {
+            let text = match text {
+                Value::Object(fields) if key == "query" => fields.get_mut("text"),
+                text => Some(text),
+            };
+            if let Some(text) = text {
+                apply_to_value_string(chain, Direction::Input, text, &mut counts);
+            }
+        }
     }
     if let Some(Value::Array(docs)) = body.get_mut("documents") {
         for doc in docs {
@@ -4988,6 +4995,34 @@ mod tests {
         assert_eq!(body["query"], "who is [EMAIL_REDACTED]");
         assert_eq!(body["documents"][0], "contact [EMAIL_REDACTED]");
         assert_eq!(body["documents"][1]["text"], "reach [EMAIL_REDACTED]");
+        assert_eq!(counts.get("email"), Some(&3));
+    }
+
+    /// Fields beside a `text`, and documents without one, are the caller's
+    /// data, not its input.
+    #[test]
+    fn rerank_request_masks_only_the_text_of_an_object_and_the_instruction() {
+        let chain = both();
+        let mut body = json!({
+            "query": {"text": "who is a@x.com", "note": "b@y.org"},
+            "instruction": "prefer c@z.io",
+            "documents": [
+                {"text": "d@w.net", "title": "e@x.com", "id": 13800138000_u64},
+                {"title": "f@x.com"},
+            ]
+        });
+        let counts = redact_rerank_request(chain.as_ref(), &mut body);
+        assert_eq!(
+            body,
+            json!({
+                "query": {"text": "who is [EMAIL_REDACTED]", "note": "b@y.org"},
+                "instruction": "prefer [EMAIL_REDACTED]",
+                "documents": [
+                    {"text": "[EMAIL_REDACTED]", "title": "e@x.com", "id": 13800138000_u64},
+                    {"title": "f@x.com"},
+                ]
+            })
+        );
         assert_eq!(counts.get("email"), Some(&3));
     }
 
