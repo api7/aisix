@@ -777,6 +777,19 @@ fn anthropic_input(body: &Map<String, Value>) -> Option<Converted> {
     Some((out, system, tools))
 }
 
+/// The `tool` turn of a Responses item answering a call, its result read from
+/// `field`.
+fn tool_response_message(item: &Value, field: &str) -> Value {
+    let mut part = json!({
+        "type": "tool_call_response",
+        "response": item.get(field).cloned().unwrap_or(Value::Null),
+    });
+    if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+        part["id"] = Value::String(id.to_string());
+    }
+    json!({"role": "tool", "parts": [part]})
+}
+
 fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
     let messages = match body.get("input")? {
         Value::String(s) => vec![json!({"role": "user", "parts": [text_part(s)]})],
@@ -785,26 +798,35 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
             for item in items {
                 let kind = item.get("type").and_then(Value::as_str);
                 match kind {
-                    Some("function_call") => {
+                    Some(call @ ("function_call" | "custom_tool_call")) => {
+                        // A custom tool takes free text, in `input`.
+                        let raw = if call == "custom_tool_call" {
+                            "input"
+                        } else {
+                            "arguments"
+                        };
                         let mut part = json!({
                             "type": "tool_call",
                             "name": item.get("name").and_then(Value::as_str)?,
-                            "arguments": arguments(item.get("arguments")),
+                            "arguments": arguments(item.get(raw)),
                         });
                         if let Some(id) = item.get("call_id").and_then(Value::as_str) {
                             part["id"] = Value::String(id.to_string());
                         }
                         out.push(json!({"role": "assistant", "parts": [part]}));
                     }
-                    Some("function_call_output") => {
-                        let mut part = json!({
-                            "type": "tool_call_response",
-                            "response": item.get("output").cloned().unwrap_or(Value::Null),
-                        });
-                        if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                            part["id"] = Value::String(id.to_string());
-                        }
-                        out.push(json!({"role": "tool", "parts": [part]}));
+                    // What the caller's side ran and sent back.
+                    Some(
+                        "function_call_output"
+                        | "custom_tool_call_output"
+                        | "computer_call_output"
+                        | "local_shell_call_output",
+                    ) => out.push(tool_response_message(item, "output")),
+                    // Either side can run these: the caller's own runs only.
+                    Some("video_read_call_output" | "video_metadata_call_output")
+                        if item.get("execution").and_then(Value::as_str) == Some("client") =>
+                    {
+                        out.push(tool_response_message(item, "output"));
                     }
                     None | Some("message") => {
                         let role = item.get("role").and_then(Value::as_str)?;
@@ -839,14 +861,7 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
                         )
                         .is_some() =>
                     {
-                        let mut part = json!({
-                            "type": "tool_call_response",
-                            "response": item.get("tools").cloned().unwrap_or(Value::Null),
-                        });
-                        if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                            part["id"] = Value::String(id.to_string());
-                        }
-                        out.push(json!({"role": "tool", "parts": [part]}));
+                        out.push(tool_response_message(item, "tools"));
                     }
                     // A reference names an earlier item without saying
                     // whose it was: no role can be claimed for it.
@@ -1128,6 +1143,86 @@ mod tests {
             c.tool_definitions.as_deref(),
             Some(r#"[{"name":"w","type":"function"}]"#)
         );
+    }
+
+    /// A replayed custom tool call exports as the answer that made it did:
+    /// its input text, parsed when it is JSON.
+    #[test]
+    fn responses_custom_tool_items_are_a_tool_call_and_its_response() {
+        let parts = json!([{"type": "input_text", "text": "a.txt"}]);
+        let body = json!({"input": [
+            {"type": "custom_tool_call", "id": "ctc_1", "call_id": "c1", "name": "exec",
+             "namespace": "functions", "input": "ls -la"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": parts},
+            {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "{\"cmd\":\"ls\"}"},
+            {"type": "custom_tool_call_output", "output": "no id"},
+        ]});
+        let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c1", "name": "exec", "arguments": "ls -la"}]},
+                {"role": "tool", "parts": [
+                    {"type": "tool_call_response", "id": "c1", "response": parts}]},
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c2", "name": "exec", "arguments": {"cmd": "ls"}}]},
+                {"role": "tool", "parts": [
+                    {"type": "tool_call_response", "response": "no id"}]},
+            ])
+        );
+    }
+
+    /// The other results a caller sends back are tool turns too. An item the
+    /// provider may have produced itself stays whole, in an assistant turn.
+    #[test]
+    fn responses_caller_run_tool_results_are_tool_responses() {
+        let screenshot = json!({"type": "computer_screenshot", "file_id": "file_1"});
+        for (item, response) in [
+            (
+                json!({"type": "computer_call_output", "call_id": "c", "output": screenshot}),
+                screenshot.clone(),
+            ),
+            (
+                json!({"type": "local_shell_call_output", "call_id": "c", "output": "{}"}),
+                json!("{}"),
+            ),
+            (
+                json!({"type": "video_read_call_output", "call_id": "c", "execution": "client",
+                    "status": "completed", "output": "unreadable"}),
+                json!("unreadable"),
+            ),
+            (
+                json!({"type": "video_metadata_call_output", "call_id": "c",
+                    "execution": "client", "output": "unreadable"}),
+                json!("unreadable"),
+            ),
+        ] {
+            let body = json!({"input": [item]});
+            let c =
+                structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+            let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                input,
+                json!([{"role": "tool", "parts": [
+                    {"type": "tool_call_response", "id": "c", "response": response}]}]),
+                "{item}"
+            );
+        }
+        for item in [
+            json!({"type": "video_read_call_output", "call_id": "c", "execution": "server",
+                "status": "completed", "output": "unreadable"}),
+            json!({"type": "shell_call_output", "call_id": "c", "output": []}),
+            json!({"type": "mcp_call", "id": "m", "name": "t", "server_label": "s",
+                "arguments": "{}", "output": "x"}),
+        ] {
+            let body = json!({"input": [item]});
+            let c =
+                structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+            let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+            assert_eq!(input, json!([{"role": "assistant", "parts": [item]}]));
+        }
     }
 
     #[test]
