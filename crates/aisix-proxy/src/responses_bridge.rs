@@ -230,17 +230,14 @@ fn append_input_items(
     target_provider_key: &str,
     envelope_key: Option<&EnvelopeKey>,
 ) {
-    // For each call item, where the output answering it sits.
-    let mut answered_at: Vec<Option<usize>> = vec![None; items.len()];
-    let mut next_output: HashMap<&str, usize> = HashMap::new();
-    for (i, item) in items.iter().enumerate().rev() {
-        if let Some(id) = tool_output_call_id(item) {
-            next_output.insert(id, i);
-        } else if let Some(id) = tool_call_item_id(item) {
-            answered_at[i] = next_output.get(id).copied();
-        }
-    }
+    // Where the last output naming each call sits.
+    let outputs: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| Some((tool_output_call_id(item)?, i)))
+        .collect();
 
+    // The latest assistant turn: its calls, and where its results end.
     let mut turn_calls: HashSet<&str> = HashSet::new();
     let mut last_result: Option<usize> = None;
     let mut waiting: Vec<ChatMessage> = Vec::new();
@@ -280,7 +277,7 @@ fn append_input_items(
         }
         if let Some(id) = call_id {
             turn_calls.insert(id);
-            last_result = last_result.max(answered_at[i]);
+            last_result = last_result.max(outputs.get(id).copied());
         }
     }
     messages.append(&mut waiting);
@@ -6526,18 +6523,25 @@ mod tests {
     #[test]
     fn results_paired_through_reasoning_or_a_signed_id_stay_tool_messages() {
         let signed = signed_id("a", "c2ln", "pk-a");
-        let chat = responses_request_to_chat(
-            "m",
-            &json!({"input": [
-                {"role": "user", "content": "go"}, call_item(&signed), reasoning_item("thinking"),
-                output_item("a"), {"role": "user", "content": "hi"},
-            ]}),
-        );
-        assert_eq!(
-            outline(&chat),
-            ["user:go", "assistant", "assistant", "tool:a", "user:hi"]
-        );
-        assert!(chat.tool_output_turns.is_empty());
+        for (call, output) in [("a", "a"), (&signed, "a"), ("a", &signed)] {
+            let chat = responses_request_to_chat(
+                "m",
+                &json!({"input": [
+                    call_item(call), reasoning_item("thinking"), output_item(output),
+                    {"role": "user", "content": "hi"},
+                ]}),
+            );
+            assert_eq!(
+                outline(&chat),
+                [
+                    "assistant",
+                    "assistant",
+                    &format!("tool:{output}"),
+                    "user:hi"
+                ]
+            );
+            assert!(chat.tool_output_turns.is_empty());
+        }
     }
 
     /// An output with nothing in it: a result when it answers a call,
