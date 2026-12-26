@@ -22,13 +22,15 @@
 //! goes into the chat request as the chat ingress would take it, and the
 //! provider bridge handles it by its platform's contract.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use aisix_gateway::reasoning_envelope::{CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::tool_calls::{
     client_tool_search_arguments, client_tool_search_function, client_tool_search_item_call_id,
-    client_tool_search_output_text, is_client_tool_search, CLIENT_TOOL_SEARCH_NAME,
+    client_tool_search_output_text, is_client_tool_search, strip_thought_signature,
+    CLIENT_TOOL_SEARCH_NAME,
 };
 use aisix_gateway::{
     ChatChunk, ChatChunkStream, ChatFormat, ChatMessage, ChatResponse, FinishReason, Role,
@@ -123,15 +125,15 @@ pub fn responses_request_to_chat(
             }
         }
         Some(Value::Array(items)) => {
-            for item in items {
-                append_input_item(&mut messages, item, target_provider_key, envelope_key);
-            }
+            append_input_items(&mut messages, items, target_provider_key, envelope_key);
             messages = attach_replayed_reasoning(messages);
         }
         _ => {}
     }
+    let tool_output_turns = unpaired_outputs_as_user_turns(&mut messages);
 
     let mut chat = ChatFormat::new(model, messages);
+    chat.tool_output_turns = tool_output_turns;
     chat.translated_from_other_api = true;
     if let Some(body) = body.as_object() {
         chat.extra.extend(
@@ -212,7 +214,185 @@ pub fn responses_request_to_chat(
     chat
 }
 
-/// Append one Responses-API `input` array element as chat message(s).
+/// Append the Responses-API `input` array as chat messages.
+///
+/// A tool output that answers no call of the assistant turn before it
+/// becomes a [`Role::Tool`] message without a `tool_call_id`, for
+/// [`unpaired_outputs_as_user_turns`] to turn into a user message. The
+/// Responses API takes such an item (`call_id` is optional: Codex sends one
+/// for context that enters the thread without a model call), but a chat
+/// upstream rejects a tool message that answers nothing. While results of
+/// that turn are still to come, it waits and follows the last of them, so
+/// the group stays whole. Back-to-back assistant messages are one turn.
+fn append_input_items(
+    messages: &mut Vec<ChatMessage>,
+    items: &[Value],
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) {
+    // For each call item, where the last output answering it sits. A call may
+    // have several, and a later call may reuse its id.
+    let mut answered_at: Vec<Option<usize>> = vec![None; items.len()];
+    let mut last_output: HashMap<&str, usize> = HashMap::new();
+    for (i, item) in items.iter().enumerate().rev() {
+        if let Some(id) = tool_output_call_id(item) {
+            last_output.entry(id).or_insert(i);
+        } else if let Some(id) = tool_call_item_id(item) {
+            answered_at[i] = last_output.remove(id);
+        }
+    }
+
+    // The latest assistant turn: its calls, and where its results end.
+    let mut turn_calls: HashSet<&str> = HashSet::new();
+    let mut last_result: Option<usize> = None;
+    let mut next_result: Option<usize> = None;
+    let mut waiting: Vec<ChatMessage> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(mut message) = tool_output_message(item) {
+            if tool_output_call_id(item).is_some_and(|id| turn_calls.contains(id)) {
+                messages.push(message);
+            // Like an empty user message, an empty one says nothing.
+            } else if message.content_blocks.is_some() || !message.content_str().is_empty() {
+                message.tool_call_id = None;
+                if last_result > Some(i) {
+                    waiting.push(message);
+                } else {
+                    messages.push(message);
+                }
+            }
+            if last_result <= Some(i) {
+                messages.append(&mut waiting);
+            }
+            continue;
+        }
+
+        let len = messages.len();
+        let continues_turn = messages.last().is_some_and(|m| m.role == Role::Assistant);
+        append_input_item(messages, item, target_provider_key, envelope_key);
+        let call_id = tool_call_item_id(item);
+        if messages.len() > len {
+            let added = &messages[len];
+            // Reasoning between two results is no turn of its own: the
+            // bridges without a slot for it group the results past it.
+            if !continues_turn
+                && last_result > Some(i)
+                && next_result <= Some(i)
+                && is_replayed_reasoning(added)
+            {
+                next_result = next_result_of_turn(items, i + 1, &turn_calls);
+            }
+            let within_turn = added.role == Role::Assistant
+                && (continues_turn || (next_result > Some(i) && is_replayed_reasoning(added)));
+            let is_instruction = added.role.is_instruction();
+            if added.role == Role::Assistant && !within_turn {
+                turn_calls.clear();
+                last_result = None;
+            }
+            if !within_turn && !is_instruction {
+                messages.splice(len..len, waiting.drain(..));
+            }
+        }
+        if let Some(id) = call_id {
+            turn_calls.insert(id);
+            last_result = last_result.max(answered_at[i]);
+        }
+    }
+    messages.append(&mut waiting);
+}
+
+/// Where the next output answering one of `calls` sits, unless another
+/// assistant turn starts before it.
+fn next_result_of_turn(items: &[Value], from: usize, calls: &HashSet<&str>) -> Option<usize> {
+    for (i, item) in items.iter().enumerate().skip(from) {
+        if tool_output_call_id(item).is_some_and(|id| calls.contains(id)) {
+            return Some(i);
+        }
+        // An assistant message without content sends nothing.
+        let speaks = item.get("role").and_then(Value::as_str) == Some("assistant")
+            && item
+                .get("content")
+                .is_some_and(|content| !responses_content_to_chat(content, false).is_empty());
+        if speaks || tool_call_item_id(item).is_some() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Make each tool output without a call a user message with the output as
+/// its content, and return where they are.
+fn unpaired_outputs_as_user_turns(messages: &mut [ChatMessage]) -> Vec<usize> {
+    let mut turns = Vec::new();
+    for (i, message) in messages.iter_mut().enumerate() {
+        if message.role == Role::Tool && message.tool_call_id.is_none() {
+            message.role = Role::User;
+            turns.push(i);
+        }
+    }
+    turns
+}
+
+/// The id a replayed tool call goes upstream under, when `item` is one,
+/// without the thought signature it may carry.
+fn tool_call_item_id(item: &Value) -> Option<&str> {
+    match item.get("type").and_then(Value::as_str)? {
+        "function_call" | "custom_tool_call" => item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str),
+        kind => client_tool_search_item_call_id(item, kind).filter(|_| kind == "tool_search_call"),
+    }
+    .filter(|id| !id.is_empty())
+    .map(strip_thought_signature)
+}
+
+/// The call a tool output names, when `item` is one and names any.
+fn tool_output_call_id(item: &Value) -> Option<&str> {
+    match item.get("type").and_then(Value::as_str)? {
+        "function_call_output" | "custom_tool_call_output" => {
+            item.get("call_id").and_then(Value::as_str)
+        }
+        kind => {
+            client_tool_search_item_call_id(item, kind).filter(|_| kind == "tool_search_output")
+        }
+    }
+    .filter(|id| !id.is_empty())
+    .map(strip_thought_signature)
+}
+
+/// The `tool` message of a tool result fed back by the caller, `None` for
+/// any other item. A custom tool's result item is a function's under a
+/// different type name, and its `output` takes the same string-or-parts
+/// union.
+fn tool_output_message(item: &Value) -> Option<ChatMessage> {
+    let (call_id, output) = match item.get("type").and_then(Value::as_str)? {
+        "function_call_output" | "custom_tool_call_output" => (
+            item.get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            item.get("output")
+                .map(function_call_output_to_chat)
+                .unwrap_or_else(|| ChatContent {
+                    text: String::new(),
+                    blocks: None,
+                }),
+        ),
+        "tool_search_output" => (
+            client_tool_search_item_call_id(item, "tool_search_output")?,
+            ChatContent {
+                text: client_tool_search_output_text(item),
+                blocks: None,
+            },
+        ),
+        _ => return None,
+    };
+    let mut message = output.into_message(Role::Tool);
+    message.tool_call_id = Some(call_id.to_string());
+    Some(message)
+}
+
+/// Append one Responses-API `input` array element as chat message(s). A
+/// tool output is [`append_input_items`]'s.
 fn append_input_item(
     messages: &mut Vec<ChatMessage>,
     item: &Value,
@@ -272,19 +452,8 @@ fn append_input_item(
                 );
             }
         }
-        Some("tool_search_output") => {
-            if let Some(call_id) = client_tool_search_item_call_id(item, "tool_search_output") {
-                messages.push(ChatMessage {
-                    reasoning_blocks: Vec::new(),
-                    role: Role::Tool,
-                    content: Some(client_tool_search_output_text(item)),
-                    content_blocks: None,
-                    name: None,
-                    tool_call_id: Some(call_id.to_string()),
-                    extra: Map::new(),
-                });
-            }
-        }
+        // One the server ran: not replayed, as its call is not.
+        Some("tool_search_output") => {}
         // A prior custom-tool call replayed for the agent loop. The request
         // side gave the model a function tool taking one string
         // (`custom_tool_parameters`), so the replayed call has to go back in
@@ -313,33 +482,6 @@ fn append_input_item(
                     },
                 }),
             );
-        }
-        // The tool result fed back by the caller → a `tool` role message.
-        // A custom tool's result item is the same shape under a different
-        // type name, and its `output` takes the same string-or-parts union.
-        Some("function_call_output" | "custom_tool_call_output") => {
-            let call_id = item
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let output = item
-                .get("output")
-                .map(function_call_output_to_chat)
-                .unwrap_or_else(|| ChatContent {
-                    text: String::new(),
-                    blocks: None,
-                });
-            let mut message = ChatMessage {
-                reasoning_blocks: Vec::new(),
-                role: Role::Tool,
-                content: Some(output.text),
-                content_blocks: output.blocks,
-                name: None,
-                tool_call_id: Some(call_id.to_string()),
-                extra: Map::new(),
-            };
-            message.drop_derived_content();
-            messages.push(message);
         }
         // The model's own earlier chain-of-thought. It becomes an assistant
         // message carrying nothing but `reasoning_content` and the reasoning
@@ -4042,6 +4184,7 @@ mod tests {
     fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
         super::responses_request_to_chat(model, body, "pk-test", Some(&test_key()))
     }
+    use aisix_gateway::tool_calls::signed_id;
     use aisix_gateway::{ChatDelta, Role};
     use std::collections::BTreeSet;
 
@@ -4296,6 +4439,8 @@ mod tests {
             &json!({
                 "model": "m",
                 "input": [
+                    call_item("call_1"),
+                    call_item("call_2"),
                     {"type": "function_call_output", "call_id": "call_1", "output": [
                         {"type": "input_text", "text": "screenshot:"},
                         {"type": "input_image", "image_url": "https://example.com/s.png"},
@@ -4309,10 +4454,10 @@ mod tests {
                 ],
             }),
         );
-        assert!(matches!(chat.messages[0].role, Role::Tool));
-        assert_eq!(chat.messages[0].content_str(), "screenshot:");
+        assert!(matches!(chat.messages[1].role, Role::Tool));
+        assert_eq!(chat.messages[1].content_str(), "screenshot:");
         assert_eq!(
-            chat.messages[0].content_blocks.as_deref(),
+            chat.messages[1].content_blocks.as_deref(),
             Some(
                 [
                     json!({"type": "text", "text": "screenshot:"}),
@@ -4323,10 +4468,10 @@ mod tests {
                 .as_slice()
             )
         );
-        assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some("call_2"));
-        assert_eq!(chat.messages[1].content_str(), "");
+        assert_eq!(chat.messages[2].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(chat.messages[2].content_str(), "");
         assert_eq!(
-            chat.messages[1].content_blocks.as_deref(),
+            chat.messages[2].content_blocks.as_deref(),
             Some(
                 [json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}})]
                     .as_slice()
@@ -4633,15 +4778,15 @@ mod tests {
     fn a_custom_tool_result_carrying_content_parts_reads_like_a_function_one() {
         let body = json!({
             "model": "m",
-            "input": [{
+            "input": [call_item("c1"), {
                 "type": "custom_tool_call_output",
                 "call_id": "c1",
                 "output": [{"type": "output_text", "text": "done"}],
             }],
         });
         let chat = responses_request_to_chat("m", &body);
-        assert!(matches!(chat.messages[0].role, Role::Tool));
-        assert_eq!(chat.messages[0].content.as_deref(), Some("done"));
+        assert!(matches!(chat.messages[1].role, Role::Tool));
+        assert_eq!(chat.messages[1].content.as_deref(), Some("done"));
     }
 
     #[test]
@@ -4770,7 +4915,7 @@ mod tests {
         for (output, expected) in outputs {
             let body = json!({
                 "model": "m",
-                "input": [{"type": "function_call_output", "call_id": "c1", "output": output}],
+                "input": [call_item("c1"), {"type": "function_call_output", "call_id": "c1", "output": output}],
             });
             let chat = responses_request_to_chat("m", &body);
             let msg = chat.messages.last().unwrap();
@@ -4782,7 +4927,7 @@ mod tests {
         // A string output is untouched — it is not re-encoded with quotes.
         let body = json!({
             "model": "m",
-            "input": [{"type": "function_call_output", "call_id": "c1", "output": "21C"}],
+            "input": [call_item("c1"), {"type": "function_call_output", "call_id": "c1", "output": "21C"}],
         });
         let chat = responses_request_to_chat("m", &body);
         assert_eq!(
@@ -4798,7 +4943,7 @@ mod tests {
         // which recognised no part and emptied the whole tool message.
         let body = json!({
             "model": "m",
-            "input": [{
+            "input": [call_item("c1"), {
                 "type": "function_call_output",
                 "call_id": "c1",
                 "output": [{"id": 1, "name": "x"}, {"id": 2, "name": "y"}],
@@ -4814,7 +4959,7 @@ mod tests {
         // text reaches the model unquoted.
         let body = json!({
             "model": "m",
-            "input": [{
+            "input": [call_item("c1"), {
                 "type": "function_call_output",
                 "call_id": "c1",
                 "output": [{"type": "input_text", "text": "21C"}],
@@ -4831,7 +4976,7 @@ mod tests {
         // is dropped on the floor.
         let body = json!({
             "model": "m",
-            "input": [{
+            "input": [call_item("c1"), {
                 "type": "function_call_output",
                 "call_id": "c1",
                 "output": [
@@ -4851,7 +4996,7 @@ mod tests {
         // An empty array is not a value worth serialising as "[]".
         let body = json!({
             "model": "m",
-            "input": [{"type": "function_call_output", "call_id": "c1", "output": []}],
+            "input": [call_item("c1"), {"type": "function_call_output", "call_id": "c1", "output": []}],
         });
         let chat = responses_request_to_chat("m", &body);
         assert_eq!(chat.messages.last().unwrap().content.as_deref(), Some(""));
@@ -6234,6 +6379,332 @@ mod tests {
         assert!(assistant.content.is_none());
         assert_eq!(assistant.extra["tool_calls"].as_array().unwrap().len(), 2);
         assert!(matches!(chat.messages[2].role, Role::Tool));
+    }
+
+    fn call_item(call_id: &str) -> Value {
+        json!({"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"})
+    }
+
+    fn output_item(call_id: &str) -> Value {
+        json!({"type": "function_call_output", "call_id": call_id, "output": format!("result of {call_id}")})
+    }
+
+    /// The context item Codex sends without a `call_id`.
+    fn ide_context() -> Value {
+        json!({
+            "type": "function_call_output", "id": "fco_1", "name": "ide_context",
+            "namespace": "agent", "output": "# Context from my IDE setup:\n",
+        })
+    }
+
+    /// Each message as `role`, or `role:text` for a user turn and
+    /// `tool:id` for a result.
+    fn outline(chat: &ChatFormat) -> Vec<String> {
+        chat.messages
+            .iter()
+            .map(|m| match m.role {
+                Role::Tool => format!("tool:{}", m.tool_call_id.as_deref().unwrap()),
+                Role::User => format!("user:{}", m.content_str().trim_end()),
+                Role::Assistant => "assistant".into(),
+                _ => "system".into(),
+            })
+            .collect()
+    }
+
+    const CONTEXT: &str = "user:# Context from my IDE setup:";
+
+    #[test]
+    fn a_tool_output_that_answers_no_call_is_a_user_turn_with_the_output_verbatim() {
+        let mut items = vec![ide_context()];
+        for id in [json!(null), json!(""), json!("call_unknown")] {
+            let mut item = ide_context();
+            item["call_id"] = id;
+            items.push(item);
+        }
+        let mut custom = ide_context();
+        custom["type"] = json!("custom_tool_call_output");
+        items.push(custom);
+        for item in items {
+            let chat = responses_request_to_chat(
+                "m",
+                &json!({"input": [
+                    {"role": "user", "content": "list"}, call_item("c1"), output_item("c1"),
+                    {"role": "assistant", "content": "done"}, item, {"role": "user", "content": "hi"},
+                ]}),
+            );
+            assert_eq!(
+                outline(&chat),
+                [
+                    "user:list",
+                    "assistant",
+                    "tool:c1",
+                    "assistant",
+                    CONTEXT,
+                    "user:hi"
+                ],
+                "{item}"
+            );
+            assert_eq!(
+                serde_json::to_value(&chat.messages[4]).unwrap(),
+                json!({"role": "user", "content": "# Context from my IDE setup:\n"}),
+                "{item}"
+            );
+            assert_eq!(chat.tool_output_turns, [4]);
+        }
+    }
+
+    #[test]
+    fn a_search_result_for_an_unknown_call_is_a_user_turn() {
+        let chat = responses_request_to_chat(
+            "m",
+            &json!({"input": [
+                {"type": "tool_search_output", "call_id": "gone", "execution": "client", "tools": []},
+                {"role": "user", "content": "hi"},
+            ]}),
+        );
+        assert_eq!(
+            outline(&chat),
+            ["user:No tools matched the search.", "user:hi"]
+        );
+    }
+
+    /// Only the turn right before an output can have asked for it.
+    #[test]
+    fn an_output_for_a_call_of_an_earlier_turn_is_a_user_turn() {
+        let chat = responses_request_to_chat(
+            "m",
+            &json!({"input": [
+                call_item("c1"), output_item("c1"), call_item("c2"), output_item("c1"), output_item("c2"),
+            ]}),
+        );
+        assert_eq!(
+            outline(&chat),
+            [
+                "assistant",
+                "tool:c1",
+                "assistant",
+                "tool:c2",
+                "user:result of c1"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unpaired_outputs_image_and_file_stay_in_its_user_turn() {
+        let mut item = ide_context();
+        item["output"] = json!([
+            {"type": "input_text", "text": "screen"},
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBOR"},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"},
+        ]);
+        let chat = responses_request_to_chat("m", &json!({"input": [item]}));
+        assert_eq!(
+            serde_json::to_value(&chat.messages[0].content_blocks).unwrap(),
+            json!([
+                {"type": "text", "text": "screen"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}},
+            ])
+        );
+        assert_eq!(chat.messages[0].role, Role::User);
+        assert_eq!(chat.messages.len(), 1);
+    }
+
+    /// Wherever it lands among a turn's calls and results, the calls stay
+    /// one assistant message, answered in full right after it.
+    #[test]
+    fn an_unpaired_output_never_splits_a_group_of_results() {
+        let (a, b, x) = (|| call_item("a"), || call_item("b"), ide_context);
+        let (ra, rb) = (|| output_item("a"), || output_item("b"));
+        for items in [
+            vec![a(), b(), ra(), x(), rb()],
+            vec![a(), b(), x(), ra(), rb()],
+            vec![a(), x(), b(), ra(), rb()],
+            vec![a(), b(), ra(), rb(), x()],
+            vec![a(), x(), b(), ra(), reasoning_item(""), rb()],
+        ] {
+            let mut items = items;
+            items.push(json!({"role": "user", "content": "hi"}));
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            assert_eq!(
+                outline(&chat),
+                ["assistant", "tool:a", "tool:b", CONTEXT, "user:hi"],
+                "{items:?}"
+            );
+            let calls = chat.messages[0].extra["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+        }
+    }
+
+    /// With no result to wait for, it keeps its place between two turns,
+    /// also when a later turn reuses the call id.
+    #[test]
+    fn an_unpaired_output_between_two_turns_keeps_them_apart() {
+        for first in [
+            vec![call_item("a"), output_item("a")],
+            vec![json!({"role": "assistant", "content": "waiting"})],
+        ] {
+            let mut items = first;
+            items.extend([
+                ide_context(),
+                reasoning_item("next"),
+                call_item("a"),
+                output_item("a"),
+            ]);
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            let outline = outline(&chat);
+            assert_eq!(
+                outline[outline.len() - 3..],
+                [CONTEXT, "assistant", "tool:a"],
+                "{items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reused_call_id_does_not_extend_the_earlier_turn() {
+        let items = [
+            call_item("a"),
+            output_item("a"),
+            ide_context(),
+            json!({"role": "developer", "content": "note"}),
+            call_item("a"),
+            output_item("a"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            [
+                "assistant",
+                "tool:a",
+                CONTEXT,
+                "system",
+                "assistant",
+                "tool:a"
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_between_two_results_does_not_end_their_turn() {
+        let items = [
+            call_item("a"),
+            call_item("b"),
+            output_item("a"),
+            ide_context(),
+            reasoning_item("thinking"),
+            output_item("b"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            ["assistant", "tool:a", "assistant", "tool:b", CONTEXT]
+        );
+    }
+
+    #[test]
+    fn what_follows_reasoning_ends_the_turn_only_as_another_assistant_turn() {
+        for (between, sent) in [
+            (json!({"role": "assistant", "content": ""}), None),
+            (json!({"role": "user", "content": ""}), None),
+            (
+                json!({"role": "user", "content": "wait"}),
+                Some("user:wait"),
+            ),
+            (json!({"content": "wait"}), Some("user:wait")),
+            (json!("wait"), Some("user:wait")),
+        ] {
+            let items = [
+                call_item("a"),
+                call_item("b"),
+                output_item("a"),
+                reasoning_item("thinking"),
+                between,
+                output_item("b"),
+            ];
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            let mut expected = vec!["assistant", "tool:a", "assistant"];
+            expected.extend(sent);
+            expected.push("tool:b");
+            assert_eq!(outline(&chat), expected, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn reasoning_of_the_next_turn_ends_the_turn_before_it() {
+        let text = json!({"role": "assistant", "content": "next"});
+        for (next, tail) in [
+            (vec![text.clone()], vec![]),
+            (vec![reasoning_item("next"), text], vec![]),
+            (
+                vec![reasoning_item("next"), call_item("c"), output_item("c")],
+                vec!["tool:c"],
+            ),
+        ] {
+            let mut items = vec![call_item("a"), call_item("b"), output_item("a")];
+            items.extend(next);
+            items.push(output_item("b"));
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            let mut expected = vec!["assistant", "tool:a", "assistant"];
+            expected.extend(tail);
+            expected.push("user:result of b");
+            assert_eq!(outline(&chat), expected, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn every_result_of_one_call_belongs_to_the_group() {
+        let items = [
+            call_item("a"),
+            output_item("a"),
+            ide_context(),
+            reasoning_item("thinking"),
+            output_item("a"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            ["assistant", "tool:a", "assistant", "tool:a", CONTEXT]
+        );
+    }
+
+    #[test]
+    fn results_paired_through_reasoning_or_a_signed_id_stay_tool_messages() {
+        let signed = signed_id("a", "c2ln", "pk-a");
+        for (call, output) in [("a", "a"), (&signed, "a"), ("a", &signed)] {
+            let chat = responses_request_to_chat(
+                "m",
+                &json!({"input": [
+                    call_item(call), reasoning_item("thinking"), output_item(output),
+                    {"role": "user", "content": "hi"},
+                ]}),
+            );
+            assert_eq!(
+                outline(&chat),
+                [
+                    "assistant",
+                    "assistant",
+                    &format!("tool:{output}"),
+                    "user:hi"
+                ]
+            );
+            assert!(chat.tool_output_turns.is_empty());
+        }
+    }
+
+    /// An output with nothing in it: a result when it answers a call,
+    /// nothing at all when it does not, like an empty user message.
+    #[test]
+    fn an_empty_unpaired_output_sends_no_empty_user_turn() {
+        let mut item = ide_context();
+        item["output"] = json!("");
+        let chat = responses_request_to_chat(
+            "m",
+            &json!({"input": [
+                call_item("a"), {"type": "function_call_output", "call_id": "a", "output": ""}, item,
+            ]}),
+        );
+        assert_eq!(outline(&chat), ["assistant", "tool:a"]);
     }
 
     /// The Codex turn shape with tools: the model's text, then the calls it

@@ -436,6 +436,29 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(sent[0].body.additionalModelRequestFields).toBeUndefined();
   });
 
+  test("a guardrail evaluates the user's text, not a tool output beside it that answers no call", async (ctx) => {
+    if (skip(ctx)) return;
+    const { result, sent } = await capture(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "cc-nova2",
+          input: [
+            { type: "function_call_output", name: "ide_context", namespace: "agent", output: "open tabs" },
+            { role: "user", content: "hi" },
+          ],
+          guardrailConfig: { guardrailIdentifier: "gr-1", guardrailVersion: "2" },
+        }),
+      });
+      return { status: res.status, text: await res.text() };
+    });
+    expect(result.status, result.text).toBe(200);
+    expect(sent[0].body.messages).toEqual([
+      { role: "user", content: [{ text: "open tabs" }, { guardContent: { text: { text: "hi" } } }] },
+    ]);
+  });
+
   test("Grok keeps tools on Chat Completions and gets its penalties, stop, n and effort as sent", async (ctx) => {
     if (skip(ctx)) return;
     const params = {

@@ -555,6 +555,12 @@ pub struct ChatFormat {
     /// The gateway decoded this request from another API protocol.
     #[serde(skip)]
     pub translated_from_other_api: bool,
+    /// Indices of the user messages that carry a tool output answering no
+    /// call, which no chat protocol has another place for. The caller did
+    /// not write them as its question: whatever looks for the user's turn
+    /// leaves them out.
+    #[serde(skip)]
+    pub tool_output_turns: Vec<usize>,
     /// The `store` a `/v1/responses` caller set, kept off the chat wire.
     /// Only a Responses-API chat upstream sends it; Chat has no `store`
     /// with that meaning, so every other bridge ignores it.
@@ -589,6 +595,7 @@ impl ChatFormat {
             thinking_budget_tokens: None,
             thoughts_requested: false,
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
         }
@@ -2137,6 +2144,7 @@ mod tests {
     fn chat_format_round_trips_through_json() {
         let f = ChatFormat {
             translated_from_other_api: true,
+            tool_output_turns: vec![0],
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2158,6 +2166,7 @@ mod tests {
         let json = serde_json::to_string(&f).unwrap();
         let back: ChatFormat = serde_json::from_str(&json).unwrap();
         assert!(!json.contains("translated_from_other_api"));
+        assert!(!json.contains("tool_output_turns"));
         assert!(!back.translated_from_other_api);
         assert_eq!(back.model, "my-gpt4");
         assert_eq!(back.messages.len(), 2);

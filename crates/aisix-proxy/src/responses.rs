@@ -2548,6 +2548,7 @@ async fn responses_cross_provider_to_target(
         &provider_key_id,
         envelope_key.as_ref(),
     );
+    aisix_gateway::headroom::note_question(&chat);
     // `custom` tools and namespace sub-tools travel upstream as plain
     // function tools, so only the request's own tool list can tell the
     // reply translators which item each of the model's calls goes back as;

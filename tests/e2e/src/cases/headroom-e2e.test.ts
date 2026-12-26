@@ -913,6 +913,24 @@ describe("Headroom compression and remote CCR", () => {
     expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(0);
   });
 
+  test("a tool output that answers no call does not take the user turn's protection on a bridged request", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(SURFACES[2], BRIDGED_RESPONSES, {
+      history: (rows) => [
+        ...rows,
+        { role: "assistant", content: "Looking." },
+        { type: "function_call_output", name: "agent_log", namespace: "agent", output: LOGS },
+      ],
+    });
+    expect(response.status, await response.text()).toBe(200);
+    const [compress] = headroom.calls;
+    expect(JSON.stringify(compress.body)).not.toContain(MASKED_PROMPT);
+    const sent = (upstream.calls[0].body.messages as Array<{ role: string; content: string }>)
+      .filter((row) => row.role === "user");
+    expect(sent.at(-2)?.content).toBe(MASKED_PROMPT);
+    expect(sent.at(-1)?.content).toContain(SUMMARY);
+  });
+
   test.for(SURFACES)("$wire still compresses an earlier tool result next to a protected latest one", async (surface, ctx) => {
     if (!app) return ctx.skip();
     const metricsBefore = await scrapeMetrics(app.metricsUrl);

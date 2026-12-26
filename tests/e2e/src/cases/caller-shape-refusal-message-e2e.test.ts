@@ -248,7 +248,7 @@ describe("a refused request shape is described as a request error", () => {
     }
   });
 
-  test("responses: a function_call_output with no function_call before it", async (ctx) => {
+  test("responses: a function_call whose arguments are not JSON", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     for (const stream of [false, true]) {
       const before = upstreamHits;
@@ -257,10 +257,11 @@ describe("a refused request shape is described as a request error", () => {
         stream,
         input: [
           { role: "user", content: "Weather in Paris?" },
-          { type: "function_call_output", call_id: "call_unknown", output: "sunny" },
+          { type: "function_call", call_id: "call_1", name: "get_weather", arguments: "{bad" },
+          { type: "function_call_output", call_id: "call_1", output: "sunny" },
         ],
       });
-      await expectRequestRefusal(res, /^tool message has no corresponding tool call/);
+      await expectRequestRefusal(res, /arguments/);
       expect(upstreamHits, `stream=${stream}`).toBe(before);
     }
   });

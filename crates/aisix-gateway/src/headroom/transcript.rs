@@ -15,7 +15,9 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
-    pub(super) fn new(wire: Wire, original: Value) -> Option<Self> {
+    /// `question`: the text of the user's latest turn, when the last user
+    /// row of the body is not it ([`super::note_question`]).
+    pub(super) fn new(wire: Wire, original: Value, question: Option<&str>) -> Option<Self> {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
@@ -30,7 +32,12 @@ impl Transcript {
         } else {
             rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
         };
-        let latest_user = rows.iter().rposition(is_user);
+        let latest_user = question
+            .and_then(|text| {
+                rows.iter()
+                    .rposition(|row| is_user(row) && holds_text(row, text))
+            })
+            .or_else(|| rows.iter().rposition(is_user));
         let latest_assistant = rows.iter().rposition(is_assistant);
         // A tool exchange is protected as a whole: the results of a call made
         // in the cached prefix, by the latest assistant turn, or alongside a
@@ -384,6 +391,16 @@ fn is_user(row: &Value) -> bool {
             }))
 }
 
+/// Whether `text` is the row's content or one of its text parts.
+fn holds_text(row: &Value, text: &str) -> bool {
+    row["content"] == text
+        || [&row["content"], &row["parts"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|part| part["text"] == text || part["guardContent"]["text"]["text"] == text)
+}
+
 fn is_assistant(row: &Value) -> bool {
     matches!(row["role"].as_str(), Some("assistant" | "model"))
         || (row["type"]
@@ -640,7 +657,7 @@ mod tests {
             (Wire::Converse, converse),
             (Wire::Responses, responses),
         ] {
-            let sent = Transcript::new(wire, body)
+            let sent = Transcript::new(wire, body, None)
                 .unwrap()
                 .payload("model", wire, false)
                 .to_string();
@@ -676,13 +693,54 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}}
             ]}
         ]});
-        let sent = Transcript::new(Wire::Chat, body)
+        let sent = Transcript::new(Wire::Chat, body, None)
             .unwrap()
             .payload("model", Wire::Chat, false)
             .to_string();
         assert!(sent.contains("older question"), "{sent}");
         assert!(!sent.contains("current prompt"), "{sent}");
         assert!(!sent.contains(boundary), "{sent}");
+    }
+
+    /// A tool output sent as a user message after the user's turn leaves
+    /// the turn its protection and is compressible itself.
+    #[test]
+    fn the_named_question_is_the_latest_user_turn() {
+        let q = "current prompt";
+        let text = |t: &str| json!({"role": "user", "content": [{"type": "text", "text": t}]});
+        for (wire, body) in [
+            (
+                Wire::Chat,
+                json!({"messages": [
+                {"role": "user", "content": q}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "ide context"}]}),
+            ),
+            (
+                Wire::Messages,
+                json!({"messages": [
+                text(q), {"role": "assistant", "content": "a"}, text("ide context")]}),
+            ),
+            (
+                Wire::Gemini,
+                json!({"contents": [
+                {"role": "user", "parts": [{"text": q}]}, {"role": "model", "parts": [{"text": "a"}]},
+                {"role": "user", "parts": [{"text": "ide context"}]}]}),
+            ),
+            (
+                Wire::Converse,
+                json!({"messages": [
+                {"role": "user", "content": [{"guardContent": {"text": {"text": q}}}]},
+                {"role": "assistant", "content": [{"text": "a"}]},
+                {"role": "user", "content": [{"text": "ide context"}]}]}),
+            ),
+        ] {
+            let sent = Transcript::new(wire, body, Some(q))
+                .unwrap()
+                .payload("model", wire, false)
+                .to_string();
+            assert!(!sent.contains(q), "{sent}");
+            assert!(sent.contains("ide context"), "{sent}");
+        }
     }
 
     #[test]
@@ -695,10 +753,9 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "edited"}]},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent =
-            Transcript::new(Wire::Messages, body)
-                .unwrap()
-                .payload("model", Wire::Messages, false);
+        let sent = Transcript::new(Wire::Messages, body, None)
+            .unwrap()
+            .payload("model", Wire::Messages, false);
         assert_eq!(sent["messages"][1]["content"][0]["input"], json!({}));
         assert_eq!(sent["messages"][3]["content"][0]["input"], json!({}));
         assert_eq!(sent["messages"][2]["content"][0]["content"], "file a");
@@ -718,10 +775,9 @@ mod tests {
             {"role": "assistant", "content": "done"},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent =
-            Transcript::new(Wire::Chat, body.clone())
-                .unwrap()
-                .payload("model", Wire::Chat, false);
+        let sent = Transcript::new(Wire::Chat, body.clone(), None)
+            .unwrap()
+            .payload("model", Wire::Chat, false);
         assert!(sent.to_string().contains("older question"), "{sent}");
         for stubbed in ["retrieved original", "parallel result"] {
             assert!(!sent.to_string().contains(stubbed), "{sent}");
@@ -732,9 +788,10 @@ mod tests {
         cached["messages"][4]["content"] = json!("plain result");
         cached["messages"][4]["role"] = json!("user");
         cached["messages"][5]["content"] = json!("current prompt");
-        let sent = Transcript::new(Wire::Chat, cached)
-            .unwrap()
-            .payload("model", Wire::Chat, false);
+        let sent =
+            Transcript::new(Wire::Chat, cached, None)
+                .unwrap()
+                .payload("model", Wire::Chat, false);
         assert_eq!(sent["config"]["frozen_message_count"], 4);
         assert!(sent.to_string().contains("plain result"), "{sent}");
         assert!(!sent.to_string().contains("older question"), "{sent}");
