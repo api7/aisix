@@ -632,8 +632,7 @@ fn openai_tool_definitions<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Ve
         .collect()
 }
 
-/// The name a tool call gives, empty when it gives none, as on the output
-/// side.
+/// The name a tool call gives, empty when it gives none.
 fn call_name(call: &Value) -> &str {
     call.get("name").and_then(Value::as_str).unwrap_or("")
 }
