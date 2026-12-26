@@ -85,6 +85,9 @@ const MAX_ZREM_BATCH: usize = 256;
 #[derive(Default)]
 struct ReleaseQueueState {
     /// Queued reservation members grouped by Redis `<bucket_prefix>:conc` key.
+    /// Queue admission intentionally has no drop-tail cap so burst releases
+    /// never abandon live shared concurrency slots; memory stays proportional
+    /// to pending members only while releases outpace Redis `ZREM` drain.
     by_conc_key: HashMap<String, VecDeque<String>>,
     /// Round-robin FIFO of `:conc` keys with at least one queued member.
     ready_keys: VecDeque<String>,
@@ -222,6 +225,11 @@ fn spawn_release_worker_on(
                 Ok(c) => c,
                 Err(_) => {
                     record_failure(&metrics, "release");
+                    // Yield cooperatively outside the queue mutex when connection
+                    // acquisition fails synchronously (e.g. unattached boot slot or
+                    // open circuit breaker) so one worker cannot monopolize a
+                    // thread-per-core worker while draining thousands of keys.
+                    tokio::task::coop::consume_budget().await;
                     continue;
                 }
             };
@@ -238,6 +246,7 @@ fn spawn_release_worker_on(
                 record_failure(&metrics, "release");
                 conn.note_error().await;
             }
+            tokio::task::coop::consume_budget().await;
         }
     });
 }
@@ -608,12 +617,13 @@ pub struct RedisStore {
     /// above fires once per outage by design, so it cannot answer how
     /// long or how hard Redis is failing; the counter can.
     metrics: Option<Metrics>,
-    /// Bounded worker pool and per-key coalescing queue for detached concurrency
-    /// `ZREM` releases. Queue admission never sheds accepted members under
-    /// burst load; Redis connection or `ZREM` errors intentionally preserve
-    /// baseline single-attempt best-effort semantics (`aisix_redis_failures_total`
-    /// and `conc_ttl` expiry) so a Redis outage never retains unbounded retry
-    /// backlog in memory.
+    /// Bounded worker pool (`MAX_RELEASE_BG_WORKERS`) and per-key coalescing
+    /// queue (`MAX_ZREM_BATCH`) for detached concurrency `ZREM` releases.
+    /// Pending queue depth intentionally has no drop-tail cap so burst
+    /// releases never leak live shared concurrency slots; Redis connection or
+    /// `ZREM` errors preserve single-attempt best-effort semantics
+    /// (`aisix_redis_failures_total` and `conc_ttl` expiry) rather than
+    /// retaining retry backlogs in memory.
     release_queue: Arc<Mutex<ReleaseQueueState>>,
     release_max_workers: usize,
     release_max_batch: usize,
@@ -1098,13 +1108,19 @@ impl RateStore for RedisStore {
     }
 
     async fn refund(&self, key: &str, limits: &RateLimit, member: &str, stamp: AcquireStamp) {
-        self.lease_members
-            .remove(&(key.to_string(), member.to_string()));
+        let ownership = self
+            .lease_members
+            .remove(&(key.to_string(), member.to_string()))
+            .map(|(_, v)| v);
+        let may_hold_remote_slot =
+            limits.concurrency.is_some() && !matches!(ownership, Some(LeaseOwnership::LocalOnly));
         if !stamp.shared {
             self.local.refund(key, limits, member, stamp).await;
-            // An acquire whose reply was lost may still have added the
-            // member on Redis; give it back as `release` would.
-            self.spawn_shared_release(key, member);
+            if may_hold_remote_slot {
+                // An acquire whose reply was lost may still have added the
+                // member on Redis; give it back as `release` would.
+                self.spawn_shared_release(key, member);
+            }
             return;
         }
         let prefix = self.bucket_prefix(key);
@@ -1122,7 +1138,9 @@ impl RateStore for RedisStore {
                 // The count stays — an outage errs toward over-counting a
                 // refused request — but the slot is still given back.
                 self.note_failure("refund", &e);
-                self.spawn_shared_release(key, member);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
                 return;
             }
         };
@@ -1131,18 +1149,28 @@ impl RateStore for RedisStore {
             Err(e) => {
                 self.note_failure("refund", &e);
                 self.conn.note_error().await;
-                self.spawn_shared_release(key, member);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
             }
         }
     }
 
     fn release(&self, key: &str, member: &str) {
-        self.lease_members
-            .remove(&(key.to_string(), member.to_string()));
+        self.release_reservation(key, member, true);
+    }
+
+    fn release_reservation(&self, key: &str, member: &str, has_concurrency_slot: bool) {
+        let ownership = self
+            .lease_members
+            .remove(&(key.to_string(), member.to_string()))
+            .map(|(_, v)| v);
         // Drop the local slot first (a cheap no-op when the bucket was
         // never acquired locally); covers the degraded-acquire case.
         self.local.release(key, member);
-        self.spawn_shared_release(key, member);
+        if has_concurrency_slot && !matches!(ownership, Some(LeaseOwnership::LocalOnly)) {
+            self.spawn_shared_release(key, member);
+        }
     }
 
     fn add_tokens(&self, key: &str, tokens: u64, window_type: RateLimitWindowType) {
@@ -1710,5 +1738,154 @@ mod tests {
         assert!(q.pop_next_batch(2).is_none());
         assert!(q.by_conc_key.is_empty());
         assert!(q.ready_keys.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpm_only_and_local_only_streams_skip_remote_zrem_while_releasing_local_in_flight() {
+        let metrics = Metrics::new(false);
+        let store = Arc::new(
+            RedisStore::with_slot(ConnSlot::empty(), Arc::new(AtomicBool::new(false)))
+                .with_metrics(metrics.clone()),
+        );
+        let limiter = crate::Limiter::with_store(store.clone());
+        let rpm_only = RateLimit {
+            rpm: Some(100),
+            ..RateLimit::default()
+        };
+        for i in 0..2048 {
+            let key = format!("rpm-only-{i}");
+            let pre = limiter.pre_commit(&key, &rpm_only).await.unwrap();
+            let hold = crate::MultiReservation::new(vec![pre]).into_stream_hold();
+            drop(hold);
+        }
+        {
+            let q = store.release_queue.lock();
+            assert_eq!(q.active_workers, 0);
+            assert!(
+                q.by_conc_key.is_empty(),
+                "RPM-only reservations never ZADD a shared slot and must enqueue zero ZREMs"
+            );
+            assert!(store.lease_members.is_empty());
+        }
+        assert_eq!(
+            store
+                .local
+                .peek("rpm-only-0", &rpm_only)
+                .await
+                .unwrap()
+                .in_flight,
+            0,
+            "local fallback in_flight must still return to 0 on stream teardown"
+        );
+
+        // A degraded concurrency-limited acquire where `conn.acquire()` failed
+        // before dispatching any command (`LocalOnly`) must also release its
+        // local concurrency slot without queueing an unreachable remote ZREM,
+        // whereas an `Unknown` post-dispatch lease MUST still enqueue ZREM.
+        let conc_one = RateLimit {
+            concurrency: Some(1),
+            ..RateLimit::default()
+        };
+        let pre_local = limiter
+            .pre_commit("degraded-conc", &conc_one)
+            .await
+            .unwrap();
+        let hold_local = crate::MultiReservation::new(vec![pre_local]).into_stream_hold();
+        drop(hold_local);
+        assert!(
+            store.release_queue.lock().by_conc_key.is_empty(),
+            "LocalOnly degraded concurrency reservation never dispatched to Redis"
+        );
+        // Subsequent acquire succeeds because local `in_flight` was released.
+        let pre_again = limiter
+            .pre_commit("degraded-conc", &conc_one)
+            .await
+            .unwrap();
+        drop(pre_again);
+
+        let release_failures = || -> f64 {
+            metrics
+                .render()
+                .lines()
+                .find_map(|l| {
+                    l.trim().strip_prefix(
+                        "aisix_redis_failures_total{operation=\"ratelimit_release\"} ",
+                    )
+                })
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.0)
+        };
+        assert_eq!(
+            release_failures(),
+            0.0,
+            "RPM-only and LocalOnly releases must not dispatch remote ZREMs"
+        );
+
+        // Simulate `Unknown` provenance (command dispatched, reply lost): must still queue ZREM.
+        store.lease_members.insert(
+            ("unknown-conc".into(), "m-unknown".into()),
+            LeaseOwnership::Unknown,
+        );
+        store.release_reservation("unknown-conc", "m-unknown", true);
+        {
+            let q = store.release_queue.lock();
+            assert_eq!(
+                q.active_workers, 1,
+                "Unknown lease must spawn release worker"
+            );
+            assert!(
+                q.by_conc_key.contains_key("aisix:rl:{unknown-conc}:conc"),
+                "Unknown lease must enqueue remote ZREM member"
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while store.release_queue.lock().active_workers > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Unknown release worker did not drain");
+        assert_eq!(
+            release_failures(),
+            1.0,
+            "Unknown lease release must attempt remote ZREM"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_fail_release_worker_cooperatively_yields_to_ready_tasks() {
+        let store = Arc::new(RedisStore::with_slot(
+            ConnSlot::empty(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let q = Arc::clone(&store.release_queue);
+        store.release("k-0", "m0");
+        let other = tokio::spawn(async move {
+            let q = q.lock();
+            (q.active_workers, q.by_conc_key.len())
+        });
+        for i in 1..4096 {
+            store.release(&format!("k-{i}"), &format!("m{i}"));
+        }
+        let (workers, pending) = other.await.unwrap();
+        assert!(
+            workers > 0 && pending > 0,
+            "first release worker drained every fast-fail key without yielding (workers={workers}, pending={pending})"
+        );
+        // Allow remaining workers to finish draining cleanly.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let q = store.release_queue.lock();
+                    q.active_workers == 0 && q.by_conc_key.is_empty()
+                };
+                if done {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fast-fail release queue did not finish draining");
     }
 }
