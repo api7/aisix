@@ -42,12 +42,17 @@ mod semantic_redis;
 pub use aisix_redis::FailurePolicy;
 pub use cache::{Cache, CacheError, CacheOutcome};
 pub use key::{semantic_prompt_text, CacheKey};
-pub use memory::{MemoryCache, DEFAULT_CAPACITY, DEFAULT_TTL};
+pub use memory::{
+    MemoryCache, DEFAULT_CAPACITY, DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_TTL,
+};
 #[cfg(feature = "redis")]
 pub use redis::{
     RedisCache, DEFAULT_PREFIX as REDIS_DEFAULT_PREFIX, DEFAULT_TTL as REDIS_DEFAULT_TTL,
 };
-pub use semantic::{MemorySemanticCache, SemanticCacheStore, SemanticHit};
+pub use semantic::{
+    MemorySemanticCache, SemanticCacheStore, SemanticHit, DEFAULT_SEMANTIC_MAX_ENTRY_BYTES,
+    DEFAULT_SEMANTIC_MAX_POLICY_BYTES, DEFAULT_SEMANTIC_MAX_TOTAL_BYTES,
+};
 #[cfg(feature = "redis")]
 pub use semantic_redis::{
     ProbeOutcome, RedisSemanticCache, DEFAULT_PREFIX as SEMANTIC_REDIS_DEFAULT_PREFIX,

@@ -14599,4 +14599,317 @@ event: message_stop\ndata: {}\n\n",
             }
         }
     }
+
+    #[tokio::test]
+    async fn oversized_refresh_blocks_late_semantic_backfill_and_skips_embed_while_preserving_other_policy(
+    ) {
+        use aisix_cache::{
+            Cache, CacheError, CacheKey, MemoryCache, MemorySemanticCache, SemanticCacheStore,
+            SemanticHit,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct PausingSemanticStore {
+            inner: Arc<MemorySemanticCache>,
+            pause_next_hit: AtomicBool,
+            hit_paused: Notify,
+            resume_hit: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl SemanticCacheStore for PausingSemanticStore {
+            async fn lookup(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                embedding: &[f32],
+                threshold: f32,
+            ) -> Result<Option<SemanticHit>, CacheError> {
+                let hit = self
+                    .inner
+                    .lookup(policy_id, generation, scope_fp, embedding, threshold)
+                    .await?;
+                if hit.is_some() && self.pause_next_hit.swap(false, Ordering::SeqCst) {
+                    self.hit_paused.notify_one();
+                    self.resume_hit.notified().await;
+                }
+                Ok(hit)
+            }
+
+            async fn store(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                exact_key: &str,
+                embedding: Vec<f32>,
+                response: aisix_gateway::ChatResponse,
+                ttl: std::time::Duration,
+                max_entries: u32,
+            ) -> Result<(), CacheError> {
+                self.inner
+                    .store(
+                        policy_id,
+                        generation,
+                        scope_fp,
+                        exact_key,
+                        embedding,
+                        response,
+                        ttl,
+                        max_entries,
+                    )
+                    .await
+            }
+
+            fn accepts_entry(
+                &self,
+                scope_fp: &str,
+                exact_key: &str,
+                response: &aisix_gateway::ChatResponse,
+                max_entries: u32,
+            ) -> bool {
+                self.inner
+                    .accepts_entry(scope_fp, exact_key, response, max_entries)
+            }
+
+            async fn invalidate_exact(
+                &self,
+                policy_id: &str,
+                generation: u32,
+                scope_fp: &str,
+                exact_key: &str,
+            ) -> Result<(), CacheError> {
+                self.inner
+                    .invalidate_exact(policy_id, generation, scope_fp, exact_key)
+                    .await
+            }
+
+            fn local_entry_count(&self) -> Option<u64> {
+                self.inner.local_entry_count()
+            }
+        }
+
+        let upstream = MockServer::builder().start().await;
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let embed_counter = Arc::clone(&embed_calls);
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(move |_req: &wiremock::Request| {
+                embed_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "object": "list",
+                    "model": "text-embedding-3-small",
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [1.0, 0.0] }],
+                    "usage": { "prompt_tokens": 2, "total_tokens": 2 }
+                }))
+            })
+            .mount(&upstream)
+            .await;
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_counter = Arc::clone(&chat_calls);
+        let oversize_text = "x".repeat(4 * 1024 * 1024 + 65_536);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = chat_counter.fetch_add(1, Ordering::SeqCst);
+                let content = match n {
+                    0 => "v1".to_string(),
+                    1 => "other-v1".to_string(),
+                    2 => oversize_text.clone(),
+                    _ => "v3".to_string(),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": format!("cmpl-{n}"),
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5 }
+                }))
+            })
+            .mount(&upstream)
+            .await;
+
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(openai_test_bridge()));
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(model_entry("my-gpt4"));
+        let other_model: Model = serde_json::from_str(&format!(
+            r#"{{
+                "display_name": "other-gpt4",
+                "provider": "openai",
+                "model_name": "gpt-4o",
+                "provider_key_id": "{PK_ID}"
+            }}"#
+        ))
+        .unwrap();
+        snap.models
+            .insert(ResourceEntry::new("model-id-2", other_model, 1));
+        let embed_model: Model = serde_json::from_str(&format!(
+            r#"{{
+                "display_name": "embed-cache",
+                "provider": "openai",
+                "model_name": "text-embedding-3-small",
+                "provider_key_id": "{PK_ID}",
+                "embedding": {{ "dimensions": 2 }}
+            }}"#
+        ))
+        .unwrap();
+        snap.models
+            .insert(ResourceEntry::new("embed-id-1", embed_model, 1));
+        snap.apikeys
+            .insert(apikey_entry("sk-caller", &["my-gpt4", "other-gpt4"]));
+
+        let pol_main: aisix_core::models::CachePolicy = serde_json::from_str(
+            r#"{
+                "name": "sem-main",
+                "backend": "memory",
+                "applies_to": "model:my-gpt4",
+                "ttl_seconds": 300,
+                "semantic": { "embedding_model": "embed-cache", "threshold": 0.85 }
+            }"#,
+        )
+        .unwrap();
+        snap.cache_policies
+            .insert(ResourceEntry::new("pol-main", pol_main, 1));
+        let pol_other: aisix_core::models::CachePolicy = serde_json::from_str(
+            r#"{
+                "name": "sem-other",
+                "backend": "memory",
+                "applies_to": "model:other-gpt4",
+                "ttl_seconds": 300,
+                "semantic": { "embedding_model": "embed-cache", "threshold": 0.85 }
+            }"#,
+        )
+        .unwrap();
+        snap.cache_policies
+            .insert(ResourceEntry::new("pol-other", pol_other, 1));
+
+        let memory = Arc::new(MemoryCache::with_defaults());
+        let sem_inner = Arc::new(MemorySemanticCache::new());
+        let pausing_sem = Arc::new(PausingSemanticStore {
+            inner: Arc::clone(&sem_inner),
+            pause_next_hit: AtomicBool::new(false),
+            hit_paused: Notify::new(),
+            resume_hit: Notify::new(),
+        });
+
+        let mut state = build_state_with_cache(snap, hub);
+        state.expose_debug_headers = true;
+        state.cache = Some(CacheBackends::with_stores(
+            memory.clone(),
+            pausing_sem.clone(),
+            None,
+        ));
+
+        let make_req = |model: &str, prompt: &str, no_cache: bool| {
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }]
+            });
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer sk-caller")
+                .header("content-type", "application/json");
+            if no_cache {
+                b = b.header("cache-control", "no-cache");
+            }
+            b.body(Body::from(body.to_string())).unwrap()
+        };
+
+        // 1. Seed `v1` in main policy (L1 + L2) and `other-v1` in sibling policy.
+        let r0 = run(
+            build_router(state.clone()),
+            make_req("my-gpt4", "hi", false),
+        )
+        .await;
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(r0.headers().get("x-aisix-cache").unwrap(), "miss");
+
+        let r_other = run(
+            build_router(state.clone()),
+            make_req("other-gpt4", "hello other", false),
+        )
+        .await;
+        assert_eq!(r_other.status(), StatusCode::OK);
+        assert_eq!(r_other.headers().get("x-aisix-cache").unwrap(), "miss");
+
+        // 2. Evict L1 for `"hi"` (leaving L2 holding `"v1"`), arm the L2 hit
+        //    barrier, and launch Request B so it reads `"v1"` from L2 and
+        //    pauses immediately before attempting its L1 backfill.
+        let req_fmt: aisix_gateway::ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "my-gpt4",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let exact_key = CacheKey::from_request(&req_fmt)
+            .with_scope("pol-main", 0, Some("key-id-1"))
+            .fingerprint();
+        memory.invalidate(&exact_key).await.unwrap();
+        assert!(memory.get(&exact_key).await.unwrap().is_none());
+
+        pausing_sem.pause_next_hit.store(true, Ordering::SeqCst);
+        let paused_waiter = pausing_sem.hit_paused.notified();
+        let state_b = state.clone();
+        let req_b = tokio::spawn(async move {
+            run(build_router(state_b), make_req("my-gpt4", "hi", false)).await
+        });
+        paused_waiter.await;
+        let embeds_before_refresh = embed_calls.load(Ordering::SeqCst);
+
+        // 3. While Request B holds stale `"v1"` from L2 prior to backfill,
+        //    Request A executes an oversized (> 4 MiB) `no-cache` refresh.
+        let r_refresh = run(build_router(state.clone()), make_req("my-gpt4", "hi", true)).await;
+        assert_eq!(r_refresh.status(), StatusCode::OK);
+        assert_eq!(r_refresh.headers().get("x-aisix-cache").unwrap(), "bypass");
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            embeds_before_refresh,
+            "oversized no-cache refresh must invalidate L2 without paying an embedding call"
+        );
+
+        // 4. Release Request B: its stale L2->L1 backfill must be rejected by
+        //    the write-epoch coordinator so L1 remains empty.
+        pausing_sem.resume_hit.notify_one();
+        let rb = req_b.await.unwrap();
+        assert_eq!(rb.status(), StatusCode::OK);
+        assert!(
+            memory.get(&exact_key).await.unwrap().is_none(),
+            "late L2->L1 backfill must not resurrect stale v1 after oversized refresh"
+        );
+
+        // 5. Follow-up request on `"hi"` must MISS both L1 and L2 (fetching `v3`),
+        //    while sibling policy `"other-gpt4"` remains warm (`hit` / `exact`).
+        let r_after = run(
+            build_router(state.clone()),
+            make_req("my-gpt4", "hi", false),
+        )
+        .await;
+        assert_eq!(r_after.status(), StatusCode::OK);
+        assert_eq!(r_after.headers().get("x-aisix-cache").unwrap(), "miss");
+        let after_bytes = axum::body::to_bytes(r_after.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let after_json: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
+        assert_eq!(after_json["choices"][0]["message"]["content"], "v3");
+
+        let r_other_hit = run(
+            build_router(state),
+            make_req("other-gpt4", "hello other", false),
+        )
+        .await;
+        assert_eq!(r_other_hit.status(), StatusCode::OK);
+        assert_eq!(r_other_hit.headers().get("x-aisix-cache").unwrap(), "hit");
+        assert_eq!(
+            r_other_hit.headers().get("x-aisix-cache-layer").unwrap(),
+            "exact"
+        );
+    }
 }

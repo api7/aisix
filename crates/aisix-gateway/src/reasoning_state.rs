@@ -158,6 +158,28 @@ impl ReasoningItem {
             _ => None,
         }
     }
+
+    /// Approximate heap-allocated byte footprint owned by this reasoning item
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            origin:
+                ReasoningOrigin {
+                    publisher: _,
+                    provider_key,
+                },
+            block,
+        } = self;
+        let origin_bytes = provider_key.as_ref().map_or(0, String::capacity);
+        let block_bytes = match block {
+            ReasoningBlock::Thinking { text, signature } => {
+                text.capacity() + signature.as_ref().map_or(0, String::capacity)
+            }
+            ReasoningBlock::Redacted { data } => data.capacity(),
+            ReasoningBlock::Raw { wire: _, block } => crate::chat::json_value_heap_bytes(block),
+        };
+        origin_bytes + block_bytes
+    }
 }
 
 /// A reasoning item a Claude target accepts on replay.

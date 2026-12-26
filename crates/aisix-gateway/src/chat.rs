@@ -1658,6 +1658,141 @@ impl ChatResponse {
         self
     }
 
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            id,
+            model,
+            message,
+            finish_reason,
+            logprobs,
+            more_choices,
+            usage: _,
+            service_tier,
+        } = self;
+        id.capacity()
+            + model.capacity()
+            + message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, json_value_heap_bytes)
+            + more_choices.capacity() * std::mem::size_of::<ChatChoice>()
+            + more_choices
+                .iter()
+                .map(ChatChoice::heap_bytes)
+                .sum::<usize>()
+            + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
+    }
+
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// after stripping transient per-call `service_tier` metadata (matching
+    /// what response caches store).
+    pub fn cached_heap_bytes(&self) -> usize {
+        self.heap_bytes().saturating_sub(
+            self.service_tier
+                .as_ref()
+                .map_or(0, ServiceTier::heap_bytes),
+        )
+    }
+}
+
+fn json_map_heap_bytes(map: &serde_json::Map<String, Value>) -> usize {
+    if map.is_empty() {
+        return 0;
+    }
+    // Without `preserve_order`, `serde_json::Map` is backed by
+    // `std::collections::BTreeMap` (`B = 6`, 11 `(String, Value)` slots per
+    // leaf node, ~8 occupied entries per node across split leaves).
+    const BTREE_LEAF_CAPACITY: usize = 11;
+    const BTREE_AVG_OCCUPANCY: usize = 8;
+    const BTREE_NODE_HEADER_BYTES: usize = 32;
+    let nodes = map.len().div_ceil(BTREE_AVG_OCCUPANCY);
+    let node_bytes = nodes
+        * (BTREE_NODE_HEADER_BYTES + BTREE_LEAF_CAPACITY * std::mem::size_of::<(String, Value)>());
+    node_bytes
+        + map
+            .iter()
+            .map(|(k, val)| k.capacity() + json_value_heap_bytes(val))
+            .sum::<usize>()
+}
+
+pub(crate) fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(arr) => {
+            arr.capacity() * std::mem::size_of::<Value>()
+                + arr.iter().map(json_value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(map) => json_map_heap_bytes(map),
+    }
+}
+
+impl FinishReason {
+    /// Approximate heap-allocated byte footprint owned by this finish reason.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Stop | Self::Length | Self::ContentFilter | Self::ToolCalls => 0,
+            Self::Other(s) => s.capacity(),
+        }
+    }
+}
+
+impl ServiceTier {
+    /// Approximate heap-allocated byte footprint owned by this service tier.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::OpenAi(s) | Self::Native(s) => s.capacity(),
+        }
+    }
+}
+
+impl ChatChoice {
+    /// Approximate heap-allocated byte footprint owned by this choice
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            index: _,
+            message,
+            finish_reason,
+            logprobs,
+        } = self;
+        message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, json_value_heap_bytes)
+    }
+}
+
+impl ChatMessage {
+    /// Approximate heap-allocated byte footprint owned by this message
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            role: _,
+            content,
+            content_blocks,
+            name,
+            tool_call_id,
+            extra,
+            reasoning_blocks,
+        } = self;
+        content.as_ref().map_or(0, String::capacity)
+            + content_blocks.as_ref().map_or(0, |blocks| {
+                blocks.capacity() * std::mem::size_of::<Value>()
+                    + blocks.iter().map(json_value_heap_bytes).sum::<usize>()
+            })
+            + name.as_ref().map_or(0, String::capacity)
+            + tool_call_id.as_ref().map_or(0, String::capacity)
+            + json_map_heap_bytes(extra)
+            + reasoning_blocks.capacity() * std::mem::size_of::<ReasoningItem>()
+            + reasoning_blocks
+                .iter()
+                .map(ReasoningItem::heap_bytes)
+                .sum::<usize>()
+    }
+}
+
+impl ChatResponse {
     /// The client-visible output text that content/DLP output guardrails
     /// must inspect: the assistant `content` plus any `tool_calls`
     /// material (function names + arguments, and Anthropic `tool_use`
@@ -3000,5 +3135,142 @@ mod tests {
         assert!(!json.contains("\"finish_reason\""));
         assert!(!json.contains("\"usage\""));
         assert!(json.contains("\"content\":\"hello\""));
+    }
+
+    #[test]
+    fn chat_response_heap_bytes_counts_every_heap_owning_field() {
+        use crate::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
+
+        let base = ChatResponse {
+            id: String::new(),
+            model: String::new(),
+            message: ChatMessage {
+                role: Role::Assistant,
+                content: None,
+                content_blocks: None,
+                name: None,
+                tool_call_id: None,
+                extra: serde_json::Map::new(),
+                reasoning_blocks: Vec::new(),
+            },
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: Vec::new(),
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        assert_eq!(base.heap_bytes(), 0);
+
+        let assert_counted = |mutate: fn(&mut ChatResponse)| {
+            let mut r = base.clone();
+            mutate(&mut r);
+            assert!(
+                r.heap_bytes() >= 4096,
+                "heap_bytes={} < 4096",
+                r.heap_bytes()
+            );
+        };
+
+        assert_counted(|r| r.id = String::with_capacity(4096));
+        assert_counted(|r| r.model = String::with_capacity(4096));
+        assert_counted(|r| r.message.content = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message.content_blocks = Some(vec![serde_json::json!({"text": "x".repeat(4096)})]);
+        });
+        assert_counted(|r| r.message.name = Some(String::with_capacity(4096)));
+        assert_counted(|r| r.message.tool_call_id = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("tool_calls".into(), serde_json::json!(["x".repeat(4096)]));
+        });
+        assert_counted(|r| r.finish_reason = FinishReason::Other(String::with_capacity(4096)));
+        assert_counted(|r| r.logprobs = Some(serde_json::json!({"tokens": ["x".repeat(4096)]})));
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::Native(String::with_capacity(4096)));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, &"p".repeat(4096)),
+                String::new(),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "t".repeat(4096),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                String::new(),
+                Some("s".repeat(4096)),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::redacted(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "r".repeat(4096),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::raw(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                RawWire::Responses,
+                serde_json::json!({"encrypted_content": "e".repeat(4096)}),
+            ));
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant("c".repeat(4096)),
+                finish_reason: FinishReason::Stop,
+                logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        });
+        assert_counted(|r| r.more_choices = Vec::with_capacity(64));
+        assert_counted(|r| r.message.content_blocks = Some(Vec::with_capacity(256)));
+        assert_counted(|r| r.message.reasoning_blocks = Vec::with_capacity(128));
+        assert_counted(|r| {
+            r.logprobs = Some(serde_json::Value::Array(Vec::with_capacity(256)));
+        });
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("k".repeat(4096), serde_json::Value::Null);
+        });
+        assert_counted(|r| {
+            let mut map = serde_json::Map::new();
+            map.insert("k".repeat(4096), serde_json::Value::Null);
+            r.logprobs = Some(serde_json::Value::Object(map));
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Other(String::with_capacity(4096)),
+                logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Stop,
+                logprobs: Some(serde_json::json!({"tokens": ["x".repeat(4096)]})),
+            });
+        });
+
+        let mut with_tier = base.clone();
+        with_tier.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        assert_eq!(with_tier.cached_heap_bytes(), 0);
+        with_tier.message.content = Some(String::with_capacity(4096));
+        assert!(with_tier.cached_heap_bytes() >= 4096);
     }
 }
