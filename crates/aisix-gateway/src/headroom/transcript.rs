@@ -451,13 +451,20 @@ fn calls(row: &Value) -> Vec<(&str, &str)> {
     calls
 }
 
-fn result_id(row: &Value) -> Option<&str> {
+/// The id of the call a tool result answers. A `local_shell_call_output`
+/// names it in `id`; on any other output item `id` is the output's own.
+pub(super) fn result_id(row: &Value) -> Option<&str> {
     if row["role"] == "function" {
         return row["name"].as_str();
     }
     ["tool_call_id", "tool_use_id", "call_id"]
         .into_iter()
         .find_map(|field| row[field].as_str())
+        .or_else(|| {
+            (row["type"] == "local_shell_call_output")
+                .then(|| row["id"].as_str())
+                .flatten()
+        })
 }
 
 fn continuation_result_ids(wire: Wire, row: &Value) -> impl Iterator<Item = Option<&str>> {
@@ -673,6 +680,28 @@ mod tests {
                 assert!(!sent.contains(stubbed), "{sent}");
             }
         }
+    }
+
+    /// A local shell result names its call in `id`; the `id` of any other
+    /// result is its own and never pins it.
+    #[test]
+    fn a_local_shell_result_is_matched_to_its_call_by_id() {
+        let body = json!({"input": [
+            {"role": "user", "content": "question"},
+            {"type": "local_shell_call", "id": "lsh_1", "call_id": "b", "action": {"type": "exec", "command": ["ls"]}},
+            {"type": "local_shell_call_output", "id": "b", "output": "latest result"},
+            {"type": "function_call_output", "id": "b", "output": "unrelated result"}
+        ]});
+        let sent = Transcript::new(Wire::Responses, body, None)
+            .unwrap()
+            .payload("model", Wire::Responses, false)
+            .to_string();
+        assert!(!sent.contains("latest result"), "{sent}");
+        assert!(sent.contains("unrelated result"), "{sent}");
+        let view = responses_view::input_as_messages(
+            &json!([{"type": "local_shell_call_output", "id": "b", "output": "x"}]),
+        );
+        assert_eq!(view[0]["tool_call_id"], "b");
     }
 
     /// The user message carrying converted tool media neither takes the

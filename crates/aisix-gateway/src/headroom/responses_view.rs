@@ -21,8 +21,8 @@ pub(super) fn input_as_messages(input: &Value) -> Value {
                         "content": chat_content(&item["output"]),
                     });
                     // An output may answer no call.
-                    if item["call_id"].is_string() {
-                        row["tool_call_id"] = item["call_id"].clone();
+                    if let Some(id) = transcript::result_id(item) {
+                        row["tool_call_id"] = json!(id);
                     }
                     row
                 } else if let Some(call) = chat_call(item) {
