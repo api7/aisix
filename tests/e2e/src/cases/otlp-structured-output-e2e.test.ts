@@ -514,7 +514,7 @@ describe("OTLP output messages keep reasoning, text and tool calls apart", () =>
     await expectSinksMatchSpan(requestId, span);
   });
 
-  test("chat, a replayed custom tool call is a tool call beside the rest of the history", async (ctx) => {
+  test.concurrent("chat, a replayed custom tool call is a tool call beside the rest of the history", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const { status, requestId } = await post("/v1/chat/completions", {
       model: "so-chat-body",
@@ -665,7 +665,7 @@ describe("OTLP output messages keep reasoning, text and tool calls apart", () =>
     await expectSinksMatchSpan(requestId, span);
   });
 
-  test("responses, a replayed custom tool call and the caller's tool results are a tool call and tool turns", async (ctx) => {
+  test.concurrent("responses, a replayed custom tool call and the caller's tool results are a tool call and tool turns", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const result = [{ type: "input_text", text: "Paris: 21C" }];
     const { status, requestId } = await post("/v1/responses", {
