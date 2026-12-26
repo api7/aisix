@@ -778,13 +778,18 @@ fn anthropic_input(body: &Map<String, Value>) -> Option<Converted> {
 }
 
 /// The `tool` turn of a Responses item answering a call, its result read from
-/// `field`.
+/// `field`. A `local_shell_call_output` names the call it answers in `id`;
+/// every other item's `id` is its own.
 fn tool_response_message(item: &Value, field: &str) -> Value {
     let mut part = json!({
         "type": "tool_call_response",
         "response": item.get(field).cloned().unwrap_or(Value::Null),
     });
-    if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+    let call_id = match item.get("type").and_then(Value::as_str) {
+        Some("local_shell_call_output") => item.get("call_id").or_else(|| item.get("id")),
+        _ => item.get("call_id"),
+    };
+    if let Some(id) = call_id.and_then(Value::as_str) {
         part["id"] = Value::String(id.to_string());
     }
     json!({"role": "tool", "parts": [part]})
@@ -1155,7 +1160,7 @@ mod tests {
              "namespace": "functions", "input": "ls -la"},
             {"type": "custom_tool_call_output", "call_id": "c1", "output": parts},
             {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "{\"cmd\":\"ls\"}"},
-            {"type": "custom_tool_call_output", "output": "no id"},
+            {"type": "custom_tool_call_output", "id": "ctco_1", "output": "no id"},
         ]});
         let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
         let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
@@ -1186,6 +1191,10 @@ mod tests {
             ),
             (
                 json!({"type": "local_shell_call_output", "call_id": "c", "output": "{}"}),
+                json!("{}"),
+            ),
+            (
+                json!({"type": "local_shell_call_output", "id": "c", "output": "{}"}),
                 json!("{}"),
             ),
             (
