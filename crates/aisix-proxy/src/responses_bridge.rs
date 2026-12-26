@@ -6557,6 +6557,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_call_id_does_not_extend_the_earlier_turn() {
+        let items = [
+            call_item("a"),
+            output_item("a"),
+            ide_context(),
+            json!({"role": "developer", "content": "note"}),
+            call_item("a"),
+            output_item("a"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            [
+                "assistant",
+                "tool:a",
+                CONTEXT,
+                "system",
+                "assistant",
+                "tool:a"
+            ]
+        );
+    }
+
+    #[test]
     fn reasoning_between_two_results_does_not_end_their_turn() {
         let items = [
             call_item("a"),
