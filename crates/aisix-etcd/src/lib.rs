@@ -30,7 +30,7 @@ pub mod provider;
 pub mod snapshot_cache;
 pub mod supervisor;
 
-pub use backoff::{ExpBackoff, BASE_MS, MAX_MS};
+pub use backoff::{graceful_delay, ExpBackoff, BASE_MS, GRACEFUL_MAX_MS, GRACEFUL_MIN_MS, MAX_MS};
 pub use client::{
     kv_client, watch_client, CallError, ConnectError, LazyEtcdClient, MAX_DECODING_MESSAGE_SIZE,
 };
