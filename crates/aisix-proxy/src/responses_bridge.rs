@@ -274,7 +274,11 @@ fn append_input_items(
             let added = &messages[len];
             // Reasoning between two results is no turn of its own: the
             // bridges without a slot for it group the results past it.
-            if last_result > Some(i) && next_result <= Some(i) && is_replayed_reasoning(added) {
+            if !continues_turn
+                && last_result > Some(i)
+                && next_result <= Some(i)
+                && is_replayed_reasoning(added)
+            {
                 next_result = next_result_of_turn(items, i + 1, &turn_calls);
             }
             let within_turn = added.role == Role::Assistant
@@ -296,18 +300,19 @@ fn append_input_items(
     messages.append(&mut waiting);
 }
 
-/// Where the next output answering one of `calls` sits, unless another turn
-/// starts before it.
+/// Where the next output answering one of `calls` sits, unless another
+/// assistant turn starts before it.
 fn next_result_of_turn(items: &[Value], from: usize, calls: &HashSet<&str>) -> Option<usize> {
     for (i, item) in items.iter().enumerate().skip(from) {
         if tool_output_call_id(item).is_some_and(|id| calls.contains(id)) {
             return Some(i);
         }
-        let role = item.get("role").and_then(Value::as_str);
-        if item.is_string()
-            || matches!(role, Some("user" | "assistant"))
-            || tool_call_item_id(item).is_some()
-        {
+        // An assistant message without content sends nothing.
+        let speaks = item.get("role").and_then(Value::as_str) == Some("assistant")
+            && item
+                .get("content")
+                .is_some_and(|content| !responses_content_to_chat(content, false).is_empty());
+        if speaks || tool_call_item_id(item).is_some() {
             return None;
         }
     }
@@ -6595,6 +6600,34 @@ mod tests {
             outline(&chat),
             ["assistant", "tool:a", "assistant", "tool:b", CONTEXT]
         );
+    }
+
+    #[test]
+    fn what_follows_reasoning_ends_the_turn_only_as_another_assistant_turn() {
+        for (between, sent) in [
+            (json!({"role": "assistant", "content": ""}), None),
+            (json!({"role": "user", "content": ""}), None),
+            (
+                json!({"role": "user", "content": "wait"}),
+                Some("user:wait"),
+            ),
+            (json!({"content": "wait"}), Some("user:wait")),
+            (json!("wait"), Some("user:wait")),
+        ] {
+            let items = [
+                call_item("a"),
+                call_item("b"),
+                output_item("a"),
+                reasoning_item("thinking"),
+                between,
+                output_item("b"),
+            ];
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            let mut expected = vec!["assistant", "tool:a", "assistant"];
+            expected.extend(sent);
+            expected.push("tool:b");
+            assert_eq!(outline(&chat), expected, "{items:?}");
+        }
     }
 
     #[test]
