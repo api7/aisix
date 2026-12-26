@@ -1683,6 +1683,17 @@ impl ChatResponse {
                 .sum::<usize>()
             + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
     }
+
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// after stripping transient per-call `service_tier` metadata (matching
+    /// what response caches store).
+    pub fn cached_heap_bytes(&self) -> usize {
+        self.heap_bytes().saturating_sub(
+            self.service_tier
+                .as_ref()
+                .map_or(0, ServiceTier::heap_bytes),
+        )
+    }
 }
 
 fn json_map_heap_bytes(map: &serde_json::Map<String, Value>) -> usize {
@@ -3255,5 +3266,11 @@ mod tests {
                 logprobs: Some(serde_json::json!({"tokens": ["x".repeat(4096)]})),
             });
         });
+
+        let mut with_tier = base.clone();
+        with_tier.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        assert_eq!(with_tier.cached_heap_bytes(), 0);
+        with_tier.message.content = Some(String::with_capacity(4096));
+        assert!(with_tier.cached_heap_bytes() >= 4096);
     }
 }

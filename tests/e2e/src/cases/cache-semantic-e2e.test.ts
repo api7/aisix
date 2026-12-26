@@ -67,6 +67,18 @@ function keywordVector(text: string): number[] {
     return v;
   }
   if (t.includes("topic-c")) return axis(2);
+  if (t.includes("topic-d-near")) {
+    const v = axis(10, 0.9);
+    v[4] = spill;
+    return v;
+  }
+  if (t.includes("topic-d")) return axis(10);
+  if (t.includes("topic-e-near")) {
+    const v = axis(11, 0.9);
+    v[4] = spill;
+    return v;
+  }
+  if (t.includes("topic-e")) return axis(11);
   if (t.includes("no-store")) return axis(5);
   if (t.includes("refresh")) return axis(6);
   if (t.includes("purge")) return axis(7);
@@ -78,6 +90,7 @@ function keywordVector(text: string): number[] {
 interface EmbeddingMock {
   baseUrl: string;
   callCount(): number;
+  setFail(fail: boolean): void;
   close(): Promise<void>;
 }
 
@@ -85,6 +98,7 @@ async function startEmbeddingMock(
   opts: { fail?: boolean } = {},
 ): Promise<EmbeddingMock> {
   let calls = 0;
+  let shouldFail = opts.fail ?? false;
   const server: Server = createServer((req, res) => {
     res.on("error", () => {});
     let raw = "";
@@ -96,7 +110,7 @@ async function startEmbeddingMock(
         return;
       }
       calls++;
-      if (opts.fail) {
+      if (shouldFail) {
         res.statusCode = 500;
         res.setHeader("content-type", "application/json");
         res.end(
@@ -134,6 +148,9 @@ async function startEmbeddingMock(
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     callCount: () => calls,
+    setFail: (fail: boolean) => {
+      shouldFail = fail;
+    },
     async close() {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -854,13 +871,16 @@ describe("semantic cache e2e", () => {
     expect(exactWarm.content).toBe("small-v1");
 
     // 2. Refresh the same wording with a > 4 MiB completion: full payload is
-    //    delivered to the caller, not cached, and invalidates stale L1 + L2 entries.
+    //    delivered to the caller, not cached, skips remote embedding, and
+    //    invalidates stale L1 + L2 entries.
+    const embedsBeforeOversize = embed.callCount();
     const bypassed = await chat("chat-oversize", "tell me about topic-c", {
       cacheControl: "no-cache",
     });
     expect(bypassed.status).toBe(200);
     expect(bypassed.cache).toBe("bypass");
     expect(bypassed.content?.length).toBe(oversizeBody.length);
+    expect(embed.callCount()).toBe(embedsBeforeOversize);
 
     // 3. A cold paraphrase on topic-c-near (cos 0.9 >= 0.85) must MISS L2
     //    rather than serving stale "small-v1", warming "small-v2" from upstream.
@@ -882,5 +902,126 @@ describe("semantic cache e2e", () => {
     expect(originalAfterOversize.cache).toBe("hit");
     expect(originalAfterOversize.layer).toBe("semantic");
     expect(originalAfterOversize.content).toBe("small-v2");
+  });
+
+  test("no-cache refresh purges stale semantic L2 entry even when embedding upstream fails", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const toggleEmbed = await startEmbeddingMock();
+    embedMocks.push(toggleEmbed);
+    await createEmbeddingModel("embed-flaky-refresh", toggleEmbed);
+
+    const oversizeBody = "y".repeat(4 * 1024 * 1024 + 64 * 1024);
+    const replies = [
+      "d-stale-v1",
+      "e-stale-v1",
+      oversizeBody,
+      "e-fresh-v2",
+      "d-after-v3",
+      "e-paraphrase-v3",
+    ];
+    let idx = 0;
+    const server: Server = createServer((req, res) => {
+      res.on("error", () => {});
+      req.on("data", () => {});
+      req.on("end", () => {
+        const content = replies[Math.min(idx++, replies.length - 1)];
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: `cmpl-flaky-${idx}`,
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: "gpt-4o-mini",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 7, completion_tokens: 5, total_tokens: 12 },
+          }),
+        );
+      });
+    });
+    const port = await pickFreePort();
+    await new Promise<void>((resolve) =>
+      server.listen(port, "127.0.0.1", resolve),
+    );
+    countingUpstreams.push({
+      baseUrl: `http://127.0.0.1:${port}`,
+      callCount: () => idx,
+      async close() {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      },
+    });
+
+    const pk = await seed.createProviderKey({
+      display_name: "chat-flaky-embed-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${port}/v1`,
+    });
+    await seed.createModel({
+      display_name: "chat-flaky-embed",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    });
+    await seed.createCachePolicy({
+      name: "sem-flaky-embed",
+      backend: "memory",
+      applies_to: "model:chat-flaky-embed",
+      ttl_seconds: 600,
+      semantic: { embedding_model: "embed-flaky-refresh", threshold: 0.85 },
+    });
+    await sealSeedBatch();
+
+    // 1. Seed `d-stale-v1` (topic-d) and `e-stale-v1` (topic-e) into L1 + L2.
+    expect((await chat("chat-flaky-embed", "tell me about topic-d")).content).toBe("d-stale-v1");
+    expect((await chat("chat-flaky-embed", "tell me about topic-e")).content).toBe("e-stale-v1");
+
+    // 2. Break the embedding endpoint (HTTP 500) during `no-cache` refreshes:
+    //    - topic-d gets an oversized (> 4 MiB) completion
+    //    - topic-e gets a normal cacheable completion (`e-fresh-v2`)
+    toggleEmbed.setFail(true);
+    try {
+      const refreshD = await chat("chat-flaky-embed", "tell me about topic-d", {
+        cacheControl: "no-cache",
+      });
+      expect(refreshD.status).toBe(200);
+      expect(refreshD.cache).toBe("bypass");
+      expect(refreshD.content?.length).toBe(oversizeBody.length);
+
+      const refreshE = await chat("chat-flaky-embed", "tell me about topic-e", {
+        cacheControl: "no-cache",
+      });
+      expect(refreshE.status).toBe(200);
+      expect(refreshE.cache).toBe("bypass");
+      expect(refreshE.content).toBe("e-fresh-v2");
+    } finally {
+      toggleEmbed.setFail(false);
+    }
+
+    // 3. After embedding recovers, paraphrases on BOTH axes must MISS L2 rather
+    //    than serving stale `d-stale-v1` / `e-stale-v1`, while exact `topic-e`
+    //    serves `e-fresh-v2` from L1.
+    const exactE = await chat("chat-flaky-embed", "tell me about topic-e");
+    expect(exactE.cache).toBe("hit");
+    expect(exactE.layer).toBe("exact");
+    expect(exactE.content).toBe("e-fresh-v2");
+
+    const nearD = await chat("chat-flaky-embed", "explain topic-d-near please");
+    expect(nearD.cache).toBe("miss");
+    expect(nearD.content).toBe("d-after-v3");
+
+    const nearE = await chat("chat-flaky-embed", "explain topic-e-near please");
+    expect(nearE.cache).toBe("miss");
+    expect(nearE.content).toBe("e-paraphrase-v3");
   });
 });

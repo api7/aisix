@@ -92,6 +92,33 @@ pub trait SemanticCacheStore: Send + Sync + 'static {
         max_entries: u32,
     ) -> Result<(), CacheError>;
 
+    /// Whether this semantic store can admit `(scope_fp, exact_key, response)`
+    /// before embedding bytes are added, allowing callers to skip a remote
+    /// embedding call when the response payload alone exceeds configured
+    /// entry/policy/total budgets or `max_entries == 0`.
+    fn accepts_entry(
+        &self,
+        _scope_fp: &str,
+        _exact_key: &str,
+        _response: &ChatResponse,
+        max_entries: u32,
+    ) -> bool {
+        max_entries > 0
+    }
+
+    /// Remove any stored entry matching `(policy_id, generation, scope_fp, exact_key)`
+    /// without requiring a request embedding vector. Stale generations are ignored;
+    /// newer generations purge any pre-existing older bucket in in-process stores.
+    async fn invalidate_exact(
+        &self,
+        _policy_id: &str,
+        _generation: u32,
+        _scope_fp: &str,
+        _exact_key: &str,
+    ) -> Result<(), CacheError> {
+        Ok(())
+    }
+
     /// Entries held in this process, for an in-process store; `None` for
     /// a shared backend whose contents live elsewhere.
     fn local_entry_count(&self) -> Option<u64> {
@@ -119,7 +146,7 @@ fn semantic_entry_heap_bytes(
     scope_fp.len()
         + exact_key.len()
         + embedding_capacity * std::mem::size_of::<f32>()
-        + response.heap_bytes()
+        + response.cached_heap_bytes()
 }
 
 fn deque_slot_bytes(entries: &VecDeque<SemanticEntry>) -> usize {
@@ -439,35 +466,7 @@ impl SemanticCacheStore for MemorySemanticCache {
         // Same as a serialized entry: a hit was served by no upstream.
         response.service_tier = None;
         let now = Instant::now();
-        // Opportunistic reclamation of OTHER policies' storage: a policy
-        // that was deleted (or just went idle) never runs its own store
-        // path again, so front-drain its expired entries here and drop
-        // buckets that emptied. Bounds orphaned memory at one TTL
-        // (≤ 7 days) past the last write instead of process lifetime.
-        // O(#policies) per store — policies are operator-configured and
-        // few, and stores only happen on upstream misses.
-        self.policies.retain(|id, p| {
-            if id == policy_id {
-                return true;
-            }
-            while p.entries.front().is_some_and(|e| e.expires_at <= now) {
-                if let Some(removed) = p.entries.pop_front() {
-                    p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
-                }
-            }
-            if p.entries.is_empty() {
-                p.entries = VecDeque::new();
-                p.heap_bytes = 0;
-                let (prev, next) = p.sync_bytes();
-                self.apply_policy_delta(prev, next);
-                false
-            } else {
-                compact_deque(&mut p.entries);
-                let (prev, next) = p.sync_bytes();
-                self.apply_policy_delta(prev, next);
-                true
-            }
-        });
+        self.reclaim_expired_other_policies(policy_id, now);
 
         let entry_heap_bytes =
             semantic_entry_heap_bytes(scope_fp, exact_key, embedding.capacity(), &response);
@@ -478,33 +477,7 @@ impl SemanticCacheStore for MemorySemanticCache {
             && min_entry_bytes <= self.max_total_bytes;
 
         if !fits_budgets {
-            if let Some(mut policy_ref) = self.policies.get_mut(policy_id) {
-                let policy = &mut *policy_ref;
-                if generation < policy.generation {
-                    return Ok(());
-                }
-                if generation > policy.generation {
-                    policy.generation = generation;
-                    policy.heap_bytes = 0;
-                    policy.entries = VecDeque::new();
-                }
-                while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
-                    if let Some(removed) = policy.entries.pop_front() {
-                        policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
-                    }
-                }
-                policy.entries.retain(|e| {
-                    if e.exact_key == exact_key && e.scope_fp == scope_fp {
-                        policy.heap_bytes = policy.heap_bytes.saturating_sub(e.heap_bytes);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                compact_deque(&mut policy.entries);
-                let (prev, next) = policy.sync_bytes();
-                self.apply_policy_delta(prev, next);
-            }
+            self.remove_exact_in_policy(policy_id, generation, scope_fp, exact_key, now);
             return Ok(());
         }
 
@@ -595,6 +568,104 @@ impl SemanticCacheStore for MemorySemanticCache {
             self.evict_to_global_budget(now);
         }
         Ok(())
+    }
+
+    fn accepts_entry(
+        &self,
+        scope_fp: &str,
+        exact_key: &str,
+        response: &ChatResponse,
+        max_entries: u32,
+    ) -> bool {
+        let entry_heap_bytes = semantic_entry_heap_bytes(scope_fp, exact_key, 0, response);
+        let min_entry_bytes = std::mem::size_of::<SemanticEntry>().saturating_add(entry_heap_bytes);
+        max_entries > 0
+            && min_entry_bytes <= self.max_entry_bytes
+            && min_entry_bytes <= self.max_policy_bytes
+            && min_entry_bytes <= self.max_total_bytes
+    }
+
+    async fn invalidate_exact(
+        &self,
+        policy_id: &str,
+        generation: u32,
+        scope_fp: &str,
+        exact_key: &str,
+    ) -> Result<(), CacheError> {
+        let now = Instant::now();
+        self.reclaim_expired_other_policies(policy_id, now);
+        self.remove_exact_in_policy(policy_id, generation, scope_fp, exact_key, now);
+        Ok(())
+    }
+}
+
+impl MemorySemanticCache {
+    /// Opportunistic reclamation of OTHER policies' storage: a policy that was
+    /// deleted (or just went idle) never runs its own write path again, so
+    /// front-drain its expired entries here and drop buckets that emptied.
+    fn reclaim_expired_other_policies(&self, active_policy_id: &str, now: Instant) {
+        self.policies.retain(|id, p| {
+            if id == active_policy_id {
+                return true;
+            }
+            while p.entries.front().is_some_and(|e| e.expires_at <= now) {
+                if let Some(removed) = p.entries.pop_front() {
+                    p.heap_bytes = p.heap_bytes.saturating_sub(removed.heap_bytes);
+                }
+            }
+            if p.entries.is_empty() {
+                p.entries = VecDeque::new();
+                p.heap_bytes = 0;
+                let (prev, next) = p.sync_bytes();
+                self.apply_policy_delta(prev, next);
+                false
+            } else {
+                compact_deque(&mut p.entries);
+                let (prev, next) = p.sync_bytes();
+                self.apply_policy_delta(prev, next);
+                true
+            }
+        });
+    }
+
+    /// Remove any stored entry for `(scope_fp, exact_key)` in `policy_id` while
+    /// enforcing monotonic `generation` semantics and keeping `total_bytes`
+    /// synchronized before releasing the policy shard lock.
+    fn remove_exact_in_policy(
+        &self,
+        policy_id: &str,
+        generation: u32,
+        scope_fp: &str,
+        exact_key: &str,
+        now: Instant,
+    ) {
+        if let Some(mut policy_ref) = self.policies.get_mut(policy_id) {
+            let policy = &mut *policy_ref;
+            if generation < policy.generation {
+                return;
+            }
+            if generation > policy.generation {
+                policy.generation = generation;
+                policy.heap_bytes = 0;
+                policy.entries = VecDeque::new();
+            }
+            while policy.entries.front().is_some_and(|e| e.expires_at <= now) {
+                if let Some(removed) = policy.entries.pop_front() {
+                    policy.heap_bytes = policy.heap_bytes.saturating_sub(removed.heap_bytes);
+                }
+            }
+            policy.entries.retain(|e| {
+                if e.exact_key == exact_key && e.scope_fp == scope_fp {
+                    policy.heap_bytes = policy.heap_bytes.saturating_sub(e.heap_bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            compact_deque(&mut policy.entries);
+            let (prev, next) = policy.sync_bytes();
+            self.apply_policy_delta(prev, next);
+        }
     }
 }
 
@@ -1400,5 +1471,88 @@ mod tests {
             .unwrap();
         assert_eq!(tight.local_entry_count(), Some(1));
         assert_eq!(tight.local_byte_count(), exact_fit_budget);
+
+        // 4. Embedding-free `invalidate_exact` removes only the targeted
+        //    `(policy, generation, scope_fp, exact_key)` entry, honors
+        //    generation monotonicity, and reconciles `total_bytes`.
+        let inv = MemorySemanticCache::new();
+        inv.store(
+            "p1",
+            2,
+            "scope-a",
+            "k1",
+            vec![1.0, 0.0],
+            resp("v1"),
+            TTL,
+            10,
+        )
+        .await
+        .unwrap();
+        inv.store(
+            "p1",
+            2,
+            "scope-b",
+            "k1",
+            vec![1.0, 0.0],
+            resp("v-other-scope"),
+            TTL,
+            10,
+        )
+        .await
+        .unwrap();
+        inv.store(
+            "p2",
+            0,
+            "scope-a",
+            "k1",
+            vec![1.0, 0.0],
+            resp("v-other-policy"),
+            TTL,
+            10,
+        )
+        .await
+        .unwrap();
+        // Stale generation (< 2) is ignored.
+        inv.invalidate_exact("p1", 1, "scope-a", "k1")
+            .await
+            .unwrap();
+        assert!(inv
+            .lookup("p1", 2, "scope-a", &[1.0, 0.0], 0.85)
+            .await
+            .unwrap()
+            .is_some());
+        // Matching generation removes `(scope-a, k1)` without touching `scope-b` or `p2`.
+        inv.invalidate_exact("p1", 2, "scope-a", "k1")
+            .await
+            .unwrap();
+        assert!(inv
+            .lookup("p1", 2, "scope-a", &[1.0, 0.0], 0.85)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            inv.lookup("p1", 2, "scope-b", &[1.0, 0.0], 0.85)
+                .await
+                .unwrap()
+                .unwrap()
+                .response
+                .message
+                .content_str(),
+            "v-other-scope"
+        );
+        assert_eq!(
+            inv.lookup("p2", 0, "scope-a", &[1.0, 0.0], 0.85)
+                .await
+                .unwrap()
+                .unwrap()
+                .response
+                .message
+                .content_str(),
+            "v-other-policy"
+        );
+        let oversize = resp(&"x".repeat(DEFAULT_SEMANTIC_MAX_ENTRY_BYTES + 1));
+        assert!(!inv.accepts_entry("scope-a", "k1", &oversize, 10));
+        assert!(!inv.accepts_entry("scope-a", "k1", &resp("small"), 0));
+        assert!(inv.accepts_entry("scope-a", "k1", &resp("small"), 10));
     }
 }

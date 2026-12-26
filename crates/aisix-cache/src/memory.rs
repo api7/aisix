@@ -18,14 +18,20 @@ use crate::cache::{Cache, CacheError};
 
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_CAPACITY: u64 = 10_000;
-/// Default byte budget for an [`MemoryCache`] instance (256 MiB).
+/// Default Moka byte-weight target for an [`MemoryCache`] instance (256 MiB).
+///
+/// Note that Moka enforces `max_capacity` asynchronously during background/amortized
+/// TinyLFU maintenance rather than as a synchronous hard admission cap or process RSS bound.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// Single responses larger than 4 MiB bypass the in-memory cache so one outlier
-/// cannot evict thousands of normal entries.
+/// Single responses larger than 4 MiB synchronously bypass the in-memory cache
+/// at admission so one outlier cannot evict thousands of normal entries.
 pub const DEFAULT_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 fn exact_entry_bytes(key: &str, response: &ChatResponse) -> usize {
-    std::mem::size_of::<String>() + key.len() + std::mem::size_of::<Entry>() + response.heap_bytes()
+    std::mem::size_of::<String>()
+        + key.len()
+        + std::mem::size_of::<Entry>()
+        + response.cached_heap_bytes()
 }
 
 /// What we actually store inside moka — the response, the per-entry TTL,
@@ -83,8 +89,8 @@ impl MemoryCache {
         }
     }
 
-    /// Construct an in-memory exact cache bounded by total byte weight
-    /// (`max_bytes`) and a per-entry size ceiling (`max_entry_bytes`).
+    /// Construct an in-memory exact cache with an asynchronous Moka byte-weight
+    /// target (`max_bytes`) and a synchronous per-entry size ceiling (`max_entry_bytes`).
     pub fn with_byte_budget(ttl: Duration, max_bytes: u64, max_entry_bytes: usize) -> Self {
         Self::with_byte_and_entry_floor(ttl, max_bytes, max_entry_bytes, 1)
     }
@@ -149,6 +155,16 @@ impl Cache for MemoryCache {
 
     async fn put(&self, key: &str, value: ChatResponse) -> Result<(), CacheError> {
         self.put_with_ttl(key, value, self.ttl).await
+    }
+
+    fn accepts_entry(&self, key: &str, value: &ChatResponse) -> bool {
+        self.max_entry_bytes
+            .is_none_or(|max_entry| exact_entry_bytes(key, value) <= max_entry)
+    }
+
+    async fn invalidate(&self, key: &str) -> Result<(), CacheError> {
+        self.inner.invalidate(key).await;
+        Ok(())
     }
 
     async fn put_with_ttl(
