@@ -230,21 +230,22 @@ fn append_input_items(
     target_provider_key: &str,
     envelope_key: Option<&EnvelopeKey>,
 ) {
-    // For each call item, where the output answering it sits: the next one
-    // naming it, since a later turn may reuse the id.
+    // For each call item, where the last output answering it sits. A call may
+    // have several, and a later call may reuse its id.
     let mut answered_at: Vec<Option<usize>> = vec![None; items.len()];
-    let mut next_output: HashMap<&str, usize> = HashMap::new();
+    let mut last_output: HashMap<&str, usize> = HashMap::new();
     for (i, item) in items.iter().enumerate().rev() {
         if let Some(id) = tool_output_call_id(item) {
-            next_output.insert(id, i);
+            last_output.entry(id).or_insert(i);
         } else if let Some(id) = tool_call_item_id(item) {
-            answered_at[i] = next_output.get(id).copied();
+            answered_at[i] = last_output.remove(id);
         }
     }
 
     // The latest assistant turn: its calls, and where its results end.
     let mut turn_calls: HashSet<&str> = HashSet::new();
     let mut last_result: Option<usize> = None;
+    let mut next_result: Option<usize> = None;
     let mut waiting: Vec<ChatMessage> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if let Some(mut message) = tool_output_message(item) {
@@ -271,10 +272,13 @@ fn append_input_items(
         let call_id = tool_call_item_id(item);
         if messages.len() > len {
             let added = &messages[len];
-            // Reasoning alone between two results is no turn of its own:
-            // the bridges without a slot for it group the results past it.
+            // Reasoning between two results is no turn of its own: the
+            // bridges without a slot for it group the results past it.
+            if last_result > Some(i) && next_result <= Some(i) && is_replayed_reasoning(added) {
+                next_result = next_result_of_turn(items, i + 1, &turn_calls);
+            }
             let within_turn = added.role == Role::Assistant
-                && (continues_turn || (last_result > Some(i) && is_replayed_reasoning(added)));
+                && (continues_turn || (next_result > Some(i) && is_replayed_reasoning(added)));
             let is_instruction = added.role.is_instruction();
             if added.role == Role::Assistant && !within_turn {
                 turn_calls.clear();
@@ -290,6 +294,24 @@ fn append_input_items(
         }
     }
     messages.append(&mut waiting);
+}
+
+/// Where the next output answering one of `calls` sits, unless another turn
+/// starts before it.
+fn next_result_of_turn(items: &[Value], from: usize, calls: &HashSet<&str>) -> Option<usize> {
+    for (i, item) in items.iter().enumerate().skip(from) {
+        if tool_output_call_id(item).is_some_and(|id| calls.contains(id)) {
+            return Some(i);
+        }
+        let role = item.get("role").and_then(Value::as_str);
+        if item.is_string()
+            || matches!(role, Some("user" | "assistant"))
+            || tool_call_item_id(item).is_some()
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Make each tool output without a call a user message with the output as
@@ -6548,6 +6570,44 @@ mod tests {
         assert_eq!(
             outline(&chat),
             ["assistant", "tool:a", "assistant", "tool:b", CONTEXT]
+        );
+    }
+
+    #[test]
+    fn reasoning_of_the_next_turn_ends_the_turn_before_it() {
+        let text = json!({"role": "assistant", "content": "next"});
+        for (next, tail) in [
+            (vec![text.clone()], vec![]),
+            (vec![reasoning_item("next"), text], vec![]),
+            (
+                vec![reasoning_item("next"), call_item("c"), output_item("c")],
+                vec!["tool:c"],
+            ),
+        ] {
+            let mut items = vec![call_item("a"), call_item("b"), output_item("a")];
+            items.extend(next);
+            items.push(output_item("b"));
+            let chat = responses_request_to_chat("m", &json!({ "input": items }));
+            let mut expected = vec!["assistant", "tool:a", "assistant"];
+            expected.extend(tail);
+            expected.push("user:result of b");
+            assert_eq!(outline(&chat), expected, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn every_result_of_one_call_belongs_to_the_group() {
+        let items = [
+            call_item("a"),
+            output_item("a"),
+            ide_context(),
+            reasoning_item("thinking"),
+            output_item("a"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            ["assistant", "tool:a", "assistant", "tool:a", CONTEXT]
         );
     }
 
