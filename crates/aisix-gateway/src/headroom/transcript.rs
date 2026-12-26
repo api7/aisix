@@ -425,9 +425,10 @@ fn calls(row: &Value) -> Vec<(&str, &str)> {
     }
     if let Some(tools) = row["tool_calls"].as_array() {
         calls.extend(tools.iter().filter_map(|tool| {
-            tool["id"]
-                .as_str()
-                .zip(tool.pointer("/function/name").and_then(Value::as_str))
+            let name = tool
+                .pointer("/function/name")
+                .or_else(|| tool.pointer("/custom/name"));
+            tool["id"].as_str().zip(name.and_then(Value::as_str))
         }));
     }
     if let Some(content) = row["content"].as_array() {
@@ -680,6 +681,24 @@ mod tests {
                 assert!(!sent.contains(stubbed), "{sent}");
             }
         }
+    }
+
+    #[test]
+    fn a_chat_custom_tool_result_is_pinned_like_a_function_result() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "custom", "custom": {"name": "exec", "input": "ls"}}
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "latest result"},
+            {"role": "tool", "tool_call_id": "z", "content": "unrelated result"}
+        ]});
+        let sent = Transcript::new(Wire::Chat, body, None)
+            .unwrap()
+            .payload("model", Wire::Chat, false)
+            .to_string();
+        assert!(!sent.contains("latest result"), "{sent}");
+        assert!(sent.contains("unrelated result"), "{sent}");
     }
 
     /// A local shell result names its call in `id`; the `id` of any other
