@@ -67,6 +67,9 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     await mkdir(join(context, "bin"), { recursive: true });
     await mkdir(join(context, "docker"));
     await copyFile(join(REPO_ROOT, "Dockerfile"), join(context, "Dockerfile"));
+    await copyFile(join(REPO_ROOT, "LICENSE"), join(context, "LICENSE"));
+    await copyFile(join(REPO_ROOT, "NOTICE"), join(context, "NOTICE"));
+    await copyFile(join(REPO_ROOT, "LICENSE-aws-lc-fips"), join(context, "LICENSE-aws-lc-fips"));
     await copyFile(join(REPO_ROOT, "config.managed.yaml"), join(context, "config.managed.yaml"));
     await copyFile(join(REPO_ROOT, "docker", "entrypoint.sh"), join(context, "docker", "entrypoint.sh"));
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
@@ -224,5 +227,17 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
 
   test("nothing panicked", async () => {
     expect(await containerLogs()).not.toContain("panicked");
+  });
+
+  test("ships world-readable LICENSE, NOTICE, and LICENSE-aws-lc-fips in /usr/share/licenses/aisix and /usr/local/share/aisix", async () => {
+    for (const name of ["LICENSE", "NOTICE", "LICENSE-aws-lc-fips"]) {
+      const expected = await readFile(join(REPO_ROOT, name), "utf8");
+      for (const dir of ["/usr/share/licenses/aisix", "/usr/local/share/aisix"]) {
+        const { stdout } = await execFile("docker", ["exec", container, "cat", `${dir}/${name}`], {
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        expect(stdout, `${dir}/${name}`).toBe(expected);
+      }
+    }
   });
 });

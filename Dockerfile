@@ -67,12 +67,15 @@ RUN --mount=type=bind,source=bin,target=/mnt/bin \
     && install -m 0755 "/mnt/bin/aisix-${TARGETARCH}" /usr/local/bin/aisix \
     && /usr/local/bin/aisix --version \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/aisix \
-    && mkdir -p /usr/local/share/aisix \
+    && mkdir -p /usr/share/licenses/aisix /usr/local/share/aisix \
     && if [ -f "/mnt/bin/pgo-verified-${TARGETARCH}.json" ]; then \
          install -m 0644 "/mnt/bin/pgo-verified-${TARGETARCH}.json" /usr/local/share/aisix/pgo-verified.json; \
        fi \
     && apt-get purge -y --auto-remove libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=0644 LICENSE NOTICE LICENSE-aws-lc-fips /usr/share/licenses/aisix/
+COPY --chmod=0644 LICENSE NOTICE LICENSE-aws-lc-fips /usr/local/share/aisix/
 
 # Bake the managed-mode bootstrap config so gateways connected to AISIX
 # Enterprise or AISIX Cloud can `docker run` without mounting a configuration file.

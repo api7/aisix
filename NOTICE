@@ -1,0 +1,19 @@
+AISIX OSS
+Copyright 2026 API7.ai and AISIX Contributors
+
+This product includes software developed at API7.ai (https://api7.ai/).
+
+Third-Party Notices
+-------------------
+
+Builds compiled with the `fips` feature (including the `-fips` container images)
+include the AWS-LC FIPS cryptographic module (`aws-lc-fips-sys`), which carries
+the following required acknowledgments:
+
+- This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/)
+- This product includes cryptographic software written by Eric Young (eay@cryptsoft.com)
+
+The complete AWS-LC, BoringSSL, OpenSSL, SSLeay, fiat-crypto, and jitterentropy
+copyright notices, license conditions, and disclaimers are distributed in
+`LICENSE-aws-lc-fips` (installed at `/usr/share/licenses/aisix/LICENSE-aws-lc-fips`
+and `/usr/local/share/aisix/LICENSE-aws-lc-fips` in container images).
