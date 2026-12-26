@@ -79,7 +79,7 @@ struct ReconnectTimings {
 /// 2. Watch #2 (after Range rev=2): confirmed, then closed with gRPC `Unavailable`
 ///    (`grpc-status: 14`) to trigger step-1 exponential backoff (`[500ms, 1000ms]`).
 /// 3. Watch #3 (after Range rev=3): immediately closed with gRPC `Unavailable`, and
-///    subsequent Ranges fail so the supervisor sleeps in escalated backoff (`[1000ms, 2000ms]`)
+///    subsequent Ranges fail so the supervisor sleeps in escalated backoff (`[2000ms, 4000ms]`)
 ///    while the test verifies prompt shutdown cancellation.
 async fn spawn_scripted_reconnect_etcd() -> (String, Arc<Mutex<ReconnectTimings>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -229,7 +229,7 @@ async fn supervisor_applies_jittered_graceful_and_failure_reconnects_over_grpc()
     .await
     .expect("supervisor did not reach step-3 backoff sleep after graceful + failure reconnects");
 
-    // Cancel while the supervisor is sleeping inside step-2 backoff ([1000ms, 2000ms]);
+    // Cancel while the supervisor is sleeping inside step-3 backoff ([2000ms, 4000ms]);
     // cancellation must wake `tokio::select!` immediately rather than waiting out the sleep.
     let cancel_sent = Instant::now();
     cancel_tx.send(true).unwrap();

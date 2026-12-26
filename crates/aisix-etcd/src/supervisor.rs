@@ -6400,9 +6400,13 @@ mod tests {
             sup_task.watch_loop_with(cancel_rx, |_lo, hi| hi).await;
             sup_task.drain_pending_cache_writes().await;
         });
-        while provider.reads.lock().unwrap().len() <= cycles {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= cycles {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("retry_delays scripted cycles did not finish");
         cancel_tx.send(true).unwrap();
         run.await.unwrap();
         let reads = provider.reads.lock().unwrap();

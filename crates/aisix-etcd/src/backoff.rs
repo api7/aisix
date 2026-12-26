@@ -6,9 +6,7 @@
 //! This is a pure data structure — it returns durations. The calling task is
 //! responsible for actually sleeping.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use rand::Rng;
 use std::time::Duration;
 
 pub const BASE_MS: u64 = 1_000;
@@ -16,24 +14,13 @@ pub const MAX_MS: u64 = 60_000;
 pub const GRACEFUL_MIN_MS: u64 = 100;
 pub const GRACEFUL_MAX_MS: u64 = 1_500;
 
-/// Deterministically map `sample` into `[lo, hi]` inclusive (`lo <= hi`).
-pub(crate) const fn map_sample_inclusive(lo: u64, hi: u64, sample: u64) -> u64 {
+/// Draw a uniform non-cryptographic sample in `[lo, hi]` inclusive (`lo <= hi`)
+/// for reconnect jitter.
+pub(crate) fn sample_inclusive(lo: u64, hi: u64) -> u64 {
     if lo >= hi {
         return lo;
     }
-    let span = (hi - lo).saturating_add(1);
-    lo + (sample % span)
-}
-
-/// Draw a non-cryptographic sample in `[lo, hi]` inclusive for reconnect
-/// jitter, mixing OS-seeded [`RandomState`] with a monotonic counter so
-/// concurrent reconnects never share identical state.
-pub(crate) fn sample_inclusive(lo: u64, hi: u64) -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(seq);
-    map_sample_inclusive(lo, hi, hasher.finish())
+    rand::thread_rng().gen_range(lo..=hi)
 }
 
 /// Sample a graceful watch stream-close pause in `[GRACEFUL_MIN_MS, GRACEFUL_MAX_MS]`.
@@ -138,22 +125,16 @@ mod tests {
     }
 
     #[test]
-    fn sample_mapping_hits_exact_endpoints_and_stays_in_range() {
-        assert_eq!(map_sample_inclusive(500, 1_000, 0), 500);
-        assert_eq!(map_sample_inclusive(500, 1_000, 500), 1_000);
-        assert_eq!(map_sample_inclusive(500, 1_000, 501), 500);
-        assert_eq!(map_sample_inclusive(1_000, 1_000, 42), 1_000);
+    fn sample_bounds_and_jitter_distribution_stay_in_range() {
+        assert_eq!(sample_inclusive(1_000, 1_000), 1_000);
+        assert_eq!(sample_inclusive(1_500, 1_000), 1_500);
 
         assert_eq!(
-            graceful_delay_with(|lo, hi| map_sample_inclusive(lo, hi, 0)),
+            graceful_delay_with(|lo, _hi| lo),
             Duration::from_millis(GRACEFUL_MIN_MS)
         );
         assert_eq!(
-            graceful_delay_with(|lo, hi| map_sample_inclusive(
-                lo,
-                hi,
-                GRACEFUL_MAX_MS - GRACEFUL_MIN_MS
-            )),
+            graceful_delay_with(|_lo, hi| hi),
             Duration::from_millis(GRACEFUL_MAX_MS)
         );
 
