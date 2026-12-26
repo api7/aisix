@@ -247,21 +247,4 @@ describe("a refused request shape is described as a request error", () => {
       expect(upstreamHits, `stream=${stream}`).toBe(before);
     }
   });
-
-  test("responses: a function_call_output with no function_call before it", async (ctx) => {
-    if (!etcdReachable || !app) return ctx.skip();
-    for (const stream of [false, true]) {
-      const before = upstreamHits;
-      const res = await post(app, "/v1/responses", {
-        model: "refusal-gemini",
-        stream,
-        input: [
-          { role: "user", content: "Weather in Paris?" },
-          { type: "function_call_output", call_id: "call_unknown", output: "sunny" },
-        ],
-      });
-      await expectRequestRefusal(res, /^tool message has no corresponding tool call/);
-      expect(upstreamHits, `stream=${stream}`).toBe(before);
-    }
-  });
 });

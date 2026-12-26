@@ -222,6 +222,16 @@ describe("/v1/responses: a tool output that answers no call", () => {
     expect(parts.filter((p: Json) => p.functionResponse)).toHaveLength(1);
   });
 
+  // The Gemini translation refuses a tool message whose call it cannot find.
+  test("a result naming an unknown call reaches Gemini as user text", async (ctx) => {
+    if (!app) return void ctx.skip();
+    const sent = await send("via-gemini", [user("what is in the file?"), output("call_unknown")]);
+    expect(sent.contents.flatMap((c: Json) => c.parts)).toEqual([
+      { text: "what is in the file?" },
+      { text: "result of call_unknown" },
+    ]);
+  });
+
   test("a Responses upstream gets the item as the client sent it", async (ctx) => {
     if (!app) return void ctx.skip();
     const input = [...HISTORY, IDE_CONTEXT, user("what is open?")];
