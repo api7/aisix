@@ -420,7 +420,8 @@ impl PromptWire {
 /// Convert a captured inbound request body and the response into the
 /// structured content attributes. A prompt that does not parse as the
 /// expected wire yields no input attributes at all — never a partial or
-/// malformed list.
+/// malformed list. A content part or tool call the converter cannot read
+/// costs only itself: it is exported as it was sent.
 ///
 /// The output message takes its ordered parts from `output` when the
 /// surface captured them ([`crate::output`]); otherwise it is the assembled
@@ -546,41 +547,45 @@ fn openai_content_parts(content: Option<&Value>) -> Option<Vec<Value>> {
         Some(Value::String(s)) => Some(vec![text_part(s)]),
         Some(Value::Array(parts)) => parts
             .iter()
-            .map(|p| match p.get("type").and_then(Value::as_str) {
-                Some("text") | Some("input_text") | Some("output_text") => {
-                    p.get("text").and_then(Value::as_str).map(text_part)
-                }
-                Some("image_url") => p
-                    .get("image_url")
-                    .and_then(|i| i.get("url").or(Some(i)))
-                    .and_then(Value::as_str)
-                    .map(|u| media_part(u, "image")),
-                Some("input_image") => match p.get("image_url").and_then(Value::as_str) {
-                    Some(u) => Some(media_part(u, "image")),
-                    None => p
-                        .get("file_id")
-                        .and_then(Value::as_str)
-                        .map(|id| json!({"type": "file", "modality": "image", "file_id": id})),
-                },
-                Some("input_audio") => {
-                    let audio = p.get("input_audio")?;
-                    let data = audio.get("data").and_then(Value::as_str)?;
-                    let mut part = json!({"type": "blob", "modality": "audio", "content": data});
-                    if let Some(format) = audio.get("format").and_then(Value::as_str) {
-                        part["mime_type"] = Value::String(format!("audio/{format}"));
-                    }
-                    Some(part)
-                }
-                // Replayed reasoning written as a content part is recorded
-                // as the `reasoning_content` slot is.
-                Some("thinking" | "reasoning") if aisix_gateway::chat::is_reasoning_part(p) => {
-                    let text = aisix_gateway::chat::reasoning_part_text(p).unwrap_or_default();
-                    Some(json!({"type": "reasoning", "content": text}))
-                }
-                _ => generic_part(p),
-            })
+            .map(|p| openai_content_part(p).or_else(|| generic_part(p)))
             .collect(),
         Some(_) => None,
+    }
+}
+
+fn openai_content_part(p: &Value) -> Option<Value> {
+    match p.get("type").and_then(Value::as_str) {
+        Some("text") | Some("input_text") | Some("output_text") => {
+            p.get("text").and_then(Value::as_str).map(text_part)
+        }
+        Some("image_url") => p
+            .get("image_url")
+            .and_then(|i| i.get("url").or(Some(i)))
+            .and_then(Value::as_str)
+            .map(|u| media_part(u, "image")),
+        Some("input_image") => match p.get("image_url").and_then(Value::as_str) {
+            Some(u) => Some(media_part(u, "image")),
+            None => p
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(|id| json!({"type": "file", "modality": "image", "file_id": id})),
+        },
+        Some("input_audio") => {
+            let audio = p.get("input_audio")?;
+            let data = audio.get("data").and_then(Value::as_str)?;
+            let mut part = json!({"type": "blob", "modality": "audio", "content": data});
+            if let Some(format) = audio.get("format").and_then(Value::as_str) {
+                part["mime_type"] = Value::String(format!("audio/{format}"));
+            }
+            Some(part)
+        }
+        // Replayed reasoning written as a content part is recorded
+        // as the `reasoning_content` slot is.
+        Some("thinking" | "reasoning") if aisix_gateway::chat::is_reasoning_part(p) => {
+            let text = aisix_gateway::chat::reasoning_part_text(p).unwrap_or_default();
+            Some(json!({"type": "reasoning", "content": text}))
+        }
+        _ => generic_part(p),
     }
 }
 
@@ -611,8 +616,8 @@ fn openai_tool_definitions<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Ve
         .into_iter()
         .filter_map(|t| {
             let kind = t.get("type").and_then(Value::as_str)?;
-            // Chat nests the function; Responses flattens it.
-            let def = t.get("function").unwrap_or(t);
+            // Chat nests the definition; Responses flattens it.
+            let def = t.get("function").or_else(|| t.get("custom")).unwrap_or(t);
             let name = def
                 .get("name")
                 .or_else(|| t.get("name"))
@@ -625,6 +630,30 @@ fn openai_tool_definitions<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Ve
             ))
         })
         .collect()
+}
+
+/// The name a tool call gives, empty when it gives none.
+fn call_name(call: &Value) -> &str {
+    call.get("name").and_then(Value::as_str).unwrap_or("")
+}
+
+/// One Chat `tool_calls` entry: a function call, or a custom tool's with its
+/// free text in `input`. An entry that is neither is exported as sent.
+fn chat_tool_call_part(call: &Value) -> Value {
+    let object = |key: &str| call.get(key).filter(|v| v.is_object());
+    let (name, raw) = match (object("function"), object("custom")) {
+        (Some(function), _) => (call_name(function), function.get("arguments")),
+        (None, Some(custom)) => (call_name(custom), custom.get("input")),
+        (None, None) => match generic_part(call) {
+            Some(part) => return part,
+            None => ("", None),
+        },
+    };
+    let mut part = json!({"type": "tool_call", "name": name, "arguments": arguments(raw)});
+    if let Some(id) = call.get("id").and_then(Value::as_str) {
+        part["id"] = Value::String(id.to_string());
+    }
+    part
 }
 
 fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
@@ -656,19 +685,7 @@ fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
                 .into_iter()
                 .flatten()
             {
-                let function = call.get("function");
-                let name = function
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)?;
-                let mut part = json!({
-                    "type": "tool_call",
-                    "name": name,
-                    "arguments": arguments(function.and_then(|f| f.get("arguments"))),
-                });
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    part["id"] = Value::String(id.to_string());
-                }
-                parts.push(part);
+                parts.push(chat_tool_call_part(call));
             }
         }
         let mut message = json!({"role": role, "parts": parts});
@@ -687,59 +704,63 @@ fn anthropic_blocks(content: Option<&Value>) -> Option<Vec<Value>> {
         Some(Value::String(s)) => Some(vec![text_part(s)]),
         Some(Value::Array(blocks)) => blocks
             .iter()
-            .map(|b| match b.get("type").and_then(Value::as_str) {
-                Some("text") => b.get("text").and_then(Value::as_str).map(text_part),
-                Some("thinking") => b
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .map(|t| json!({"type": "reasoning", "content": t})),
-                Some("image") | Some("document") => {
-                    let modality = if b["type"] == "image" {
-                        "image"
-                    } else {
-                        "document"
-                    };
-                    let source = b.get("source")?;
-                    match source.get("type").and_then(Value::as_str) {
-                        Some("base64") => Some(json!({
-                            "type": "blob",
-                            "modality": modality,
-                            "mime_type": source.get("media_type").cloned().unwrap_or(Value::Null),
-                            "content": source.get("data").and_then(Value::as_str)?,
-                        })),
-                        Some("url") => Some(json!({
-                            "type": "uri",
-                            "modality": modality,
-                            "uri": source.get("url").and_then(Value::as_str)?,
-                        })),
-                        _ => generic_part(b),
-                    }
-                }
-                Some("tool_use") => {
-                    let mut part = json!({
-                        "type": "tool_call",
-                        "name": b.get("name").and_then(Value::as_str)?,
-                        "arguments": b.get("input").cloned().unwrap_or(Value::Null),
-                    });
-                    if let Some(id) = b.get("id").and_then(Value::as_str) {
-                        part["id"] = Value::String(id.to_string());
-                    }
-                    Some(part)
-                }
-                Some("tool_result") => {
-                    let mut part = json!({
-                        "type": "tool_call_response",
-                        "response": b.get("content").cloned().unwrap_or(Value::Null),
-                    });
-                    if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
-                        part["id"] = Value::String(id.to_string());
-                    }
-                    Some(part)
-                }
-                _ => generic_part(b),
-            })
+            .map(|b| anthropic_block(b).or_else(|| generic_part(b)))
             .collect(),
         _ => None,
+    }
+}
+
+fn anthropic_block(b: &Value) -> Option<Value> {
+    match b.get("type").and_then(Value::as_str) {
+        Some("text") => b.get("text").and_then(Value::as_str).map(text_part),
+        Some("thinking") => b
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(|t| json!({"type": "reasoning", "content": t})),
+        Some("image") | Some("document") => {
+            let modality = if b["type"] == "image" {
+                "image"
+            } else {
+                "document"
+            };
+            let source = b.get("source")?;
+            match source.get("type").and_then(Value::as_str) {
+                Some("base64") => Some(json!({
+                    "type": "blob",
+                    "modality": modality,
+                    "mime_type": source.get("media_type").cloned().unwrap_or(Value::Null),
+                    "content": source.get("data").and_then(Value::as_str)?,
+                })),
+                Some("url") => Some(json!({
+                    "type": "uri",
+                    "modality": modality,
+                    "uri": source.get("url").and_then(Value::as_str)?,
+                })),
+                _ => generic_part(b),
+            }
+        }
+        Some("tool_use") => {
+            let mut part = json!({
+                "type": "tool_call",
+                "name": call_name(b),
+                "arguments": b.get("input").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(id) = b.get("id").and_then(Value::as_str) {
+                part["id"] = Value::String(id.to_string());
+            }
+            Some(part)
+        }
+        Some("tool_result") => {
+            let mut part = json!({
+                "type": "tool_call_response",
+                "response": b.get("content").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
+                part["id"] = Value::String(id.to_string());
+            }
+            Some(part)
+        }
+        _ => generic_part(b),
     }
 }
 
@@ -777,6 +798,21 @@ fn anthropic_input(body: &Map<String, Value>) -> Option<Converted> {
     Some((out, system, tools))
 }
 
+/// The `tool` turn of a Responses item answering a call with `response`. A
+/// `local_shell_call_output` names the call it answers in `id`; every other
+/// item's `id` is its own.
+fn tool_response_message(item: &Value, response: Option<&Value>) -> Value {
+    let mut part = json!({"type": "tool_call_response", "response": response});
+    let call_id = match item.get("type").and_then(Value::as_str) {
+        Some("local_shell_call_output") => item.get("call_id").or_else(|| item.get("id")),
+        _ => item.get("call_id"),
+    };
+    if let Some(id) = call_id.and_then(Value::as_str) {
+        part["id"] = Value::String(id.to_string());
+    }
+    json!({"role": "tool", "parts": [part]})
+}
+
 fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
     let messages = match body.get("input")? {
         Value::String(s) => vec![json!({"role": "user", "parts": [text_part(s)]})],
@@ -785,26 +821,45 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
             for item in items {
                 let kind = item.get("type").and_then(Value::as_str);
                 match kind {
-                    Some("function_call") => {
+                    Some(call @ ("function_call" | "custom_tool_call")) => {
+                        // A custom tool takes free text, in `input`.
+                        let raw = if call == "custom_tool_call" {
+                            "input"
+                        } else {
+                            "arguments"
+                        };
                         let mut part = json!({
                             "type": "tool_call",
-                            "name": item.get("name").and_then(Value::as_str)?,
-                            "arguments": arguments(item.get("arguments")),
+                            "name": call_name(item),
+                            "arguments": arguments(item.get(raw)),
                         });
                         if let Some(id) = item.get("call_id").and_then(Value::as_str) {
                             part["id"] = Value::String(id.to_string());
                         }
                         out.push(json!({"role": "assistant", "parts": [part]}));
                     }
-                    Some("function_call_output") => {
-                        let mut part = json!({
-                            "type": "tool_call_response",
-                            "response": item.get("output").cloned().unwrap_or(Value::Null),
-                        });
-                        if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                            part["id"] = Value::String(id.to_string());
-                        }
-                        out.push(json!({"role": "tool", "parts": [part]}));
+                    // What the caller's side ran and sent back.
+                    Some(
+                        "function_call_output"
+                        | "custom_tool_call_output"
+                        | "computer_call_output"
+                        | "local_shell_call_output",
+                    ) => out.push(tool_response_message(item, item.get("output"))),
+                    // Whether the patch applied is in `status`; `output` is an
+                    // optional log beside it.
+                    Some("apply_patch_call_output") => {
+                        let response: Map<String, Value> = ["status", "output"]
+                            .into_iter()
+                            .filter_map(|k| Some((k.to_string(), item.get(k)?.clone())))
+                            .filter(|(_, v)| !v.is_null())
+                            .collect();
+                        out.push(tool_response_message(item, Some(&Value::Object(response))));
+                    }
+                    // Either side can run these: the caller's own runs only.
+                    Some("video_read_call_output" | "video_metadata_call_output")
+                        if item.get("execution").and_then(Value::as_str) == Some("client") =>
+                    {
+                        out.push(tool_response_message(item, item.get("output")));
                     }
                     None | Some("message") => {
                         let role = item.get("role").and_then(Value::as_str)?;
@@ -839,14 +894,7 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
                         )
                         .is_some() =>
                     {
-                        let mut part = json!({
-                            "type": "tool_call_response",
-                            "response": item.get("tools").cloned().unwrap_or(Value::Null),
-                        });
-                        if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                            part["id"] = Value::String(id.to_string());
-                        }
-                        out.push(json!({"role": "tool", "parts": [part]}));
+                        out.push(tool_response_message(item, item.get("tools")));
                     }
                     // A reference names an earlier item without saying
                     // whose it was: no role can be claimed for it.
@@ -1128,6 +1176,196 @@ mod tests {
             c.tool_definitions.as_deref(),
             Some(r#"[{"name":"w","type":"function"}]"#)
         );
+    }
+
+    /// A replayed custom tool call exports as the answer that made it did:
+    /// its input text, parsed when it is JSON.
+    #[test]
+    fn responses_custom_tool_items_are_a_tool_call_and_its_response() {
+        let parts = json!([{"type": "input_text", "text": "a.txt"}]);
+        let body = json!({"input": [
+            {"type": "custom_tool_call", "id": "ctc_1", "call_id": "c1", "name": "exec",
+             "namespace": "functions", "input": "ls -la"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": parts},
+            {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "{\"cmd\":\"ls\"}"},
+            {"type": "custom_tool_call_output", "id": "ctco_1", "output": "no id"},
+        ]});
+        let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c1", "name": "exec", "arguments": "ls -la"}]},
+                {"role": "tool", "parts": [
+                    {"type": "tool_call_response", "id": "c1", "response": parts}]},
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c2", "name": "exec", "arguments": {"cmd": "ls"}}]},
+                {"role": "tool", "parts": [
+                    {"type": "tool_call_response", "response": "no id"}]},
+            ])
+        );
+    }
+
+    #[test]
+    fn responses_patch_result_keeps_its_status() {
+        let body = json!({"input": [
+            {"type": "apply_patch_call_output", "call_id": "c1", "status": "failed", "output": "no such file"},
+            {"type": "apply_patch_call_output", "call_id": "c2", "status": "failed"},
+        ]});
+        let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"role": "tool", "parts": [{"type": "tool_call_response", "id": "c1",
+                    "response": {"status": "failed", "output": "no such file"}}]},
+                {"role": "tool", "parts": [{"type": "tool_call_response", "id": "c2",
+                    "response": {"status": "failed"}}]},
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_custom_tool_call_and_definition_are_exported() {
+        let body = json!({
+            "tools": [{"type": "custom", "custom": {"name": "exec", "description": "Run a command"}}],
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "custom", "custom": {"name": "exec", "input": "ls -la"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+            ]
+        });
+        let c = structured_content(PromptWire::OpenAiChat, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input[0]["parts"],
+            json!([{"type": "tool_call", "id": "c1", "name": "exec", "arguments": "ls -la"}])
+        );
+        assert_eq!(input[1]["parts"][0]["response"], "a.txt");
+        assert_eq!(
+            c.tool_definitions.as_deref(),
+            Some(r#"[{"description":"Run a command","name":"exec","type":"custom"}]"#)
+        );
+    }
+
+    /// One call or content part the converter cannot read is exported as far
+    /// as it is known, and the rest of the request with it.
+    #[test]
+    fn one_unreadable_element_does_not_discard_the_conversation() {
+        let export = |wire, body: Value| -> Value {
+            let c = structured_content(wire, &body.to_string(), "", None, "");
+            serde_json::from_str(c.input_messages.as_deref().expect("structured input")).unwrap()
+        };
+        let unknown_call = json!({"id": "c2", "type": "later_kind", "later_kind": {"x": 1}});
+        let bad_image = json!({"type": "image_url"});
+        let chat = export(
+            PromptWire::OpenAiChat,
+            json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}, bad_image]},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"arguments": "{}"}},
+                    unknown_call,
+                    {"id": "c3"},
+                ]},
+            ]}),
+        );
+        assert_eq!(
+            chat,
+            json!([
+                {"role": "user", "parts": [{"type": "text", "content": "hi"}, bad_image]},
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c1", "name": "", "arguments": {}},
+                    unknown_call,
+                    {"type": "tool_call", "id": "c3", "name": "", "arguments": null},
+                ]},
+            ])
+        );
+        let bad_document = json!({"type": "document", "source": {"type": "base64"}});
+        let messages = export(
+            PromptWire::AnthropicMessages,
+            json!({"messages": [{"role": "assistant", "content": [
+                {"type": "text", "text": "hi"}, bad_document, {"type": "tool_use", "id": "t1", "input": {}},
+            ]}]}),
+        );
+        assert_eq!(
+            messages[0]["parts"],
+            json!([
+                {"type": "text", "content": "hi"},
+                bad_document,
+                {"type": "tool_call", "id": "t1", "name": "", "arguments": {}},
+            ])
+        );
+        let responses = export(
+            PromptWire::OpenAiResponses,
+            json!({"input": [
+                {"role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "c1", "arguments": "{}"},
+            ]}),
+        );
+        assert_eq!(
+            responses,
+            json!([
+                {"role": "user", "parts": [{"type": "text", "content": "hi"}]},
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c1", "name": "", "arguments": {}}]},
+            ])
+        );
+    }
+
+    /// The other results a caller sends back are tool turns too. An item the
+    /// provider may have produced itself stays whole, in an assistant turn.
+    #[test]
+    fn responses_caller_run_tool_results_are_tool_responses() {
+        let screenshot = json!({"type": "computer_screenshot", "file_id": "file_1"});
+        for (item, response) in [
+            (
+                json!({"type": "computer_call_output", "call_id": "c", "output": screenshot}),
+                screenshot.clone(),
+            ),
+            (
+                json!({"type": "local_shell_call_output", "call_id": "c", "output": "{}"}),
+                json!("{}"),
+            ),
+            (
+                json!({"type": "local_shell_call_output", "id": "c", "output": "{}"}),
+                json!("{}"),
+            ),
+            (
+                json!({"type": "video_read_call_output", "call_id": "c", "execution": "client",
+                    "status": "completed", "output": "unreadable"}),
+                json!("unreadable"),
+            ),
+            (
+                json!({"type": "video_metadata_call_output", "call_id": "c",
+                    "execution": "client", "output": "unreadable"}),
+                json!("unreadable"),
+            ),
+        ] {
+            let body = json!({"input": [item]});
+            let c =
+                structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+            let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                input,
+                json!([{"role": "tool", "parts": [
+                    {"type": "tool_call_response", "id": "c", "response": response}]}]),
+                "{item}"
+            );
+        }
+        for item in [
+            json!({"type": "video_read_call_output", "call_id": "c", "execution": "server",
+                "status": "completed", "output": "unreadable"}),
+            json!({"type": "shell_call_output", "call_id": "c", "output": []}),
+            json!({"type": "mcp_call", "id": "m", "name": "t", "server_label": "s",
+                "arguments": "{}", "output": "x"}),
+        ] {
+            let body = json!({"input": [item]});
+            let c =
+                structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+            let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+            assert_eq!(input, json!([{"role": "assistant", "parts": [item]}]));
+        }
     }
 
     #[test]

@@ -634,6 +634,70 @@ describe("OTLP output messages keep reasoning, text and tool calls apart", () =>
     await expectSinksMatchSpan(requestId, span);
   });
 
+  test.concurrent("chat, a replayed custom tool call is a tool call beside the rest of the history", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const { status, requestId } = await post("/v1/chat/completions", {
+      model: "so-chat-body",
+      tools: [{ type: "custom", custom: { name: "exec", description: "Run a shell command." } }],
+      messages: [
+        { role: "user", content: "weather in Paris?" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_exec", type: "custom", custom: { name: "exec", input: "curl wttr.in/Paris" } }],
+        },
+        { role: "tool", tool_call_id: "call_exec", content: "Paris: 21C" },
+      ],
+    });
+    expect(status).toBe(200);
+    const span = await operationSpan(requestId);
+    expect(JSON.parse(String(span.attributes["gen_ai.input.messages"]))).toEqual([
+      { role: "user", parts: [{ type: "text", content: "weather in Paris?" }] },
+      {
+        role: "assistant",
+        parts: [{ type: "tool_call", id: "call_exec", name: "exec", arguments: "curl wttr.in/Paris" }],
+      },
+      { role: "tool", parts: [{ type: "tool_call_response", id: "call_exec", response: "Paris: 21C" }] },
+    ]);
+    expect(JSON.parse(String(span.attributes["gen_ai.tool.definitions"]))).toEqual([
+      { type: "custom", name: "exec", description: "Run a shell command." },
+    ]);
+    await expectSinksMatchSpan(requestId, span);
+  });
+
+  test.concurrent("responses, a replayed custom tool call and the caller's tool results are a tool call and tool turns", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const result = [{ type: "input_text", text: "Paris: 21C" }];
+    const { status, requestId } = await post("/v1/responses", {
+      model: "so-responses-stream",
+      stream: true,
+      tools: [{ type: "custom", name: "exec", description: "Run a shell command." }],
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "weather in Paris?" }] },
+        { type: "custom_tool_call", call_id: "call_exec", name: "exec", input: "curl wttr.in/Paris" },
+        { type: "custom_tool_call_output", call_id: "call_exec", output: result },
+        { type: "apply_patch_call_output", call_id: "call_patch", status: "failed", output: "no such file" },
+      ],
+    });
+    expect(status).toBe(200);
+    const span = await operationSpan(requestId);
+    expect(JSON.parse(String(span.attributes["gen_ai.input.messages"]))).toEqual([
+      { role: "user", parts: [{ type: "text", content: "weather in Paris?" }] },
+      {
+        role: "assistant",
+        parts: [{ type: "tool_call", id: "call_exec", name: "exec", arguments: "curl wttr.in/Paris" }],
+      },
+      { role: "tool", parts: [{ type: "tool_call_response", id: "call_exec", response: result }] },
+      {
+        role: "tool",
+        parts: [
+          { type: "tool_call_response", id: "call_patch", response: { status: "failed", output: "no such file" } },
+        ],
+      },
+    ]);
+    await expectSinksMatchSpan(requestId, span);
+  });
+
   test("responses, native buffered", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const { status, requestId } = await post("/v1/responses", {

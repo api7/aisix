@@ -353,8 +353,12 @@ impl OutputCollector {
                 .unwrap_or(position as u64);
             let key = self.chat_tool_slot(index);
             let id = call.get("id").and_then(Value::as_str);
-            let function = call.get("function");
-            let name = function.and_then(|f| f.get("name")).and_then(Value::as_str);
+            // A custom tool's call carries free text in `input`.
+            let (def, raw) = match call.get("custom").filter(|c| c.is_object()) {
+                Some(custom) => (Some(custom), "input"),
+                None => (call.get("function"), "arguments"),
+            };
+            let name = def.and_then(|d| d.get("name")).and_then(Value::as_str);
             if !self.slots.contains_key(&key) {
                 let part = Part::ToolCall {
                     id: None,
@@ -378,7 +382,7 @@ impl OutputCollector {
                     }
                 }
             }
-            match function.and_then(|f| f.get("arguments")) {
+            match def.and_then(|d| d.get(raw)) {
                 Some(Value::String(args)) => self.append(key, unreachable_part, args),
                 Some(other) if !other.is_null() => {
                     self.append(key, unreachable_part, &other.to_string())
@@ -903,6 +907,24 @@ mod tests {
                 {"type":"tool_call","id":"tu_1","name":"lookup","arguments":{"q":1}},
             ])
         );
+    }
+
+    /// A Chat custom tool's call, buffered and streamed.
+    #[test]
+    fn chat_custom_tool_call_is_a_tool_call() {
+        let expected =
+            json!([{"type":"tool_call","id":"call_c","name":"exec","arguments":"ls -la"}]);
+        let body = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"call_c","type":"custom","custom":{"name":"exec","input":"ls -la"}}]}}]});
+        let out = OutputCollector::from_body(OutputWire::OpenAiChat, 4096, &body);
+        assert_eq!(parts(&out), expected);
+        let mut c = OutputCollector::new(OutputWire::OpenAiChat, 4096);
+        c.feed_sse(&sse(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"custom",
+                "custom":{"name":"exec","input":"ls "}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"-la"}}]}}]}),
+        ]));
+        assert_eq!(parts(&c.finish()), expected);
     }
 
     /// A freeform tool's call is a tool call whose arguments are its input
