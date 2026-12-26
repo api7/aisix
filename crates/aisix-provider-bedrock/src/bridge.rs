@@ -2313,6 +2313,8 @@ fn build_converse_inputs(
     // results first and the results' images after them.
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
     let mut pending_tool_images: Vec<ContentBlock> = Vec::new();
+    // Where in `messages` a tool output sent as a user turn landed.
+    let mut tool_outputs: Vec<usize> = Vec::new();
 
     // Converse has no slot for replayed reasoning, so skip reasoning-only
     // turns before grouping adjacent tool results.
@@ -2347,6 +2349,9 @@ fn build_converse_inputs(
             Role::User => {
                 let mut blocks = user_content_blocks(msg, index, claude, cache, fetched)?;
                 mark_end_of_turn(&mut blocks, cache, msg);
+                if req.tool_output_turns.binary_search(&index).is_ok() {
+                    tool_outputs.push(messages.len());
+                }
                 messages.push(build_message(ConversationRole::User, blocks)?);
             }
             Role::Assistant => {
@@ -2384,13 +2389,13 @@ fn build_converse_inputs(
         pending_tool_results.append(&mut pending_tool_images);
         messages.push(build_message(ConversationRole::User, pending_tool_results)?);
     }
+    if guarded {
+        guard_trailing_user_text(&mut messages, &tool_outputs)?;
+    }
     // Converse requires the roles to alternate, so consecutive turns of
     // one role — tool results followed by a user message, two user or two
     // assistant messages in a row — are merged into one turn.
     let mut messages = merge_consecutive_roles(messages)?;
-    if guarded {
-        guard_trailing_user_text(&mut messages)?;
-    }
     // `auto_prompt_caching` is a Claude setting; Nova honours only the
     // caller's own markers.
     if let Some(ttl) = auto_cache_ttl
@@ -2844,41 +2849,51 @@ fn merge_consecutive_roles(
 
 /// With a guardrail configured, the trailing user turn's text is sent as
 /// `guardContent`, so the guardrail evaluates the newest input rather than
-/// the whole history.
-fn guard_trailing_user_text(messages: &mut [BedrockMessage]) -> Result<(), BridgeError> {
+/// the whole history. Tool output is not that input, in a `toolResult` or
+/// in the messages `tool_outputs` points at.
+fn guard_trailing_user_text(
+    messages: &mut [BedrockMessage],
+    tool_outputs: &[usize],
+) -> Result<(), BridgeError> {
     use aws_sdk_bedrockruntime::types::{
         GuardrailConverseContentBlock, GuardrailConverseTextBlock,
     };
-    let Some(last) = messages.last_mut() else {
-        return Ok(());
-    };
-    if last.role() != &ConversationRole::User
-        || last
-            .content()
-            .iter()
-            .any(|b| matches!(b, ContentBlock::GuardContent(_)))
+    let start = messages
+        .iter()
+        .rposition(|m| m.role() != &ConversationRole::User)
+        .map_or(0, |i| i + 1);
+    let turn = &mut messages[start..];
+    if turn
+        .iter()
+        .flat_map(|m| m.content())
+        .any(|b| matches!(b, ContentBlock::GuardContent(_)))
     {
         return Ok(());
     }
-    let mut content = Vec::with_capacity(last.content().len());
-    for block in last.content() {
-        match block {
-            ContentBlock::Text(t) => content.push(ContentBlock::GuardContent(
-                GuardrailConverseContentBlock::Text(
-                    GuardrailConverseTextBlock::builder()
-                        .text(t.clone())
-                        .build()
-                        .map_err(|e| {
-                            BridgeError::Config(format!(
-                                "bedrock converse: build guardContent: {e}"
-                            ))
-                        })?,
-                ),
-            )),
-            other => content.push(other.clone()),
+    for (i, message) in turn.iter_mut().enumerate() {
+        if tool_outputs.binary_search(&(start + i)).is_ok() {
+            continue;
         }
+        let mut content = Vec::with_capacity(message.content().len());
+        for block in message.content() {
+            match block {
+                ContentBlock::Text(t) => content.push(ContentBlock::GuardContent(
+                    GuardrailConverseContentBlock::Text(
+                        GuardrailConverseTextBlock::builder()
+                            .text(t.clone())
+                            .build()
+                            .map_err(|e| {
+                                BridgeError::Config(format!(
+                                    "bedrock converse: build guardContent: {e}"
+                                ))
+                            })?,
+                    ),
+                )),
+                other => content.push(other.clone()),
+            }
+        }
+        *message = build_message(ConversationRole::User, content)?;
     }
-    *last = build_message(ConversationRole::User, content)?;
     Ok(())
 }
 

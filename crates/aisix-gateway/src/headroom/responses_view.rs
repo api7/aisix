@@ -16,11 +16,15 @@ pub(super) fn input_as_messages(input: &Value) -> Value {
                     .as_str()
                     .is_some_and(transcript::is_responses_tool_result)
                 {
-                    json!({
+                    let mut row = json!({
                         "role": "tool",
-                        "tool_call_id": item["call_id"],
                         "content": chat_content(&item["output"]),
-                    })
+                    });
+                    // An output may answer no call.
+                    if item["call_id"].is_string() {
+                        row["tool_call_id"] = item["call_id"].clone();
+                    }
+                    row
                 } else if let Some(call) = chat_call(item) {
                     json!({"role": "assistant", "content": null, "tool_calls": [call]})
                 } else if let Some(role) = item["role"].as_str() {

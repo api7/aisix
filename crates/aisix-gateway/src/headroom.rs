@@ -13,7 +13,7 @@ use reqwest::{Client, Request, RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::BridgeError;
+use crate::{BridgeError, ChatFormat, Role};
 
 const RETRIEVE: &str = "headroom_retrieve";
 const MAX_REDRIVES: u32 = 8;
@@ -157,6 +157,7 @@ struct Context {
     policy: Arc<Policy>,
     observer: Arc<dyn Observer>,
     streaming: bool,
+    question: OnceLock<String>,
 }
 
 tokio::task_local! {
@@ -179,10 +180,37 @@ pub async fn scope<T>(
                 policy,
                 observer,
                 streaming,
+                question: OnceLock::new(),
             }),
             future,
         )
         .await
+}
+
+/// Name the text of the user's latest turn when a tool output sent as a
+/// user message follows it. The outbound body cannot tell the two apart,
+/// and the turn is what compression must leave alone.
+pub fn note_question(req: &ChatFormat) {
+    let is_question = |i: &usize| {
+        req.messages[*i].role == Role::User && req.tool_output_turns.binary_search(i).is_err()
+    };
+    let Some(question) = (0..req.messages.len()).rev().find(is_question) else {
+        return;
+    };
+    if req.tool_output_turns.last() < Some(&question) {
+        return;
+    }
+    let message = &req.messages[question];
+    let text = match (&message.content, &message.content_blocks) {
+        (Some(text), _) => Some(text.as_str()),
+        (None, blocks) => blocks
+            .iter()
+            .flatten()
+            .find_map(|part| part["text"].as_str().filter(|text| !text.is_empty())),
+    };
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        let _ = CURRENT.try_with(|context| context.question.set(text.to_owned()));
+    }
 }
 
 enum Outbound {
@@ -282,6 +310,7 @@ pub async fn marker_free_body(wire: Wire, model: &str, bytes: Bytes) -> Result<B
         policy: Arc::clone(&context.policy),
         observer: Arc::clone(&context.observer),
         streaming: true,
+        question: context.question.clone(),
     });
     if let Some((body, _)) = compress(&context, wire, model, &bytes).await? {
         context.observer.outbound(wire, body.clone());
@@ -323,7 +352,9 @@ async fn compress(
     let original = serde_json::from_slice(bytes).map_err(|_| {
         BridgeError::Config("could not decode outbound JSON for compression".into())
     })?;
-    let Some(transcript) = transcript::Transcript::new(wire, original) else {
+    let Some(transcript) =
+        transcript::Transcript::new(wire, original, context.question.get().map(String::as_str))
+    else {
         return Ok(None);
     };
     let redrive = wire.allows_redrive()
