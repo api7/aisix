@@ -312,10 +312,6 @@ impl<C: Clock> LocalStore<C> {
         }
     }
 
-    fn maybe_sweep(&self, now: u64) {
-        self.maybe_sweep_with(|| now);
-    }
-
     fn sweep_partition_step(
         &self,
         idx: usize,
@@ -378,10 +374,13 @@ impl<C: Clock> LocalStore<C> {
                 }
             }
         }
-        if p.entries.capacity() > 64 && p.entries.len().saturating_mul(4) < p.entries.capacity() {
-            let target = p.entries.len().saturating_mul(2);
-            p.entries.shrink_to(target);
-            p.index.shrink_to(target);
+        // Avoid `shrink_to` on non-empty partitions so a bounded 64-entry
+        // request-path sweep never triggers an O(N) whole-partition rehash
+        // under the exclusive write lock. Only drop backing buffers when the
+        // entire partition drains to zero entries (O(1), zero rehashing).
+        if p.entries.is_empty() {
+            p.entries = Vec::new();
+            p.index = HashMap::new();
         }
         // Advance monotonically to `end` (wrapping at `new_len`) rather than
         // rewinding to `earliest_removed`: trickle short-lived arrivals at the
@@ -412,10 +411,13 @@ impl<C: Clock> RateStore for LocalStore<C> {
         limits: &RateLimit,
         _member: &str,
     ) -> Result<AcquireStamp, RateLimitError> {
-        let now = self.clock.unix_secs();
-        self.maybe_sweep(now);
+        self.maybe_sweep_with(|| self.clock.unix_secs());
         let state = self.state_for(key);
         let mut s = state.lock();
+        // Sample the admission clock inside the per-key mutex so an earlier
+        // pre-lock or sweep timestamp cannot overwrite a newer window bucket
+        // recorded by a concurrent request across a second boundary.
+        let now = self.clock.unix_secs();
 
         // Concurrency first — cheapest and never consumes a window slot.
         if let Some(max) = limits.concurrency {
@@ -459,11 +461,12 @@ impl<C: Clock> RateStore for LocalStore<C> {
     }
 
     async fn check_tokens(&self, key: &str, limits: &RateLimit) -> Result<(), RateLimitError> {
-        let now = self.clock.unix_secs();
         if let Some(state) = self.get_existing(key) {
             let mut s = state.lock();
+            let now = self.clock.unix_secs();
             return s.check_tokens(limits, now);
         }
+        let now = self.clock.unix_secs();
         KeyState::new().check_tokens(limits, now)
     }
 
@@ -485,17 +488,17 @@ impl<C: Clock> RateStore for LocalStore<C> {
         _member: &str,
         window_type: RateLimitWindowType,
     ) {
-        let now = self.clock.unix_secs();
         let state = self.state_for(key);
         {
             let mut s = state.lock();
             if tokens > 0 {
+                let now = self.clock.unix_secs();
                 s.add_tokens(now, tokens, window_type);
             }
             s.in_flight = s.in_flight.saturating_sub(1);
         }
         drop(state);
-        self.maybe_sweep(now);
+        self.maybe_sweep_with(|| self.clock.unix_secs());
     }
 
     fn release(&self, key: &str, _member: &str) {
@@ -513,14 +516,14 @@ impl<C: Clock> RateStore for LocalStore<C> {
         if tokens == 0 {
             return;
         }
-        let now = self.clock.unix_secs();
         let state = self.state_for(key);
         {
             let mut s = state.lock();
+            let now = self.clock.unix_secs();
             s.add_tokens(now, tokens, window_type);
         }
         drop(state);
-        self.maybe_sweep(now);
+        self.maybe_sweep_with(|| self.clock.unix_secs());
     }
 
     fn local_key_count(&self) -> Option<u64> {
@@ -533,11 +536,11 @@ impl<C: Clock> RateStore for LocalStore<C> {
     }
 
     async fn peek(&self, key: &str, limits: &RateLimit) -> Option<RateLimitStatus> {
-        let now = self.clock.unix_secs();
         let Some(state) = self.get_existing(key) else {
             if limits.is_unrestricted() {
                 return None;
             }
+            let now = self.clock.unix_secs();
             let reset_secs = if limits.window_type.is_sliding() {
                 0
             } else {
@@ -555,6 +558,7 @@ impl<C: Clock> RateStore for LocalStore<C> {
             });
         };
         let mut s = state.lock();
+        let now = self.clock.unix_secs();
 
         let in_flight = s.in_flight;
 
@@ -853,20 +857,22 @@ mod tests {
         let idx = store.partition_index("race-arc");
 
         // Advance clock so the initial read-lock probe selects `race-arc` as an
-        // expired candidate, then clone its `Arc` and record usage in the hook
-        // BEFORE the write-lock removal predicate runs.
+        // expired candidate, then ONLY clone its `Arc` in the hook before the
+        // write-lock removal predicate runs (keeping `is_reclaimable == true`
+        // during removal so `Arc::strong_count == 1` alone prevents unlinking),
+        // and record token usage through that `Arc` AFTER the sweep returns.
         clock.set(T0 + 11);
         let mut mid_sweep_arc: Option<Arc<Mutex<KeyState>>> = None;
         store.sweep_partition_step(idx, T0 + 11, MAX_SWEEP_PROBES_PER_TICK, || {
             let cloned = store
                 .get_existing("race-arc")
                 .expect("candidate still present before write-lock removal");
-            cloned
-                .lock()
-                .add_tokens(T0 + 11, 150, RateLimitWindowType::Fixed);
             mid_sweep_arc = Some(cloned);
         });
-        drop(mid_sweep_arc);
+        let held = mid_sweep_arc.expect("hook cloned candidate Arc");
+        held.lock()
+            .add_tokens(T0 + 11, 150, RateLimitWindowType::Fixed);
+        drop(held);
 
         assert!(
             store.get_existing("race-arc").is_some(),
@@ -1037,5 +1043,85 @@ mod tests {
                 "mid-table expired key {ek} starved by trickle tail arrivals"
             );
         }
+    }
+
+    #[test]
+    fn rollover_during_sweep_does_not_roll_fixed_window_backward() {
+        use std::sync::Barrier;
+
+        struct PauseClock {
+            calls: AtomicUsize,
+            start: Barrier,
+            finish: Barrier,
+        }
+
+        impl Clock for PauseClock {
+            fn unix_secs(&self) -> u64 {
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => 10,
+                    1 => {
+                        self.start.wait();
+                        self.finish.wait();
+                        11
+                    }
+                    _ => 11,
+                }
+            }
+        }
+
+        let s = LocalStore::with_clock(PauseClock {
+            calls: AtomicUsize::new(0),
+            start: Barrier::new(2),
+            finish: Barrier::new(2),
+        });
+        let cold = (0..300)
+            .map(|i| format!("sweep-{i}"))
+            .find(|k| s.partition_index(k) != s.partition_index("hot"))
+            .unwrap();
+        drop(s.state_for(&cold));
+        s.sweep_ops.store(SWEEP_OP_INTERVAL - 1, Ordering::SeqCst);
+        s.sweep_cursor
+            .store(s.partition_index(&cold), Ordering::SeqCst);
+        let rps = RateLimit {
+            rps: Some(1),
+            ..RateLimit::default()
+        };
+
+        std::thread::scope(|scope| {
+            let handle_b = scope.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        s.clock.start.wait();
+                        let b = s.acquire("hot", &rps, "b").await;
+                        s.clock.finish.wait();
+                        assert_eq!(b.expect("request B at second 11 must succeed").at_secs, 11);
+                    });
+            });
+            let handle_a = scope.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let a = s.acquire("hot", &rps, "a").await;
+                        assert!(
+                            a.is_err(),
+                            "request A resuming after sweep at second 11 must observe B's second-11 admission, got {a:?}"
+                        );
+                    });
+            });
+            handle_a.join().unwrap();
+            handle_b.join().unwrap();
+        });
+
+        let c = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(s.acquire("hot", &rps, "c"));
+        assert!(
+            c.is_err(),
+            "request C must be rejected because second 11 RPS=1 budget was already consumed by B"
+        );
     }
 }
