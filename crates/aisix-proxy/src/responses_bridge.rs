@@ -230,12 +230,17 @@ fn append_input_items(
     target_provider_key: &str,
     envelope_key: Option<&EnvelopeKey>,
 ) {
-    // Where the last output naming each call sits.
-    let outputs: HashMap<&str, usize> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| Some((tool_output_call_id(item)?, i)))
-        .collect();
+    // For each call item, where the output answering it sits: the next one
+    // naming it, since a later turn may reuse the id.
+    let mut answered_at: Vec<Option<usize>> = vec![None; items.len()];
+    let mut next_output: HashMap<&str, usize> = HashMap::new();
+    for (i, item) in items.iter().enumerate().rev() {
+        if let Some(id) = tool_output_call_id(item) {
+            next_output.insert(id, i);
+        } else if let Some(id) = tool_call_item_id(item) {
+            answered_at[i] = next_output.get(id).copied();
+        }
+    }
 
     // The latest assistant turn: its calls, and where its results end.
     let mut turn_calls: HashSet<&str> = HashSet::new();
@@ -265,19 +270,23 @@ fn append_input_items(
         append_input_item(messages, item, target_provider_key, envelope_key);
         let call_id = tool_call_item_id(item);
         if messages.len() > len {
-            let role = messages[len].role;
-            if role == Role::Assistant && !continues_turn {
+            let added = &messages[len];
+            // Reasoning alone between two results is no turn of its own:
+            // the bridges without a slot for it group the results past it.
+            let within_turn = added.role == Role::Assistant
+                && (continues_turn || (last_result > Some(i) && is_replayed_reasoning(added)));
+            let is_instruction = added.role.is_instruction();
+            if added.role == Role::Assistant && !within_turn {
                 turn_calls.clear();
                 last_result = None;
             }
-            let within_turn = role == Role::Assistant && continues_turn;
-            if !within_turn && !role.is_instruction() {
+            if !within_turn && !is_instruction {
                 messages.splice(len..len, waiting.drain(..));
             }
         }
         if let Some(id) = call_id {
             turn_calls.insert(id);
-            last_result = last_result.max(outputs.get(id).copied());
+            last_result = last_result.max(answered_at[i]);
         }
     }
     messages.append(&mut waiting);
@@ -6509,7 +6518,12 @@ mod tests {
             vec![json!({"role": "assistant", "content": "waiting"})],
         ] {
             let mut items = first;
-            items.extend([ide_context(), call_item("a"), output_item("a")]);
+            items.extend([
+                ide_context(),
+                reasoning_item("next"),
+                call_item("a"),
+                output_item("a"),
+            ]);
             let chat = responses_request_to_chat("m", &json!({ "input": items }));
             let outline = outline(&chat);
             assert_eq!(
@@ -6518,6 +6532,23 @@ mod tests {
                 "{items:?}"
             );
         }
+    }
+
+    #[test]
+    fn reasoning_between_two_results_does_not_end_their_turn() {
+        let items = [
+            call_item("a"),
+            call_item("b"),
+            output_item("a"),
+            ide_context(),
+            reasoning_item("thinking"),
+            output_item("b"),
+        ];
+        let chat = responses_request_to_chat("m", &json!({ "input": items }));
+        assert_eq!(
+            outline(&chat),
+            ["assistant", "tool:a", "assistant", "tool:b", CONTEXT]
+        );
     }
 
     #[test]
