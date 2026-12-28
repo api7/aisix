@@ -1098,11 +1098,20 @@ async fn read_held_transcript(
 }
 
 /// Whether an upstream response is an SSE stream.
+///
+/// Matches the exact media type `text/event-stream` case-insensitively before
+/// any parameters, rejecting prefix collisions such as `text/event-streaming`.
 fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    values.next().is_none()
+        && value.to_str().ok().is_some_and(|value| {
+            value.split(';').next().is_some_and(|media_type| {
+                media_type.trim().eq_ignore_ascii_case("text/event-stream")
+            })
+        })
 }
 
 /// What the relayed transcription stream observed by the time it ended.
@@ -1265,6 +1274,122 @@ fn observe_speech_events(observed: &mut StreamedTranscript, events: &[aisix_gate
     }
 }
 
+/// Bounded SSE frame decoder for `/v1/audio/speech` relays.
+///
+/// Unlike [`aisix_gateway::SseDecoder`], an oversized frame (such as a large
+/// base64 `speech.audio.delta`) is skipped without permanently disabling the
+/// decoder, so a subsequent small `speech.audio.done` frame still records
+/// token usage while keeping buffered bytes bounded to `max_frame_bytes`.
+struct SpeechSseDecoder {
+    max_frame_bytes: usize,
+    buf: Vec<u8>,
+    skipping_oversized: bool,
+    line_start: bool,
+    trailing_cr: Option<bool>,
+}
+
+impl SpeechSseDecoder {
+    fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            max_frame_bytes,
+            buf: Vec::new(),
+            skipping_oversized: false,
+            line_start: true,
+            trailing_cr: None,
+        }
+    }
+
+    fn next_frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut from = 0;
+        if let Some(blank) = self.trailing_cr.take() {
+            from = usize::from(bytes.first() == Some(&b'\n'));
+            if blank {
+                return Some(from);
+            }
+        }
+        while let Some(at) = bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n') {
+            let blank = self.line_start && at == 0;
+            self.line_start = true;
+            from += at + 1;
+            if bytes[from - 1] == b'\r' {
+                if from == bytes.len() {
+                    self.trailing_cr = Some(blank);
+                    return None;
+                }
+                from += usize::from(bytes[from] == b'\n');
+            }
+            if blank {
+                return Some(from);
+            }
+        }
+        if from < bytes.len() {
+            self.line_start = false;
+        }
+        None
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> Vec<aisix_gateway::SseEvent> {
+        let mut events = Vec::new();
+        while !bytes.is_empty() {
+            match self.next_frame_end(bytes) {
+                Some(end) => {
+                    let part = &bytes[..end];
+                    bytes = &bytes[end..];
+                    self.line_start = true;
+                    self.trailing_cr = None;
+                    if self.skipping_oversized {
+                        self.skipping_oversized = false;
+                        continue;
+                    }
+                    if self.buf.len() + part.len() > self.max_frame_bytes {
+                        tracing::warn!(
+                            limit = self.max_frame_bytes,
+                            "speech stream: skipping oversized SSE frame"
+                        );
+                        self.buf.clear();
+                        continue;
+                    }
+                    let decoded = if self.buf.is_empty() {
+                        aisix_gateway::sse::decode_event(part)
+                    } else {
+                        self.buf.extend_from_slice(part);
+                        let ev = aisix_gateway::sse::decode_event(&self.buf);
+                        self.buf.clear();
+                        ev
+                    };
+                    if let Some(ev) = decoded {
+                        events.push(ev);
+                    }
+                }
+                None => {
+                    if !self.skipping_oversized {
+                        if self.buf.len() + bytes.len() > self.max_frame_bytes {
+                            tracing::warn!(
+                                limit = self.max_frame_bytes,
+                                "speech stream: skipping oversized SSE frame"
+                            );
+                            self.buf.clear();
+                            self.skipping_oversized = true;
+                        } else {
+                            self.buf.extend_from_slice(bytes);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Option<aisix_gateway::SseEvent> {
+        if self.skipping_oversized || self.buf.is_empty() {
+            self.buf.clear();
+            return None;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        aisix_gateway::sse::decode_event(&buf)
+    }
+}
 fn relay_bytes_inner<S, F>(
     upstream: S,
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
@@ -1292,27 +1417,16 @@ where
         let mut guard = TranscriptGuard {
             slot: Some((on_complete, StreamedTranscript::default())),
         };
-        let mut decoder = observe_speech_sse.then(|| {
-            aisix_gateway::SseDecoder::with_max_frame_bytes(
-                crate::messages::MAX_SSE_FRAME_BUF_BYTES,
-            )
-        });
+        let mut decoder = observe_speech_sse
+            .then(|| SpeechSseDecoder::new(crate::messages::MAX_SSE_FRAME_BUF_BYTES));
         futures::pin_mut!(upstream);
         let mut relayed: u64 = 0;
         while let Some(item) = upstream.next().await {
             match &item {
                 Ok(bytes) => {
                     if let Some(d) = decoder.as_mut() {
-                        match d.feed(bytes.as_ref()) {
-                            Ok(events) => observe_speech_events(guard.observed(), &events),
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "speech stream: no SSE frame terminator within the buffer cap;                                      dropping the parse (usage skipped)"
-                                );
-                                decoder = None;
-                            }
-                        }
+                        let events = d.feed(bytes.as_ref());
+                        observe_speech_events(guard.observed(), &events);
                     }
                     relayed += bytes.len() as u64;
                     if expected_len.is_some_and(|len| relayed >= len) {
@@ -1327,7 +1441,7 @@ where
             yield item.map_err(Into::into);
         }
         if let Some(mut d) = decoder.take() {
-            if let Ok(Some(event)) = d.finish() {
+            if let Some(event) = d.finish() {
                 observe_speech_events(guard.observed(), std::slice::from_ref(&event));
             }
         }
@@ -5408,6 +5522,91 @@ mod tests {
         assert_eq!(event.modality_tokens.completion_audio_tokens, Some(38));
     }
 
+    #[test]
+    fn is_event_stream_matches_case_insensitively_and_rejects_prefixes() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            "TEXT/EVENT-STREAM; charset=utf-8".parse().unwrap(),
+        );
+        assert!(super::is_event_stream(&h));
+
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            "text/event-streaming".parse().unwrap(),
+        );
+        assert!(!super::is_event_stream(&h));
+    }
+
+    #[test]
+    fn speech_sse_decoder_resumes_after_oversized_delta_frame() {
+        let mut decoder = super::SpeechSseDecoder::new(256);
+        let big_audio = "A".repeat(1024);
+        let stream = format!(
+            "event: speech.audio.delta\ndata: {{\"type\":\"speech.audio.delta\",\"audio\":\"{big_audio}\"}}\n\n\
+event: speech.audio.done\ndata: {{\"type\":\"speech.audio.done\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}}}\n\n"
+        );
+        let mut observed = super::StreamedTranscript::default();
+        for chunk in stream.as_bytes().chunks(64) {
+            let events = decoder.feed(chunk);
+            super::observe_speech_events(&mut observed, &events);
+        }
+        if let Some(ev) = decoder.finish() {
+            super::observe_speech_events(&mut observed, std::slice::from_ref(&ev));
+        }
+        let usage = observed
+            .usage
+            .expect("terminal speech.audio.done usage must survive an oversized delta frame");
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 38);
+        assert_eq!(usage.upstream_total_tokens, 41);
+        assert_eq!(usage.modality.completion_audio_tokens, Some(38));
+    }
+
+    #[tokio::test]
+    async fn speech_sse_uppercase_content_type_emits_token_usage() {
+        let upstream = MockServer::builder().start().await;
+        let sse_body = concat!(
+            "event: speech.audio.done\n",
+            "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":5,\"output_tokens\":20,\"total_tokens\":25}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse_body, "TEXT/EVENT-STREAM; charset=utf-8"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(tts_model("my-tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = build_app_with_sink(snap, tx);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"my-tts","input":"Hello","voice":"alloy","stream_format":"sse"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), 65536).await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("speech SSE must emit a UsageEvent")
+            .expect("usage_sink sender dropped");
+        assert_eq!(event.prompt_tokens, 5);
+        assert_eq!(event.completion_tokens, 20);
+        assert_eq!(event.total_tokens, 25);
+        assert_eq!(event.modality_tokens.completion_audio_tokens, Some(20));
+    }
     #[test]
     fn speech_done_usage_maps_fields_and_ignores_other_events() {
         let done = serde_json::json!({
