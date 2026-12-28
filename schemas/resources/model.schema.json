@@ -1590,7 +1590,7 @@
           "$ref": "#/definitions/ModelCost"
         }
       ],
-      "description": "Per-token cost for budget tracking. Omit it when cost tracking is not needed."
+      "description": "Per-token price used to rank this model as a `least_cost` routing target. It applies when `pricing_key` is omitted or matches no pricing document. A target with no price from either source ranks last."
     },
     "display_name": {
       "description": "Operator-facing unique label. Surfaces on `/v1/models`, `req.model` on chat completions, `ApiKey.allowed_models`, and the dashboard model list. `Resource::name()` returns this.",

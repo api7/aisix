@@ -327,7 +327,9 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingConfig>,
 
-    /// Per-token cost for budget tracking. Omit it when cost tracking is not needed.
+    /// Per-token price used to rank this model as a `least_cost` routing target.
+    /// It applies when `pricing_key` is omitted or matches no pricing document.
+    /// A target with no price from either source ranks last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelCost>,
 
