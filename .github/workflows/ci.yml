@@ -348,8 +348,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: tests/e2e/.shard-timings
-          key: e2e-shard-timings-${{ github.run_id }}
-          restore-keys: e2e-shard-timings-
+          key: e2e-file-timings-${{ github.run_id }}
+          restore-keys: e2e-file-timings-
       - uses: actions/upload-artifact@v7
         if: steps.e2e-timings.outputs.cache-matched-key != ''
         with:
@@ -429,7 +429,7 @@ jobs:
         run: pnpm exec vitest run src/cases/tls-fips-e2e.test.ts
 
   e2e:
-    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
+    name: e2e (vitest, ${{ matrix.shard }}) + coverage
     needs: [build-bin]
     runs-on: ubuntu-latest
     # Explicit, so the job's token stays read-only regardless of the
@@ -438,28 +438,14 @@ jobs:
     permissions:
       contents: read
     strategy:
-      # The two serving modes are separate products of the same binary:
-      # thread-per-core answers a request on the thread that accepted it
-      # and dispatches on that thread's own upstream pool, work-stealing
-      # shares one runtime and one pool. A failure in one says nothing
-      # about the other, so neither leg cancels the other.
       fail-fast: false
       matrix:
-        serving: [thread-per-core, work-stealing]
-        # Each serving mode's suite is split across four jobs with
-        # `vitest --shard`; every shard keeps the full per-job setup below
-        # (four etcds, four forks). "run e2e" derives the shard count from
-        # the matrix size, and e2e-gate fails the run unless every case
-        # file ran in exactly one shard of each mode.
+        # The suite is split across four jobs with `vitest --shard`; every
+        # shard keeps the full per-job setup below (four etcds, four forks).
+        # "run e2e" derives the shard count from the matrix size, and
+        # e2e-gate fails the run unless every case file ran in exactly one
+        # shard.
         shard: [1, 2, 3, 4]
-        include:
-          # The Linux default, and so the one production runs.
-          - serving: thread-per-core
-            thread_per_core: "true"
-          # The documented fallback. Kept green so it stays a real
-          # option when a deployment needs it.
-          - serving: work-stealing
-            thread_per_core: "false"
     services:
       # One etcd per vitest fork. The suite ran at two forks because
       # 20+ files' gateways watching a SINGLE cluster pushed watch
@@ -547,12 +533,7 @@ jobs:
           path: tests/e2e/.shard-timings
       - name: run e2e
         working-directory: tests/e2e
-        # Read by the harness, which writes it into every spawned
-        # gateway's `proxy.thread_per_core`. The binary's own default is
-        # platform-derived, so without this both legs would run the same
-        # mode and the second would prove nothing.
         env:
-          E2E_THREAD_PER_CORE: ${{ matrix.thread_per_core }}
           # Vector-less redis for the semantic-cache degradation suite;
           # the main 6379 service is redis:8 (vector-capable).
           AISIX_E2E_REDIS_PLAIN: redis://127.0.0.1:6377
@@ -562,41 +543,32 @@ jobs:
           AISIX_E2E_ETCD_ENDPOINTS: http://127.0.0.1:2379,http://127.0.0.1:2380,http://127.0.0.1:2381,http://127.0.0.1:2382
           # Read by the shard sequencer (src/harness/shard-plan.ts). Without
           # timings it falls back to vitest's own split.
-          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && format('.shard-timings/{0}.json', matrix.serving) || '' }}
-          E2E_SHARD_REPORT: shard-report/${{ matrix.serving }}/${{ matrix.shard }}.json
-        run: |
-          # The matrix is serving-major, so each mode's shards are a run of
-          # consecutive job indexes; there are two modes.
-          total=$(( ${{ strategy.job-total }} / 2 ))
-          index=$(( ${{ strategy.job-index }} % total + 1 ))
-          if [ "$index" != "${{ matrix.shard }}" ]; then
-            echo "::error::job ${{ strategy.job-index }} of ${{ strategy.job-total }} computed shard $index/$total, but is matrix shard ${{ matrix.shard }}"
-            exit 1
-          fi
-          pnpm test --shard="$index/$total"
-      - name: tag coverage by leg
-        # The gate downloads every leg with `merge-multiple: true`, which
-        # flattens same-named files to one — the legs must upload distinct
-        # filenames or only one leg's coverage survives the merge.
+          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && '.shard-timings/timings.json' || '' }}
+          E2E_SHARD_REPORT: shard-report/${{ matrix.shard }}.json
+        run: pnpm test --shard="${{ matrix.shard }}/${{ strategy.job-total }}"
+      - name: tag coverage by shard
+        # The gate downloads every shard with `merge-multiple: true`, which
+        # flattens same-named files to one — the shards must upload distinct
+        # filenames or only one shard's coverage survives the merge.
         if: always()
         run: |
           if [ -f tests/e2e/coverage/lcov.info ]; then
-            mv tests/e2e/coverage/lcov.info "tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info"
+            mv tests/e2e/coverage/lcov.info "tests/e2e/coverage/lcov-${{ matrix.shard }}.info"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          # Per leg: two uploads under one name is a hard conflict the
+          # Per shard: two uploads under one name is a hard conflict the
           # moment the suite starts emitting coverage.
-          name: coverage-e2e-${{ matrix.serving }}-${{ matrix.shard }}
-          path: tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info
+          name: coverage-e2e-${{ matrix.shard }}
+          path: tests/e2e/coverage/lcov-${{ matrix.shard }}.info
           if-no-files-found: ignore
           retention-days: 7
       # What this shard was given and ran, for e2e-gate's coverage check. A
       # shard that wrote none fails here rather than shrink the check.
       - uses: actions/upload-artifact@v7
         with:
-          name: e2e-shard-report-${{ matrix.serving }}-${{ matrix.shard }}
+          name: e2e-shard-report-${{ matrix.shard }}
           path: tests/e2e/shard-report/
           if-no-files-found: error
           retention-days: 1
@@ -604,13 +576,13 @@ jobs:
 
   e2e-gate:
     # `main` requires the status check named literally `e2e (vitest) +
-    # coverage`. The matrix above publishes one check per leg instead, so
+    # coverage`. The matrix above publishes one check per shard instead, so
     # that exact context never arrives and the PR sits forever at
-    # "Expected — Waiting for status to be reported" with every leg green.
+    # "Expected — Waiting for status to be reported" with every shard green.
     # This job republishes the required name over the matrix's aggregate
     # result, which keeps the branch-protection setting untouched — the
     # other open PRs still report the old name and would all break the
-    # moment the required contexts were renamed to the two leg names.
+    # moment the required contexts were renamed to the shard names.
     name: e2e (vitest) + coverage
     needs: [e2e, mcp-conformance, pii-wasm]
     # A skipped required check counts as satisfied, so this must still run
@@ -619,7 +591,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: assert every serving mode passed
+      - name: assert every e2e shard passed
         run: |
           if [ "${{ needs.e2e.result }}" != "success" ]; then
             echo "::error::e2e matrix result: ${{ needs.e2e.result }}"
@@ -659,7 +631,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: tests/e2e/.shard-timings
-          key: e2e-shard-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          key: e2e-file-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
   mcp-conformance:
     # The OFFICIAL MCP conformance suite against the shipped /mcp chain

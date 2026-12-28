@@ -43,7 +43,6 @@ async fn pool_has_one_thread_per_configured_worker() {
         expose_debug_headers: false,
         tls: None,
         listeners: Vec::new(),
-        thread_per_core: None,
         workers: Some(workers),
     };
     aisix_proxy::configure_estimate_pool(&config);

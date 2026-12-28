@@ -1007,8 +1007,8 @@ mod tests {
     ///
     /// That substitution is only invisible while the clients it replaces
     /// agree on the user agent. Give one bridge its own and the header
-    /// it sends changes depending on which serving mode the deployment
-    /// runs, which is not something an upstream-facing identity is
+    /// it sends changes depending on which thread dispatched the
+    /// request, which is not something an upstream-facing identity is
     /// allowed to do. Whoever wants a distinct user agent has to give
     /// that client a distinct pool as well.
     #[test]

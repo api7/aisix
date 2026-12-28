@@ -9,12 +9,11 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E: graceful shutdown drains in-flight requests, in whichever serving
-// mode the suite leg selects.
+// E2E: graceful shutdown drains in-flight requests.
 //
 // Pinned contract: a request the gateway has accepted before SIGTERM
 // receives its complete response, and only then does the process exit.
-// In thread-per-core mode every worker drains on its own clock, and a
+// Every proxy worker drains on its own clock, and a
 // worker with no connections finishes instantly — that fast drain must
 // not end the process while a sibling still holds an in-flight upstream
 // call (the regression this file guards).

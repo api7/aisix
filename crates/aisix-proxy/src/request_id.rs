@@ -405,7 +405,6 @@ mod tests {
                 request_id: RequestIdConfig {
                     accept_headers: accept_headers.iter().map(|s| (*s).to_owned()).collect(),
                 },
-                thread_per_core: None,
                 workers: None,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,

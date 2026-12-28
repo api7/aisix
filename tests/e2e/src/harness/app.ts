@@ -119,16 +119,15 @@ export interface AppOverrides {
    */
   configViaEnv?: boolean;
   /**
-   * `proxy.thread_per_core`. Omitted, the binary picks its platform
-   * default, which is what the suite should normally exercise.
+   * `proxy.workers`. Omitted, the binary picks its platform default, which
+   * is what the suite should normally exercise.
    *
-   * Pin it to `false` in a test whose subject is per-connection or
-   * per-pool state: with thread-per-core serving the kernel picks which
-   * worker accepts each connection, and each worker keeps its own
-   * upstream pool, so a count taken across two calls depends on that
-   * choice. Pinning keeps such an assertion measuring its own subject.
+   * Pin it to 1 in a test whose subject is per-connection or per-pool
+   * state: the kernel picks which worker accepts each connection, and each
+   * worker keeps its own upstream pool, so a count taken across two calls
+   * otherwise depends on that choice.
    */
-  threadPerCore?: boolean;
+  workers?: number;
   /**
    * Log level for the spawned binary. Defaults to `warn` — quiet enough
    * that the suite's output stays readable. Tests that assert on a line
@@ -303,21 +302,6 @@ const SHUTDOWN_GRACE_MS = 3_000;
 const KILL_WAIT_MS = 10_000;
 
 /**
- * Suite-wide `proxy.thread_per_core`, from `E2E_THREAD_PER_CORE`, so CI
- * can run the whole suite in each serving mode. Unset leaves the binary
- * on its platform default; a per-test `threadPerCore` still wins over
- * both.
- *
- * Every site that spawns the binary has to read this — a spawn site that
- * ignores it silently stays on one mode forever, and the leg that was
- * supposed to cover the other one goes green without ever running it.
- */
-export const suiteThreadPerCore: boolean | undefined =
-  process.env.E2E_THREAD_PER_CORE === undefined
-    ? undefined
-    : process.env.E2E_THREAD_PER_CORE !== "false";
-
-/**
  * Per-test handle to a spawned `aisix` binary. Each call writes a fresh
  * config YAML into a tmp dir, picks three free ports (proxy, admin,
  * metrics), picks a unique etcd prefix, and waits up to 10s for `/livez`
@@ -458,9 +442,7 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       request_body_limit_bytes: overrides.requestBodyLimitBytes ?? 10485760,
       ...(overrides.realIp ? { real_ip: overrides.realIp } : {}),
       ...(overrides.requestId ? { request_id: overrides.requestId } : {}),
-      ...((overrides.threadPerCore ?? suiteThreadPerCore) !== undefined
-        ? { thread_per_core: overrides.threadPerCore ?? suiteThreadPerCore }
-        : {}),
+      ...(overrides.workers !== undefined ? { workers: overrides.workers } : {}),
       ...(overrides.urlRewrites ? { url_rewrites: overrides.urlRewrites } : {}),
       ...(overrides.exposeDebugHeaders !== undefined
         ? { expose_debug_headers: overrides.exposeDebugHeaders }

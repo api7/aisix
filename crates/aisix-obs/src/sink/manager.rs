@@ -16,8 +16,8 @@
 //! to an [`ObservabilitySink`], so the manager is shared by every
 //! pipeline-backed sink family (`otlp`, `http_batch`, …).
 //!
-//! The first sighting happens on the request path, which under
-//! `proxy.thread_per_core` is one worker's single-thread runtime, so a
+//! The first sighting happens on the request path, which is
+//! one proxy worker's single-thread runtime, so a
 //! pipeline must not inherit its runtime from the caller: it would stay on
 //! that worker for life and take batching, encoding and delivery with it.
 //! [`ExporterPipelines::set_runtime`] names where pipelines run instead.

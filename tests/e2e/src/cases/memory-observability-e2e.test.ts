@@ -219,7 +219,6 @@ describe("memory observability", () => {
     // ours: pruning to `keep` must leave it alone.
     await writeFile(join(dumpDir, OTHER_HOST_DUMP), "x");
     app = await spawnApp({
-      threadPerCore: true,
       heapProfiling: {
         // Thresholds any running process is past: all three fire on the
         // first check, and `keep` leaves two of the three files.
@@ -397,7 +396,7 @@ describe("memory observability", () => {
     if (!ready(ctx)) return;
     // At the default 2 MiB interval a freshly started gateway may have no
     // sampled allocation under gateway code at all; sample densely here.
-    const dense = await spawnApp({ threadPerCore: true, extraEnv: { _RJEM_MALLOC_CONF: "lg_prof_sample:16" } });
+    const dense = await spawnApp({ extraEnv: { _RJEM_MALLOC_CONF: "lg_prof_sample:16" } });
     try {
       const before = await scrapeMetrics(dense.metricsUrl);
       const res = await fetch(`${dense.debugUrl}/debug/pprof/heap`);
@@ -568,20 +567,7 @@ describe("memory observability", () => {
   });
 });
 
-describe("memory observability: serving modes", () => {
-  test("without thread-per-core only the control runtime is reported", async (ctx) => {
-    const etcd = new EtcdClient();
-    if (!(await etcd.ping())) return ctx.skip();
-    const app = await spawnApp({ threadPerCore: false });
-    try {
-      const s = await scrapeMetrics(app.metricsUrl);
-      const runtimes = s.filter((x) => x.name === "aisix_runtime_alive_tasks").map((x) => x.labels.runtime);
-      expect(runtimes).toEqual(["control"]);
-    } finally {
-      await app.exit();
-    }
-  });
-
+describe("memory observability: settings", () => {
   test("sampling switched off leaves nothing to profile: no dumps, 501", async (ctx) => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return ctx.skip();

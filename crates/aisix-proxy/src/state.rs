@@ -138,7 +138,7 @@ impl CacheBackends {
     ///
     /// Read before write: this runs on every cache MISS, the commonest
     /// branch there is, and an unconditional store is a cross-core line
-    /// invalidation per request under thread-per-core serving. The
+    /// invalidation per request across the proxy workers. The
     /// healthy path only ever reads.
     pub fn note_exact_success(&self) {
         if self.exact_degraded.load(Ordering::Relaxed) {
@@ -777,7 +777,6 @@ mod tests {
                 listeners: Vec::new(),
                 real_ip: Default::default(),
                 request_id: Default::default(),
-                thread_per_core: None,
                 workers: None,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,
