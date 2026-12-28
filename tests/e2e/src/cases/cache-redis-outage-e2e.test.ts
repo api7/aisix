@@ -450,8 +450,9 @@ describe("the request after the cool-off does not re-test Redis", () => {
     expect(first.status).toBe(200);
     expect(first.ms).toBeGreaterThanOrEqual(TIMEOUT_SECS * 1000);
 
-    // Past the 30s cool-off, with Redis still black-holed.
-    await new Promise((r) => setTimeout(r, 33_000));
+    // Well past the 30s cool-off and the 3s probe behind it, not at the
+    // moment one ends, with Redis still black-holed.
+    await new Promise((r) => setTimeout(r, 35_000));
 
     const after = await timeChat(f.app.proxyUrl, EXACT_MODEL, "window after");
     expect(after.status).toBe(200);
