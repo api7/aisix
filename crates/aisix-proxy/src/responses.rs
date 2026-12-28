@@ -1514,8 +1514,7 @@ async fn responses_to_target(
     // can take the verbatim passthrough too, and hard-coding "openai"
     // would split its metric series across two provider labels. The
     // billed amount is unaffected — the control plane prices the usage
-    // event's tokens by the models it names (`requested_model`,
-    // `model_id`), not by this label.
+    // event's tokens by the models it names, not by this label.
     let provider_label = model
         .provider
         .as_deref()
