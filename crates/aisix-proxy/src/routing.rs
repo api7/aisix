@@ -3507,8 +3507,7 @@ mod tests {
         // lives here and is the reader most likely to regress.
         let needle = format!(".{}", "cost");
         let mut hits = Vec::new();
-        // The whole workspace, not just this crate: a usage event is
-        // assembled in more than one of them, and a direct read added
+        // The whole workspace, not just this crate: a direct read added
         // anywhere else would be just as silent.
         let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
