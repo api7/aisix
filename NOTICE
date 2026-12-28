@@ -23,8 +23,12 @@ AWS-LC, BoringSSL, OpenSSL, SSLeay, and `third_party/fiat`).
 or GNU General Public License v2 and expressly elected by AWS-LC under the
 3-Clause BSD License:
 
+  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+  Copyright Stephan Mueller <smueller@chronox.de>, 2013 - 2025
   Copyright Stephan Mueller <smueller@chronox.de>, 2014 - 2025
   Copyright (C) 2017 - 2021, Stephan Mueller <smueller@chronox.de>
+  Copyright (C) 2021 - 2025, Joshua E. Hill <josh@keypair.us>
+  Copyright (C) 2021 - 2025, Stephan Mueller <smueller@chronox.de>
 
   Redistribution and use in source and binary forms, with or without
   modification, are permitted provided that the following conditions

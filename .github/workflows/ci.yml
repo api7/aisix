@@ -82,6 +82,26 @@ jobs:
       - name: cargo deny check advisories
         run: cargo deny --locked check -W unmaintained -W unsound -W notice advisories
 
+  license-check-arm64:
+    # Cargo resolves [build-dependencies] for the host architecture, and
+    # docker-image.yml builds natively on both ubuntu-24.04 (amd64) and
+    # ubuntu-24.04-arm (arm64). Running the license gate natively on arm64
+    # ensures arm64-specific build-helper dependencies are verified in CI
+    # alongside the amd64 lint job.
+    name: license check (arm64)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Test license compliance checker
+        run: python3 -B -m unittest discover -s scripts -p 'test_check_licenses.py'
+      - name: Check runtime dependency licenses (native arm64 host)
+        run: python3 scripts/check-licenses.py
+
   schema-drift:
     name: schema drift (resources)
     runs-on: ubuntu-latest

@@ -3,19 +3,22 @@
 
 Divided into two distinct layers:
 1. Unit Tests (`SpdxAndMetadataUnitTests`): Fast, deterministic in-process tests
-   covering SPDX expression parsing, Annex D.1 whitespace/operator boundary
-   enforcement, unknown SPDX ID / exception rejection across all branches,
-   `NOASSERTION+` / `NONE` compound rejection, `OpenSSL` FIPS package/version/
-   source/checksum pinning, `LICENSE-aws-lc-fips` exact SHA-256 verification,
-   1-to-1 `cargo tree` to `cargo metadata` source disambiguation, build-script
-   `-p aisix-server --bin aisix` scoping, `license_file` error formatting, and
-   `run_cargo_metadata` failure diagnostics.
+   covering SPDX expression parsing, official SPDX v3 license & exception syntax
+   registries (`CC-BY-2.5`, `GCC-exception-2.0`, `LicenseRef-*`), Annex D.1
+   whitespace/operator boundary enforcement, `NOASSERTION+`/`NONE` rejection,
+   `OpenSSL` FIPS package/version/source/checksum pinning (ignoring inactive
+   dev-only lockfile entries), `LICENSE-aws-lc-fips` SHA-256 and `NOTICE`
+   complete `jitterentropy` copyright verification, required production
+   workspace-member enforcement, 1-to-1 `cargo tree` source disambiguation, and
+   `build-image-binary.sh` `-p aisix-server --bin aisix` scoping.
 2. CLI E2E Integration Tests (`CheckLicensesCliE2ETests`): End-to-end subprocess
    tests running `python3 scripts/check-licenses.py --repo-root <tmp>` against
-   disposable Cargo workspaces (production `aisix-server` + `aisix-pii-wasm`
-   layout, virtual workspace with sibling feature isolation, colliding Git-vs-Git
-   and parenthesized-path `dep (copy)` sources, Windows-vs-Linux target-specific
-   dependencies, and an offline local-registry `Cargo.lock` checksum mutation).
+   disposable Cargo workspaces covering `cfg(aws_sdk_fips_only)` release
+   `RUSTFLAGS`, cross-architecture `aarch64` build-helper `[build-dependencies]`,
+   missing `aisix-pii-wasm` fail-closed behavior, inactive dev-only
+   `aws-lc-fips-sys` lockfile entries, virtual-workspace sibling isolation,
+   colliding Git/Git and parenthesized-path `dep (copy)` sources, and offline
+   local-registry `Cargo.lock` checksum tampering.
 """
 
 from __future__ import annotations
@@ -24,7 +27,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from unittest import mock
 _SCRIPT_PATH = Path(__file__).resolve().parent / "check-licenses.py"
 _REPO_ROOT = _SCRIPT_PATH.parent.parent
 _REAL_AWS_LC_FIPS_LICENSE = _REPO_ROOT / "LICENSE-aws-lc-fips"
+_REAL_NOTICE = _REPO_ROOT / "NOTICE"
 _BUILD_IMAGE_BINARY_SH = _REPO_ROOT / "scripts" / "build-image-binary.sh"
 
 _SPEC = importlib.util.spec_from_file_location("check_licenses", _SCRIPT_PATH)
@@ -73,10 +76,16 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
             "Apache-2.0 / MIT",
             "(Apache-2.0 OR MIT) AND BSD-3-Clause",
             "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
-            # Dual/tri-licensed where at least one option is genuine permissive SPDX:
+            # Dual/tri-licensed where at least one option is genuine permissive SPDX
+            # and the other branch uses any official SPDX license/exception ID:
             "Apache-2.0 OR GPL-2.0",
             "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
             "MIT OR GPL-2.0-only WITH Classpath-exception-2.0",
+            "MIT OR CC-BY-2.5",
+            "MIT OR CC-BY-3.0",
+            "MIT OR GPL-2.0-only WITH GCC-exception-2.0",
+            "MIT OR GPL-2.0-only WITH GCC-exception-3.1",
+            "MIT OR LicenseRef-custom-alternative",
         ]
         for expr in permitted:
             with self.subTest(expr=expr):
@@ -119,7 +128,9 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
             "GPL-2.0+WITH Classpath-exception-2.0 OR MIT",
             "MIT OR GPL-2.0+AND GPL-3.0-only",
             "MIT+OR Apache-2.0",
-            # Copyleft and source-available:
+            # Non-permitted standalone official SPDX licenses & LicenseRef:
+            "CC-BY-2.5",
+            "LicenseRef-proprietary",
             "GPL-2.0-only",
             "GPL-2.0+",
             "GPL-3.0",
@@ -135,9 +146,11 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
             # Conjunctive AND requires EVERY branch to be permitted:
             "Apache-2.0 AND GPL-2.0",
             "MIT AND MPL-2.0",
+            "MIT AND CC-BY-2.5",
             "ISC AND (Apache-2.0 OR GPL-3.0) AND LGPL-2.1-only",
             # Disallowed WITH exceptions:
             "GPL-2.0 WITH Classpath-exception-2.0",
+            "GPL-2.0-only WITH GCC-exception-2.0",
             # Malformed SPDX syntax must fail closed:
             "MIT AND",
             "OR MIT",
@@ -213,6 +226,21 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
             )
             self.assertFalse(ok, f"OpenSSL must be rejected for {other_pkg}")
 
+    def test_repo_notice_contains_complete_openssl_ssleay_and_jitterentropy_copyrights(
+        self,
+    ) -> None:
+        self.assertEqual(check_licenses.verify_notice_file(_REPO_ROOT), [])
+        notice_text = _REAL_NOTICE.read_text(encoding="utf-8")
+        for expected in (
+            "Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.",
+            "Copyright Stephan Mueller <smueller@chronox.de>, 2013 - 2025",
+            "Copyright Stephan Mueller <smueller@chronox.de>, 2014 - 2025",
+            "Copyright (C) 2017 - 2021, Stephan Mueller <smueller@chronox.de>",
+            "Copyright (C) 2021 - 2025, Joshua E. Hill <josh@keypair.us>",
+            "Copyright (C) 2021 - 2025, Stephan Mueller <smueller@chronox.de>",
+        ):
+            self.assertIn(expected, notice_text)
+
     def test_build_image_binary_script_scopes_all_gateway_builds_to_aisix_server(
         self,
     ) -> None:
@@ -235,6 +263,23 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
                 r"(?:^|\s)-p\s+aisix-server(?:\s|$)",
                 f"gateway build command missing `-p aisix-server`: {line!r}",
             )
+
+    def test_discover_graphs_fails_closed_when_required_workspace_member_missing(
+        self,
+    ) -> None:
+        incomplete_metadata = {
+            "workspace_members": ["path+file:///repo#aisix-server@0.1.0"],
+            "packages": [
+                {
+                    "id": "path+file:///repo#aisix-server@0.1.0",
+                    "name": "aisix-server",
+                    "version": "0.1.0",
+                }
+            ],
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            check_licenses.discover_graphs(incomplete_metadata)
+        self.assertIn("aisix-pii-wasm", str(ctx.exception))
 
     def test_fips_missing_license_boundary_and_license_file_diagnostic_formatting(
         self,
@@ -288,11 +333,12 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
         self.assertIn("disallowed license expression 'MPL-2.0'", violations_non_empty[0])
         self.assertNotIn("without SPDX license field", violations_non_empty[0])
 
-    def test_verify_aws_lc_fips_license_sha256_source_and_cargo_lock_checksum(
+    def test_verify_aws_lc_fips_license_sha256_notice_and_active_lockfile_entry(
         self,
     ) -> None:
         real_bytes = _REAL_AWS_LC_FIPS_LICENSE.read_bytes()
         real_text = real_bytes.decode("utf-8")
+        real_notice = _REAL_NOTICE.read_bytes()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pkgs = [
@@ -302,28 +348,50 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
                     "source": check_licenses.EXPECTED_AWS_LC_FIPS_SYS_SOURCE,
                 }
             ]
-            valid_lock = (
+            # Includes BOTH an inactive dev-only local path `aws-lc-fips-sys` 0.1.0 entry
+            # (no source/checksum) AND the active crates.io `aws-lc-fips-sys` 0.14.6 entry!
+            lock_with_inactive_dev_dup = (
                 "version = 4\n\n"
+                "[[package]]\n"
+                'name = "aws-lc-fips-sys"\n'
+                'version = "0.1.0"\n\n'
                 "[[package]]\n"
                 'name = "aws-lc-fips-sys"\n'
                 f'version = "{check_licenses.EXPECTED_AWS_LC_FIPS_SYS_VERSION}"\n'
                 f'source = "{check_licenses.EXPECTED_AWS_LC_FIPS_SYS_SOURCE}"\n'
                 f'checksum = "{check_licenses.EXPECTED_AWS_LC_FIPS_SYS_CHECKSUM}"\n'
             )
-            (root / "Cargo.lock").write_text(valid_lock, encoding="utf-8")
+            (root / "Cargo.lock").write_text(
+                lock_with_inactive_dev_dup, encoding="utf-8"
+            )
+            (root / "NOTICE").write_bytes(real_notice)
 
-            # 1. Missing file -> fails closed
+            # 1. Missing LICENSE-aws-lc-fips -> fails closed
             missing_err = check_licenses.verify_aws_lc_fips_license_file(root, pkgs)
             self.assertEqual(len(missing_err), 1)
             self.assertIn("missing LICENSE-aws-lc-fips", missing_err[0])
 
-            # 2. Exact verbatim LICENSE-aws-lc-fips + matching Cargo.lock -> passes
+            # 2. Exact verbatim LICENSE-aws-lc-fips + NOTICE + active lockfile entry -> passes
+            # despite inactive dev-only path `aws-lc-fips-sys 0.1.0` in Cargo.lock!
             (root / "LICENSE-aws-lc-fips").write_bytes(real_bytes)
             self.assertEqual(
                 check_licenses.verify_aws_lc_fips_license_file(root, pkgs), []
             )
 
-            # 3. Truncated subcomponent body with section headings intact -> MUST fail SHA-256!
+            # 3. Missing Joshua E. Hill copyright line in NOTICE -> fails closed
+            (root / "NOTICE").write_text(
+                real_notice.decode("utf-8").replace(
+                    "Copyright (C) 2021 - 2025, Joshua E. Hill <josh@keypair.us>", ""
+                ),
+                encoding="utf-8",
+            )
+            notice_err = check_licenses.verify_aws_lc_fips_license_file(root, pkgs)
+            self.assertTrue(
+                any("Joshua E. Hill" in e for e in notice_err), notice_err
+            )
+            (root / "NOTICE").write_bytes(real_notice)
+
+            # 4. Truncated subcomponent body with section headings intact -> MUST fail SHA-256!
             heading = "The code in third_party/fiat carries the MIT license:"
             after_fiat = "The code in third_party/jitterentropy is distributed"
             h_idx = real_text.index(heading)
@@ -341,10 +409,9 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
                 any("SHA-256 mismatch" in e for e in sha_err),
                 f"expected SHA-256 mismatch when fiat MIT body is deleted, got: {sha_err}",
             )
-
             (root / "LICENSE-aws-lc-fips").write_bytes(real_bytes)
 
-            # 4. Local path dependency named `aws-lc-fips-sys` 0.14.6 (`source: None`) -> fails
+            # 5. Local path dependency named `aws-lc-fips-sys` 0.14.6 (`source: None`) -> fails
             local_path_pkgs = [
                 {
                     "name": "aws-lc-fips-sys",
@@ -357,9 +424,9 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
             )
             self.assertTrue(any("untrusted source" in e for e in src_err), src_err)
 
-            # 5. Tampered checksum in Cargo.lock -> fails
+            # 6. Tampered checksum on the active crates.io entry in Cargo.lock -> fails
             (root / "Cargo.lock").write_text(
-                valid_lock.replace(
+                lock_with_inactive_dev_dup.replace(
                     check_licenses.EXPECTED_AWS_LC_FIPS_SYS_CHECKSUM, "0" * 64
                 ),
                 encoding="utf-8",
@@ -426,7 +493,6 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
                 },
             ]
 
-            # Exact selection of Git A + parenthesized path, excluding registry & Git B:
             resolved = check_licenses.resolve_tree_lines_to_packages(
                 {
                     f"aisix-server v0.1.0 ({root})",
@@ -439,14 +505,12 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
                 {p["id"] for p in resolved}, {ws_id, paren_path_id, git_a_id}
             )
 
-            # Unresolved line -> fails closed with RuntimeError
             with self.assertRaises(RuntimeError) as ctx_zero:
                 check_licenses.resolve_tree_lines_to_packages(
                     {"same v1.0.0 (file:///tmp/git-unknown#cccccccc)"}, all_pkgs
                 )
             self.assertIn("matched 0 packages", str(ctx_zero.exception))
 
-            # Ambiguous duplicate metadata entries -> fails closed with RuntimeError
             with self.assertRaises(RuntimeError) as ctx_amb:
                 check_licenses.resolve_tree_lines_to_packages(
                     {"same v1.0.0"}, [*all_pkgs, dict(all_pkgs[1], id="dup-reg-id")]
@@ -487,16 +551,23 @@ class SpdxAndMetadataUnitTests(unittest.TestCase):
 
 class CheckLicensesCliE2ETests(unittest.TestCase):
     """Drives `scripts/check-licenses.py` as a real CLI subprocess against
-    disposable Cargo workspaces exercising production graph names, virtual
-    workspace package isolation, colliding Git/Git & parenthesized-path
-    dependencies, target-scoped evaluation, and `Cargo.lock` checksum mutation.
+    disposable Cargo workspaces.
     """
 
-    def _run_cli(self, ws_root: Path) -> subprocess.CompletedProcess[str]:
+    def _run_cli(
+        self, ws_root: Path, *, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = None
+        if extra_env is not None:
+            import os as _os
+
+            env = _os.environ.copy()
+            env.update(extra_env)
         return subprocess.run(
             [sys.executable, str(_SCRIPT_PATH), "--repo-root", str(ws_root)],
             capture_output=True,
             text=True,
+            env=env,
             check=False,
         )
 
@@ -508,8 +579,12 @@ class CheckLicensesCliE2ETests(unittest.TestCase):
         fips_dep_version: str = "0.1.0",
         fips_dep_license: str = "MIT",
         wasm_dep_license: str = "MIT OR Apache-2.0",
+        include_wasm_member: bool = True,
         windows_only_gpl: bool = False,
         linux_arm64_only_gpl: bool = False,
+        aws_sdk_fips_cfg_gpl: bool = False,
+        arm64_build_helper_gpl: bool = False,
+        dev_inactive_aws_lc_fips_path: bool = False,
         license_fips_override: str | None = None,
     ) -> Path:
         root = base_dir / "repo"
@@ -531,9 +606,14 @@ class CheckLicensesCliE2ETests(unittest.TestCase):
             "dev-only-gpl/src",
             "win-only-gpl/src",
             "arm64-linux-gpl/src",
+            "fips-cfg-gpl/src",
+            "build-helper/src",
+            "arm64-build-gpl/src",
+            "dev-aws-lc-fips/src",
         ):
             (vendor / rel).mkdir(parents=True, exist_ok=True)
 
+        shutil.copyfile(_REAL_NOTICE, root / "NOTICE")
         if license_fips_override is None:
             shutil.copyfile(_REAL_AWS_LC_FIPS_LICENSE, root / "LICENSE-aws-lc-fips")
         elif license_fips_override != "":
@@ -541,22 +621,41 @@ class CheckLicensesCliE2ETests(unittest.TestCase):
                 license_fips_override, encoding="utf-8"
             )
 
-        target_sections = ""
+        members = [".", "crates/shared-core"]
+        if include_wasm_member:
+            members.insert(1, "crates/aisix-pii-wasm")
+        members_toml = json.dumps(members)
+
+        extra_sections = ""
         if windows_only_gpl:
-            target_sections += (
+            extra_sections += (
                 "\n[target.'cfg(windows)'.dependencies]\n"
                 'win-only-gpl = { path = "../vendor/win-only-gpl" }\n'
             )
         if linux_arm64_only_gpl:
-            target_sections += (
+            extra_sections += (
                 "\n[target.'cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))'.dependencies]\n"
                 'arm64-linux-gpl = { path = "../vendor/arm64-linux-gpl" }\n'
             )
+        if aws_sdk_fips_cfg_gpl:
+            extra_sections += (
+                "\n[target.'cfg(aws_sdk_fips_only)'.dependencies]\n"
+                'fips-cfg-gpl = { path = "../vendor/fips-cfg-gpl" }\n'
+            )
+        if arm64_build_helper_gpl:
+            extra_sections += (
+                "\n[build-dependencies]\n"
+                'build-helper = { path = "../vendor/build-helper" }\n'
+            )
+
+        dev_extra = ""
+        if dev_inactive_aws_lc_fips_path:
+            dev_extra = '\naws-lc-fips-sys = { path = "../vendor/dev-aws-lc-fips" }\n'
 
         (root / "Cargo.toml").write_text(
             f"""[workspace]
 resolver = "2"
-members = [".", "crates/aisix-pii-wasm", "crates/shared-core"]
+members = {members_toml}
 
 [package]
 name = "aisix-server"
@@ -572,8 +671,8 @@ shared-core = {{ path = "crates/shared-core" }}
 fips = ["dep:{fips_dep_name}"]
 
 [dev-dependencies]
-shared-core = {{ path = "crates/shared-core", features = ["test-gpl-helper"] }}
-{target_sections}""",
+shared-core = {{ path = "crates/shared-core", features = ["test-gpl-helper"] }}{dev_extra}
+{extra_sections}""",
             encoding="utf-8",
         )
         (root / "src/lib.rs").write_text("pub fn run() {}\n", encoding="utf-8")
@@ -584,6 +683,9 @@ shared-core = {{ path = "crates/shared-core", features = ["test-gpl-helper"] }}
             ("dev-only-gpl", "dev-only-gpl", "0.1.0", "GPL-3.0-only"),
             ("win-only-gpl", "win-only-gpl", "0.1.0", "GPL-3.0-only"),
             ("arm64-linux-gpl", "arm64-linux-gpl", "0.1.0", "GPL-3.0-only"),
+            ("fips-cfg-gpl", "fips-cfg-gpl", "0.1.0", "GPL-3.0-only"),
+            ("arm64-build-gpl", "arm64-build-gpl", "0.1.0", "GPL-3.0-only"),
+            ("dev-aws-lc-fips", "aws-lc-fips-sys", "0.1.0", "GPL-3.0-only"),
         ):
             (vendor / crate_dir / "Cargo.toml").write_text(
                 f"""[workspace]
@@ -597,6 +699,22 @@ license = "{crate_lic}"
                 encoding="utf-8",
             )
             (vendor / crate_dir / "src/lib.rs").write_text("", encoding="utf-8")
+
+        (vendor / "build-helper/Cargo.toml").write_text(
+            """[workspace]
+
+[package]
+name = "build-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+arm64-build-gpl = { path = "../arm64-build-gpl" }
+""",
+            encoding="utf-8",
+        )
+        (vendor / "build-helper/src/lib.rs").write_text("", encoding="utf-8")
 
         (root / "crates/shared-core/Cargo.toml").write_text(
             """[package]
@@ -639,13 +757,19 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
         )
         return root
 
-    def test_cli_production_graphs_targets_and_failure_modes(self) -> None:
+    def test_cli_production_graphs_fips_rustflags_arm64_build_deps_and_failure_modes(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
 
-            # 1. Passing run with a Windows-only GPL target dep and dev-only GPL feature:
-            # Neither enters Linux x86_64/aarch64 or wasm32 production builds.
-            ws_root = self._write_disposable_workspace(base, windows_only_gpl=True)
+            # 1. Passing run with Windows-only GPL target dep, dev-only GPL feature,
+            # and an inactive dev-only local path `aws-lc-fips-sys` lockfile entry:
+            ws_root = self._write_disposable_workspace(
+                base,
+                windows_only_gpl=True,
+                dev_inactive_aws_lc_fips_path=True,
+            )
             ok_run = self._run_cli(ws_root)
             self.assertEqual(
                 ok_run.returncode,
@@ -659,22 +783,50 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
             )
             self.assertIn("OK [pii-wasm (-p aisix-pii-wasm)]:", ok_run.stdout)
 
-            # 2. Linux aarch64-only GPL dependency MUST be caught even on non-Linux hosts!
+            # 2. GPL crate behind `cfg(aws_sdk_fips_only)` MUST fail closed in the FIPS
+            # graph even if caller's ambient `CARGO_ENCODED_RUSTFLAGS` tries to override it!
+            ws_root = self._write_disposable_workspace(
+                base, aws_sdk_fips_cfg_gpl=True
+            )
+            cfg_fips_bad = self._run_cli(
+                ws_root, extra_env={"CARGO_ENCODED_RUSTFLAGS": ""}
+            )
+            self.assertEqual(cfg_fips_bad.returncode, 1)
+            self.assertIn("OK [default (-p aisix-server --bin aisix)]:", cfg_fips_bad.stdout)
+            self.assertIn("fips-cfg-gpl@0.1.0", cfg_fips_bad.stderr)
+
+            # 3. Transitive `aarch64`-gated dependency of a `[build-dependencies]` helper
+            # MUST fail closed regardless of host architecture!
+            ws_root = self._write_disposable_workspace(
+                base, arm64_build_helper_gpl=True
+            )
+            arm_build_bad = self._run_cli(ws_root)
+            self.assertEqual(arm_build_bad.returncode, 1)
+            self.assertIn("arm64-build-gpl@0.1.0", arm_build_bad.stderr)
+
+            # 4. Removing `crates/aisix-pii-wasm` from workspace members MUST fail closed!
+            ws_root = self._write_disposable_workspace(
+                base, include_wasm_member=False
+            )
+            missing_wasm_bad = self._run_cli(ws_root)
+            self.assertEqual(missing_wasm_bad.returncode, 1)
+            self.assertIn("aisix-pii-wasm", missing_wasm_bad.stderr)
+
+            # 5. Linux aarch64-only normal dependency MUST fail closed!
             ws_root = self._write_disposable_workspace(base, linux_arm64_only_gpl=True)
             arm_bad = self._run_cli(ws_root)
             self.assertEqual(arm_bad.returncode, 1)
             self.assertIn("arm64-linux-gpl@0.1.0", arm_bad.stderr)
 
-            # 3. FIPS-only violation
+            # 6. FIPS-only feature violation
             ws_root = self._write_disposable_workspace(
                 base, fips_dep_license="GPL-3.0-only"
             )
             fips_bad = self._run_cli(ws_root)
             self.assertEqual(fips_bad.returncode, 1)
-            self.assertIn("OK [default (-p aisix-server --bin aisix)]:", fips_bad.stdout)
             self.assertIn("fips-only-dep@0.1.0", fips_bad.stderr)
 
-            # 4. Local path crate spoofing `aws-lc-fips-sys` 0.14.6 with `OpenSSL`
+            # 7. Local path crate spoofing `aws-lc-fips-sys` 0.14.6 with `OpenSSL`
             ws_root = self._write_disposable_workspace(
                 base,
                 fips_dep_name="aws-lc-fips-sys",
@@ -685,7 +837,7 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
             self.assertEqual(spoof_bad.returncode, 1)
             self.assertIn("aws-lc-fips-sys@0.14.6", spoof_bad.stderr)
 
-            # 5. WASM-only violation
+            # 8. WASM-only violation
             ws_root = self._write_disposable_workspace(
                 base, wasm_dep_license="GPL-3.0-only"
             )
@@ -696,7 +848,7 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
                 wasm_bad.stderr,
             )
 
-            # 6. Missing `LICENSE-aws-lc-fips`
+            # 9. Missing `LICENSE-aws-lc-fips`
             ws_root = self._write_disposable_workspace(base, license_fips_override="")
             missing_lic = self._run_cli(ws_root)
             self.assertEqual(missing_lic.returncode, 1)
@@ -705,11 +857,6 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
     def test_cli_virtual_workspace_package_scoping_matches_p_aisix_server(
         self,
     ) -> None:
-        """Virtual workspace where an unshipped sibling crate enables a prohibited
-        optional dependency on `shared-core`. Scoping builds and `cargo tree` to
-        `-p aisix-server` isolates `aisix-server` from the sibling's feature set,
-        while enabling that feature on `aisix-server` fails closed.
-        """
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             ws = base / "virtual-ws"
@@ -723,6 +870,7 @@ wasm-only-dep = { path = "../../../vendor/wasm-dep" }
                 (ws / rel).mkdir(parents=True)
             (vendor / "gpl-opt/src").mkdir(parents=True)
             shutil.copyfile(_REAL_AWS_LC_FIPS_LICENSE, ws / "LICENSE-aws-lc-fips")
+            shutil.copyfile(_REAL_NOTICE, ws / "NOTICE")
 
             (ws / "Cargo.toml").write_text(
                 """[workspace]
@@ -823,8 +971,6 @@ fips = []
                 text=True,
             )
 
-            # Unscoped workspace-wide tree pulls `gpl-opt`, whereas `-p aisix-server`
-            # (matching both `build-image-binary.sh` and `check-licenses.py`) excludes it:
             ws_tree = subprocess.check_output(
                 ["cargo", "tree", "--locked", "-e", "normal", "--workspace"],
                 cwd=ws,
@@ -841,7 +987,6 @@ fips = []
             ok_res = self._run_cli(ws)
             self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
 
-            # When `aisix-server` itself enables `shared-core/enable-gpl`, the checker MUST fail:
             server_manifest.write_text(
                 server_manifest.read_text(encoding="utf-8").replace(
                     'shared-core = { path = "../shared-core" }',
@@ -856,9 +1001,6 @@ fips = []
     def test_cli_disambiguates_colliding_git_and_parenthesized_path_sources(
         self,
     ) -> None:
-        """Exercises real Git-vs-Git and parenthesized-path `dep (copy)`-vs-Git
-        collisions sharing the exact same crate name and version.
-        """
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
 
@@ -922,6 +1064,7 @@ license = "GPL-3.0-only"
                 (ws / "src").mkdir(parents=True)
                 (ws / "crates/aisix-pii-wasm/src").mkdir(parents=True)
                 shutil.copyfile(_REAL_AWS_LC_FIPS_LICENSE, ws / "LICENSE-aws-lc-fips")
+                shutil.copyfile(_REAL_NOTICE, ws / "NOTICE")
                 (ws / "Cargo.toml").write_text(
                     f"""[workspace]
 resolver = "2"
@@ -966,7 +1109,6 @@ license = "Apache-2.0"
                 )
                 return self._run_cli(ws)
 
-            # 1. Runtime = MIT Git A, Dev = GPL Git B -> MUST PASS (exit 0)
             res_git_ok = run_collision_case(
                 f'git = "{git_mit_url}"', f'git = "{git_gpl_url}"'
             )
@@ -976,7 +1118,6 @@ license = "Apache-2.0"
                 f"MIT Git A runtime + GPL Git B dev failed:\n{res_git_ok.stderr}",
             )
 
-            # 2. Runtime = GPL Git B, Dev = MIT Git A -> MUST FAIL (exit 1)
             res_git_bad = run_collision_case(
                 f'git = "{git_gpl_url}"', f'git = "{git_mit_url}"'
             )
@@ -984,7 +1125,6 @@ license = "Apache-2.0"
             self.assertIn("colliding-dep@0.1.0", res_git_bad.stderr)
             self.assertIn("GPL-3.0-only", res_git_bad.stderr)
 
-            # 3. Runtime = GPL path `dep (copy)` (with parentheses!), Dev = MIT Git A -> MUST FAIL (exit 1)
             res_paren_bad = run_collision_case(
                 'path = "../dep (copy)"', f'git = "{git_mit_url}"'
             )
@@ -996,23 +1136,18 @@ license = "Apache-2.0"
             self.assertIn("colliding-dep@0.1.0", res_paren_bad.stderr)
             self.assertIn("GPL-3.0-only", res_paren_bad.stderr)
 
-            # 4. Runtime = MIT Git A, Dev = GPL path `dep (copy)` -> MUST PASS (exit 0)
             res_paren_ok = run_collision_case(
                 f'git = "{git_mit_url}"', 'path = "../dep (copy)"'
             )
             self.assertEqual(res_paren_ok.returncode, 0, res_paren_ok.stderr)
 
     def test_cli_rejects_tampered_aws_lc_fips_sys_checksum_in_cargo_lock(self) -> None:
-        """Offline local-registry CLI regression test verifying `main()` enforces
-        the pinned `Cargo.lock` archive checksum for crates.io `aws-lc-fips-sys 0.14.6`.
-        """
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             reg_dir = base / "local-reg"
             index_dir = reg_dir / "index" / "aw" / "s-"
             index_dir.mkdir(parents=True)
 
-            # Build a minimal valid `.crate` tarball for `aws-lc-fips-sys 0.14.6`
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as tf:
                 manifest_bytes = (
@@ -1054,6 +1189,7 @@ license = "Apache-2.0"
             (ws / "crates/aisix-pii-wasm/src").mkdir(parents=True)
             (ws / ".cargo").mkdir(parents=True)
             shutil.copyfile(_REAL_AWS_LC_FIPS_LICENSE, ws / "LICENSE-aws-lc-fips")
+            shutil.copyfile(_REAL_NOTICE, ws / "NOTICE")
 
             (ws / ".cargo/config.toml").write_text(
                 """[source.crates-io]
@@ -1103,9 +1239,6 @@ license = "Apache-2.0"
                 text=True,
             )
 
-            # `aws-lc-fips-sys` has canonical crates.io source, version 0.14.6, and
-            # OpenSSL license, and `LICENSE-aws-lc-fips` has exact SHA-256 — so ONLY
-            # `Cargo.lock` checksum verification on the production CLI path catches this!
             res = self._run_cli(ws)
             self.assertEqual(
                 res.returncode,
