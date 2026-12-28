@@ -329,7 +329,7 @@ pub struct Model {
 
     /// Per-token price used to rank this model as a `least_cost` routing target.
     /// It applies when `pricing_key` is omitted or matches no pricing document.
-    /// A target with no price from either source ranks last.
+    /// A target with no price from either source ranks last in its priority tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelCost>,
 
