@@ -1998,6 +1998,7 @@ enum Metering {
     Completions,
     Embeddings,
     Images,
+    Speech,
     Rerank,
     /// DashScope's native service envelope: read by its own adapter, and
     /// outside the LLM tier because no typed endpoint serves it.
@@ -2031,6 +2032,9 @@ fn metering_protocol(
     }
     if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
         return Metering::Images;
+    }
+    if path.ends_with("/audio/speech") {
+        return Metering::Speech;
     }
     match raw_shape {
         Some(RawUsageShape::Rerank) => return Metering::Rerank,
@@ -4084,6 +4088,9 @@ impl PassthroughUsage {
     /// endpoint for the metered protocol charges for the same usage. Where no
     /// typed endpoint serves it, the upstream's total counts as on chat.
     fn charged_tokens(self, metering: Metering) -> u64 {
+        if metering == Metering::Speech {
+            return 0;
+        }
         let reported_total = match metering {
             Metering::Chat
             | Metering::Embeddings
@@ -4094,6 +4101,7 @@ impl PassthroughUsage {
             | Metering::Responses
             | Metering::Completions
             | Metering::Images
+            | Metering::Speech
             | Metering::Rerank => 0,
         };
         crate::chat::cache_inclusive_total(
@@ -4202,6 +4210,7 @@ impl StreamRecord {
             Metering::Completions => Box::new(crate::completions::CompletionStreamReader::new(
                 model, request,
             )),
+            Metering::Speech => Box::new(crate::audio::SpeechStreamReader::new()),
             Metering::Embeddings
             | Metering::Images
             | Metering::Rerank
@@ -4234,6 +4243,7 @@ impl StreamRecord {
         let error = self.metering != Metering::Responses && chat_in_band_error(event).is_some();
         self.recognised |= self.reader.observe(event) && !error;
         self.ended |= event.get("type").and_then(|t| t.as_str()) == Some("message_stop")
+            || event.get("type").and_then(|t| t.as_str()) == Some("speech.audio.done")
             || crate::responses::is_terminal_response_event(event);
     }
 
@@ -4344,7 +4354,7 @@ async fn observe_buffered_response(
     body: &[u8],
     call: Option<crate::token_estimate::RelayedCall<'_>>,
 ) -> BufferedResponseObservation {
-    if metering == Metering::Opaque {
+    if matches!(metering, Metering::Opaque | Metering::Speech) {
         return BufferedResponseObservation::default();
     }
     if metering == Metering::OpaqueJson {
@@ -6515,6 +6525,10 @@ fn read_frame(
                 // labelled a usage report.
                 let report = if metering == Metering::DashscopeNative {
                     v.get("usage").and_then(|u| dashscope_native_usage(u, true))
+                } else if metering == Metering::Speech {
+                    crate::audio::speech_done_usage(&v)
+                        .as_ref()
+                        .map(PassthroughUsage::from_stats)
                 } else if usage_labelled {
                     agent_token_usage(&v)
                 } else {
@@ -12629,6 +12643,45 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             assert_eq!(record.charged_tokens, u64::from(7 + completion));
             assert!(!record.usage_estimated);
         }
+    }
+
+    #[tokio::test]
+    async fn speech_sse_passthrough_records_usage_without_charging_tpm() {
+        let req = Bytes::from_static(
+            br#"{"model":"gpt-4o-mini-tts","input":"hello","voice":"alloy","stream_format":"sse"}"#,
+        );
+        let metering = metering_protocol(detect_protocol(&req), None, "/v1/audio/speech");
+        assert_eq!(metering, Metering::Speech);
+
+        let mut record = StreamRecord::new(metering, "gpt-4o-mini-tts", &req).unwrap();
+        record.observe(&serde_json::json!({
+            "type": "speech.audio.delta",
+            "audio": "AAAA"
+        }));
+        assert!(!record.reader.reported());
+        assert!(!record.ended);
+
+        record.observe(&serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {"input_tokens": 3, "output_tokens": 38, "total_tokens": 41}
+        }));
+        assert!(record.reader.reported());
+        assert!(record.ended);
+
+        let settled = record.reader.settle(true, true);
+        assert_eq!(settled.usage.prompt_tokens, 3);
+        assert_eq!(settled.usage.completion_tokens, 38);
+        assert_eq!(settled.usage.upstream_total_tokens, 41);
+        assert_eq!(settled.usage.modality.completion_audio_tokens, Some(38));
+        assert_eq!(settled.charged_tokens, 0);
+        assert!(!settled.usage_estimated);
+        assert_eq!(
+            PassthroughUsage::from_stats(&settled.usage).charged_tokens(Metering::Speech),
+            0
+        );
+
+        // Binary buffered speech response carries no usage.
+        assert_eq!(response_usage(Metering::Speech, b"ID3\x03\x00"), None);
     }
 
     /// A null `id` or `model` costs only that field.

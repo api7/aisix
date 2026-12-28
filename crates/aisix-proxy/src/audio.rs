@@ -680,6 +680,7 @@ pub async fn speech(
             let SpeechDispatchSuccess {
                 mut response,
                 body,
+                is_event_stream,
                 length_withheld,
                 read_timeout,
                 provider,
@@ -705,11 +706,12 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
-            let relayed = relay_bytes(
+            let relayed = relay_bytes_inner(
                 body,
                 read_timeout,
                 expected_len,
                 length_withheld,
+                is_event_stream,
                 move |outcome| {
                     // A stream can outlive several config generations, so the
                     // emit reads a FRESH snapshot (#941).
@@ -737,7 +739,7 @@ pub async fn speech(
                             outcome.failure.as_ref(),
                         ),
                         started.elapsed(),
-                        &UsageStats::default(),
+                        &outcome.usage.unwrap_or_default(),
                         // TTS is billed per input character, not by the length
                         // of the audio it produced — no duration cost basis here.
                         0.0,
@@ -1237,6 +1239,35 @@ impl<F: FnOnce(StreamedTranscript)> Drop for TranscriptGuard<F> {
 pub(crate) fn relay_bytes<S, F>(
     upstream: S,
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
+    expected_len: Option<u64>,
+    length_withheld: bool,
+    on_complete: F,
+) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
+where
+    S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    F: FnOnce(StreamedTranscript) + Send + 'static,
+{
+    relay_bytes_inner(
+        upstream,
+        read_timeout,
+        expected_len,
+        length_withheld,
+        false,
+        on_complete,
+    )
+}
+
+fn observe_speech_events(observed: &mut StreamedTranscript, events: &[aisix_gateway::SseEvent]) {
+    for value in events.iter().filter_map(transcript_event_value) {
+        if let Some(usage) = speech_done_usage(&value) {
+            observed.usage = Some(usage);
+        }
+    }
+}
+
+fn relay_bytes_inner<S, F>(
+    upstream: S,
+    read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     // The `Content-Length` relayed to the caller, if any. The server stops
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
@@ -1244,6 +1275,7 @@ pub(crate) fn relay_bytes<S, F>(
     // The upstream sent a `Content-Length` that is not relayed: a stall has to
     // break the body, which no short length does for it.
     length_withheld: bool,
+    observe_speech_sse: bool,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
@@ -1260,11 +1292,28 @@ where
         let mut guard = TranscriptGuard {
             slot: Some((on_complete, StreamedTranscript::default())),
         };
+        let mut decoder = observe_speech_sse.then(|| {
+            aisix_gateway::SseDecoder::with_max_frame_bytes(
+                crate::messages::MAX_SSE_FRAME_BUF_BYTES,
+            )
+        });
         futures::pin_mut!(upstream);
         let mut relayed: u64 = 0;
         while let Some(item) = upstream.next().await {
             match &item {
                 Ok(bytes) => {
+                    if let Some(d) = decoder.as_mut() {
+                        match d.feed(bytes.as_ref()) {
+                            Ok(events) => observe_speech_events(guard.observed(), &events),
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "speech stream: no SSE frame terminator within the buffer cap;                                      dropping the parse (usage skipped)"
+                                );
+                                decoder = None;
+                            }
+                        }
+                    }
                     relayed += bytes.len() as u64;
                     if expected_len.is_some_and(|len| relayed >= len) {
                         guard.observed().reached_end = true;
@@ -1276,6 +1325,11 @@ where
                 ),
             }
             yield item.map_err(Into::into);
+        }
+        if let Some(mut d) = decoder.take() {
+            if let Ok(Some(event)) = d.finish() {
+                observe_speech_events(guard.observed(), std::slice::from_ref(&event));
+            }
         }
         let stalled = read_timeout.fired();
         if let Some(e) = &stalled {
@@ -3041,6 +3095,8 @@ struct SpeechDispatchSuccess {
     /// The upstream audio, bounded by the per-chunk read timeout and
     /// holding the key's concurrency slot until it ends.
     body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    /// Whether the upstream response is `text/event-stream` (`stream_format: "sse"`).
+    is_event_stream: bool,
     /// The upstream's `Content-Length` is not among the headers.
     length_withheld: bool,
     /// Set when `body` ended on a read timeout rather than its own end.
@@ -3435,6 +3491,7 @@ async fn speech_dispatch(
     Ok(SpeechDispatchSuccess {
         response: out,
         body,
+        is_event_stream: events,
         length_withheld: events && upstream_headers.contains_key(header::CONTENT_LENGTH),
         read_timeout,
         provider: provider_label,
@@ -3497,6 +3554,67 @@ fn extract_token_usage(body: &Value) -> Option<UsageStats> {
         upstream_total_tokens: crate::usage_attr::reported_total_tokens(Some(usage)).unwrap_or(0),
         ..UsageStats::new(input, output)
     })
+}
+
+/// Extract token usage from a `/v1/audio/speech` SSE `speech.audio.done` event.
+///
+/// Maps `input_tokens` to prompt tokens, `output_tokens` to completion tokens
+/// and `completion_audio_tokens`, and `total_tokens` to `upstream_total_tokens`.
+pub(crate) fn speech_done_usage(event: &Value) -> Option<UsageStats> {
+    if event.get("type").and_then(Value::as_str) != Some("speech.audio.done") {
+        return None;
+    }
+    let mut usage = extract_token_usage(event)?;
+    if usage.modality.completion_audio_tokens.is_none() {
+        usage.modality.completion_audio_tokens = Some(usage.completion_tokens);
+    }
+    Some(usage)
+}
+
+/// Stream reader for relayed `/v1/audio/speech` SSE responses on passthrough
+/// routes. Speech tokens are recorded for billing and observability, and do
+/// not count toward TPM.
+#[derive(Default)]
+pub(crate) struct SpeechStreamReader {
+    usage: Option<UsageStats>,
+}
+
+impl SpeechStreamReader {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for SpeechStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        if let Some(usage) = speech_done_usage(event) {
+            self.usage = Some(usage);
+            return true;
+        }
+        event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("speech.audio."))
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.is_some()
+    }
+
+    async fn count_ahead(&mut self, _delivered: bool) {}
+
+    fn settle(
+        self: Box<Self>,
+        _delivered: bool,
+        _estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        crate::token_estimate::AnswerRecord {
+            usage: self.usage.unwrap_or_default(),
+            charged_tokens: 0,
+            ..Default::default()
+        }
+    }
 }
 
 /// Audio length in seconds as the upstream reported it.
@@ -5244,6 +5362,69 @@ mod tests {
         assert_eq!(event.completion_tokens, 0);
         assert_eq!(event.model_id, "m-2");
         assert_eq!(event.inbound_protocol, "openai");
+    }
+
+    #[tokio::test]
+    async fn speech_sse_emits_token_usage_from_audio_done_event() {
+        let upstream = MockServer::builder().start().await;
+        let sse_body = concat!(
+            "event: speech.audio.delta\n",
+            "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n",
+            "event: speech.audio.done\n",
+            "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(tts_model("my-tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = build_app_with_sink(snap, tx);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"my-tts","input":"Hello","voice":"alloy","stream_format":"sse"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), 65536).await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("speech SSE must emit a UsageEvent")
+            .expect("usage_sink sender dropped");
+        assert_eq!(event.prompt_tokens, 3);
+        assert_eq!(event.completion_tokens, 38);
+        assert_eq!(event.total_tokens, 41);
+        assert_eq!(event.modality_tokens.completion_audio_tokens, Some(38));
+    }
+
+    #[test]
+    fn speech_done_usage_maps_fields_and_ignores_other_events() {
+        let done = serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {"input_tokens": 3, "output_tokens": 38, "total_tokens": 41}
+        });
+        let usage = super::speech_done_usage(&done).unwrap();
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 38);
+        assert_eq!(usage.upstream_total_tokens, 41);
+        assert_eq!(usage.modality.completion_audio_tokens, Some(38));
+
+        let delta = serde_json::json!({
+            "type": "speech.audio.delta",
+            "audio": "AAAA"
+        });
+        assert_eq!(super::speech_done_usage(&delta), None);
     }
 
     /// gpt-4o-transcribe with a non-default `response_format` can return
