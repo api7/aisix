@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { scrapeMetrics, suiteThreadPerCore, sumMetric, type MetricSample } from "../harness/index.js";
+import { scrapeMetrics, sumMetric, type MetricSample } from "../harness/index.js";
 
 // The published image, started the way it ships, on a kernel older than 6.4.
 //
@@ -107,7 +107,6 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
         "resources_file: /etc/aisix/resources.yaml",
         "proxy:",
         '  addr: "0.0.0.0:3000"',
-        ...(suiteThreadPerCore !== undefined ? [`  thread_per_core: ${suiteThreadPerCore}`] : []),
         "admin:",
         '  addr: "0.0.0.0:3001"',
         "  admin_keys: [e2e-admin-key]",

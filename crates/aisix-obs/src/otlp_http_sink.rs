@@ -218,8 +218,7 @@ impl OtlpHttpFanOut {
 
     /// Run exporter pipelines on `runtime` rather than on whichever request
     /// first sights an exporter — the gateway's control runtime, so that
-    /// under `proxy.thread_per_core` batching, encoding and delivery stay
-    /// off the workers. Called once at boot, before any exporter pipeline
+    /// batching, encoding and delivery stay off the proxy workers. Called once at boot, before any exporter pipeline
     /// starts; a later call is ignored.
     pub fn set_pipeline_runtime(&self, runtime: tokio::runtime::Handle) {
         self.inner.exporters.set_runtime(runtime);

@@ -13,10 +13,10 @@ import {
 } from "../harness/index.js";
 import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 
-// #901: under thread-per-core, an exporter's delivery pipeline is a long-lived
-// task on the control runtime, not on the worker whose request first emitted
-// an event for it. Each pipeline is one task that stays alive after its first
-// delivery, so three exporters add at least three tasks to the control runtime.
+// #901: an exporter's delivery pipeline is a long-lived task on the control
+// runtime, not on the worker whose request first emitted an event for it.
+// Each pipeline is one task that stays alive after its first delivery, so
+// three exporters add at least three tasks to the control runtime.
 
 const CALLER_PLAINTEXT = "sk-exporter-runtime-901-caller";
 const CALLER_KEY_HASH = createHash("sha256").update(CALLER_PLAINTEXT).digest("hex");
@@ -58,7 +58,7 @@ describe("exporter pipelines run on the control runtime (#901)", () => {
       }
       receivers.push(await startMockOtlp(), await startMockOtlp(), await startMockOtlp());
 
-      app = await spawnApp({ threadPerCore: true });
+      app = await spawnApp();
       const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
       for (const [i, recv] of receivers.entries()) {
         await seed.createObservabilityExporter({

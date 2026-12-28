@@ -349,7 +349,6 @@ fn router(api_base: &str, capture_content: bool) -> Router {
         expose_debug_headers: false,
         tls: None,
         listeners: Vec::new(),
-        thread_per_core: None,
         workers: None,
     };
     build_router(

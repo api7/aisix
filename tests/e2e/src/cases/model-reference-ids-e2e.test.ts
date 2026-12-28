@@ -670,10 +670,8 @@ describe("model references by resource id", () => {
     // with no attachment in force governs nothing, so `mr-beta` answers
     // 200 and the comparison below fails on a request that was never
     // screened. Gating on one of the two made that a scheduler-dependent
-    // race (it reproduced on the work-stealing leg while the
-    // thread-per-core leg passed on identical code). The gate is still a
-    // real check: if either spelling stopped failing closed it would never
-    // be satisfied and the test times out.
+    // race. The gate is still a real check: if either spelling stopped
+    // failing closed it would never be satisfied and the test times out.
     await waitConfigPropagation(async () => {
       const [a, b] = await Promise.all([
         chat("mr-alpha", "what is the weather"),

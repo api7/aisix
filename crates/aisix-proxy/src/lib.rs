@@ -1766,7 +1766,6 @@ mod tests {
             expose_debug_headers: true,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }
@@ -3008,7 +3007,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         };
         ProxyState::new(handle, hub, &cfg).without_cache()

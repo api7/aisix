@@ -759,31 +759,23 @@ pub struct ProxyConfig {
     /// request id in (AISIX-Cloud#1288).
     #[serde(default)]
     pub request_id: RequestIdConfig,
-    /// Serve the proxy from independent worker threads — each with its
-    /// own runtime, its own `SO_REUSEPORT` listener on `addr`, and its
-    /// own upstream connection pool — instead of one shared runtime
-    /// whose threads hand work to each other.
-    ///
-    /// Omitted, the default, enables it on Linux and disables it
-    /// elsewhere: the kernel spreads incoming connections across
-    /// same-port listeners on Linux, and other platforms do not.
-    /// Set `false` to serve from one shared runtime on any platform.
-    ///
-    /// A request is handled end to end on the thread that accepted it,
-    /// which removes a cross-thread handoff per request. On a small
-    /// number of client connections (fewer than about four per worker)
-    /// the kernel's per-connection spreading can leave workers unevenly
-    /// loaded; throughput at that size may be lower than with a shared
-    /// runtime.
-    ///
-    /// Applied at startup. Changing it requires a restart.
-    #[serde(default)]
-    pub thread_per_core: Option<bool>,
     /// Number of proxy worker threads.
     ///
-    /// Omitted, the default, uses the parallelism available to the
+    /// Each worker has its own runtime, its own `SO_REUSEPORT` listener on
+    /// every proxy address, and its own upstream connection pool, and
+    /// handles a request end to end on the thread that accepted it.
+    ///
+    /// Omitted, the default on Linux is the parallelism available to the
     /// process, which follows the CPU limits applied by a container
-    /// runtime, cgroup, or `taskset`. Must be at least 1.
+    /// runtime, cgroup, or `taskset`. On every other platform it is 1: only
+    /// Linux spreads incoming connections across listeners that share a
+    /// port, and elsewhere one listener typically receives them all and
+    /// further workers idle. An explicit value applies on every platform.
+    /// Must be at least 1.
+    ///
+    /// The kernel assigns whole connections, not requests, so with fewer
+    /// than about four client connections per worker the load can be uneven
+    /// across workers.
     ///
     /// Also sizes the token-estimate pool: one thread per worker, each holding
     /// one tokenizer instance per encoding it has counted with (about 17 MiB
@@ -843,21 +835,21 @@ impl ProxyConfig {
         }
     }
 
-    /// Whether the proxy serves from thread-per-core workers, resolving
-    /// the platform default when unset.
-    pub fn thread_per_core_enabled(&self) -> bool {
-        self.thread_per_core.unwrap_or(cfg!(target_os = "linux"))
-    }
-
     /// Proxy worker-thread count, resolving the default when unset.
     ///
     /// `available_parallelism` reports the CPUs this process may actually
     /// run on, so a cgroup CPU limit or a `taskset` affinity mask sizes
-    /// the pool correctly without the operator restating it here. Falls
-    /// back to 1 on the platforms that cannot report it.
+    /// the pool correctly without the operator restating it here. Only
+    /// Linux spreads connections across same-port listeners, so elsewhere
+    /// the default is a single worker.
     pub fn worker_threads(&self) -> usize {
-        self.workers
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        self.workers.unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                std::thread::available_parallelism().map_or(1, |n| n.get())
+            } else {
+                1
+            }
+        })
     }
 }
 
@@ -2785,7 +2777,7 @@ impl Config {
                 )));
             };
             // A repeated address does NOT report itself at the bind. The
-            // thread-per-core listeners set `SO_REUSEPORT`, so two entries
+            // workers' listeners set `SO_REUSEPORT`, so two entries
             // on one address co-bind happily and the kernel then hands
             // each connection to whichever entry's accept loop it picks —
             // a port that answers TLS or plaintext at random when the two
@@ -2820,9 +2812,7 @@ impl Config {
         // boot, report healthy, and refuse every connection.
         if self.proxy.workers == Some(0) {
             return Err(BootstrapError::Config(
-                "proxy.workers must be at least 1 (omit it to use the \
-                 parallelism available to the process)"
-                    .into(),
+                "proxy.workers must be at least 1 (omit it to use the default)".into(),
             ));
         }
         // The dedicated metrics listener address must be a bindable
@@ -4622,7 +4612,7 @@ admin:
 
         #[test]
         fn a_repeated_address_is_rejected_naming_both_entries() {
-            // SO_REUSEPORT lets the thread-per-core listeners co-bind a
+            // SO_REUSEPORT lets the workers' listeners co-bind a
             // repeated address, so nothing downstream of here would fail:
             // the port would just answer whichever entry's accept loop the
             // kernel picked, TLS or plaintext, per connection.
@@ -6215,11 +6205,8 @@ admin:
         assert_eq!(tls.domain_name.as_deref(), Some("etcd.aisix.cloud"));
     }
 
-    /// Serving topology is a startup decision, so every existing config
-    /// — none of which names it — has to keep loading and resolve to the
-    /// platform's answer.
     #[test]
-    fn serving_topology_defaults_to_the_platform_answer() {
+    fn proxy_workers_default_to_the_platform_answer() {
         let f = write_yaml(
             r#"
 etcd:
@@ -6232,32 +6219,22 @@ admin:
 "#,
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
-        assert_eq!(cfg.proxy.thread_per_core, None);
         assert_eq!(cfg.proxy.workers, None);
-        assert_eq!(
-            cfg.proxy.thread_per_core_enabled(),
-            cfg!(target_os = "linux"),
-            "thread-per-core is the default where the kernel spreads \
-             connections across same-port listeners, and only there"
-        );
-        assert_eq!(
-            cfg.proxy.worker_threads(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-        );
+        #[cfg(target_os = "linux")]
+        let expected = std::thread::available_parallelism().unwrap().get();
+        #[cfg(not(target_os = "linux"))]
+        let expected = 1;
+        assert_eq!(cfg.proxy.worker_threads(), expected);
     }
 
-    /// The fallback an operator reaches for when thread-per-core is the
-    /// wrong shape for their traffic. It has to win on every platform,
-    /// including the one where it is also the default.
     #[test]
-    fn explicit_serving_topology_overrides_the_platform_default() {
+    fn explicit_proxy_workers_override_the_platform_default() {
         let f = write_yaml(
             r#"
 etcd:
   endpoints: ["http://localhost:2379"]
 proxy:
   addr: "0.0.0.0:3000"
-  thread_per_core: false
   workers: 3
 admin:
   addr: "127.0.0.1:3001"
@@ -6265,8 +6242,6 @@ admin:
 "#,
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
-        assert_eq!(cfg.proxy.thread_per_core, Some(false));
-        assert!(!cfg.proxy.thread_per_core_enabled());
         assert_eq!(cfg.proxy.worker_threads(), 3);
     }
 

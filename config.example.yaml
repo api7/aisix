@@ -152,17 +152,18 @@ proxy:
   # AISIX_PROXY__REQUEST_ID__ACCEPT_HEADERS=x-aisix-request-id,x-request-id
   # request_id:
   #   accept_headers: ["x-aisix-request-id", "x-request-id"]
-  # Serve from independent worker threads, each with its own runtime,
-  # its own SO_REUSEPORT listener on addr, and its own upstream
-  # connection pool, so a request is handled end to end on the thread
-  # that accepted it. Omitted, it is on for Linux and off elsewhere.
-  # Set false to serve from one shared runtime. Applied at startup.
-  # thread_per_core: true
-  # Number of proxy worker threads. Omitted, it follows the parallelism
-  # available to the process, so a container CPU limit or a taskset
-  # affinity mask sizes it. Also sizes the token-estimate pool: one thread
-  # per worker, each holding one tokenizer instance per encoding it has
-  # counted with (about 17 MiB cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
+  # Number of proxy worker threads. Each has its own runtime, its own
+  # SO_REUSEPORT listener on every proxy address, and its own upstream
+  # connection pool, and handles a request end to end on the thread that
+  # accepted it. Omitted, on Linux it follows the parallelism available to
+  # the process, so a container CPU limit or a taskset affinity mask sizes
+  # it; on every other platform it is 1, because only Linux spreads incoming
+  # connections across listeners that share a port. An explicit value
+  # applies everywhere. The kernel assigns whole connections, so with fewer
+  # than about four client connections per worker the load can be uneven
+  # across workers. Also sizes the token-estimate pool: one thread per
+  # worker, each holding one tokenizer instance per encoding it has counted
+  # with (about 17 MiB cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
   # Applied at startup.
   # workers: 4
   # Entry-level URL rewriting: map legacy URL shapes onto AISIX endpoints

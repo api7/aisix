@@ -145,13 +145,16 @@ proxy:
   #       cert_file: "/etc/aisix/tls/proxy.crt"
   #       key_file:  "/etc/aisix/tls/proxy.key"
   #   - addr: "0.0.0.0:3000"
-  # Serving topology; on for Linux by default. A managed deployment
-  # reaches these through the environment rather than by editing this
-  # file: AISIX_PROXY__THREAD_PER_CORE, AISIX_PROXY__WORKERS. `workers`
-  # also sizes the token-estimate pool: one thread per worker, each holding
-  # one tokenizer instance per encoding it has counted with (about 17 MiB
-  # cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
-  # thread_per_core: true
+  # Number of proxy worker threads. A managed deployment reaches it through
+  # the environment rather than by editing this file: AISIX_PROXY__WORKERS.
+  # Omitted, on Linux it follows the parallelism available to the process;
+  # on every other platform it is 1, because only Linux spreads incoming
+  # connections across listeners that share a port. An explicit value
+  # applies everywhere. With fewer than about four client connections per
+  # worker the load can be uneven across workers. Also sizes the
+  # token-estimate pool: one thread per worker, each holding one tokenizer
+  # instance per encoding it has counted with (about 17 MiB cl100k, 27 MiB
+  # o200k, 39 MiB o200k_harmony).
   # workers: 4
   # Headers a caller may hand the gateway its own request id in; that id
   # then becomes the x-aisix-request-id response header, the request_id on

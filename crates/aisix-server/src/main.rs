@@ -166,14 +166,13 @@ enum CliCommand {
     },
 }
 
-/// Threads left to the control surfaces when the proxy serves from
-/// thread-per-core workers.
+/// Threads left to the control surfaces.
 ///
-/// The proxy's own runtimes belong to its workers in that mode, so this
-/// runtime is only running the etcd watch, the admin and metrics
-/// listeners, signal handling, and the background exporters. Two threads
-/// keep a config reload from stalling behind a telemetry flush without
-/// taking a core back from the workers.
+/// The proxy serves from its own thread-per-core workers, so this runtime
+/// is only running the etcd watch, the admin and metrics listeners, signal
+/// handling, and the background exporters. Two threads keep a config reload
+/// from stalling behind a telemetry flush without taking a core back from
+/// the workers.
 const CONTROL_RUNTIME_THREADS: usize = 2;
 
 /// How long the exit waits for the log queue to reach its sink.
@@ -226,23 +225,17 @@ pub fn main() -> anyhow::Result<()> {
         .config
         .expect("clap enforces --config unless a subcommand is given");
 
-    // Steps 1-2: config. Read before the runtime exists because
-    // `proxy.thread_per_core` and `proxy.workers` decide how many threads
-    // this runtime gets — and, in thread-per-core mode, that it is not
-    // the runtime serving proxy traffic at all.
+    // Steps 1-2: config.
     let cfg = Config::load_from_path(Some(&config_path))
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
     aisix_gateway::tls_policy::install_process_default(&cfg)
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all();
-    builder.worker_threads(if cfg.proxy.thread_per_core_enabled() {
-        CONTROL_RUNTIME_THREADS
-    } else {
-        cfg.proxy.worker_threads()
-    });
-    builder.build()?.block_on(async_main(cfg))
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(CONTROL_RUNTIME_THREADS)
+        .build()?
+        .block_on(async_main(cfg))
 }
 
 async fn async_main(cfg: Config) -> anyhow::Result<()> {
@@ -1271,8 +1264,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     proxy_state
         .otlp_fan_out
         .set_service_name(&cfg.observability.service_name);
-    // This is the control runtime under `proxy.thread_per_core`, and the one
-    // runtime that serves everything otherwise.
+    // This is the control runtime, not a proxy worker's.
     proxy_state
         .otlp_fan_out
         .set_pipeline_runtime(tokio::runtime::Handle::current());
@@ -1567,10 +1559,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             },
         });
     }
-    let proxy_workers = cfg
-        .proxy
-        .thread_per_core_enabled()
-        .then(|| cfg.proxy.worker_threads());
+    let proxy_workers = cfg.proxy.worker_threads();
     // Only the proxy listeners' connections are counted for the drain: it is
     // about client traffic, and folding the platform's probes into the number
     // would report a connection nobody is waiting on.
@@ -1586,18 +1575,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // backlog nobody accepts from. The admin and metrics listeners already
     // hold their addresses, so sharing one with them always fails here.
     //
-    // Overlapping proxy listeners (`0.0.0.0:P` and `127.0.0.1:P`) can share a
-    // port only through thread-per-core's `SO_REUSEPORT`. Without it their
-    // probes are held together, so the overlap fails here too.
-    let mut probes = Vec::new();
+    // Each probe is released before the next: overlapping proxy listeners
+    // (`0.0.0.0:P` and `127.0.0.1:P`) may share a port, because the workers
+    // bind with `SO_REUSEPORT`, which a probe does not set.
     for ListenerBind { addr, .. } in &proxy_binds {
-        let probe = bind_listener(*addr)
-            .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?;
-        if proxy_workers.is_none() {
-            probes.push(probe);
-        }
+        drop(
+            bind_listener(*addr)
+                .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?,
+        );
     }
-    drop(probes);
     for bind in &proxy_binds {
         if let Some(tls) = bind.tls.as_ref() {
             downstream_tls_acceptor(tls, &bind.tls_field).await?;
@@ -1622,7 +1608,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         // The proxy listeners bind only once the gate opens, so probe them
         // again with this socket in place: on a shared address it is this
         // listener that gives way. One at a time, because proxy listeners
-        // may overlap each other under thread-per-core.
+        // may overlap each other.
         let bound = bind_listener(debug_addr).and_then(|listener| {
             for bind in &proxy_binds {
                 bind_listener(bind.addr)?;
@@ -1663,11 +1649,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let gate_status = config_status.clone();
     let mut gate_cancel = cancel_rx.clone();
     let mut gate_retire = retire_rx.clone();
-    // The gate wraps the call rather than living inside `serve_http`, which
-    // both listener modes enter: `serve_http_tpc` branches off before the
-    // single-listener bind, so a gate placed further in would not cover the
-    // thread-per-core `SO_REUSEPORT` path. Left lazy so the shutdown
-    // coordinator below is spawned before the wait begins.
+    // Left lazy so the shutdown coordinator below is spawned before the wait
+    // for the first configuration begins.
     let proxy_serve = async move {
         if !await_first_config(
             &gate_status,
@@ -1704,9 +1687,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Work a request handed off to emit its usage later (a completed
     // batch's attribution) still owes that event to both usage streams, so
-    // they close only once it has finished or its bound has passed. Under
-    // `proxy.thread_per_core` the workers already waited for it before
-    // their runtimes stopped, and this returns at once.
+    // they close only once it has finished or its bound has passed. After a
+    // clean drain the workers already waited for it before their runtimes
+    // stopped, and this returns at once.
     let serving = async move {
         let served = proxy_serve.await;
         background_usage.finish_background().await;
@@ -2830,13 +2813,24 @@ struct ListenerBind {
 }
 
 /// Serve `router` on every listener in `binds`, each with its own
-/// optional TLS, until the drain ends.
+/// optional TLS, until the drain ends. This is the proxy's; the admin,
+/// metrics and debug surfaces go through [`serve_http`] instead.
 ///
 /// One router and one application state across the set, so which port a
 /// request arrived on changes nothing but the scheme — that is what lets
 /// a deployment answer HTTPS and plaintext HTTP at the same time
-/// (`proxy.listeners`, AISIX-Cloud#1662). The admin, metrics and debug
-/// surfaces go through [`serve_http`] instead.
+/// (`proxy.listeners`, AISIX-Cloud#1662).
+///
+/// Serving is thread-per-core: `workers` independent threads, each with its
+/// own runtime and its own `SO_REUSEPORT` listener on every address. A
+/// connection is accepted, read, dispatched, and answered on one thread,
+/// and the upstream call it makes runs on that thread's own connection pool
+/// (see `upstream_tls::mark_worker_thread`), so a request costs no
+/// cross-thread handoff, wakeup or context switch.
+///
+/// The kernel decides which listener gets each connection, hashing the
+/// 4-tuple. That spreads evenly across many client connections and
+/// unevenly across few.
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -2844,7 +2838,7 @@ async fn serve_listeners(
     idle_timeout: Option<Duration>,
     shutdown: ShutdownWatch,
     label: &'static str,
-    workers: Option<usize>,
+    workers: usize,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
     proxy_protocol: Option<ProxyProtocolTrust>,
 ) -> anyhow::Result<()> {
@@ -2859,49 +2853,110 @@ async fn serve_listeners(
         resolved.push((bind.addr, tls));
     }
 
-    // Thread-per-core serving is the proxy's; the admin and metrics
-    // surfaces are control traffic and keep their single listener.
-    if let Some(workers) = workers {
-        return serve_http_tpc(
-            resolved,
-            router,
-            idle_timeout,
-            shutdown,
-            label,
-            workers,
-            drain,
-            proxy_protocol,
-        )
-        .await;
+    // An address someone else already holds has to stay a loud boot
+    // failure. Every socket on a `SO_REUSEPORT` address has to set the
+    // option, so a socket that does not set it fails to bind exactly
+    // when something else is there — which is the check the worker
+    // sockets below deliberately give up, since they must co-bind with
+    // each other. Without this a second gateway would start silently
+    // and split traffic with the first.
+    for (addr, _) in &resolved {
+        drop(
+            std::net::TcpListener::bind(addr)
+                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?,
+        );
     }
 
-    // Bound before any of them starts accepting, so a bind failure on the
-    // second listener still aborts startup rather than leaving the gateway
-    // serving on fewer ports than it reported.
-    let mut listeners = Vec::with_capacity(resolved.len());
-    for (addr, tls) in resolved {
-        let listener = bind_listener(addr)
-            .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-        log_listening(addr, label, tls.is_some());
-        listeners.push((listener, tls));
+    // Every listener is bound before any worker spawns, so a bind
+    // failure — fd exhaustion on the last socket included — aborts
+    // startup before a single connection is accepted. A worker gets one
+    // socket per configured address, so the worker count is the thread
+    // count whatever the listener set is, and the kernel still spreads each
+    // address's connections across the workers.
+    let mut per_worker: Vec<Vec<WorkerListener>> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let mut mine = Vec::with_capacity(resolved.len());
+        for (addr, tls) in &resolved {
+            let listener = bind_reuseport_listener(*addr)
+                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
+            mine.push(WorkerListener {
+                addr: *addr,
+                listener,
+                tls: tls.clone(),
+            });
+        }
+        per_worker.push(mine);
     }
 
-    // Each listener runs the same accept loop the single one always did,
-    // on its own task — the shape the admin listener has had all along.
-    let mut serving = tokio::task::JoinSet::new();
-    for (listener, tls) in listeners {
-        serving.spawn(accept_loop(
-            listener,
-            router.clone(),
-            tls,
-            idle_timeout,
-            shutdown.clone(),
-            label,
-            drain.clone(),
-            proxy_protocol.clone(),
-        ));
+    // One slot per worker so no worker blocks reporting its exit.
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
+    let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+    for (worker, listeners) in per_worker.into_iter().enumerate() {
+        let router = router.clone();
+        let shutdown = shutdown.clone();
+        let exit_tx = exit_tx.clone();
+        let all_served = all_served.clone();
+        // Every worker raises and lowers the same process-wide count, so
+        // the drain heartbeat reports the listener as a whole rather than
+        // whichever worker happened to accept.
+        let drain = drain.clone();
+        let proxy_protocol = proxy_protocol.clone();
+        std::thread::Builder::new()
+            // Tells the workers in `ps -T` / `top -H` from the control
+            // runtime's `tokio-rt-worker` threads.
+            .name(format!("tpc-{worker}"))
+            .spawn(move || {
+                let mut exit = WorkerExit {
+                    tx: exit_tx,
+                    worker,
+                    outcome: None,
+                };
+                exit.outcome = Some(run_tpc_worker(
+                    listeners,
+                    router,
+                    idle_timeout,
+                    shutdown,
+                    label,
+                    worker,
+                    drain,
+                    proxy_protocol,
+                    all_served,
+                ));
+            })?;
     }
-    join_listeners(serving, label).await
+    // Only the workers hold senders from here, so a `RecvError` means
+    // every worker is gone.
+    drop(exit_tx);
+
+    // A graceful shutdown ends the workers together, but each drains its
+    // own connections on its own clock — an idle worker is done at once
+    // while a sibling may hold an in-flight stream for minutes. A done
+    // worker waits for the slowest before it drops its runtime (see
+    // `run_tpc_worker`), and this waits for every worker, so the fastest
+    // drain cannot end the process under the slowest. Everything else
+    // stays immediately fatal: an accept loop failing, a panic unwinding,
+    // or a worker stopping without a shutdown signal has to bring the
+    // process down rather than leave it serving on fewer listeners than
+    // it reported binding.
+    let shutdown_seen = shutdown.cancel;
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..workers {
+            match exit_rx.recv() {
+                Ok(Ok(())) if *shutdown_seen.borrow() => {}
+                Ok(Ok(())) => {
+                    return Err(anyhow::anyhow!(
+                        "a proxy worker stopped serving without a shutdown signal"
+                    ));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(anyhow::anyhow!("a proxy worker exited without reporting"));
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// Wait for every listener task, surfacing the FIRST failure rather than
@@ -3041,10 +3096,9 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
 ///
-/// The single accept path for every listener the gateway binds — both
-/// serving modes, TLS and plaintext, proxy and control surfaces. The
-/// per-listener differences are all parameters, so a rule proved on one
-/// listener holds on all of them.
+/// The single accept path for every listener the gateway binds — TLS and
+/// plaintext, proxy and control surfaces. The per-listener differences are
+/// all parameters, so a rule proved on one listener holds on all of them.
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: std::net::TcpListener,
@@ -3302,8 +3356,8 @@ async fn accept_loop(
     // A connection that upgraded ends its task at the 101, but its session
     // is still in flight (a Realtime WebSocket holds a drain guard until
     // it closes). The drain's own wait is over by now, so this one is what
-    // keeps the listener — and in thread-per-core mode the worker runtime
-    // the session runs on — up until such a session opened after the
+    // keeps the listener — and, on the proxy, the worker runtime the
+    // session runs on — up until such a session opened after the
     // drain ended has finished.
     if let Some(drain) = drain {
         while drain.in_flight() > 0 {
@@ -3460,140 +3514,6 @@ async fn serve_connection<I, S>(
     }
 }
 
-/// Serve from `workers` independent threads, each with its own runtime
-/// and its own `SO_REUSEPORT` listener on the same address.
-///
-/// A connection is accepted, read, dispatched, and answered on one
-/// thread, and the upstream call it makes runs on that thread's own
-/// connection pool (see `upstream_tls::mark_worker_thread`). That is the
-/// point of the mode: the shared runtime hands a request between threads
-/// roughly once per request — first when a worker steals the task, again
-/// when the upstream response lands on whichever thread happens to own
-/// that connection — and each handoff costs a wakeup and a context
-/// switch. Here there are none.
-///
-/// The kernel decides which listener gets each connection, hashing the
-/// 4-tuple. That spreads evenly across many client connections and
-/// unevenly across few, which is why the mode is documented as a
-/// throughput setting rather than a latency one.
-#[allow(clippy::too_many_arguments)]
-async fn serve_http_tpc(
-    binds: Vec<(std::net::SocketAddr, Option<tokio_rustls::TlsAcceptor>)>,
-    router: axum::Router,
-    idle_timeout: Option<Duration>,
-    shutdown: ShutdownWatch,
-    label: &'static str,
-    workers: usize,
-    drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
-    proxy_protocol: Option<ProxyProtocolTrust>,
-) -> anyhow::Result<()> {
-    // An address someone else already holds has to stay a loud boot
-    // failure. Every socket on a `SO_REUSEPORT` address has to set the
-    // option, so a socket that does not set it fails to bind exactly
-    // when something else is there — which is the check the worker
-    // sockets below deliberately give up, since they must co-bind with
-    // each other. Without this a second gateway would start silently
-    // and split traffic with the first.
-    for (addr, _) in &binds {
-        drop(
-            std::net::TcpListener::bind(addr)
-                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?,
-        );
-    }
-
-    // Every listener is bound before any worker spawns, so a bind
-    // failure — fd exhaustion on the last socket included — aborts
-    // startup before a single connection is accepted, exactly as the
-    // single listener does. A worker gets one socket per configured
-    // address, so the worker count is the thread count whatever the
-    // listener set is, and the kernel still spreads each address's
-    // connections across the workers.
-    let mut per_worker: Vec<Vec<WorkerListener>> = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let mut mine = Vec::with_capacity(binds.len());
-        for (addr, tls) in &binds {
-            let listener = bind_reuseport_listener(*addr)
-                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-            mine.push(WorkerListener {
-                addr: *addr,
-                listener,
-                tls: tls.clone(),
-            });
-        }
-        per_worker.push(mine);
-    }
-
-    // One slot per worker so no worker blocks reporting its exit.
-    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
-    let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
-    for (worker, listeners) in per_worker.into_iter().enumerate() {
-        let router = router.clone();
-        let shutdown = shutdown.clone();
-        let exit_tx = exit_tx.clone();
-        let all_served = all_served.clone();
-        // Every worker raises and lowers the same process-wide count, so
-        // the drain heartbeat reports the listener as a whole rather than
-        // whichever worker happened to accept.
-        let drain = drain.clone();
-        let proxy_protocol = proxy_protocol.clone();
-        std::thread::Builder::new()
-            // Names the mode in `ps -T` / `top -H`: `tpc-N` here,
-            // tokio's own `tokio-rt-worker` on the shared runtime.
-            .name(format!("tpc-{worker}"))
-            .spawn(move || {
-                let mut exit = WorkerExit {
-                    tx: exit_tx,
-                    worker,
-                    outcome: None,
-                };
-                exit.outcome = Some(run_tpc_worker(
-                    listeners,
-                    router,
-                    idle_timeout,
-                    shutdown,
-                    label,
-                    worker,
-                    drain,
-                    proxy_protocol,
-                    all_served,
-                ));
-            })?;
-    }
-    // Only the workers hold senders from here, so a `RecvError` means
-    // every worker is gone.
-    drop(exit_tx);
-
-    // A graceful shutdown ends the workers together, but each drains its
-    // own connections on its own clock — an idle worker is done at once
-    // while a sibling may hold an in-flight stream for minutes. A done
-    // worker waits for the slowest before it drops its runtime (see
-    // `run_tpc_worker`), and this waits for every worker, so the fastest
-    // drain cannot end the process under the slowest. Everything else
-    // stays immediately fatal: an accept loop failing, a panic unwinding,
-    // or a worker stopping without a shutdown signal has to bring the
-    // process down rather than leave it serving on fewer listeners than
-    // it reported binding.
-    let shutdown_seen = shutdown.cancel;
-    tokio::task::spawn_blocking(move || {
-        for _ in 0..workers {
-            match exit_rx.recv() {
-                Ok(Ok(())) if *shutdown_seen.borrow() => {}
-                Ok(Ok(())) => {
-                    return Err(anyhow::anyhow!(
-                        "a proxy worker stopped serving without a shutdown signal"
-                    ));
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(anyhow::anyhow!("a proxy worker exited without reporting"));
-                }
-            }
-        }
-        Ok(())
-    })
-    .await?
-}
-
 /// Reports a worker's exit exactly once, including when a panic unwinds
 /// out of it and there is no return value to send.
 struct WorkerExit {
@@ -3739,19 +3659,9 @@ fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpLis
 /// address has to set it, which is why this cannot go through
 /// `TcpListener::bind`.
 fn bind_reuseport_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    #[cfg(not(unix))]
-    return Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "thread-per-core serving needs SO_REUSEPORT, which this platform \
-         does not have; set proxy.thread_per_core: false",
-    ));
-
-    #[cfg(unix)]
-    {
-        let socket = listener_socket(addr)?;
-        socket.set_reuse_port(true)?;
-        bind_and_listen(socket, addr)
-    }
+    let socket = listener_socket(addr)?;
+    socket.set_reuse_port(true)?;
+    bind_and_listen(socket, addr)
 }
 
 /// How often the drain loop re-reads the in-flight count once the
@@ -5504,7 +5414,6 @@ managed:
                         listeners: Vec::new(),
                         real_ip: Default::default(),
                         request_id: Default::default(),
-                        thread_per_core: None,
                         workers: None,
                         url_rewrites: Vec::new(),
                         expose_debug_headers: false,
