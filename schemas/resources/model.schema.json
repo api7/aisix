@@ -383,16 +383,16 @@
     },
     "ModelCost": {
       "additionalProperties": false,
-      "description": "Per-token price. Both values are per 1,000 tokens, in the organization's currency.",
+      "description": "Per-token price, used to rank routing targets by cost. Both values are per 1,000 tokens and must be in the same currency as every other price they are ranked against, including the pricing documents that the environment's models refer to.",
       "properties": {
         "input_per_1k": {
-          "description": "Prompt token price per 1,000 tokens, in the organization's currency.",
+          "description": "Prompt token price per 1,000 tokens.",
           "format": "double",
           "minimum": 0.0,
           "type": "number"
         },
         "output_per_1k": {
-          "description": "Completion token price per 1,000 tokens, in the organization's currency.",
+          "description": "Completion token price per 1,000 tokens.",
           "format": "double",
           "minimum": 0.0,
           "type": "number"
