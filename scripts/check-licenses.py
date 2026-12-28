@@ -8,13 +8,14 @@ Evaluates active non-dev build graphs (using `cargo tree --locked -e normal,buil
 3. Browser PII WebAssembly module build graph (`aisix-pii-wasm`)
 
 Excludes `dev-dependencies`, dev-only feature activations, and excluded `bench/`
-workspaces. Also verifies `LICENSE-aws-lc-fips` matches the locked
-`aws-lc-fips-sys` version and contains all required upstream license sections.
+workspaces. Also verifies `LICENSE-aws-lc-fips` matches the exact SHA-256 and
+required sections of locked crates.io `aws-lc-fips-sys 0.14.6`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,11 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 PERMITTED_LICENSES: frozenset[str] = frozenset(
     {
@@ -43,9 +49,114 @@ PERMITTED_LICENSES: frozenset[str] = frozenset(
     }
 )
 
+# Curated SPDX license identifier registry used to validate every branch of
+# compound `OR` / `AND` expressions so bogus tokens like `MIT OR NotAnSPDXLicense`
+# fail closed instead of short-circuiting past an invalid branch.
+KNOWN_SPDX_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        # Approved permissive base identifiers:
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "0BSD",
+        "MIT-0",
+        "Zlib",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "CDLA-Permissive-2.0",
+        "BSL-1.0",
+        "Unlicense",
+        "CC0-1.0",
+        # Scoped FIPS cryptographic exception identifier:
+        "OpenSSL",
+        # Standard SPDX identifiers (recognized for syntax validation, then
+        # evaluated against PERMITTED_LICENSES by policy):
+        "Apache-1.0",
+        "Apache-1.1",
+        "BSD-1-Clause",
+        "BSD-2-Clause-Patent",
+        "BSD-2-Clause-Views",
+        "BSD-3-Clause-Clear",
+        "BSD-3-Clause-No-Nuclear-License",
+        "BSD-4-Clause",
+        "MPL-1.1",
+        "MPL-2.0",
+        "MPL-2.0-no-copyleft-exception",
+        "GPL-1.0-only",
+        "GPL-1.0-or-later",
+        "GPL-2.0",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0",
+        "GPL-3.0-only",
+        "GPL-3.0-or-later",
+        "LGPL-2.0",
+        "LGPL-2.0-only",
+        "LGPL-2.0-or-later",
+        "LGPL-2.1",
+        "LGPL-2.1-only",
+        "LGPL-2.1-or-later",
+        "LGPL-3.0",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+        "AGPL-3.0",
+        "AGPL-3.0-only",
+        "AGPL-3.0-or-later",
+        "SSPL-1.0",
+        "BUSL-1.1",
+        "EPL-1.0",
+        "EPL-2.0",
+        "CPL-1.0",
+        "CDDL-1.0",
+        "CDDL-1.1",
+        "EUPL-1.1",
+        "EUPL-1.2",
+        "OSL-3.0",
+        "Artistic-1.0",
+        "Artistic-2.0",
+        "PSF-2.0",
+        "Python-2.0",
+        "PostgreSQL",
+        "OFL-1.1",
+        "BlueOak-1.0.0",
+        "WTFPL",
+        "FTL",
+        "Libpng",
+        "NCSA",
+        "MulanPSL-2.0",
+        "CC-BY-3.0",
+        "CC-BY-4.0",
+        "CC-BY-SA-3.0",
+        "CC-BY-SA-4.0",
+        "CC-BY-NC-4.0",
+        "CC-BY-ND-4.0",
+    }
+)
+
+KNOWN_SPDX_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "LLVM-exception",
+        "Classpath-exception-2.0",
+        "GCC-exception-3.1",
+        "Autoconf-exception-2.0",
+        "Bison-exception-2.2",
+        "Font-exception-2.0",
+        "Linux-syscall-note",
+    }
+)
+
 FIPS_OPENSSL_PACKAGE = "aws-lc-fips-sys"
 EXPECTED_AWS_LC_FIPS_SYS_VERSION = "0.14.6"
+EXPECTED_AWS_LC_FIPS_SYS_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+EXPECTED_AWS_LC_FIPS_SYS_CHECKSUM = (
+    "708c33c9f830c40f2960065e1aaf8ffb6876b9a1fbf1d16fbbeb6be6aa9dcbfd"
+)
 AWS_LC_FIPS_LICENSE_FILENAME = "LICENSE-aws-lc-fips"
+EXPECTED_AWS_LC_FIPS_LICENSE_SHA256 = (
+    "5df09a98cac8843239a4d8f48a85089de6b68ed106612afcd2aa37a6453c2e3f"
+)
 REQUIRED_AWS_LC_FIPS_SECTIONS: tuple[str, ...] = (
     "OpenSSL License",
     "This product includes software developed by the OpenSSL Project",
@@ -53,6 +164,7 @@ REQUIRED_AWS_LC_FIPS_SECTIONS: tuple[str, ...] = (
     "This product includes cryptographic software written by Eric Young",
     "ISC license",
     "third_party/fiat carries the MIT license",
+    "third_party/jitterentropy is distributed under the 3-Clause BSD",
     "Apache 2.0 license",
 )
 
@@ -63,6 +175,7 @@ UNASSERTED_TOKENS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"\s*(\(|\)|/|[A-Za-z0-9.\-]+\+?)\s*")
 _CARGO_TREE_LINE_RE = re.compile(r"^([A-Za-z0-9_\-]+)\s+v(\S+)(?:\s+(.*))?$")
 _CARGO_TREE_PATH_RE = re.compile(r"\((/[^()]+)\)")
+_LOCK_KV_RE = re.compile(r'^([A-Za-z0-9_\-]+)\s*=\s*"([^"]*)"\s*$')
 
 
 class LicenseParseError(ValueError):
@@ -113,7 +226,7 @@ class _Parser:
 
     def _parse_or(self) -> bool:
         # Eagerly evaluate all branches so unasserted/invalid tokens on any branch
-        # (e.g. "MIT OR NOASSERTION" or "MIT OR NONE") fail closed immediately.
+        # (e.g. "MIT OR NOASSERTION+", "MIT OR NotAnSPDXLicense") fail closed.
         results = [self._parse_and()]
         while self._peek() in ("OR", "/"):
             self._next()
@@ -139,16 +252,24 @@ class _Parser:
             return val
         if tok in (")", "AND", "OR", "/", "WITH"):
             raise LicenseParseError(f"unexpected operator or delimiter {tok!r}")
-        if tok.upper() in UNASSERTED_TOKENS:
+        base_id = tok.rstrip("+")
+        if not base_id or base_id.upper() in UNASSERTED_TOKENS:
             raise LicenseParseError(f"unasserted license token {tok!r}")
+        if base_id not in KNOWN_SPDX_IDENTIFIERS:
+            raise LicenseParseError(f"unknown SPDX license identifier {tok!r}")
         atom = tok
         if self._peek() == "WITH":
             self._next()
             exc = self._next()
             if exc in ("(", ")", "AND", "OR", "/", "WITH"):
                 raise LicenseParseError(f"invalid exception identifier {exc!r} after 'WITH'")
-            if exc.upper() in UNASSERTED_TOKENS:
+            exc_base = exc.rstrip("+")
+            if not exc_base or exc_base.upper() in UNASSERTED_TOKENS:
                 raise LicenseParseError(f"unasserted exception token {exc!r}")
+            if exc not in KNOWN_SPDX_EXCEPTIONS:
+                raise LicenseParseError(
+                    f"unknown SPDX exception identifier {exc!r} after 'WITH'"
+                )
             atom = f"{atom} WITH {exc}"
         return self._allow_atom(atom)
 
@@ -158,18 +279,26 @@ def is_license_permitted(
     license_expr: str | None,
     *,
     fips_graph: bool = False,
+    package_version: str | None = None,
+    package_source: str | None = None,
 ) -> tuple[bool, str]:
     """Evaluate whether `license_expr` is permitted for `package_name`."""
     if license_expr is None or not license_expr.strip():
         return False, "missing license metadata"
     stripped = license_expr.strip()
-    if stripped.upper() in UNASSERTED_TOKENS:
+    if stripped.rstrip("+").upper() in UNASSERTED_TOKENS:
         return False, f"unasserted license {stripped!r}"
 
     def allow_atom(atom: str) -> bool:
         if atom in PERMITTED_LICENSES:
             return True
-        if atom == "OpenSSL" and fips_graph and package_name == FIPS_OPENSSL_PACKAGE:
+        if (
+            atom == "OpenSSL"
+            and fips_graph
+            and package_name == FIPS_OPENSSL_PACKAGE
+            and package_version == EXPECTED_AWS_LC_FIPS_SYS_VERSION
+            and package_source == EXPECTED_AWS_LC_FIPS_SYS_SOURCE
+        ):
             return True
         return False
 
@@ -286,20 +415,27 @@ def collect_runtime_packages(
             by_name_ver.setdefault((pkg["name"], pkg["version"]), []).append(pkg)
 
         selected_by_id: dict[str, dict] = {}
-        for name, version, pkg_dir in sorted(active_packages):
+        for name, version, pkg_dir in sorted(
+            active_packages, key=lambda item: (item[0], item[1], item[2] or "")
+        ):
             candidates = by_name_ver.get((name, version), [])
             if not candidates:
                 raise RuntimeError(
                     f"package {name}@{version} from cargo tree missing in cargo metadata"
                 )
-            if pkg_dir is not None and len(candidates) > 1:
-                matched = [
-                    c
-                    for c in candidates
-                    if str(Path(c["manifest_path"]).resolve().parent) == pkg_dir
-                ]
-                if matched:
-                    candidates = matched
+            if len(candidates) > 1:
+                if pkg_dir is not None:
+                    matched = [
+                        c
+                        for c in candidates
+                        if str(Path(c["manifest_path"]).resolve().parent) == pkg_dir
+                    ]
+                    if matched:
+                        candidates = matched
+                else:
+                    non_path = [c for c in candidates if c.get("source") is not None]
+                    if non_path:
+                        candidates = non_path
             for pkg in candidates:
                 selected_by_id[pkg["id"]] = pkg
         visited_pkgs = [selected_by_id[pid] for pid in sorted(selected_by_id)]
@@ -334,24 +470,105 @@ def collect_runtime_packages(
     return result
 
 
+def parse_cargo_lock_packages(lock_path: Path) -> list[dict[str, str]]:
+    """Parse `[[package]]` entries from `Cargo.lock`."""
+    raw = lock_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        parsed = tomllib.loads(raw)
+        entries = parsed.get("package", [])
+        return [
+            {
+                k: str(v)
+                for k, v in entry.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            for entry in entries
+            if isinstance(entry, dict)
+        ]
+
+    packages: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if line == "[[package]]":
+            if current is not None:
+                packages.append(current)
+            current = {}
+            continue
+        if line.startswith("[") and current is not None:
+            packages.append(current)
+            current = None
+            continue
+        if current is not None:
+            kv = _LOCK_KV_RE.match(line)
+            if kv:
+                current[kv.group(1)] = kv.group(2)
+    if current is not None:
+        packages.append(current)
+    return packages
+
+
 def verify_aws_lc_fips_license_file(
     repo_root: Path,
     packages: list[dict],
     *,
     expected_version: str = EXPECTED_AWS_LC_FIPS_SYS_VERSION,
+    expected_source: str = EXPECTED_AWS_LC_FIPS_SYS_SOURCE,
+    expected_checksum: str = EXPECTED_AWS_LC_FIPS_SYS_CHECKSUM,
+    expected_sha256: str = EXPECTED_AWS_LC_FIPS_LICENSE_SHA256,
+    require_license_file: bool = False,
 ) -> list[str]:
-    """Verify `LICENSE-aws-lc-fips` exists, is complete, and matches locked version."""
+    """Verify `LICENSE-aws-lc-fips` SHA-256 and `aws-lc-fips-sys` version/source/checksum."""
     violations: list[str] = []
     fips_pkgs = [pkg for pkg in packages if pkg["name"] == FIPS_OPENSSL_PACKAGE]
-    if not fips_pkgs:
+    if not fips_pkgs and not require_license_file:
         return violations
 
     for pkg in fips_pkgs:
-        if pkg["version"] != expected_version:
+        if pkg.get("version") != expected_version:
             violations.append(
-                f"{FIPS_OPENSSL_PACKAGE}@{pkg['version']}: version drifted from "
+                f"{FIPS_OPENSSL_PACKAGE}@{pkg.get('version')}: version drifted from "
                 f"reviewed {expected_version!r}; refresh and re-verify {AWS_LC_FIPS_LICENSE_FILENAME}"
             )
+        if pkg.get("source") != expected_source:
+            violations.append(
+                f"{FIPS_OPENSSL_PACKAGE}@{pkg.get('version')}: untrusted source "
+                f"{pkg.get('source')!r}; expected {expected_source!r}"
+            )
+
+    lock_path = repo_root / "Cargo.lock"
+    if fips_pkgs and lock_path.is_file():
+        try:
+            lock_pkgs = parse_cargo_lock_packages(lock_path)
+        except Exception as exc:
+            violations.append(f"failed to parse Cargo.lock: {exc}")
+            lock_pkgs = []
+        else:
+            matching_lock = [
+                entry
+                for entry in lock_pkgs
+                if entry.get("name") == FIPS_OPENSSL_PACKAGE
+            ]
+            if not matching_lock:
+                violations.append(
+                    f"Cargo.lock is missing [[package]] entry for {FIPS_OPENSSL_PACKAGE}"
+                )
+            for entry in matching_lock:
+                ver = entry.get("version")
+                src = entry.get("source")
+                cksum = entry.get("checksum")
+                if ver != expected_version:
+                    violations.append(
+                        f"Cargo.lock {FIPS_OPENSSL_PACKAGE} version {ver!r} != {expected_version!r}"
+                    )
+                if src != expected_source:
+                    violations.append(
+                        f"Cargo.lock {FIPS_OPENSSL_PACKAGE} source {src!r} != {expected_source!r}"
+                    )
+                if cksum != expected_checksum:
+                    violations.append(
+                        f"Cargo.lock {FIPS_OPENSSL_PACKAGE} checksum {cksum!r} != {expected_checksum!r}"
+                    )
 
     lic_path = repo_root / AWS_LC_FIPS_LICENSE_FILENAME
     if not lic_path.is_file():
@@ -360,7 +577,8 @@ def verify_aws_lc_fips_license_file(
         )
         return violations
 
-    content = lic_path.read_text(encoding="utf-8", errors="replace")
+    raw_bytes = lic_path.read_bytes()
+    content = raw_bytes.decode("utf-8", errors="replace")
     if not content.strip():
         violations.append(f"{AWS_LC_FIPS_LICENSE_FILENAME} is empty")
         return violations
@@ -370,6 +588,12 @@ def verify_aws_lc_fips_license_file(
             violations.append(
                 f"{AWS_LC_FIPS_LICENSE_FILENAME} is incomplete: missing section/notice {marker!r}"
             )
+
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        violations.append(
+            f"{AWS_LC_FIPS_LICENSE_FILENAME} SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        )
     return violations
 
 
@@ -380,6 +604,7 @@ def evaluate_metadata(
     fips_graph: bool,
     root_name: str = "aisix-server",
     active_packages: set[tuple[str, str, str | None]] | None = None,
+    require_fips_license_file: bool = False,
 ) -> list[str]:
     """Validate all runtime packages reachable from `root_name`."""
     workspace_ids = set(metadata.get("workspace_members", []))
@@ -401,7 +626,13 @@ def evaluate_metadata(
                     f"{name}@{version} (workspace): expected license 'Apache-2.0', got {lic!r}"
                 )
             continue
-        ok, reason = is_license_permitted(name, lic, fips_graph=fips_graph)
+        ok, reason = is_license_permitted(
+            name,
+            lic,
+            fips_graph=fips_graph,
+            package_version=version,
+            package_source=pkg.get("source"),
+        )
         if not ok:
             lic_file = pkg.get("license_file")
             if lic_file and not (lic and lic.strip()):
@@ -409,7 +640,13 @@ def evaluate_metadata(
             violations.append(f"{name}@{version}: {reason}")
 
     if fips_graph:
-        violations.extend(verify_aws_lc_fips_license_file(repo_root, packages))
+        violations.extend(
+            verify_aws_lc_fips_license_file(
+                repo_root,
+                packages,
+                require_license_file=require_fips_license_file,
+            )
+        )
 
     return violations
 
@@ -488,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             fips_graph=fips_graph,
             root_name=root_name,
             active_packages=active,
+            require_fips_license_file=fips_graph,
         )
         if violations:
             for v in violations:

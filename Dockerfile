@@ -68,6 +68,7 @@ RUN --mount=type=bind,source=bin,target=/mnt/bin \
     && /usr/local/bin/aisix --version \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/aisix \
     && mkdir -p /usr/share/licenses/aisix /usr/local/share/aisix \
+    && chmod 0755 /usr/share/licenses /usr/share/licenses/aisix /usr/local/share/aisix \
     && if [ -f "/mnt/bin/pgo-verified-${TARGETARCH}.json" ]; then \
          install -m 0644 "/mnt/bin/pgo-verified-${TARGETARCH}.json" /usr/local/share/aisix/pgo-verified.json; \
        fi \

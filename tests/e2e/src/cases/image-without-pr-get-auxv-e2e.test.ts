@@ -67,6 +67,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     await mkdir(join(context, "bin"), { recursive: true });
     await mkdir(join(context, "docker"));
     await copyFile(join(REPO_ROOT, "Dockerfile"), join(context, "Dockerfile"));
+    await copyFile(join(REPO_ROOT, ".dockerignore"), join(context, ".dockerignore"));
     await copyFile(join(REPO_ROOT, "LICENSE"), join(context, "LICENSE"));
     await copyFile(join(REPO_ROOT, "NOTICE"), join(context, "NOTICE"));
     await copyFile(join(REPO_ROOT, "LICENSE-aws-lc-fips"), join(context, "LICENSE-aws-lc-fips"));
