@@ -33,7 +33,9 @@ import {
 
 const CALLER = "sk-segment-kinds-tool-arguments";
 const TOOL = "lookup_order";
-const NUMBER = 4711;
+// Long enough not to turn up by chance in the ids and timestamps that the
+// gateway puts into its answers.
+const NUMBER = 471147114711;
 const ARGS = JSON.stringify({ note: "ask jane\nnow", account_ref: NUMBER });
 const MASKED_ARGS = { note: "ask [X]\nnow", account_ref: NUMBER };
 const FILLER = "word ".repeat(60_000);
@@ -568,7 +570,7 @@ describe.concurrent("text-by-text guardrails read tool-call arguments", () => {
         if (surface.name === "responses-count") return;
         const upstreamBody = sent.get(model)!;
         expect(upstreamBody).toContain(TOOL);
-        expect(upstreamBody).toMatch(/account_ref\\?":4711/);
+        expect(upstreamBody).toMatch(new RegExp(`account_ref\\\\?":${NUMBER}`));
         expect(upstreamBody.includes("jane")).toBe(row.rule !== "mask-string");
         expect(upstreamBody.includes("[X]")).toBe(row.rule === "mask-string");
       });

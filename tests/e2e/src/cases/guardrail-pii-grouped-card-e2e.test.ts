@@ -322,7 +322,8 @@ describe("bank_card recognises grouped numbers and values touching CJK text", ()
     const wire = await res.text();
     expect(res.status).toBe(200);
     expect(streamedText(wire)).toBe(`the card is ${MASKED} on file`);
-    expect(wire).not.toContain(digits);
+    // Every chunk carries the current time, which can contain these digits.
+    expect(wire.replace(/"created":\d+/g, "")).not.toContain(digits);
   });
 
   test.for([
