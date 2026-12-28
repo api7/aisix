@@ -2,14 +2,16 @@
 """Fail-closed SPDX license compliance check for the AISIX gateway build graphs.
 
 Evaluates active non-dev build graphs (using `cargo tree --locked -e normal,build
---target all` paired with `cargo metadata --format-version 1 --locked`) across:
-1. Default runtime build graph (`aisix-server` / `--bin aisix`)
-2. FIPS runtime build graph (`--features aisix-server/fips`)
-3. Browser PII WebAssembly module build graph (`aisix-pii-wasm`)
+--no-dedupe` scoped to shipped target triples and paired 1-to-1 with
+`cargo metadata --format-version 1 --locked`) across:
+1. Default Linux gateway build graph (`-p aisix-server --bin aisix` on x86_64/aarch64 Linux)
+2. FIPS Linux gateway build graph (`-p aisix-server --bin aisix --features aisix-server/fips`)
+3. Browser PII WebAssembly module build graph (`-p aisix-pii-wasm` on `wasm32-unknown-unknown`)
 
-Excludes `dev-dependencies`, dev-only feature activations, and excluded `bench/`
-workspaces. Also verifies `LICENSE-aws-lc-fips` matches the exact SHA-256 and
-required sections of locked crates.io `aws-lc-fips-sys 0.14.6`.
+Excludes `dev-dependencies`, dev-only feature activations, non-shipped OS target
+branches, and excluded `bench/` workspaces. Also verifies `LICENSE-aws-lc-fips`
+matches the exact SHA-256 and required sections of locked crates.io
+`aws-lc-fips-sys 0.14.6`.
 """
 
 from __future__ import annotations
@@ -147,9 +149,16 @@ KNOWN_SPDX_EXCEPTIONS: frozenset[str] = frozenset(
     }
 )
 
+SHIPPED_LINUX_TARGETS: tuple[str, ...] = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+)
+SHIPPED_WASM_TARGETS: tuple[str, ...] = ("wasm32-unknown-unknown",)
+
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 FIPS_OPENSSL_PACKAGE = "aws-lc-fips-sys"
 EXPECTED_AWS_LC_FIPS_SYS_VERSION = "0.14.6"
-EXPECTED_AWS_LC_FIPS_SYS_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+EXPECTED_AWS_LC_FIPS_SYS_SOURCE = CRATES_IO_SOURCE
 EXPECTED_AWS_LC_FIPS_SYS_CHECKSUM = (
     "708c33c9f830c40f2960065e1aaf8ffb6876b9a1fbf1d16fbbeb6be6aa9dcbfd"
 )
@@ -172,9 +181,7 @@ UNASSERTED_TOKENS: frozenset[str] = frozenset(
     {"NOASSERTION", "NONE", "UNKNOWN", "UNLICENSED"}
 )
 
-_TOKEN_RE = re.compile(r"\s*(\(|\)|/|[A-Za-z0-9.\-]+\+?)\s*")
-_CARGO_TREE_LINE_RE = re.compile(r"^([A-Za-z0-9_\-]+)\s+v(\S+)(?:\s+(.*))?$")
-_CARGO_TREE_PATH_RE = re.compile(r"\((/[^()]+)\)")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z0-9.\-]+\+?")
 _LOCK_KV_RE = re.compile(r'^([A-Za-z0-9_\-]+)\s*=\s*"([^"]*)"\s*$')
 
 
@@ -183,18 +190,44 @@ class LicenseParseError(ValueError):
 
 
 def tokenize_spdx(expr: str) -> list[str]:
+    """Tokenize an SPDX expression while enforcing Annex D.1 word-token boundaries.
+
+    Self-delimiting tokens are `(`, `)`, and legacy `/`. Any identifier or word
+    operator (`AND`, `OR`, `WITH`, or license ID including trailing `+`) must be
+    followed by end-of-input, whitespace, `(`, `)`, or `/` — rejecting malformed
+    concatenations such as `GPL-2.0+OR MIT` or `GPL-2.0+WITH ...`.
+    """
     if not expr or not expr.strip():
         raise LicenseParseError("empty license expression")
     tokens: list[str] = []
     pos = 0
-    while pos < len(expr):
-        match = _TOKEN_RE.match(expr, pos)
+    length = len(expr)
+    while pos < length:
+        ch = expr[pos]
+        if ch.isspace():
+            pos += 1
+            continue
+        if ch in ("(", ")", "/"):
+            tokens.append(ch)
+            pos += 1
+            continue
+        match = _IDENT_TOKEN_RE.match(expr, pos)
         if not match:
             raise LicenseParseError(
                 f"unexpected character at offset {pos} in {expr!r}"
             )
-        tokens.append(match.group(1))
-        pos = match.end()
+        tok = match.group(0)
+        if tok in ("AND+", "OR+", "WITH+"):
+            raise LicenseParseError(f"invalid operator token {tok!r} in {expr!r}")
+        next_pos = match.end()
+        if next_pos < length:
+            next_ch = expr[next_pos]
+            if not next_ch.isspace() and next_ch not in ("(", ")", "/"):
+                raise LicenseParseError(
+                    f"missing whitespace or delimiter after {tok!r} at offset {next_pos} in {expr!r}"
+                )
+        tokens.append(tok)
+        pos = next_pos
     if not tokens:
         raise LicenseParseError("empty license expression")
     return tokens
@@ -334,28 +367,38 @@ def run_cargo_metadata(repo_root: Path, extra_args: list[str]) -> dict:
     return data
 
 
-def run_cargo_tree_active_packages(
+def run_cargo_tree_active_lines(
     repo_root: Path,
     root_name: str,
     extra_args: list[str],
-) -> set[tuple[str, str, str | None]]:
-    """Resolve active non-dev packages via `cargo tree -e normal,build --target all`.
+    *,
+    targets: tuple[str, ...] = SHIPPED_LINUX_TARGETS,
+) -> set[str]:
+    """Resolve active non-dev package identities via `cargo tree -e normal,build`.
 
-    Unlike `cargo metadata`'s workspace-wide `resolve`, `cargo tree -e normal,build`
-    computes feature unification with `[dev-dependencies]` excluded, preventing
-    dev-only features on shared crates from pulling optional dependencies into the
-    production license check.
+    Uses `--no-dedupe --prefix none --format "{p}"` across the specified target
+    triples so full package source identity (including local paths containing
+    parentheses and distinct Git repository URLs/commits) is preserved verbatim.
     """
+    target_args: list[str] = []
+    if targets:
+        for triple in targets:
+            target_args.extend(["--target", triple])
+    else:
+        target_args.extend(["--target", "all"])
+
     cmd = [
         "cargo",
         "tree",
         "--locked",
         "-e",
         "normal,build",
-        "--target",
-        "all",
+        "--no-dedupe",
+        *target_args,
         "--prefix",
         "none",
+        "--format",
+        "{p}",
         "-p",
         root_name,
         *extra_args,
@@ -368,22 +411,86 @@ def run_cargo_tree_active_packages(
             f"for command {' '.join(cmd)!r}: {stderr}"
         )
 
-    active: set[tuple[str, str, str | None]] = set()
-    for raw_line in proc.stdout.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        match = _CARGO_TREE_LINE_RE.match(line)
-        if not match:
-            raise RuntimeError(f"unable to parse cargo tree line: {line!r}")
-        name, version, tail = match.group(1), match.group(2), match.group(3) or ""
-        path_match = _CARGO_TREE_PATH_RE.search(tail)
-        pkg_dir = str(Path(path_match.group(1)).resolve()) if path_match else None
-        active.add((name, version, pkg_dir))
-
-    if not active:
+    lines = {raw.strip() for raw in proc.stdout.splitlines() if raw.strip()}
+    if not lines:
         raise RuntimeError(f"cargo tree returned zero packages for {root_name!r}")
-    return active
+    return lines
+
+
+def pkg_matches_cargo_tree_line(pkg: dict, raw_line: str) -> bool:
+    """Check whether `cargo tree --format '{p}'` line `raw_line` identifies `pkg`."""
+    candidates_to_test = [raw_line]
+    if raw_line.endswith(" (*)"):
+        candidates_to_test.append(raw_line[:-4])
+
+    is_proc_macro = any(
+        "proc-macro" in (t.get("kind") or []) for t in (pkg.get("targets") or [])
+    )
+    pm_suffixes = (" (proc-macro)", "") if is_proc_macro else ("",)
+    prefix = f"{pkg['name']} v{pkg['version']}"
+    src = pkg.get("source")
+
+    for cand in candidates_to_test:
+        for pm_suffix in pm_suffixes:
+            if src is None:
+                manifest_path = Path(pkg["manifest_path"])
+                raw_dir = str(manifest_path.parent)
+                resolved_dir = str(manifest_path.resolve().parent)
+                if cand in (
+                    f"{prefix} ({raw_dir}){pm_suffix}",
+                    f"{prefix} ({resolved_dir}){pm_suffix}",
+                ):
+                    return True
+            elif src == CRATES_IO_SOURCE:
+                if cand == f"{prefix}{pm_suffix}":
+                    return True
+            elif isinstance(src, str) and src.startswith("git+"):
+                git_spec = src[len("git+") :]
+                if "#" in git_spec:
+                    git_url, full_sha = git_spec.rsplit("#", 1)
+                    head = f"{prefix} ({git_url}#"
+                    tail = f"){pm_suffix}"
+                    if cand.startswith(head) and cand.endswith(tail):
+                        sha_frag = cand[len(head) : len(cand) - len(tail)]
+                        if len(sha_frag) >= 7 and full_sha.startswith(sha_frag):
+                            return True
+                else:
+                    if cand == f"{prefix} ({git_spec}){pm_suffix}":
+                        return True
+            elif isinstance(src, str) and src.startswith("registry+"):
+                reg_url = src[len("registry+") :]
+                if cand in (
+                    f"{prefix} ({reg_url}){pm_suffix}",
+                    f"{prefix} (registry {reg_url}){pm_suffix}",
+                ):
+                    return True
+    return False
+
+
+def resolve_tree_lines_to_packages(
+    active_tree_lines: set[str],
+    all_packages: list[dict],
+) -> list[dict]:
+    """Map each `cargo tree` package line 1-to-1 onto a `cargo metadata` package.
+
+    Fails closed (`RuntimeError`) if any line matches zero packages or more than
+    one package in `cargo metadata`.
+    """
+    selected_by_id: dict[str, dict] = {}
+    for line in sorted(active_tree_lines):
+        matches = [pkg for pkg in all_packages if pkg_matches_cargo_tree_line(pkg, line)]
+        if len(matches) == 0:
+            raise RuntimeError(
+                f"unresolved cargo tree package line {line!r}: matched 0 packages in cargo metadata"
+            )
+        if len(matches) > 1:
+            matched_ids = [m["id"] for m in matches]
+            raise RuntimeError(
+                f"ambiguous cargo tree package line {line!r}: matched {len(matches)} packages in cargo metadata ({matched_ids})"
+            )
+        pkg = matches[0]
+        selected_by_id[pkg["id"]] = pkg
+    return [selected_by_id[pid] for pid in sorted(selected_by_id)]
 
 
 def collect_runtime_packages(
@@ -391,10 +498,11 @@ def collect_runtime_packages(
     repo_root: Path,
     *,
     root_name: str = "aisix-server",
-    active_packages: set[tuple[str, str, str | None]] | None = None,
+    active_tree_lines: set[str] | None = None,
 ) -> list[dict]:
     """Return all packages reachable from `root_name` via non-dev dependencies."""
-    packages_by_id = {pkg["id"]: pkg for pkg in metadata.get("packages", [])}
+    all_packages = metadata.get("packages", [])
+    packages_by_id = {pkg["id"]: pkg for pkg in all_packages}
     workspace_ids = set(metadata.get("workspace_members", []))
 
     roots = [
@@ -409,36 +517,8 @@ def collect_runtime_packages(
 
     bench_prefix = str((repo_root / "bench").resolve()) + os.sep
 
-    if active_packages is not None:
-        by_name_ver: dict[tuple[str, str], list[dict]] = {}
-        for pkg in metadata.get("packages", []):
-            by_name_ver.setdefault((pkg["name"], pkg["version"]), []).append(pkg)
-
-        selected_by_id: dict[str, dict] = {}
-        for name, version, pkg_dir in sorted(
-            active_packages, key=lambda item: (item[0], item[1], item[2] or "")
-        ):
-            candidates = by_name_ver.get((name, version), [])
-            if not candidates:
-                raise RuntimeError(
-                    f"package {name}@{version} from cargo tree missing in cargo metadata"
-                )
-            if len(candidates) > 1:
-                if pkg_dir is not None:
-                    matched = [
-                        c
-                        for c in candidates
-                        if str(Path(c["manifest_path"]).resolve().parent) == pkg_dir
-                    ]
-                    if matched:
-                        candidates = matched
-                else:
-                    non_path = [c for c in candidates if c.get("source") is not None]
-                    if non_path:
-                        candidates = non_path
-            for pkg in candidates:
-                selected_by_id[pkg["id"]] = pkg
-        visited_pkgs = [selected_by_id[pid] for pid in sorted(selected_by_id)]
+    if active_tree_lines is not None:
+        visited_pkgs = resolve_tree_lines_to_packages(active_tree_lines, all_packages)
     else:
         resolve = metadata.get("resolve") or {}
         nodes_by_id = {node["id"]: node for node in resolve.get("nodes", [])}
@@ -603,7 +683,7 @@ def evaluate_metadata(
     *,
     fips_graph: bool,
     root_name: str = "aisix-server",
-    active_packages: set[tuple[str, str, str | None]] | None = None,
+    active_tree_lines: set[str] | None = None,
     require_fips_license_file: bool = False,
 ) -> list[str]:
     """Validate all runtime packages reachable from `root_name`."""
@@ -612,7 +692,7 @@ def evaluate_metadata(
         metadata,
         repo_root,
         root_name=root_name,
-        active_packages=active_packages,
+        active_tree_lines=active_tree_lines,
     )
     violations: list[str] = []
 
@@ -653,8 +733,8 @@ def evaluate_metadata(
 
 def discover_graphs(
     base_metadata: dict,
-) -> list[tuple[str, tuple[str, ...], bool, str]]:
-    """Return the build graphs to evaluate for `base_metadata`."""
+) -> list[tuple[str, tuple[str, ...], bool, str, tuple[str, ...]]]:
+    """Return `(label, extra_args, fips_graph, root_name, targets)` tuples."""
     packages_by_id = {pkg["id"]: pkg for pkg in base_metadata.get("packages", [])}
     ws_pkgs = [
         packages_by_id[pid]
@@ -665,20 +745,34 @@ def discover_graphs(
 
     if "aisix-server" in ws_by_name and "aisix-pii-wasm" in ws_by_name:
         return [
-            ("default (--bin aisix)", (), False, "aisix-server"),
             (
-                "fips (--features aisix-server/fips)",
+                "default (-p aisix-server --bin aisix)",
+                (),
+                False,
+                "aisix-server",
+                SHIPPED_LINUX_TARGETS,
+            ),
+            (
+                "fips (-p aisix-server --bin aisix --features aisix-server/fips)",
                 ("--features", "aisix-server/fips"),
                 True,
                 "aisix-server",
+                SHIPPED_LINUX_TARGETS,
             ),
-            ("pii-wasm (-p aisix-pii-wasm)", (), False, "aisix-pii-wasm"),
+            (
+                "pii-wasm (-p aisix-pii-wasm)",
+                (),
+                False,
+                "aisix-pii-wasm",
+                SHIPPED_WASM_TARGETS,
+            ),
         ]
 
-    graphs: list[tuple[str, tuple[str, ...], bool, str]] = []
+    graphs: list[tuple[str, tuple[str, ...], bool, str, tuple[str, ...]]] = []
     for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
         name = pkg["name"]
-        graphs.append((f"{name} (-p {name})", (), False, name))
+        targets = SHIPPED_WASM_TARGETS if "wasm" in name else SHIPPED_LINUX_TARGETS
+        graphs.append((f"{name} (-p {name})", (), False, name, targets))
         if "fips" in (pkg.get("features") or {}):
             graphs.append(
                 (
@@ -686,6 +780,7 @@ def discover_graphs(
                     ("--features", f"{name}/fips"),
                     True,
                     name,
+                    targets,
                 )
             )
     return graphs
@@ -708,23 +803,28 @@ def main(argv: list[str] | None = None) -> int:
     graphs = discover_graphs(metadata_cache[()])
 
     all_violations: list[str] = []
-    for label, extra_args, fips_graph, root_name in graphs:
+    for label, extra_args, fips_graph, root_name, targets in graphs:
         if extra_args not in metadata_cache:
             metadata_cache[extra_args] = run_cargo_metadata(repo_root, list(extra_args))
         metadata = metadata_cache[extra_args]
-        active = run_cargo_tree_active_packages(repo_root, root_name, list(extra_args))
+        active_lines = run_cargo_tree_active_lines(
+            repo_root,
+            root_name,
+            list(extra_args),
+            targets=targets,
+        )
         pkgs = collect_runtime_packages(
             metadata,
             repo_root,
             root_name=root_name,
-            active_packages=active,
+            active_tree_lines=active_lines,
         )
         violations = evaluate_metadata(
             metadata,
             repo_root,
             fips_graph=fips_graph,
             root_name=root_name,
-            active_packages=active,
+            active_tree_lines=active_lines,
             require_fips_license_file=fips_graph,
         )
         if violations:
