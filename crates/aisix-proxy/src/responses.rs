@@ -1513,8 +1513,8 @@ async fn responses_to_target(
     // declares which surfaces it serves, a `deepseek` (or `byo`) model
     // can take the verbatim passthrough too, and hard-coding "openai"
     // would split its metric series across two provider labels. The
-    // billed amount is unaffected — that comes from the cost inlined on
-    // the model document, not from this label.
+    // billed amount is unaffected — the control plane prices the usage
+    // event's tokens by the models it names, not by this label.
     let provider_label = model
         .provider
         .as_deref()
