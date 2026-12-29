@@ -154,7 +154,7 @@ impl JobTarget {
 }
 
 fn supported_adapter(pk: &ProviderKey) -> Option<Adapter> {
-    match pk.adapter {
+    match crate::dispatch::openai_relay_adapter(pk) {
         Some(Adapter::Openai) => Some(Adapter::Openai),
         Some(Adapter::AzureOpenai) => Some(Adapter::AzureOpenai),
         _ => None,

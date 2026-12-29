@@ -556,6 +556,53 @@ pub(crate) fn references_azure_key(snapshot: &AisixSnapshot, model: &Model) -> b
         .is_some_and(|entry| is_azure_key(&entry.value))
 }
 
+/// Whether `model` is sent OpenAI's images API: OpenAI's own, Azure OpenAI's,
+/// or that of a key speaking OpenAI's protocol, as chat reads it. Anthropic
+/// has no images API whatever key its model names.
+pub(crate) fn speaks_openai_images(snapshot: &AisixSnapshot, model: &Model) -> bool {
+    let vendor = model.provider.as_deref();
+    vendor == Some("openai")
+        || references_azure_key(snapshot, model)
+        || (vendor != Some("anthropic")
+            && model
+                .provider_key_id
+                .as_deref()
+                .and_then(|id| snapshot.provider_keys.get_by_id(id))
+                .is_some_and(|key| {
+                    aisix_gateway::hub::upstream_protocol(&key.value)
+                        == aisix_core::Adapter::Openai.wire_protocol()
+                }))
+}
+
+/// The adapter a relay of OpenAI's own API reads off `key`: the one it names,
+/// or OpenAI's for an `openai` key naming none, which every bridge serves.
+pub(crate) fn openai_relay_adapter(key: &ProviderKey) -> Option<aisix_core::Adapter> {
+    key.adapter.or_else(|| {
+        key.provider
+            .eq_ignore_ascii_case("openai")
+            .then_some(aisix_core::Adapter::Openai)
+    })
+}
+
+/// Refuse a Bedrock or Vertex AI key on a route that relays OpenAI's API
+/// itself: the key's secret is a JSON credential for signing or minting, not
+/// a bearer token.
+pub(crate) fn refuse_cloud_platform_key(
+    key: &ProviderKey,
+    model: &Model,
+    endpoint: &str,
+) -> Result<(), ProxyError> {
+    match key.adapter {
+        Some(aisix_core::Adapter::Bedrock) | Some(aisix_core::Adapter::Vertex) => {
+            Err(ProxyError::InvalidRequest(format!(
+                "model {:?} is on Amazon Bedrock or Vertex AI, which do not serve {endpoint}",
+                model.display_name
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The URL and auth header a direct-upstream route sends `operation` to on
 /// an Azure key: the shared Azure builder's URL, and the key's secret as
 /// `api-key` (or a minted Entra ID token as a bearer), never as a bearer

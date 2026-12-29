@@ -258,6 +258,45 @@ describe("images generations e2e: /v1/images/generations verbatim forward + mode
     expect(upstream.receivedRequests.length).toBe(upstreamHitsBefore);
   });
 
+  test("a vendor behind the OpenAI adapter is served", async (ctx) => {
+    if (!etcdReachable || !app || !seed || !upstream) return ctx.skip();
+    const pk = await seed.createProviderKey({
+      display_name: "img-xai-pk",
+      api_key: "sk-xai-mock",
+      provider: "xai",
+      adapter: "openai",
+      api_base: `${upstream.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "img-xai",
+      provider: "xai",
+      model_name: "grok-image",
+      provider_key_id: pk.id,
+    });
+    const caller = `${CALLER_PLAINTEXT}-xai`;
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["img-xai"],
+    });
+    const generate = () =>
+      fetch(`${app!.proxyUrl}/v1/images/generations`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${caller}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "img-xai", prompt: "A sunset" }),
+      });
+    await waitConfigPropagation(async () => {
+      const res = await generate();
+      await res.arrayBuffer();
+      return res.status !== 401;
+    });
+    const res = await generate();
+    expect(res.status, await res.text()).toBe(200);
+    const sent = upstream.receivedRequests.at(-1)!;
+    expect(sent.path).toBe("/v1/images/generations");
+    expect(sent.headers.authorization).toBe("Bearer sk-xai-mock");
+    expect(JSON.parse(sent.body).model).toBe("grok-image");
+  });
+
   // #1101. `stream: true` used to be forwarded verbatim: the provider
   // generated (and charged for) a partial-image SSE response, the dispatch
   // path — which reads the upstream answer as a single JSON document —
