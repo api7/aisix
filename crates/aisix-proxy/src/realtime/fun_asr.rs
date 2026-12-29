@@ -50,15 +50,10 @@ pub(crate) async fn inference(
             );
         }
     };
-    let drain = crate::DrainGuard::new(state.livez.clone());
     let span = tracing::Span::current();
     let downstream_tls = crate::attribution::downstream_tls();
     ws.accept(None, move |mut ws| {
-        async move {
-            serve(&state, auth, client, &mut ws, downstream_tls).await;
-            drop(drain);
-        }
-        .instrument(span)
+        async move { serve(&state, auth, client, &mut ws, downstream_tls).await }.instrument(span)
     })
 }
 
@@ -129,6 +124,9 @@ async fn serve(
         if matches!(frame, Message::Close(_)) {
             return;
         }
+        // A shutdown waits for a task, not for the reusable connection
+        // between two: that one is idle, like a pooled HTTP/1.1 connection.
+        let _drain = crate::DrainGuard::new(state.livez.clone());
         let span = handshake_span.take().unwrap_or_else(|| {
             client.request_id = crate::request_id::new_request_id();
             client.trace = client
