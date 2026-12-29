@@ -11,7 +11,9 @@
 //! attempts resolved theirs, and must not move the cell's "last target".
 
 use aisix_core::{AisixSnapshot, ApiSurface, Model, ProviderKey};
-use aisix_obs::{genai_provider_name, InternalCallPurpose, UpstreamFacts, UsageEvent};
+use aisix_obs::{
+    clip_model_name, genai_provider_name, InternalCallPurpose, UpstreamFacts, UsageEvent,
+};
 
 /// The event's upstream, or `None` when it names none the snapshot holds:
 /// a pre-dispatch failure on a Model Group, a deleted row, a route with no
@@ -62,7 +64,9 @@ pub(crate) fn upstream_facts(
             .unwrap_or_default();
         let facts = UpstreamFacts {
             provider_name: genai_provider_name(vendor, pk.and_then(|p| p.adapter)),
-            request_model: request_model(model, event).unwrap_or_default(),
+            request_model: request_model(model, event)
+                .map(|name| clip_model_name(&name).to_string())
+                .unwrap_or_default(),
             request_model_caller_named: model.display_name.contains('*'),
             ..UpstreamFacts::default()
         };

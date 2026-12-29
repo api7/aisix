@@ -214,7 +214,7 @@ pub async fn embeddings(
     crate::span_facts::note_request(
         &client,
         Some(aisix_obs::GenAiRequestParams {
-            encoding_formats: body.encoding_format.iter().cloned().collect(),
+            encoding_formats: aisix_obs::genai::span_strings(body.encoding_format.as_deref()),
             embedding_dimensions: body.dimensions.map(i64::from),
             ..Default::default()
         }),

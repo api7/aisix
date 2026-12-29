@@ -286,15 +286,19 @@ impl OtlpHttpFanOut {
         I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
     {
         let settled;
-        let event = match event.settled_cache_creation_ttl() {
-            ttl if ttl == event.cache_creation_ttl => event,
-            ttl => {
-                settled = UsageEvent {
-                    cache_creation_ttl: ttl,
-                    ..event.clone()
-                };
-                &settled
-            }
+        let ttl = event.settled_cache_creation_ttl();
+        let requested_model = crate::usage::clip_model_name(&event.requested_model);
+        let event = if ttl == event.cache_creation_ttl
+            && requested_model.len() == event.requested_model.len()
+        {
+            event
+        } else {
+            settled = UsageEvent {
+                cache_creation_ttl: ttl,
+                requested_model: requested_model.to_string(),
+                ..event.clone()
+            };
+            &settled
         };
         // The shared metadata-only record, built once on first sighting and
         // reused by every exporter that does not capture content.
@@ -974,8 +978,9 @@ fn build_otlp_span(record: &SinkRecord, exporter_name: &str) -> Value {
         "kind":    3,
         "startTimeUnixNano": start_unix_nano.to_string(),
         "endTimeUnixNano":   end_unix_nano.to_string(),
-        "attributes": attributes,
     });
+    // Moved in: `json!` would serialize a second copy.
+    span["attributes"] = Value::Array(attributes);
     if error.is_some() {
         span["status"] = json!({ "code": STATUS_ERROR });
     }
@@ -1063,9 +1068,9 @@ fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
                 "kind": kind,
                 "startTimeUnixNano": span.start_unix_nano.to_string(),
                 "endTimeUnixNano": span.end_unix_nano.to_string(),
-                "attributes": attributes,
                 "flags": span_flags(span, trace),
             });
+            json["attributes"] = Value::Array(attributes);
             if error.is_some() {
                 json["status"] = json!({ "code": STATUS_ERROR });
             }
@@ -1769,7 +1774,7 @@ fn push_content(attributes: &mut Vec<Value>, event: &UsageEvent, content: &SinkC
 /// the service and instrumentation-scope versions are the build's.
 fn otlp_export_request(spans: Vec<Value>, service_name: &str) -> Value {
     let version = &*aisix_core::BUILD_VERSION;
-    json!({
+    let mut request = json!({
         "resourceSpans": [{
             "resource": {
                 "attributes": [
@@ -1779,10 +1784,11 @@ fn otlp_export_request(spans: Vec<Value>, service_name: &str) -> Value {
             },
             "scopeSpans": [{
                 "scope": { "name": "aisix-obs.otlp_http_sink", "version": version },
-                "spans": spans,
             }],
         }],
-    })
+    });
+    request["resourceSpans"][0]["scopeSpans"][0]["spans"] = Value::Array(spans);
+    request
 }
 
 /// One event -> one-span export request over a metadata-only record (the
@@ -1851,11 +1857,10 @@ fn attr_bool(key: &str, value: bool) -> Value {
 }
 
 fn attr_string_array(key: &str, values: &[String]) -> Value {
-    let arr: Vec<Value> = values.iter().map(|v| json!({"stringValue": v})).collect();
-    json!({
-        "key": key,
-        "value": { "arrayValue": { "values": arr } },
-    })
+    let mut attr = json!({ "key": key, "value": { "arrayValue": {} } });
+    attr["value"]["arrayValue"]["values"] =
+        values.iter().map(|v| json!({"stringValue": v})).collect();
+    attr
 }
 
 /// 16 random bytes as 32 lowercase-hex chars per OTLP/JSON spec.

@@ -274,13 +274,26 @@ fn int(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64)
 }
 
+/// Most entries of a caller's string list a span carries.
+const MAX_LIST_ENTRIES: usize = 128;
+
+/// Longest entry of a caller's string list a span carries.
+const MAX_LIST_ENTRY_BYTES: usize = 256;
+
+/// A list the caller sent, bounded to what a span carries: the caller chooses
+/// how many entries there are and how long each is.
+pub fn span_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    values
+        .into_iter()
+        .take(MAX_LIST_ENTRIES)
+        .map(|value| capped(value, MAX_LIST_ENTRY_BYTES).to_string())
+        .collect()
+}
+
 fn strings(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|i| i.as_str().map(str::to_string))
-            .collect(),
+        Some(Value::String(s)) => span_strings([s.as_str()]),
+        Some(Value::Array(items)) => span_strings(items.iter().filter_map(Value::as_str)),
         _ => Vec::new(),
     }
 }
@@ -1026,6 +1039,16 @@ mod tests {
             GenAiRequestParams::from_openai_chat(&obj(json!({"n": 1, "service_tier": "auto"})));
         assert_eq!(single.choice_count, None);
         assert_eq!(single.openai_service_tier, None);
+    }
+
+    #[test]
+    fn a_callers_string_list_is_bounded_in_entries_and_length() {
+        let mut stop = vec!["é".repeat(200)];
+        stop.extend((0..500).map(|i| format!("s{i}")));
+        let p = GenAiRequestParams::from_anthropic_messages(&obj(json!({"stop_sequences": stop})));
+        assert_eq!(p.stop_sequences.len(), 128);
+        assert_eq!(p.stop_sequences[0], "é".repeat(128));
+        assert_eq!(p.stop_sequences[1..], stop[1..128]);
     }
 
     #[test]

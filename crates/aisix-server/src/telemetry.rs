@@ -68,15 +68,6 @@ const MAX_BATCH_AGE_SPREAD: Duration = Duration::from_secs(5 * 60);
 /// what the control plane reads.
 const MAX_BODY_BYTES: usize = 4 << 20;
 
-/// What the control plane stores of `requested_model`, in characters
-/// (`MaxRequestedModelLen` on its side).
-const REQUESTED_MODEL_MAX_CHARS: usize = 256;
-
-/// Ceiling, in UTF-8 bytes, on each string of an event sent to the control
-/// plane. The control plane keeps at most 8 KiB of each string's JSON-escaped
-/// form, so an escape-heavy string may be clipped further there.
-const FREE_TEXT_MAX_BYTES: usize = 8 << 10;
-
 /// Cadence at which the worker flushes whatever it has buffered, even
 /// if the buffer hasn't filled. Keeps fresh requests visible on
 /// /usage and /logs within ~5s end-to-end.
@@ -646,30 +637,17 @@ fn drop_if_suppressed(metrics: &Metrics, event: &UsageEvent) -> bool {
 /// would cost every row the batch carries.
 ///
 /// Every string is clipped, not a list of fields, so a field added later is
-/// bounded too; the ones already bounded tighter are left as they are. Only
+/// bounded too; the ones already bounded tighter, as `UsageSink::try_emit`
+/// bounds the long ones before they queue, are left as they are. Only
 /// the control-plane copy is clipped: the exporters are handed their records
 /// separately and keep the full values.
 ///
 /// The event is serialized directly, never through `serde_json::Value`, which
 /// would widen each `f32` (`0.9` would read `0.8999999761581421`).
 fn wire_event(event: &UsageEvent, include_usage_request: bool) -> serde_json::Result<Vec<u8>> {
-    let clipped_model;
-    let event = match event
-        .requested_model
-        .char_indices()
-        .nth(REQUESTED_MODEL_MAX_CHARS)
-    {
-        Some((end, _)) => {
-            let mut copy = event.clone();
-            copy.requested_model.truncate(end);
-            clipped_model = copy;
-            &clipped_model
-        }
-        None => event,
-    };
     let event = clip::Clipped {
         value: event,
-        max_bytes: FREE_TEXT_MAX_BYTES,
+        max_bytes: aisix_obs::usage::FREE_TEXT_MAX_BYTES,
     };
     if let Some(request) = event
         .value
@@ -3730,7 +3708,11 @@ mod tests {
         }];
         event.tags = [("k".repeat(9_000), "v".repeat(9_000))].into();
 
-        let wire = on_the_wire(&event);
+        let queued = queue_usage([event]).remove(0);
+        // Cut before it waits in the queue, not only on its way out.
+        assert_eq!(queued.error_message.capacity(), 8_192);
+        assert_eq!(queued.a2a_context_id.capacity(), 8_192);
+        let wire = on_the_wire(&queued);
         assert_eq!(wire["requested_model"], "é".repeat(256));
         assert_eq!(wire["error_message"], "é".repeat(4_096));
         assert_eq!(wire["service_tier"], "x".repeat(8_192));
@@ -3747,9 +3729,6 @@ mod tests {
         );
         assert_eq!(wire["tags"]["k".repeat(9_000)], "v".repeat(8_192));
         assert_eq!(wire["request_id"], "r");
-        // The event itself — what anything else reads — is untouched.
-        assert_eq!(event.requested_model, "é".repeat(300));
-        assert_eq!(event.error_message.chars().count(), 5_000);
     }
 
     #[test]

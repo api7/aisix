@@ -65,8 +65,8 @@ pub use trace::{
     SpanRole, TraceEmission, TRACEPARENT_HEADER, TRACESTATE_HEADER,
 };
 pub use usage::{
-    EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission, UsageEvent, UsageRequest,
-    UsageSink,
+    clip_model_name, EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission,
+    UsageEvent, UsageRequest, UsageSink,
 };
 pub use usage_delivery::UsageDeliveryHealth;
 
