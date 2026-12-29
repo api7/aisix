@@ -11,8 +11,8 @@
 //! the rest of the data plane never depends on the SDK directly. That keeps
 //! rmcp's still-moving API contained to this file.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aisix_core::error_redaction::{redact_url_query, ErrorRedactor};
@@ -21,9 +21,10 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt};
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientConfig, ErrorCode, ErrorData, ProtocolVersion,
+    CallToolRequestParams, CallToolResponse, ClientConfig, ErrorCode, ErrorData, Icon, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ToolAnnotations,
 };
-use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClientTransportConfig, StreamableHttpError,
 };
@@ -33,6 +34,7 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 
 use crate::error::{McpError, ToolCallFailure};
 use crate::token_exchange::{SubjectToken, TokenExchangeAuth, TokenExchangeConfig};
+use crate::upstream_client::{SessionGuard, SessionHttpClient};
 use crate::user_oauth::{UserOAuthManager, UserOAuthServer, UserSubject};
 
 /// Default deadline for a single upstream operation (connect / list / call).
@@ -66,7 +68,8 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 ///   MCP server behind an enterprise CA is exactly as common as a model
 ///   endpoint behind one, and the PEM has to be re-parsed rather than
 ///   reused because rmcp's `Certificate` is a different crate version's
-///   type than the one `upstream_tls` caches for the workspace line.
+///   type than the one `upstream_tls` caches for the workspace line;
+/// - redirects follow [`redirect_policy`].
 ///
 /// One client for all MCP upstreams = one shared pool, matching how the
 /// provider bridges share theirs (auth is injected per-request by the
@@ -74,22 +77,20 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn build_http_client_for(
     cfg: &aisix_gateway::upstream_http::UpstreamHttpConfig,
 ) -> Result<rmcp_reqwest::Client, String> {
-    let mut b = rmcp_reqwest::Client::builder()
+    let mut b = client_defaults()
         // rmcp pins its own reqwest major, so this client cannot
         // be built from `client_builder()` — but it resolves
         // through the same process-wide cache, via that crate
         // version's own resolver trait.
         .dns_resolver(std::sync::Arc::new(CachedResolver))
         .pool_idle_timeout(cfg.pool_idle_timeout)
-        .tcp_keepalive(cfg.tcp_keepalive);
+        .tcp_keepalive(cfg.tcp_keepalive)
+        // Any of the three turns keepalive on, so an idle time of `None`
+        // has to clear the other two as well.
+        .tcp_keepalive_interval(cfg.tcp_keepalive_interval.filter(|_| cfg.tcp_keepalive.is_some()))
+        .tcp_keepalive_retries(cfg.tcp_keepalive_retries.filter(|_| cfg.tcp_keepalive.is_some()));
     if let Some(d) = cfg.connect_timeout {
         b = b.connect_timeout(d);
-    }
-    if let Some(d) = cfg.tcp_keepalive_interval {
-        b = b.tcp_keepalive_interval(d);
-    }
-    if let Some(n) = cfg.tcp_keepalive_retries {
-        b = b.tcp_keepalive_retries(n);
     }
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);
@@ -169,10 +170,42 @@ fn shared_http_client() -> rmcp_reqwest::Client {
             if !cfg.tls.uses_library_handshake() {
                 build_http_client_for(cfg).expect("configured MCP HTTP client builds")
             } else {
-                build_http_client_for(cfg).unwrap_or_else(|_| rmcp_reqwest::Client::new())
+                build_http_client_for(cfg)
+                    .unwrap_or_else(|_| client_defaults().build().expect("plain HTTP client"))
             }
         })
         .clone()
+}
+
+fn client_defaults() -> rmcp_reqwest::ClientBuilder {
+    rmcp_reqwest::Client::builder()
+        .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
+        .redirect(redirect_policy())
+        .referer(false)
+}
+
+/// Follow a 307 or 308 on the configured host, as a server that answers `/mcp`
+/// from `/mcp/`, or `http` from `https`, sends. Any other redirect is the
+/// upstream's answer: a 301, 302 or 303 would lose the message, and another
+/// host would be handed the credential headers and the tool arguments.
+fn redirect_policy() -> rmcp_reqwest::redirect::Policy {
+    rmcp_reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_body = matches!(attempt.status().as_u16(), 307 | 308);
+        let on_host = attempt.previous().last().is_some_and(|from| {
+            let to = attempt.url();
+            from.origin() == to.origin()
+                || (from.scheme() == "http"
+                    && to.scheme() == "https"
+                    && from.host_str() == to.host_str())
+        });
+        if !keeps_body || !on_host {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 /// The workspace DNS cache, behind rmcp's reqwest major's resolver trait.
@@ -452,6 +485,28 @@ impl std::fmt::Debug for McpUpstream {
 }
 
 impl McpUpstream {
+    /// Whether a forwarded client header takes the place of the credential the
+    /// gateway would present in `authorization`.
+    fn forwards_authorization(&self) -> bool {
+        self.forwarded_client_headers
+            .iter()
+            .any(|(name, _)| name == http::header::AUTHORIZATION)
+    }
+
+    /// Drop the cached token the upstream just rejected. `false` when the
+    /// credential it saw is not one the gateway can obtain afresh.
+    fn discard_token(&self) -> bool {
+        if self.forwards_authorization() {
+            return false;
+        }
+        match &self.auth {
+            McpAuth::OAuth2(cfg) => crate::oauth::invalidate(cfg),
+            McpAuth::TokenExchange(auth) => auth.invalidate(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Build an unauthenticated upstream with the default timeout.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -519,19 +574,22 @@ impl McpUpstream {
     }
 }
 
-/// One tool advertised by an upstream server, normalised off the wire shape.
-///
-/// Minimal for this step: tool annotations (`readOnlyHint` / `destructiveHint`)
-/// and `output_schema` are dropped here and will be carried when the per-tool
-/// ACL / guardrail layer (DP-4) needs them.
-#[derive(Debug, Clone, PartialEq)]
+/// One tool advertised by an upstream server.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct McpTool {
     /// The tool's name, as the upstream advertises it (no gateway prefix yet).
     pub name: String,
     /// Human-readable description, if the server provides one.
     pub description: Option<String>,
-    /// JSON Schema for the tool's arguments, as a JSON object.
-    pub input_schema: serde_json::Value,
+    /// JSON Schema for the tool's arguments.
+    pub input_schema: Arc<serde_json::Map<String, serde_json::Value>>,
+    /// The rest is what clients show the user and check results with. The
+    /// gateway reads none of it.
+    pub title: Option<String>,
+    pub output_schema: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+    pub annotations: Option<ToolAnnotations>,
+    pub icons: Option<Vec<Icon>>,
+    pub meta: Option<MetaObject>,
 }
 
 /// The outcome of a `tools/call`, normalised off the wire shape.
@@ -582,7 +640,10 @@ pub trait McpBridge: Send + Sync {
 pub struct RmcpBridge {
     running: RunningService<RoleClient, ClientConfig>,
     timeout: Duration,
+    protocol: McpProtocol,
     redactor: ErrorRedactor,
+    /// After `running`, so the session is closed before its requests are ended.
+    _requests: SessionGuard,
 }
 
 /// Base transport configuration for one upstream connection.
@@ -648,37 +709,23 @@ impl RmcpBridge {
     /// whole sequence, token minting included, is bounded by the upstream's
     /// timeout.
     ///
-    /// An upstream `401` drops a cached minted or exchanged token; an
-    /// exchanged one is then exchanged afresh and the connect retried once.
+    /// An upstream `401` drops a cached minted or exchanged token and the
+    /// connect is retried once with a fresh one.
     pub async fn connect(upstream: &McpUpstream) -> Result<Self, McpError> {
-        match Self::connect_once(upstream).await {
-            Err(ConnectFailure::Unauthorized(error)) => match &upstream.auth {
-                McpAuth::OAuth2(cfg) => {
-                    crate::oauth::invalidate(cfg);
-                    Err(error)
-                }
-                McpAuth::TokenExchange(auth) => {
-                    auth.invalidate();
-                    Self::connect_once(upstream).await.map_err(|failure| {
-                        // A fresh token rejected too is not kept either.
-                        if matches!(failure, ConnectFailure::Unauthorized(_)) {
-                            auth.invalidate();
-                        }
-                        failure.into_error()
-                    })
-                }
-                _ => Err(error),
-            },
-            other => other.map_err(ConnectFailure::into_error),
-        }
+        with_fresh_token_on_401(upstream, || {
+            Self::connect_once(upstream, tokio::time::Instant::now() + upstream.timeout)
+        })
+        .await
     }
 
-    async fn connect_once(upstream: &McpUpstream) -> Result<Self, ConnectFailure> {
+    async fn connect_once(
+        upstream: &McpUpstream,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, ConnectFailure> {
         // One deadline for the whole sequence. The upstream credential is
         // obtained outside `establish` so that a token exchange running out
         // of it is reported as the identity provider being unavailable, not
         // as the upstream failing to connect.
-        let deadline = tokio::time::Instant::now() + upstream.timeout;
         // Gateway credential and forwarded client headers are
         // resolved into one header set rather than one arm each,
         // because they can name the same slot: an operator who lists
@@ -753,8 +800,11 @@ impl RmcpBridge {
             custom.insert(name.clone(), value.clone());
         }
         let redactor = transport_error_redactor(&upstream.url, auth_header.as_deref(), &custom);
+        // Dropped on every way out of here but success, which ends whatever the
+        // transport still has in flight.
+        let (client, requests) = SessionHttpClient::new(shared_http_client());
         let establish = async {
-            // Through `with_client(shared_http_client(), ..)` so the
+            // Through `with_client(client, ..)` so the
             // transport inherits the deployment's `upstream.*` connection
             // settings — `from_uri`/`from_config` would build rmcp's own
             // default client with none of them — and through
@@ -766,8 +816,7 @@ impl RmcpBridge {
             if !custom.is_empty() {
                 config = config.custom_headers(custom);
             }
-            let transport =
-                StreamableHttpClientTransport::with_client(shared_http_client(), config);
+            let transport = StreamableHttpClientTransport::with_client(client, config);
             // Lifecycle follows the configured protocol revision; the same
             // handler serves both paths. Its version is pinned, not the
             // SDK default: that is the newest revision rmcp knows, which has
@@ -814,8 +863,104 @@ impl RmcpBridge {
         Ok(Self {
             running,
             timeout: upstream.timeout,
+            protocol: upstream.protocol,
             redactor,
+            _requests: requests,
         })
+    }
+}
+
+/// Run `attempt`; if the upstream answers `401` to a token the gateway minted
+/// or exchanged, drop that token and run it once more with a fresh one. A
+/// token revoked before its reported expiry would otherwise fail every
+/// operation until then. A fresh token rejected too is not kept either.
+///
+/// The retry cannot repeat a tool's side effects: a server that answered `401`
+/// did not run it.
+async fn with_fresh_token_on_401<T, F>(
+    upstream: &McpUpstream,
+    attempt: impl Fn() -> F,
+) -> Result<T, McpError>
+where
+    F: std::future::Future<Output = Result<T, ConnectFailure>>,
+{
+    match attempt().await {
+        Err(ConnectFailure::Unauthorized(_)) if upstream.discard_token() => {}
+        other => return other.map_err(ConnectFailure::into_error),
+    }
+    attempt().await.map_err(|failure| {
+        if matches!(failure, ConnectFailure::Unauthorized(_)) {
+            upstream.discard_token();
+        }
+        failure.into_error()
+    })
+}
+
+impl RmcpBridge {
+    /// The tools of every page that could be read, and what ended the list
+    /// before its last one.
+    async fn list_pages(&self, deadline: tokio::time::Instant) -> (Vec<McpTool>, Option<McpError>) {
+        let mut tools = Vec::new();
+        let mut names = HashSet::new();
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = cursor
+                .take()
+                .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let page = tokio::time::timeout_at(deadline, self.running.list_tools(params))
+                .await
+                .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))
+                .and_then(|page| {
+                    page.map_err(|error| request_error(error, "tools/list", &self.redactor))
+                });
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => return (tools, Some(error)),
+            };
+            // A server that ignores the cursor sends the same page again.
+            tools.extend(
+                page.tools
+                    .into_iter()
+                    .filter(|tool| names.insert(tool.name.clone()))
+                    .map(into_mcp_tool),
+            );
+            match page.next_cursor {
+                // A server that hands out a cursor twice would never end, and
+                // some end their list with an empty one.
+                Some(next) if !next.is_empty() && asked.insert(next.clone()) => cursor = Some(next),
+                _ => return (tools, None),
+            }
+        }
+    }
+}
+
+/// Whether only the caller can settle `error`, by signing in again or by what
+/// the identity provider asks of them. They have to be told.
+fn asks_the_caller(error: &McpError) -> bool {
+    use crate::error::{TokenExchangeFailure, UserOAuthFailure};
+    match error {
+        McpError::UserOAuth(error) => error.failure == UserOAuthFailure::AuthorizationRequired,
+        McpError::TokenExchange(error) => {
+            matches!(error.failure, TokenExchangeFailure::SubjectRejected { .. })
+        }
+        _ => false,
+    }
+}
+
+/// The pages before the one that failed hold tools that can be used.
+fn keep_listed((tools, error): (Vec<McpTool>, Option<McpError>)) -> Result<Vec<McpTool>, McpError> {
+    match error {
+        Some(error) if tools.is_empty() => Err(error),
+        Some(error) => {
+            tracing::warn!(
+                error = %error,
+                listed = tools.len(),
+                "upstream tools/list stopped before its last page",
+            );
+            Ok(tools)
+        }
+        None => Ok(tools),
     }
 }
 
@@ -827,8 +972,8 @@ fn connect_timed_out() -> McpError {
     }
 }
 
-/// A failed connect attempt, with an upstream `401` kept apart so
-/// [`RmcpBridge::connect`] can act on it.
+/// A failed attempt at an upstream, with a `401` kept apart so that
+/// [`with_fresh_token_on_401`] can act on it.
 enum ConnectFailure {
     Unauthorized(McpError),
     Other(McpError),
@@ -844,7 +989,10 @@ impl ConnectFailure {
 
 impl From<McpError> for ConnectFailure {
     fn from(error: McpError) -> Self {
-        ConnectFailure::Other(error)
+        match error {
+            McpError::Unauthorized(_) => ConnectFailure::Unauthorized(error),
+            other => ConnectFailure::Other(other),
+        }
     }
 }
 
@@ -875,9 +1023,8 @@ pub(crate) fn sanitize_error_message(message: &str) -> String {
 /// here, whatever the upstream put in the body. Both arrive here inside
 /// `ClientInitializeError::TransportError` as the type-erased transport error;
 /// the downcast names rmcp's own reqwest (`rmcp_reqwest`, the 0.13 line — not
-/// the workspace 0.12) so the types match. Post-handshake operations don't
-/// need this: [`EphemeralBridge`] reconnects per operation, so every request
-/// replays the handshake and a rejected token always surfaces on this path.
+/// the workspace 0.12) so the types match. An upstream that lets the handshake
+/// through and rejects the request after it is recognized by [`request_error`].
 fn init_error_is_unauthorized(error: &ClientInitializeError) -> bool {
     let ClientInitializeError::TransportError { error, .. } = error else {
         return false;
@@ -1148,11 +1295,8 @@ fn transport_error_is_unauthorized(error: &rmcp::transport::DynamicTransportErro
 #[async_trait]
 impl McpBridge for RmcpBridge {
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
-        let result = tokio::time::timeout(self.timeout, self.running.list_tools(None))
-            .await
-            .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))?
-            .map_err(|error| request_error(error, "tools/list", &self.redactor))?;
-        Ok(result.tools.into_iter().map(into_mcp_tool).collect())
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        keep_listed(self.list_pages(deadline).await)
     }
 
     async fn call_tool(
@@ -1178,16 +1322,38 @@ impl McpBridge for RmcpBridge {
         // per-call quota, budget, and timeout assumption in the gateway. The
         // `_once` variant sends exactly one request; a non-final response is
         // surfaced as a clean tool failure instead of a hidden retry loop.
-        let response = tokio::time::timeout(self.timeout, async {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        // From 2026-07-28 on a tool's schema can ask for arguments to be
+        // repeated in headers. rmcp does so for the tools it has seen listed
+        // in this session, and without them the server refuses the call before
+        // running the tool: list, then send it once more.
+        let again = (self.protocol == McpProtocol::V20260728).then(|| params.clone());
+        let response = tokio::time::timeout_at(deadline, async {
             crate::gateway::note_tool_dispatch();
-            self.running.call_tool_once(params).await
+            let response = self.running.call_tool_once(params).await;
+            let response = match (response, again) {
+                (Err(ServiceError::McpError(refused)), Some(params))
+                    if refused.code == ErrorCode::HEADER_MISMATCH =>
+                {
+                    match self.list_pages(deadline).await {
+                        // No tool has run, so the call can start over with a
+                        // fresh token.
+                        (_, Some(error @ McpError::Unauthorized(_))) => return Err(error),
+                        (tools, Some(_)) if tools.is_empty() => {
+                            Err(ServiceError::McpError(refused))
+                        }
+                        _ => self.running.call_tool_once(params).await,
+                    }
+                }
+                (response, _) => response,
+            };
+            response.map_err(|error| request_error(error, "tools/call", &self.redactor))
         })
         .await
         .map_err(|_| McpError::Upstream {
             failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
             detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
-        })?
-        .map_err(|error| request_error(error, "tools/call", &self.redactor))?;
+        })??;
         let result = match response {
             CallToolResponse::Complete(result) => result,
             CallToolResponse::InputRequired(_) => {
@@ -1226,7 +1392,12 @@ fn into_mcp_tool(tool: rmcp::model::Tool) -> McpTool {
     McpTool {
         name: tool.name.into_owned(),
         description: tool.description.map(|d| d.into_owned()),
-        input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
+        input_schema: tool.input_schema,
+        title: tool.title,
+        output_schema: tool.output_schema,
+        annotations: tool.annotations,
+        icons: tool.icons,
+        meta: tool.meta,
     }
 }
 
@@ -1402,7 +1573,8 @@ pub(crate) fn token_exchange_config(server: &McpServer) -> TokenExchangeConfig {
         client_id: server.client_id.clone().unwrap_or_default(),
         client_secret: server.secret.clone().unwrap_or_default(),
         scopes: server.scopes.clone().unwrap_or_default(),
-        server: format!("{}\x1f{}", server.name, server.url),
+        server: server.name.clone(),
+        server_url: server.url.clone(),
     }
 }
 
@@ -1419,6 +1591,17 @@ pub struct EphemeralBridge {
     upstream: McpUpstream,
 }
 
+/// What an [`EphemeralBridge`] does with a session once it is open.
+trait Operation<'a, T>:
+    Fn(RmcpBridge, tokio::time::Instant) -> BoxFuture<'a, Result<T, McpError>>
+{
+}
+
+impl<'a, T, F> Operation<'a, T> for F where
+    F: Fn(RmcpBridge, tokio::time::Instant) -> BoxFuture<'a, Result<T, McpError>>
+{
+}
+
 impl EphemeralBridge {
     pub fn new(upstream: McpUpstream) -> Self {
         Self { upstream }
@@ -1427,18 +1610,38 @@ impl EphemeralBridge {
 
 #[async_trait]
 impl McpBridge for EphemeralBridge {
+    /// The connect and the listing share one deadline: `tools/list` on the
+    /// aggregated endpoint waits for its slowest server.
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
-        if let McpAuth::UserOAuth(auth) = &self.upstream.auth {
-            return self
-                .as_signed_in_user(auth, |bridge| {
-                    async move { bridge.list_tools().await }.boxed()
-                })
-                .await;
+        // A refused token is replaced and the list asked for again. What was
+        // listed before the refusal is for when that does not help.
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let listed = self
+            .run(|bridge, deadline| {
+                let refused = refused.clone();
+                async move {
+                    match bridge.list_pages(deadline).await {
+                        (tools, Some(error @ McpError::Unauthorized(_))) => {
+                            let mut refused = refused.lock().unwrap_or_else(|p| p.into_inner());
+                            if tools.len() > refused.len() {
+                                *refused = tools;
+                            }
+                            Err(error)
+                        }
+                        listed => keep_listed(listed),
+                    }
+                }
+                .boxed()
+            })
+            .await;
+        match listed {
+            Err(error) if asks_the_caller(&error) => Err(error),
+            Err(error) => {
+                let tools = std::mem::take(&mut *refused.lock().unwrap_or_else(|p| p.into_inner()));
+                keep_listed((tools, Some(error)))
+            }
+            Ok(tools) => Ok(tools),
         }
-        RmcpBridge::connect(&self.upstream)
-            .await?
-            .list_tools()
-            .await
     }
 
     async fn call_tool(
@@ -1446,28 +1649,16 @@ impl McpBridge for EphemeralBridge {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<McpToolResult, McpError> {
-        if let McpAuth::UserOAuth(auth) = &self.upstream.auth {
-            return self
-                .as_signed_in_user(auth, |bridge| {
-                    let arguments = arguments.clone();
-                    async move { bridge.call_tool(name, arguments).await }.boxed()
-                })
-                .await;
-        }
-        RmcpBridge::connect(&self.upstream)
-            .await?
-            .call_tool(name, arguments)
-            .await
+        self.run(|bridge, _| {
+            let arguments = arguments.clone();
+            async move { bridge.call_tool(name, arguments).await }.boxed()
+        })
+        .await
     }
 
     async fn preflight_auth(&self) -> Result<(), McpError> {
-        let claimed = self
-            .upstream
-            .forwarded_client_headers
-            .iter()
-            .any(|(name, _)| name == http::header::AUTHORIZATION);
         match &self.upstream.auth {
-            McpAuth::TokenExchange(auth) if !claimed => auth
+            McpAuth::TokenExchange(auth) if !self.upstream.forwards_authorization() => auth
                 .token(tokio::time::Instant::now() + self.upstream.timeout)
                 .await
                 .map(drop),
@@ -1478,17 +1669,31 @@ impl McpBridge for EphemeralBridge {
 }
 
 impl EphemeralBridge {
+    async fn run<'a, T>(&'a self, operation: impl Operation<'a, T>) -> Result<T, McpError> {
+        if let McpAuth::UserOAuth(auth) = &self.upstream.auth {
+            return self.as_signed_in_user(auth, operation).await;
+        }
+        with_fresh_token_on_401(&self.upstream, || Self::attempt(&self.upstream, &operation)).await
+    }
+
+    /// Connect and run `operation`, which is handed the connect's deadline.
+    async fn attempt<'a, T>(
+        upstream: &McpUpstream,
+        operation: &impl Operation<'a, T>,
+    ) -> Result<T, ConnectFailure> {
+        let deadline = tokio::time::Instant::now() + upstream.timeout;
+        let bridge = RmcpBridge::connect_once(upstream, deadline).await?;
+        Ok(operation(bridge, deadline).await?)
+    }
+
     /// Run `operation` with the caller's token. A `401` on an apparently
     /// valid token earns one forced refresh and one more try; that one being
     /// refused as well means the token endpoint and the server disagree, and
     /// only a new sign-in can settle it.
-    ///
-    /// The retry cannot repeat a tool's side effects: a server that answered
-    /// `401` did not run it.
     async fn as_signed_in_user<'a, T>(
         &'a self,
         auth: &'a UserOAuthAuth,
-        operation: impl Fn(RmcpBridge) -> BoxFuture<'a, Result<T, McpError>>,
+        operation: impl Operation<'a, T>,
     ) -> Result<T, McpError> {
         let (manager, subject) = auth.resolved()?;
         let token = auth.token().await?;
@@ -1498,13 +1703,7 @@ impl EphemeralBridge {
                 ..self.upstream.clone()
             };
             let operation = &operation;
-            async move {
-                let bridge = RmcpBridge::connect_once(&upstream).await?;
-                operation(bridge).await.map_err(|error| match error {
-                    McpError::Unauthorized(_) => ConnectFailure::Unauthorized(error),
-                    other => ConnectFailure::Other(other),
-                })
-            }
+            async move { Self::attempt(&upstream, operation).await }
         };
         match attempt(token.clone()).await {
             Err(ConnectFailure::Unauthorized(_)) => {}
@@ -1534,6 +1733,25 @@ impl EphemeralBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refusal_the_caller_can_settle_is_put_before_the_tools_already_listed() {
+        use crate::error::{TokenExchangeFailure, UserOAuthFailure};
+        for (error, asks) in [
+            (UserOAuthFailure::AuthorizationRequired.into(), true),
+            (UserOAuthFailure::Unavailable.into(), false),
+            (UserOAuthFailure::Misconfigured.into(), false),
+            (
+                TokenExchangeFailure::SubjectRejected { claims: None }.into(),
+                true,
+            ),
+            (TokenExchangeFailure::Unavailable.into(), false),
+            (TokenExchangeFailure::Misconfigured.into(), false),
+            (McpError::Unauthorized("401".to_string()), false),
+        ] {
+            assert_eq!(asks_the_caller(&error), asks, "{error}");
+        }
+    }
 
     #[test]
     fn cleartext_credential_detection() {
@@ -1637,6 +1855,7 @@ mod tests {
                 client_secret: "obo-secret-LEAK".into(),
                 scopes: vec!["api://x/.default".into()],
                 server: "s".into(),
+                server_url: "https://upstream.example/mcp?api_key=url-LEAK".into(),
             },
             subject: Some(SubjectToken("subject-LEAK".into())),
         });

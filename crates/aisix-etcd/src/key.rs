@@ -199,17 +199,23 @@ pub struct ScopedKey<'a> {
 }
 
 impl<'a> ScopedKey<'a> {
-    /// The snapshot table this row belongs in.
+    /// The snapshot table this row belongs in, or `None` when a row of
+    /// this kind is refused under the prefix it was written to and so
+    /// serves from no table. Without that answer, deleting a document
+    /// written to the global prefix by mistake would remove the
+    /// environment's own row of the same kind and id.
     ///
     /// Differs from [`ScopedKey::kind`] for exactly one pair: a `pricing`
     /// document under the global prefix belongs in `global_pricing`, so
     /// an environment document carrying the same `key` can win over it.
     /// Every snapshot-shaped operation — insert, remove, presence probe,
     /// per-kind counts — keys on this, never on the raw kind.
-    pub fn table_kind(&self) -> &'a str {
+    pub fn table_kind(&self) -> Option<&'a str> {
         match (self.scope, self.kind) {
-            (PrefixScope::Global, "pricing") => "global_pricing",
-            _ => self.kind,
+            (PrefixScope::Global, "pricing") => Some("global_pricing"),
+            // `global_pricing` names a table, never a kind.
+            (PrefixScope::Global, _) | (PrefixScope::Environment, "global_pricing") => None,
+            (PrefixScope::Environment, kind) => Some(kind),
         }
     }
 }
@@ -351,18 +357,25 @@ mod tests {
         let s = set("/aisix/env-1/", "/aisix/global/");
         assert_eq!(
             s.resolve("/aisix/global/pricing/p-1").unwrap().table_kind(),
-            "global_pricing"
+            Some("global_pricing")
         );
         // The same kind under the environment keeps its own table, which
         // is what lets an environment document override a catalog one.
         assert_eq!(
             s.resolve("/aisix/env-1/pricing/p-1").unwrap().table_kind(),
-            "pricing"
+            Some("pricing")
         );
         assert_eq!(
             s.resolve("/aisix/env-1/models/m-1").unwrap().table_kind(),
-            "models"
+            Some("models")
         );
+        // Refused under these prefixes, so they have no table.
+        for key in [
+            "/aisix/global/models/m-1",
+            "/aisix/env-1/global_pricing/p-1",
+        ] {
+            assert_eq!(s.resolve(key).unwrap().table_kind(), None, "{key}");
+        }
     }
 
     #[test]

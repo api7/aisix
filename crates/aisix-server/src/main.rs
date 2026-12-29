@@ -821,9 +821,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // fails). Both outcomes narrow triage substantially.
             probe_etcd_dns(&cfg.etcd.endpoints).await;
 
-            // Same extra trust root reused by the etcd connect options.
-            let connect_options =
-                build_etcd_connect_options_with_extra_ca(&cfg.etcd, extra_ca_pem.as_deref())?;
+            // Same extra trust root reused by the etcd dial options.
+            let dial_options = etcd_dial_options(&cfg.etcd, extra_ca_pem.as_deref())?;
             // effective_prefix() is `<prefix>/<env_id>` in v3 managed mode
             // (env_id populated from the register response above), bare
             // `<prefix>` in self-hosted dev where env_id is empty.
@@ -842,9 +841,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 EtcdConfigProvider::connect(
                     &cfg.etcd.endpoints,
                     etcd_prefix.clone(),
-                    connect_options.clone(),
+                    dial_options.clone(),
                     cfg.etcd.request_timeout(),
-                    cfg.etcd.dial_budget(),
+                    cfg.etcd.dial_timeout(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("etcd connect failed: {e}"))?,
@@ -857,9 +856,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 EtcdConfigProvider::connect(
                     &cfg.etcd.endpoints,
                     global_prefix.clone(),
-                    connect_options.clone(),
+                    dial_options.clone(),
                     cfg.etcd.request_timeout(),
-                    cfg.etcd.dial_budget(),
+                    cfg.etcd.dial_timeout(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("etcd connect failed: {e}"))?,
@@ -879,8 +878,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 Some((
                     Arc::new(aisix_etcd::LazyEtcdClient::new(
                         cfg.etcd.endpoints.clone(),
-                        connect_options.clone(),
-                        cfg.etcd.dial_budget(),
+                        dial_options.clone(),
+                        cfg.etcd.dial_timeout(),
                     )),
                     etcd_prefix.clone(),
                     cfg.etcd.request_timeout(),
@@ -1038,7 +1037,17 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 .with_metrics((*metrics).clone());
             Limiter::with_store(Arc::new(store))
         }
-        RateLimitBackend::Memory => Limiter::new(),
+        RateLimitBackend::Memory => {
+            if cfg.ratelimit.redis.is_some() {
+                tracing::warn!(
+                    target: "aisix::ratelimit",
+                    "ratelimit.redis is configured but not used: ratelimit.backend is `memory`, \
+                     so every replica counts on its own. Set ratelimit.backend to `redis` to \
+                     share the counters."
+                );
+            }
+            Limiter::new()
+        }
     });
     let metrics_upkeep_task = {
         let metrics = metrics.clone();
@@ -1439,16 +1448,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         _ => None,
     };
     // Per-model runtime health as an operational read on the metrics/status
-    // listener (`GET /status/models`). Standalone mode shares the admin
-    // surface's store handle, so the status-listener view and
-    // `GET /admin/v1/models/status` read the very same source; managed mode
-    // has no admin store and serves the applied snapshot through the same
-    // read-only view file mode uses.
+    // listener (`GET /status/models`).
     let status_models_state = aisix_admin::ModelsStatusState {
-        store: match &admin_store {
-            Some(store) => Arc::clone(store),
-            None => Arc::new(FileManagedStore::new(snapshot_handle.clone())),
-        },
+        snapshot: snapshot_handle.clone(),
         runtime_status_tracker: Some(runtime_status_tracker.clone()),
     };
     let admin_serve_handle = if let Some(admin_store) = admin_store.filter(|_| cfg.admin.enabled) {
@@ -1468,7 +1470,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // exposes etcd watch staleness — without this, a wedged
             // watch lets the gateway serve stale config indefinitely
             // while reporting healthy. See issue #114.
-            admin_state = admin_state.with_watch_status(supervisor.watch_status());
+            admin_state = admin_state
+                .with_watch_status(supervisor.watch_status())
+                .with_config_status(config_status.clone());
         }
         let admin_router = aisix_admin::build_router(admin_state);
 
@@ -1796,90 +1800,102 @@ fn register_memory_probes(metrics: &aisix_obs::Metrics, state: &ProxyState) {
     });
 }
 
-/// Build the etcd-client `ConnectOptions` from `cfg.etcd`, wiring in
-/// the mTLS bundle when `cfg.etcd.tls` is present.
-///
-/// Returns `Ok(None)` for plain HTTP etcd (no TLS, no user/password) so
-/// callers can pass the value straight into `Client::connect`.
+/// The PEM files behind `etcd.tls`, as last read from disk.
+struct EtcdTlsPem {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl EtcdTlsPem {
+    fn read(tls: &EtcdTlsConfig, extra_ca_pem: Option<&[u8]>) -> anyhow::Result<Self> {
+        let read = |key: &str, path: &str| {
+            std::fs::read(path).map_err(|e| anyhow::anyhow!("etcd.tls.{key} = {path:?}: {e}"))
+        };
+        let mut ca = read("ca_cert_file", &tls.ca_cert_file)?;
+        // Append the operator-supplied extra trust root (typically a
+        // self-signed dev CA in e2e). rustls's PEM parser handles
+        // multi-cert blobs natively, so concatenation is enough — no
+        // need to construct a chain explicitly.
+        if let Some(extra) = extra_ca_pem {
+            if !ca.ends_with(b"\n") {
+                ca.push(b'\n');
+            }
+            ca.extend_from_slice(extra);
+        }
+        Ok(Self {
+            ca,
+            cert: read("client_cert_file", &tls.client_cert_file)?,
+            key: read("client_key_file", &tls.client_key_file)?,
+        })
+    }
+}
+
+/// Build what every etcd dial uses from `cfg.etcd`, wiring in the mTLS
+/// bundle when `cfg.etcd.tls` is present.
 ///
 /// Design notes:
 ///
-/// - We deliberately read the cert / key files inside this helper
-///   rather than in a `load_from_path` prologue. It keeps the config
-///   struct a pure POD — serialisable round-trippable — and the I/O
-///   failure bubbles up as a nicely-contextualised BootstrapError at
-///   the same point as other etcd connection errors.
-/// - `domain_name` defaults to the hostname portion of the first
-///   endpoint. Callers only need to override when the CA issues certs
-///   under a different name than the DNS they're dialing (rare but
-///   possible when the endpoint is an IP or internal alias).
-#[cfg(test)]
-fn build_etcd_connect_options(etcd: &EtcdConfig) -> anyhow::Result<Option<ConnectOptions>> {
-    build_etcd_connect_options_with_extra_ca(etcd, None)
-}
-
-fn build_etcd_connect_options_with_extra_ca(
+/// - The cert / key files are read here rather than in a
+///   `load_from_path` prologue, so a missing file fails the boot at the
+///   same point as other etcd connection errors. They are read again on
+///   every dial: a certificate manager renews them in place, and etcd
+///   refuses a reconnect that presents the expired one. A read that fails
+///   after boot leaves that dial on the last files read.
+/// - Without `domain_name`, each endpoint's certificate is verified
+///   against that endpoint's own host name.
+fn etcd_dial_options(
     etcd: &EtcdConfig,
     extra_ca_pem: Option<&[u8]>,
-) -> anyhow::Result<Option<ConnectOptions>> {
-    let mut needs_options = false;
-    let mut options = ConnectOptions::new();
+) -> anyhow::Result<aisix_etcd::DialOptions> {
+    let mut base = ConnectOptions::new();
 
-    // `with_connect_timeout` bounds establishing the channel only; it is
-    // not a deadline on the calls made over it (that is
-    // `etcd.request_timeout_ms`, applied per call). Per ATTEMPT, so the
-    // per-endpoint value rather than `dial_budget`, which is what bounds
-    // the whole dial one level up.
+    // `with_connect_timeout` bounds the TCP connect only; it is not a
+    // deadline on the calls made over the connection (that is
+    // `etcd.request_timeout_ms`, applied per call).
     if let Some(dial) = etcd.dial_timeout() {
-        options = options.with_connect_timeout(dial);
-        needs_options = true;
+        base = base.with_connect_timeout(dial);
     }
 
     if let (Some(user), Some(env_key)) = (etcd.user.as_ref(), etcd.password_env.as_ref()) {
         let pw = std::env::var(env_key).map_err(|_| {
             anyhow::anyhow!("etcd.password_env = {env_key:?} is set but the env var is missing")
         })?;
-        options = options.with_user(user.clone(), pw);
-        needs_options = true;
+        base = base.with_user(user.clone(), pw);
     }
 
-    if let Some(tls) = etcd.tls.as_ref() {
-        let mut ca_pem = std::fs::read(&tls.ca_cert_file)
-            .map_err(|e| anyhow::anyhow!("etcd.tls.ca_cert_file = {:?}: {e}", tls.ca_cert_file))?;
-        // Append the operator-supplied extra trust root (typically a
-        // self-signed dev CA in e2e). rustls's PEM parser handles
-        // multi-cert blobs natively, so concatenation is enough — no
-        // need to construct a chain explicitly.
-        if let Some(extra) = extra_ca_pem {
-            if !ca_pem.ends_with(b"\n") {
-                ca_pem.push(b'\n');
-            }
-            ca_pem.extend_from_slice(extra);
+    let Some(tls) = etcd.tls.clone() else {
+        return Ok(aisix_etcd::DialOptions::per_dial(move |_| base.clone()));
+    };
+    for endpoint in &etcd.endpoints {
+        if endpoint.starts_with("http://") {
+            anyhow::bail!("etcd.tls is set but endpoint {endpoint:?} is not https://");
         }
-        let cert_pem = std::fs::read(&tls.client_cert_file).map_err(|e| {
-            anyhow::anyhow!(
-                "etcd.tls.client_cert_file = {:?}: {e}",
-                tls.client_cert_file
-            )
-        })?;
-        let key_pem = std::fs::read(&tls.client_key_file).map_err(|e| {
-            anyhow::anyhow!("etcd.tls.client_key_file = {:?}: {e}", tls.client_key_file)
-        })?;
-
-        let domain = match tls.domain_name.clone() {
-            Some(d) => d,
-            None => default_domain_from_endpoint(&etcd.endpoints[0])?,
-        };
-
-        let tls_opts = TlsOptions::new()
-            .domain_name(domain)
-            .ca_certificate(Certificate::from_pem(ca_pem))
-            .identity(Identity::from_pem(cert_pem, key_pem));
-        options = options.with_tls(tls_opts);
-        needs_options = true;
+        default_domain_from_endpoint(endpoint)?;
     }
-
-    Ok(needs_options.then_some(options))
+    let extra_ca_pem = extra_ca_pem.map(<[u8]>::to_vec);
+    let last_read = std::sync::Mutex::new(EtcdTlsPem::read(&tls, extra_ca_pem.as_deref())?);
+    Ok(aisix_etcd::DialOptions::per_dial(move |endpoint| {
+        let mut pem = last_read.lock().expect("etcd TLS files");
+        match EtcdTlsPem::read(&tls, extra_ca_pem.as_deref()) {
+            Ok(fresh) => *pem = fresh,
+            Err(err) => tracing::warn!(
+                error = %err,
+                "cannot read the etcd TLS files; connecting with the ones read before",
+            ),
+        }
+        let mut tls_opts = TlsOptions::new()
+            .ca_certificate(Certificate::from_pem(&pem.ca))
+            .identity(Identity::from_pem(&pem.cert, &pem.key));
+        let domain = tls
+            .domain_name
+            .clone()
+            .or_else(|| default_domain_from_endpoint(endpoint).ok());
+        if let Some(domain) = domain {
+            tls_opts = tls_opts.domain_name(domain);
+        }
+        base.clone().with_tls(tls_opts)
+    }))
 }
 
 /// How often a gateway that started without its cache backend re-states
@@ -4120,26 +4136,7 @@ mcp_servers:
     }
 
     #[test]
-    fn build_connect_options_none_when_plain_http() {
-        let etcd = aisix_core::EtcdConfig {
-            endpoints: vec!["http://127.0.0.1:2379".into()],
-            prefix: "/aisix".into(),
-            env_id: String::new(),
-            user: None,
-            password_env: None,
-            dial_timeout_ms: None,
-            request_timeout_ms: None,
-            tls: None,
-        };
-        let opts = build_etcd_connect_options(&etcd).unwrap();
-        assert!(
-            opts.is_none(),
-            "plain HTTP etcd must not synthesise options"
-        );
-    }
-
-    #[test]
-    fn build_connect_options_surfaces_missing_cert_files() {
+    fn etcd_dial_options_surface_missing_cert_files() {
         let etcd = aisix_core::EtcdConfig {
             endpoints: vec!["https://etcd.aisix.cloud:2379".into()],
             prefix: "/aisix".into(),
@@ -4155,7 +4152,7 @@ mcp_servers:
                 domain_name: None,
             }),
         };
-        let err = build_etcd_connect_options(&etcd).unwrap_err();
+        let err = etcd_dial_options(&etcd, None).err().unwrap();
         // The error must mention which file was missing — operators
         // should not have to diff config against filesystem state.
         assert!(

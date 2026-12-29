@@ -108,7 +108,11 @@ async fn spawn_agent() -> SocketAddr {
     addr
 }
 
-fn message_send(id: &str) -> Value {
+fn message_stream() -> String {
+    json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}).to_string()
+}
+
+fn message_send(id: &str) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -121,6 +125,7 @@ fn message_send(id: &str) -> Value {
             }
         }
     })
+    .to_string()
 }
 
 #[tokio::test]
@@ -136,7 +141,7 @@ async fn fetches_card_and_forwards_bearer() {
     // Unknown fields survive the round-trip (needed for later URL rewriting).
     assert_eq!(card.rest["version"], "1.0.0");
 
-    let resp = bridge.send(&message_send("req-1")).await.unwrap();
+    let resp = bridge.send(message_send("req-1")).await.unwrap();
     assert_eq!(resp["id"], "req-1", "JSON-RPC id must round-trip");
     assert_eq!(resp["result"]["id"], "task-1");
     // The gateway-held bearer reached the upstream.
@@ -151,7 +156,7 @@ async fn forwards_api_key_header() {
         A2aAuth::ApiKey("k-secret".into()),
     ));
 
-    let resp = bridge.send(&message_send("req-2")).await.unwrap();
+    let resp = bridge.send(message_send("req-2")).await.unwrap();
     assert_eq!(resp["result"]["echoed_api_key"], "k-secret");
     // api_key auth must not also mint an Authorization header.
     assert!(resp["result"]["echoed_auth"].is_null());
@@ -162,7 +167,7 @@ async fn sends_no_credential_when_none() {
     let addr = spawn_agent().await;
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
 
-    let resp = bridge.send(&message_send("req-3")).await.unwrap();
+    let resp = bridge.send(message_send("req-3")).await.unwrap();
     assert!(resp["result"]["echoed_auth"].is_null());
     assert!(resp["result"]["echoed_api_key"].is_null());
 }
@@ -203,7 +208,7 @@ async fn refuses_to_follow_upstream_redirect() {
     let (addr, secret_hits) = spawn_redirect_probe().await;
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/redirect"), A2aAuth::None));
 
-    let err = bridge.send(&message_send("r")).await.unwrap_err();
+    let err = bridge.send(message_send("r")).await.unwrap_err();
     // The 302 surfaces as a non-success status error — it is NOT followed.
     assert!(
         matches!(err, A2aError::UpstreamStatus(302)),
@@ -270,7 +275,7 @@ async fn discovers_a_card_hosted_under_the_agent_path() {
     let card = bridge.fetch_agent_card().await.unwrap();
     assert_eq!(card.name, "Path Hosted Agent");
     // And the endpoint itself still resolves off the same registered URL.
-    let resp = bridge.send(&message_send("p-1")).await.unwrap();
+    let resp = bridge.send(message_send("p-1")).await.unwrap();
     assert_eq!(resp["result"]["id"], "task-path");
 }
 
@@ -298,6 +303,39 @@ async fn reports_a_failure_when_no_candidate_serves_a_card() {
 }
 
 #[tokio::test]
+async fn the_card_failure_reported_is_the_one_that_tells_something() {
+    // The one candidate the agent serves is tried first here, and the 404s of
+    // the rest say nothing about it.
+    let serving = |answer: axum::response::Response| async move {
+        let answer = Arc::new(tokio::sync::Mutex::new(Some(answer)));
+        let app = Router::new().route(
+            "/a2a/.well-known/agent-card.json",
+            get(move || {
+                let answer = answer.clone();
+                async move { answer.lock().await.take().unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None))
+            .fetch_agent_card()
+            .await
+            .unwrap_err()
+            .client_message()
+            .to_string()
+    };
+    assert!(serving(StatusCode::UNAUTHORIZED.into_response())
+        .await
+        .ends_with("HTTP 401"));
+    assert!(
+        serving(Json(json!({"description": "no name"})).into_response())
+            .await
+            .contains("malformed agent card")
+    );
+}
+
+#[tokio::test]
 async fn announces_the_pinned_wire_version_on_every_upstream_call() {
     // #911: the gateway sent no `A2A-Version` at all. The spec makes an agent
     // read an absent value as 0.3, so a 1.0-pinned agent rejected every call
@@ -311,7 +349,7 @@ async fn announces_the_pinned_wire_version_on_every_upstream_call() {
         "the card fetch must announce the pinned version too"
     );
     assert_eq!(
-        pinned_10.send(&message_send("v-1")).await.unwrap()["result"]["echoed_version"],
+        pinned_10.send(message_send("v-1")).await.unwrap()["result"]["echoed_version"],
         "1.0"
     );
 
@@ -324,7 +362,7 @@ async fn announces_the_pinned_wire_version_on_every_upstream_call() {
         "0.3"
     );
     assert_eq!(
-        pinned_03.send(&message_send("v-0")).await.unwrap()["result"]["echoed_version"],
+        pinned_03.send(message_send("v-0")).await.unwrap()["result"]["echoed_version"],
         "0.3"
     );
 }
@@ -417,7 +455,7 @@ async fn streams_events_as_they_arrive_across_chunk_boundaries() {
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
 
     let events: Vec<Value> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("stream opens")
         .map(|e| e.expect("event parses"))
@@ -442,10 +480,7 @@ async fn a_refused_stream_surfaces_before_any_event() {
     // `/nope` is the catch-all 405, so the upstream refuses the call outright.
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/nope"), A2aAuth::None));
 
-    let Err(err) = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
-        .await
-    else {
+    let Err(err) = bridge.send_stream(message_stream()).await else {
         panic!("a refused stream must not open");
     };
     assert!(matches!(err, A2aError::UpstreamStatus(405)), "got {err:?}");
@@ -486,7 +521,7 @@ async fn a_json_rpc_error_at_http_200_reaches_the_caller() {
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
 
     let events: Vec<Value> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("a 200 answer opens")
         .map(|e| e.expect("event parses"))
@@ -509,10 +544,7 @@ async fn opening_a_stream_is_bounded_even_though_reading_it_is_not() {
     });
 
     let started = Instant::now();
-    let Err(err) = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
-        .await
-    else {
+    let Err(err) = bridge.send_stream(message_stream()).await else {
         panic!("opening must not hang on an upstream that never answers");
     };
     let elapsed = started.elapsed();
@@ -521,6 +553,34 @@ async fn opening_a_stream_is_bounded_even_though_reading_it_is_not() {
     assert!(
         elapsed < Duration::from_millis(2_000),
         "opening took {elapsed:?}; it must be bounded by timeout_ms"
+    );
+}
+
+#[tokio::test]
+async fn a_json_answer_to_a_streaming_call_is_bounded_like_the_opening() {
+    // Headers at once, then a JSON body that never ends: not a stream either.
+    let app = Router::new().fallback(any(|| async {
+        let body =
+            futures::stream::iter([Ok::<_, std::io::Error>("{")]).chain(futures::stream::pending());
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::from_stream(body),
+        )
+    }));
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let bridge = HttpBridge::new(A2aUpstream {
+        timeout: Duration::from_millis(400),
+        ..upstream(format!("http://{addr}/a2a"), A2aAuth::None)
+    });
+
+    let opened =
+        tokio::time::timeout(Duration::from_secs(5), bridge.send_stream(message_stream())).await;
+    assert!(
+        matches!(opened, Ok(Err(A2aError::Connect(_)))),
+        "the answer must be given up on after timeout_ms"
     );
 }
 
@@ -550,7 +610,7 @@ async fn a_malformed_final_line_fails_the_stream() {
 
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
     let events: Vec<Result<Value, A2aError>> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("stream opens")
         .collect()
@@ -594,7 +654,7 @@ async fn a_leading_bom_and_bare_cr_line_endings_are_read_as_framing() {
 
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
     let events: Vec<Result<Value, A2aError>> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("stream opens")
         .collect()
@@ -633,7 +693,7 @@ async fn an_oversized_multiline_event_fails_the_stream() {
 
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None));
     let events: Vec<_> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("stream opens")
         .collect()
@@ -707,7 +767,7 @@ async fn a_forwarded_client_header_reaches_the_upstream_agent() {
             &[("x-user-jwt", "eyJhbGciOi.caller")],
         ));
 
-    let resp = bridge.send(&message_send("f-1")).await.unwrap();
+    let resp = bridge.send(message_send("f-1")).await.unwrap();
     assert_eq!(
         seen(&resp["result"]["echoed_headers"], "x-user-jwt"),
         vec!["eyJhbGciOi.caller"]
@@ -728,7 +788,7 @@ async fn a_forwarded_authorization_replaces_the_gateway_bearer() {
         &[("authorization", "Bearer caller-token")],
     ));
 
-    let resp = bridge.send(&message_send("f-2")).await.unwrap();
+    let resp = bridge.send(message_send("f-2")).await.unwrap();
     // The arity is the assertion: `reqwest`'s `header` appends, so a gateway
     // credential that failed to stand aside would ride behind the caller's and
     // read correctly under the first value alone.
@@ -752,7 +812,7 @@ async fn a_forwarded_api_key_replaces_the_gateway_key() {
         &[("x-api-key", "callers-own-key")],
     ));
 
-    let resp = bridge.send(&message_send("f-3")).await.unwrap();
+    let resp = bridge.send(message_send("f-3")).await.unwrap();
     assert_eq!(
         seen(&resp["result"]["echoed_headers"], "x-api-key"),
         vec!["callers-own-key"]
@@ -770,7 +830,7 @@ async fn without_a_forward_the_gateway_bearer_is_still_the_only_credential() {
     ))
     .with_forwarded_client_headers(resolved(&[], &[("authorization", "Bearer caller-token")]));
 
-    let resp = bridge.send(&message_send("f-4")).await.unwrap();
+    let resp = bridge.send(message_send("f-4")).await.unwrap();
     assert_eq!(
         seen(&resp["result"]["echoed_headers"], "authorization"),
         vec!["Bearer gateway-held-secret"]
@@ -817,7 +877,7 @@ async fn the_version_announcement_is_never_forwardable() {
     let addr = spawn_agent().await;
     let bridge = HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None))
         .with_forwarded_client_headers(resolved(&["*"], sent));
-    let resp = bridge.send(&message_send("f-5")).await.unwrap();
+    let resp = bridge.send(message_send("f-5")).await.unwrap();
     assert_eq!(
         seen(&resp["result"]["echoed_headers"], "a2a-version"),
         vec!["1.0"]
@@ -867,7 +927,7 @@ async fn a_streaming_call_forwards_too() {
         ));
 
     let events: Vec<Value> = bridge
-        .send_stream(&json!({"jsonrpc":"2.0","id":"s","method":"message/stream"}))
+        .send_stream(message_stream())
         .await
         .expect("stream opens")
         .map(|e| e.expect("event parses"))

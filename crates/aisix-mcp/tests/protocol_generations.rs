@@ -39,10 +39,14 @@ impl McpBridge for StaticEcho {
         Ok(vec![McpTool {
             name: "echo".to_string(),
             description: Some("echo back the text argument".to_string()),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-            }),
+            input_schema: Arc::new(serde_json::Map::from_iter([
+                ("type".to_string(), "object".into()),
+                (
+                    "properties".to_string(),
+                    serde_json::json!({ "text": { "type": "string" } }),
+                ),
+            ])),
+            ..McpTool::default()
         }])
     }
 

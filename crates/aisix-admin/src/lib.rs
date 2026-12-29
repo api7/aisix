@@ -66,7 +66,8 @@ pub use state::AdminState;
 pub use store::{ConfigStore, InMemoryStore, StoreError};
 
 use aisix_core::config::PrometheusConfig;
-use aisix_core::ConfigStatus;
+use aisix_core::snapshot::SnapshotHandle;
+use aisix_core::{AisixSnapshot, ConfigStatus};
 use aisix_obs::Metrics;
 use aisix_proxy::ModelRuntimeStatusTracker;
 use axum::routing::{get, post};
@@ -84,12 +85,11 @@ pub struct MetricsState {
 }
 
 /// Sources behind `GET /status/models` on the metrics/status listener:
-/// the same resource store the admin surface reads plus the proxy's
-/// shared runtime status tracker, so the status-listener view renders
-/// from exactly the sources `GET /admin/v1/models/status` renders from.
+/// the applied configuration and the proxy's shared runtime status
+/// tracker, the same two `GET /admin/v1/models/status` renders from.
 #[derive(Clone)]
 pub struct ModelsStatusState {
-    pub store: Arc<dyn ConfigStore>,
+    pub snapshot: SnapshotHandle<AisixSnapshot>,
     pub runtime_status_tracker: Option<Arc<ModelRuntimeStatusTracker>>,
 }
 
@@ -408,67 +408,21 @@ async fn status_ready_handler(
     }
 }
 
-/// Upper bound on the store read behind `GET /status/models`: the
-/// listener is unauthenticated and polled by probes and dashboards, so a
-/// stalled configuration store must not park those requests (or hold the
-/// shared store client) indefinitely — past this, the request answers
-/// the same fixed 500 a store error does.
-const STATUS_MODELS_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The fixed store-failure answer for `GET /status/models`: this
-/// listener is unauthenticated, so backend detail (etcd endpoints,
-/// connection errors) stays in the server log instead of the response
-/// body. The admin-key-gated endpoint keeps its detailed envelope.
-fn status_models_store_failure() -> Response {
-    use axum::response::IntoResponse;
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        axum::Json(ErrorBody {
-            error_msg: "failed to list models".into(),
-        }),
-    )
-        .into_response()
-}
-
 /// `GET /status/models` — the per-model runtime health view (cooldown /
 /// background-check state) as an operational read on the status listener.
 /// Renders through [`models_status_handler::render_models_status`], the
-/// same render (and the same store + tracker handles) behind
+/// same render (and the same snapshot + tracker handles) behind
 /// `GET /admin/v1/models/status`, so the two responses are identical
 /// while both exist. Unauthenticated like `/status/config` — it exposes
 /// the model catalog (ids and display names) and health states; restrict
 /// access at the network layer.
-///
-/// Store failures answer the fixed 500 from
-/// [`status_models_store_failure`], and the store read is bounded by
-/// [`STATUS_MODELS_STORE_TIMEOUT`] so a hung store degrades into that
-/// same answer instead of parking anonymous pollers.
 async fn status_models_handler(
     axum::extract::State(state): axum::extract::State<MetricsState>,
 ) -> Response {
     use axum::response::IntoResponse;
 
-    let listed = tokio::time::timeout(
-        STATUS_MODELS_STORE_TIMEOUT,
-        state.models_status.store.list_models(),
-    )
-    .await;
-    let all_models = match listed {
-        Ok(Ok(models)) => models,
-        Ok(Err(e)) => {
-            tracing::error!(error = %e, "GET /status/models: listing models failed");
-            return status_models_store_failure();
-        }
-        Err(_) => {
-            tracing::error!(
-                timeout = ?STATUS_MODELS_STORE_TIMEOUT,
-                "GET /status/models: listing models timed out"
-            );
-            return status_models_store_failure();
-        }
-    };
     axum::Json(models_status_handler::render_models_status(
-        all_models,
+        &state.models_status.snapshot.load(),
         state.models_status.runtime_status_tracker.as_deref(),
     ))
     .into_response()
@@ -545,11 +499,11 @@ mod tests {
         (state, store)
     }
 
-    /// `ModelsStatusState` over an empty in-memory store, for metrics
+    /// `ModelsStatusState` over an empty configuration, for metrics
     /// listener tests that don't exercise `/status/models`.
     fn empty_models_status() -> ModelsStatusState {
         ModelsStatusState {
-            store: InMemoryStore::new() as Arc<dyn ConfigStore>,
+            snapshot: SnapshotHandle::new(AisixSnapshot::new()),
             runtime_status_tracker: None,
         }
     }
@@ -991,16 +945,13 @@ mod tests {
         use aisix_proxy::ModelRuntimeStatusTracker;
         use std::time::Duration;
 
-        let store = InMemoryStore::new();
+        let snapshot = AisixSnapshot::new();
         let direct: Model = serde_json::from_value(model_payload("gpt4")).unwrap();
-        store
-            .put_model(ResourceEntry {
-                id: "direct-1".into(),
-                value: direct,
-                revision: 1,
-            })
-            .await
-            .unwrap();
+        snapshot.models.insert(ResourceEntry {
+            id: "direct-1".into(),
+            value: direct,
+            revision: 1,
+        });
         let routing: Model = serde_json::from_value(json!({
             "display_name": "router",
             "routing": {
@@ -1008,33 +959,26 @@ mod tests {
             }
         }))
         .unwrap();
-        store
-            .put_model(ResourceEntry {
-                id: "routing-1".into(),
-                value: routing,
-                revision: 1,
-            })
-            .await
-            .unwrap();
-        let store: Arc<dyn ConfigStore> = store;
+        snapshot.models.insert(ResourceEntry {
+            id: "routing-1".into(),
+            value: routing,
+            revision: 1,
+        });
+        let snapshot = SnapshotHandle::new(snapshot);
 
         let tracker = Arc::new(ModelRuntimeStatusTracker::new());
         tracker.mark_cooldown("direct-1", Duration::from_secs(60), "upstream_rate_limited");
 
         // Admin listener view (auth-protected).
         let admin_app = build_router(
-            AdminState::new(
-                SnapshotHandle::new(AisixSnapshot::new()),
-                Arc::clone(&store),
-                &cfg(),
-            )
-            .with_runtime_status_tracker(Arc::clone(&tracker)),
+            AdminState::new(snapshot.clone(), InMemoryStore::new(), &cfg())
+                .with_runtime_status_tracker(Arc::clone(&tracker)),
         );
         let resp = run(admin_app, auth_req("GET", "/admin/v1/models/status", None)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let admin_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
 
-        // Status listener view — no auth header — over the SAME store +
+        // Status listener view — no auth header — over the SAME snapshot +
         // tracker handles, exactly how `aisix-server` wires standalone mode.
         let metrics_app = metrics_router(
             Arc::new(Metrics::new(false)),
@@ -1045,7 +989,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             ModelsStatusState {
-                store,
+                snapshot,
                 runtime_status_tracker: Some(tracker),
             },
         );
@@ -1089,152 +1033,6 @@ mod tests {
             .unwrap();
         let resp = run(app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn status_models_store_failure_never_leaks_backend_detail() {
-        use aisix_core::resource::ResourceEntry;
-        use aisix_core::{
-            A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-            PassthroughRoute, ProviderKey,
-        };
-
-        // A store whose every call fails with backend detail an anonymous
-        // caller must never see (mimics an etcd outage: the client error
-        // names endpoints/addresses).
-        const LEAKY: &str = "connect to http://10.0.0.7:2379 refused";
-        struct FailingStore;
-
-        macro_rules! impl_failing_store {
-            ($( { $ty:ty, $get:ident, $list:ident } )+) => {
-                #[async_trait::async_trait]
-                impl ConfigStore for FailingStore {
-                    $(
-                        async fn $get(
-                            &self,
-                            _id: &str,
-                        ) -> Result<Option<ResourceEntry<$ty>>, StoreError> {
-                            Err(StoreError::Backend(LEAKY.into()))
-                        }
-                        async fn $list(&self) -> Result<Vec<ResourceEntry<$ty>>, StoreError> {
-                            Err(StoreError::Backend(LEAKY.into()))
-                        }
-                    )+
-                }
-            };
-        }
-        impl_failing_store! {
-            { Model, get_model, list_models }
-            { ApiKey, get_apikey, list_apikeys }
-            { ProviderKey, get_provider_key, list_provider_keys }
-            { Guardrail, get_guardrail, list_guardrails }
-            { CachePolicy, get_cache_policy, list_cache_policies }
-            { ObservabilityExporter, get_observability_exporter, list_observability_exporters }
-            { McpServer, get_mcp_server, list_mcp_servers }
-            { A2aAgent, get_a2a_agent, list_a2a_agents }
-            { PassthroughRoute, get_passthrough_route, list_passthrough_routes }
-        }
-
-        let app = metrics_router(
-            Arc::new(Metrics::new(false)),
-            aisix_core::ConfigStatus::new(aisix_core::SourceKind::Etcd),
-            &PrometheusConfig {
-                enabled: true,
-                path: "/metrics".into(),
-                addr: "0.0.0.0:9090".into(),
-            },
-            ModelsStatusState {
-                store: Arc::new(FailingStore),
-                runtime_status_tracker: None,
-            },
-        );
-        let resp = run(
-            app,
-            Request::builder()
-                .uri("/status/models")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(
-            !body.contains("10.0.0.7") && !body.contains("connect"),
-            "unauthenticated status listener must not leak store backend detail: {body}",
-        );
-        assert_eq!(body, r#"{"error_msg":"failed to list models"}"#);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn status_models_answers_the_fixed_500_when_the_store_hangs() {
-        use aisix_core::resource::ResourceEntry;
-        use aisix_core::{
-            A2aAgent, ApiKey, CachePolicy, Guardrail, McpServer, Model, ObservabilityExporter,
-            PassthroughRoute, ProviderKey,
-        };
-
-        // A store whose every call never resolves (mimics a blackholed
-        // etcd: the connection hangs instead of failing). The paused
-        // clock auto-advances past STATUS_MODELS_STORE_TIMEOUT, so the
-        // test asserts the timeout arm without real waiting.
-        struct HangingStore;
-
-        macro_rules! impl_hanging_store {
-            ($( { $ty:ty, $get:ident, $list:ident } )+) => {
-                #[async_trait::async_trait]
-                impl ConfigStore for HangingStore {
-                    $(
-                        async fn $get(
-                            &self,
-                            _id: &str,
-                        ) -> Result<Option<ResourceEntry<$ty>>, StoreError> {
-                            std::future::pending().await
-                        }
-                        async fn $list(&self) -> Result<Vec<ResourceEntry<$ty>>, StoreError> {
-                            std::future::pending().await
-                        }
-                    )+
-                }
-            };
-        }
-        impl_hanging_store! {
-            { Model, get_model, list_models }
-            { ApiKey, get_apikey, list_apikeys }
-            { ProviderKey, get_provider_key, list_provider_keys }
-            { Guardrail, get_guardrail, list_guardrails }
-            { CachePolicy, get_cache_policy, list_cache_policies }
-            { ObservabilityExporter, get_observability_exporter, list_observability_exporters }
-            { McpServer, get_mcp_server, list_mcp_servers }
-            { A2aAgent, get_a2a_agent, list_a2a_agents }
-            { PassthroughRoute, get_passthrough_route, list_passthrough_routes }
-        }
-
-        let app = metrics_router(
-            Arc::new(Metrics::new(false)),
-            aisix_core::ConfigStatus::new(aisix_core::SourceKind::Etcd),
-            &PrometheusConfig {
-                enabled: true,
-                path: "/metrics".into(),
-                addr: "0.0.0.0:9090".into(),
-            },
-            ModelsStatusState {
-                store: Arc::new(HangingStore),
-                runtime_status_tracker: None,
-            },
-        );
-        let resp = run(
-            app,
-            Request::builder()
-                .uri("/status/models")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert_eq!(body, r#"{"error_msg":"failed to list models"}"#);
     }
 
     #[tokio::test]
@@ -1457,6 +1255,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whitespace_around_a_configured_admin_key_is_ignored() {
+        let mut cfg = cfg();
+        cfg.admin_keys = vec![" admin-secret\n".into()];
+        let state = AdminState::new(
+            SnapshotHandle::new(AisixSnapshot::new()),
+            InMemoryStore::new(),
+            &cfg,
+        );
+        let resp = run(
+            build_router(state),
+            auth_req("GET", "/admin/v1/health", None),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn health_requires_admin_auth() {
         let app = build_router(build_state());
         let req = Request::builder()
@@ -1469,12 +1284,13 @@ mod tests {
 
     #[tokio::test]
     async fn health_lists_models_with_default_healthy_when_no_tracker() {
-        let (state, store) = build_seedable_state();
+        let state = build_state();
         let model: aisix_core::Model = serde_json::from_value(model_payload("gpt4")).unwrap();
-        store
-            .put_model(aisix_core::ResourceEntry::new("m-1", model, 1))
-            .await
-            .unwrap();
+        state
+            .snapshot
+            .load()
+            .models
+            .insert(aisix_core::ResourceEntry::new("m-1", model, 1));
 
         // Health endpoint on the same state (no tracker wired).
         let app = build_router(state);
@@ -1499,34 +1315,20 @@ mod tests {
             health.record_failure("gpt4");
         }
 
-        let handle = SnapshotHandle::new(AisixSnapshot::new());
-        let store = InMemoryStore::new();
-        let state =
-            AdminState::new(handle.clone(), store.clone(), &cfg()).with_health_tracker(health);
+        let snapshot = AisixSnapshot::new();
+        let model: aisix_core::Model = serde_json::from_value(model_payload("gpt4")).unwrap();
+        snapshot
+            .models
+            .insert(aisix_core::ResourceEntry::new("m-1", model, 1));
+        let state = AdminState::new(SnapshotHandle::new(snapshot), InMemoryStore::new(), &cfg())
+            .with_health_tracker(health);
 
-        // Insert a model into the store (to appear in snapshot via store.
-        // Since InMemoryStore doesn't auto-push to snapshot in tests, we
-        // create a snapshot manually via the snapshot handle).
-        // The health endpoint reads from state.snapshot, not from the store
-        // directly — but our test build_state uses the same snapshot handle.
-        // We'll call create_model to populate both store AND snapshot
-        // (InMemoryStore.put_model updates its DashMap but not the
-        // SnapshotHandle — so we need to set up the snapshot directly).
-        //
-        // For simplicity, verify that health level 1 is reported for a
-        // tracker-only entry without a snapshot model. Since the health
-        // endpoint iterates snapshot.models and maps each to a tracker level,
-        // an empty snapshot means no model entries — we test the level
-        // indirectly through health_handler unit tests instead.
-        //
-        // Here we just confirm the endpoint responds OK with the wired tracker.
         let app = build_router(state);
         let resp = run(app, auth_req("GET", "/admin/v1/health", None)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
-        assert_eq!(v["status"], "ok");
-        // Empty snapshot → empty model list, but endpoint is operational.
-        assert!(v["models"].is_array());
+        assert_eq!(v["status"], "degraded");
+        assert_eq!(v["models"][0]["health"], 1);
     }
 
     #[tokio::test]
@@ -1535,19 +1337,15 @@ mod tests {
         use aisix_core::Model;
         use aisix_proxy::ModelRuntimeStatusTracker;
 
-        let handle = SnapshotHandle::new(AisixSnapshot::new());
-        let store = InMemoryStore::new();
+        let snapshot = AisixSnapshot::new();
         let runtime = Arc::new(ModelRuntimeStatusTracker::new());
 
         let direct: Model = serde_json::from_value(model_payload("gpt4")).unwrap();
-        store
-            .put_model(ResourceEntry {
-                id: "direct-1".into(),
-                value: direct,
-                revision: 1,
-            })
-            .await
-            .unwrap();
+        snapshot.models.insert(ResourceEntry {
+            id: "direct-1".into(),
+            value: direct,
+            revision: 1,
+        });
 
         let routing: Model = serde_json::from_value(json!({
             "display_name": "router",
@@ -1556,18 +1354,16 @@ mod tests {
             }
         }))
         .unwrap();
-        store
-            .put_model(ResourceEntry {
-                id: "routing-1".into(),
-                value: routing,
-                revision: 1,
-            })
-            .await
-            .unwrap();
+        snapshot.models.insert(ResourceEntry {
+            id: "routing-1".into(),
+            value: routing,
+            revision: 1,
+        });
 
         runtime.record_ignored_check("direct-1", 429, "ignored_transient_error");
 
-        let state = AdminState::new(handle, store, &cfg()).with_runtime_status_tracker(runtime);
+        let state = AdminState::new(SnapshotHandle::new(snapshot), InMemoryStore::new(), &cfg())
+            .with_runtime_status_tracker(runtime);
         let app = build_router(state);
         let resp = run(app, auth_req("GET", "/admin/v1/models/status", None)).await;
         assert_eq!(resp.status(), StatusCode::OK);

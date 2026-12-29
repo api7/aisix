@@ -122,7 +122,11 @@ impl UserOAuthManager {
                 None => LoginExchange::NoIdToken,
             },
             TokenOutcome::Rejected { code, .. } => LoginExchange::Rejected(code),
-            TokenOutcome::Transient(_) => LoginExchange::Failed(UserOAuthFailure::Unavailable),
+            TokenOutcome::Transient(reason) => {
+                tracing::warn!(target: "aisix::mcp_oauth", provider = code.provider, %reason,
+                    "could not exchange a sign-in's code at the trust provider");
+                LoginExchange::Failed(UserOAuthFailure::Unavailable)
+            }
             TokenOutcome::Blocked => LoginExchange::Failed(UserOAuthFailure::Misconfigured),
         }
     }
@@ -159,8 +163,13 @@ async fn fetch_endpoints(provider: &str, issuer: &str) -> Result<LoginEndpoints,
             "could not read the trust provider's OIDC discovery document");
         return Err(UserOAuthFailure::Unavailable);
     }
-    let document: DiscoveryDocument = response.json().await.map_err(|e| {
+    let body = response.bytes().await.map_err(|e| {
         aisix_gateway::log_body_read_causes(&e);
+        UserOAuthFailure::Unavailable
+    })?;
+    let document: DiscoveryDocument = serde_json::from_slice(&body).map_err(|_| {
+        tracing::warn!(target: "aisix::mcp_oauth", provider,
+            "the trust provider's OIDC discovery document is not the JSON it should be");
         UserOAuthFailure::Unavailable
     })?;
     // OIDC Discovery 1.0 §4.3: the document must claim the issuer asked about.

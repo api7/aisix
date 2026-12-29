@@ -619,9 +619,15 @@ pub(crate) async fn authorize(
     .await
 }
 
-/// Whether `resource` (RFC 8707) names the server at `server`.
+/// Whether `resource` (RFC 8707) names the server at `server`. Compared as
+/// URLs, because clients normalize the one they were given.
 pub(crate) fn resource_matches(resource: &str, base: &str, server: &str) -> bool {
-    resource.trim_end_matches('/') == scoped_url(base, server)
+    let normalized = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .map(|url| url.as_str().trim_end_matches('/').to_owned())
+    };
+    normalized(resource).is_some_and(|url| Some(url) == normalized(&scoped_url(base, server)))
 }
 
 /// `POST /mcp/{server}/oauth/token`. In the relay mode the caller proves who it
@@ -789,6 +795,28 @@ pub(crate) async fn delete_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resource_is_compared_as_a_url() {
+        let base = "https://GW.example:443";
+        for same in [
+            "https://GW.example:443/mcp/files",
+            "https://gw.example/mcp/files",
+            "https://gw.example/mcp/files/",
+        ] {
+            assert!(resource_matches(same, base, "files"), "{same}");
+        }
+        for other in [
+            "https://gw.example/mcp/other",
+            "https://gw.example:8443/mcp/files",
+            "http://gw.example/mcp/files",
+            "https://gw.example/mcp/Files",
+            "https://gw.example/mcp/files?x=1",
+            "files",
+        ] {
+            assert!(!resource_matches(other, base, "files"), "{other}");
+        }
+    }
 
     fn check(uri: &str) -> Result<(), &'static str> {
         validate_redirect_uri(uri)

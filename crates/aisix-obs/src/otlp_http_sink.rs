@@ -224,16 +224,16 @@ impl OtlpHttpFanOut {
         self.inner.exporters.set_runtime(runtime);
     }
 
-    /// Whether a pipeline may start for exporter `name`: the published
-    /// snapshot still has it enabled (always, before the reaper runs).
-    fn admits(&self, name: &str) -> bool {
+    /// Whether a pipeline may start for the exporter with resource id `id`:
+    /// the published snapshot still has it enabled (always, before the
+    /// reaper runs).
+    fn admits(&self, id: &str) -> bool {
         self.inner.published.get().is_none_or(|snapshot| {
             snapshot
                 .load()
                 .observability_exporters
-                .entries()
-                .iter()
-                .any(|e| e.value.enabled && e.value.name == name)
+                .get_by_id(id)
+                .is_some_and(|e| e.value.enabled)
         })
     }
 
@@ -269,7 +269,7 @@ impl OtlpHttpFanOut {
         facts: Option<&Arc<crate::genai::SpanFacts>>,
         exporters: I,
     ) where
-        I: IntoIterator<Item = &'a ObservabilityExporter>,
+        I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
     {
         self.fan_out_with_sse(event, content, trace, facts, None, exporters);
     }
@@ -283,7 +283,7 @@ impl OtlpHttpFanOut {
         sse: Option<&SseExport>,
         exporters: I,
     ) where
-        I: IntoIterator<Item = &'a ObservabilityExporter>,
+        I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
     {
         let settled;
         let event = match event.settled_cache_creation_ttl() {
@@ -300,13 +300,17 @@ impl OtlpHttpFanOut {
         // reused by every exporter that does not capture content.
         let mut metadata_record: Option<Arc<SinkRecord>> = None;
         let sse_summary = sse.map(SseExport::summary);
-        for exp in exporters {
+        for entry in exporters {
+            let exp = &entry.value;
             if !exp.enabled {
                 continue;
             }
 
-            let capture = sse.and_then(|sse| sse.capture(exp));
+            let capture = sse.and_then(|sse| sse.capture(entry));
 
+            // Names are display text and may repeat, so the pipeline is keyed
+            // by resource id.
+            //
             // Dispatch on kind: each arm fingerprints its delivery-relevant
             // config (so a dashboard edit rebuilds the pipeline) and lazily
             // builds the matching sink. All kinds share one `ExporterPipelines`
@@ -338,9 +342,10 @@ impl OtlpHttpFanOut {
                         .cloned()
                         .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string());
                     self.inner.exporters.get_or_create_if(
+                        &entry.id,
                         &exp.name,
                         fingerprint,
-                        || self.admits(&exp.name),
+                        || self.admits(&entry.id),
                         move || {
                             Arc::new(
                                 OtlpSink::new(name, endpoint, headers, client)
@@ -354,9 +359,10 @@ impl OtlpHttpFanOut {
                     let name = exp.name.clone();
                     let cfg = cfg.clone();
                     self.inner.exporters.get_or_create_if(
+                        &entry.id,
                         &exp.name,
                         fingerprint,
-                        || self.admits(&exp.name),
+                        || self.admits(&entry.id),
                         move || {
                             // Resolve the AccessKey from the DP's local env at
                             // build time (the key never rode the kine path).
@@ -382,9 +388,10 @@ impl OtlpHttpFanOut {
                     let name = exp.name.clone();
                     let cfg = cfg.clone();
                     self.inner.exporters.get_or_create_if(
+                        &entry.id,
                         &exp.name,
                         fingerprint,
-                        || self.admits(&exp.name),
+                        || self.admits(&entry.id),
                         move || {
                             // Resolve cloud creds from the DP's local env and
                             // build the backend at build time. Missing creds or
@@ -400,9 +407,10 @@ impl OtlpHttpFanOut {
                     let name = exp.name.clone();
                     let cfg = cfg.clone();
                     self.inner.exporters.get_or_create_if(
+                        &entry.id,
                         &exp.name,
                         fingerprint,
-                        || self.admits(&exp.name),
+                        || self.admits(&entry.id),
                         move || {
                             // Resolve the Datadog API key from the DP's local
                             // env at build time (the key never rode the kine
@@ -498,7 +506,7 @@ impl OtlpHttpFanOut {
     }
 
     /// Stop pipelines for exporters no longer present in `live` (the current
-    /// snapshot's enabled exporter names, across all kinds).
+    /// snapshot's enabled exporter ids, across all kinds).
     pub fn gc(&self, live: &std::collections::HashSet<String>) {
         self.inner.exporters.retain(live);
     }
@@ -534,7 +542,7 @@ impl OtlpHttpFanOut {
                     .entries()
                     .iter()
                     .filter(|e| e.value.enabled)
-                    .map(|e| e.value.name.clone())
+                    .map(|e| e.id.clone())
                     .collect();
                 self.gc(&live);
                 self.inner
@@ -2080,7 +2088,7 @@ mod tests {
             None,
             None,
             Some(&observed),
-            [&exporter],
+            [&ResourceEntry::new("disabled", exporter, 1)],
         );
         assert!(fan_out.exporter_stats().is_empty());
     }
@@ -3864,7 +3872,13 @@ mod tests {
         let mut exp = sample_exporter();
         exp.enabled = false;
         let f = OtlpHttpFanOut::new();
-        f.fan_out(&sample_event(), None, None, None, std::iter::once(&exp));
+        f.fan_out(
+            &sample_event(),
+            None,
+            None,
+            None,
+            std::iter::once(&ResourceEntry::new("e-1", exp, 1)),
+        );
     }
 
     #[tokio::test]
@@ -3881,7 +3895,7 @@ mod tests {
                 .mount(srv)
                 .await;
         }
-        let mk = |name: &str, uri: &str, rate: Option<f64>| -> ObservabilityExporter {
+        let mk = |name: &str, uri: &str, rate: Option<f64>| {
             let mut v = serde_json::json!({
                 "name": name,
                 "enabled": true,
@@ -3891,7 +3905,8 @@ mod tests {
             if let Some(r) = rate {
                 v["sample_rate"] = serde_json::json!(r);
             }
-            serde_json::from_value(v).unwrap()
+            let exporter: ObservabilityExporter = serde_json::from_value(v).unwrap();
+            ResourceEntry::new(format!("id-{name}"), exporter, 1)
         };
         let zero = mk("sampled-out", &zero_srv.uri(), Some(0.0));
         let control = mk("control", &ctrl_srv.uri(), None);
@@ -3942,7 +3957,13 @@ mod tests {
         .unwrap();
 
         let f = OtlpHttpFanOut::new();
-        f.fan_out(&sample_event(), None, None, None, std::iter::once(&exp));
+        f.fan_out(
+            &sample_event(),
+            None,
+            None,
+            None,
+            std::iter::once(&ResourceEntry::new("e-1", exp, 1)),
+        );
 
         // Poll for the batched POST (flush_interval is 1s).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3957,6 +3978,48 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         f.shutdown().await;
+    }
+
+    /// Two exporters may share a name: each keeps its own pipeline, and
+    /// renaming one rebuilds it under the new name.
+    #[tokio::test]
+    async fn exporters_sharing_a_name_keep_their_own_pipelines() {
+        let receivers = [
+            wiremock::MockServer::builder().start().await,
+            wiremock::MockServer::builder().start().await,
+        ];
+        let entry = |id: usize, name: &str| {
+            let exporter: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "kind": "otlp_http",
+                "endpoint": format!("{}/v1/traces", receivers[id].uri()),
+            }))
+            .unwrap();
+            ResourceEntry::new(format!("id-{id}"), exporter, 1)
+        };
+        for receiver in &receivers {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(receiver)
+                .await;
+        }
+        let f = OtlpHttpFanOut::new();
+        let rows = [entry(0, "same"), entry(1, "same")];
+        for _ in 0..5 {
+            f.fan_out(&sample_event(), None, None, None, &rows);
+        }
+        assert_eq!(f.inner.exporters.len(), 2);
+        let queued: u64 = f.exporter_queue_depths().iter().map(|(_, n)| n).sum();
+        assert_eq!(queued, 10, "no pipeline was rebuilt between the events");
+
+        f.fan_out(&sample_event(), None, None, None, [&entry(1, "renamed")]);
+        let mut names: Vec<_> = f.exporter_stats().into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["renamed", "same"]);
+        f.shutdown().await;
+        for receiver in &receivers {
+            assert!(!receiver.received_requests().await.unwrap().is_empty());
+        }
     }
 
     /// #954: publishing a snapshot that deletes one exporter and disables
@@ -4005,7 +4068,7 @@ mod tests {
             None,
             None,
             None,
-            live.iter().map(|e| &e.value),
+            live.iter().map(Arc::as_ref),
         );
         let mut names: Vec<_> = f.exporter_stats().into_keys().collect();
         names.sort();
@@ -4033,7 +4096,7 @@ mod tests {
             None,
             None,
             None,
-            live.iter().map(|e| &e.value),
+            live.iter().map(Arc::as_ref),
         );
         assert_eq!(
             f.exporter_stats().into_keys().collect::<Vec<_>>(),

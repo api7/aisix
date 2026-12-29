@@ -10,7 +10,8 @@
 use etcd_client::{Client, ConnectOptions, Error as EtcdError, GetOptions, KvClient, WatchClient};
 use std::error::Error as StdError;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Maximum size, in bytes, of a gRPC message decoded from etcd.
@@ -58,13 +59,16 @@ pub fn watch_client(client: &Client) -> WatchClient {
 /// payload to get there.
 pub(crate) fn format_etcd_error(err: &EtcdError) -> String {
     let mut out = format_error_chain(err);
-    if let EtcdError::GRpcStatus(status) = err {
-        if let Some(source) = StdError::source(status) {
-            let chain = format_error_chain(source);
-            if !chain.is_empty() && !out.ends_with(&chain) {
-                out.push_str(": ");
-                out.push_str(&chain);
-            }
+    let source = match err {
+        EtcdError::GRpcStatus(status) => StdError::source(status),
+        EtcdError::TransportError(transport) => StdError::source(transport),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let chain = format_error_chain(source);
+        if !chain.is_empty() && !out.ends_with(&chain) {
+            out.push_str(": ");
+            out.push_str(&chain);
         }
     }
     out
@@ -107,6 +111,13 @@ pub enum ConnectError {
     /// these, so they are fatal at boot.
     #[error("etcd refused the connection: {0}")]
     Rejected(String),
+    /// The client certificate, private key or CA read from disk cannot be
+    /// used: truncated, not PEM, or not a pair. Nothing was dialled. Fatal at
+    /// boot like [`Self::Rejected`]; on a running gateway it is what reading
+    /// a renewal halfway through looks like, so there it is retried and never
+    /// taken for etcd's answer.
+    #[error("the etcd TLS files cannot be used: {0}")]
+    Unusable(String),
     /// etcd answered and refused *the token this connection is using*,
     /// not the configured credentials: the gateway authenticated once
     /// and etcd has since forgotten that token. Either the token's
@@ -212,9 +223,10 @@ impl ConnectError {
     /// two prefixes in front of what etcd actually said.
     pub fn detail(&self) -> &str {
         match self {
-            Self::Unreachable(detail) | Self::Rejected(detail) | Self::Unauthenticated(detail) => {
-                detail
-            }
+            Self::Unreachable(detail)
+            | Self::Rejected(detail)
+            | Self::Unusable(detail)
+            | Self::Unauthenticated(detail) => detail,
         }
     }
 }
@@ -233,7 +245,7 @@ impl ConnectError {
 /// The split is on the gRPC status code, and on the message only where
 /// etcd puts a refusal and a passing condition under one code (see
 /// [`CREDENTIAL_REFUSAL_MESSAGES`] and [`STALE_TOKEN_MESSAGES`]).
-/// Verified against etcd 3.5 and etcd-client 0.14: a refused TCP
+/// Verified against etcd 3.5 and etcd-client 0.15: a refused TCP
 /// connect, a DNS failure and a failed TLS handshake all arrive as
 /// `GRpcStatus` with code `Unavailable` (tonic manufactures the status
 /// locally; the message is "tcp connect error" / "dns error" / "tls
@@ -261,8 +273,11 @@ impl ConnectError {
 pub(crate) fn classify(err: &EtcdError) -> ConnectError {
     let detail = format_etcd_error(err);
     match err {
+        // Building the channel is all that returns this, and with a URI that
+        // parsed only the TLS material can fail it.
+        EtcdError::TransportError(_) => ConnectError::Unusable(detail),
         // The call never reached a server.
-        EtcdError::TransportError(_) | EtcdError::IoError(_) => ConnectError::Unreachable(detail),
+        EtcdError::IoError(_) => ConnectError::Unreachable(detail),
         EtcdError::GRpcStatus(status) => match status.code() as i32 {
             // etcd knows the call arrived with a token it no longer
             // holds — the TTL elapsed, or its token store was cleared.
@@ -387,7 +402,34 @@ pub(crate) async fn announce_while_pending<T>(
     }
 }
 
+/// The options an etcd endpoint is dialled with, produced afresh for every
+/// dial: the server name to verify belongs to the endpoint, and a client
+/// certificate may have been renewed on disk since the last dial.
+#[derive(Clone)]
+pub struct DialOptions(Arc<dyn Fn(&str) -> ConnectOptions + Send + Sync>);
+
+impl DialOptions {
+    /// `options` is called with the endpoint about to be dialled.
+    pub fn per_dial(options: impl Fn(&str) -> ConnectOptions + Send + Sync + 'static) -> Self {
+        Self(Arc::new(options))
+    }
+}
+
+/// The same options for every dial.
+impl From<Option<ConnectOptions>> for DialOptions {
+    fn from(options: Option<ConnectOptions>) -> Self {
+        let options = options.unwrap_or_default();
+        Self::per_dial(move |_| options.clone())
+    }
+}
+
 /// An etcd connection established on demand, and kept once it is.
+///
+/// One connection is to ONE endpoint, and each dial takes the endpoint
+/// after the last one dialled, starting from the first. Handing
+/// `Client::connect` the whole list instead gives one balanced channel
+/// over it, on which a member that cannot be reached keeps being picked
+/// and fails the calls that land on it while the others are healthy.
 ///
 /// `Client::connect` only performs I/O when credentials are configured —
 /// it issues the `Authenticate` RPC — so without them a client is handed
@@ -399,18 +441,17 @@ pub(crate) async fn announce_while_pending<T>(
 /// configuration and picks etcd up when it comes back.
 pub struct LazyEtcdClient {
     endpoints: Vec<String>,
-    options: Option<ConnectOptions>,
-    /// `etcd.dial_timeout_ms`. Wraps the whole of `Client::connect`, not
-    /// just the TCP connect that `ConnectOptions::with_connect_timeout`
-    /// bounds: the TLS handshake and the `Authenticate` round trip sit
-    /// outside that option, so an endpoint that completes TCP and then
-    /// goes silent would otherwise hang the dial with no bound at all.
-    /// The WHOLE-dial budget — `EtcdConfig::dial_budget`, which is
-    /// `dial_timeout_ms` once per configured endpoint, because one
-    /// balanced channel spans them all and a single authentication call
-    /// may fail over across the set. `None` leaves it unbounded, which
-    /// is what an explicit `dial_timeout_ms: 0` asks for; omitting the
-    /// key gets `aisix_core::DEFAULT_ETCD_DIAL_TIMEOUT_MS` per endpoint.
+    options: DialOptions,
+    /// How many dials were started; picks the endpoint of the next one.
+    dials: AtomicUsize,
+    /// `etcd.dial_timeout_ms`, the bound on dialling one endpoint. Wraps
+    /// the whole of `Client::connect`, not just the TCP connect that
+    /// `ConnectOptions::with_connect_timeout` bounds: the TLS handshake
+    /// and the `Authenticate` round trip sit outside that option, so an
+    /// endpoint that completes TCP and then goes silent would otherwise
+    /// hang the dial with no bound at all. `None` leaves it unbounded,
+    /// which is what an explicit `dial_timeout_ms: 0` asks for; omitting
+    /// the key gets `aisix_core::DEFAULT_ETCD_DIAL_TIMEOUT_MS`.
     dial_timeout: Option<Duration>,
     connected: std::sync::Mutex<Option<Connected>>,
     /// Serializes dials, so concurrent first calls wait for one dial
@@ -460,34 +501,27 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// no stream and so gets no HTTP/2 PING.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// How many dial budgets a [`LazyEtcdClient::probe`] may take. The probe
-/// carries channel establishment (TCP, TLS, `Authenticate`), which the
-/// dial budget is sized for, plus one tiny read; the rest is headroom for
-/// a server queueing reads behind a fleet that reconnected at once.
-const PROBE_BOUND_DIAL_BUDGETS: u32 = 4;
+/// How many dial timeouts a [`LazyEtcdClient::probe`] may take on one
+/// endpoint. The probe carries channel establishment (TCP, TLS,
+/// `Authenticate`), which the dial timeout is sized for, plus one tiny
+/// read; the rest is headroom for a server queueing reads behind a fleet
+/// that reconnected at once.
+const PROBE_BOUND_DIAL_TIMEOUTS: u32 = 4;
 
-/// Floor under [`LazyEtcdClient::probe_bound`], so a dial budget tuned
+/// Floor under [`LazyEtcdClient::probe_bound`], so a dial timeout tuned
 /// short for fast failover does not also cut a read the server queued.
 const PROBE_BOUND_FLOOR: Duration = Duration::from_secs(30);
 
 impl LazyEtcdClient {
     pub fn new(
         endpoints: Vec<String>,
-        options: Option<ConnectOptions>,
+        options: impl Into<DialOptions>,
         dial_timeout: Option<Duration>,
     ) -> Self {
         Self {
             endpoints,
-            options: Some(
-                options
-                    .unwrap_or_default()
-                    .with_keep_alive(KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
-                    // `ConnectOptions::new()` turns idle pings on, and a
-                    // server that does not permit them sends GOAWAY
-                    // `too_many_pings` to a connection with no stream.
-                    .with_keep_alive_while_idle(false)
-                    .with_tcp_keepalive(TCP_KEEPALIVE),
-            ),
+            options: options.into(),
+            dials: AtomicUsize::new(0),
             dial_timeout,
             connected: std::sync::Mutex::new(None),
             dialing: tokio::sync::Mutex::new(()),
@@ -495,12 +529,51 @@ impl LazyEtcdClient {
         }
     }
 
-    /// Dial now, so a caller that wants to classify the failure itself —
-    /// the boot path, which exits on [`ConnectError::Rejected`] — can do
-    /// it before anything else is started. A successful dial is cached
-    /// like any other.
+    fn connect_options(&self, endpoint: &str) -> ConnectOptions {
+        (self.options.0)(endpoint)
+            .with_keep_alive(KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
+            // `ConnectOptions::new()` turns idle pings on, and a server that
+            // does not permit them sends GOAWAY `too_many_pings` to a
+            // connection with no stream.
+            .with_keep_alive_while_idle(false)
+            .with_tcp_keepalive(TCP_KEEPALIVE)
+            // A member cut off from its cluster otherwise keeps an
+            // established watch open and silent for as long as it is
+            // isolated. With this it answers `no leader` instead.
+            .with_require_leader(true)
+    }
+
+    /// Dial now, trying each endpoint once, so a caller that wants to
+    /// classify the failure itself — the boot path, which exits on
+    /// [`ConnectError::Rejected`] — can do it before anything else is
+    /// started. A successful dial is cached like any other.
     pub async fn connect_now(&self) -> Result<(), ConnectError> {
-        self.connection().await.map(|_| ())
+        // An endpoint is otherwise only parsed when its turn comes, which
+        // may be long after the boot that should have refused it.
+        for endpoint in &self.endpoints {
+            let uri = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                endpoint.parse::<http::Uri>()
+            } else {
+                format!("http://{endpoint}").parse()
+            };
+            if let Err(err) = uri {
+                return Err(ConnectError::Rejected(format!(
+                    "invalid etcd endpoint {endpoint:?}: {err}"
+                )));
+            }
+        }
+        let mut untried = self.endpoints.len();
+        loop {
+            untried = untried.saturating_sub(1);
+            match self.connection().await {
+                Ok(_) => return Ok(()),
+                Err(err @ (ConnectError::Rejected(_) | ConnectError::Unusable(_))) => {
+                    return Err(err)
+                }
+                Err(err) if untried == 0 => return Err(err),
+                Err(_) => {}
+            }
+        }
     }
 
     /// The connection, dialling if this is the first call to get there,
@@ -563,10 +636,15 @@ impl LazyEtcdClient {
     /// a wrong password cannot spin here, and neither can a token etcd
     /// keeps refusing, which surfaces after the second attempt.
     ///
+    /// An endpoint that did not answer, or answered that it cannot serve
+    /// (no leader, a learner), is given up for the next one, each being
+    /// tried at most once per call. So `op` may run several times, and
+    /// must be a read.
+    ///
     /// `timeout` bounds each attempt — the dial and the call separately,
-    /// as [`CallError`]'s two timeout variants say — rather than the pair
-    /// of them together, so a re-authenticated retry gets the same window
-    /// the original call had instead of whatever was left of it.
+    /// as [`CallError`]'s two timeout variants say — rather than all of
+    /// them together, so a retry gets the same window the original call
+    /// had instead of whatever was left of it.
     pub async fn call<T, F, Fut>(&self, timeout: Option<Duration>, op: F) -> Result<T, CallError>
     where
         F: FnMut(Client) -> Fut,
@@ -588,63 +666,96 @@ impl LazyEtcdClient {
         Fut: Future<Output = Result<T, EtcdError>>,
     {
         let mut reauthenticated = false;
+        let mut untried = self.endpoints.len();
         loop {
-            let (client, generation) = match timeout {
-                None => self.connection().await,
-                Some(d) => tokio::time::timeout(d, self.connection())
-                    .await
-                    .map_err(|_| CallError::ConnectTimeout(d))?,
-            }
-            .map_err(CallError::Connect)?;
-
-            let call = op(client);
-            let outcome = match timeout {
-                None => call.await,
-                Some(d) => match tokio::time::timeout(d, call).await {
-                    Ok(outcome) => outcome,
-                    Err(_) => {
-                        self.invalidate(generation);
-                        return Err(CallError::CallTimeout(d));
+            let (err, generation) = match self.attempt(timeout, &mut op).await {
+                Ok(done) => return Ok(done),
+                Err(failed) => failed,
+            };
+            let try_next = match &err {
+                CallError::ConnectTimeout(_) | CallError::CallTimeout(_) => true,
+                CallError::Connect(err) => !matches!(err, ConnectError::Rejected(_)),
+                CallError::Call(err) => match classify(err) {
+                    ConnectError::Unauthenticated(detail) if !reauthenticated => {
+                        tracing::info!(
+                            error = %detail,
+                            "etcd refused this connection as unauthenticated — reconnecting \
+                             (authenticating again if a username is configured) and retrying once",
+                        );
+                        if let Some(generation) = generation {
+                            self.invalidate(generation);
+                        }
+                        reauthenticated = true;
+                        continue;
                     }
+                    ConnectError::Unreachable(_) | ConnectError::Unusable(_) => true,
+                    ConnectError::Unauthenticated(_) | ConnectError::Rejected(_) => false,
                 },
             };
-
-            let err = match outcome {
-                Ok(value) => return Ok((value, generation)),
-                Err(err) => err,
+            // On a timeout or a transport failure the channel may be wedged
+            // rather than merely failed: tonic reconnects inside the same
+            // channel, and a reconnect whose TLS handshake never completes
+            // holds every later call on it forever. Only a new channel is
+            // certain to dial again. An answer from etcd itself (no leader)
+            // keeps the connection when there is no other endpoint to use.
+            let broken = match &err {
+                CallError::Call(err) => failed_on_transport(err),
+                _ => true,
             };
-            match classify(&err) {
-                ConnectError::Unauthenticated(detail) if !reauthenticated => {
-                    tracing::info!(
-                        error = %detail,
-                        "etcd refused this connection as unauthenticated — reconnecting \
-                         (authenticating again if a username is configured) and retrying once",
-                    );
+            if let Some(generation) = generation {
+                if broken || (try_next && self.endpoints.len() > 1) {
                     self.invalidate(generation);
-                    reauthenticated = true;
                 }
-                // A transport failure, not an answer from etcd (an etcd
-                // without a leader keeps its connection). The channel may
-                // be wedged rather than merely failed:
-                // tonic reconnects inside the same channel, and a
-                // reconnect whose TLS handshake never completes holds
-                // every later call on it forever. Only a new channel is
-                // certain to dial again.
-                _ if failed_on_transport(&err) => {
-                    self.invalidate(generation);
-                    return Err(CallError::Call(err));
-                }
-                _ => return Err(CallError::Call(err)),
+            }
+            untried = untried.saturating_sub(1);
+            // An unbounded call is only made on a connection its caller has
+            // just probed. The next endpoint has not been: it may accept TCP
+            // and never answer, so the caller starts over from its probe.
+            if !try_next || untried == 0 || timeout.is_none() {
+                return Err(err);
             }
         }
     }
 
-    /// The bound on [`Self::probe`]: [`PROBE_BOUND_DIAL_BUDGETS`] dial
-    /// budgets, at least [`PROBE_BOUND_FLOOR`]. `None` only when
+    /// One dial-if-needed and one call. A failed call carries the
+    /// generation of the connection it was made on.
+    async fn attempt<T, F, Fut>(
+        &self,
+        timeout: Option<Duration>,
+        op: &mut F,
+    ) -> Result<(T, u64), (CallError, Option<u64>)>
+    where
+        F: FnMut(Client) -> Fut,
+        Fut: Future<Output = Result<T, EtcdError>>,
+    {
+        let (client, generation) = match timeout {
+            None => self.connection().await,
+            Some(d) => tokio::time::timeout(d, self.connection())
+                .await
+                .map_err(|_| (CallError::ConnectTimeout(d), None))?,
+        }
+        .map_err(|err| (CallError::Connect(err), None))?;
+
+        let call = op(client);
+        let outcome = match timeout {
+            None => call.await,
+            Some(d) => tokio::time::timeout(d, call)
+                .await
+                .map_err(|_| (CallError::CallTimeout(d), Some(generation)))?,
+        };
+        match outcome {
+            Ok(value) => Ok((value, generation)),
+            Err(err) => Err((CallError::Call(err), Some(generation))),
+        }
+    }
+
+    /// The bound on one endpoint's [`Self::probe`]:
+    /// [`PROBE_BOUND_DIAL_TIMEOUTS`] dial timeouts, at least
+    /// [`PROBE_BOUND_FLOOR`]. `None` only when
     /// `etcd.dial_timeout_ms` is an explicit `0`.
     pub fn probe_bound(&self) -> Option<Duration> {
         self.dial_timeout.map(|d| {
-            d.saturating_mul(PROBE_BOUND_DIAL_BUDGETS)
+            d.saturating_mul(PROBE_BOUND_DIAL_TIMEOUTS)
                 .max(PROBE_BOUND_FLOOR)
         })
     }
@@ -668,12 +779,22 @@ impl LazyEtcdClient {
     }
 
     async fn dial(&self) -> Result<Client, ConnectError> {
+        // Counted before the dial, so one that fails, or is abandoned by a
+        // caller's timeout, still leaves the next dial on another endpoint.
+        let endpoint = match self.endpoints.len() {
+            0 => &self.endpoints[..],
+            len => {
+                let at = self.dials.fetch_add(1, Ordering::Relaxed) % len;
+                &self.endpoints[at..=at]
+            }
+        };
+        let options = endpoint.first().map(|e| self.connect_options(e));
         let connect = announce_while_pending(
             DIAL_WAIT_LOG_INTERVAL,
-            Client::connect(&self.endpoints, self.options.clone()),
+            Client::connect(endpoint, options),
             |waited| {
                 tracing::warn!(
-                    endpoints = ?self.endpoints,
+                    endpoint = ?endpoint,
                     waited_secs = waited.as_secs(),
                     "still connecting to etcd — nothing waiting on this connection can \
                      proceed until it answers",
@@ -689,15 +810,9 @@ impl LazyEtcdClient {
                 // matters here, so this joins the retry path rather than
                 // ending the boot.
                 Err(_) => {
-                    // Not "etcd.dial_timeout_ms (15000 ms)": the value
-                    // here is the whole-dial budget, which is the
-                    // configured key once per endpoint — and an operator
-                    // grepping their config for 15000 would find nothing.
                     return Err(ConnectError::Unreachable(format!(
-                        "connect exceeded the etcd dial budget ({} ms = \
-                         etcd.dial_timeout_ms x {} endpoint(s))",
+                        "connect exceeded etcd.dial_timeout_ms ({} ms)",
                         d.as_millis(),
-                        self.endpoints.len().max(1),
                     )));
                 }
             },
@@ -715,7 +830,7 @@ mod tests {
         // `ConnectOptions::new()` is what the boot path hands in, and it
         // enables idle pings on its own.
         let client = LazyEtcdClient::new(vec![], Some(ConnectOptions::new()), None);
-        let options = format!("{:?}", client.options);
+        let options = format!("{:?}", client.connect_options("http://etcd:2379"));
         assert!(
             options.contains("keep_alive: Some((10s, 10s))"),
             "{options}"
@@ -889,6 +1004,28 @@ mod reauth_tests {
                 kv_client(&c).get("/aisix", None).await.map(|_| ())
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_call_does_not_move_to_an_endpoint_nobody_probed() {
+        let failing = spawn_scripted_etcd(&[(14, "etcdserver: no leader")]).await;
+        // Accepts TCP and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LazyEtcdClient::new(
+            vec![
+                failing.endpoint.clone(),
+                format!("http://{}", silent.local_addr().unwrap()),
+            ],
+            None,
+            None,
+        );
+        let call = client.call(None, |c| async move {
+            kv_client(&c).get("/aisix", None).await.map(|_| ())
+        });
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the failure is returned")
+            .expect_err("no leader");
     }
 
     #[tokio::test]
@@ -1123,6 +1260,42 @@ mod reauth_tests {
             );
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_never_answers_is_given_up_for_the_next() {
+        // Accepted and then silent, unlike a refused connect, which fails
+        // on its own: only the caller's bound ends it.
+        let (silent, _) = spawn_partly_silent_etcd(usize::MAX).await;
+        let (answering, connections) = spawn_partly_silent_etcd(0).await;
+        let client = LazyEtcdClient::new(vec![silent, answering], None, None);
+
+        let err = read_on(&client, Some(Duration::from_millis(300)))
+            .await
+            .expect_err("the second endpoint answers Unavailable");
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_boot_dial_gets_past_an_unreachable_endpoint() {
+        // With a user configured the dial itself does I/O. The refusal can
+        // only have come from the second endpoint.
+        let etcd = spawn_scripted_etcd(&[(3, "etcdserver: authentication failed")]).await;
+        let client = LazyEtcdClient::new(
+            vec!["http://127.0.0.1:1".into(), etcd.endpoint],
+            Some(ConnectOptions::new().with_user("root", "wrong")),
+            None,
+        );
+        let err = client.connect_now().await.expect_err("refused");
+        assert!(matches!(err, ConnectError::Rejected(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_endpoint_is_refused_wherever_it_is_listed() {
+        let client = LazyEtcdClient::new(vec!["etcd-1:2379".into(), " ".into()], None, None);
+        let err = client.connect_now().await.expect_err("unusable endpoint");
+        assert!(matches!(err, ConnectError::Rejected(_)), "{err:?}");
     }
 
     #[tokio::test]
