@@ -1940,6 +1940,91 @@ mod tests {
         );
     }
 
+    /// Nothing calls back into the tracker when a cooldown lapses or a failed
+    /// check goes stale, so the gauge is brought up to date on a timer.
+    #[test]
+    fn a_target_back_in_rotation_is_republished_without_a_request() {
+        for stale_check in [false, true] {
+            let metrics = Arc::new(Metrics::new(false));
+            let mut model = model_json(None, true);
+            model
+                .background_model_check
+                .as_mut()
+                .unwrap()
+                .stale_after_seconds = 0;
+            let handle = SnapshotHandle::new(snapshot_with(Some(model)));
+            let tracker = ModelRuntimeStatusTracker::with_observability(
+                metrics.clone(),
+                handle.clone(),
+                BookkeepingFlags::new(handle),
+            );
+            if stale_check {
+                tracker.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED);
+            } else {
+                tracker.mark_cooldown("m-1", Duration::from_millis(40), "upstream_server_error");
+                tracker.refresh_deployment_states();
+            }
+            assert_eq!(deployment_state_gauge(&metrics), Some(2.0));
+            thread::sleep(Duration::from_millis(50));
+            tracker.refresh_deployment_states();
+            assert_eq!(deployment_state_gauge(&metrics), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn a_failure_does_not_cut_a_longer_cooldown_short() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.mark_cooldown("m-1", Duration::from_secs(300), "upstream_rate_limited");
+        let until = t.status("m-1").cooldown_until;
+        t.mark_cooldown("m-1", Duration::from_secs(5), "upstream_server_error");
+        let status = t.status("m-1");
+        assert_eq!(status.cooldown_until, until);
+        assert_eq!(
+            status.status_reason.as_deref(),
+            Some("upstream_rate_limited")
+        );
+        t.mark_cooldown("m-1", Duration::from_secs(600), "upstream_server_error");
+        assert!(t.status("m-1").cooldown_until > until);
+    }
+
+    #[test]
+    fn an_ignored_check_does_not_keep_an_old_failure_fresh() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED);
+        thread::sleep(Duration::from_millis(60));
+        t.record_ignored_check("m-1", 429, IGNORED_TRANSIENT_ERROR);
+        // Still out of rotation for the failure, and says so.
+        let unhealthy = t.status_with_stale("m-1", Some(Duration::from_secs(60)));
+        assert_eq!(unhealthy.status, RuntimeStatus::Unhealthy);
+        assert_eq!(
+            unhealthy.status_reason.as_deref(),
+            Some(BACKGROUND_CHECK_FAILED)
+        );
+        assert_eq!(
+            t.status_with_stale("m-1", Some(Duration::from_millis(50)))
+                .status,
+            RuntimeStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn a_passed_check_replaces_what_the_last_one_reported() {
+        let t = ModelRuntimeStatusTracker::new();
+        for failed in [true, false] {
+            if failed {
+                assert!(t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED));
+                assert!(!t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED));
+            } else {
+                t.record_ignored_check("m-1", 429, IGNORED_TRANSIENT_ERROR);
+            }
+            t.record_passed_check("m-1");
+            let status = t.status("m-1");
+            assert_eq!(status.status, RuntimeStatus::Healthy);
+            assert_eq!(status.last_check_status, Some(200));
+            assert_eq!(status.status_reason, None);
+        }
+    }
+
     /// Value of the single `aisix_deployment_state` series in the scrape.
     fn deployment_state_gauge(metrics: &Metrics) -> Option<f64> {
         metrics

@@ -293,6 +293,21 @@ mod tests {
     /// entries survive or both die — this test catches that
     /// regression.
     #[tokio::test]
+    async fn overwriting_an_entry_starts_its_ttl_again() {
+        let cache = MemoryCache::new(Duration::from_secs(300), 100);
+        for (first, second) in [(100, 60_000), (60_000, 100)] {
+            for ttl in [first, second] {
+                cache
+                    .put_with_ttl("k", sample_response(), Duration::from_millis(ttl))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(cache.get("k").await.unwrap().is_some(), second > first);
+        }
+    }
+
+    #[tokio::test]
     async fn put_with_ttl_uses_per_entry_expiry() {
         // Long-fallback cache so a regression that ignores the
         // per-entry TTL doesn't accidentally pass by global eviction.

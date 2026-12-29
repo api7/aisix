@@ -2270,6 +2270,7 @@ mod tests {
         let cases = [
             "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>",
             "<recommended_plugins>p</recommended_plugins>",
+            "<skill>\n<name>demo</name>\n<path>skills/demo/SKILL.md</path>\nbody\n</skill>",
             "<user_instructions>u</user_instructions>",
             "<environments_instructions>e</environments_instructions>",
             "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nbe terse\n</INSTRUCTIONS>",
@@ -2317,6 +2318,16 @@ mod tests {
         ];
         assert_eq!(classification_text(turns, GENERIC), "review the contract");
         assert_eq!(classification_text(Vec::<Vec<&str>>::new(), GENERIC), "");
+
+        // A block that opens in one part does not close in another.
+        let quoted: Vec<Vec<&str>> = vec![vec![
+            "what does <system-reminder> do",
+            "<system-reminder>r</system-reminder>",
+        ]];
+        assert_eq!(
+            classification_text(quoted, GENERIC),
+            "what does <system-reminder> do"
+        );
 
         // A Codex turn holding only what Codex injected is skipped.
         let codex_turns: Vec<Vec<&str>> = vec![

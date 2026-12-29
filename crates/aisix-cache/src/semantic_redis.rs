@@ -734,6 +734,19 @@ mod probe_classification_tests {
             "an I/O failure says nothing about the search module"
         );
 
+        for not_ready in [
+            redis::ErrorKind::BusyLoadingError,
+            redis::ErrorKind::MasterDown,
+            redis::ErrorKind::ClusterDown,
+            redis::ErrorKind::TryAgain,
+        ] {
+            let err = redis::RedisError::from((not_ready, "not ready"));
+            assert!(
+                matches!(classify_probe_error(&err), ProbeOutcome::Inconclusive(_)),
+                "{err}"
+            );
+        }
+
         // …while a server that answered has answered.
         let answered = redis::RedisError::from((
             redis::ErrorKind::ResponseError,

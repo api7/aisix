@@ -570,6 +570,31 @@ async fn probe_fails_on_plain_redis() {
     assert!(store.probe().await.is_err());
 }
 
+/// Redis holds vector indexes on database 0 only, and still answers
+/// `FT._LIST` on the others.
+#[tokio::test]
+async fn probe_fails_on_a_database_that_holds_no_index() {
+    let Some(url) = vector_url() else {
+        return;
+    };
+    let on = |database| RedisConnConfig {
+        database: Some(database),
+        ..single(&url)
+    };
+    let store = |cfg: RedisConnConfig| async move {
+        RedisSemanticCache::connect(&cfg)
+            .await
+            .expect("connect")
+            .with_env_namespace(&unique("probe-db"))
+    };
+    let err = store(on(1)).await.probe().await.unwrap_err();
+    assert!(err.to_string().contains("db != 0"), "{err}");
+    // Twice: the probe leaves nothing behind that fails the next one.
+    let zero = store(on(0)).await;
+    zero.probe().await.unwrap();
+    zero.probe().await.unwrap();
+}
+
 #[tokio::test]
 async fn lookup_recovers_after_external_index_loss() {
     // Redis restarting empty (or an operator dropping the index) must

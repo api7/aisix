@@ -431,6 +431,19 @@ mod tests {
     }
 
     #[test]
+    fn asking_for_thoughts_changes_both_fingerprints() {
+        let plain = req("m", vec![ChatMessage::user("hi")], None);
+        let mut asking = plain.clone();
+        asking.thoughts_requested = true;
+        let (plain, asking) = (
+            CacheKey::from_request(&plain),
+            CacheKey::from_request(&asking),
+        );
+        assert_ne!(plain.fingerprint(), asking.fingerprint());
+        assert_ne!(plain.scope_fingerprint(), asking.scope_fingerprint());
+    }
+
+    #[test]
     fn changing_message_content_changes_the_fingerprint() {
         let a = req("m", vec![ChatMessage::user("hi")], None);
         let b = req("m", vec![ChatMessage::user("yo")], None);

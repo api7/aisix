@@ -2014,6 +2014,7 @@ fn log_candidate_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_core::models::HashOnSource;
     use aisix_core::{Routing, RoutingStrategy, RoutingTarget};
     use aisix_gateway::BridgeCapability;
 
@@ -2378,6 +2379,16 @@ mod tests {
         }
     }
 
+    fn group_model(routing: Routing) -> Model {
+        let mut group: Model = serde_json::from_value(serde_json::json!({
+            "display_name": "group",
+            "routing": {"strategy": "failover", "targets": []},
+        }))
+        .unwrap();
+        group.routing = Some(routing);
+        group
+    }
+
     fn pinned_order(
         snap: &AisixSnapshot,
         status: &crate::ModelRuntimeStatusTracker,
@@ -2386,12 +2397,7 @@ mod tests {
         max_fallbacks: Option<u32>,
         origin: &crate::context_pin::PinOrigin,
     ) -> Vec<String> {
-        let mut group: Model = serde_json::from_value(serde_json::json!({
-            "display_name": "group",
-            "routing": {"strategy": "failover", "targets": []},
-        }))
-        .unwrap();
-        group.routing = Some(r(
+        let group = group_model(r(
             strategy,
             targets.iter().map(|t| RoutingTarget::new(*t)).collect(),
             max_fallbacks,
@@ -2801,13 +2807,95 @@ mod tests {
         );
         assert_eq!(reg.pick_targets("v", &before, "")[0], "a");
         assert_eq!(reg.pick_targets("v", &before, "")[0], "b");
-        // New target list → fingerprint mismatch → rotation restarts.
+        // A new target list starts its own rotation.
         let after = r(
             RoutingStrategy::RoundRobin,
             vec![RoutingTarget::new("x"), RoutingTarget::new("y")],
             Some(0),
         );
         assert_eq!(reg.pick_targets("v", &after, "")[0], "x");
+    }
+
+    #[test]
+    fn wrr_keeps_its_weights_when_requests_alternate_between_subsets() {
+        // Requests that may use every target interleaved with requests that
+        // may use only some of them, as tags or an IP allowlist arrange.
+        let reg = RoutingRegistry::new();
+        let all = [("a", 3), ("b", 1)];
+        let targets = |names: &[(&str, u32)]| {
+            r(
+                RoutingStrategy::RoundRobin,
+                names
+                    .iter()
+                    .map(|(n, w)| RoutingTarget::new(*n).with_weight(*w))
+                    .collect(),
+                Some(0),
+            )
+        };
+        let mut b = 0;
+        for _ in 0..40 {
+            b += usize::from(reg.pick_targets("v", &targets(&all), "")[0] == "b");
+            assert_eq!(reg.pick_targets("v", &targets(&all[..1]), "")[0], "a");
+        }
+        assert_eq!(b, 10, "b keeps its quarter of the unrestricted requests");
+    }
+
+    #[test]
+    fn a_follow_up_turn_does_not_move_the_rotation() {
+        let snap = pk_snapshot(&[("a", "pk-1"), ("b", "pk-2")]);
+        let reg = RoutingRegistry::new();
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let pricing = LivePricingIndex::new();
+        let group = group_model(r(
+            RoutingStrategy::RoundRobin,
+            vec![RoutingTarget::new("a"), RoutingTarget::new("b")],
+            None,
+        ));
+        let first = |origin: Option<&crate::context_pin::PinOrigin>| {
+            let req = RoutingRequest {
+                context_origin: origin,
+                ..Default::default()
+            };
+            resolve_attempt_models(&reg, &status, &pricing, &snap, "group", "g-1", &group, req)
+                .unwrap()
+                .remove(0)
+                .model
+                .display_name
+        };
+        let pinned = crate::context_pin::PinOrigin::ProviderKey("pk-1".into());
+        assert_eq!(first(None), "a");
+        assert_eq!(first(Some(&pinned)), "a");
+        assert_eq!(first(None), "b");
+    }
+
+    #[test]
+    fn a_hash_key_need_not_be_ascii() {
+        let key = |kind: HashOnType, value: &[u8]| {
+            let mut headers = HeaderMap::new();
+            let name = match kind {
+                HashOnType::Cookie => "cookie",
+                _ => "x-user",
+            };
+            headers.insert(name, axum::http::HeaderValue::from_bytes(value).unwrap());
+            let mut routing = r(RoutingStrategy::ConsistentHash, vec![], None);
+            routing.hash_on = Some(vec![HashOnSource {
+                source_type: kind,
+                name: Some("x-user".into()),
+            }]);
+            resolve_hash_key(
+                &routing,
+                &RoutingRequest {
+                    headers: Some(&headers),
+                    ..Default::default()
+                },
+            )
+        };
+        let (zhang, li) = ("张三".as_bytes(), "李四".as_bytes());
+        assert_ne!(key(HashOnType::Header, zhang), key(HashOnType::Header, li));
+        assert_eq!(
+            key(HashOnType::Cookie, "city=北京; x-user=u-1".as_bytes()),
+            key(HashOnType::Cookie, b"x-user=u-1"),
+        );
     }
 
     #[test]
