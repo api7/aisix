@@ -1417,14 +1417,19 @@ async fn dispatch(
             .then(|| media_answer_text(&resp_body))
             .flatten();
         let text = match media_text {
+            // An error body that names no answer is the provider's failure.
+            _ if in_band.is_some()
+                && matches!(detect_buffered_response_protocol(&resp_body), Ok(None)) =>
+            {
+                Ok(None)
+            }
             Some(text) => Ok(Some(text).filter(|text| !text.is_empty())),
             None => try_buffered_response_guardrail_text(protocol, &resp_body).map(Some),
         };
         let text = match text {
             Ok(text) => text,
-            // An error body with no answer in it is the provider's failure,
-            // not an answer the guardrail could not read. One that carries
-            // answer text beside its error is still scanned.
+            // Nor is one whose answer cannot be read: the text beside an
+            // error is scanned only where there is some.
             Err(_) if in_band.is_some() => None,
             Err(err)
                 if !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain) =>

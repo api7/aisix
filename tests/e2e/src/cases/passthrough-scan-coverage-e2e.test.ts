@@ -581,7 +581,7 @@ describe("passthrough guardrail scan coverage", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("event: error");
-    expect(body).toContain("guardrail_unavailable");
+    expect(body).toContain("response.failed");
     expect(body).toContain("output_buffer_exceeded");
     expect(body).not.toContain("x".repeat(CAP + 1));
     expect(upstream.receivedRequests.length).toBe(before + 1);
@@ -601,7 +601,7 @@ describe("passthrough guardrail scan coverage", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("event: error");
-    expect(body).toContain("guardrail_unavailable");
+    expect(body).toContain("response.failed");
     expect(body).toContain("output_buffer_exceeded");
     expect(body).not.toContain("x".repeat(CAP + 1));
     expect(upstream.receivedRequests.length).toBe(before + 1);
