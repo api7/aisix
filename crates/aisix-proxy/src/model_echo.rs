@@ -322,6 +322,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_log::logs_at;
 
     #[test]
     fn may_have_key_sees_every_spelling_of_a_key_and_no_text() {
@@ -346,10 +347,30 @@ mod tests {
     #[test]
     fn restamp_sse_frame_finds_an_escaped_key() {
         let frame = b"data: {\"message\":{\"\\u006dodel\":\"up\",\"a\\nb\":1}}\n\n";
+        // At debug level the search does not decide.
+        let (out, _) = logs_at(tracing::Level::INFO, || {
+            restamp_sse_frame(frame, "alias", anthropic_message_model)
+        });
         assert_eq!(
-            restamp_sse_frame(frame, "alias", anthropic_message_model).as_deref(),
+            out.as_deref(),
             Some(&b"data: {\"message\":{\"\\u006dodel\":\"alias\",\"a\\nb\":1}}\n\n"[..]),
         );
+    }
+
+    #[test]
+    fn restamp_sse_frame_names_an_unreadable_frame_at_debug_level_only() {
+        let unreadable = b"data: {\"type\":\"content_block_delta\",\n\n";
+        for (level, lines) in [(tracing::Level::DEBUG, 1), (tracing::Level::INFO, 0)] {
+            let (out, logs) = logs_at(level, || {
+                restamp_sse_frame(unreadable, "alias", anthropic_message_model)
+            });
+            assert!(out.is_none());
+            assert_eq!(
+                logs.matches("model restamp skipped").count(),
+                lines,
+                "{logs}"
+            );
+        }
     }
 
     #[test]

@@ -934,6 +934,7 @@ impl ResponseMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::logs_at;
     use serde_json::json;
 
     #[test]
@@ -1250,6 +1251,10 @@ mod tests {
 
     #[test]
     fn sse_frame_tags_snapshot_and_item_events() {
+        // At debug level the search for the keys does not decide.
+        let tag = |mark: &ResponseMark, frame: &[u8]| {
+            logs_at(tracing::Level::INFO, || mark.apply_to_sse_frame(frame)).0
+        };
         let mark = ResponseMark {
             target_id: Some("m-1".into()),
             target_provider_key_id: Some("pk-1".into()),
@@ -1258,7 +1263,7 @@ mod tests {
             seal: None,
         };
         let frame = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"previous_response_id\":\"resp_prev\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}]}}\n\n";
-        let out = mark.apply_to_sse_frame(frame).unwrap();
+        let out = tag(&mark, frame).unwrap();
         let payload: Value = serde_json::from_slice(
             crate::redact::frame_payload(&out)
                 .unwrap()
@@ -1276,19 +1281,28 @@ mod tests {
             mark_encrypted_content("m-1", Some("pk-1"), "CT")
         );
         let item = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}}\n\n";
-        let out = mark.apply_to_sse_frame(item).unwrap();
+        let out = tag(&mark, item).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("aisix_enc_v1:"));
         for escaped in [
             &b"data: {\"\\u0069tem\":{\"encrypted_content\":\"CT\"}}\n\n"[..],
             b"data: {\"respons\\u0065\":{\"id\":\"resp_up\"}}\n\n",
         ] {
-            assert!(mark.apply_to_sse_frame(escaped).is_some());
+            assert!(tag(&mark, escaped).is_some());
         }
         let delta = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
-        assert!(mark.apply_to_sse_frame(delta).is_none());
+        assert!(tag(&mark, delta).is_none());
+        for (level, lines) in [(tracing::Level::DEBUG, 1), (tracing::Level::INFO, 0)] {
+            let (out, logs) = logs_at(level, || mark.apply_to_sse_frame(b"data: {\"a\":\n\n"));
+            assert!(out.is_none());
+            assert_eq!(
+                logs.matches("responses context tag skipped").count(),
+                lines,
+                "{logs}"
+            );
+        }
         let direct = ContextAffinity::default().response_mark("m-1", Some("pk-1"), false);
-        assert!(direct.apply_to_sse_frame(delta).is_none());
-        let out = String::from_utf8(direct.apply_to_sse_frame(frame).unwrap()).unwrap();
+        assert!(tag(&direct, delta).is_none());
+        let out = String::from_utf8(tag(&direct, frame).unwrap()).unwrap();
         assert!(out.contains("\"id\":\"resp_up\""));
         assert!(!out.contains("\"encrypted_content\":\"CT\""));
     }

@@ -2466,7 +2466,11 @@ impl ResponsesSseEncoder {
     fn mark_custom_calls(&mut self, chunk: &mut ChatChunk) {
         for call in chunk.delta.tool_calls.iter_mut().flatten() {
             let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let name = call.pointer("/function/name").and_then(Value::as_str);
+            // Not `Value::pointer`, which allocates: this runs for every fragment.
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str);
             if name.is_some_and(|name| self.reply.is_custom_call(name)) {
                 self.custom_calls.insert(index);
             }

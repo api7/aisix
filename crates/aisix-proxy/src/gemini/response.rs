@@ -155,17 +155,27 @@ impl FunctionCall {
                 self.id.push_str(s);
             }
         }
-        if let Some(s) = call.pointer("/function/name").and_then(Value::as_str) {
+        // Not `Value::pointer`, which allocates for each step of the path: this
+        // runs for every fragment of a streamed call.
+        let function = call.get("function");
+        if let Some(s) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
             if !repeated_id || self.name != s {
                 self.name.push_str(s);
             }
         }
-        if let Some(s) = call.pointer("/function/arguments").and_then(Value::as_str) {
+        if let Some(s) = function
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+        {
             self.arguments.push_str(s);
         }
         if let Some(s) = call
-            .pointer("/extra_content/google/thought_signature")
-            .or_else(|| call.pointer("/provider_specific_fields/thought_signature"))
+            .get("extra_content")
+            .and_then(|e| e.get("google")?.get("thought_signature"))
+            .or_else(|| {
+                call.get("provider_specific_fields")?
+                    .get("thought_signature")
+            })
         {
             self.signature = Some(s.clone());
         }

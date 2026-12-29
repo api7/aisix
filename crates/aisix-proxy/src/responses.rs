@@ -3959,6 +3959,7 @@ impl SseTextCapture {
     /// visible standalone `.done`/item/part event even if the terminal
     /// snapshot later disagrees with it. Empty without [`Self::keep_segments`].
     fn scan_text(&self) -> String {
+        debug_assert!(self.event_segments.is_some(), "needs `keep_segments`");
         let mut text = self.scan_deltas.text().into_owned();
         if let Some(terminal) = &self.terminal_scan {
             if !text.is_empty() && !terminal.is_empty() {
@@ -8898,6 +8899,13 @@ data: [DONE]\n\n";
             assert!(!text.contains("do_foobar_x"), "{text:?}");
             assert!(!text.contains("bar_xsay"), "{text:?}");
         }
+        cap.observe(
+            &serde_json::json!({"type": "response.completed", "response": {"output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ONLY_IN_SNAPSHOT"}]}]}}),
+        );
+        let text = cap.scan_text();
+        assert!(text.contains("SPLITVALUE"), "{text:?}");
+        assert!(text.contains("ONLY_IN_SNAPSHOT"), "{text:?}");
     }
 
     /// AISIX-Cloud#947: delta accumulation is bounded to the capture cap so

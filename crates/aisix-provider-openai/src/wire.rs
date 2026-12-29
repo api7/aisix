@@ -2904,9 +2904,17 @@ mod tests {
             let calls = chunk.delta.tool_calls.unwrap();
             assert_eq!(calls[0]["function"]["arguments"], want);
         }
-        let mut no_function = serde_json::json!({"id": "a"});
-        arguments_as_text(&mut no_function);
-        assert_eq!(no_function, serde_json::json!({"id": "a"}));
+        for odd in [
+            serde_json::json!({"id": "a"}),
+            serde_json::json!({"function": null}),
+            serde_json::json!({"function": [{"arguments": {}}]}),
+            serde_json::json!({"function": "arguments"}),
+            serde_json::json!(["function"]),
+        ] {
+            let mut read = odd.clone();
+            arguments_as_text(&mut read);
+            assert_eq!(read, odd);
+        }
     }
 
     #[test]
