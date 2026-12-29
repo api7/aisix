@@ -25,7 +25,6 @@ use axum::extract::{Multipart, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use reqwest::multipart;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -2285,46 +2284,32 @@ async fn multipart_dispatch(
                 };
                 let provider_label = provider.to_ascii_lowercase();
 
-                // Rebuild the multipart form with `model` rewritten. A `multipart::Form`
-                // is single-use (sending consumes it), so this is a closure rather than a
-                // value: each retry attempt below builds a fresh one. That is only
-                // possible because every part is built over an in-memory `Bytes` — a
-                // streamed part could not be replayed.
-                let build_form = || {
-                    let mut form = multipart::Form::new();
-                    for (name, file_name, content_type, data) in fields {
-                        let field_data = if name == "model" {
-                            Bytes::copy_from_slice(upstream_model.as_bytes())
-                        } else {
-                            data.clone()
-                        };
-
-                        // Over the refcounted `Bytes` itself: `Part::bytes` would
-                        // copy each file into a `Vec` that the form holds for the
-                        // whole upstream wait, next to the request's own copy.
-                        let len = field_data.len() as u64;
-                        let new_part =
-                            || multipart::Part::stream_with_length(field_data.clone(), len);
-                        let mut part = if let Some(ct) = content_type {
-                            new_part().mime_str(ct).unwrap_or_else(|_| new_part())
-                        } else {
-                            new_part()
-                        };
-                        if let Some(fname) = file_name {
-                            part = part.file_name(fname.clone());
-                        }
-                        form = form.part(name.clone(), part);
-                    }
-                    form
-                };
+                // The upload's form with `model` rewritten.
+                let mut form = crate::form_body::FormBody::new();
+                for (name, file_name, content_type, data) in fields {
+                    let data = if name == "model" {
+                        Bytes::copy_from_slice(upstream_model.as_bytes())
+                    } else {
+                        data.clone()
+                    };
+                    form.part(
+                        name,
+                        file_name.as_deref(),
+                        content_type
+                            .as_deref()
+                            .filter(|ct| crate::form_body::check_media_type(ct).is_ok()),
+                        data,
+                    );
+                }
 
                 // Build headers explicitly so the PK's `request.default_headers` and
                 // `request.forward_client_headers` can inject operator/client headers
                 // (AISIX-Cloud#867 follow-up). The body is a multipart form, so the JSON
                 // body-field overrides don't apply here — only headers do. Content-Type
-                // is left to `.multipart()` (it sets the boundary). Reserved auth
+                // is the form's own. Reserved auth
                 // headers are protected by `apply_request_headers`.
                 let mut headers = axum::http::HeaderMap::new();
+                form.insert_headers(&mut headers);
                 headers.insert(auth.0.clone(), auth.1);
                 let rid_hv = header::HeaderValue::from_str(request_id).map_err(|e| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
@@ -2365,7 +2350,7 @@ async fn multipart_dispatch(
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
-                        .multipart(build_form());
+                        .body(form.into_body());
                     // #554/#911: a buffered audio call takes the per-model E2E
                     // request timeout like the other direct-upstream paths
                     // (count_tokens/rerank/responses), so a slow/blackholed audio

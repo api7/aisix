@@ -70,6 +70,7 @@ use serde_json::Value;
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::form_body::FormBody;
 use crate::job_ids::{IdSigner, Owner, OWNER_METADATA_KEY};
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
@@ -353,7 +354,7 @@ fn forwardable_query(raw_query: Option<&str>) -> String {
 enum UpstreamBody {
     Empty,
     Json(Bytes),
-    Multipart(reqwest::multipart::Form),
+    Multipart(FormBody),
 }
 
 /// How the wait for an upstream is bounded.
@@ -432,12 +433,34 @@ async fn open_upstream(
         url,
     );
 
-    // Gateway-owned headers go into the map first; the operator / client set
-    // is merged on top and skips any name already there.
+    // Gateway-owned headers, the body's own among them, go into the map
+    // first; the operator / client set is merged on top and skips any name
+    // already there.
     // `RequestBuilder::header` APPENDS on a repeat name, so building the map
     // is what keeps a colliding operator header from putting two values of
     // e.g. `x-aisix-request-id` on the wire.
     let mut headers = HeaderMap::new();
+    let body = match body {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        UpstreamBody::Empty => {
+            if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(0));
+            }
+            None
+        }
+        UpstreamBody::Json(bytes) => {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            Some(bytes.into())
+        }
+        UpstreamBody::Multipart(form) => {
+            form.insert_headers(&mut headers);
+            Some(form.into_body())
+        }
+    };
     let deadline = match budget {
         ReadBudget::Whole => {
             crate::routing::effective_timeouts(
@@ -486,19 +509,9 @@ async fn open_upstream(
     target.forwarded_client.apply(&mut headers);
 
     builder = builder.headers(headers);
-
-    builder = match body {
-        // The client sends no length for a request without a body, and some
-        // upstreams answer these methods 411 without one.
-        UpstreamBody::Empty if matches!(method, Method::POST | Method::PUT | Method::PATCH) => {
-            builder.header(header::CONTENT_LENGTH, 0)
-        }
-        UpstreamBody::Empty => builder,
-        UpstreamBody::Json(bytes) => builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(bytes),
-        UpstreamBody::Multipart(form) => builder.multipart(form),
-    };
+    if let Some(body) = body {
+        builder = builder.body::<reqwest::Body>(body);
+    }
 
     let head_deadline = match budget {
         ReadBudget::Whole => {
@@ -1361,10 +1374,10 @@ pub(crate) async fn create_file(
             .zip(target.model_entry.value.model_name.as_deref())
             .filter(|(alias, upstream)| alias != upstream);
         let ids = crate::job_ids::IdOpener::new(&state, snapshot, &auth);
-        let mut form = reqwest::multipart::Form::new();
+        let mut form = FormBody::new();
         for part in parts {
-            form = match part {
-                FilePart::Text(name, value) => form.text(name, value),
+            match part {
+                FilePart::Text(name, value) => form.part(&name, None, None, Bytes::from(value)),
                 FilePart::File {
                     name,
                     content_type,
@@ -1385,18 +1398,14 @@ pub(crate) async fn create_file(
                         None => None,
                     };
                     let bytes = renamed.map_or(bytes, Bytes::from);
-                    // Over the `Bytes` itself, not a `Vec` copy of the file.
-                    let len = bytes.len() as u64;
-                    let mut part =
-                        reqwest::multipart::Part::stream_with_length(bytes, len).file_name(name);
-                    if let Some(ct) = content_type {
-                        part = part.mime_str(&ct).map_err(|e| {
+                    if let Some(ct) = &content_type {
+                        crate::form_body::check_media_type(ct).map_err(|e| {
                             ProxyError::InvalidRequest(format!("invalid file content-type: {e}"))
                         })?;
                     }
-                    form.part("file", part)
+                    form.part("file", Some(&name), content_type.as_deref(), bytes);
                 }
-            };
+            }
         }
 
         let _reservation = crate::quota::enforce_single_attempt(
