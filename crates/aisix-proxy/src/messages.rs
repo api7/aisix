@@ -2618,12 +2618,12 @@ async fn cross_provider_dispatch(
         let stream_hold = reservation.take().map(|r| r.into_stream_hold());
         let limiter_for_stream = std::sync::Arc::clone(&state.limiter);
         // Token-estimation fallback context (AISIX-Cloud#1074): the inbound
-        // Anthropic request body is cloned because the stream owns it until
+        // Anthropic request body is copied because the stream owns it until
         // an end-of-stream Drop.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
             crate::headroom::final_prompt(|| {
-                crate::token_estimate::PromptInput::Anthropic(body.clone())
+                crate::token_estimate::PromptInput::anthropic_text(body)
             }),
         );
         let sse_body = build_anthropic_sse_stream(
