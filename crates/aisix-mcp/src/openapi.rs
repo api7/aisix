@@ -552,7 +552,7 @@ fn build_url(
     let mut path = tool.path.clone();
     for param in &tool.path_params {
         let argument = param.argument.as_str();
-        let safe = match args.get(argument) {
+        let safe = match param.value(args) {
             Some(Value::Array(items)) if !items.is_empty() => items
                 .iter()
                 .map(|item| path_value(item, argument))
@@ -610,7 +610,7 @@ fn sanitize_path_value(raw: &str, param: &str) -> Result<String, String> {
 fn build_query_pairs(tool: &GeneratedTool, args: &Map<String, Value>) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for param in &tool.query_params {
-        let Some(value) = args.get(param.argument.as_str()) else {
+        let Some(value) = param.value(args) else {
             continue;
         };
         let name = &param.name;
@@ -687,6 +687,7 @@ mod tests {
         ToolParam {
             name: name.into(),
             argument: name.into(),
+            by_name: false,
             style: ParamStyle::Unstated,
         }
     }

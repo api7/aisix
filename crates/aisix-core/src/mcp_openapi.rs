@@ -2,7 +2,8 @@
 //!
 //! Each `paths` operation becomes one tool: the tool name is the sanitized
 //! `operationId` (fallback `<method>_<path>`), path/query parameters become
-//! top-level schema properties, and a JSON request body becomes a single
+//! top-level schema properties (renamed where model providers refuse the
+//! name), and a JSON request body becomes a single
 //! `body` property. Local `$ref`s are resolved (bounded) so referenced
 //! schemas keep their shape.
 //!
@@ -54,9 +55,53 @@ pub struct ToolParam {
     /// The name the API knows it by.
     pub name: String,
     /// The tool argument that carries it: `name`, unless another argument of
-    /// the operation has that name.
+    /// the operation has that name or model providers refuse it
+    /// ([`is_argument_name`]).
     pub argument: String,
+    /// Whether a call may use `name` as well, which it may when only the
+    /// characters or the length of `name` kept it from being the argument.
+    pub by_name: bool,
     pub style: ParamStyle,
+}
+
+impl ToolParam {
+    pub fn value<'a>(&self, args: &'a Map<String, Value>) -> Option<&'a Value> {
+        args.get(&self.argument)
+            .or_else(|| args.get(&self.name).filter(|_| self.by_name))
+    }
+}
+
+/// Model providers refuse a request that lists a tool with a top-level
+/// property not matching `^[a-zA-Z0-9_.-]{1,64}$`.
+const ARGUMENT_NAME_MAX_LEN: usize = 64;
+
+fn is_argument_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+fn is_argument_name(name: &str) -> bool {
+    (1..=ARGUMENT_NAME_MAX_LEN).contains(&name.len()) && name.chars().all(is_argument_char)
+}
+
+/// `raw` as a legal argument name none of `taken` has.
+fn legal_argument(raw: &str, taken: &HashSet<String>) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|c| if is_argument_char(c) { c } else { '_' })
+        .take(ARGUMENT_NAME_MAX_LEN)
+        .collect();
+    if base.is_empty() {
+        base.push('_');
+    }
+    let mut name = base.clone();
+    let mut n = 1;
+    while taken.contains(&name) {
+        n += 1;
+        let suffix = format!("_{n}");
+        base.truncate(ARGUMENT_NAME_MAX_LEN - suffix.len());
+        name = format!("{base}{suffix}");
+    }
+    name
 }
 
 /// How the document says a query parameter's array or object is written.
@@ -276,13 +321,32 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
                 argument
             };
 
+            // Every legal name is settled before an illegal one is replaced,
+            // so a replacement never takes one.
+            let mut used: HashSet<String> = named
+                .iter()
+                .map(|(name, location)| argument_for(name, location))
+                .filter(|argument| is_argument_name(argument))
+                .chain(body.is_some().then(|| "body".to_string()))
+                .collect();
+
             for (param, (param_name, location)) in params.iter().zip(&named) {
+                let wanted = argument_for(param_name, location);
+                let mut by_name = false;
+                let argument = if is_argument_name(&wanted) {
+                    wanted
+                } else {
+                    by_name = wanted == *param_name;
+                    let argument = legal_argument(&wanted, &used);
+                    used.insert(argument.clone());
+                    argument
+                };
                 let entry = ToolParam {
                     name: param_name.clone(),
-                    argument: argument_for(param_name, location),
+                    argument: argument.clone(),
+                    by_name,
                     style: ParamStyle::of(param),
                 };
-                let argument = entry.argument.clone();
                 match location.as_str() {
                     "path" => path_params.push(entry),
                     "query" => query_params.push(entry),
@@ -299,7 +363,13 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
                 if !schema.is_object() {
                     schema = json!({ "type": "string" });
                 }
-                if let Some(desc) = param.get("description").and_then(Value::as_str) {
+                let description = param.get("description").and_then(Value::as_str);
+                let described = match description {
+                    Some(text) if by_name => Some(format!("{text} (API parameter `{param_name}`)")),
+                    None if by_name => Some(format!("API parameter `{param_name}`")),
+                    text => text.map(str::to_string),
+                };
+                if let Some(desc) = described {
                     schema
                         .as_object_mut()
                         .expect("schema coerced to object above")
