@@ -520,7 +520,7 @@ pub struct OpenAiChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
     /// Every other choice field, relayed to the caller as sent.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -770,7 +770,7 @@ fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str)
         index: c.index.unwrap_or(position as u32),
         message,
         finish_reason: turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
-        logprobs: c.logprobs.filter(|l| !l.is_null()),
+        logprobs: c.logprobs,
         provider_fields: c.extra,
     }
 }
@@ -1005,7 +1005,7 @@ pub struct OpenAiStreamChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
     /// See [`OpenAiChoice::extra`].
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1269,7 +1269,7 @@ pub fn stream_chunk_into_chat_chunks(
             last.delta.extra = c.delta.extra;
             last.finish_reason = stated_finish_reason(c.finish_reason.as_deref())
                 .map(|r| turn_finish_reason(Some(r), indexer.saw_tool_call()));
-            last.logprobs = c.logprobs.filter(|l| !l.is_null());
+            last.logprobs = c.logprobs;
             last.provider_fields.choice = c.extra;
             chunks
         })

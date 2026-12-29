@@ -39,6 +39,7 @@ pub mod gemini;
 pub mod headroom;
 pub mod hub;
 pub mod instructions;
+pub mod json_keep;
 pub mod media_fetch;
 pub mod reasoning_envelope;
 pub mod reasoning_state;
@@ -71,7 +72,7 @@ pub use bridge::{
 pub use chat::{
     CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
     EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
+    FinishReason, Logprobs, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
     UsageStats,
 };
 pub use credential::credential_fingerprint;

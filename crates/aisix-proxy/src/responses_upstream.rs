@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use aisix_core::ApiSurface;
 use aisix_gateway::conversation_fields::{is_conversation_field, Wire};
+use aisix_gateway::json_keep::{self, Keep};
 use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
 use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
@@ -34,8 +35,8 @@ use aisix_gateway::tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling
 use aisix_gateway::url_cache::EndpointUrl;
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
-    ChatMessage, ChatResponse, FinishReason, Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
-    UsageStats,
+    ChatMessage, ChatResponse, FinishReason, Logprobs, Role, ServiceTier, SseDecoder, SseEvent,
+    UpstreamWire, UsageStats,
 };
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
@@ -103,7 +104,7 @@ impl Bridge for ResponsesChatBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let (resp, legacy) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
-        let body: Value = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        let body: ResponseBody = aisix_gateway::decode_success_body(resp, self.wire()).await?;
         let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
     }
@@ -891,22 +892,38 @@ fn reasoning_item_text(item: &Value) -> String {
 
 const REASONING_SEPARATOR: &str = "\n\n";
 
+/// A part or a delta event with its `logprobs` left as text, for
+/// [`token_logprobs`].
+const TEXT_PART: Keep = Keep::Except(&[("logprobs", Keep::Text)]);
+
+/// A Responses answer, read whole but for its [`TEXT_PART`]s.
+struct ResponseBody(Value);
+
+impl<'de> serde::Deserialize<'de> for ResponseBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const ITEM: Keep = Keep::Except(&[("content", Keep::Each(&TEXT_PART))]);
+        const BODY: Keep = Keep::Except(&[("output", Keep::Each(&ITEM))]);
+        serde::de::DeserializeSeed::deserialize(BODY, d).map(Self)
+    }
+}
+
 /// The token log probabilities on an `output_text` part or delta event,
 /// which share the Chat Completions entry shape (`token`, `logprob`,
-/// `bytes`, `top_logprobs`).
-fn token_logprobs(value: &Value) -> impl Iterator<Item = Value> + '_ {
-    value
-        .get("logprobs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .cloned()
+/// `bytes`, `top_logprobs`): the entries' JSON text, without the array's
+/// brackets.
+fn token_logprobs(part: &Value) -> Option<&str> {
+    let entries = part.get("logprobs")?.as_str()?;
+    let entries = entries.strip_prefix('[')?.strip_suffix(']')?.trim();
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// A choice's `logprobs` in the Chat Completions shape; `None` when the
 /// upstream returned none.
-fn chat_logprobs(content: Vec<Value>) -> Option<Value> {
-    (!content.is_empty()).then(|| json!({"content": content, "refusal": null}))
+fn chat_logprobs(entries: &str) -> Option<Logprobs> {
+    if entries.is_empty() {
+        return None;
+    }
+    serde_json::from_str(&format!(r#"{{"content":[{entries}],"refusal":null}}"#)).ok()
 }
 
 /// A Responses `url_citation` annotation in the Chat Completions shape.
@@ -1002,7 +1019,7 @@ fn reported_error(error: Option<&Value>, wire: UpstreamWire) -> BridgeError {
 }
 
 fn response_into_chat(
-    raw: Value,
+    ResponseBody(raw): ResponseBody,
     provider_key: &str,
     wire: UpstreamWire,
 ) -> Result<ChatResponse, BridgeError> {
@@ -1019,7 +1036,7 @@ fn response_into_chat(
         _ => {}
     }
     let mut text = String::new();
-    let mut logprobs = Vec::new();
+    let mut logprobs = String::new();
     let mut refusal = String::new();
     let mut annotations = Vec::new();
     let mut reasoning = Vec::new();
@@ -1044,7 +1061,12 @@ fn response_into_chat(
                             text.push_str(
                                 part.get("text").and_then(Value::as_str).unwrap_or_default(),
                             );
-                            logprobs.extend(token_logprobs(part));
+                            if let Some(entries) = token_logprobs(part) {
+                                if !logprobs.is_empty() {
+                                    logprobs.push(',');
+                                }
+                                logprobs.push_str(entries);
+                            }
                             annotations.extend(
                                 part.get("annotations")
                                     .and_then(Value::as_array)
@@ -1110,7 +1132,7 @@ fn response_into_chat(
             .to_owned(),
         message,
         finish_reason,
-        logprobs: chat_logprobs(logprobs),
+        logprobs: chat_logprobs(&logprobs),
         more_choices: Vec::new(),
         usage,
         service_tier: service_tier(&raw),
@@ -1303,7 +1325,7 @@ impl StreamState {
             }
             "response.output_text.delta" => {
                 let delta = str_of("delta");
-                let logprobs = chat_logprobs(token_logprobs(event).collect());
+                let logprobs = token_logprobs(event).and_then(chat_logprobs);
                 if !delta.is_empty() || logprobs.is_some() {
                     let mut chunk = self.chunk(ChatDelta {
                         content: (!delta.is_empty()).then(|| delta.into()),
@@ -1368,6 +1390,55 @@ fn strip_nulls(value: &mut Value) {
     }
 }
 
+/// The largest stream event read. The events that end a response repeat all
+/// of it, `logprobs` included, which a long answer takes past
+/// [`aisix_gateway::sse::MAX_SSE_FRAME_BYTES`].
+const MAX_EVENT_BYTES: usize = 128 * 1024 * 1024;
+
+/// An event past this size is looked at before it is read, for whether it
+/// only repeats text that already streamed.
+const LARGE_EVENT_BYTES: usize = 16 * 1024;
+
+/// A stream event as [`StreamState::on_event`] reads it: whole, less what a
+/// large one repeats of the answer.
+fn read_event(payload: &str) -> Result<Value, BridgeError> {
+    const KIND: Keep = Keep::Only(&[
+        ("type", Keep::All),
+        ("item", Keep::Only(&[("type", Keep::All)])),
+    ]);
+    const TERMINAL: Keep = Keep::Only(&[
+        ("type", Keep::All),
+        (
+            "response",
+            Keep::Only(&[
+                ("status", Keep::All),
+                ("incomplete_details", Keep::All),
+                ("usage", Keep::All),
+                ("service_tier", Keep::All),
+            ]),
+        ),
+    ]);
+    let read = |keep| {
+        json_keep::parse(payload, keep)
+            .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
+    };
+    if payload.len() <= LARGE_EVENT_BYTES {
+        return read(TEXT_PART);
+    }
+    let kind = read(KIND)?;
+    let named = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+    match named(kind.get("type")).as_deref() {
+        Some("response.output_text.done" | "response.content_part.done") => Ok(kind),
+        Some("response.output_item.done")
+            if named(kind.pointer("/item/type")).as_deref() == Some("message") =>
+        {
+            Ok(kind)
+        }
+        Some("response.completed" | "response.incomplete") => read(TERMINAL),
+        _ => read(TEXT_PART),
+    }
+}
+
 fn event_stream<S>(
     byte_stream: S,
     provider_key: String,
@@ -1378,12 +1449,8 @@ where
 {
     async_stream::try_stream! {
         let mut state = StreamState { provider_key, ..Default::default() };
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::with_max_frame_bytes(MAX_EVENT_BYTES);
         let mut stream = Box::pin(byte_stream);
-        let parse = |payload: &str| {
-            serde_json::from_str::<Value>(payload)
-                .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
-        };
         'outer: while let Some(next) = stream.next().await {
             let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
             let events = decoder
@@ -1391,7 +1458,7 @@ where
                 .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
             for event in events {
                 if let SseEvent::Data(payload) = event {
-                    for chunk in state.on_event(&parse(&payload)?, wire)? {
+                    for chunk in state.on_event(&read_event(&payload)?, wire)? {
                         yield chunk;
                     }
                     // The terminal event ends the response; the upstream
@@ -1407,7 +1474,7 @@ where
                 .finish()
                 .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?
             {
-                for chunk in state.on_event(&parse(&payload)?, wire)? {
+                for chunk in state.on_event(&read_event(&payload)?, wire)? {
                     yield chunk;
                 }
             }
@@ -1556,8 +1623,60 @@ pub(crate) fn open_replayed(req: &mut ChatFormat, key: Option<&EnvelopeKey>) {
 mod tests {
     use super::*;
 
+    /// An answer as it is read off the wire.
+    fn answer(body: Value) -> ResponseBody {
+        serde_json::from_str(&body.to_string()).unwrap()
+    }
+
     fn chat(body: Value) -> ChatFormat {
         serde_json::from_value(body).unwrap()
+    }
+
+    /// The events that end a response repeat its text and `logprobs`. However
+    /// large they are, the answer that already streamed ends normally.
+    #[tokio::test]
+    async fn closing_events_past_the_usual_frame_size_end_the_answer_normally() {
+        let entry =
+            json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
+        let entries = vec![json!({"token": "hi".repeat(50_000), "logprob": -0.5}); 200];
+        let part = json!({"type": "output_text", "text": "hi", "logprobs": entries});
+        let item = json!({"type": "message", "id": "m", "content": [part]});
+        let events = [
+            json!({"type": "response.created", "response": {"id": "r", "model": "x"}}),
+            json!({"type": "response.output_text.delta", "delta": "hi", "logprobs": [entry]}),
+            json!({"type": "response.output_text.done", "text": "hi", "logprobs": entries}),
+            json!({"type": "response.content_part.done", "part": part}),
+            json!({"type": "response.output_item.done", "item": item}),
+            json!({"type": "response.completed", "response": {
+                "status": "completed", "service_tier": "flex", "output": [item],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}}),
+        ]
+        .map(|e| format!("data: {e}\n\n"));
+        let largest = events.iter().map(String::len).max().unwrap();
+        assert!(largest > aisix_gateway::sse::MAX_SSE_FRAME_BYTES);
+        let wire = bytes::Bytes::from(events.concat());
+        let reads = (0..wire.len())
+            .step_by(64 * 1024)
+            .map(move |at| Ok(wire.slice(at..wire.len().min(at + 64 * 1024))));
+        let chunks: Vec<ChatChunk> = event_stream(
+            futures::stream::iter(reads),
+            "pk".into(),
+            UpstreamWire::OpenAI,
+        )
+        .map(|c| c.unwrap())
+        .collect()
+        .await;
+        let [_, text, last] = chunks.as_slice() else {
+            panic!("{} chunks", chunks.len());
+        };
+        assert_eq!(text.delta.content.as_deref(), Some("hi"));
+        assert_eq!(
+            serde_json::to_value(&text.logprobs).unwrap(),
+            json!({"content": [entry], "refusal": null})
+        );
+        assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(last.usage.as_ref().unwrap().prompt_tokens, 3);
+        assert!(last.service_tier.is_some());
     }
 
     /// A consumer that finishes its response at the end of the stream must
@@ -1820,7 +1939,7 @@ mod tests {
             "usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4},
                       "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3}, "total_tokens": 17},
         });
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.message.content.as_deref(), Some("hi"));
         assert_eq!(resp.message.extra["reasoning_content"], json!("think"));
         assert_eq!(
@@ -1866,7 +1985,7 @@ mod tests {
     fn a_background_run_is_not_an_answer() {
         let raw = json!({"status": "queued", "output": []});
         assert!(matches!(
-            response_into_chat(raw, "pk", UpstreamWire::OpenAI),
+            response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI),
             Err(BridgeError::InvalidRequest(_))
         ));
     }
@@ -1876,18 +1995,20 @@ mod tests {
         let entry =
             json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
         let raw = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]},
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]}]}]});
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(
-            resp.logprobs,
-            Some(json!({"content": [entry], "refusal": null}))
+            serde_json::to_value(&resp.logprobs).unwrap(),
+            json!({"content": [entry, entry], "refusal": null})
         );
         let plain = json!({"status": "completed", "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": []}]}]});
         assert_eq!(
-            response_into_chat(plain, "pk", UpstreamWire::OpenAI)
+            response_into_chat(answer(plain), "pk", UpstreamWire::OpenAI)
                 .unwrap()
-                .logprobs,
+                .logprobs
+                .map(|l| l.as_str().to_owned()),
             None
         );
     }
@@ -1895,7 +2016,7 @@ mod tests {
     #[test]
     fn an_incomplete_response_finishes_on_length() {
         let raw = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []});
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.finish_reason, FinishReason::Length);
     }
 

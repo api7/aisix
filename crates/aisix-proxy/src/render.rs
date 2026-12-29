@@ -54,7 +54,7 @@ pub struct NonStreamChoice {
     pub message: RenderedMessage,
     pub finish_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
     /// See [`aisix_gateway::chat::ProviderFields::choice`].
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub provider_fields: serde_json::Map<String, serde_json::Value>,
@@ -293,7 +293,7 @@ pub struct StreamChoice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
     /// See [`aisix_gateway::chat::ProviderFields::choice`].
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub provider_fields: serde_json::Map<String, serde_json::Value>,

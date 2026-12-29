@@ -29,7 +29,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use aisix_gateway::{ChatChunk, ChatFormat, ChatResponse, Role};
+use aisix_gateway::{ChatChunk, ChatFormat, ChatResponse, Logprobs, Role};
 use aisix_guardrails::Guardrail;
 use serde_json::Value;
 
@@ -1773,7 +1773,7 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
         );
         let text_changed = (&before.0, &before.1, before.2.as_ref()) != after;
         if text_changed && logprobs.as_ref().is_some_and(|v| !v.is_null()) {
-            *logprobs = Some(Value::Null);
+            *logprobs = Some(Logprobs::null());
         }
         if text_changed || counts != masked {
             drop_text_echoes(fields);
@@ -1817,7 +1817,7 @@ fn redact_provider_fields(
 pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
     drop_text_echoes(&mut chunk.provider_fields.choice);
     if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
-        chunk.logprobs = Some(Value::Null);
+        chunk.logprobs = Some(Logprobs::null());
     }
 }
 
