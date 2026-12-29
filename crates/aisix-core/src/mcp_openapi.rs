@@ -11,6 +11,7 @@
 //! a document with the very walk the runtime serves tools from.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
@@ -32,7 +33,8 @@ const MAX_REF_EXPANSIONS: usize = 256;
 pub struct GeneratedTool {
     pub name: String,
     pub description: String,
-    pub input_schema: Value,
+    /// Shared with every `tools/list` that serves it.
+    pub input_schema: Arc<Map<String, Value>>,
     /// Lowercase HTTP method.
     pub method: String,
     /// The path template as written in the spec, e.g. `/items/{id}`.
@@ -242,11 +244,11 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
             tools.push(GeneratedTool {
                 name,
                 description,
-                input_schema: json!({
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                }),
+                input_schema: Arc::new(Map::from_iter([
+                    ("type".to_string(), json!("object")),
+                    ("properties".to_string(), Value::Object(properties)),
+                    ("required".to_string(), json!(required)),
+                ])),
                 method: method.to_string(),
                 path: path.clone(),
                 path_params,

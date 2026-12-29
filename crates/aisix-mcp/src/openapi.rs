@@ -253,11 +253,11 @@ impl OpenApiBridge {
     async fn execute(
         &self,
         tool: &GeneratedTool,
-        arguments: &Value,
+        arguments: Value,
         deadline: tokio::time::Instant,
     ) -> Result<McpToolResult, McpError> {
-        let args = match arguments {
-            Value::Object(map) => map.clone(),
+        let mut args = match arguments {
+            Value::Object(map) => map,
             Value::Null => Map::new(),
             _ => {
                 return Err(McpError::Request(
@@ -281,11 +281,14 @@ impl OpenApiBridge {
             .map_err(|_| McpError::Request(format!("unsupported HTTP method {}", tool.method)))?;
 
         let query = build_query_pairs(tool, &args);
-        let body = if tool.has_body {
-            coerce_body(args.get("body"))
-        } else {
-            None
-        };
+        // As bytes, once for both attempts: the parsed arguments are many times
+        // larger and are not kept while the API answers.
+        let body = tool
+            .has_body
+            .then(|| coerce_body(args.remove("body")))
+            .flatten()
+            .map(|body| bytes::Bytes::from(body.to_string()));
+        drop(args);
         // A minted or exchanged token the REST API rejects is dropped and
         // obtained afresh, once, as `bridge.rs` does for an MCP server.
         let renewable = matches!(
@@ -305,16 +308,22 @@ impl OpenApiBridge {
                 request = request.query(&query);
             }
             if let Some(body) = &body {
-                request = request.json(body);
+                request = request.body(body.clone());
             }
 
             // The error text is logged server-side by the gateway and never
             // returned to the agent; sanitizing bounds it and strips
             // log-injection vectors. The URL stays out: it carries the tool's
             // arguments, and a long one would push the cause past the bound.
-            let request = request
+            let mut request = request
                 .build()
                 .map_err(|e| transport_error("upstream OpenAPI request", e))?;
+            if body.is_some() {
+                request
+                    .headers_mut()
+                    .entry(http::header::CONTENT_TYPE)
+                    .or_insert(http::HeaderValue::from_static("application/json"));
+            }
             let response = tokio::time::timeout_at(deadline, async {
                 crate::gateway::note_tool_dispatch();
                 http_client().execute(request).await
@@ -478,7 +487,7 @@ impl McpBridge for OpenApiBridge {
             .map(|t| McpTool {
                 name: t.name.clone(),
                 description: Some(t.description.clone()),
-                input_schema: t.input_schema.clone(),
+                input_schema: Arc::clone(&t.input_schema),
             })
             .collect())
     }
@@ -492,7 +501,7 @@ impl McpBridge for OpenApiBridge {
                 failure: ToolCallFailure::ToolNotFound,
                 detail: format!("upstream MCP request failed: unknown tool '{name}'"),
             })?;
-        self.execute(tool, &arguments, tokio::time::Instant::now() + self.timeout)
+        self.execute(tool, arguments, tokio::time::Instant::now() + self.timeout)
             .await
     }
 
@@ -607,11 +616,11 @@ fn scalar_to_string(value: &Value) -> String {
 /// objects and arrays pass through; a string is parsed as JSON when possible
 /// and wrapped as `{"data": <string>}` otherwise; other scalars wrap the same
 /// way; null/absent means no body.
-fn coerce_body(value: Option<&Value>) -> Option<Value> {
+fn coerce_body(value: Option<Value>) -> Option<Value> {
     match value? {
         Value::Null => None,
-        v @ (Value::Object(_) | Value::Array(_)) => Some(v.clone()),
-        Value::String(s) => match serde_json::from_str::<Value>(s) {
+        v @ (Value::Object(_) | Value::Array(_)) => Some(v),
+        Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(parsed) => Some(parsed),
             Err(_) => Some(json!({ "data": s })),
         },
@@ -1330,7 +1339,7 @@ mod tests {
         let tool = GeneratedTool {
             name: "t".into(),
             description: String::new(),
-            input_schema: json!({}),
+            input_schema: Default::default(),
             method: "get".into(),
             path: "/items/{id}/sub".into(),
             path_params: vec!["id".into()],
@@ -1373,7 +1382,7 @@ mod tests {
         let tool = GeneratedTool {
             name: "t".into(),
             description: String::new(),
-            input_schema: json!({}),
+            input_schema: Default::default(),
             method: "get".into(),
             path: "/".into(),
             path_params: vec![],
@@ -1398,17 +1407,17 @@ mod tests {
 
     #[test]
     fn coerce_body_matches_litellm_semantics() {
-        assert_eq!(coerce_body(Some(&json!({"a": 1}))), Some(json!({"a": 1})));
+        assert_eq!(coerce_body(Some(json!({"a": 1}))), Some(json!({"a": 1})));
         assert_eq!(
-            coerce_body(Some(&json!(r#"{"parsed": true}"#))),
+            coerce_body(Some(json!(r#"{"parsed": true}"#))),
             Some(json!({"parsed": true}))
         );
         assert_eq!(
-            coerce_body(Some(&json!("plain text"))),
+            coerce_body(Some(json!("plain text"))),
             Some(json!({"data": "plain text"}))
         );
-        assert_eq!(coerce_body(Some(&json!(5))), Some(json!({"data": 5})));
-        assert_eq!(coerce_body(Some(&Value::Null)), None);
+        assert_eq!(coerce_body(Some(json!(5))), Some(json!({"data": 5})));
+        assert_eq!(coerce_body(Some(Value::Null)), None);
         assert_eq!(coerce_body(None), None);
     }
 

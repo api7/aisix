@@ -1260,19 +1260,13 @@ pub fn streamable_http_service(
     )
 }
 
-/// Namespace an upstream tool: `server<SEP>tool`, preserving its schema and
+/// Namespace an upstream tool: `server<SEP>tool`, with its schema and
 /// (optional) description.
 fn prefixed_tool(server: &str, tool: crate::McpTool) -> Tool {
-    let schema = match tool.input_schema {
-        serde_json::Value::Object(map) => map,
-        // A non-object schema is malformed per JSON Schema; advertise an empty
-        // object rather than dropping the tool.
-        _ => serde_json::Map::new(),
-    };
     Tool::new_with_raw(
         format!("{server}{TOOL_NAMESPACE_SEPARATOR}{}", tool.name),
         tool.description.map(Cow::Owned),
-        schema,
+        tool.input_schema,
     )
 }
 

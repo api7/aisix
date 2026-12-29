@@ -256,6 +256,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "futures",
  "hex",
  "http 1.4.0",

@@ -225,7 +225,7 @@ async fn lists_and_calls_tools_over_streamable_http() {
     );
     assert!(
         echo.input_schema["properties"]["text"].is_object(),
-        "schema should describe the `text` argument, got: {}",
+        "schema should describe the `text` argument, got: {:?}",
         echo.input_schema
     );
 

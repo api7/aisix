@@ -553,8 +553,8 @@ pub struct McpTool {
     pub name: String,
     /// Human-readable description, if the server provides one.
     pub description: Option<String>,
-    /// JSON Schema for the tool's arguments, as a JSON object.
-    pub input_schema: serde_json::Value,
+    /// JSON Schema for the tool's arguments.
+    pub input_schema: Arc<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The outcome of a `tools/call`, normalised off the wire shape.
@@ -1278,7 +1278,7 @@ fn into_mcp_tool(tool: rmcp::model::Tool) -> McpTool {
     McpTool {
         name: tool.name.into_owned(),
         description: tool.description.map(|d| d.into_owned()),
-        input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
+        input_schema: tool.input_schema,
     }
 }
 
