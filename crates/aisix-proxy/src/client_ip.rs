@@ -412,10 +412,10 @@ pub(crate) fn ip_in_cidrs(source_ip: &str, cidrs: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// A stored exporter may name a header the write path refuses; the
-    /// capture drops it rather than recording a credential.
+    /// A stored exporter may name a header the write path refuses: a
+    /// credential is never captured, an uppercase name is the header it names.
     #[test]
-    fn exported_header_names_drop_what_the_write_path_refuses() {
+    fn exported_header_names_drop_credentials_and_ignore_case() {
         let snap = aisix_core::AisixSnapshot::new();
         let exporter: aisix_core::ObservabilityExporter =
             serde_json::from_value(serde_json::json!({
@@ -428,7 +428,7 @@ mod tests {
             .insert(aisix_core::ResourceEntry::new("e1", exporter, 1));
         assert_eq!(
             exported_header_names(&snap, false),
-            vec!["x-sub-user".to_string()]
+            vec!["x-sub-user".to_string(), "x-upper".to_string()]
         );
         assert_eq!(
             exported_header_names(&snap, true),
