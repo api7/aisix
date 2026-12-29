@@ -1507,7 +1507,7 @@ pub fn chat_response_to_responses_json(
             incomplete_reason,
             error: None,
             service_tier: resp.service_tier.as_ref().and_then(|t| t.openai_value()),
-            provider_fields: &resp.provider_fields,
+            provider_fields: &resp.provider_fields.response,
         },
     )
 }
@@ -1537,8 +1537,9 @@ struct ResponseState<'a> {
 /// and the `response` of every lifecycle event), so a client that
 /// validates the object against the API's schema accepts it.
 fn response_resource(reply: &ResponsesReplyContext, state: ResponseState<'_>) -> Value {
-    let mut obj = reply.echo.clone();
-    obj.extend(state.provider_fields.clone());
+    // A name the Responses object defines is not the upstream's to set.
+    let mut obj = state.provider_fields.clone();
+    obj.extend(reply.echo.clone());
     obj.insert("id".to_string(), json!(state.id));
     obj.insert("object".to_string(), json!("response"));
     obj.insert("created_at".to_string(), json!(state.created_at));
@@ -2658,7 +2659,8 @@ impl ResponsesSseEncoder {
         if let Some(tier) = chunk.service_tier.as_ref().and_then(|t| t.openai_value()) {
             self.service_tier = Some(tier.to_owned());
         }
-        self.provider_fields.extend(chunk.provider_fields.clone());
+        self.provider_fields
+            .extend(chunk.provider_fields.response.clone());
 
         // Terminal status withheld for the trailing usage-only frame:
         // release it once that lands. Post-finish chunks carry no
@@ -5936,6 +5938,7 @@ mod tests {
         let mut chunk = content_chunk("partial");
         chunk
             .provider_fields
+            .response
             .insert("trace".into(), json!({"modelOutput": ["partial"]}));
         let _ = enc.next_events(&chunk);
         let events = sse_events(&guardrail_failure_frames(

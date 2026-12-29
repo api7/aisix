@@ -6856,6 +6856,7 @@ where
         let mut first_chunk_seen = false;
         let mut stream_usage: Option<aisix_gateway::chat::UsageStats> = None;
         let mut last_usage: Option<aisix_gateway::chat::UsageStats> = None;
+        let mut last_usage_fields = aisix_gateway::chat::ProviderFields::default();
         let mut last_chunk_id = String::new();
         let mut stream_id = crate::render::StreamId::default();
         let mut last_chunk_model = String::new();
@@ -7019,6 +7020,7 @@ where
                         None => reported,
                     };
                     if reported && chunk.finish_reason.is_none() && chunk.has_no_payload() {
+                        last_usage_fields = chunk.provider_fields;
                         continue;
                     }
                     // Another publisher's reasoning state has no place on
@@ -7260,7 +7262,7 @@ where
             }
         };
         if let (Some(final_usage), false) = (final_usage, errored) {
-            let chunk = aisix_gateway::ChatChunk { provider_fields: Default::default(), choice_index: 0, logprobs: None,
+            let chunk = aisix_gateway::ChatChunk { provider_fields: last_usage_fields, choice_index: 0, logprobs: None,
                 id: std::mem::take(&mut last_chunk_id),
                 model: std::mem::take(&mut last_chunk_model),
                 delta: Default::default(),

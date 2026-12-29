@@ -1897,7 +1897,9 @@ impl BedrockBridge {
                 .ok()
                 .and_then(|mut b| b.get_mut(TRACE).map(|t| t.take()))
             {
-                chat.provider_fields.insert(TRACE.to_string(), trace);
+                chat.provider_fields
+                    .response
+                    .insert(TRACE.to_string(), trace);
             }
         }
         Ok(chat)
@@ -2092,7 +2094,7 @@ impl BedrockBridge {
             converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
         if let Some(fields) = fields {
-            chat.provider_fields = fields.take();
+            chat.provider_fields.response = fields.take();
         }
         if matches!(structured, Some(StructuredOutput::Tool { .. })) {
             unwrap_json_tool_call(&mut chat);
@@ -2208,7 +2210,7 @@ impl BedrockBridge {
             let mut finish: Option<ChatChunk> = None;
             let release = |finish: &mut Option<ChatChunk>| {
                 let mut chunk = finish.take()?;
-                chunk.provider_fields = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
+                chunk.provider_fields.response = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
                 Some(chunk)
             };
             loop {

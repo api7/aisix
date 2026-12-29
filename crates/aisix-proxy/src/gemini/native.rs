@@ -701,6 +701,7 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
         .flatten()
         .enumerate()
         .map(|(position, candidate)| ChatChoice {
+            provider_fields: Default::default(),
             index: candidate["index"].as_u64().unwrap_or(position as u64) as u32,
             finish_reason: finish(candidate, has_client_calls(candidate)),
             message: project(candidate),

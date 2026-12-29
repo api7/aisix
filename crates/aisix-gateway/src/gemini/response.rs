@@ -616,6 +616,7 @@ fn gemini_response_into_chat_response(
             FinishReason::Stop
         };
         ChatChoice {
+            provider_fields: Default::default(),
             index: 0,
             message,
             finish_reason,
@@ -689,6 +690,7 @@ fn gemini_candidate_into_choice(
         finish_with_tool_calls(c.finish_reason.as_deref())
     };
     ChatChoice {
+        provider_fields: Default::default(),
         index,
         message,
         finish_reason,

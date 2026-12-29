@@ -49,7 +49,7 @@ impl Hasher for Sha256Hasher {
 /// release wrote under the old form is then never looked up — a miss on
 /// every backend — instead of failing to decode or decoding with a field
 /// defaulted.
-const ENTRY_FORMAT: u32 = 3;
+const ENTRY_FORMAT: u32 = 4;
 
 /// Stable fingerprint of a chat request — the inputs to the upstream call.
 /// We hash this struct (not the whole `ChatFormat`) so caching policy is

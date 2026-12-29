@@ -386,6 +386,7 @@ mod tests {
 
         let mut choice_oversize = sample_response();
         choice_oversize.more_choices.push(ChatChoice {
+            provider_fields: Default::default(),
             index: 1,
             message: {
                 let mut m = ChatMessage::assistant("");

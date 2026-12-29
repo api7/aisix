@@ -1692,6 +1692,7 @@ pub fn redact_completions_response(chain: &dyn Guardrail, body: &mut Value) -> R
     }
     if let Some(Value::Array(choices)) = body.get_mut("choices") {
         for choice in choices {
+            let text = choice.get("text").cloned();
             apply_to_text_beside_logprobs(
                 chain,
                 Direction::Output,
@@ -1700,6 +1701,11 @@ pub fn redact_completions_response(chain: &dyn Guardrail, body: &mut Value) -> R
                 Value::Null,
                 &mut counts,
             );
+            if choice.get("text") != text.as_ref() {
+                if let Some(choice) = choice.as_object_mut() {
+                    drop_text_echoes(choice);
+                }
+            }
         }
     }
     counts
@@ -1717,13 +1723,19 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
         return counts;
     }
     // A choice whose text this rewrites loses the log probabilities of
-    // that text.
-    let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
+    // that text, and what else repeats it.
+    let choices = std::iter::once((
+        &mut resp.message,
+        &mut resp.logprobs,
+        &mut resp.provider_fields.choice,
+    ))
+    .chain(
         resp.more_choices
             .iter_mut()
-            .map(|c| (&mut c.message, &mut c.logprobs)),
+            .map(|c| (&mut c.message, &mut c.logprobs, &mut c.provider_fields)),
     );
-    for (message, logprobs) in choices {
+    for (message, logprobs, fields) in choices {
+        let masked = counts.clone();
         let before = (
             message.content.clone(),
             message.content_blocks.clone(),
@@ -1759,33 +1771,51 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
             &message.content_blocks,
             message.extra.get("refusal"),
         );
-        if (&before.0, &before.1, before.2.as_ref()) != after
-            && logprobs.as_ref().is_some_and(|v| !v.is_null())
-        {
+        let text_changed = (&before.0, &before.1, before.2.as_ref()) != after;
+        if text_changed && logprobs.as_ref().is_some_and(|v| !v.is_null()) {
             *logprobs = Some(Value::Null);
         }
+        if text_changed || counts != masked {
+            drop_text_echoes(fields);
+        }
+        redact_provider_fields(chain, fields, &mut counts);
     }
-    redact_provider_fields(chain, &mut resp.provider_fields, &mut counts);
+    redact_provider_fields(chain, &mut resp.provider_fields.response, &mut counts);
     counts
 }
 
-/// Mask the upstream's own top-level fields: a guardrail trace quotes the
-/// model's text.
+/// The choice fields that repeat the text beside them
+/// ([`drop_text_echoes`]).
+const TEXT_ECHOES: [&str; 2] = ["raw_output", "token_ids"];
+
+/// A choice whose text an output rewrite changed loses the fields that carry
+/// that text as the model wrote it.
+fn drop_text_echoes(choice: &mut serde_json::Map<String, Value>) {
+    for key in TEXT_ECHOES {
+        choice.remove(key);
+    }
+}
+
+/// Mask the upstream's own fields: a guardrail trace quotes the model's
+/// text. [`TEXT_ECHOES`] go or stay with the text they repeat.
 fn redact_provider_fields(
     chain: &dyn Guardrail,
     fields: &mut serde_json::Map<String, Value>,
     counts: &mut RedactionCounts,
 ) {
-    for value in fields.values_mut() {
-        redact_value_strings(chain, Direction::Output, value, counts);
+    for (key, value) in fields.iter_mut() {
+        if !TEXT_ECHOES.contains(&key.as_str()) {
+            redact_value_strings(chain, Direction::Output, value, counts);
+        }
     }
 }
 
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
 
 /// A chunk whose text an output rewrite changed loses the log probabilities
-/// of that text: `null` on the chunk.
+/// of that text: `null` on the chunk, and what else repeats it.
 pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
+    drop_text_echoes(&mut chunk.provider_fields.choice);
     if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
         chunk.logprobs = Some(Value::Null);
     }
@@ -1810,8 +1840,10 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
     }
 
     for chunk in chunks.iter_mut() {
-        redact_provider_fields(chain, &mut chunk.provider_fields, &mut counts);
+        redact_provider_fields(chain, &mut chunk.provider_fields.response, &mut counts);
+        redact_provider_fields(chain, &mut chunk.provider_fields.choice, &mut counts);
     }
+    let fields_only = counts.clone();
 
     // Content channels: each choice streams one assistant message.
     let mut content_channels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -2036,6 +2068,11 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
         merge_counts(&mut counts, local);
     }
 
+    if counts != fields_only {
+        for chunk in chunks {
+            drop_text_echoes(&mut chunk.provider_fields.choice);
+        }
+    }
     counts
 }
 

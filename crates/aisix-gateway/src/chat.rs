@@ -1660,6 +1660,29 @@ pub fn audio_mime_type(format: &str) -> Option<&'static str> {
     }
 }
 
+/// What an upstream answers with beyond the fields the gateway models, under
+/// the upstream's own names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderFields {
+    /// Beside the answer, at the top level.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub response: serde_json::Map<String, Value>,
+    /// Beside the message (or delta) of the choice carried: the first one of
+    /// a [`ChatResponse`], a chunk's own of a [`ChatChunk`].
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub choice: serde_json::Map<String, Value>,
+    /// The streamed frame named no choice at all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_choice: bool,
+}
+
+impl ProviderFields {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Full (non-streaming) chat response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1679,10 +1702,10 @@ pub struct ChatResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_choices: Vec<ChatChoice>,
     pub usage: UsageStats,
-    /// Top-level fields the upstream reports beside the answer that no
-    /// other member of this struct carries, under the upstream's own names.
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub provider_fields: serde_json::Map<String, Value>,
+    /// The fields the upstream reports that no other member of this struct
+    /// carries.
+    #[serde(default, skip_serializing_if = "ProviderFields::is_empty")]
+    pub provider_fields: ProviderFields,
     /// Not serialized: a cached response was served by no upstream, so a
     /// cache hit reports no tier.
     #[serde(skip)]
@@ -1699,6 +1722,9 @@ pub struct ChatChoice {
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Value>,
+    /// See [`ProviderFields::choice`].
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, Value>,
 }
 
 /// A response message as the response cache stores it: the message's own
@@ -1795,7 +1821,8 @@ impl ChatResponse {
                 .iter()
                 .map(ChatChoice::heap_bytes)
                 .sum::<usize>()
-            + json_map_heap_bytes(provider_fields)
+            + json_map_heap_bytes(&provider_fields.response)
+            + json_map_heap_bytes(&provider_fields.choice)
             + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
     }
 
@@ -1871,10 +1898,12 @@ impl ChatChoice {
             message,
             finish_reason,
             logprobs,
+            provider_fields,
         } = self;
         message.heap_bytes()
             + finish_reason.heap_bytes()
             + logprobs.as_ref().map_or(0, json_value_heap_bytes)
+            + json_map_heap_bytes(provider_fields)
     }
 }
 
@@ -1967,10 +1996,9 @@ pub struct ChatChunk {
     pub logprobs: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageStats>,
-    /// See [`ChatResponse::provider_fields`]. Set on the chunk that carries
-    /// the finish reason.
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub provider_fields: serde_json::Map<String, Value>,
+    /// See [`ChatResponse::provider_fields`].
+    #[serde(default, skip_serializing_if = "ProviderFields::is_empty")]
+    pub provider_fields: ProviderFields,
     /// The tier the upstream reported so far on this stream; see
     /// [`ChatResponse::service_tier`] for why it is not serialized.
     #[serde(skip)]
@@ -1993,8 +2021,9 @@ impl ChatChunk {
         self
     }
 
-    /// Carries nothing for the caller but a finish reason or usage: no
-    /// delta payload of any kind.
+    /// Carries nothing of an answer but a finish reason or usage: no delta
+    /// payload of any kind. The fields beside the answer
+    /// ([`ProviderFields::response`]) are no part of it.
     pub fn has_no_payload(&self) -> bool {
         let d = &self.delta;
         d.role.is_none()
@@ -2005,7 +2034,7 @@ impl ChatChunk {
             && d.reasoning_blocks.is_empty()
             && d.extra.is_empty()
             && self.logprobs.is_none()
-            && self.provider_fields.is_empty()
+            && self.provider_fields.choice.is_empty()
     }
 
     /// Carries nothing but reasoning state a Chat Completions caller is
@@ -2044,7 +2073,10 @@ impl ChatChunk {
             finish_reason: None,
             logprobs: None,
             usage: self.usage.clone(),
-            provider_fields: self.provider_fields.clone(),
+            provider_fields: ProviderFields {
+                response: self.provider_fields.response.clone(),
+                ..Default::default()
+            },
             service_tier: self.service_tier.clone(),
             accounting_usage: self.accounting_usage.clone(),
         })
@@ -2308,6 +2340,7 @@ mod tests {
             finish_reason: FinishReason::Stop,
             logprobs: None,
             more_choices: vec![ChatChoice {
+                provider_fields: Default::default(),
                 index: 1,
                 message: message.clone(),
                 finish_reason: FinishReason::Stop,
@@ -3375,6 +3408,7 @@ mod tests {
         });
         assert_counted(|r| {
             r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
                 index: 1,
                 message: ChatMessage::assistant("c".repeat(4096)),
                 finish_reason: FinishReason::Stop,
@@ -3402,6 +3436,7 @@ mod tests {
         });
         assert_counted(|r| {
             r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
                 index: 1,
                 message: ChatMessage::assistant(""),
                 finish_reason: FinishReason::Other(String::with_capacity(4096)),
@@ -3410,6 +3445,7 @@ mod tests {
         });
         assert_counted(|r| {
             r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
                 index: 1,
                 message: ChatMessage::assistant(""),
                 finish_reason: FinishReason::Stop,
