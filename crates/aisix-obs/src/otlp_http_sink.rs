@@ -1026,8 +1026,8 @@ const STATUS_ERROR: i64 = 2;
 ///
 /// Which span says what:
 ///
-/// - The **carrier** (the attempt span when present, else the logical span,
-///   else SERVER) is the GenAI operation span: it alone carries the
+/// - The **carrier** (the attempt span when present, INTERNAL when the
+///   gateway ended the attempt itself, else the logical span, else SERVER) is the GenAI operation span: it alone carries the
 ///   `gen_ai.*` attributes, the usage and the captured content, so a backend
 ///   that turns GenAI spans into model calls counts each attempt once.
 /// - The **SERVER** span follows the HTTP server conventions: its name is
@@ -1068,15 +1068,22 @@ fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
                         server_error_type(event),
                     )
                 }
-                SpanRole::Logical | SpanRole::Attempt => {
-                    let attributes = if is_carrier {
+                SpanRole::Logical | SpanRole::Attempt | SpanRole::Unsent => {
+                    let mut attributes = if is_carrier {
                         event_attributes(record, exporter_name)
                     } else {
                         joining_attributes(event, exporter_name)
                     };
+                    let kind = if span.role == SpanRole::Unsent {
+                        // The provider got no call to be counted against.
+                        attributes.retain(|a| a["key"] != "gen_ai.provider.name");
+                        1
+                    } else {
+                        3
+                    };
                     (
                         operation_name.clone(),
-                        3,
+                        kind,
                         attributes,
                         client_error_type(event),
                     )
@@ -2084,9 +2091,9 @@ mod tests {
                 tracestate: Some("vendor=x".into()),
             }));
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         bundle.start_attempt(1);
-        bundle.end_attempt(1);
+        bundle.end_attempt(1, true);
         let mut event = sample_event();
         event.attempt_index = 1;
         SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true)))
@@ -2244,7 +2251,7 @@ mod tests {
     fn hierarchy_with(event: UsageEvent, facts: crate::genai::SpanFacts) -> Vec<Value> {
         let bundle = crate::trace::RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         let record = SinkRecord::metadata_only(event)
             .with_trace(Some(bundle.emission(true, 0, 10, true)))
             .with_facts(Some(Arc::new(facts)));

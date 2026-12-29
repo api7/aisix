@@ -169,7 +169,7 @@ impl RoutingTelemetry {
         // a streaming winner this is commit time; the terminal emission
         // extends it to the measured stream end.
         if let Some(trace) = &self.trace {
-            trace.end_attempt(rec.index);
+            trace.end_attempt(rec.index, rec.dispatched);
         }
         // …and hand the settled record to the attribution cell, so a cancel
         // arriving later still emits the attempts that already failed

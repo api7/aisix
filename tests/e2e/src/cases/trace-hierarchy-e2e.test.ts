@@ -47,6 +47,7 @@ const REMOTE_PARENT_ID = "00f067aa0ba902b7";
 const VALID_TRACEPARENT = `00-${REMOTE_TRACE_ID}-${REMOTE_PARENT_ID}-01`;
 
 /** OTLP SpanKind values (opentelemetry-proto trace.proto). */
+const KIND_INTERNAL = 1;
 const KIND_SERVER = 2;
 const KIND_CLIENT = 3;
 
@@ -750,6 +751,121 @@ describe("trace hierarchy e2e (AISIX-Cloud#1279)", () => {
       (s) => s.attributes["aisix.attempt_kind"] === "panel",
     );
     expect(panel).toHaveLength(2);
+  });
+
+  test("an attempt the gateway refuses is not an upstream call; one the caller abandons is", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const otlp = await startMockOtlp();
+    receivers.push(otlp);
+    await seed.createObservabilityExporter({
+      name: "trace-refused-otlp",
+      enabled: true,
+      kind: "otlp_http",
+      endpoint: otlp.url,
+    });
+    const upstream = await startOpenAiUpstream({ nonStreamBody: okUpstreamBody("cmpl-trace-refused") });
+    const slow = await startOpenAiUpstream({
+      nonStreamBody: okUpstreamBody("cmpl-trace-slow"),
+      responseDelayMs: 5_000,
+    });
+    upstreams.push(upstream, slow);
+    await createOpenAiModel("trace-ref-ok", upstream);
+    await createOpenAiModel("trace-ref-slow", slow);
+    const pk = await seed.createProviderKey({
+      display_name: "trace-ref-limited-pk",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "trace-ref-limited",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+      rate_limit: { rpd: 1 },
+    });
+    const group = (name: string, targets: string[]) =>
+      seed!.createModel({
+        display_name: name,
+        routing: {
+          strategy: "failover",
+          targets: targets.map((model) => ({ model })),
+          retries: 0,
+          max_fallbacks: 1,
+        },
+      });
+    await group("trace-ref-only", ["trace-ref-limited"]);
+    await group("trace-ref-failover", ["trace-ref-limited", "trace-ref-ok"]);
+    await seed.createModel({
+      display_name: "trace-ref-ensemble",
+      ensemble: {
+        panel: [{ model: "trace-ref-limited" }, { model: "trace-ref-ok" }],
+        judge: { model: "trace-ref-ok" },
+        min_responses: 1,
+      },
+    });
+    await propagate();
+    await driveChat("trace-ref-limited");
+
+    const post = (model: string, signal?: AbortSignal, headers: Record<string, string> = {}) =>
+      fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CALLER_PLAINTEXT}`,
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "trace me" }] }),
+        signal,
+      });
+    const only = await post("trace-ref-only");
+    expect(only.status, await only.text()).toBe(429);
+    const onlyId = only.headers.get("x-aisix-request-id")!;
+    const failoverId = await driveChat("trace-ref-failover");
+    const ensembleId = await driveChat("trace-ref-ensemble");
+
+    const traceId = "0af7651916cd43dd8448eb211c80319c";
+    const abort = new AbortController();
+    const abandoned = post("trace-ref-slow", abort.signal, {
+      traceparent: `00-${traceId}-b7ad6b7169203331-01`,
+    }).catch(() => undefined);
+    await waitConfigPropagation(async () => slow.receivedRequests.length === 1);
+    abort.abort();
+    await abandoned;
+
+    // The refused request; SERVER, logical and two attempts; and SERVER, the
+    // judge's logical and two panel members.
+    await waitForSpans(otlp, onlyId, 1);
+    await waitForSpans(otlp, failoverId, 4);
+    await waitForSpans(otlp, ensembleId, 4);
+    await settle();
+    const spansOf = (id: string) => otlp.spans.filter((s) => s.attributes["aisix.request_id"] === id);
+
+    expect(spansOf(onlyId).map((s) => s.kind)).toEqual([KIND_SERVER]);
+    expect(spansOf(onlyId)[0]!.attributes["aisix.error_class"]).toBe("rate_limit_exceeded");
+
+    for (const [id, attemptKind] of [
+      [failoverId, "initial"],
+      [ensembleId, "panel"],
+    ] as const) {
+      const spans = spansOf(id);
+      expect(spans).toHaveLength(4);
+      const server = spans.find((s) => s.kind === KIND_SERVER)!;
+      const refused = spans.filter((s) => s.attributes["aisix.error_class"] === "rate_limit_exceeded");
+      expect(refused).toHaveLength(1);
+      expect(refused[0]!.kind).toBe(KIND_INTERNAL);
+      expect(refused[0]!.parentSpanId).toBe(server.spanId);
+      expect(refused[0]!.attributes["aisix.attempt_kind"]).toBe(attemptKind);
+      expect(refused[0]!.attributes["aisix.attempt_model"]).toBe("trace-ref-limited");
+      expect(refused[0]!.attributes["gen_ai.provider.name"]).toBeUndefined();
+      // The logical span and the member that was called.
+      expect(spans.filter((s) => s.kind === KIND_CLIENT)).toHaveLength(2);
+    }
+
+    const left = otlp.spans.filter((s) => s.traceId === traceId);
+    expect(left.map((s) => s.kind).sort()).toEqual([KIND_SERVER, KIND_CLIENT, KIND_CLIENT]);
   });
 
   test("a cache hit exports the SERVER span alone — no fictitious upstream span", async (ctx) => {
